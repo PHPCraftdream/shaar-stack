@@ -15,6 +15,8 @@ pub use admission::{Allowlist, Endpoint, Limits};
 pub(crate) use admission::ygg::YggEndpoint;
 // The slotless punch probe capability the server-side responders drive.
 pub(crate) use admission::ProbeHandle;
+// The handover of a birthday-trial hit into a session (leaf BDAY-2c), used by both roles.
+pub(crate) use admission::hit::handover::{Direction as HitDirection, Handover, HitSink};
 pub use error::NetworkError;
 pub use forwarding::{ForwardError, ForwardStats, ServeReport, ServiceStream, observe};
 pub use session::Session;

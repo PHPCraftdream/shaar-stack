@@ -42,7 +42,8 @@ use crate::identity::Identity;
 use crate::network::observe;
 use crate::network::signaling::RelayOperations;
 use crate::network::{
-    Allowlist, ForwardError, Limits, NetworkError, ServeReport, SignaledEndpoint, YggEndpoint,
+    Allowlist, ForwardError, Limits, NetworkError, ServeReport, Session, SignaledEndpoint,
+    YggEndpoint,
 };
 use crate::path::PathKind;
 use crate::startup::StartupError;
@@ -116,6 +117,11 @@ pub(super) struct ServerParts {
     /// close (abort + join) and abort-only on degraded drop. Present only for
     /// relay-less compositions that retained a Yggdrasil bridge.
     pub(super) punch_task: Option<tokio::task::JoinHandle<()>>,
+    /// The sessions of birthday-trial hits (leaf BDAY-2c-2), read by the accept loop; the sender
+    /// side lives in the responder, which aborts with the role.
+    pub(super) hits: Option<tokio::sync::mpsc::Receiver<Session>>,
+    /// Set once every sender is gone, which disables the hit arm of the accept loop.
+    pub(super) hits_down: bool,
     /// The keeper of the router mapping of the endpoint's port (leaf PORT-1, step 3c); stopped,
     /// which deletes the mapping, by the joined close, and ended by `Drop` otherwise.
     pub(super) mapping: Option<crate::network::ports::mapping::Keeper>,
@@ -148,6 +154,8 @@ impl ServerParts {
             reserve_not_before: None,
             reserve_op: None,
             punch_task: None,
+            hits: None,
+            hits_down: false,
             mapping: None,
             #[cfg(test)]
             events,
@@ -448,11 +456,7 @@ impl ServerRole {
         // END, off the accept loop and capped (Finding 1): the accept loop
         // never runs a probe burst.
         if parts.punch_task.is_none() {
-            if parts.relay_addr.is_none() {
-                server_close::spawn_responder(parts, &self.allowlist);
-            } else {
-                server_close::spawn_carrier_responder(parts, &self.allowlist);
-            }
+            server_close::spawn_responders(parts, &self.identity, &self.allowlist, self.limits);
         }
         let outcome = drive_loop(
             parts,
@@ -558,6 +562,7 @@ async fn drive_loop(
             Some(pair) => (Some(&mut pair.0), Some(&mut pair.1)),
             None => (None, None),
         };
+        let mut hits = parts.hits.as_mut();
         tokio::select! {
             biased;
             () = &mut *shutdown => break,
@@ -652,6 +657,29 @@ async fn drive_loop(
                     eprintln!("shaar: rejected/failed session");
                 }
                 Err(_) => eprintln!("shaar: rejected/failed session"),
+            },
+            // A session that a birthday-trial hit made (leaf BDAY-2c-2): direct, so Native, and
+            // counted by the same session cap as any other.
+            hit = async {
+                hits.as_mut()
+                    .expect("hit arm is guarded")
+                    .recv()
+                    .await
+            }, if hits.is_some() && !parts.hits_down && parts.sessions.len() < limits.sessions => match hit {
+                Some(session) => {
+                    observe::emit(observe::server_route(observe::RoutePath::Native));
+                    #[cfg(test)]
+                    emit(parts.events.as_ref(), RoleEvent::SessionAdmitted(PathKind::Native));
+                    server_close::spawn_session(
+                        &mut parts.sessions,
+                        PathKind::Native,
+                        session,
+                        config,
+                        &parts.stop.as_ref().expect("server holds the stop watch").1,
+                        handler,
+                    );
+                }
+                None => parts.hits_down = true,
             },
             driven = async {
                 pump.as_mut()

@@ -6,6 +6,7 @@
 use libp2p_identity::PeerId;
 
 use super::punch::{candidate_provider, drive_links};
+use crate::network::HitSink;
 use crate::network::signaling::{peer_id, punch};
 use crate::startup::role::server::ServerParts;
 
@@ -15,6 +16,7 @@ use crate::startup::role::server::ServerParts;
 pub(in crate::startup::role) fn spawn_carrier_responder(
     parts: &mut ServerParts,
     allowlist: &crate::network::Allowlist,
+    sink: Option<HitSink>,
 ) {
     let Some(endpoint) = parts.endpoint.as_ref() else {
         return;
@@ -37,7 +39,7 @@ pub(in crate::startup::role) fn spawn_carrier_responder(
         // The router ends with the transport; the workers end once every link closed.
         tokio::select! {
             () = router => {}
-            () = drive_links(links, provider, probes) => {}
+            () = drive_links(links, provider, probes, sink) => {}
         }
     }));
 }

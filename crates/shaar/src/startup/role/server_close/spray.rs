@@ -18,6 +18,7 @@ use crate::network::signaling::punch::{EXCHANGE_BUDGET, PunchLink};
 use crate::network::signaling::spray::{
     self, Agreement, Cooldown, Counters, DISCOVER_WINDOW, Kind, Rng, Role, Side,
 };
+use crate::network::{HitDirection, HitSink};
 
 /// What the responder needs from the world, so the cases can stand in for it.
 pub(super) trait Ground: Send + 'static {
@@ -39,8 +40,11 @@ pub(super) trait Ground: Send + 'static {
 }
 
 /// The real world: the role from the DHT votes, the endpoint from the DHT hosts the process was
-/// configured with, the trial over a UDP socket, one operator line per step.
-pub(super) struct Real;
+/// configured with, the trial over a UDP socket, one operator line per step. With a sink, a hit is
+/// handed over into a session for the accept loop (leaf BDAY-2c-2); without one it ends at the line.
+pub(super) struct Real {
+    pub(super) sink: Option<HitSink>,
+}
 
 impl Ground for Real {
     type Port = UdpSocket;
@@ -80,12 +84,17 @@ impl Ground for Real {
         agreement: Agreement,
         mut port: UdpSocket,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+        let sink = self.sink.clone();
         Box::pin(async move {
             // The task is aborted to cancel; the sender stays alive for the whole run.
             let (_keep, cancel) = watch::channel(false);
             let done =
                 spray::run_easy_agreed(&mut port, &agreement, &mut Rng::from_os(), cancel).await;
             eprintln!("{}", done.line(Role::Easy));
+            // The endpoint heard is the hard side's, and the spray socket is the one it heard us on.
+            if let (Some(sink), Some(peer)) = (sink, done.found) {
+                sink.deliver(port, peer, HitDirection::Accept).await;
+            }
         })
     }
 }
