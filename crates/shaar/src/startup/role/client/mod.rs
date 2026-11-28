@@ -395,7 +395,15 @@ impl ClientRole {
                 #[cfg(test)]
                 self.events.clone(),
             )
-            .with_carrier_punch(carrier_punch);
+            .with_carrier_punch(carrier_punch)
+            // A birthday-trial hit becomes a session that the next dial returns (leaf BDAY-2c-3);
+            // its pool is its own, as the pool of any endpoint that does not share one.
+            .with_hit_handover(crate::network::Handover::new(
+                &self.identity,
+                &[service_key],
+                self.limits,
+                Arc::new(tokio::sync::Semaphore::new(self.limits.sessions)),
+            ));
             let built = match ygg_arc {
                 // Never dialed when absent: the standby gate blocks the fallback in `Mode::Signal`.
                 Some(ygg) => {

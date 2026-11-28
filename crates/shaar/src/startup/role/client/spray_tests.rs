@@ -12,10 +12,12 @@ use tokio::sync::{Notify, mpsc};
 use tokio::time::Instant;
 
 use super::spray::{Ground, SprayDial};
+use crate::identity::Identity;
 use crate::network::signaling::punch::{EndReason, PunchLink, PunchMessage, SendError};
 use crate::network::signaling::spray::{
     self, Agreement, DEFAULT_SOCKETS, Kind, MIN_INTERVAL, Role, SprayMessage,
 };
+use crate::network::{Handover, HitDirection, HitSink, Limits, Session};
 
 const PEER: [u8; 32] = [7; 32];
 const PUBLIC_IP: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 7);
@@ -291,4 +293,71 @@ async fn after_a_round_without_an_answer_nothing_is_offered_nothing_is_waited_fo
     assert_eq!(link.offers().len(), 1);
     settle().await;
     assert_eq!(started.try_recv().map(|agreement| agreement.epoch), Ok(4));
+}
+
+/// Two sessions over loopback sockets, made the way a hit makes them: the Client's and the
+/// Server's, in real time (the cases above run on a paused clock and need none of this).
+async fn hit_pair() -> (Session, Session) {
+    let identity = |seed: u8| Identity::from_seed([seed; 32]);
+    let key = |seed: u8| identity(seed).transport_key().public();
+    let handover = |seed: u8, allowed: u8| {
+        Handover::new(
+            &identity(seed),
+            &[key(allowed)],
+            Limits::new(2).unwrap(),
+            std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
+        )
+    };
+    let (client_socket, client_address) = loopback().await;
+    let (server_socket, server_address) = loopback().await;
+    let (sink, mut sessions) = HitSink::channel(handover(0xE2, 0xE1));
+    let client = handover(0xE1, 0xE2);
+    let (dialed, delivered) = tokio::join!(
+        client.open(
+            client_socket,
+            server_address,
+            HitDirection::Dial(key(0xE2)),
+            Duration::from_secs(15)
+        ),
+        sink.deliver(server_socket, client_address, HitDirection::Accept),
+    );
+    assert!(delivered);
+    (dialed.unwrap(), sessions.try_recv().unwrap())
+}
+
+async fn loopback() -> (tokio::net::UdpSocket, SocketAddrV4) {
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let std::net::SocketAddr::V4(address) = socket.local_addr().unwrap() else {
+        unreachable!("bound to an IPv4 address");
+    };
+    (socket, address)
+}
+
+#[tokio::test]
+async fn the_dial_takes_the_open_session_of_a_hit_once_and_drops_one_that_closed_while_it_waited() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let (clients, servers) = hit_pair().await;
+        let (mailbox, receiver) = mpsc::channel(1);
+        let (dial, _started) = dial(None, None);
+        let mut dial = dial.with_mailbox(receiver);
+        // An empty mailbox is a normal answer.
+        assert!(dial.take_session().is_none());
+        // An open session is taken once.
+        mailbox.send(clients).await.unwrap();
+        let taken = dial.take_session().expect("the open session of the hit");
+        assert!(dial.take_session().is_none());
+        // The peer closes while the session waits again: it is dropped, not returned.
+        drop(servers);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while taken.is_open() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the close of the peer is seen");
+        mailbox.send(taken).await.unwrap();
+        assert!(dial.take_session().is_none());
+    })
+    .await
+    .expect("mailbox deadline");
 }
