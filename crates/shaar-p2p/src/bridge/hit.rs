@@ -239,13 +239,18 @@ impl CustomEndpoint for Bound {
             }
         };
         let mut count = 0;
+        // Whether the socket itself said "nothing more", which is what registers the wakeup.
+        let mut drained = false;
         for _ in 0..READ_BUDGET {
             if count == bufs.len() {
                 break;
             }
             let mut read = ReadBuf::new(&mut bufs[count]);
             let from = match socket.poll_recv_from(cx, &mut read) {
-                Poll::Pending => break,
+                Poll::Pending => {
+                    drained = true;
+                    break;
+                }
                 // An ICMP error for an earlier datagram of ours is no news for QUIC.
                 Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::ConnectionReset => {
                     continue;
@@ -265,10 +270,14 @@ impl CustomEndpoint for Bound {
             count += 1;
         }
         if count != 0 {
-            Poll::Ready(Ok(count))
-        } else {
-            Poll::Pending
+            return Poll::Ready(Ok(count));
         }
+        if !drained {
+            // The budget went to datagrams that did not count and the socket may hold more, so no
+            // wakeup is registered: come back at once instead of waiting for one that never comes.
+            cx.waker().wake_by_ref();
+        }
+        Poll::Pending
     }
 }
 

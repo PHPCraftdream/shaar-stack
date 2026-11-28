@@ -54,22 +54,27 @@ async fn endpoint(transport: Arc<HitTransport>) -> Endpoint {
         .unwrap()
 }
 
-/// The datagrams the bound endpoint hands to QUIC within `window`; empty when none comes.
+/// The datagrams the bound endpoint hands to QUIC within `window`; empty when none comes. An error
+/// of the transport fails the case: it is never read as "nothing arrived".
 async fn receive(endpoint: &mut Box<dyn CustomEndpoint>, window: Duration) -> Vec<Vec<u8>> {
-    let mut storage = vec![[0_u8; 2048]; 4];
+    // The contract of the transport: at most `noq_udp::BATCH_SIZE` buffers per call (1 on Windows).
+    let slots = noq_udp::BATCH_SIZE.min(4);
+    let mut storage = vec![[0_u8; 2048]; slots];
     let mut bufs: Vec<io::IoSliceMut<'_>> = storage
         .iter_mut()
         .map(|buffer| io::IoSliceMut::new(buffer))
         .collect();
-    let mut metas = vec![noq_udp::RecvMeta::default(); 4];
-    let mut infos = vec![RecvInfo::default(); 4];
+    let mut metas = vec![noq_udp::RecvMeta::default(); slots];
+    let mut infos = vec![RecvInfo::default(); slots];
     let ready = tokio::time::timeout(
         window,
         poll_fn(|cx| endpoint.poll_recv(cx, &mut bufs, &mut metas, &mut infos)),
     )
     .await;
-    let Ok(Ok(count)) = ready else {
-        return Vec::new();
+    let count = match ready {
+        Err(_) => return Vec::new(),
+        Ok(Err(error)) => panic!("poll_recv failed: {error}"),
+        Ok(Ok(count)) => count,
     };
     (0..count)
         .map(|index| bufs[index][..metas[index].len].to_vec())
@@ -228,6 +233,47 @@ async fn closing_the_endpoint_releases_the_socket_and_refuses_a_later_attach() {
     let (late, _) = socket().await;
     let error = handle.attach(late, peer, never).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_read_budget_spent_on_foreign_datagrams_still_reaches_the_next_good_one() {
+    let (transport, handle) = HitTransport::new();
+    let mut bound = transport.bind().unwrap();
+    let (mine, mine_addr) = socket().await;
+    let (peer, peer_addr) = socket().await;
+    let (stranger, _) = socket().await;
+    handle.attach(mine, peer_addr, never).unwrap();
+    // More foreign datagrams than one call reads, then one from the peer: the receiver must come
+    // back for the rest by itself, with no new datagram and no attach to wake it.
+    for _ in 0..100 {
+        stranger.send_to(b"noise", mine_addr).await.unwrap();
+    }
+    peer.send_to(b"the good one", mine_addr).await.unwrap();
+    let got = receive(&mut bound, Duration::from_secs(10)).await;
+    assert_eq!(got, [b"the good one".to_vec()]);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_receive_call_with_more_buffers_than_the_batch_size_is_refused() {
+    let (transport, handle) = HitTransport::new();
+    let mut bound = transport.bind().unwrap();
+    let (mine, _) = socket().await;
+    let (_, peer) = socket().await;
+    handle.attach(mine, peer, never).unwrap();
+    let slots = noq_udp::BATCH_SIZE + 1;
+    let mut storage = vec![[0_u8; 64]; slots];
+    let mut bufs: Vec<io::IoSliceMut<'_>> = storage
+        .iter_mut()
+        .map(|buffer| io::IoSliceMut::new(buffer))
+        .collect();
+    let mut metas = vec![noq_udp::RecvMeta::default(); slots];
+    let mut infos = vec![RecvInfo::default(); slots];
+    let refused = poll_fn(|cx| bound.poll_recv(cx, &mut bufs, &mut metas, &mut infos)).await;
+    assert_eq!(
+        refused.unwrap_err().kind(),
+        io::ErrorKind::InvalidInput,
+        "an oversized call is a contract breach, not an empty read"
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
