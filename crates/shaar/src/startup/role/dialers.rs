@@ -147,6 +147,7 @@ impl NativeDialer {
         let hint_count = candidates.len();
         let spray = super::client::spray::SprayDial::new(super::client::spray::Real {
             resources: resources.clone(),
+            sink: None,
         });
         Self {
             endpoint,
@@ -166,6 +167,14 @@ impl NativeDialer {
             #[cfg(test)]
             events,
         }
+    }
+
+    /// Enables the handover of a birthday-trial hit into a session that the next dial returns
+    /// (leaf BDAY-2c-3): the dial keeps the Server's key to dial over the hit socket.
+    pub(crate) fn with_hit_handover(mut self, handover: crate::network::Handover) -> Self {
+        let peer = self.peer;
+        self.spray.set_handover(handover, peer);
+        self
     }
 
     /// Enables the punch exchange over the carrier link (leaf L4b).
@@ -384,6 +393,20 @@ impl Dialer for NativeDialer {
     async fn dial(&mut self, deadline: Instant) -> Result<Self::Link, DialError> {
         if Instant::now() >= deadline {
             return Err(DialError);
+        }
+        // A session that a birthday-trial hit made (leaf BDAY-2c-3) is the answer of this attempt:
+        // a direct path that exists is taken before any new search for one.
+        if let Some(session) = self.spray.take_session() {
+            #[cfg(test)]
+            if let Some(events) = &self.events {
+                events.capture_native(&session);
+            }
+            emit(client_route(
+                RoutePath::Native,
+                ResolveObservation::from_answer(None),
+                0,
+            ));
+            return Ok(session);
         }
         let started = std::time::Instant::now();
         // A failed cold lookup only means "no direct candidates": fall through

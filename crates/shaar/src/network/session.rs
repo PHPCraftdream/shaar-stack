@@ -27,6 +27,11 @@ impl Session {
         self.connection.remote_id()
     }
 
+    /// Whether the connection has not been closed, by either side or by a failure.
+    pub(crate) fn is_open(&self) -> bool {
+        self.connection.close_reason().is_none()
+    }
+
     /// Whether a path carries the payload of a direct route: an IP path that passes the policy,
     /// or the custom path of a hit session; every other custom path is signaling only.
     fn eligible(&self, address: &iroh_base::TransportAddr) -> bool {
