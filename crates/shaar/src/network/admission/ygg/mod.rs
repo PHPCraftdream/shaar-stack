@@ -64,7 +64,8 @@ impl YggEndpoint {
         let (carrier, pump) = YggCarrier::attach(bridge, local_key, &peers, HANDSHAKE_TIMEOUT)
             .await
             .map_err(NetworkError::SignalingOperation)?;
-        let builder = custom_only_builder(identity, limits).add_custom_transport(carrier.clone());
+        let builder =
+            custom_only_builder(identity, limits, false).add_custom_transport(carrier.clone());
         let inner = builder
             .bind()
             .await
@@ -182,7 +183,14 @@ impl YggEndpoint {
 /// The builder of every custom-only endpoint (the Yggdrasil one and the hit one): no IP transport,
 /// no port mapping, application data only on custom paths, and the stream and admission limits of
 /// the product. The caller adds its one custom transport.
-pub(super) fn custom_only_builder(identity: &Identity, limits: Limits) -> iroh::endpoint::Builder {
+/// `keep_alive` gives the path of the endpoint the idle timers and the keep-alive of the native
+/// endpoint, for a carrier that is a UDP path whose NAT mapping must be held open; the Yggdrasil
+/// carrier is a TCP link and passes `false`.
+pub(super) fn custom_only_builder(
+    identity: &Identity,
+    limits: Limits,
+    keep_alive: bool,
+) -> iroh::endpoint::Builder {
     let transport = QuicTransportConfig::builder()
         .application_data_filter(|path| custom_mapped(path.remote()))
         .max_concurrent_bidi_streams(VarInt::from_u32(u32::from(STREAM_TRANSPORT_LIMIT)))
@@ -191,8 +199,17 @@ pub(super) fn custom_only_builder(identity: &Identity, limits: Limits) -> iroh::
         .receive_window(VarInt::from_u32(1024 * 1024))
         .send_window(1024 * 1024)
         .datagram_receive_buffer_size(None)
-        .datagram_send_buffer_size(0)
-        .build();
+        .datagram_send_buffer_size(0);
+    let transport = if keep_alive {
+        transport
+            .max_idle_timeout(Some(VarInt::from_u32(super::NATIVE_IDLE_TIMEOUT_MS).into()))
+            .keep_alive_interval(super::NATIVE_PATH_KEEPALIVE)
+            .default_path_max_idle_timeout(super::NATIVE_PATH_IDLE_TIMEOUT)
+            .default_path_keep_alive_interval(super::NATIVE_PATH_KEEPALIVE)
+    } else {
+        transport
+    }
+    .build();
     iroh::Endpoint::builder(presets::Minimal)
         .secret_key(identity.transport_key())
         .alpns(vec![ALPN.to_vec()])

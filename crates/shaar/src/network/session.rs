@@ -17,6 +17,9 @@ pub struct Session {
     pub(super) _admission: OwnedSemaphorePermit,
     /// Set only by the hit endpoint: its one custom path is the direct path of the session.
     pub(super) direct_custom: bool,
+    /// Set only by the handover: the hit endpoint lives and ends with its session, because iroh
+    /// ends an endpoint that is dropped without a close and the socket of the hit with it.
+    pub(super) owner: Option<super::admission::hit::HitEndpoint>,
 }
 
 impl Session {
@@ -93,6 +96,11 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         self.connection.close(VarInt::from_u32(0), b"");
+        // After the close, so that its frame goes out before the endpoint drains and lets go of
+        // the hit socket; with no runtime left the endpoint is simply dropped.
+        if let Some(owner) = self.owner.take() {
+            owner.close_in_background();
+        }
     }
 }
 
