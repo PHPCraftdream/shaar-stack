@@ -1,0 +1,311 @@
+//! Contract of the hit endpoint (leaf BDAY-2b): a session over loopback sockets that carries a
+//! stream both ways on the custom path, the allowlist and the source checks, the admission pool,
+//! the direct-path marker of the session, and the release of the socket. Real iroh endpoints and
+//! real UDP sockets, no model.
+
+use std::net::SocketAddr;
+
+use iroh::endpoint::PathStats;
+use tokio::net::UdpSocket;
+
+use super::*;
+
+fn identity(seed: u8) -> Identity {
+    Identity::from_seed([seed; 32])
+}
+
+fn key(seed: u8) -> PublicKey {
+    identity(seed).transport_key().public()
+}
+
+fn never(_: &[u8]) -> bool {
+    false
+}
+
+fn pool(sessions: usize) -> Arc<Semaphore> {
+    Arc::new(Semaphore::new(sessions))
+}
+
+async fn bind(seed: u8, allowed: &[PublicKey], slots: Arc<Semaphore>) -> HitEndpoint {
+    HitEndpoint::bind(
+        &identity(seed),
+        Allowlist::new(allowed).unwrap(),
+        Limits::new(2).unwrap(),
+        slots,
+    )
+    .await
+    .unwrap()
+}
+
+async fn socket() -> (UdpSocket, SocketAddrV4) {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let SocketAddr::V4(address) = socket.local_addr().unwrap() else {
+        unreachable!("bound to an IPv4 address");
+    };
+    (socket, address)
+}
+
+/// Two endpoints that allow each other, attached to each other's loopback socket.
+struct Pair {
+    client: HitEndpoint,
+    server: HitEndpoint,
+    client_slots: Arc<Semaphore>,
+    server_address: SocketAddrV4,
+}
+
+async fn pair() -> Pair {
+    let (client_slots, server_slots) = (pool(2), pool(2));
+    let mut client = bind(0xC1, &[key(0xC2)], client_slots.clone()).await;
+    let mut server = bind(0xC2, &[key(0xC1)], server_slots).await;
+    let (client_socket, client_address) = socket().await;
+    let (server_socket, server_address) = socket().await;
+    client.attach(client_socket, server_address, never).unwrap();
+    server.attach(server_socket, client_address, never).unwrap();
+    Pair {
+        client,
+        server,
+        client_slots,
+        server_address,
+    }
+}
+
+async fn open(pair: &Pair) -> (Session, Session) {
+    let (connected, accepted) = tokio::join!(pair.client.connect(key(0xC2)), pair.server.accept());
+    (connected.unwrap(), accepted.unwrap())
+}
+
+/// One request and its echo over one bidirectional stream, from `a` to `b`.
+async fn echo(a: &Session, b: &Session) {
+    let payload: Vec<u8> = (0..8 * 1024)
+        .map(|i| u8::try_from(i % 251).unwrap())
+        .collect();
+    let asking = async {
+        let (mut send, mut receive) = a.connection.open_bi().await.unwrap();
+        send.write_all(&payload).await.unwrap();
+        send.finish().unwrap();
+        receive.read_to_end(16 * 1024).await.unwrap()
+    };
+    let answering = async {
+        let (mut send, mut receive) = b.connection.accept_bi().await.unwrap();
+        let got = receive.read_to_end(16 * 1024).await.unwrap();
+        send.write_all(&got).await.unwrap();
+        send.finish().unwrap();
+        got
+    };
+    let (echoed, got) = tokio::join!(asking, answering);
+    assert_eq!(got, payload);
+    assert_eq!(echoed, payload);
+}
+
+fn stats_of(session: &Session) -> Vec<(TransportAddr, PathStats)> {
+    session
+        .connection
+        .paths()
+        .iter()
+        .map(|path| (path.remote_addr().clone(), path.stats()))
+        .collect()
+}
+
+#[tokio::test]
+async fn two_hit_endpoints_open_sessions_and_carry_a_stream_both_ways_on_the_custom_path() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let pair = pair().await;
+        let (connected, accepted) = open(&pair).await;
+        assert_eq!(connected.peer_id(), pair.server.id());
+        assert_eq!(accepted.peer_id(), pair.client.id());
+        echo(&connected, &accepted).await;
+        // The one path of the session is the custom path of the hit peer, and it carried the stream.
+        let paths = stats_of(&connected);
+        assert!(!paths.is_empty());
+        for (remote, stats) in &paths {
+            assert_eq!(
+                remote,
+                &TransportAddr::Custom(hit_custom_addr(pair.server_address))
+            );
+            assert!(stats.frame_tx.stream > 0 && stats.frame_rx.stream > 0);
+        }
+        drop((connected, accepted));
+        pair.client.close().await;
+        // Closing a hit endpoint leaves the admission pool of the main endpoints open and full.
+        assert!(!pair.client_slots.is_closed());
+        pair.server.close().await;
+    })
+    .await
+    .expect("hit endpoint lifecycle deadline");
+}
+
+#[tokio::test]
+async fn a_hit_session_counts_its_custom_path_as_direct_and_loses_it_with_the_connection() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let pair = pair().await;
+        let (connected, accepted) = open(&pair).await;
+        tokio::time::timeout(Duration::from_secs(5), connected.native_ready())
+            .await
+            .expect("a hit session is ready at once")
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), connected.native_lost())
+                .await
+                .is_err(),
+            "a live hit session is not lost"
+        );
+        drop(connected);
+        tokio::time::timeout(Duration::from_secs(10), accepted.native_lost())
+            .await
+            .expect("the loss is seen when the peer closes");
+        pair.client.close().await;
+        pair.server.close().await;
+    })
+    .await
+    .expect("direct path deadline");
+}
+
+#[tokio::test]
+async fn without_the_marker_a_custom_path_is_not_a_direct_path() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let pair = pair().await;
+        let (mut connected, accepted) = open(&pair).await;
+        connected.direct_custom = false;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), connected.native_ready())
+                .await
+                .is_err(),
+            "an ordinary session must not count a custom path"
+        );
+        // Without the marker the same live connection reads as already lost.
+        tokio::time::timeout(Duration::from_secs(5), connected.native_lost())
+            .await
+            .expect("no eligible path, so the path is lost");
+        drop((connected, accepted));
+        pair.client.close().await;
+        pair.server.close().await;
+    })
+    .await
+    .expect("marker deadline");
+}
+
+#[tokio::test]
+async fn a_peer_off_the_allowlist_is_refused_on_both_sides() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        // The dialer refuses a key it does not allow before anything is sent.
+        let mut dialer = bind(0xC1, &[key(0xC9)], pool(2)).await;
+        let (socket_a, _) = socket().await;
+        let (_, address_b) = socket().await;
+        dialer.attach(socket_a, address_b, never).unwrap();
+        assert!(matches!(
+            dialer.connect(key(0xC2)).await,
+            Err(NetworkError::AccessDenied)
+        ));
+        dialer.close().await;
+        // The acceptor closes a handshake of a key it does not allow, with the access-denied code.
+        let mut client = bind(0xC1, &[key(0xC2)], pool(2)).await;
+        let mut server = bind(0xC2, &[key(0xC9)], pool(2)).await;
+        let (client_socket, client_address) = socket().await;
+        let (server_socket, server_address) = socket().await;
+        client.attach(client_socket, server_address, never).unwrap();
+        server.attach(server_socket, client_address, never).unwrap();
+        let (connected, accepted) = tokio::join!(client.connect(key(0xC2)), server.accept());
+        assert!(matches!(accepted, Err(NetworkError::AccessDenied)));
+        match connected {
+            Err(NetworkError::AccessDenied) => {}
+            Ok(session) => {
+                let closed = tokio::time::timeout(Duration::from_secs(5), session.closed()).await;
+                assert!(matches!(closed, Ok(NetworkError::AccessDenied)));
+            }
+            Err(other) => panic!("unexpected dial result: {other:?}"),
+        }
+        client.close().await;
+        server.close().await;
+    })
+    .await
+    .expect("allowlist deadline");
+}
+
+#[tokio::test]
+async fn a_source_other_than_the_hit_peer_never_gets_a_session() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let mut server = bind(0xC2, &[key(0xC1), key(0xC3)], pool(2)).await;
+        let (server_socket, server_address) = socket().await;
+        let (_client_socket, client_address) = socket().await;
+        server.attach(server_socket, client_address, never).unwrap();
+        // A stranger with an allowed key dials the server's address from another socket.
+        let mut stranger = bind(0xC3, &[key(0xC2)], pool(2)).await;
+        let (stranger_socket, _) = socket().await;
+        stranger
+            .attach(stranger_socket, server_address, never)
+            .unwrap();
+        let attempt =
+            tokio::time::timeout(Duration::from_secs(3), stranger.connect(key(0xC2))).await;
+        assert!(attempt.is_err(), "the stranger got no answer");
+        let accepted = tokio::time::timeout(Duration::from_secs(1), server.accept()).await;
+        assert!(accepted.is_err(), "the server saw no handshake");
+        stranger.close().await;
+        server.close().await;
+    })
+    .await
+    .expect("stranger deadline");
+}
+
+#[tokio::test]
+async fn the_shared_pool_bounds_both_sides_and_is_not_closed_by_a_hit_endpoint() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        // A dialer with no free slot ends at once with the capacity error.
+        let slots = pool(0);
+        let mut dialer = bind(0xC1, &[key(0xC2)], slots.clone()).await;
+        let (socket_a, _) = socket().await;
+        let (_, address_b) = socket().await;
+        dialer.attach(socket_a, address_b, never).unwrap();
+        assert!(matches!(
+            dialer.connect(key(0xC2)).await,
+            Err(NetworkError::Capacity)
+        ));
+        dialer.close().await;
+        assert!(!slots.is_closed());
+        // An acceptor with no free slot refuses the handshake; the dialer gets an error.
+        let mut client = bind(0xC1, &[key(0xC2)], pool(2)).await;
+        let mut server = bind(0xC2, &[key(0xC1)], pool(0)).await;
+        let (client_socket, client_address) = socket().await;
+        let (server_socket, server_address) = socket().await;
+        client.attach(client_socket, server_address, never).unwrap();
+        server.attach(server_socket, client_address, never).unwrap();
+        let (connected, accepted) = tokio::join!(client.connect(key(0xC2)), server.accept());
+        assert!(matches!(accepted, Err(NetworkError::Capacity)));
+        assert!(connected.is_err());
+        client.close().await;
+        server.close().await;
+    })
+    .await
+    .expect("pool deadline");
+}
+
+#[tokio::test]
+async fn attach_rules_one_socket_once_and_no_dial_before_it() {
+    let mut endpoint = bind(0xC1, &[key(0xC2)], pool(2)).await;
+    // Nothing attached: no usable address to dial.
+    assert!(matches!(
+        endpoint.connect(key(0xC2)).await,
+        Err(NetworkError::InvalidAddress)
+    ));
+    let (first, first_address) = socket().await;
+    let (_, peer) = socket().await;
+    endpoint.attach(first, peer, never).unwrap();
+    // One hit peer per endpoint: a second attach is refused and the first stays.
+    let (second, _) = socket().await;
+    assert!(matches!(
+        endpoint.attach(second, peer, never),
+        Err(NetworkError::InvalidAddress)
+    ));
+    // An IPv6 socket is refused where the host has IPv6 loopback at all.
+    if let Ok(v6) = UdpSocket::bind("[::1]:0").await {
+        let mut fresh = bind(0xC3, &[key(0xC2)], pool(2)).await;
+        assert!(matches!(
+            fresh.attach(v6, peer, never),
+            Err(NetworkError::InvalidAddress)
+        ));
+        fresh.close().await;
+    }
+    endpoint.close().await;
+    // The first socket was released with the endpoint.
+    let rebound = UdpSocket::bind(first_address).await;
+    assert!(rebound.is_ok(), "the attached socket was not released");
+}

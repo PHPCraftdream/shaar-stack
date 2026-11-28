@@ -15,11 +15,23 @@ pub struct Session {
     pub(super) connection: Connection,
     pub(super) streams: tokio::sync::Semaphore,
     pub(super) _admission: OwnedSemaphorePermit,
+    /// Set only by the hit endpoint: its one custom path is the direct path of the session.
+    pub(super) direct_custom: bool,
 }
 
 impl Session {
     pub fn peer_id(&self) -> PublicKey {
         self.connection.remote_id()
+    }
+
+    /// Whether a path carries the payload of a direct route: an IP path that passes the policy,
+    /// or the custom path of a hit session; every other custom path is signaling only.
+    fn eligible(&self, address: &iroh_base::TransportAddr) -> bool {
+        match address {
+            iroh_base::TransportAddr::Ip(address) => super::admission::native_ip(address.ip()),
+            iroh_base::TransportAddr::Custom(_) => self.direct_custom,
+            _ => false,
+        }
     }
 
     /// Requests immediate connection close and releases the session admission slot.
@@ -38,10 +50,10 @@ impl Session {
             if self.connection.close_reason().is_some() {
                 return Err(NetworkError::Closed);
             }
-            if snapshot.iter().any(|path| {
-                matches!(path.remote_addr(), iroh_base::TransportAddr::Ip(address)
-                    if super::admission::native_ip(address.ip()))
-            }) {
+            if snapshot
+                .iter()
+                .any(|path| self.eligible(path.remote_addr()))
+            {
                 return Ok(());
             }
         }
@@ -55,12 +67,10 @@ impl Session {
         while let Some(snapshot) =
             std::future::poll_fn(|cx| std::pin::Pin::new(&mut paths).poll_next(cx)).await
         {
-            if !snapshot.iter().any(|path| {
-                matches!(
-                    path.remote_addr(), iroh_base::TransportAddr::Ip(address)
-                        if super::admission::native_ip(address.ip())
-                )
-            }) {
+            if !snapshot
+                .iter()
+                .any(|path| self.eligible(path.remote_addr()))
+            {
                 return;
             }
         }

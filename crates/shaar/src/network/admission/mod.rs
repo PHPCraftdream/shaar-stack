@@ -21,6 +21,14 @@ pub(super) use policy::native_ip;
 pub use policy::{Allowlist, Limits};
 #[cfg_attr(
     not(test),
+    expect(
+        dead_code,
+        reason = "BDAY-2c wires the hit endpoint into the dial and the responder"
+    )
+)]
+pub(crate) mod hit;
+#[cfg_attr(
+    not(test),
     expect(dead_code, reason = "P10 4c path-owner wiring is pending")
 )]
 pub(crate) mod ygg;
@@ -42,14 +50,16 @@ fn bind_attempts(identity: &Identity, address: SocketAddr) -> Vec<SocketAddr> {
 }
 
 #[cfg(test)]
-#[path = "tests.rs"]
+#[path = "tests/base.rs"]
 mod tests;
 
 #[cfg(test)]
+#[path = "tests/native_path.rs"]
 mod native_path_tests;
 #[cfg(test)]
 pub(crate) mod negotiation_frames;
 #[cfg(test)]
+#[path = "tests/negotiation.rs"]
 mod negotiation_tests;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -600,6 +610,7 @@ impl Endpoint {
             connection,
             streams: Semaphore::new(usize::from(STREAM_LIMIT)),
             _admission: admission,
+            direct_custom: false,
         })
     }
 

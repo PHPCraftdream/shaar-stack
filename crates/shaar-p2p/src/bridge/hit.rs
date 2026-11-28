@@ -1,0 +1,328 @@
+//! Caller-owned Iroh custom transport over one hit socket (leaf BDAY-2a).
+//!
+//! After a birthday-trial hit a UDP socket has a NAT mapping toward one peer endpoint. This
+//! transport lets an Iroh endpoint carry its QUIC packets over that very socket: the packets that
+//! arrive on it from the hit peer go to QUIC, the packets of QUIC for the hit peer leave through it,
+//! so the mapping that the hit created is the one QUIC uses. Nothing else gets in or out: another
+//! source is dropped, and so is whatever the caller's `reject` names (the trial's own datagrams).
+//! A transport with no socket attached sends nothing and receives nothing; the socket is attached
+//! later through the [`HitHandle`] and is released when the endpoint closes.
+
+use std::{
+    fmt, io,
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    sync::{Arc, Mutex, MutexGuard},
+    task::{Context, Poll, Waker},
+};
+
+use iroh::endpoint::transports::{
+    CustomEndpoint, CustomSender, CustomTransport, RecvInfo, Transmit,
+};
+use iroh_base::CustomAddr;
+use n0_watcher::Watchable;
+use tokio::{io::ReadBuf, net::UdpSocket};
+
+/// Transport id of [`HitTransport`] in a [`CustomAddr`] (the signaling bridge has `...0001`).
+pub const HIT_TRANSPORT_ID: u64 = 0x5348_4141_5200_0002;
+/// Bytes of the address data: an IPv4 address and a big-endian port.
+const ADDR_LEN: usize = 6;
+/// Datagrams one `poll_recv` call may read before it yields.
+const READ_BUDGET: usize = 64;
+
+/// Whether a received datagram must never reach QUIC (the caller names its own control traffic).
+pub type Reject = fn(&[u8]) -> bool;
+
+/// The custom address of a hit peer's endpoint.
+pub fn hit_custom_addr(endpoint: SocketAddrV4) -> CustomAddr {
+    let mut bytes = [0_u8; ADDR_LEN];
+    bytes[..4].copy_from_slice(&endpoint.ip().octets());
+    bytes[4..].copy_from_slice(&endpoint.port().to_be_bytes());
+    CustomAddr::from_parts(HIT_TRANSPORT_ID, &bytes)
+}
+
+/// The endpoint a hit custom address names; `None` for any other transport or a wrong length.
+pub fn hit_endpoint(addr: &CustomAddr) -> Option<SocketAddrV4> {
+    let data = addr.data();
+    if addr.id() != HIT_TRANSPORT_ID || data.len() != ADDR_LEN {
+        return None;
+    }
+    Some(SocketAddrV4::new(
+        Ipv4Addr::new(data[0], data[1], data[2], data[3]),
+        u16::from_be_bytes([data[4], data[5]]),
+    ))
+}
+
+struct Attached {
+    socket: Arc<UdpSocket>,
+    peer: SocketAddrV4,
+    local: CustomAddr,
+    reject: Reject,
+}
+
+#[derive(Default)]
+struct State {
+    attached: Option<Attached>,
+    waker: Option<Waker>,
+    closed: bool,
+}
+
+struct Shared {
+    state: Mutex<State>,
+    local: Watchable<Vec<CustomAddr>>,
+}
+
+impl Shared {
+    /// The state lock is never held across a poll of a socket or an await.
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// A single-bind factory of a transport with no socket until [`HitHandle::attach`] gives it one.
+pub struct HitTransport {
+    shared: Arc<Shared>,
+    bound: Mutex<bool>,
+}
+
+/// The cloneable handle that attaches and detaches the hit socket.
+#[derive(Clone)]
+pub struct HitHandle {
+    shared: Arc<Shared>,
+}
+
+impl fmt::Debug for HitTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("HitTransport(..)")
+    }
+}
+
+impl HitTransport {
+    /// A transport with nothing attached and the handle that attaches to it.
+    pub fn new() -> (Arc<Self>, HitHandle) {
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State::default()),
+            local: Watchable::new(Vec::new()),
+        });
+        let handle = HitHandle {
+            shared: shared.clone(),
+        };
+        let transport = Arc::new(Self {
+            shared,
+            bound: Mutex::new(false),
+        });
+        (transport, handle)
+    }
+}
+
+impl HitHandle {
+    /// Attaches the hit socket: from now on the QUIC packets for `peer` leave through it, and the
+    /// datagrams that arrive on it from `peer`, except those `reject` names, go to QUIC. Replaces a
+    /// socket attached before. `InvalidInput` for a socket that is not IPv4, `BrokenPipe` once the
+    /// endpoint has closed.
+    pub fn attach(&self, socket: UdpSocket, peer: SocketAddrV4, reject: Reject) -> io::Result<()> {
+        let SocketAddr::V4(local) = socket.local_addr()? else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        let local = hit_custom_addr(local);
+        let waker = {
+            let mut state = self.shared.state();
+            if state.closed {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            state.attached = Some(Attached {
+                socket: Arc::new(socket),
+                peer,
+                local: local.clone(),
+                reject,
+            });
+            state.waker.take()
+        };
+        let _ = self.shared.local.set(vec![local]);
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        Ok(())
+    }
+
+    /// Releases the attached socket, if any.
+    pub fn detach(&self) {
+        let waker = {
+            let mut state = self.shared.state();
+            state.attached = None;
+            state.waker.take()
+        };
+        let _ = self.shared.local.set(Vec::new());
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    /// Whether a socket is attached now.
+    pub fn is_attached(&self) -> bool {
+        self.shared.state().attached.is_some()
+    }
+}
+
+impl CustomTransport for HitTransport {
+    fn bind(&self) -> io::Result<Box<dyn CustomEndpoint>> {
+        let mut bound = self
+            .bound
+            .lock()
+            .map_err(|_| io::Error::other("hit transport state unavailable"))?;
+        if *bound {
+            return Err(io::ErrorKind::AddrInUse.into());
+        }
+        *bound = true;
+        Ok(Box::new(Bound {
+            shared: self.shared.clone(),
+        }))
+    }
+}
+
+struct Bound {
+    shared: Arc<Shared>,
+}
+
+impl fmt::Debug for Bound {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("HitEndpoint(..)")
+    }
+}
+
+impl Drop for Bound {
+    /// Closing the endpoint releases the socket and refuses a later attach.
+    fn drop(&mut self) {
+        let mut state = self.shared.state();
+        state.closed = true;
+        state.attached = None;
+        state.waker = None;
+    }
+}
+
+impl CustomEndpoint for Bound {
+    fn watch_local_addrs(&self) -> n0_watcher::Direct<Vec<CustomAddr>> {
+        self.shared.local.watch()
+    }
+
+    fn create_sender(&self) -> Arc<dyn CustomSender> {
+        Arc::new(Sender(self.shared.clone()))
+    }
+
+    fn poll_recv(
+        &mut self,
+        cx: &mut Context<'_>,
+        bufs: &mut [io::IoSliceMut<'_>],
+        metas: &mut [noq_udp::RecvMeta],
+        infos: &mut [RecvInfo],
+    ) -> Poll<io::Result<usize>> {
+        if bufs.is_empty()
+            || bufs.len() != metas.len()
+            || bufs.len() != infos.len()
+            || bufs.len() > noq_udp::BATCH_SIZE
+        {
+            return Poll::Ready(Err(io::ErrorKind::InvalidInput.into()));
+        }
+        let (socket, peer, local, reject) = {
+            let mut state = self.shared.state();
+            // Whatever happens below, a later attach or detach wakes this task.
+            state.waker = Some(cx.waker().clone());
+            match &state.attached {
+                Some(attached) => (
+                    attached.socket.clone(),
+                    attached.peer,
+                    attached.local.clone(),
+                    attached.reject,
+                ),
+                None => return Poll::Pending,
+            }
+        };
+        let mut count = 0;
+        // Whether the socket itself said "nothing more", which is what registers the wakeup.
+        let mut drained = false;
+        for _ in 0..READ_BUDGET {
+            if count == bufs.len() {
+                break;
+            }
+            let mut read = ReadBuf::new(&mut bufs[count]);
+            let from = match socket.poll_recv_from(cx, &mut read) {
+                Poll::Pending => {
+                    drained = true;
+                    break;
+                }
+                // An ICMP error for an earlier datagram of ours is no news for QUIC.
+                Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::ConnectionReset => {
+                    continue;
+                }
+                Poll::Ready(Err(error)) if count == 0 => return Poll::Ready(Err(error)),
+                Poll::Ready(Err(_)) => break,
+                Poll::Ready(Ok(from)) => from,
+            };
+            let length = read.filled().len();
+            if from != SocketAddr::V4(peer) || reject(&bufs[count][..length]) {
+                continue;
+            }
+            metas[count] = noq_udp::RecvMeta::default();
+            metas[count].len = length;
+            metas[count].stride = length;
+            infos[count] = RecvInfo::new(hit_custom_addr(peer), Some(local.clone()));
+            count += 1;
+        }
+        if count != 0 {
+            return Poll::Ready(Ok(count));
+        }
+        if !drained {
+            // The budget went to datagrams that did not count and the socket may hold more, so no
+            // wakeup is registered: come back at once instead of waiting for one that never comes.
+            cx.waker().wake_by_ref();
+        }
+        Poll::Pending
+    }
+}
+
+struct Sender(Arc<Shared>);
+
+impl fmt::Debug for Sender {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("HitSender(..)")
+    }
+}
+
+impl CustomSender for Sender {
+    fn is_valid_send_addr(&self, addr: &CustomAddr) -> bool {
+        let state = self.0.state();
+        match (&state.attached, hit_endpoint(addr)) {
+            (Some(attached), Some(endpoint)) => attached.peer == endpoint,
+            _ => false,
+        }
+    }
+
+    fn poll_send(
+        &self,
+        cx: &mut Context<'_>,
+        dst: &CustomAddr,
+        _src: Option<&CustomAddr>,
+        transmit: &Transmit<'_>,
+    ) -> Poll<io::Result<()>> {
+        if transmit
+            .segment_size
+            .is_some_and(|size| size != transmit.contents.len())
+        {
+            return Poll::Ready(Err(io::ErrorKind::InvalidInput.into()));
+        }
+        let (socket, peer) = {
+            let state = self.0.state();
+            match &state.attached {
+                Some(attached) => (attached.socket.clone(), attached.peer),
+                None => return Poll::Ready(Err(io::ErrorKind::NotConnected.into())),
+            }
+        };
+        if hit_endpoint(dst) != Some(peer) {
+            return Poll::Ready(Err(io::ErrorKind::InvalidInput.into()));
+        }
+        socket
+            .poll_send_to(cx, transmit.contents, SocketAddr::V4(peer))
+            .map(|sent| sent.map(|_| ()))
+    }
+}
