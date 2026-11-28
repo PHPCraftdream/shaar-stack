@@ -42,14 +42,16 @@ fn bind_attempts(identity: &Identity, address: SocketAddr) -> Vec<SocketAddr> {
 }
 
 #[cfg(test)]
-#[path = "tests.rs"]
+#[path = "tests/base.rs"]
 mod tests;
 
 #[cfg(test)]
+#[path = "tests/native_path.rs"]
 mod native_path_tests;
 #[cfg(test)]
 pub(crate) mod negotiation_frames;
 #[cfg(test)]
+#[path = "tests/negotiation.rs"]
 mod negotiation_tests;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
