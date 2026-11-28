@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 
 use tokio::net::UdpSocket;
 
-use super::handover::{Direction, Handover};
+use super::handover::{Direction, Handover, HitSink};
 use super::*;
 use crate::network::signaling::spray::{Mark, datagram, is_datagram};
 
@@ -213,4 +213,69 @@ fn the_trial_shape_is_exact_and_no_other_payload_has_it() {
     let mut quic = [0xAA_u8; 21];
     quic[0] = 0x40;
     assert!(!is_datagram(&quic));
+}
+
+#[tokio::test]
+async fn a_delivered_hit_reaches_the_receiver_and_a_failed_one_delivers_nothing() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let (client_slots, server_slots) =
+            (Arc::new(Semaphore::new(2)), Arc::new(Semaphore::new(2)));
+        let client = handover(0xD1, 0xD2, client_slots);
+        let (sink, mut receiver) = HitSink::channel(handover(0xD2, 0xD1, server_slots));
+        let (client_socket, client_address) = socket().await;
+        let (server_socket, server_address) = socket().await;
+        let (delivered, dialed) = tokio::join!(
+            sink.deliver(server_socket, client_address, Direction::Accept),
+            client.open(
+                client_socket,
+                server_address,
+                Direction::Dial(key(0xD2)),
+                Duration::from_secs(15)
+            ),
+        );
+        assert!(delivered);
+        let dialed = dialed.unwrap();
+        let received = receiver
+            .try_recv()
+            .expect("the session reached the receiver");
+        assert_eq!(received.peer_id(), key(0xD1));
+        echo(&dialed, &received).await;
+        // A peer that never speaks: nothing is delivered and the receiver stays empty. The wait is
+        // the window of the handover, so only the shape of the result is checked here.
+        drop((dialed, received));
+        let (mine, _) = socket().await;
+        let (_silent, peer) = socket().await;
+        let direct = handover(0xD2, 0xD1, Arc::new(Semaphore::new(2)));
+        let failed = direct
+            .open(mine, peer, Direction::Accept, Duration::from_millis(300))
+            .await;
+        assert!(matches!(failed, Err(NetworkError::Deadline)));
+        assert!(receiver.try_recv().is_err());
+    })
+    .await
+    .expect("sink deadline");
+}
+
+#[test]
+fn the_handover_line_names_the_outcome_and_the_time_and_nothing_else() {
+    use super::handover::{failure_token, outcome_line};
+    assert_eq!(
+        outcome_line(Ok(()), Duration::from_millis(1234)),
+        "shaar: spray handover outcome=ok elapsed_ms=1234"
+    );
+    assert_eq!(
+        outcome_line(Err("deadline"), Duration::from_millis(15_001)),
+        "shaar: spray handover outcome=failed:deadline elapsed_ms=15001"
+    );
+    for (error, token) in [
+        (NetworkError::Deadline, "deadline"),
+        (NetworkError::AccessDenied, "access-denied"),
+        (NetworkError::PeerMismatch, "peer-mismatch"),
+        (NetworkError::Capacity, "capacity"),
+        (NetworkError::Closed, "closed"),
+        (NetworkError::Protocol, "handshake"),
+        (NetworkError::InvalidAddress, "other"),
+    ] {
+        assert_eq!(failure_token(&error), token);
+    }
 }

@@ -14,9 +14,11 @@ use iroh_base::PublicKey;
 use tokio::sync::mpsc;
 
 use super::spray::{Ground, Real, Spray};
+use crate::identity::Identity;
 use crate::network::signaling::punch::{
     self, Kind, OfferBatch, PunchChannel, PunchLink, PunchMessage, SendError,
 };
+use crate::network::{Handover, HitSink, Limits};
 use crate::startup::role::server::ServerParts;
 
 /// Bounded batch backlog; a full channel skips the batch, never queues
@@ -63,12 +65,35 @@ pub(super) fn candidate_provider(
     }
 }
 
+/// Starts the responder of the composition (Yggdrasil without a pinned relay, the carrier with one)
+/// together with the channel on which the sessions of birthday-trial hits reach the accept loop
+/// (leaf BDAY-2c-2). The pool of those sessions is its own, as the pool of any endpoint that does
+/// not share one. Without a responder the sink is dropped and the loop disables its hit arm.
+pub(in crate::startup::role) fn spawn_responders(
+    parts: &mut ServerParts,
+    identity: &Identity,
+    allowlist: &crate::network::Allowlist,
+    limits: Limits,
+) {
+    let keys: Vec<PublicKey> = allowlist.keys().collect();
+    let pool = std::sync::Arc::new(tokio::sync::Semaphore::new(limits.sessions));
+    let (sink, hits) = HitSink::channel(Handover::new(identity, &keys, limits, pool));
+    parts.hits = Some(hits);
+    parts.hits_down = false;
+    if parts.relay_addr.is_none() {
+        spawn_responder(parts, allowlist, Some(sink));
+    } else {
+        super::carrier_punch::spawn_carrier_responder(parts, allowlist, Some(sink));
+    }
+}
+
 /// Spawns the punch responder when the composition is relay-less but
 /// retained a Yggdrasil bridge; otherwise a no-op (server behavior with
 /// relay fields present is byte-identical to before leaf L4).
-pub(in crate::startup::role) fn spawn_responder(
+fn spawn_responder(
     parts: &mut ServerParts,
     allowlist: &crate::network::Allowlist,
+    sink: Option<HitSink>,
 ) {
     // No bridge: nothing to answer offers over.
     let Some(bridge) = parts.resources.ygg_bridge() else {
@@ -107,7 +132,7 @@ pub(in crate::startup::role) fn spawn_responder(
         if failed > 0 {
             eprintln!("shaar: punch registration unavailable");
         }
-        drive_links(channels, provider, probes).await;
+        drive_links(channels, provider, probes, sink).await;
     });
     parts.punch_task = Some(task);
 }
@@ -119,6 +144,7 @@ pub(super) async fn drive_links<L, P>(
     channels: Vec<([u8; 32], L)>,
     provider: P,
     probes: crate::network::ProbeHandle,
+    sink: Option<HitSink>,
 ) where
     L: PunchLink + Send + 'static,
     P: Fn() -> Vec<SocketAddr> + Clone + Send + 'static,
@@ -149,7 +175,7 @@ pub(super) async fn drive_links<L, P>(
                 provider,
                 batches.clone(),
                 channel,
-                Some(Spray::new(Real)),
+                Some(Spray::new(Real { sink: sink.clone() })),
             )) as Pin<Box<dyn std::future::Future<Output = ()> + Send>>
         })
         .collect();

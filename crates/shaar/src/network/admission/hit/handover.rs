@@ -85,3 +85,85 @@ impl Handover {
         }
     }
 }
+
+/// Longest wait for the handshake of a handover, on either side, counted from the hit.
+pub(crate) const HANDOVER_WINDOW: Duration = Duration::from_secs(15);
+/// Longest wait to give a finished session to whoever collects it (the role loop or the dial); a
+/// session that nobody collects in time is closed, not kept.
+const DELIVERY_WINDOW: Duration = Duration::from_secs(5);
+
+/// The handover of a role together with the one-slot channel on which the sessions of its hits
+/// reach the role (the accept loop of the Server, the next dial of the Client).
+#[derive(Clone)]
+pub(crate) struct HitSink {
+    handover: Arc<Handover>,
+    sessions: tokio::sync::mpsc::Sender<Session>,
+}
+
+impl HitSink {
+    /// The sink and the receiver that the role reads the sessions of its hits from.
+    pub(crate) fn channel(handover: Handover) -> (Self, tokio::sync::mpsc::Receiver<Session>) {
+        let (sessions, receiver) = tokio::sync::mpsc::channel(1);
+        (
+            Self {
+                handover: Arc::new(handover),
+                sessions,
+            },
+            receiver,
+        )
+    }
+
+    /// Turns one hit into a session, gives it to the receiver and prints one operator line.
+    /// `true` when the session was delivered.
+    /// cancel-safe: NO — cancellation drops a bound endpoint without a drain.
+    pub(crate) async fn deliver(
+        &self,
+        socket: UdpSocket,
+        peer: SocketAddrV4,
+        direction: Direction,
+    ) -> bool {
+        let started = tokio::time::Instant::now();
+        let outcome = match self
+            .handover
+            .open(socket, peer, direction, HANDOVER_WINDOW)
+            .await
+        {
+            Ok(session) => match self.sessions.send_timeout(session, DELIVERY_WINDOW).await {
+                Ok(()) => Ok(()),
+                Err(_) => Err("undelivered"),
+            },
+            Err(error) => Err(failure_token(&error)),
+        };
+        eprintln!("{}", outcome_line(outcome, started.elapsed()));
+        outcome.is_ok()
+    }
+}
+
+/// The word that names why a handover failed: a fixed token, never an address or a key.
+pub(super) fn failure_token(error: &NetworkError) -> &'static str {
+    match error {
+        NetworkError::Deadline => "deadline",
+        NetworkError::AccessDenied => "access-denied",
+        NetworkError::PeerMismatch => "peer-mismatch",
+        NetworkError::Capacity => "capacity",
+        NetworkError::Closed => "closed",
+        NetworkError::Connect(_) | NetworkError::Handshake(_) | NetworkError::Protocol => {
+            "handshake"
+        }
+        _ => "other",
+    }
+}
+
+/// The operator line of one handover: the outcome and the time, nothing else.
+pub(super) fn outcome_line(outcome: Result<(), &'static str>, elapsed: Duration) -> String {
+    match outcome {
+        Ok(()) => format!(
+            "shaar: spray handover outcome=ok elapsed_ms={}",
+            elapsed.as_millis()
+        ),
+        Err(token) => format!(
+            "shaar: spray handover outcome=failed:{token} elapsed_ms={}",
+            elapsed.as_millis()
+        ),
+    }
+}
