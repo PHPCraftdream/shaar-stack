@@ -64,26 +64,7 @@ impl YggEndpoint {
         let (carrier, pump) = YggCarrier::attach(bridge, local_key, &peers, HANDSHAKE_TIMEOUT)
             .await
             .map_err(NetworkError::SignalingOperation)?;
-        let transport = QuicTransportConfig::builder()
-            .application_data_filter(|path| custom_mapped(path.remote()))
-            .max_concurrent_bidi_streams(VarInt::from_u32(u32::from(STREAM_TRANSPORT_LIMIT)))
-            .max_concurrent_uni_streams(VarInt::from_u32(0))
-            .stream_receive_window(VarInt::from_u32(256 * 1024))
-            .receive_window(VarInt::from_u32(1024 * 1024))
-            .send_window(1024 * 1024)
-            .datagram_receive_buffer_size(None)
-            .datagram_send_buffer_size(0)
-            .build();
-        let builder = iroh::Endpoint::builder(presets::Minimal)
-            .secret_key(identity.transport_key())
-            .alpns(vec![ALPN.to_vec()])
-            .clear_ip_transports()
-            .portmapper_config(PortmapperConfig::Disabled)
-            .net_report_config(NetReportConfig::minimal())
-            .incoming_limits(limits.sessions, 16 * 1024, 512 * 1024)
-            .connection_limit(limits.sessions * 2)
-            .transport_config(transport)
-            .add_custom_transport(carrier.clone());
+        let builder = custom_only_builder(identity, limits).add_custom_transport(carrier.clone());
         let inner = builder
             .bind()
             .await
@@ -196,6 +177,31 @@ impl YggEndpoint {
         self.inner.close().await;
         pump.close().await.map_err(NetworkError::SignalingOperation)
     }
+}
+
+/// The builder of every custom-only endpoint (the Yggdrasil one and the hit one): no IP transport,
+/// no port mapping, application data only on custom paths, and the stream and admission limits of
+/// the product. The caller adds its one custom transport.
+pub(super) fn custom_only_builder(identity: &Identity, limits: Limits) -> iroh::endpoint::Builder {
+    let transport = QuicTransportConfig::builder()
+        .application_data_filter(|path| custom_mapped(path.remote()))
+        .max_concurrent_bidi_streams(VarInt::from_u32(u32::from(STREAM_TRANSPORT_LIMIT)))
+        .max_concurrent_uni_streams(VarInt::from_u32(0))
+        .stream_receive_window(VarInt::from_u32(256 * 1024))
+        .receive_window(VarInt::from_u32(1024 * 1024))
+        .send_window(1024 * 1024)
+        .datagram_receive_buffer_size(None)
+        .datagram_send_buffer_size(0)
+        .build();
+    iroh::Endpoint::builder(presets::Minimal)
+        .secret_key(identity.transport_key())
+        .alpns(vec![ALPN.to_vec()])
+        .clear_ip_transports()
+        .portmapper_config(PortmapperConfig::Disabled)
+        .net_report_config(NetReportConfig::minimal())
+        .incoming_limits(limits.sessions, 16 * 1024, 512 * 1024)
+        .connection_limit(limits.sessions * 2)
+        .transport_config(transport)
 }
 
 fn custom_mapped(address: std::net::SocketAddr) -> bool {

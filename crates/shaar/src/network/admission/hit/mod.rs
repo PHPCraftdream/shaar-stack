@@ -1,0 +1,185 @@
+//! The hit endpoint (leaf BDAY-2b): a private custom-only iroh endpoint whose one transport is the
+//! hit transport, so that QUIC runs over the UDP socket a birthday-trial hit gave a NAT mapping.
+//!
+//! It has the shape of the Yggdrasil endpoint: the allowlist, the admission slots shared with the
+//! main endpoints, the checks of the peer key and of the source address, a `Session` out. It is
+//! bound when a hit arrives and closed with its session, so no transport sits idle at any start.
+//! Its one custom path is the hit peer's, which is why the common application-data filter (custom
+//! paths only) cannot confuse it with the signaling path of the main endpoint.
+
+use std::{io, net::SocketAddrV4, sync::Arc, time::Duration};
+
+use iroh::{
+    EndpointAddr, TransportAddr,
+    endpoint::{IncomingAddr, VarInt},
+};
+use iroh_base::PublicKey;
+use shaar_p2p::{HitHandle, HitTransport, Reject, hit_custom_addr, hit_endpoint};
+use tokio::{
+    net::UdpSocket,
+    sync::{OwnedSemaphorePermit, Semaphore},
+};
+
+use super::ygg::custom_only_builder;
+use crate::identity::Identity;
+use crate::network::{ALPN, Allowlist, Limits, NetworkError, Session, session::ACCESS_DENIED};
+
+#[cfg(test)]
+mod tests;
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// One endpoint serves one hit peer; a new hit is a new endpoint.
+pub(crate) struct HitEndpoint {
+    inner: iroh::Endpoint,
+    handle: HitHandle,
+    peer: Option<SocketAddrV4>,
+    allowlist: Allowlist,
+    slots: Arc<Semaphore>,
+}
+
+impl HitEndpoint {
+    /// Binds with no socket attached: nothing is sent or received until [`Self::attach`].
+    /// `slots` is the admission pool shared with the main endpoints; it is never closed here.
+    /// cancel-safe: NO — cancellation does not prove bind completion.
+    pub(crate) async fn bind(
+        identity: &Identity,
+        allowlist: Allowlist,
+        limits: Limits,
+        slots: Arc<Semaphore>,
+    ) -> Result<Self, NetworkError> {
+        let (transport, handle) = HitTransport::new();
+        let inner = custom_only_builder(identity, limits)
+            .add_custom_transport(transport)
+            .bind()
+            .await
+            .map_err(|error| NetworkError::Bind(Box::new(error)))?;
+        if !inner.bound_sockets().is_empty() {
+            inner.close().await;
+            return Err(NetworkError::InvalidAddress);
+        }
+        Ok(Self {
+            inner,
+            handle,
+            peer: None,
+            allowlist,
+            slots,
+        })
+    }
+
+    pub(crate) fn id(&self) -> PublicKey {
+        self.inner.id()
+    }
+
+    /// Hands the hit socket and the hit peer's endpoint to the endpoint, once: from now on the
+    /// QUIC packets for `peer` leave through `socket`, and what arrives on it from `peer`, except
+    /// what `reject` names (the trial's own datagrams), goes to QUIC.
+    pub(crate) fn attach(
+        &mut self,
+        socket: UdpSocket,
+        peer: SocketAddrV4,
+        reject: Reject,
+    ) -> Result<(), NetworkError> {
+        if self.peer.is_some() {
+            return Err(NetworkError::InvalidAddress);
+        }
+        self.handle
+            .attach(socket, peer, reject)
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::InvalidInput => NetworkError::InvalidAddress,
+                io::ErrorKind::BrokenPipe => NetworkError::Closed,
+                _ => NetworkError::NativePath(error),
+            })?;
+        self.peer = Some(peer);
+        Ok(())
+    }
+
+    fn admit(&self) -> Result<OwnedSemaphorePermit, NetworkError> {
+        if self.inner.is_closed() {
+            return Err(NetworkError::Closed);
+        }
+        self.slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| NetworkError::Capacity)
+    }
+
+    /// Dials the hit peer, which must hold `peer` as its key.
+    /// cancel-safe: NO — a connection attempt may be completed remotely after cancellation.
+    pub(crate) async fn connect(&self, peer: PublicKey) -> Result<Session, NetworkError> {
+        if !self.allowlist.contains(&peer) {
+            return Err(NetworkError::AccessDenied);
+        }
+        let endpoint = self.peer.ok_or(NetworkError::InvalidAddress)?;
+        let admission = self.admit()?;
+        let remote =
+            EndpointAddr::from_parts(peer, [TransportAddr::Custom(hit_custom_addr(endpoint))]);
+        let handshake = async {
+            let connection = self
+                .inner
+                .connect(remote, ALPN)
+                .await
+                .map_err(NetworkError::from_connect)?;
+            if connection.remote_id() != peer {
+                connection.close(VarInt::from_u32(2), b"");
+                return Err(NetworkError::PeerMismatch);
+            }
+            Self::session(connection, admission)
+        };
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake)
+            .await
+            .map_err(|_| NetworkError::Deadline)?
+    }
+
+    /// Accepts the next handshake that arrives from the hit peer.
+    /// cancel-safe: NO — a received Initial may be consumed before cancellation; it is not replayed.
+    pub(crate) async fn accept(&self) -> Result<Session, NetworkError> {
+        let incoming = self.inner.accept().await.ok_or(NetworkError::Closed)?;
+        if !self.is_peer(&incoming.remote_addr()) {
+            incoming.refuse();
+            return Err(NetworkError::PeerMismatch);
+        }
+        let admission = match self.admit() {
+            Ok(admission) => admission,
+            Err(error) => {
+                incoming.refuse();
+                return Err(error);
+            }
+        };
+        let connection = tokio::time::timeout(HANDSHAKE_TIMEOUT, incoming)
+            .await
+            .map_err(|_| NetworkError::Deadline)?
+            .map_err(|error| NetworkError::Handshake(Box::new(error)))?;
+        if !self.allowlist.contains(&connection.remote_id()) {
+            connection.close(VarInt::from_u32(ACCESS_DENIED), b"");
+            return Err(NetworkError::AccessDenied);
+        }
+        Self::session(connection, admission)
+    }
+
+    /// Whether a source is the attached hit peer and nothing else.
+    fn is_peer(&self, source: &IncomingAddr) -> bool {
+        match (source, self.peer) {
+            (IncomingAddr::Custom(address), Some(peer)) => hit_endpoint(address) == Some(peer),
+            _ => false,
+        }
+    }
+
+    /// The session of this endpoint counts its custom path as the direct path.
+    fn session(
+        connection: iroh::endpoint::Connection,
+        admission: OwnedSemaphorePermit,
+    ) -> Result<Session, NetworkError> {
+        let mut session = super::Endpoint::session(connection, admission)?;
+        session.direct_custom = true;
+        Ok(session)
+    }
+
+    /// Releases the hit socket and closes the endpoint after the drain of its connections. The
+    /// shared admission pool stays open: it belongs to the main endpoints.
+    /// cancel-safe: NO — cancellation drops the owner but does not finish the async drain.
+    pub(crate) async fn close(self) {
+        self.handle.detach();
+        self.inner.close().await;
+    }
+}
