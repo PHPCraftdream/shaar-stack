@@ -1,0 +1,216 @@
+//! Contract of the handover step (leaf BDAY-2c-1): two devices that hit each other get sessions
+//! that carry a stream both ways although the trial's own datagrams keep arriving, the sessions
+//! own their endpoints and sockets, the pool is the role's, an idle session stays alive, and a
+//! handshake that never comes ends with the socket released. Real iroh endpoints and loopback UDP
+//! sockets, no model.
+
+use std::net::SocketAddr;
+
+use tokio::net::UdpSocket;
+
+use super::handover::{Direction, Handover};
+use super::*;
+use crate::network::signaling::spray::{Mark, datagram, is_datagram};
+
+const TOKEN: [u8; 16] = [7; 16];
+
+fn identity(seed: u8) -> Identity {
+    Identity::from_seed([seed; 32])
+}
+
+fn key(seed: u8) -> PublicKey {
+    identity(seed).transport_key().public()
+}
+
+fn handover(seed: u8, allowed: u8, slots: Arc<Semaphore>) -> Handover {
+    Handover::new(
+        &identity(seed),
+        &[key(allowed)],
+        Limits::new(2).unwrap(),
+        slots,
+    )
+}
+
+async fn socket() -> (UdpSocket, SocketAddrV4) {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let SocketAddr::V4(address) = socket.local_addr().unwrap() else {
+        unreachable!("bound to an IPv4 address");
+    };
+    (socket, address)
+}
+
+/// A socket for the handover and a clone of the same OS socket that only sends, so that the
+/// trial's datagrams can keep arriving from the address the peer knows.
+fn with_injector(socket: UdpSocket) -> (UdpSocket, std::net::UdpSocket) {
+    let plain = socket.into_std().unwrap();
+    let injector = plain.try_clone().unwrap();
+    (UdpSocket::from_std(plain).unwrap(), injector)
+}
+
+/// One request and its echo over one bidirectional stream, from `a` to `b`.
+async fn echo(a: &Session, b: &Session) {
+    let payload: Vec<u8> = (0..8 * 1024)
+        .map(|i| u8::try_from(i % 251).unwrap())
+        .collect();
+    let asking = async {
+        let (mut send, mut receive) = a.connection.open_bi().await.unwrap();
+        send.write_all(&payload).await.unwrap();
+        send.finish().unwrap();
+        receive.read_to_end(16 * 1024).await.unwrap()
+    };
+    let answering = async {
+        let (mut send, mut receive) = b.connection.accept_bi().await.unwrap();
+        let got = receive.read_to_end(16 * 1024).await.unwrap();
+        send.write_all(&got).await.unwrap();
+        send.finish().unwrap();
+        got
+    };
+    let (echoed, got) = tokio::join!(asking, answering);
+    assert_eq!(got, payload);
+    assert_eq!(echoed, payload);
+}
+
+struct Opened {
+    client: Session,
+    server: Session,
+    client_slots: Arc<Semaphore>,
+    client_address: SocketAddrV4,
+}
+
+/// The two ends of a hit: the dial side with `key(0xD2)` as its peer, the accept side with
+/// `key(0xD1)` allowed, while each side's injector sends datagrams of the trial to the other.
+async fn open_pair() -> Opened {
+    let (client_slots, server_slots) = (Arc::new(Semaphore::new(2)), Arc::new(Semaphore::new(2)));
+    let client = handover(0xD1, 0xD2, client_slots.clone());
+    let server = handover(0xD2, 0xD1, server_slots);
+    let (client_socket, client_address) = socket().await;
+    let (server_socket, server_address) = socket().await;
+    let (client_socket, client_injector) = with_injector(client_socket);
+    let (server_socket, server_injector) = with_injector(server_socket);
+    let noise = tokio::spawn(async move {
+        for mark in [Mark::Probe, Mark::Ack].into_iter().cycle().take(100) {
+            let bytes = datagram(&TOKEN, mark);
+            let _ = client_injector.send_to(&bytes, server_address);
+            let _ = server_injector.send_to(&bytes, client_address);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    let window = Duration::from_secs(15);
+    let (dialed, accepted) = tokio::join!(
+        client.open(
+            client_socket,
+            server_address,
+            Direction::Dial(key(0xD2)),
+            window
+        ),
+        server.open(server_socket, client_address, Direction::Accept, window),
+    );
+    noise.abort();
+    Opened {
+        client: dialed.unwrap(),
+        server: accepted.unwrap(),
+        client_slots,
+        client_address,
+    }
+}
+
+#[tokio::test]
+async fn two_hits_become_sessions_that_carry_a_stream_while_the_trial_datagrams_keep_coming() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let opened = open_pair().await;
+        assert_eq!(opened.client.peer_id(), key(0xD2));
+        assert_eq!(opened.server.peer_id(), key(0xD1));
+        echo(&opened.client, &opened.server).await;
+        echo(&opened.server, &opened.client).await;
+        // The session holds a slot of the role's pool for as long as it lives, and gives it back.
+        assert_eq!(opened.client_slots.available_permits(), 1);
+        let slots = opened.client_slots.clone();
+        drop(opened);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while slots.available_permits() != 2 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the slot is returned with the session");
+        assert!(!slots.is_closed());
+    })
+    .await
+    .expect("handover deadline");
+}
+
+#[tokio::test]
+async fn dropping_a_session_releases_the_hit_socket() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let opened = open_pair().await;
+        let address = opened.client_address;
+        drop(opened.client);
+        // The endpoint of the session closes in the background, after the close frame went out.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while UdpSocket::bind(address).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("the hit socket was not released with the session");
+        // The peer sees the close.
+        tokio::time::timeout(Duration::from_secs(10), opened.server.native_lost())
+            .await
+            .expect("the peer sees the session end");
+    })
+    .await
+    .expect("release deadline");
+}
+
+#[tokio::test]
+async fn an_idle_hit_session_stays_alive_on_its_keep_alive() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let opened = open_pair().await;
+        // Longer than the idle timeout of the native endpoint (5 s): only the keep-alive holds it.
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        assert!(opened.client.connection.close_reason().is_none());
+        echo(&opened.client, &opened.server).await;
+    })
+    .await
+    .expect("keep-alive deadline");
+}
+
+#[tokio::test]
+async fn an_accept_side_that_hears_no_handshake_ends_with_its_socket_released() {
+    let handover = handover(0xD2, 0xD1, Arc::new(Semaphore::new(2)));
+    let (mine, address) = socket().await;
+    // A socket that nothing reads stands for a peer that never speaks.
+    let (_silent, peer) = socket().await;
+    let started = tokio::time::Instant::now();
+    let result = handover
+        .open(mine, peer, Direction::Accept, Duration::from_millis(400))
+        .await;
+    assert!(matches!(result, Err(NetworkError::Deadline)));
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(
+        UdpSocket::bind(address).await.is_ok(),
+        "the socket was not released after the failed handshake"
+    );
+}
+
+#[test]
+fn the_trial_shape_is_exact_and_no_other_payload_has_it() {
+    for mark in [Mark::Probe, Mark::Ack] {
+        for token in [[0_u8; 16], [0xFF; 16], TOKEN] {
+            assert!(is_datagram(&datagram(&token, mark)));
+        }
+    }
+    let good = datagram(&TOKEN, Mark::Probe);
+    assert!(!is_datagram(&[]));
+    assert!(!is_datagram(&good[..good.len() - 1]));
+    let mut longer = good.to_vec();
+    longer.push(0);
+    assert!(!is_datagram(&longer));
+    let mut other_magic = good;
+    other_magic[0] ^= 1;
+    assert!(!is_datagram(&other_magic));
+    // A short-header QUIC packet of the same length does not have the magic.
+    let mut quic = [0xAA_u8; 21];
+    quic[0] = 0x40;
+    assert!(!is_datagram(&quic));
+}

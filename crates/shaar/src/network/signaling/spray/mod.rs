@@ -113,6 +113,18 @@ pub(crate) fn datagram(token: &Token, mark: Mark) -> [u8; DATAGRAM_LEN] {
     bytes
 }
 
+/// Whether a payload has the exact length and magic of a datagram of the trial, whatever token it
+/// carries: the shape that the hit transport keeps out of QUIC after a hit. A QUIC packet of the
+/// same length that starts with the same four bytes is as unlikely as a collision of the magic, and
+/// would only cost one retransmission.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "BDAY-2c wires the handover that passes it")
+)]
+pub(crate) fn is_datagram(bytes: &[u8]) -> bool {
+    bytes.len() == DATAGRAM_LEN && bytes[..4] == DATAGRAM_MAGIC
+}
+
 /// The mark of a datagram that carries `token`; `None` for anything else (a stray packet is
 /// never a hit).
 pub(crate) fn read_datagram(bytes: &[u8], token: &Token) -> Option<Mark> {

@@ -24,6 +24,9 @@ use super::ygg::custom_only_builder;
 use crate::identity::Identity;
 use crate::network::{ALPN, Allowlist, Limits, NetworkError, Session, session::ACCESS_DENIED};
 
+pub(crate) mod handover;
+#[cfg(test)]
+mod handover_tests;
 #[cfg(test)]
 mod tests;
 
@@ -49,7 +52,7 @@ impl HitEndpoint {
         slots: Arc<Semaphore>,
     ) -> Result<Self, NetworkError> {
         let (transport, handle) = HitTransport::new();
-        let inner = custom_only_builder(identity, limits)
+        let inner = custom_only_builder(identity, limits, true)
             .add_custom_transport(transport)
             .bind()
             .await
@@ -181,5 +184,13 @@ impl HitEndpoint {
     pub(crate) async fn close(self) {
         self.handle.detach();
         self.inner.close().await;
+    }
+
+    /// The close of an endpoint that a session owned, started from the session's drop. A drop
+    /// outside a runtime has nothing to run it on, and the endpoint is dropped instead.
+    pub(in crate::network) fn close_in_background(self) {
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(self.close());
+        }
     }
 }

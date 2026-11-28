@@ -611,6 +611,7 @@ impl Endpoint {
             streams: Semaphore::new(usize::from(STREAM_LIMIT)),
             _admission: admission,
             direct_custom: false,
+            owner: None,
         })
     }
 
