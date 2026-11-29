@@ -62,11 +62,40 @@ struct Attached {
     reject: Reject,
 }
 
+/// Most distinct foreign sources told apart; a larger number reads as this one.
+const MAX_FOREIGN_SOURCES: usize = 4;
+
+/// The first few distinct sources of foreign datagrams, in a fixed array: only their number is read.
+#[derive(Default)]
+struct ForeignSources {
+    seen: [Option<SocketAddr>; MAX_FOREIGN_SOURCES],
+}
+
+impl ForeignSources {
+    fn note(&mut self, from: SocketAddr) {
+        for slot in &mut self.seen {
+            match slot {
+                Some(seen) if *seen == from => return,
+                Some(_) => {}
+                None => {
+                    *slot = Some(from);
+                    return;
+                }
+            }
+        }
+    }
+
+    fn count(&self) -> u8 {
+        self.seen.iter().flatten().fold(0, |count, _| count + 1)
+    }
+}
+
 #[derive(Default)]
 struct State {
     attached: Option<Attached>,
     waker: Option<Waker>,
     closed: bool,
+    foreign_sources: ForeignSources,
 }
 
 struct Shared {
@@ -76,6 +105,7 @@ struct Shared {
     sent: AtomicU64,
     received: AtomicU64,
     dropped: AtomicU64,
+    foreign: AtomicU64,
 }
 
 /// What passed through a hit transport so far, in datagrams.
@@ -87,6 +117,11 @@ pub struct HitCounts {
     pub received: u64,
     /// Datagrams that arrived and were kept from QUIC: another source, or the caller's `reject`.
     pub dropped: u64,
+    /// The dropped datagrams that came from another source than the hit peer and are not the
+    /// caller's own: what QUIC would have been given with the right source.
+    pub foreign: u64,
+    /// Distinct sources of those, counted up to four (four reads as four or more).
+    pub foreign_sources: u8,
 }
 
 impl Shared {
@@ -125,6 +160,7 @@ impl HitTransport {
             sent: AtomicU64::new(0),
             received: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
+            foreign: AtomicU64::new(0),
         });
         let handle = HitHandle {
             shared: shared.clone(),
@@ -191,6 +227,8 @@ impl HitHandle {
             sent: self.shared.sent.load(Ordering::Relaxed),
             received: self.shared.received.load(Ordering::Relaxed),
             dropped: self.shared.dropped.load(Ordering::Relaxed),
+            foreign: self.shared.foreign.load(Ordering::Relaxed),
+            foreign_sources: self.shared.state().foreign_sources.count(),
         }
     }
 }
@@ -290,8 +328,15 @@ impl CustomEndpoint for Bound {
                 Poll::Ready(Ok(from)) => from,
             };
             let length = read.filled().len();
-            if from != SocketAddr::V4(peer) || reject(&bufs[count][..length]) {
+            let from_peer = from == SocketAddr::V4(peer);
+            let callers = reject(&bufs[count][..length]);
+            if !from_peer || callers {
                 self.shared.dropped.fetch_add(1, Ordering::Relaxed);
+                if !from_peer && !callers {
+                    // Rare by construction: only a datagram that was dropped already gets here.
+                    self.shared.foreign.fetch_add(1, Ordering::Relaxed);
+                    self.shared.state().foreign_sources.note(from);
+                }
                 continue;
             }
             metas[count] = noq_udp::RecvMeta::default();

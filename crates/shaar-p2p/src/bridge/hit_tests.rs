@@ -169,13 +169,16 @@ async fn only_the_hit_peer_and_only_what_the_caller_does_not_reject_reaches_quic
     peer.send_to(b"quic packet", mine_addr).await.unwrap();
     let got = receive(&mut bound, Duration::from_secs(5)).await;
     assert_eq!(got, [b"quic packet".to_vec()]);
-    // The two that were kept from QUIC count as dropped, never as received.
+    // The two that were kept from QUIC count as dropped, never as received; only the stranger's
+    // is foreign (the trial's own datagram is the caller's, whoever sent it).
     assert_eq!(
         handle.counts(),
         HitCounts {
             sent: 0,
             received: 1,
-            dropped: 2
+            dropped: 2,
+            foreign: 1,
+            foreign_sources: 1
         }
     );
     assert!(
@@ -191,6 +194,102 @@ async fn only_the_hit_peer_and_only_what_the_caller_does_not_reject_reaches_quic
             .await
             .is_empty()
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_quic_sized_datagram_from_another_source_counts_as_foreign_and_never_as_received() {
+    let (transport, handle) = HitTransport::new();
+    let mut bound = transport.bind().unwrap();
+    let (mine, mine_addr) = socket().await;
+    let (peer, peer_addr) = socket().await;
+    let (stranger, _) = socket().await;
+    handle.attach(mine, peer_addr, trial).unwrap();
+    // The shape of the failure in item 67: the QUIC datagrams come from a source that is not the
+    // hit peer, so QUIC is given none of them.
+    stranger.send_to(&[0xC0; 1200], mine_addr).await.unwrap();
+    stranger.send_to(&[0xC1; 1300], mine_addr).await.unwrap();
+    peer.send_to(b"quic packet", mine_addr).await.unwrap();
+    let got = receive(&mut bound, Duration::from_secs(5)).await;
+    assert_eq!(got, [b"quic packet".to_vec()]);
+    assert_eq!(
+        handle.counts(),
+        HitCounts {
+            sent: 0,
+            received: 1,
+            dropped: 2,
+            foreign: 2,
+            foreign_sources: 1
+        }
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_trials_own_datagram_is_dropped_and_never_foreign_from_any_source() {
+    let (transport, handle) = HitTransport::new();
+    let mut bound = transport.bind().unwrap();
+    let (mine, mine_addr) = socket().await;
+    let (peer, peer_addr) = socket().await;
+    let (stranger, _) = socket().await;
+    handle.attach(mine, peer_addr, trial).unwrap();
+    stranger
+        .send_to(b"spr1 from a stranger", mine_addr)
+        .await
+        .unwrap();
+    peer.send_to(b"spr1 from the peer", mine_addr)
+        .await
+        .unwrap();
+    peer.send_to(b"quic packet", mine_addr).await.unwrap();
+    let got = receive(&mut bound, Duration::from_secs(5)).await;
+    assert_eq!(got, [b"quic packet".to_vec()]);
+    assert_eq!(
+        handle.counts(),
+        HitCounts {
+            sent: 0,
+            received: 1,
+            dropped: 2,
+            foreign: 0,
+            foreign_sources: 0
+        }
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn one_foreign_source_counts_once_and_more_than_four_read_as_four() {
+    let (transport, handle) = HitTransport::new();
+    let mut bound = transport.bind().unwrap();
+    let (mine, mine_addr) = socket().await;
+    let (peer, peer_addr) = socket().await;
+    handle.attach(mine, peer_addr, never).unwrap();
+    let (first, _) = socket().await;
+    first.send_to(b"one", mine_addr).await.unwrap();
+    first.send_to(b"two", mine_addr).await.unwrap();
+    peer.send_to(b"quic packet", mine_addr).await.unwrap();
+    assert_eq!(
+        receive(&mut bound, Duration::from_secs(5)).await,
+        [b"quic packet".to_vec()]
+    );
+    // The same source twice is one source.
+    let counts = handle.counts();
+    assert_eq!((counts.foreign, counts.foreign_sources), (2, 1));
+    // Four more distinct sources make five: the count stops at four, the datagrams keep counting.
+    let mut others = Vec::new();
+    for _ in 0..4 {
+        others.push(socket().await.0);
+    }
+    for other in &others {
+        other.send_to(b"another", mine_addr).await.unwrap();
+    }
+    peer.send_to(b"quic packet", mine_addr).await.unwrap();
+    assert_eq!(
+        receive(&mut bound, Duration::from_secs(5)).await,
+        [b"quic packet".to_vec()]
+    );
+    let counts = handle.counts();
+    assert_eq!(
+        (counts.foreign, counts.foreign_sources, counts.dropped),
+        (6, 4, 6)
+    );
+    assert_eq!(counts.received, 2);
 }
 
 #[tokio::test(flavor = "current_thread")]
