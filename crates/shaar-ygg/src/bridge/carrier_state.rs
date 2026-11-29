@@ -43,6 +43,8 @@ pub(crate) struct Shared {
     state: Mutex<State>,
     pub ready: Semaphore,
     pub closed: watch::Sender<bool>,
+    /// Datagrams the writer dropped on a refused or late send; it only reports, so relaxed is enough.
+    dropped: AtomicU64,
 }
 
 fn error(kind: io::ErrorKind) -> io::Error {
@@ -117,7 +119,20 @@ impl Shared {
             }),
             ready: Semaphore::new(0),
             closed,
+            dropped: AtomicU64::new(0),
         })
+    }
+
+    /// Counts one dropped datagram and returns the number dropped so far, this one included.
+    pub(crate) fn note_dropped(&self) -> u64 {
+        self.dropped
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1)
+    }
+
+    /// The datagrams the writer dropped so far.
+    pub(crate) fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
     }
 
     pub(crate) fn local(&self) -> CustomAddr {

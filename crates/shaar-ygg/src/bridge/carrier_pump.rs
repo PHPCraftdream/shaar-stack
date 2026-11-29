@@ -1,8 +1,12 @@
-use std::{io, sync::Arc, time::Duration};
+use std::{future::Future, io, sync::Arc, time::Duration};
 
 use tokio::task::JoinHandle;
 
-use super::carrier_state::Shared;
+use super::carrier_state::{Outgoing, Shared};
+use crate::bridge::DatagramError;
+
+/// Longest one datagram may take to leave through the core.
+const SEND_BUDGET: Duration = Duration::from_secs(1);
 
 /// Caller-driven owner of the bounded carrier writer task.
 pub struct YggPump {
@@ -39,6 +43,9 @@ impl YggPump {
             let shared = Arc::clone(&self.shared);
             self.task = Some(tokio::spawn(async move {
                 let result = writer(Arc::clone(&shared)).await;
+                if let Err(error) = &result {
+                    eprintln!("{}", ended_line(error, shared.dropped()));
+                }
                 shared.close();
                 result
             }));
@@ -75,16 +82,74 @@ impl Drop for YggPump {
 }
 
 async fn writer(shared: Arc<Shared>) -> io::Result<()> {
+    write_all(&shared, |outgoing| async move {
+        outgoing.sender.send(&outgoing.bytes, SEND_BUDGET).await
+    })
+    .await
+}
+
+/// Sends what the queue yields. A refused or late datagram is lost, which an unreliable carrier
+/// allows and QUIC repairs; only a closed, revoked or misused carrier ends the writer.
+async fn write_all<F, Fut>(shared: &Shared, mut send: F) -> io::Result<()>
+where
+    F: FnMut(Outgoing) -> Fut,
+    Fut: Future<Output = Result<(), DatagramError>>,
+{
     while let Some(outgoing) = shared.next().await? {
-        if let Err(failure) = outgoing
-            .sender
-            .send(&outgoing.bytes, Duration::from_secs(1))
-            .await
-        {
+        let Err(failure) = send(outgoing).await else {
+            continue;
+        };
+        let Some(reason) = drop_reason(&failure) else {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, failure));
+        };
+        let total = shared.note_dropped();
+        if reports(total) {
+            eprintln!("{}", dropped_line(reason, total));
         }
     }
     Ok(())
+}
+
+/// Whether the drop that brought the total to `total` is printed: the 1st, 2nd, 4th, 8th and so
+/// on, so a carrier that drops all the time prints at most 64 lines in the life of a process.
+fn reports(total: u64) -> bool {
+    total.is_power_of_two()
+}
+
+/// The word for a send failure that costs one datagram and not the carrier; `None` ends the writer.
+fn drop_reason(failure: &DatagramError) -> Option<&'static str> {
+    match failure {
+        DatagramError::Busy => Some("busy"),
+        DatagramError::TimedOut => Some("timed-out"),
+        DatagramError::Transport(_) => Some("transport"),
+        _ => None,
+    }
+}
+
+/// The operator line of a dropped datagram, printed at the 1st, 2nd, 4th, 8th drop and so on.
+fn dropped_line(reason: &str, total: u64) -> String {
+    format!("shaar: ygg carrier-send dropped reason={reason} total={total}")
+}
+
+/// The word for why the writer ended with an error; never an address, a key or upstream text.
+fn stop_reason(error: &io::Error) -> &'static str {
+    match error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<DatagramError>())
+    {
+        Some(DatagramError::Closed) => "closed",
+        Some(DatagramError::Revoked) => "revoked",
+        Some(DatagramError::AlreadyRegistered) => "registered",
+        _ => "other",
+    }
+}
+
+/// The operator line of a writer that ended with an error, with the datagrams it dropped before.
+fn ended_line(error: &io::Error, dropped: u64) -> String {
+    format!(
+        "shaar: ygg carrier-pump ended reason={} dropped={dropped}",
+        stop_reason(error)
+    )
 }
 
 #[cfg(test)]
@@ -157,5 +222,138 @@ mod tests {
             io::ErrorKind::BrokenPipe
         );
         bridge.close().await.unwrap();
+    }
+
+    /// A carrier over a real bridge with `count` one-byte datagrams (0, 1, 2, ...) queued.
+    async fn queued(seed: u8, count: u8) -> (crate::YggBridge, Arc<Shared>) {
+        let (transport, _) = start_listener(seed).await;
+        let bridge = crate::YggBridge::new(transport, []);
+        let capability = bridge.open_datagrams([seed; 32], BUDGET).await.unwrap();
+        let shared = Arc::new(Shared::new(vec![([seed; 32], capability.sender())]).unwrap());
+        let address = shared.peer_address(&[seed; 32]).unwrap();
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        for index in 0..count {
+            assert!(matches!(
+                shared.poll_send(&mut cx, &address, &[index]),
+                Poll::Ready(Ok(()))
+            ));
+        }
+        (bridge, shared)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_refused_or_late_datagram_is_dropped_and_the_writer_goes_on() {
+        let (bridge, shared) = queued(0xD8, 5).await;
+        let mut script = std::collections::VecDeque::from([
+            Err(DatagramError::Busy),
+            Err(DatagramError::TimedOut),
+            Err(DatagramError::Transport(crate::YggError::Io(
+                "refused".to_owned(),
+            ))),
+            Ok(()),
+            Ok(()),
+        ]);
+        let mut seen = Vec::new();
+        let closer = Arc::clone(&shared);
+        let result = tokio::time::timeout(
+            BUDGET,
+            write_all(&shared, |outgoing| {
+                seen.push(outgoing.bytes[0]);
+                let last = seen.len() == 5;
+                let closer = Arc::clone(&closer);
+                let next = script
+                    .pop_front()
+                    .expect("one scripted result per datagram");
+                async move {
+                    // The fifth datagram is the last one queued: closing the carrier ends the writer.
+                    if last {
+                        closer.close();
+                    }
+                    next
+                }
+            }),
+        )
+        .await
+        .expect("writer deadline");
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            seen,
+            [0, 1, 2, 3, 4],
+            "every datagram was offered, in order"
+        );
+        assert_eq!(shared.dropped(), 3);
+        bridge.close().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_closed_revoked_or_misused_carrier_ends_the_writer_and_the_count_stays() {
+        for (seed, failure, reason) in [
+            (0xD7, DatagramError::Closed, "closed"),
+            (0xD6, DatagramError::Revoked, "revoked"),
+            (0xD5, DatagramError::AlreadyRegistered, "registered"),
+            (0xD4, DatagramError::Oversize { len: 9, mtu: 8 }, "other"),
+        ] {
+            let (bridge, shared) = queued(seed, 3).await;
+            // One datagram is dropped first, then the terminal failure ends the writer at once.
+            let mut script =
+                std::collections::VecDeque::from([Err(DatagramError::Busy), Err(failure.clone())]);
+            let mut calls = 0;
+            let result = tokio::time::timeout(
+                BUDGET,
+                write_all(&shared, |_| {
+                    calls += 1;
+                    let next = script.pop_front().expect("no datagram after the failure");
+                    async move { next }
+                }),
+            )
+            .await
+            .expect("writer deadline");
+            let error = result.expect_err("a terminal failure ends the writer");
+            assert_eq!(error.kind(), io::ErrorKind::BrokenPipe, "{failure:?}");
+            assert_eq!(
+                calls, 2,
+                "the third datagram is never sent after {failure:?}"
+            );
+            assert_eq!(shared.dropped(), 1, "{failure:?}");
+            assert_eq!(
+                ended_line(&error, shared.dropped()),
+                format!("shaar: ygg carrier-pump ended reason={reason} dropped=1")
+            );
+            bridge.close().await.unwrap();
+        }
+    }
+
+    #[test]
+    fn only_a_refused_or_late_send_costs_a_datagram_and_not_the_carrier() {
+        let yggdrasil = crate::YggError::Io("x".to_owned());
+        for (failure, reason) in [
+            (DatagramError::Busy, Some("busy")),
+            (DatagramError::TimedOut, Some("timed-out")),
+            (DatagramError::Transport(yggdrasil), Some("transport")),
+            (DatagramError::Closed, None),
+            (DatagramError::Revoked, None),
+            (DatagramError::AlreadyRegistered, None),
+            (DatagramError::Oversize { len: 9, mtu: 8 }, None),
+        ] {
+            assert_eq!(drop_reason(&failure), reason, "{failure:?}");
+        }
+    }
+
+    #[test]
+    fn the_drop_line_prints_at_powers_of_two_only_and_has_one_grammar() {
+        let printed: Vec<u64> = (0..=9_u64).filter(|total| reports(*total)).collect();
+        assert_eq!(printed, [1, 2, 4, 8]);
+        assert!(reports(1 << 63) && !reports(u64::MAX));
+        assert_eq!(
+            dropped_line("timed-out", 4),
+            "shaar: ygg carrier-send dropped reason=timed-out total=4"
+        );
+        // An error that carries no datagram failure (a panicked writer, a carrier that vanished)
+        // reads as `other`, never as its text.
+        let other = io::Error::other("secret text");
+        assert_eq!(
+            ended_line(&other, 0),
+            "shaar: ygg carrier-pump ended reason=other dropped=0"
+        );
     }
 }
