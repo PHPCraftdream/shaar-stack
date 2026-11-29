@@ -14,7 +14,7 @@ use super::super::model::{Decision, Event, PathKind};
 use super::super::owner::Dialer;
 #[cfg(test)]
 use super::NativeObservation;
-use super::side::{Done, Outcome, State, finished};
+use super::side::{Done, Evidence, Outcome, State, evidence, finished};
 use super::{Cmd, StandbyError, StandbyOwner};
 
 /// Route identity: kind and generation of the held link of that kind.
@@ -23,6 +23,8 @@ type RouteId = Option<(PathKind, u64)>;
 /// What ended one wait.
 enum Wake<D: Dialer, F: Dialer> {
     Native(Done<D>),
+    /// The idle native dialer holds a link for the next dial (leaf BDAY-6b).
+    Ready,
     Fallback(Done<F>),
     Time,
 }
@@ -136,6 +138,7 @@ where
             attempt,
         } = done;
         self.native.state = State::Idle(dialer);
+        self.ready_seen = false;
         let accepted = self
             .policy
             .accepts_attempt(attempt, self.millis(Instant::now()));
@@ -264,14 +267,22 @@ where
 
             let at = self.wake_at();
             // Evidence is preferred over time when both are ready.
+            let ready_enabled = !self.ready_seen;
             let wake = tokio::select! {
                 biased;
-                done = finished(&mut self.native) => Wake::Native(done),
+                wake = evidence(&mut self.native, ready_enabled) => match wake {
+                    Evidence::Done(done) => Wake::Native(done),
+                    Evidence::Ready => Wake::Ready,
+                },
                 done = finished(&mut self.fallback) => Wake::Fallback(done),
                 () = wait_until(at) => Wake::Time,
             };
             event = match wake {
                 Wake::Native(done) => self.on_native(done),
+                Wake::Ready => {
+                    self.ready_seen = true;
+                    Event::Expedite
+                }
                 Wake::Fallback(done) => self.on_fallback(done, &mut failed_seen),
                 Wake::Time => Event::Tick,
             };

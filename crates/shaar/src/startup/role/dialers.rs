@@ -465,6 +465,13 @@ impl Dialer for NativeDialer {
         }
     }
 
+    /// A session of a birthday-trial hit waits in the mailbox (leaf BDAY-6b): the owner dials at
+    /// once instead of at the end of its backoff, and the dial takes that session first.
+    /// cancel-safe: yes — the session is kept in the dial.
+    async fn ready(&mut self) {
+        self.spray.ready().await;
+    }
+
     /// Observes payload-path loss even while signaling keeps the connection alive.
     /// cancel-safe: yes — each subscription replays the current path snapshot.
     async fn lost(&mut self, link: &Self::Link) {

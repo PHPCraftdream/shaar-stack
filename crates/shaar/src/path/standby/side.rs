@@ -200,3 +200,29 @@ where
         _ => std::future::pending().await,
     }
 }
+
+/// What the native side offers to one wait.
+pub(super) enum Evidence<T: Dialer> {
+    /// The running task ended.
+    Done(Done<T>),
+    /// The idle dialer holds a link for its next dial (leaf BDAY-6b).
+    Ready,
+}
+
+/// Evidence of the native side: the end of its task or, while it is idle and `ready_enabled`, a
+/// link its dialer holds. Pending otherwise. Cancel-safe: the state is untouched until the caller
+/// handles the result, and a ready link stays in the dialer.
+pub(super) async fn evidence<T>(side: &mut Side<T>, ready_enabled: bool) -> Evidence<T>
+where
+    T: Dialer + 'static,
+    T::Link: 'static,
+{
+    match &mut side.state {
+        State::Busy(busy) => Evidence::Done(busy.task.as_mut().await),
+        State::Idle(dialer) if ready_enabled => {
+            dialer.ready().await;
+            Evidence::Ready
+        }
+        _ => std::future::pending().await,
+    }
+}

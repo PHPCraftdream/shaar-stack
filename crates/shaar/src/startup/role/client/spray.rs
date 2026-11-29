@@ -83,6 +83,8 @@ pub(in crate::startup::role) struct SprayDial<G: Ground> {
     ground: G,
     cooldown: Cooldown,
     mailbox: Option<tokio::sync::mpsc::Receiver<Session>>,
+    /// A session that [`Self::ready`] took off the mailbox and the next dial has not taken yet.
+    held: Option<Session>,
     noted: Option<&'static str>,
     silent: u8,
     retry_at: Option<Instant>,
@@ -118,6 +120,7 @@ impl<G: Ground> SprayDial<G> {
             ground,
             cooldown: Cooldown::new(),
             mailbox: None,
+            held: None,
             noted: None,
             silent: 0,
             retry_at: None,
@@ -155,6 +158,9 @@ impl<G: Ground> SprayDial<G> {
     /// The session of a hit that is still open, taken from the mailbox (leaf BDAY-2c-3). A session
     /// that closed while it waited is dropped; at most one is held, and none is a normal answer.
     pub(in crate::startup::role) fn take_session(&mut self) -> Option<Session> {
+        if let Some(session) = self.held.take().filter(Session::is_open) {
+            return Some(session);
+        }
         let mailbox = self.mailbox.as_mut()?;
         while let Ok(session) = mailbox.try_recv() {
             if session.is_open() {
@@ -162,6 +168,28 @@ impl<G: Ground> SprayDial<G> {
             }
         }
         None
+    }
+
+    /// Resolves once a session of a hit waits for the next dial (leaf BDAY-6b); it is kept in the
+    /// dial for [`Self::take_session`]. Never resolves without a mailbox or after it closed.
+    /// cancel-safe: yes — a received session is stored in the same poll, nothing is awaited between.
+    pub(in crate::startup::role) async fn ready(&mut self) {
+        if self.held.as_ref().is_some_and(Session::is_open) {
+            return;
+        }
+        let Some(mailbox) = self.mailbox.as_mut() else {
+            return std::future::pending().await;
+        };
+        loop {
+            match mailbox.recv().await {
+                Some(session) if session.is_open() => {
+                    self.held = Some(session);
+                    return;
+                }
+                Some(_) => {}
+                None => return std::future::pending().await,
+            }
+        }
     }
 
     /// Offers the trial over `link` and starts this side when it is answered. `reason` is why the
