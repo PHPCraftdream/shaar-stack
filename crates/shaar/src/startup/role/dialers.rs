@@ -21,8 +21,8 @@ use tokio::time::{Instant, timeout_at};
 
 use crate::native_discovery::runtime::owner::{ResolvedAddresses, RuntimeError};
 use crate::network::observe::{
-    ResolveObservation, RoutePath, client_direct, client_lookup, client_route, duration_ms,
-    elapsed_ms, emit,
+    ResolveObservation, RoutePath, client_direct, client_lookup, client_native_lost, client_route,
+    duration_ms, elapsed_ms, emit,
 };
 use crate::network::signaling::{RelayOperations, punch};
 use crate::network::{NetworkError, Session, SignaledEndpoint, YggEndpoint};
@@ -566,6 +566,10 @@ impl Dialer for NativeDialer {
     /// cancel-safe: yes — each subscription replays the current path snapshot.
     async fn lost(&mut self, link: &Self::Link) {
         link.native_lost().await;
+        emit(client_native_lost(
+            link.established_age().map(duration_ms),
+            link.loss_token(),
+        ));
         // A still-valid record can name the socket of the lost process.
         self.candidates.clear();
         self.refresh_after_loss = true;
