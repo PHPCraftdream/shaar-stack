@@ -123,8 +123,11 @@ fn counter(pick: &Pick, name: &str) -> Option<u32> {
     u32::try_from(pick.counters[at]?).ok()
 }
 
-/// Fewest votes a finished query must have collected to say anything about the NAT.
-pub(crate) const MIN_VOTES: u32 = 8;
+/// Fewest votes a finished query must have collected to say anything about the NAT. Five: in every
+/// logged window of five to seven votes (26 on the phone, 5 on the computer) the picture was the one
+/// of the larger windows of the same device, and at eight the phone's role was unknown at the first
+/// Offer in 3 of 30 runs (item 61).
+pub(crate) const MIN_VOTES: u32 = 5;
 
 /// The votes of the latest finished query that collected enough of them: how many nodes told this
 /// device its address (`voted`) and under how many different ports (`voted_ports`). A NAT that
@@ -250,7 +253,7 @@ mod tests {
         feeding(votes, || {
             tracing::debug!(
                 target: "n0_mainline::core::iterative_query",
-                voted = ?7_u32, voted_addresses = ?7_usize, voted_ports = ?7_usize, "Done query"
+                voted = ?4_u32, voted_addresses = ?4_usize, voted_ports = ?4_usize, "Done query"
             );
         });
         assert_eq!(
@@ -258,6 +261,21 @@ mod tests {
             Some((30, 1)),
             "a thin query changes nothing"
         );
+        // The least that qualifies is kept: five votes are enough, four are not.
+        feeding(votes, || {
+            tracing::debug!(
+                target: "n0_mainline::core::iterative_query",
+                voted = ?5_u32, voted_addresses = ?1_usize, voted_ports = ?1_usize, "Done query"
+            );
+        });
+        assert_eq!(votes.latest(), Some((5, 1)), "five votes qualify");
+        feeding(votes, || {
+            tracing::debug!(
+                target: "n0_mainline::core::iterative_query",
+                voted = ?30_u32, voted_addresses = ?1_usize, voted_ports = ?1_usize, "Done query"
+            );
+        });
+        assert_eq!(votes.latest(), Some((30, 1)));
         feeding(votes, || {
             tracing::debug!(
                 target: "n0_mainline::owner",
@@ -288,7 +306,7 @@ mod tests {
             Some((35, 35)),
             "the latest qualifying query wins"
         );
-        assert_eq!(MIN_VOTES, 8);
+        assert_eq!(MIN_VOTES, 5);
     }
 
     #[test]
