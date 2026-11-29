@@ -7,6 +7,7 @@
 use std::{net::SocketAddrV4, sync::Arc, time::Duration};
 
 use iroh_base::PublicKey;
+use shaar_p2p::HitCounts;
 use tokio::{net::UdpSocket, sync::Semaphore};
 
 use super::HitEndpoint;
@@ -57,30 +58,52 @@ impl Handover {
         direction: Direction,
         window: Duration,
     ) -> Result<Session, NetworkError> {
-        let mut endpoint = HitEndpoint::bind(
+        self.open_counted(socket, peer, direction, window).await.0
+    }
+
+    /// [`Self::open`] together with the datagrams that passed through the hit socket until the
+    /// handshake ended or was given up (all zero when no endpoint could be made).
+    /// cancel-safe: NO — cancellation drops a bound endpoint without a drain.
+    pub(crate) async fn open_counted(
+        &self,
+        socket: UdpSocket,
+        peer: SocketAddrV4,
+        direction: Direction,
+        window: Duration,
+    ) -> (Result<Session, NetworkError>, HitCounts) {
+        let allowlist = match Allowlist::new(&self.allowed) {
+            Ok(allowlist) => allowlist,
+            Err(error) => return (Err(error), HitCounts::default()),
+        };
+        let mut endpoint = match HitEndpoint::bind(
             &self.identity,
-            Allowlist::new(&self.allowed)?,
+            allowlist,
             self.limits,
             Arc::clone(&self.slots),
         )
-        .await?;
+        .await
+        {
+            Ok(endpoint) => endpoint,
+            Err(error) => return (Err(error), HitCounts::default()),
+        };
         if let Err(error) = endpoint.attach(socket, peer, spray::is_datagram) {
             endpoint.close().await;
-            return Err(error);
+            return (Err(error), HitCounts::default());
         }
         let opened = match direction {
             Direction::Dial(key) => tokio::time::timeout(window, endpoint.connect(key)).await,
             Direction::Accept => tokio::time::timeout(window, endpoint.accept()).await,
         }
         .unwrap_or(Err(NetworkError::Deadline));
+        let counts = endpoint.counts();
         match opened {
             Ok(mut session) => {
                 session.owner = Some(endpoint);
-                Ok(session)
+                (Ok(session), counts)
             }
             Err(error) => {
                 endpoint.close().await;
-                Err(error)
+                (Err(error), counts)
             }
         }
     }
@@ -123,18 +146,18 @@ impl HitSink {
         direction: Direction,
     ) -> bool {
         let started = tokio::time::Instant::now();
-        let outcome = match self
+        let (opened, counts) = self
             .handover
-            .open(socket, peer, direction, HANDOVER_WINDOW)
-            .await
-        {
+            .open_counted(socket, peer, direction, HANDOVER_WINDOW)
+            .await;
+        let outcome = match opened {
             Ok(session) => match self.sessions.send_timeout(session, DELIVERY_WINDOW).await {
                 Ok(()) => Ok(()),
                 Err(_) => Err("undelivered"),
             },
             Err(error) => Err(failure_token(&error)),
         };
-        eprintln!("{}", outcome_line(outcome, started.elapsed()));
+        eprintln!("{}", outcome_line(outcome, started.elapsed(), counts));
         outcome.is_ok()
     }
 }
@@ -154,16 +177,22 @@ pub(super) fn failure_token(error: &NetworkError) -> &'static str {
     }
 }
 
-/// The operator line of one handover: the outcome and the time, nothing else.
-pub(super) fn outcome_line(outcome: Result<(), &'static str>, elapsed: Duration) -> String {
-    match outcome {
-        Ok(()) => format!(
-            "shaar: spray handover outcome=ok elapsed_ms={}",
-            elapsed.as_millis()
-        ),
-        Err(token) => format!(
-            "shaar: spray handover outcome=failed:{token} elapsed_ms={}",
-            elapsed.as_millis()
-        ),
-    }
+/// The operator line of one handover: the outcome, the time and the counts of the datagrams that
+/// passed through the hit socket (QUIC sent, QUIC received, kept from QUIC), nothing else.
+pub(super) fn outcome_line(
+    outcome: Result<(), &'static str>,
+    elapsed: Duration,
+    counts: HitCounts,
+) -> String {
+    let outcome = match outcome {
+        Ok(()) => "ok".to_owned(),
+        Err(token) => format!("failed:{token}"),
+    };
+    format!(
+        "shaar: spray handover outcome={outcome} elapsed_ms={} quic_tx={} quic_rx={} quic_dropped={}",
+        elapsed.as_millis(),
+        counts.sent,
+        counts.received,
+        counts.dropped
+    )
 }
