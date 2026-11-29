@@ -230,13 +230,16 @@ async fn the_deadline_of_the_dial_cuts_the_window_short() {
     let (mut dial, _started) = dial(Some(Role::Hard), Some(PUBLIC_IP));
     let mut link = Link::new(Peer::Silent);
     let began = Instant::now();
-    let deadline = began + Duration::from_millis(700);
+    // Above the floor, so the Offer goes out, and well under the exchange window of 3 s.
+    let left = MIN_EXCHANGE + Duration::from_millis(200);
+    let deadline = began + left;
     assert!(
         !dial
             .attempt(&mut link, PEER, 1, deadline, EndReason::Probe)
             .await
     );
-    assert!(Instant::now() - began <= Duration::from_millis(700));
+    assert!(!link.offers().is_empty(), "the Offer went out");
+    assert!(Instant::now() - began <= left);
 }
 
 #[tokio::test(start_paused = true)]
