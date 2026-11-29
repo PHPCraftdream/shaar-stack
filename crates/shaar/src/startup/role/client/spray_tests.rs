@@ -11,11 +11,11 @@ use std::time::Duration;
 use tokio::sync::{Notify, mpsc};
 use tokio::time::Instant;
 
-use super::spray::{Ground, SprayDial};
+use super::spray::{Ground, SprayDial, offer_line};
 use crate::identity::Identity;
 use crate::network::signaling::punch::{EndReason, PunchLink, PunchMessage, SendError};
 use crate::network::signaling::spray::{
-    self, Agreement, DEFAULT_SOCKETS, Kind, MIN_INTERVAL, Role, SprayMessage,
+    self, Agreement, DEFAULT_SOCKETS, Kind, MIN_EXCHANGE, MIN_INTERVAL, Role, SprayMessage,
 };
 use crate::network::{Handover, HitDirection, HitSink, Limits, Session};
 
@@ -293,6 +293,88 @@ async fn after_a_round_without_an_answer_nothing_is_offered_nothing_is_waited_fo
     assert_eq!(link.offers().len(), 1);
     settle().await;
     assert_eq!(started.try_recv().map(|agreement| agreement.epoch), Ok(4));
+}
+
+#[tokio::test(start_paused = true)]
+async fn with_less_than_the_least_exchange_left_nothing_is_offered_waited_for_or_booked() {
+    let (mut dial, mut started) = dial(Some(Role::Hard), Some(PUBLIC_IP));
+    let mut link = Link::new(Peer::Easy);
+    let began = Instant::now();
+    // A millisecond short of the floor: the Server would start its trial on an Offer that this
+    // dial cannot wait the Answer for.
+    let short = began + MIN_EXCHANGE - Duration::from_millis(1);
+    assert!(
+        !dial
+            .attempt(&mut link, PEER, 1, short, EndReason::Probe)
+            .await
+    );
+    assert!(link.offers().is_empty());
+    assert_eq!(Instant::now(), began, "no window was spent");
+    settle().await;
+    assert!(started.try_recv().is_err());
+    // The cooldown was not booked: the next round with time left offers at once.
+    assert!(
+        dial.attempt(&mut link, PEER, 2, later(), EndReason::Probe)
+            .await
+    );
+    assert_eq!(link.offers().len(), 1);
+    settle().await;
+    assert_eq!(started.try_recv().map(|agreement| agreement.epoch), Ok(2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn exactly_the_least_exchange_left_is_enough_for_an_offer() {
+    let (mut dial, mut started) = dial(Some(Role::Hard), Some(PUBLIC_IP));
+    let mut link = Link::new(Peer::Easy);
+    let deadline = Instant::now() + MIN_EXCHANGE;
+    assert!(
+        dial.attempt(&mut link, PEER, 1, deadline, EndReason::Probe)
+            .await
+    );
+    assert_eq!(link.offers().len(), 1);
+    settle().await;
+    assert!(started.try_recv().is_ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_deadline_that_has_passed_is_no_time_at_all() {
+    let (mut dial, mut started) = dial(Some(Role::Hard), Some(PUBLIC_IP));
+    let mut link = Link::new(Peer::Easy);
+    let passed = Instant::now();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(
+        !dial
+            .attempt(&mut link, PEER, 1, passed, EndReason::Probe)
+            .await
+    );
+    assert!(link.offers().is_empty());
+    settle().await;
+    assert!(started.try_recv().is_err());
+}
+
+#[test]
+fn the_offer_line_names_the_outcome_and_the_times_and_a_skip_is_noted_once_per_reason() {
+    let left = Duration::from_millis(1234);
+    assert_eq!(
+        offer_line("answered", left, Duration::from_millis(87)),
+        "shaar: spray offer outcome=answered left_ms=1234 waited_ms=87"
+    );
+    assert_eq!(
+        offer_line("no-answer", Duration::ZERO, Duration::from_millis(3000)),
+        "shaar: spray offer outcome=no-answer left_ms=0 waited_ms=3000"
+    );
+    let (mut dial, _started) = dial(None, None);
+    assert_eq!(
+        dial.note_skip("role", left).as_deref(),
+        Some("shaar: spray offer outcome=skipped:role left_ms=1234 waited_ms=0")
+    );
+    // The same reason again says nothing; another reason is a new fact.
+    assert_eq!(dial.note_skip("role", left), None);
+    assert!(
+        dial.note_skip("address", left)
+            .is_some_and(|line| line.contains("outcome=skipped:address"))
+    );
+    assert!(dial.note_skip("role", left).is_some());
 }
 
 /// Two sessions over loopback sockets, made the way a hit makes them: the Client's and the

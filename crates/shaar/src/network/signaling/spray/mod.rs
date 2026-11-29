@@ -32,8 +32,8 @@ mod tests;
 pub(crate) use discover::{DISCOVER_WINDOW, MAX_PINGS, discover, known_nodes, remember_nodes};
 #[allow(unused_imports)]
 pub(crate) use negotiate::{
-    Admit, Admitted, Agreement, Cooldown, DEFAULT_PROBES, DEFAULT_SOCKETS, Hits, OverPunch, Side,
-    Wire, answer, initiate, prepare, respond,
+    Admit, Admitted, Agreement, Cooldown, DEFAULT_PROBES, DEFAULT_SOCKETS, Hits, MIN_EXCHANGE,
+    OverPunch, Side, Wire, answer, initiate, prepare, respond,
 };
 #[allow(unused_imports)]
 pub(crate) use role::{classify, local_role};

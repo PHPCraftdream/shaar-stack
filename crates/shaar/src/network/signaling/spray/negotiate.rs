@@ -27,6 +27,11 @@ pub(crate) const DEFAULT_PROBES: u16 = 200;
 pub(crate) const OFFER_RESEND: Duration = Duration::from_millis(500);
 /// Longest the initiator waits for an Answer.
 pub(crate) const EXCHANGE_WINDOW: Duration = Duration::from_secs(3);
+/// Least time an initiator needs left before it sends an Offer: one resend interval, about three
+/// times the longest delay measured from the easy side's start to the hard side's (item 57). An
+/// Offer sent into less reaches a responder that starts its trial, and its Answer a dial that is
+/// already gone.
+pub(crate) const MIN_EXCHANGE: Duration = OFFER_RESEND;
 /// Most peers the cooldown remembers; the oldest is dropped first.
 pub(crate) const COOLDOWN_PEERS: usize = 64;
 

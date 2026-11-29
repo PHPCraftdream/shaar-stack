@@ -7,6 +7,7 @@
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
 use std::pin::Pin;
+use std::time::Duration;
 
 use iroh_base::PublicKey;
 use tokio::sync::watch;
@@ -14,7 +15,8 @@ use tokio::time::Instant;
 
 use crate::network::signaling::punch::{EndReason, PunchLink};
 use crate::network::signaling::spray::{
-    self, Admit, Agreement, Cooldown, DEFAULT_SOCKETS, OverPunch, Rng, Role, Side, UdpOpener,
+    self, Admit, Agreement, Cooldown, DEFAULT_SOCKETS, MIN_EXCHANGE, OverPunch, Rng, Role, Side,
+    UdpOpener,
 };
 use crate::network::{Handover, HitDirection, HitSink, Session};
 use crate::startup::resources::SharedResources;
@@ -67,12 +69,27 @@ impl Ground for Real {
     }
 }
 
-/// The dial's state for the trial: the cooldown per peer, and the mailbox on which the session of
-/// a hit reaches the next dial.
+/// The dial's state for the trial: the cooldown per peer, the mailbox on which the session of a hit
+/// reaches the next dial, and the reason of the last skipped Offer that was already printed.
 pub(in crate::startup::role) struct SprayDial<G: Ground> {
     ground: G,
     cooldown: Cooldown,
     mailbox: Option<tokio::sync::mpsc::Receiver<Session>>,
+    noted: Option<&'static str>,
+}
+
+/// The operator line of one Offer round (leaf BDAY-5a): how it ended, the time the dial had left
+/// when it was decided and the time the exchange took (zero when nothing was sent).
+pub(in crate::startup::role) fn offer_line(
+    outcome: &str,
+    left: Duration,
+    waited: Duration,
+) -> String {
+    format!(
+        "shaar: spray offer outcome={outcome} left_ms={} waited_ms={}",
+        left.as_millis(),
+        waited.as_millis()
+    )
 }
 
 impl SprayDial<Real> {
@@ -91,7 +108,26 @@ impl<G: Ground> SprayDial<G> {
             ground,
             cooldown: Cooldown::new(),
             mailbox: None,
+            noted: None,
         }
+    }
+
+    /// The line for an Offer that was not sent for `reason`, once until an Offer goes out: a round
+    /// that cannot offer comes at every dial and one line says why.
+    pub(in crate::startup::role) fn note_skip(
+        &mut self,
+        reason: &'static str,
+        left: Duration,
+    ) -> Option<String> {
+        if self.noted == Some(reason) {
+            return None;
+        }
+        self.noted = Some(reason);
+        Some(offer_line(
+            &format!("skipped:{reason}"),
+            left,
+            Duration::ZERO,
+        ))
     }
 
     /// The mailbox of the dial, for the cases that put a session into it.
@@ -119,11 +155,16 @@ impl<G: Ground> SprayDial<G> {
     /// Offers the trial over `link` and starts this side when it is answered. `reason` is why the
     /// honest punch round that just failed ended: the Offer goes out only after `Probe`, the round
     /// in which an Answer came back, so the control link carries both ways (leaf BDAY-1c); after
-    /// any other reason nothing is sent, nothing is waited for and nothing is booked. `false` when
-    /// no trial started: that reason, the role is not hard or unknown, no public address is known,
-    /// the peer had an Offer lately, the peer did not answer inside the window or `deadline`, or
-    /// its Answer does not fit. The cooldown is booked with the Offer, so a silent peer costs the
-    /// dial its window once in ten minutes and not at every dial.
+    /// any other reason nothing is sent, nothing is waited for and nothing is booked. It also goes
+    /// out only when at least [`MIN_EXCHANGE`] is left to `deadline`: the Server starts its trial on
+    /// the first copy of the Offer, and the dial is cut at `deadline`, so an Offer sent into less
+    /// would leave the Server spraying alone and the cooldown booked (leaf BDAY-5a); nothing is
+    /// sent or booked then, and the next round tries again. `false` when no trial started: that
+    /// reason, the role is not hard or unknown, no public address is known, too little time is
+    /// left, the peer had an Offer lately, the peer did not answer inside the window or `deadline`,
+    /// or its Answer does not fit. The cooldown is booked with the Offer, so a silent peer costs
+    /// the dial its window once in ten minutes and not at every dial. One operator line says how a
+    /// round that could have offered ended.
     pub(in crate::startup::role) async fn attempt<L: PunchLink + Send>(
         &mut self,
         link: &mut L,
@@ -135,12 +176,19 @@ impl<G: Ground> SprayDial<G> {
         if reason != EndReason::Probe {
             return false;
         }
+        let left = deadline.saturating_duration_since(Instant::now());
         if self.ground.role() != Some(Role::Hard) {
+            self.skip("role", left);
             return false;
         }
         let Some(ip) = self.ground.public_ip() else {
+            self.skip("address", left);
             return false;
         };
+        if left < MIN_EXCHANGE {
+            self.skip("time", left);
+            return false;
+        }
         if self.cooldown.admit(peer, epoch, Instant::now()) != Admit::Fresh {
             return false;
         }
@@ -150,12 +198,26 @@ impl<G: Ground> SprayDial<G> {
             planned: DEFAULT_SOCKETS,
         };
         let token = Rng::from_os().token();
-        let Some(agreement) =
-            spray::initiate(&mut OverPunch(link), side, epoch, token, deadline).await
-        else {
+        let began = Instant::now();
+        let agreement = spray::initiate(&mut OverPunch(link), side, epoch, token, deadline).await;
+        self.noted = None;
+        let outcome = if agreement.is_some() {
+            "answered"
+        } else {
+            "no-answer"
+        };
+        eprintln!("{}", offer_line(outcome, left, began.elapsed()));
+        let Some(agreement) = agreement else {
             return false;
         };
         tokio::spawn(self.ground.run(agreement));
         true
+    }
+
+    /// Prints the line of a skipped Offer unless its reason was already printed.
+    fn skip(&mut self, reason: &'static str, left: Duration) {
+        if let Some(line) = self.note_skip(reason, left) {
+            eprintln!("{line}");
+        }
     }
 }
