@@ -69,13 +69,23 @@ impl Ground for Real {
     }
 }
 
+/// How long after an Offer that nobody answered the next may go out (leaf BDAY-5c): a Server that
+/// does not know its role yet drops the Offer without a word, and it learns the role within a few
+/// walks of its own.
+const RETRY_GAP: Duration = Duration::from_secs(15);
+/// Offers in a row that nobody answered, after which the pause of ten minutes holds as before.
+const MAX_SILENT: u8 = 4;
+
 /// The dial's state for the trial: the cooldown per peer, the mailbox on which the session of a hit
-/// reaches the next dial, and the reason of the last skipped Offer that was already printed.
+/// reaches the next dial, the reason of the last skipped Offer that was already printed, and the
+/// Offers in a row that nobody answered with the time before which the next must not go out.
 pub(in crate::startup::role) struct SprayDial<G: Ground> {
     ground: G,
     cooldown: Cooldown,
     mailbox: Option<tokio::sync::mpsc::Receiver<Session>>,
     noted: Option<&'static str>,
+    silent: u8,
+    retry_at: Option<Instant>,
 }
 
 /// The operator line of one Offer round (leaf BDAY-5a): how it ended, the time the dial had left
@@ -109,6 +119,8 @@ impl<G: Ground> SprayDial<G> {
             cooldown: Cooldown::new(),
             mailbox: None,
             noted: None,
+            silent: 0,
+            retry_at: None,
         }
     }
 
@@ -161,10 +173,13 @@ impl<G: Ground> SprayDial<G> {
     /// would leave the Server spraying alone and the cooldown booked (leaf BDAY-5a); nothing is
     /// sent or booked then, and the next round tries again. `false` when no trial started: that
     /// reason, the role is not hard or unknown, no public address is known, too little time is
-    /// left, the peer had an Offer lately, the peer did not answer inside the window or `deadline`,
-    /// or its Answer does not fit. The cooldown is booked with the Offer, so a silent peer costs
-    /// the dial its window once in ten minutes and not at every dial. One operator line says how a
-    /// round that could have offered ended.
+    /// left, an Offer that nobody answered is less than [`RETRY_GAP`] old, the peer had an Offer
+    /// lately, the peer did not answer inside the window or `deadline`, or its Answer does not fit.
+    /// The cooldown is booked with the Offer; when nobody answers it is forgotten, so the next
+    /// Offer may follow after [`RETRY_GAP`] (the Server may not have known its role yet), and only
+    /// the [`MAX_SILENT`]th silent Offer in a row keeps it for ten minutes, so a silent peer costs
+    /// the dial its window four times and then once in ten minutes, not at every dial (leaf
+    /// BDAY-5c). One operator line says how a round that could have offered ended.
     pub(in crate::startup::role) async fn attempt<L: PunchLink + Send>(
         &mut self,
         link: &mut L,
@@ -189,6 +204,10 @@ impl<G: Ground> SprayDial<G> {
             self.skip("time", left);
             return false;
         }
+        if self.retry_at.is_some_and(|at| Instant::now() < at) {
+            self.skip("retry", left);
+            return false;
+        }
         if self.cooldown.admit(peer, epoch, Instant::now()) != Admit::Fresh {
             return false;
         }
@@ -208,8 +227,20 @@ impl<G: Ground> SprayDial<G> {
         };
         eprintln!("{}", offer_line(outcome, left, began.elapsed()));
         let Some(agreement) = agreement else {
+            self.silent += 1;
+            if self.silent < MAX_SILENT {
+                // Nobody answered, so no trial started and none is held against the peer: the next
+                // Offer may go out after the gap.
+                self.cooldown.forget(peer);
+                self.retry_at = Some(Instant::now() + RETRY_GAP);
+            } else {
+                self.silent = 0;
+                self.retry_at = None;
+            }
             return false;
         };
+        self.silent = 0;
+        self.retry_at = None;
         tokio::spawn(self.ground.run(agreement));
         true
     }

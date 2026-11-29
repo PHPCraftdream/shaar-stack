@@ -106,6 +106,11 @@ pub(super) struct Spray<G: Ground> {
     trials: JoinSet<()>,
     /// The Answer of the last Offer, for a copy of it that arrives later.
     answered: Option<(u32, Vec<u8>)>,
+    /// Why the last Offer was dropped, once printed: the copies of one Offer print one line.
+    dropped: Option<&'static str>,
+    /// The lines printed, for the cases.
+    #[cfg(test)]
+    pub(super) said: Vec<String>,
 }
 
 impl<G: Ground> Spray<G> {
@@ -115,7 +120,27 @@ impl<G: Ground> Spray<G> {
             cooldown: Cooldown::new(),
             trials: JoinSet::new(),
             answered: None,
+            dropped: None,
+            #[cfg(test)]
+            said: Vec::new(),
         }
+    }
+
+    /// Prints the line of an Offer that this device did not answer (leaf BDAY-5c), once until the
+    /// reason changes or an Offer is answered: a device that cannot answer would otherwise stay
+    /// silent, and the Client could not tell it from a lost datagram.
+    fn drop_offer(&mut self, reason: &'static str) {
+        if self.dropped == Some(reason) {
+            return;
+        }
+        self.dropped = Some(reason);
+        self.say(format!("shaar: spray offer-in outcome=dropped:{reason}"));
+    }
+
+    fn say(&mut self, line: String) {
+        #[cfg(test)]
+        self.said.push(line.clone());
+        eprintln!("{line}");
     }
 
     /// Trials running now.
@@ -140,11 +165,20 @@ impl<G: Ground> Spray<G> {
             return true;
         }
         // Only the easy side answers in this slice; the hard side of a Server is slice 4b.
-        if self.ground.role() != Some(Role::Easy) {
-            return true;
+        match self.ground.role() {
+            Some(Role::Easy) => {}
+            Some(Role::Hard) => {
+                self.drop_offer("role-hard");
+                return true;
+            }
+            None => {
+                self.drop_offer("role-unknown");
+                return true;
+            }
         }
         let now = Instant::now();
         let Some(admitted) = spray::prepare(raw, Role::Easy, peer, &self.cooldown, now) else {
+            self.drop_offer("cooldown");
             return true;
         };
         if !admitted.fresh {
@@ -158,9 +192,11 @@ impl<G: Ground> Spray<G> {
         }
         while self.trials.try_join_next().is_some() {}
         if !self.trials.is_empty() {
+            self.drop_offer("busy");
             return true;
         }
         let Some((port, endpoint)) = self.ground.open().await else {
+            self.drop_offer("endpoint");
             return true;
         };
         let side = Side {
@@ -171,10 +207,13 @@ impl<G: Ground> Spray<G> {
         let Some(response) =
             spray::answer(&admitted, side, peer, &mut self.cooldown, Instant::now())
         else {
+            self.drop_offer("cooldown");
             return true;
         };
         let _ = link.send_raw(&response.answer, EXCHANGE_BUDGET).await;
         self.answered = Some((admitted.offer.epoch, response.answer));
+        self.dropped = None;
+        self.say("shaar: spray offer-in outcome=answered".to_owned());
         if let Some(agreement) = response.start {
             self.trials.spawn(self.ground.run(agreement, port));
         }

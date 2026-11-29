@@ -237,6 +237,62 @@ async fn an_endpoint_that_cannot_be_learned_books_nothing_and_the_next_copy_trie
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_offer_that_is_dropped_prints_one_line_for_its_reason_however_many_copies_come() {
+    for (role, reason) in [(None, "role-unknown"), (Some(Role::Hard), "role-hard")] {
+        let mut rig = rig(role, Some(ENDPOINT));
+        for _ in 0..3 {
+            assert!(rig.spray.handle(&hard_offer(7), PEER, &mut rig.link).await);
+        }
+        assert!(rig.link.sent().is_empty());
+        assert_eq!(
+            rig.spray.said,
+            [format!("shaar: spray offer-in outcome=dropped:{reason}")]
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_epoch_inside_the_cooldown_and_an_unknown_endpoint_name_their_own_reasons() {
+    let mut rig = rig(Some(Role::Easy), Some(ENDPOINT));
+    assert!(rig.spray.handle(&hard_offer(7), PEER, &mut rig.link).await);
+    assert!(rig.spray.handle(&hard_offer(8), PEER, &mut rig.link).await);
+    assert_eq!(
+        rig.spray.said,
+        [
+            "shaar: spray offer-in outcome=answered",
+            "shaar: spray offer-in outcome=dropped:cooldown"
+        ]
+    );
+    let mut rig = self::rig(Some(Role::Easy), None);
+    assert!(rig.spray.handle(&hard_offer(7), PEER, &mut rig.link).await);
+    assert!(rig.spray.handle(&hard_offer(7), PEER, &mut rig.link).await);
+    assert_eq!(
+        rig.spray.said,
+        ["shaar: spray offer-in outcome=dropped:endpoint"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_answered_offer_prints_a_line_and_a_copy_of_it_prints_none() {
+    let mut rig = rig(Some(Role::Easy), Some(ENDPOINT));
+    assert!(rig.spray.handle(&hard_offer(7), PEER, &mut rig.link).await);
+    assert!(rig.spray.handle(&hard_offer(7), PEER, &mut rig.link).await);
+    assert_eq!(rig.spray.said.len(), 1);
+    // After the trial and the cooldown another Offer is answered and printed again.
+    rig.release.notify_one();
+    settle().await;
+    tokio::time::advance(MIN_INTERVAL).await;
+    assert!(rig.spray.handle(&hard_offer(9), PEER, &mut rig.link).await);
+    assert_eq!(
+        rig.spray.said,
+        [
+            "shaar: spray offer-in outcome=answered",
+            "shaar: spray offer-in outcome=answered"
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn what_is_no_message_of_the_trial_is_left_to_the_punch_code() {
     let mut rig = rig(Some(Role::Easy), Some(ENDPOINT));
     let punch_offer = crate::network::signaling::punch::encode(&PunchMessage {

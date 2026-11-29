@@ -192,7 +192,7 @@ async fn nothing_is_offered_unless_the_role_is_hard_and_a_public_address_is_know
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_silent_peer_costs_the_window_once_and_the_next_dial_inside_ten_minutes_offers_nothing() {
+async fn a_silent_peer_costs_the_window_and_the_next_dial_inside_the_retry_gap_offers_nothing() {
     let (mut dial, mut started) = dial(Some(Role::Hard), Some(PUBLIC_IP));
     let mut link = Link::new(Peer::Silent);
     let began = Instant::now();
@@ -204,7 +204,7 @@ async fn a_silent_peer_costs_the_window_once_and_the_next_dial_inside_ten_minute
     assert_eq!(Instant::now() - began, WINDOW);
     let first = link.offers().len();
     assert!(first >= 2, "the Offer is repeated inside the window");
-    // The next dial, another epoch, inside the cooldown: no Offer and no wait.
+    // The next dial, another epoch, inside the retry gap: no Offer and no wait.
     let again = Instant::now();
     assert!(
         !dial
@@ -213,7 +213,7 @@ async fn a_silent_peer_costs_the_window_once_and_the_next_dial_inside_ten_minute
     );
     assert_eq!(Instant::now(), again);
     assert_eq!(link.offers().len(), first);
-    // After the cooldown the Offer goes out again.
+    // Long after, the Offer goes out again.
     tokio::time::advance(MIN_INTERVAL).await;
     assert!(
         !dial
@@ -353,6 +353,113 @@ async fn a_deadline_that_has_passed_is_no_time_at_all() {
     assert!(link.offers().is_empty());
     settle().await;
     assert!(started.try_recv().is_err());
+}
+
+/// The gap after an Offer that nobody answered, as the cases measure it (a second more than the
+/// constant of the dial, which they cannot name).
+const GAP: Duration = Duration::from_secs(16);
+
+#[tokio::test(start_paused = true)]
+async fn after_a_no_answer_the_next_offer_waits_the_gap_and_then_starts_the_trial_if_it_is_answered()
+ {
+    let (mut dial, mut started) = dial(Some(Role::Hard), Some(PUBLIC_IP));
+    let mut link = Link::new(Peer::Silent);
+    assert!(
+        !dial
+            .attempt(&mut link, PEER, 1, later(), EndReason::Probe)
+            .await
+    );
+    let first = link.offers().len();
+    // Inside the gap: nothing is sent and no time is spent, though the cooldown was forgotten.
+    let at = Instant::now();
+    assert!(
+        !dial
+            .attempt(&mut link, PEER, 2, later(), EndReason::Probe)
+            .await
+    );
+    assert_eq!((Instant::now(), link.offers().len()), (at, first));
+    // After the gap, with a peer that now answers (its role became known), the Offer goes out
+    // again with its own epoch and starts the trial.
+    tokio::time::advance(GAP).await;
+    link.peer = Peer::Easy;
+    assert!(
+        dial.attempt(&mut link, PEER, 3, later(), EndReason::Probe)
+            .await
+    );
+    assert!(link.offers().len() > first);
+    settle().await;
+    assert_eq!(started.try_recv().map(|agreement| agreement.epoch), Ok(3));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_fourth_silent_offer_in_a_row_keeps_the_pause_of_ten_minutes() {
+    let (mut dial, mut started) = dial(Some(Role::Hard), Some(PUBLIC_IP));
+    let mut link = Link::new(Peer::Silent);
+    for epoch in 1..=4 {
+        assert!(
+            !dial
+                .attempt(&mut link, PEER, epoch, later(), EndReason::Probe)
+                .await
+        );
+        tokio::time::advance(GAP).await;
+    }
+    let held = link.offers().len();
+    // The peer would answer now, but the fourth silence booked the pause: nothing goes out.
+    link.peer = Peer::Easy;
+    assert!(
+        !dial
+            .attempt(&mut link, PEER, 5, later(), EndReason::Probe)
+            .await
+    );
+    assert_eq!(link.offers().len(), held);
+    settle().await;
+    assert!(started.try_recv().is_err());
+    // After the pause it offers again.
+    tokio::time::advance(MIN_INTERVAL).await;
+    assert!(
+        dial.attempt(&mut link, PEER, 6, later(), EndReason::Probe)
+            .await
+    );
+    assert!(link.offers().len() > held);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_resets_the_count_of_silent_offers() {
+    let (mut dial, mut started) = dial(Some(Role::Hard), Some(PUBLIC_IP));
+    let mut link = Link::new(Peer::Silent);
+    // Three silent Offers, then an answered one.
+    for epoch in 1..=3 {
+        assert!(
+            !dial
+                .attempt(&mut link, PEER, epoch, later(), EndReason::Probe)
+                .await
+        );
+        tokio::time::advance(GAP).await;
+    }
+    link.peer = Peer::Easy;
+    assert!(
+        dial.attempt(&mut link, PEER, 4, later(), EndReason::Probe)
+            .await
+    );
+    settle().await;
+    assert!(started.try_recv().is_ok());
+    // Ten minutes on, one silent Offer: had the count carried over it would be the fourth and
+    // book the pause, so that the Offer after the gap would not go out.
+    tokio::time::advance(MIN_INTERVAL).await;
+    link.peer = Peer::Silent;
+    assert!(
+        !dial
+            .attempt(&mut link, PEER, 5, later(), EndReason::Probe)
+            .await
+    );
+    let offers = link.offers().len();
+    tokio::time::advance(GAP).await;
+    assert!(
+        !dial
+            .attempt(&mut link, PEER, 6, later(), EndReason::Probe)
+            .await
+    );
+    assert!(link.offers().len() > offers, "the count was reset");
 }
 
 #[test]
