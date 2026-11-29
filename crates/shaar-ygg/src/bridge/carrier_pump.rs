@@ -224,7 +224,8 @@ mod tests {
         bridge.close().await.unwrap();
     }
 
-    /// A carrier over a real bridge with `count` one-byte datagrams (0, 1, 2, ...) queued.
+    /// A carrier over a real bridge with `count` one-byte datagrams (0, 1, 2, ...) queued. The seed
+    /// is the transport key of the whole test process: no other case of the crate may use it.
     async fn queued(seed: u8, count: u8) -> (crate::YggBridge, Arc<Shared>) {
         let (transport, _) = start_listener(seed).await;
         let bridge = crate::YggBridge::new(transport, []);
@@ -243,7 +244,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn a_refused_or_late_datagram_is_dropped_and_the_writer_goes_on() {
-        let (bridge, shared) = queued(0xD8, 5).await;
+        let (bridge, shared) = queued(0xE4, 5).await;
         let mut script = std::collections::VecDeque::from([
             Err(DatagramError::Busy),
             Err(DatagramError::TimedOut),
@@ -288,10 +289,10 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn a_closed_revoked_or_misused_carrier_ends_the_writer_and_the_count_stays() {
         for (seed, failure, reason) in [
-            (0xD7, DatagramError::Closed, "closed"),
-            (0xD6, DatagramError::Revoked, "revoked"),
-            (0xD5, DatagramError::AlreadyRegistered, "registered"),
-            (0xD4, DatagramError::Oversize { len: 9, mtu: 8 }, "other"),
+            (0xE5, DatagramError::Closed, "closed"),
+            (0xE6, DatagramError::Revoked, "revoked"),
+            (0xE7, DatagramError::AlreadyRegistered, "registered"),
+            (0xE8, DatagramError::Oversize { len: 9, mtu: 8 }, "other"),
         ] {
             let (bridge, shared) = queued(seed, 3).await;
             // One datagram is dropped first, then the terminal failure ends the writer at once.
