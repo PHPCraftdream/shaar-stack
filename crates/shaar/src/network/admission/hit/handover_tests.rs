@@ -274,10 +274,12 @@ fn the_handover_line_names_the_outcome_and_the_time_and_nothing_else() {
         sent: 12,
         received: 9,
         dropped: 3,
+        foreign: 2,
+        foreign_sources: 1,
     };
     assert_eq!(
         outcome_line(Ok(()), Duration::from_millis(1234), counts),
-        "shaar: spray handover outcome=ok elapsed_ms=1234 quic_tx=12 quic_rx=9 quic_dropped=3"
+        "shaar: spray handover outcome=ok elapsed_ms=1234 quic_tx=12 quic_rx=9 quic_dropped=3 quic_foreign=2 foreign_sources=1"
     );
     assert_eq!(
         outcome_line(
@@ -285,7 +287,20 @@ fn the_handover_line_names_the_outcome_and_the_time_and_nothing_else() {
             Duration::from_millis(15_001),
             HitCounts::default()
         ),
-        "shaar: spray handover outcome=failed:deadline elapsed_ms=15001 quic_tx=0 quic_rx=0 quic_dropped=0"
+        "shaar: spray handover outcome=failed:deadline elapsed_ms=15001 quic_tx=0 quic_rx=0 quic_dropped=0 quic_foreign=0 foreign_sources=0"
+    );
+    // The shape of run 73 of item 67: nothing reached QUIC, every datagram came from a source other
+    // than the hit peer's, and the line shows it.
+    let run73 = HitCounts {
+        sent: 0,
+        received: 0,
+        dropped: 7,
+        foreign: 5,
+        foreign_sources: 1,
+    };
+    assert_eq!(
+        outcome_line(Err("deadline"), Duration::from_millis(15_021), run73),
+        "shaar: spray handover outcome=failed:deadline elapsed_ms=15021 quic_tx=0 quic_rx=0 quic_dropped=7 quic_foreign=5 foreign_sources=1"
     );
     for (error, token) in [
         (NetworkError::Deadline, "deadline"),

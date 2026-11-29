@@ -178,7 +178,8 @@ pub(super) fn failure_token(error: &NetworkError) -> &'static str {
 }
 
 /// The operator line of one handover: the outcome, the time and the counts of the datagrams that
-/// passed through the hit socket (QUIC sent, QUIC received, kept from QUIC), nothing else.
+/// passed through the hit socket (QUIC sent, QUIC received, kept from QUIC, of those from another
+/// source than the hit peer, and how many such sources), nothing else.
 pub(super) fn outcome_line(
     outcome: Result<(), &'static str>,
     elapsed: Duration,
@@ -189,10 +190,12 @@ pub(super) fn outcome_line(
         Err(token) => format!("failed:{token}"),
     };
     format!(
-        "shaar: spray handover outcome={outcome} elapsed_ms={} quic_tx={} quic_rx={} quic_dropped={}",
+        "shaar: spray handover outcome={outcome} elapsed_ms={} quic_tx={} quic_rx={} quic_dropped={} quic_foreign={} foreign_sources={}",
         elapsed.as_millis(),
         counts.sent,
         counts.received,
-        counts.dropped
+        counts.dropped,
+        counts.foreign,
+        counts.foreign_sources
     )
 }
