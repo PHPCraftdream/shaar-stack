@@ -39,6 +39,12 @@ impl Session {
         self.connection.close_reason().is_none()
     }
 
+    /// Typed token for the end of the link (leaf LOST-1): why the connection closed, or
+    /// `paths-gone` while it is still open and no eligible path is left.
+    pub(crate) fn loss_token(&self) -> &'static str {
+        loss_token(self.connection.close_reason().as_ref())
+    }
+
     /// Whether a path carries the payload of a direct route: an IP path that passes the policy,
     /// or the custom path of a hit session; every other custom path is signaling only.
     fn eligible(&self, address: &iroh_base::TransportAddr) -> bool {
@@ -105,6 +111,18 @@ impl Session {
     }
 }
 
+fn loss_token(reason: Option<&ConnectionError>) -> &'static str {
+    match reason {
+        None => "paths-gone",
+        Some(ConnectionError::ApplicationClosed(_)) => "peer-closed",
+        Some(ConnectionError::ConnectionClosed(_)) => "transport-closed",
+        Some(ConnectionError::TimedOut) => "timed-out",
+        Some(ConnectionError::Reset) => "reset",
+        Some(ConnectionError::LocallyClosed) => "local",
+        Some(_) => "other",
+    }
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         self.connection.close(VarInt::from_u32(0), b"");
@@ -121,5 +139,26 @@ impl fmt::Debug for Session {
         f.debug_struct("Session")
             .field("peer", &self.peer_id())
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod loss_tests {
+    use iroh::endpoint::ApplicationClose;
+
+    use super::*;
+
+    #[test]
+    fn an_open_connection_is_paths_gone_and_each_close_reason_has_its_own_token() {
+        assert_eq!(loss_token(None), "paths-gone");
+        let application = ConnectionError::ApplicationClosed(ApplicationClose {
+            error_code: VarInt::from_u32(0),
+            reason: "".into(),
+        });
+        assert_eq!(loss_token(Some(&application)), "peer-closed");
+        assert_eq!(loss_token(Some(&ConnectionError::TimedOut)), "timed-out");
+        assert_eq!(loss_token(Some(&ConnectionError::Reset)), "reset");
+        assert_eq!(loss_token(Some(&ConnectionError::LocallyClosed)), "local");
+        assert_eq!(loss_token(Some(&ConnectionError::VersionMismatch)), "other");
     }
 }

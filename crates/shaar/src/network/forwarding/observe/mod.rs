@@ -23,7 +23,8 @@ pub use nat_filter::{
 };
 pub use nat_ports::{ANSWER_WAIT, DEFAULT_SOCKETS, MAX_SOCKETS, nat_ports};
 pub use trace::{
-    PortMapping, client_direct, client_lookup, server_publication, server_publication_cut,
+    PortMapping, client_direct, client_lookup, client_native_lost, server_publication,
+    server_publication_cut,
 };
 
 /// Which product emits an operator line.

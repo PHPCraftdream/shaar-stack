@@ -20,6 +20,16 @@ pub fn client_direct(listed: usize, local: usize, connected: bool, elapsed_ms: u
     )
 }
 
+/// The client's line when its native link ended (leaf LOST-1). `age_ms` is the time since a hit
+/// session was established (`-` for any other session); `reason` is a typed token, never text
+/// from the peer.
+pub fn client_native_lost(age_ms: Option<u64>, reason: &str) -> String {
+    match age_ms {
+        Some(age) => format!("shaar-client: native link lost age_ms={age} reason={reason}"),
+        None => format!("shaar-client: native link lost age_ms=- reason={reason}"),
+    }
+}
+
 /// The Server's line when one publication of its signed record has finished. `outcome` is `ok`
 /// or `failed:<token>`; `retries` counts the failed publications before this one.
 pub fn server_publication(outcome: &str, retries: usize) -> String {
@@ -119,6 +129,18 @@ mod tests {
         assert_eq!(
             client_direct(1, 0, true, 40),
             "shaar-client: direct attempts candidates=1 local=0 connected=yes elapsed_ms=40"
+        );
+    }
+
+    #[test]
+    fn the_lost_link_line_has_the_age_or_a_dash_and_a_token() {
+        assert_eq!(
+            client_native_lost(Some(2_239), "timed-out"),
+            "shaar-client: native link lost age_ms=2239 reason=timed-out"
+        );
+        assert_eq!(
+            client_native_lost(None, "paths-gone"),
+            "shaar-client: native link lost age_ms=- reason=paths-gone"
         );
     }
 
