@@ -456,6 +456,12 @@ fn the_votes_of_the_two_measured_devices_give_the_two_roles() {
     // The edges of the rule: half as many ports as votes is hard, one port less is not.
     assert_eq!(super::classify(30, 15), Some(Role::Hard));
     assert_eq!(super::classify(30, 14), None);
+    // The least that counts (five votes, item 61): the windows of five to seven votes that were
+    // logged on both devices gave the same picture as the larger ones.
+    assert_eq!(super::classify(5, 1), Some(Role::Easy));
+    assert_eq!(super::classify(5, 3), Some(Role::Hard));
+    assert_eq!(super::classify(5, 5), Some(Role::Hard));
+    assert_eq!(super::classify(6, 6), Some(Role::Hard));
     assert_eq!(super::classify(8, 1), Some(Role::Easy));
     assert_eq!(super::classify(8, 4), Some(Role::Hard));
 }
@@ -464,8 +470,10 @@ fn the_votes_of_the_two_measured_devices_give_the_two_roles() {
 fn a_picture_that_shows_neither_side_gives_no_role() {
     // A few distinct ports, too few votes, no votes, counts that contradict each other.
     assert_eq!(super::classify(30, 3), None);
-    assert_eq!(super::classify(7, 7), None);
-    assert_eq!(super::classify(7, 1), None);
+    assert_eq!(super::classify(4, 4), None);
+    assert_eq!(super::classify(4, 1), None);
+    assert_eq!(super::classify(5, 2), None);
+    assert_eq!(super::classify(7, 3), None);
     assert_eq!(super::classify(0, 0), None);
     assert_eq!(super::classify(30, 0), None);
     assert_eq!(super::classify(10, 11), None);
