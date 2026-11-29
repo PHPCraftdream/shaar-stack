@@ -259,26 +259,140 @@ async fn owned_dns_pair_diagnostics_identify_failed_stage_and_address_without_re
     assert_eq!(error.raw_os_error(), Some(raw_code));
 }
 
+/// Failure diagnostics of one test: entries are kept in memory and printed as one JSON object only
+/// when the test panics, so a passing test prints nothing.
+pub(crate) struct Trace {
+    test: &'static str,
+    started: std::time::Instant,
+    entries: std::cell::RefCell<Vec<(u128, String, String)>>,
+}
+
+impl Trace {
+    pub(crate) fn new(test: &'static str) -> Self {
+        Self {
+            test,
+            started: std::time::Instant::now(),
+            entries: std::cell::RefCell::default(),
+        }
+    }
+
+    pub(crate) fn note(&self, label: &str, value: impl std::fmt::Debug) {
+        self.entries.borrow_mut().push((
+            self.started.elapsed().as_millis(),
+            label.to_owned(),
+            format!("{value:?}"),
+        ));
+    }
+}
+
+impl Drop for Trace {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let thread = format!("{:?}", std::thread::current().id());
+            eprintln!(
+                "[failure diagnostics] {}",
+                render_report(self.test, &thread, &self.entries.borrow())
+            );
+        }
+    }
+}
+
+fn json_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", u32::from(c))),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn render_report(test: &str, thread: &str, entries: &[(u128, String, String)]) -> String {
+    let items: Vec<String> = entries
+        .iter()
+        .map(|(at, label, value)| {
+            format!(
+                "{{\"at_ms\":{at},\"label\":{},\"value\":{}}}",
+                json_string(label),
+                json_string(value)
+            )
+        })
+        .collect();
+    format!(
+        "{{\"test\":{},\"thread\":{},\"entries\":[{}]}}",
+        json_string(test),
+        json_string(thread),
+        items.join(",")
+    )
+}
+
+#[test]
+fn a_failure_report_is_one_json_object_with_times_labels_and_escaped_values() {
+    let entry = (5, "bind".to_owned(), "Err(\"x\")".to_owned());
+    assert_eq!(
+        render_report("t", "ThreadId(3)", &[entry]),
+        r#"{"test":"t","thread":"ThreadId(3)","entries":[{"at_ms":5,"label":"bind","value":"Err(\"x\")"}]}"#
+    );
+    assert_eq!(
+        render_report("t", "x", &[]),
+        r#"{"test":"t","thread":"x","entries":[]}"#
+    );
+}
+
+/// The kind and the raw OS code of a bind result, for the failure report.
+fn bind_outcome<T>(result: &io::Result<T>) -> String {
+    match result {
+        Ok(_) => "ok".to_owned(),
+        Err(error) => format!("{:?}/{:?}", error.kind(), error.raw_os_error()),
+    }
+}
+
 #[tokio::test]
 async fn owned_dns_pair_allocator_retries_tcp_collision_while_retaining_udp() {
     use std::cell::Cell;
+    let trace = Trace::new("owned_dns_pair_allocator_retries_tcp_collision_while_retaining_udp");
     let attempts = Cell::new(0);
     let collision = Cell::new(false);
     let server = socket_pair_with_diagnostic(
         loopback(),
         |address| {
             attempts.set(attempts.get() + 1);
-            let collision = &collision;
+            let (collision, trace, call) = (&collision, &trace, attempts.get());
             async move {
-                assert_eq!(
-                    UdpSocket::bind(address).await.err().unwrap().kind(),
-                    io::ErrorKind::AddrInUse,
-                    "PAIR_UDP_RESERVATION_RELEASED_EARLY"
-                );
-                if !collision.get() {
-                    let occupied = TcpListener::bind(address).await?;
+                trace.note("tcp-closure-call", (call, address));
+                // The reservation is held for the fixed port of a UDP-first attempt; the TCP-first
+                // escape after a refused port block (Windows) asks for port 0 and has none.
+                if address.port() != 0 {
+                    let probe = UdpSocket::bind(address).await;
+                    trace.note("udp-probe", bind_outcome(&probe));
+                    assert_eq!(
+                        probe.err().map(|error| error.kind()),
+                        Some(io::ErrorKind::AddrInUse),
+                        "PAIR_UDP_RESERVATION_RELEASED_EARLY"
+                    );
+                }
+                if !collision.get() && address.port() != 0 {
+                    let first = TcpListener::bind(address).await;
+                    trace.note("occupying-bind", bind_outcome(&first));
+                    let occupied = match first {
+                        Ok(occupied) => occupied,
+                        // A TCP-excluded port block refuses the bind itself and stands in for the
+                        // collision, so the retry path is still exercised on such a runner.
+                        Err(error) if cfg!(windows) && error.raw_os_error() == Some(10013) => {
+                            collision.set(true);
+                            return Err(io::Error::from(io::ErrorKind::AddrInUse));
+                        }
+                        Err(error) => return Err(error),
+                    };
                     collision.set(true);
                     let result = TcpListener::bind(address).await;
+                    trace.note("second-bind", bind_outcome(&result));
                     assert_eq!(
                         result.as_ref().err().unwrap().kind(),
                         io::ErrorKind::AddrInUse
@@ -286,7 +400,9 @@ async fn owned_dns_pair_allocator_retries_tcp_collision_while_retaining_udp() {
                     drop(occupied);
                     result
                 } else {
-                    TcpListener::bind(address).await
+                    let result = TcpListener::bind(address).await;
+                    trace.note("plain-bind", bind_outcome(&result));
+                    result
                 }
             }
         },
@@ -295,6 +411,7 @@ async fn owned_dns_pair_allocator_retries_tcp_collision_while_retaining_udp() {
     )
     .await
     .unwrap();
+    trace.note("pair", (attempts.get(), server.udp.local_addr()));
     assert!(collision.get(), "CONTROLLED_TCP_COLLISION_NOT_EXERCISED");
     assert!((2..=PAIR_ATTEMPTS).contains(&attempts.get()));
     assert_eq!(
@@ -306,22 +423,25 @@ async fn owned_dns_pair_allocator_retries_tcp_collision_while_retaining_udp() {
 #[tokio::test]
 async fn owned_dns_pair_selects_ephemeral_udp_port_before_tcp() {
     use std::cell::Cell;
+    let trace = Trace::new("owned_dns_pair_selects_ephemeral_udp_port_before_tcp");
     let calls = Cell::new(0);
+    let first_port = Cell::new(None);
     let server = socket_pair(loopback(), |address| {
         calls.set(calls.get() + 1);
-        async move {
-            if address.port() != 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "chosen UDP port denied",
-                ));
-            }
-            UdpSocket::bind(address).await
+        if first_port.get().is_none() {
+            first_port.set(Some(address.port()));
         }
+        trace.note("udp-request", (calls.get(), address));
+        UdpSocket::bind(address)
     })
-    .await
-    .unwrap();
-    assert!((1..=PAIR_ATTEMPTS).contains(&calls.get()));
+    .await;
+    trace.note("result", bind_outcome(&server));
+    let server = server.unwrap();
+    // The UDP socket is asked for first and with port 0, so the OS chooses the port; a runner whose
+    // TCP port block refuses it makes the allocator rebind UDP on the TCP-chosen port, one more call
+    // per attempt.
+    assert_eq!(first_port.get(), Some(0), "UDP_PORT_NOT_CHOSEN_FIRST");
+    assert!((1..=2 * PAIR_ATTEMPTS).contains(&calls.get()));
     assert_ne!(server.address.port(), 0);
     assert_eq!(server.address, server.udp.local_addr().unwrap());
     assert_eq!(server.address, server.tcp.local_addr().unwrap());
