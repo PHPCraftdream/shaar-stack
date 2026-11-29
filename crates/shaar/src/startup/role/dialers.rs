@@ -10,7 +10,7 @@
 //! bounded by the caller-supplied attempt deadline; a link completed after
 //! the deadline is abandoned, never returned.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,10 +25,11 @@ use crate::network::observe::{
     duration_ms, elapsed_ms, emit,
 };
 use crate::network::signaling::{RelayOperations, punch};
-use crate::network::{NetworkError, Session, SignaledEndpoint, YggEndpoint};
+use crate::network::{Session, SignaledEndpoint, YggEndpoint};
 use crate::path::{DialError, Dialer};
 use crate::startup::resources::SharedResources;
 
+use super::client::candidates::{candidate_is_local, dial_candidate_list, without_failed};
 pub(crate) use super::client::route_link::{ErasedClientOwner, RouteLink};
 
 #[cfg(test)]
@@ -80,20 +81,6 @@ fn resolve_budget(now: Instant, deadline: Instant, punch_present: bool) -> Insta
     deadline.min(now + ceiling)
 }
 
-/// Fixed connect slice for one private/local-scope candidate (R1): a silent
-/// candidate must not consume the whole attempt deadline. Public-scope
-/// candidates keep the full remaining deadline.
-const LOCAL_CANDIDATE_SLICE: Duration = Duration::from_secs(1);
-
-/// A denied or mismatched key is infrastructure-level rejection: retrying
-/// the same key through another transport must not evade admission.
-fn fatal_peer_error(error: &NetworkError) -> bool {
-    matches!(
-        error,
-        NetworkError::AccessDenied | NetworkError::PeerMismatch
-    )
-}
-
 /// Direct-then-relay native dialer over the transferred signaling endpoint.
 /// The relay phase exists only when a relay is configured (L0).
 /// The client role keeps the endpoint behind an [`Arc`] because dialing only
@@ -106,6 +93,9 @@ pub(crate) struct NativeDialer {
     peer: PublicKey,
     resources: SharedResources,
     candidates: Vec<SocketAddr>,
+    /// Direct candidates that timed out or were refused for the current record (leaf BDAY-6):
+    /// a fresh record does not list them again until the native link is lost.
+    failed: Vec<SocketAddr>,
     refresh_after_loss: bool,
     /// The record lookup an attempt stopped waiting for; the next attempt collects it.
     pending_resolve: Option<JoinHandle<(Duration, Result<ResolvedAddresses, RuntimeError>)>>,
@@ -154,6 +144,7 @@ impl NativeDialer {
             peer,
             resources,
             candidates,
+            failed: Vec::new(),
             refresh_after_loss: false,
             pending_resolve: None,
             relay,
@@ -233,6 +224,7 @@ impl NativeDialer {
                     let record = self.candidates.len();
                     let outcome = if record == 0 { "not-found" } else { "found" };
                     emit(client_lookup(outcome, record, late, duration_ms(took)));
+                    without_failed(&mut self.candidates, &self.failed);
                     ResolveObservation::from_answer(Some(record))
                 }
                 Some((took, Err(error))) => {
@@ -268,106 +260,12 @@ impl NativeDialer {
     }
 }
 
-/// Dialer-side scope heuristic (R1; documented here because the signed record
-/// carries bare socket addresses with no scope information). Private/local
-/// scope covers RFC 1918, CGNAT 100.64/10, IPv4 loopback and link-local, and
-/// IPv6 loopback and link-local (IPv4-mapped forms count as their embedded
-/// IPv4 range). Custom/fabric addresses never arrive as candidates: the
-/// record publisher admits bare `TransportAddr::Ip` entries only. Everything
-/// else is treated as public/reflexive scope and keeps the full deadline.
-fn candidate_is_local(address: SocketAddr) -> bool {
-    match address.ip() {
-        IpAddr::V4(ip) => ipv4_is_local(ip),
-        IpAddr::V6(ip) => ipv6_is_local(ip),
-    }
-}
-
-/// IPv4 ranges of the documented private/local heuristic.
-fn ipv4_is_local(ip: Ipv4Addr) -> bool {
-    let [first, second, _, _] = ip.octets();
-    first == 10
-        || (first == 172 && (16..=31).contains(&second))
-        || (first == 192 && second == 168)
-        || (first == 100 && (64..=127).contains(&second))
-        || first == 127
-        || (first == 169 && second == 254)
-}
-
-/// IPv6 ranges: loopback and link-local, with IPv4-mapped addresses
-/// classified as their embedded IPv4 range.
-fn ipv6_is_local(ip: Ipv6Addr) -> bool {
-    if let Some(mapped) = ip.to_ipv4_mapped() {
-        return ipv4_is_local(mapped);
-    }
-    ip.is_loopback() || (ip.segments()[0] & 0xffc0) == 0xfe80
-}
-
-/// Stable public-first reordering (R1): public/reflexive-scope candidates
-/// keep their record order ahead of private/local-scope candidates, which
-/// keep theirs.
-fn public_first_order(candidates: &mut [SocketAddr]) {
-    // `sort_by_key` is stable and `false` (public) sorts before `true` (local); the
-    // list is bounded by MAX_CANDIDATES, so this is a handful of comparisons.
-    candidates.sort_by_key(|candidate| candidate_is_local(*candidate));
-}
-
 /// L0 seam: the relay negotiation target of one attempt. `None` — no relay
 /// is configured, so the negotiation phase does not exist for this dialer
 /// and the attempt ends typed instead of dialing unconfigured
 /// infrastructure or hanging.
 fn negotiation_target(relay: &Option<(RelayAddr, RelayOperations)>) -> Option<RelayAddr> {
     relay.as_ref().map(|(relay_addr, _)| *relay_addr)
-}
-
-/// The direct-candidate phase of one attempt (R1). Candidates are ordered
-/// public-first; each private/local-scope connect is bounded by
-/// [`LOCAL_CANDIDATE_SLICE`] capped at the remaining deadline, and a
-/// timed-out candidate is removed from the list so one dial never retries it.
-/// Returns the completed session, or `None` when the list is exhausted and
-/// the caller reaches relay negotiation. `Err` still ends the attempt when
-/// the deadline is spent or the peer was denied (`fatal_peer_error`), so the
-/// total attempt budget, the retry schedule and the typed `Exhausted` exit
-/// are unchanged.
-async fn dial_candidate_list<C, Fut>(
-    candidates: &mut Vec<SocketAddr>,
-    deadline: Instant,
-    mut connect: C,
-) -> Result<Option<Session>, DialError>
-where
-    C: FnMut(SocketAddr) -> Fut,
-    Fut: std::future::Future<Output = Result<Session, NetworkError>> + 'static,
-{
-    public_first_order(candidates);
-    while let Some(address) = candidates.first().copied() {
-        if Instant::now() >= deadline {
-            return Err(DialError);
-        }
-        let connect_deadline = if candidate_is_local(address) {
-            deadline.min(Instant::now() + LOCAL_CANDIDATE_SLICE)
-        } else {
-            deadline
-        };
-        match timeout_at(connect_deadline, connect(address)).await {
-            Ok(Ok(session)) => {
-                candidates.clear();
-                return Ok(Some(session));
-            }
-            // Upstream text is redacted: `DialError` carries no payload.
-            Ok(Err(error)) => {
-                if fatal_peer_error(&error) {
-                    return Err(DialError);
-                }
-                candidates.remove(0);
-            }
-            // R1: a timed-out candidate is dropped from the list instead of
-            // ending the attempt; the next candidate gets the remaining time.
-            Err(_) => {
-                candidates.remove(0);
-            }
-        }
-    }
-    candidates.clear();
-    Ok(None)
 }
 
 impl Dialer for NativeDialer {
@@ -436,10 +334,15 @@ impl Dialer for NativeDialer {
             .filter(|a| candidate_is_local(**a))
             .count();
         let direct_started = std::time::Instant::now();
-        let connected = dial_candidate_list(&mut self.candidates, deadline, move |address| {
-            let endpoint = Arc::clone(&endpoint);
-            async move { endpoint.connect(peer, address).await }
-        })
+        let connected = dial_candidate_list(
+            &mut self.candidates,
+            &mut self.failed,
+            deadline,
+            move |address| {
+                let endpoint = Arc::clone(&endpoint);
+                async move { endpoint.connect(peer, address).await }
+            },
+        )
         .await;
         if listed > 0 {
             let connected = matches!(connected, Ok(Some(_)));
@@ -572,6 +475,7 @@ impl Dialer for NativeDialer {
         ));
         // A still-valid record can name the socket of the lost process.
         self.candidates.clear();
+        self.failed.clear();
         self.refresh_after_loss = true;
     }
 

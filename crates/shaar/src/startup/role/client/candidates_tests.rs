@@ -1,0 +1,278 @@
+//! Cases of the staggered direct-candidate loop (leaf BDAY-6) over a fake `connect` seam under
+//! paused Tokio time: every timing oracle is exact virtual time and no socket is involved. The
+//! success value is a plain number, so the winner can be told without a real session.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::{future::Future, pin::Pin};
+
+use super::*;
+
+fn dialed(addresses: &[SocketAddr]) -> Vec<SocketAddr> {
+    addresses.to_vec()
+}
+
+type ValueFuture = Pin<Box<dyn Future<Output = Result<u32, NetworkError>>>>;
+
+/// A connect that never answers and records when it is dropped.
+struct Silent(Arc<AtomicBool>);
+
+impl Future for Silent {
+    type Output = Result<u32, NetworkError>;
+
+    fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
+        Poll::Pending
+    }
+}
+
+impl Drop for Silent {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+type StartLog = Arc<Mutex<Vec<(SocketAddr, Duration)>>>;
+
+fn starts(log: &StartLog) -> Vec<(SocketAddr, Duration)> {
+    log.lock().expect("start log lock").clone()
+}
+
+/// The first session wins: a silent first candidate is joined by the second after one stagger,
+/// the second answers, and the silent first is dropped at once. Turns red if the candidates are
+/// dialed one after another again (the answer would come at the first slice or the deadline) or
+/// if the loser is left running.
+#[tokio::test(start_paused = true)]
+async fn the_first_session_wins_and_a_silent_candidate_is_dropped() {
+    let silent = SocketAddr::from(([8, 8, 8, 8], 4242));
+    let answering = SocketAddr::from(([9, 9, 9, 9], 4243));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let log: StartLog = Arc::new(Mutex::new(Vec::new()));
+    let begin = Instant::now();
+    let (flag, record) = (Arc::clone(&dropped), Arc::clone(&log));
+    let connect = move |address: SocketAddr| -> ValueFuture {
+        record
+            .lock()
+            .expect("start log lock")
+            .push((address, begin.elapsed()));
+        if address == silent {
+            Box::pin(Silent(Arc::clone(&flag)))
+        } else {
+            Box::pin(std::future::ready(Ok(7)))
+        }
+    };
+    let (mut candidates, mut failed) = (dialed(&[silent, answering]), Vec::new());
+    let outcome = dial_candidate_list(
+        &mut candidates,
+        &mut failed,
+        begin + Duration::from_secs(3),
+        connect,
+    )
+    .await;
+    assert!(matches!(outcome, Ok(Some(7))));
+    assert_eq!(
+        starts(&log),
+        vec![(silent, Duration::ZERO), (answering, CANDIDATE_STAGGER)]
+    );
+    assert_eq!(begin.elapsed(), CANDIDATE_STAGGER, "no waiting for a slice");
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "the silent loser is dropped"
+    );
+    assert!(candidates.is_empty() && failed.is_empty());
+}
+
+/// A first candidate that answers at once starts nobody else. Turns red if every candidate is
+/// dialed at the start.
+#[tokio::test(start_paused = true)]
+async fn an_answering_first_candidate_starts_no_other_dial() {
+    let first = SocketAddr::from(([8, 8, 8, 8], 4242));
+    let second = SocketAddr::from(([9, 9, 9, 9], 4243));
+    let log: StartLog = Arc::new(Mutex::new(Vec::new()));
+    let begin = Instant::now();
+    let record = Arc::clone(&log);
+    let connect = move |address: SocketAddr| -> ValueFuture {
+        record
+            .lock()
+            .expect("start log lock")
+            .push((address, begin.elapsed()));
+        Box::pin(std::future::ready(Ok(1)))
+    };
+    let (mut candidates, mut failed) = (dialed(&[first, second]), Vec::new());
+    let outcome = dial_candidate_list(
+        &mut candidates,
+        &mut failed,
+        begin + Duration::from_secs(3),
+        connect,
+    )
+    .await;
+    assert!(matches!(outcome, Ok(Some(1))));
+    assert_eq!(starts(&log), vec![(first, Duration::ZERO)]);
+}
+
+/// A record of silent public candidates costs one attempt, not one attempt each (runs 36 to 55
+/// spent 7 to 14 s that way): four candidates start 250 ms apart and all end at the deadline of
+/// 3 s, every one of them recorded as failed. Turns red if the loop goes back to one candidate
+/// per attempt deadline.
+#[tokio::test(start_paused = true)]
+async fn silent_public_candidates_start_a_stagger_apart_and_end_at_one_deadline() {
+    let addresses = dialed(&[
+        SocketAddr::from(([8, 8, 8, 8], 4242)),
+        SocketAddr::from(([8, 8, 4, 4], 4243)),
+        SocketAddr::from(([9, 9, 9, 9], 4244)),
+        SocketAddr::from(([1, 1, 1, 1], 4245)),
+    ]);
+    let log: StartLog = Arc::new(Mutex::new(Vec::new()));
+    let begin = Instant::now();
+    let (record, flag) = (Arc::clone(&log), Arc::new(AtomicBool::new(false)));
+    let connect = move |address: SocketAddr| -> ValueFuture {
+        record
+            .lock()
+            .expect("start log lock")
+            .push((address, begin.elapsed()));
+        Box::pin(Silent(Arc::clone(&flag)))
+    };
+    let (mut candidates, mut failed) = (addresses.clone(), Vec::new());
+    let outcome = dial_candidate_list(
+        &mut candidates,
+        &mut failed,
+        begin + Duration::from_secs(3),
+        connect,
+    )
+    .await;
+    assert!(matches!(outcome, Ok(None)), "the list is exhausted");
+    let expected: Vec<(SocketAddr, Duration)> = (0..)
+        .map(|index| CANDIDATE_STAGGER * index)
+        .zip(addresses.iter())
+        .map(|(at, address)| (*address, at))
+        .collect();
+    assert_eq!(starts(&log), expected);
+    assert_eq!(begin.elapsed(), Duration::from_secs(3));
+    assert_eq!(
+        failed.len(),
+        4,
+        "every silent candidate is recorded as failed"
+    );
+    assert!(candidates.is_empty());
+}
+
+/// A candidate that is refused at once does not make the next one wait for the stagger. Turns
+/// red if the stagger is applied after a failure.
+#[tokio::test(start_paused = true)]
+async fn a_fast_refusal_starts_the_next_candidate_at_once() {
+    let refused = SocketAddr::from(([8, 8, 8, 8], 4242));
+    let silent = SocketAddr::from(([9, 9, 9, 9], 4243));
+    let log: StartLog = Arc::new(Mutex::new(Vec::new()));
+    let begin = Instant::now();
+    let (record, flag) = (Arc::clone(&log), Arc::new(AtomicBool::new(false)));
+    let connect = move |address: SocketAddr| -> ValueFuture {
+        record
+            .lock()
+            .expect("start log lock")
+            .push((address, begin.elapsed()));
+        if address == refused {
+            Box::pin(std::future::ready(Err(NetworkError::Closed)))
+        } else {
+            Box::pin(Silent(Arc::clone(&flag)))
+        }
+    };
+    let (mut candidates, mut failed) = (dialed(&[refused, silent]), Vec::new());
+    let outcome = dial_candidate_list(
+        &mut candidates,
+        &mut failed,
+        begin + Duration::from_secs(3),
+        connect,
+    )
+    .await;
+    assert!(matches!(outcome, Ok(None)));
+    assert_eq!(
+        starts(&log),
+        vec![(refused, Duration::ZERO), (silent, Duration::ZERO)]
+    );
+    assert_eq!(failed.len(), 2);
+}
+
+/// A deadline that ends before the stagger leaves the candidates that were not started in the
+/// list for the next attempt, and the one that was started is recorded as failed. Turns red if
+/// the unstarted ones are dropped with it or the attempt does not end typed.
+#[tokio::test(start_paused = true)]
+async fn a_deadline_before_the_stagger_keeps_the_candidates_that_never_started() {
+    let first = SocketAddr::from(([8, 8, 8, 8], 4242));
+    let second = SocketAddr::from(([9, 9, 9, 9], 4243));
+    let third = SocketAddr::from(([1, 1, 1, 1], 4244));
+    let log: StartLog = Arc::new(Mutex::new(Vec::new()));
+    let begin = Instant::now();
+    let (record, flag) = (Arc::clone(&log), Arc::new(AtomicBool::new(false)));
+    let connect = move |address: SocketAddr| -> ValueFuture {
+        record
+            .lock()
+            .expect("start log lock")
+            .push((address, begin.elapsed()));
+        Box::pin(Silent(Arc::clone(&flag)))
+    };
+    let (mut candidates, mut failed) = (dialed(&[first, second, third]), Vec::new());
+    let outcome = dial_candidate_list(
+        &mut candidates,
+        &mut failed,
+        begin + Duration::from_millis(100),
+        connect,
+    )
+    .await;
+    assert_eq!(
+        outcome.err(),
+        Some(DialError),
+        "the deadline ends the attempt"
+    );
+    assert_eq!(starts(&log), vec![(first, Duration::ZERO)]);
+    assert_eq!(failed, dialed(&[first]));
+    assert_eq!(candidates, dialed(&[second, third]));
+}
+
+/// A denial from a candidate that started later ends the attempt at once and keeps the whole
+/// list, as the denial of the first does. Turns red if a denial is taken for an ordinary failure
+/// once more than one candidate is in flight.
+#[tokio::test(start_paused = true)]
+async fn a_denial_from_a_later_candidate_ends_the_attempt_and_keeps_the_list() {
+    let silent = SocketAddr::from(([8, 8, 8, 8], 4242));
+    let denied = SocketAddr::from(([9, 9, 9, 9], 4243));
+    let begin = Instant::now();
+    let flag = Arc::new(AtomicBool::new(false));
+    let connect = move |address: SocketAddr| -> ValueFuture {
+        if address == denied {
+            Box::pin(std::future::ready(Err(NetworkError::AccessDenied)))
+        } else {
+            Box::pin(Silent(Arc::clone(&flag)))
+        }
+    };
+    let (mut candidates, mut failed) = (dialed(&[silent, denied]), Vec::new());
+    let outcome = dial_candidate_list(
+        &mut candidates,
+        &mut failed,
+        begin + Duration::from_secs(3),
+        connect,
+    )
+    .await;
+    assert_eq!(outcome.err(), Some(DialError));
+    assert_eq!(begin.elapsed(), CANDIDATE_STAGGER);
+    assert_eq!(candidates, dialed(&[silent, denied]));
+}
+
+/// A fresh record does not list again an address that already failed for it, and lists the
+/// others in their order (leaf BDAY-6). Turns red if the failed set is ignored, so every cycle
+/// of attempts would spend its slice on the same silent address before the punch.
+#[test]
+fn a_failed_address_is_not_listed_again_for_the_same_record() {
+    let a = SocketAddr::from(([8, 8, 8, 8], 4242));
+    let b = SocketAddr::from(([9, 9, 9, 9], 4243));
+    let c = SocketAddr::from(([10, 0, 2, 2], 4244));
+    let mut record = dialed(&[a, b, c]);
+    without_failed(&mut record, &[b]);
+    assert_eq!(record, dialed(&[a, c]));
+    without_failed(&mut record, &[]);
+    assert_eq!(record, dialed(&[a, c]), "nothing failed, nothing dropped");
+    without_failed(&mut record, &[c, a]);
+    assert!(
+        record.is_empty(),
+        "a record of failed addresses lists nothing"
+    );
+}

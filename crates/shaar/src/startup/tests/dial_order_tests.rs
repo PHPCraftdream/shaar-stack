@@ -8,6 +8,8 @@
 use std::{future::Future, pin::Pin, sync::Mutex, time::Duration};
 
 use super::*;
+use crate::network::NetworkError;
+use crate::startup::role::client::candidates::public_first_order;
 
 type ConnectFuture = Pin<Box<dyn Future<Output = Result<Session, NetworkError>>>>;
 
@@ -113,10 +115,12 @@ async fn silent_first_candidate_yields_to_the_second_inside_one_attempt() {
     let first = SocketAddr::from(([10, 0, 2, 2], 4242));
     let second = SocketAddr::from(([10, 0, 2, 3], 4243));
     let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut failed = Vec::new();
     let mut candidates = dialed(&[first, second]);
     let started = Instant::now();
     let outcome = dial_candidate_list(
         &mut candidates,
+        &mut failed,
         started + Duration::from_secs(10),
         connect_seam(Arc::clone(&calls), dialed(&[first])),
     )
@@ -134,8 +138,8 @@ async fn silent_first_candidate_yields_to_the_second_inside_one_attempt() {
 
 /// (b) Every timed-out candidate is dropped from the list: three silent
 /// candidates are dialed exactly once each — no same-dial retry — and the
-/// list is empty afterwards. The previous behavior ended the attempt on the
-/// first timeout with the candidate retained.
+/// list is empty afterwards. They start 250 ms apart (leaf BDAY-6), so the
+/// three slices overlap and end at 1.5 s instead of 3 s.
 #[tokio::test(start_paused = true)]
 async fn timed_out_candidates_are_dropped_and_not_retried_in_the_same_dial() {
     let addresses = dialed(&[
@@ -144,10 +148,12 @@ async fn timed_out_candidates_are_dropped_and_not_retried_in_the_same_dial() {
         SocketAddr::from(([10, 0, 2, 4], 4244)),
     ]);
     let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut failed = Vec::new();
     let mut candidates = dialed(&addresses);
     let started = Instant::now();
     let outcome = dial_candidate_list(
         &mut candidates,
+        &mut failed,
         started + Duration::from_secs(30),
         connect_seam(Arc::clone(&calls), dialed(&addresses)),
     )
@@ -161,10 +167,11 @@ async fn timed_out_candidates_are_dropped_and_not_retried_in_the_same_dial() {
     );
     assert_eq!(
         started.elapsed(),
-        Duration::from_secs(3),
-        "three one-second slices"
+        Duration::from_millis(1_500),
+        "three one-second slices that start 250 ms apart end together at 1.5 s"
     );
     assert!(candidates.is_empty());
+    assert_eq!(failed, addresses, "each timed-out candidate is recorded");
 }
 
 /// (c) When nothing works the candidate phase still ends bounded inside the
@@ -176,10 +183,12 @@ async fn all_silent_candidates_end_bounded_inside_the_attempt_budget() {
     let first = SocketAddr::from(([10, 0, 2, 2], 4242));
     let second = SocketAddr::from(([127, 0, 0, 1], 4243));
     let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut failed = Vec::new();
     let mut candidates = dialed(&[first, second]);
     let started = Instant::now();
     let outcome = dial_candidate_list(
         &mut candidates,
+        &mut failed,
         started + Duration::from_secs(3),
         connect_seam(Arc::clone(&calls), dialed(&[first, second])),
     )
@@ -191,8 +200,8 @@ async fn all_silent_candidates_end_bounded_inside_the_attempt_budget() {
     );
     assert_eq!(
         started.elapsed(),
-        Duration::from_secs(2),
-        "two slices inside 3 s"
+        Duration::from_millis(1_250),
+        "two overlapping slices inside 3 s"
     );
 }
 
@@ -203,10 +212,12 @@ async fn all_silent_candidates_end_bounded_inside_the_attempt_budget() {
 async fn silent_public_first_candidate_keeps_the_full_attempt_deadline() {
     let public = SocketAddr::from(([8, 8, 8, 8], 4242));
     let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut failed = Vec::new();
     let mut candidates = dialed(&[public]);
     let started = Instant::now();
     let outcome = dial_candidate_list(
         &mut candidates,
+        &mut failed,
         started + Duration::from_secs(3),
         connect_seam(Arc::clone(&calls), dialed(&[public])),
     )
@@ -231,10 +242,12 @@ async fn answering_public_candidate_is_dropped_at_once_before_the_local_slice() 
     let public = SocketAddr::from(([8, 8, 8, 8], 4242));
     let local = SocketAddr::from(([10, 0, 2, 3], 4243));
     let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut failed = Vec::new();
     let mut candidates = dialed(&[public, local]);
     let started = Instant::now();
     let outcome = dial_candidate_list(
         &mut candidates,
+        &mut failed,
         started + Duration::from_secs(30),
         connect_seam(Arc::clone(&calls), dialed(&[local])),
     )
@@ -257,10 +270,12 @@ async fn answering_public_candidate_is_dropped_at_once_before_the_local_slice() 
 async fn silent_private_only_record_reaches_the_relay_phase() {
     let private = SocketAddr::from(([10, 0, 2, 2], 4242));
     let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut failed = Vec::new();
     let mut candidates = dialed(&[private]);
     let started = Instant::now();
     let outcome = dial_candidate_list(
         &mut candidates,
+        &mut failed,
         started + Duration::from_secs(3),
         connect_seam(Arc::clone(&calls), dialed(&[private])),
     )
@@ -293,10 +308,12 @@ async fn denied_key_refusal_still_ends_the_attempt_immediately() {
             Box::pin(std::future::pending::<Result<Session, NetworkError>>()) as ConnectFuture
         }
     };
+    let mut failed = Vec::new();
     let mut candidates = dialed(&[denied, later]);
     let started = Instant::now();
     let outcome = dial_candidate_list(
         &mut candidates,
+        &mut failed,
         started + Duration::from_secs(30),
         &mut connect,
     )
@@ -327,10 +344,12 @@ async fn denied_key_refusal_still_ends_the_attempt_immediately() {
 async fn no_configured_relay_ends_the_attempt_typed_after_the_direct_phase() {
     let private = SocketAddr::from(([10, 0, 2, 2], 4242));
     let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut failed = Vec::new();
     let mut candidates = dialed(&[private]);
     let started = Instant::now();
     let outcome = dial_candidate_list(
         &mut candidates,
+        &mut failed,
         started + Duration::from_secs(3),
         connect_seam(Arc::clone(&calls), dialed(&[private])),
     )
