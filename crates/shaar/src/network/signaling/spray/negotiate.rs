@@ -183,6 +183,12 @@ impl Cooldown {
         Admit::Fresh
     }
 
+    /// Forgets the booking of `peer`: its next Offer is fresh again (an Offer that nobody answered
+    /// started no trial, so it need not hold the peer off for ten minutes).
+    pub(crate) fn forget(&mut self, peer: [u8; 32]) {
+        self.last.remove(&peer);
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.last.len()
     }

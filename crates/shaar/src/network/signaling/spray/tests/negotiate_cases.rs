@@ -303,6 +303,21 @@ fn the_cooldown_remembers_a_bounded_number_of_peers_and_drops_the_oldest() {
 }
 
 #[test]
+fn a_forgotten_peer_is_fresh_again_inside_the_pause_and_forgetting_an_unknown_one_changes_nothing()
+{
+    let now = Instant::now();
+    let mut cooldown = Cooldown::new();
+    assert_eq!(cooldown.admit(PEER, 1, now), Admit::Fresh);
+    assert_eq!(cooldown.admit(PEER, 2, now), Admit::Refused);
+    cooldown.forget(PEER);
+    assert_eq!(cooldown.len(), 0);
+    assert_eq!(cooldown.admit(PEER, 2, now), Admit::Fresh);
+    cooldown.forget([9; 32]);
+    assert_eq!(cooldown.len(), 1);
+    assert_eq!(cooldown.admit(PEER, 3, now), Admit::Refused);
+}
+
+#[test]
 fn a_hit_report_is_taken_once_and_only_for_its_epoch_and_token() {
     let agreement = Agreement {
         epoch: 7,
