@@ -11,7 +11,10 @@
 use std::{
     fmt, io,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
+    },
     task::{Context, Poll, Waker},
 };
 
@@ -69,6 +72,21 @@ struct State {
 struct Shared {
     state: Mutex<State>,
     local: Watchable<Vec<CustomAddr>>,
+    /// Counters that only report; nothing reads one to decide anything, so relaxed is enough.
+    sent: AtomicU64,
+    received: AtomicU64,
+    dropped: AtomicU64,
+}
+
+/// What passed through a hit transport so far, in datagrams.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HitCounts {
+    /// Datagrams that QUIC sent through the hit socket.
+    pub sent: u64,
+    /// Datagrams from the hit peer that were handed to QUIC.
+    pub received: u64,
+    /// Datagrams that arrived and were kept from QUIC: another source, or the caller's `reject`.
+    pub dropped: u64,
 }
 
 impl Shared {
@@ -104,6 +122,9 @@ impl HitTransport {
         let shared = Arc::new(Shared {
             state: Mutex::new(State::default()),
             local: Watchable::new(Vec::new()),
+            sent: AtomicU64::new(0),
+            received: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
         });
         let handle = HitHandle {
             shared: shared.clone(),
@@ -162,6 +183,15 @@ impl HitHandle {
     /// Whether a socket is attached now.
     pub fn is_attached(&self) -> bool {
         self.shared.state().attached.is_some()
+    }
+
+    /// The datagrams that passed so far; the counts are not reset by a detach.
+    pub fn counts(&self) -> HitCounts {
+        HitCounts {
+            sent: self.shared.sent.load(Ordering::Relaxed),
+            received: self.shared.received.load(Ordering::Relaxed),
+            dropped: self.shared.dropped.load(Ordering::Relaxed),
+        }
     }
 }
 
@@ -261,6 +291,7 @@ impl CustomEndpoint for Bound {
             };
             let length = read.filled().len();
             if from != SocketAddr::V4(peer) || reject(&bufs[count][..length]) {
+                self.shared.dropped.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
             metas[count] = noq_udp::RecvMeta::default();
@@ -270,6 +301,9 @@ impl CustomEndpoint for Bound {
             count += 1;
         }
         if count != 0 {
+            self.shared
+                .received
+                .fetch_add(count as u64, Ordering::Relaxed);
             return Poll::Ready(Ok(count));
         }
         if !drained {
@@ -323,6 +357,10 @@ impl CustomSender for Sender {
         }
         socket
             .poll_send_to(cx, transmit.contents, SocketAddr::V4(peer))
-            .map(|sent| sent.map(|_| ()))
+            .map(|sent| {
+                sent.map(|_| {
+                    self.0.sent.fetch_add(1, Ordering::Relaxed);
+                })
+            })
     }
 }

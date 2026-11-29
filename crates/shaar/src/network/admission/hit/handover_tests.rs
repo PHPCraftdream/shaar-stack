@@ -120,6 +120,13 @@ async fn two_hits_become_sessions_that_carry_a_stream_while_the_trial_datagrams_
         let opened = open_pair().await;
         assert_eq!(opened.client.peer_id(), key(0xD2));
         assert_eq!(opened.server.peer_id(), key(0xD1));
+        // A session of a handover knows when it was established, and the age grows.
+        let first = opened
+            .client
+            .established_age()
+            .expect("a hit session has an age");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(opened.client.established_age().unwrap() > first);
         echo(&opened.client, &opened.server).await;
         echo(&opened.server, &opened.client).await;
         // The session holds a slot of the role's pool for as long as it lives, and gives it back.
@@ -226,7 +233,7 @@ async fn a_delivered_hit_reaches_the_receiver_and_a_failed_one_delivers_nothing(
         let (server_socket, server_address) = socket().await;
         let (delivered, dialed) = tokio::join!(
             sink.deliver(server_socket, client_address, Direction::Accept),
-            client.open(
+            client.open_counted(
                 client_socket,
                 server_address,
                 Direction::Dial(key(0xD2)),
@@ -234,7 +241,11 @@ async fn a_delivered_hit_reaches_the_receiver_and_a_failed_one_delivers_nothing(
             ),
         );
         assert!(delivered);
+        let (dialed, counts) = dialed;
         let dialed = dialed.unwrap();
+        // The handshake went both ways through the hit socket, and nothing was kept from QUIC.
+        assert!(counts.sent > 0 && counts.received > 0, "{counts:?}");
+        assert_eq!(counts.dropped, 0, "{counts:?}");
         let received = receiver
             .try_recv()
             .expect("the session reached the receiver");
@@ -259,13 +270,22 @@ async fn a_delivered_hit_reaches_the_receiver_and_a_failed_one_delivers_nothing(
 #[test]
 fn the_handover_line_names_the_outcome_and_the_time_and_nothing_else() {
     use super::handover::{failure_token, outcome_line};
+    let counts = HitCounts {
+        sent: 12,
+        received: 9,
+        dropped: 3,
+    };
     assert_eq!(
-        outcome_line(Ok(()), Duration::from_millis(1234)),
-        "shaar: spray handover outcome=ok elapsed_ms=1234"
+        outcome_line(Ok(()), Duration::from_millis(1234), counts),
+        "shaar: spray handover outcome=ok elapsed_ms=1234 quic_tx=12 quic_rx=9 quic_dropped=3"
     );
     assert_eq!(
-        outcome_line(Err("deadline"), Duration::from_millis(15_001)),
-        "shaar: spray handover outcome=failed:deadline elapsed_ms=15001"
+        outcome_line(
+            Err("deadline"),
+            Duration::from_millis(15_001),
+            HitCounts::default()
+        ),
+        "shaar: spray handover outcome=failed:deadline elapsed_ms=15001 quic_tx=0 quic_rx=0 quic_dropped=0"
     );
     for (error, token) in [
         (NetworkError::Deadline, "deadline"),

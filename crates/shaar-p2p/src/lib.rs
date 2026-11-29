@@ -12,8 +12,8 @@ mod executor;
 mod packet;
 
 pub use bridge::{
-    HIT_TRANSPORT_ID, HitHandle, HitTransport, PUNCH_MAGIC, PunchInbound, PunchPort, PunchSender,
-    Reject, SignalingPump, SignalingTransport, hit_custom_addr, hit_endpoint,
+    HIT_TRANSPORT_ID, HitCounts, HitHandle, HitTransport, PUNCH_MAGIC, PunchInbound, PunchPort,
+    PunchSender, Reject, SignalingPump, SignalingTransport, hit_custom_addr, hit_endpoint,
 };
 pub use carrier::{
     Carrier, CarrierHandle, DiscoveredRelay, Link, Received, RelayAddr, RelayLease, Route,

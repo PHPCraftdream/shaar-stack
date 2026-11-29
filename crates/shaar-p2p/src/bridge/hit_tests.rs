@@ -138,6 +138,11 @@ async fn two_endpoints_exchange_bytes_over_attached_loopback_sockets() {
         assert_eq!(client_id, a.id());
         assert_eq!(got, b"ping over the hit socket");
         assert_eq!(reply, b"pong");
+        // Both directions of QUIC passed on both sockets, and nothing was dropped.
+        for counts in [ha.counts(), hb.counts()] {
+            assert!(counts.sent > 0 && counts.received > 0, "{counts:?}");
+            assert_eq!(counts.dropped, 0, "{counts:?}");
+        }
         a.close().await;
         b.close().await;
     })
@@ -164,6 +169,15 @@ async fn only_the_hit_peer_and_only_what_the_caller_does_not_reject_reaches_quic
     peer.send_to(b"quic packet", mine_addr).await.unwrap();
     let got = receive(&mut bound, Duration::from_secs(5)).await;
     assert_eq!(got, [b"quic packet".to_vec()]);
+    // The two that were kept from QUIC count as dropped, never as received.
+    assert_eq!(
+        handle.counts(),
+        HitCounts {
+            sent: 0,
+            received: 1,
+            dropped: 2
+        }
+    );
     assert!(
         receive(&mut bound, Duration::from_millis(200))
             .await

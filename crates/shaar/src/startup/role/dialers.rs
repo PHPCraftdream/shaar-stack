@@ -401,6 +401,13 @@ impl Dialer for NativeDialer {
             if let Some(events) = &self.events {
                 events.capture_native(&session);
             }
+            // How long the session waited for this attempt (leaf BDAY-4a): a number, nothing else.
+            if let Some(age) = session.established_age() {
+                eprintln!(
+                    "shaar: spray handover adopted waited_ms={}",
+                    age.as_millis()
+                );
+            }
             emit(client_route(
                 RoutePath::Native,
                 ResolveObservation::from_answer(None),

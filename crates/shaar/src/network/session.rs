@@ -17,6 +17,8 @@ pub struct Session {
     pub(super) _admission: OwnedSemaphorePermit,
     /// Set only by the hit endpoint: its one custom path is the direct path of the session.
     pub(super) direct_custom: bool,
+    /// When a hit session was established; `None` for every other session.
+    pub(super) established: Option<std::time::Instant>,
     /// Set only by the handover: the hit endpoint lives and ends with its session, because iroh
     /// ends an endpoint that is dropped without a close and the socket of the hit with it.
     pub(super) owner: Option<super::admission::hit::HitEndpoint>,
@@ -25,6 +27,11 @@ pub struct Session {
 impl Session {
     pub fn peer_id(&self) -> PublicKey {
         self.connection.remote_id()
+    }
+
+    /// How long ago a hit session was established; `None` for every other session.
+    pub(crate) fn established_age(&self) -> Option<std::time::Duration> {
+        self.established.map(|at| at.elapsed())
     }
 
     /// Whether the connection has not been closed, by either side or by a failure.

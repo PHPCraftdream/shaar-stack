@@ -14,7 +14,7 @@ use iroh::{
     endpoint::{IncomingAddr, VarInt},
 };
 use iroh_base::PublicKey;
-use shaar_p2p::{HitHandle, HitTransport, Reject, hit_custom_addr, hit_endpoint};
+use shaar_p2p::{HitCounts, HitHandle, HitTransport, Reject, hit_custom_addr, hit_endpoint};
 use tokio::{
     net::UdpSocket,
     sync::{OwnedSemaphorePermit, Semaphore},
@@ -72,6 +72,11 @@ impl HitEndpoint {
 
     pub(crate) fn id(&self) -> PublicKey {
         self.inner.id()
+    }
+
+    /// The datagrams that passed through the hit socket so far, in each direction.
+    pub(crate) fn counts(&self) -> HitCounts {
+        self.handle.counts()
     }
 
     /// Hands the hit socket and the hit peer's endpoint to the endpoint, once: from now on the
@@ -175,6 +180,7 @@ impl HitEndpoint {
     ) -> Result<Session, NetworkError> {
         let mut session = super::Endpoint::session(connection, admission)?;
         session.direct_custom = true;
+        session.established = Some(std::time::Instant::now());
         Ok(session)
     }
 
