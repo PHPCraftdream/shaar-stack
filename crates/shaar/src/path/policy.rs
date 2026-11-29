@@ -99,6 +99,7 @@ impl PathPolicy {
             Event::AttemptFailed { attempt } => self.attempt_failed(now, attempt),
             Event::YggdrasilReady { generation } => self.observe_yggdrasil(now, generation, true),
             Event::YggdrasilDown { generation } => self.observe_yggdrasil(now, generation, false),
+            Event::Expedite => self.expedite(now),
             Event::Tick => {}
         }
         self.decide(now)
@@ -168,6 +169,15 @@ impl PathPolicy {
             self.next_attempt_at = None;
         } else {
             self.schedule_retry(now);
+        }
+    }
+
+    /// A link is ready for the next attempt (leaf BDAY-6b): it is scheduled now, not after the
+    /// backoff. Nothing changes while native is up, an attempt is in flight, or no attempt is
+    /// scheduled at all (budget spent with no usable fallback).
+    fn expedite(&mut self, now: Millis) {
+        if !self.native.up && self.in_flight.is_none() && self.next_attempt_at.is_some() {
+            self.next_attempt_at = Some(now);
         }
     }
 
@@ -423,5 +433,125 @@ mod boundary_tests {
         );
         assert_eq!(held.step(u64::MAX, Event::Tick), Decision::Closed);
         assert_eq!(held.next_wakeup(), None);
+    }
+}
+
+#[cfg(test)]
+mod expedite_tests {
+    use super::{Decision, Event, Mode, PathKind, PathPolicy, PolicyConfig};
+
+    /// A native-only policy whose first attempt failed at 3 s: the next is due 500 ms later.
+    fn in_backoff() -> PathPolicy {
+        let mut policy =
+            PathPolicy::new(Mode::Signal, PolicyConfig::default(), 0).expect("valid policy");
+        assert!(matches!(
+            policy.step(0, Event::Tick),
+            Decision::AttemptNative { attempt: 1, .. }
+        ));
+        assert_eq!(
+            policy.step(3_000, Event::AttemptFailed { attempt: 1 }),
+            Decision::Wait
+        );
+        policy
+    }
+
+    /// Turns red if the event is ignored (the attempt would wait for 3500) or schedules a
+    /// second attempt while one runs.
+    #[test]
+    fn an_expedite_in_the_backoff_issues_the_next_attempt_now() {
+        let mut policy = in_backoff();
+        assert_eq!(policy.step(3_100, Event::Tick), Decision::Wait);
+        assert_eq!(
+            policy.step(3_100, Event::Expedite),
+            Decision::AttemptNative {
+                attempt: 2,
+                deadline: 6_100
+            }
+        );
+        assert!(policy.attempt_is_in_flight());
+    }
+
+    /// Turns red if an announcement can start a second attempt beside one that is running.
+    #[test]
+    fn an_expedite_changes_nothing_while_an_attempt_runs() {
+        let mut policy =
+            PathPolicy::new(Mode::Signal, PolicyConfig::default(), 0).expect("valid policy");
+        assert!(matches!(
+            policy.step(0, Event::Tick),
+            Decision::AttemptNative { attempt: 1, .. }
+        ));
+        assert_eq!(policy.step(1_000, Event::Expedite), Decision::Wait);
+        assert_eq!(policy.cooldown_deadline(), None);
+        assert!(policy.attempt_is_in_flight());
+    }
+
+    /// Turns red if an announcement schedules an attempt under a native link that is up.
+    #[test]
+    fn an_expedite_changes_nothing_while_native_is_up() {
+        let mut policy =
+            PathPolicy::new(Mode::Signal, PolicyConfig::default(), 0).expect("valid policy");
+        assert!(matches!(
+            policy.step(0, Event::Tick),
+            Decision::AttemptNative { attempt: 1, .. }
+        ));
+        assert_eq!(
+            policy.step(100, Event::NativeUp { generation: 1 }),
+            Decision::Use(PathKind::Native)
+        );
+        assert!(!matches!(
+            policy.step(200, Event::Expedite),
+            Decision::AttemptNative { .. }
+        ));
+        assert_eq!(policy.cooldown_deadline(), None);
+    }
+
+    /// Turns red if an announcement revives attempts after the budget is spent with no fallback.
+    #[test]
+    fn an_expedite_cannot_revive_a_spent_budget_without_a_fallback() {
+        let config = PolicyConfig {
+            max_attempts: 1,
+            ..PolicyConfig::default()
+        };
+        let mut policy = PathPolicy::new(Mode::Signal, config, 0).expect("valid policy");
+        assert!(matches!(
+            policy.step(0, Event::Tick),
+            Decision::AttemptNative { attempt: 1, .. }
+        ));
+        assert_eq!(
+            policy.step(1, Event::AttemptFailed { attempt: 1 }),
+            Decision::NativeExhausted
+        );
+        assert!(!matches!(
+            policy.step(2, Event::Expedite),
+            Decision::AttemptNative { .. }
+        ));
+        assert_eq!(policy.cooldown_deadline(), None);
+    }
+
+    /// With the budget spent and Yggdrasil up, the maintenance attempt also comes at once.
+    #[test]
+    fn an_expedite_brings_the_maintenance_attempt_forward() {
+        let config = PolicyConfig {
+            max_attempts: 1,
+            ..PolicyConfig::default()
+        };
+        let mut policy = PathPolicy::new(Mode::Standby, config, 0).expect("valid policy");
+        assert_eq!(
+            policy.step(0, Event::YggdrasilReady { generation: 1 }),
+            Decision::Use(PathKind::Yggdrasil)
+        );
+        assert!(matches!(
+            policy.step(0, Event::Tick),
+            Decision::AttemptNative { attempt: 1, .. }
+        ));
+        assert_eq!(
+            policy.step(1, Event::AttemptFailed { attempt: 1 }),
+            Decision::NativeExhausted
+        );
+        assert_eq!(policy.step(100, Event::Tick), Decision::Wait);
+        assert!(matches!(
+            policy.step(100, Event::Expedite),
+            Decision::AttemptNative { attempt: 2, .. }
+        ));
     }
 }

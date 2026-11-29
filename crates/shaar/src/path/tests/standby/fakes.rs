@@ -100,6 +100,8 @@ pub(super) struct FakeDial {
     start: Instant,
     close_failures: usize,
     close_ready_at: Option<u64>,
+    ready_at: Option<u64>,
+    ready_calls: usize,
 }
 
 impl FakeDial {
@@ -119,6 +121,8 @@ impl FakeDial {
             start,
             close_failures: 0,
             close_ready_at: None,
+            ready_at: None,
+            ready_calls: 0,
         };
         (dialer, shared)
     }
@@ -133,6 +137,13 @@ impl FakeDial {
     /// The wait is absolute, so an interrupted close resumes where it left off.
     pub(super) fn slow_close(mut self, ready_at_ms: u64) -> Self {
         self.close_ready_at = Some(ready_at_ms);
+        self
+    }
+
+    /// `ready` resolves at this absolute offset and at once afterwards (leaf BDAY-6b); without
+    /// this the dialer never announces a link, as the trait default.
+    pub(super) fn ready_at(mut self, ready_at_ms: u64) -> Self {
+        self.ready_at = Some(ready_at_ms);
         self
     }
 
@@ -178,6 +189,16 @@ impl Dialer for FakeDial {
         let ended = self.offset(Instant::now());
         lock(&self.shared).completed.push((ended, result.is_ok()));
         result
+    }
+
+    /// A spin shows as too many calls: the owner asks again only after a native task ended.
+    async fn ready(&mut self) {
+        let Some(at) = self.ready_at else {
+            return std::future::pending().await;
+        };
+        self.ready_calls += 1;
+        assert!(self.ready_calls <= 8, "ready is polled in a spin");
+        sleep_until(self.at(at)).await;
     }
 
     /// Level-triggered from the scripted instant: a loss in the past resolves at once.

@@ -3,6 +3,7 @@
 //! The standby owner against scripted native and fallback dialers under paused time:
 //! every dial and loss happens at a known millisecond, so each contract has exact offsets.
 
+mod expedite;
 mod fakes;
 mod maintenance;
 mod primary;

@@ -553,3 +553,68 @@ async fn the_dial_takes_the_open_session_of_a_hit_once_and_drops_one_that_closed
     .await
     .expect("mailbox deadline");
 }
+
+/// A session of a hit that waits in the mailbox makes the dial ready, and the next dial takes that
+/// very session. Turns red if `ready` resolves with an empty mailbox, or if the session is lost
+/// between `ready` and `take_session`.
+#[tokio::test]
+async fn a_hit_session_in_the_mailbox_makes_the_dial_ready_and_is_kept_for_the_next_dial() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let (clients, _servers) = hit_pair().await;
+        let (mailbox, receiver) = mpsc::channel(1);
+        let (dial, _started) = dial(None, None);
+        let mut dial = dial.with_mailbox(receiver);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), dial.ready())
+                .await
+                .is_err(),
+            "an empty mailbox is not ready"
+        );
+        mailbox.send(clients).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), dial.ready())
+            .await
+            .expect("the dial becomes ready");
+        let taken = dial
+            .take_session()
+            .expect("the session that made the dial ready");
+        assert!(taken.is_open());
+        assert!(dial.take_session().is_none());
+    })
+    .await
+    .expect("ready deadline");
+}
+
+/// A session that closed while it waited does not make the dial ready; the next open one does.
+/// Turns red if a closed session is announced as a link in hand.
+#[tokio::test]
+async fn a_session_that_closed_in_the_mailbox_does_not_make_the_dial_ready() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let (closed, closed_peer) = hit_pair().await;
+        drop(closed_peer);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while closed.is_open() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the close of the peer is seen");
+        let (open, _open_peer) = hit_pair().await;
+        let (mailbox, receiver) = mpsc::channel(2);
+        let (dial, _started) = dial(None, None);
+        let mut dial = dial.with_mailbox(receiver);
+        mailbox.send(closed).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), dial.ready())
+                .await
+                .is_err(),
+            "a closed session is not a link in hand"
+        );
+        mailbox.send(open).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), dial.ready())
+            .await
+            .expect("the open session makes the dial ready");
+        assert!(dial.take_session().is_some_and(|session| session.is_open()));
+    })
+    .await
+    .expect("ready deadline");
+}

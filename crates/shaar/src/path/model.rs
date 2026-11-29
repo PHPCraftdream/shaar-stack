@@ -42,6 +42,9 @@ pub(crate) enum Event {
     YggdrasilDown { generation: u64 },
     /// Time passed; carries no new fact.
     Tick,
+    /// A native link is in hand and waits for an attempt to take it (leaf BDAY-6b): the next
+    /// attempt starts now instead of at the end of the backoff.
+    Expedite,
     /// The node is shutting down; every later step answers `Closed`.
     Shutdown,
 }
