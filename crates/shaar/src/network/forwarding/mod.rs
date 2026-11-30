@@ -235,13 +235,16 @@ impl Session {
                 pair = self.connection.accept_bi(), if tasks.len() < usize::from(STREAM_LIMIT) => {
                     match pair {
                         Ok(pair) => spawn(&mut tasks, pair),
-                        Err(reason) => match ForwardError::from_connection_error(reason) {
-                            // The peer's application close is a clean session
-                            // end; only a non-application failure is a lost path.
-                            ForwardError::PeerClosed => break Ok(()),
-                            ForwardError::AccessDenied => break Err(ForwardError::AccessDenied),
-                            _ => break Err(ForwardError::PathUnavailable),
-                        },
+                        Err(reason) => {
+                            observe::emit(observe::serve_ended_line(observe::close_cause(&reason)));
+                            match ForwardError::from_connection_error(reason) {
+                                // The peer's application close is a clean session
+                                // end; only a non-application failure is a lost path.
+                                ForwardError::PeerClosed => break Ok(()),
+                                ForwardError::AccessDenied => break Err(ForwardError::AccessDenied),
+                                _ => break Err(ForwardError::PathUnavailable),
+                            }
+                        }
                     }
                 }
             }

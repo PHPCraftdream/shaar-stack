@@ -46,6 +46,36 @@ pub fn server_publication_cut(changed: bool) -> String {
     )
 }
 
+/// The word for why a QUIC connection ended, for the operator trace: never an address, a key, an
+/// error code or text. A variant that is not named reads `other`.
+pub fn close_cause(reason: &iroh::endpoint::ConnectionError) -> &'static str {
+    use iroh::endpoint::ConnectionError;
+    match reason {
+        ConnectionError::ApplicationClosed(_) => "peer-application",
+        ConnectionError::ConnectionClosed(_) => "peer-transport",
+        ConnectionError::Reset => "stateless-reset",
+        ConnectionError::TimedOut => "timed-out",
+        ConnectionError::LocallyClosed => "locally-closed",
+        ConnectionError::VersionMismatch => "version-mismatch",
+        ConnectionError::TransportError(_) => "transport-error",
+        ConnectionError::CidsExhausted => "cids-exhausted",
+        #[allow(unreachable_patterns)]
+        _ => "other",
+    }
+}
+
+/// The line of a forward that failed on its connection (leaf FWD-CAUSE-1): the cause token and
+/// nothing else.
+pub fn forward_lost_line(cause: &str) -> String {
+    format!("shaar: forward lost cause={cause}")
+}
+
+/// The line of a served connection that ended (leaf SERVE-CAUSE-1): the cause token and nothing
+/// else.
+pub fn serve_ended_line(cause: &str) -> String {
+    format!("shaar: serve ended cause={cause}")
+}
+
 fn yes_no(value: bool) -> &'static str {
     if value { "yes" } else { "no" }
 }
@@ -155,5 +185,37 @@ mod tests {
         assert_eq!(kept, "shaar: reflexive port mapping=kept");
         assert!(!kept.contains("49142") && !kept.contains("61000"));
         assert_eq!(PortMapping::Unknown.line(), None);
+    }
+
+    #[test]
+    fn a_closed_connection_gets_one_cause_token_and_the_line_has_one_grammar() {
+        use iroh::endpoint::{ApplicationClose, ConnectionError, VarInt};
+        let application = ConnectionError::ApplicationClosed(ApplicationClose {
+            error_code: VarInt::from_u32(0),
+            reason: "secret text".into(),
+        });
+        for (reason, token) in [
+            (application, "peer-application"),
+            (ConnectionError::Reset, "stateless-reset"),
+            (ConnectionError::TimedOut, "timed-out"),
+            (ConnectionError::LocallyClosed, "locally-closed"),
+            (ConnectionError::VersionMismatch, "version-mismatch"),
+            (ConnectionError::CidsExhausted, "cids-exhausted"),
+        ] {
+            assert_eq!(close_cause(&reason), token, "{reason:?}");
+            assert_eq!(
+                forward_lost_line(close_cause(&reason)),
+                format!("shaar: forward lost cause={token}")
+            );
+            assert_eq!(
+                serve_ended_line(close_cause(&reason)),
+                format!("shaar: serve ended cause={token}")
+            );
+        }
+        // The line carries the token and nothing of the close's own text.
+        assert_eq!(
+            forward_lost_line("open-failed"),
+            "shaar: forward lost cause=open-failed"
+        );
     }
 }

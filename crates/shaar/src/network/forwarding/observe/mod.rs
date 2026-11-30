@@ -23,8 +23,8 @@ pub use nat_filter::{
 };
 pub use nat_ports::{ANSWER_WAIT, DEFAULT_SOCKETS, MAX_SOCKETS, nat_ports};
 pub use trace::{
-    PortMapping, client_direct, client_lookup, client_native_lost, server_publication,
-    server_publication_cut,
+    PortMapping, client_direct, client_lookup, client_native_lost, close_cause, forward_lost_line,
+    serve_ended_line, server_publication, server_publication_cut,
 };
 
 /// Which product emits an operator line.
@@ -235,30 +235,6 @@ pub fn session_line(product: Product, path: RoutePath, outcome: SessionOutcome) 
             "{product}: session path={path} result=error error={code} bytes_in=0 bytes_out=0"
         ),
     }
-}
-
-/// The word for why a QUIC connection ended, for the operator trace: never an address, a key, an
-/// error code or text. A variant that is not named reads `other`.
-pub fn close_cause(reason: &iroh::endpoint::ConnectionError) -> &'static str {
-    use iroh::endpoint::ConnectionError;
-    match reason {
-        ConnectionError::ApplicationClosed(_) => "peer-application",
-        ConnectionError::ConnectionClosed(_) => "peer-transport",
-        ConnectionError::Reset => "stateless-reset",
-        ConnectionError::TimedOut => "timed-out",
-        ConnectionError::LocallyClosed => "locally-closed",
-        ConnectionError::VersionMismatch => "version-mismatch",
-        ConnectionError::TransportError(_) => "transport-error",
-        ConnectionError::CidsExhausted => "cids-exhausted",
-        #[allow(unreachable_patterns)]
-        _ => "other",
-    }
-}
-
-/// The line of a forward that failed on its connection (leaf FWD-CAUSE-1): the cause token and
-/// nothing else.
-pub fn forward_lost_line(cause: &str) -> String {
-    format!("shaar: forward lost cause={cause}")
 }
 
 /// Emits one operator line on stderr.
@@ -661,34 +637,6 @@ mod tests {
             elapsed_ms(Instant::now() + Duration::from_secs(1)),
             0,
             "saturating conversion never wraps a not-yet-elapsed instant"
-        );
-    }
-
-    #[test]
-    fn a_closed_connection_gets_one_cause_token_and_the_line_has_one_grammar() {
-        use iroh::endpoint::{ApplicationClose, ConnectionError, VarInt};
-        let application = ConnectionError::ApplicationClosed(ApplicationClose {
-            error_code: VarInt::from_u32(0),
-            reason: "secret text".into(),
-        });
-        for (reason, token) in [
-            (application, "peer-application"),
-            (ConnectionError::Reset, "stateless-reset"),
-            (ConnectionError::TimedOut, "timed-out"),
-            (ConnectionError::LocallyClosed, "locally-closed"),
-            (ConnectionError::VersionMismatch, "version-mismatch"),
-            (ConnectionError::CidsExhausted, "cids-exhausted"),
-        ] {
-            assert_eq!(close_cause(&reason), token, "{reason:?}");
-            assert_eq!(
-                forward_lost_line(close_cause(&reason)),
-                format!("shaar: forward lost cause={token}")
-            );
-        }
-        // The line carries the token and nothing of the close's own text.
-        assert_eq!(
-            forward_lost_line("open-failed"),
-            "shaar: forward lost cause=open-failed"
         );
     }
 }
