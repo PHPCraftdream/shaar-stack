@@ -421,7 +421,20 @@ async fn a_resume_of_a_key_that_is_not_allowed_is_refused_with_access_denied() {
             server.open(Direction::Accept, window),
         );
         assert_eq!(accepted.err(), Some("access-denied"));
-        assert!(dialed.is_err());
+        // The handshake had completed on the dialer's side when the allowlist was checked, so its
+        // side holds a session that the accepting side then closes with the access-denied code.
+        let session = dialed.unwrap();
+        let reason = tokio::time::timeout(Duration::from_secs(10), session.connection.closed())
+            .await
+            .expect("the denied session is closed");
+        assert!(
+            matches!(
+                reason,
+                iroh::endpoint::ConnectionError::ApplicationClosed(ref close)
+                    if close.error_code == iroh::endpoint::VarInt::from_u32(ACCESS_DENIED)
+            ),
+            "{reason:?}"
+        );
     })
     .await
     .expect("access denied deadline");
