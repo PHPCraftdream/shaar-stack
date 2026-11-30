@@ -90,12 +90,32 @@ impl ForeignSources {
     }
 }
 
+/// Whether the transport may take the source of a QUIC client's first datagram as its peer (leaf
+/// HANDOVER-2): once, and only before the hit peer has spoken.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Follow {
+    #[default]
+    Off,
+    Armed,
+    Done,
+}
+
+/// The least size of a datagram that carries a QUIC client's Initial packet.
+const MIN_INITIAL: usize = 1200;
+
+/// Whether a datagram has the shape of a QUIC client's Initial: a long header with the fixed bit
+/// and the Initial type (those bits are not header-protected), padded to the least size.
+fn is_initial_shape(bytes: &[u8]) -> bool {
+    bytes.len() >= MIN_INITIAL && bytes[0] & 0xF0 == 0xC0
+}
+
 #[derive(Default)]
 struct State {
     attached: Option<Attached>,
     waker: Option<Waker>,
     closed: bool,
     foreign_sources: ForeignSources,
+    follow: Follow,
 }
 
 struct Shared {
@@ -122,6 +142,8 @@ pub struct HitCounts {
     pub foreign: u64,
     /// Distinct sources of those, counted up to four (four reads as four or more).
     pub foreign_sources: u8,
+    /// Whether the transport took the source of the first QUIC datagram as its peer.
+    pub followed: bool,
 }
 
 impl Shared {
@@ -130,6 +152,24 @@ impl Shared {
         self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Takes `source` as the peer when following is armed and the peer has not spoken (`spoken`
+    /// says that a datagram of this poll is already on its way to QUIC). Once.
+    fn follow(&self, source: SocketAddrV4, spoken: bool) -> bool {
+        if spoken || self.received.load(Ordering::Relaxed) != 0 {
+            return false;
+        }
+        let mut state = self.state();
+        if state.follow != Follow::Armed {
+            return false;
+        }
+        let Some(attached) = state.attached.as_mut() else {
+            return false;
+        };
+        attached.peer = source;
+        state.follow = Follow::Done;
+        true
     }
 }
 
@@ -221,14 +261,36 @@ impl HitHandle {
         self.shared.state().attached.is_some()
     }
 
+    /// Lets the transport take, once, the source of the first datagram that has the shape of a QUIC
+    /// client's Initial as its peer, while nothing has come from the hit peer (leaf HANDOVER-2).
+    /// Only the side that accepts the handshake arms it.
+    pub fn follow_first_source(&self) {
+        let mut state = self.shared.state();
+        if state.follow == Follow::Off {
+            state.follow = Follow::Armed;
+        }
+    }
+
+    /// The peer the transport serves now: the hit peer, or the source that it followed; `None`
+    /// without a socket.
+    pub fn peer(&self) -> Option<SocketAddrV4> {
+        self.shared
+            .state()
+            .attached
+            .as_ref()
+            .map(|attached| attached.peer)
+    }
+
     /// The datagrams that passed so far; the counts are not reset by a detach.
     pub fn counts(&self) -> HitCounts {
+        let state = self.shared.state();
         HitCounts {
             sent: self.shared.sent.load(Ordering::Relaxed),
             received: self.shared.received.load(Ordering::Relaxed),
             dropped: self.shared.dropped.load(Ordering::Relaxed),
             foreign: self.shared.foreign.load(Ordering::Relaxed),
-            foreign_sources: self.shared.state().foreign_sources.count(),
+            foreign_sources: state.foreign_sources.count(),
+            followed: state.follow == Follow::Done,
         }
     }
 }
@@ -292,7 +354,7 @@ impl CustomEndpoint for Bound {
         {
             return Poll::Ready(Err(io::ErrorKind::InvalidInput.into()));
         }
-        let (socket, peer, local, reject) = {
+        let (socket, mut peer, local, reject) = {
             let mut state = self.shared.state();
             // Whatever happens below, a later attach or detach wakes this task.
             state.waker = Some(cx.waker().clone());
@@ -328,8 +390,17 @@ impl CustomEndpoint for Bound {
                 Poll::Ready(Ok(from)) => from,
             };
             let length = read.filled().len();
-            let from_peer = from == SocketAddr::V4(peer);
+            let mut from_peer = from == SocketAddr::V4(peer);
             let callers = reject(&bufs[count][..length]);
+            if !from_peer
+                && !callers
+                && let SocketAddr::V4(source) = from
+                && is_initial_shape(&bufs[count][..length])
+                && self.shared.follow(source, count != 0)
+            {
+                peer = source;
+                from_peer = true;
+            }
             if !from_peer || callers {
                 self.shared.dropped.fetch_add(1, Ordering::Relaxed);
                 if !from_peer && !callers {

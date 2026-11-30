@@ -92,7 +92,10 @@ impl Handover {
         }
         let opened = match direction {
             Direction::Dial(key) => tokio::time::timeout(window, endpoint.connect(key)).await,
-            Direction::Accept => tokio::time::timeout(window, endpoint.accept()).await,
+            Direction::Accept => {
+                endpoint.follow_first_source();
+                tokio::time::timeout(window, endpoint.accept()).await
+            }
         }
         .unwrap_or(Err(NetworkError::Deadline));
         let counts = endpoint.counts();
@@ -179,7 +182,8 @@ pub(super) fn failure_token(error: &NetworkError) -> &'static str {
 
 /// The operator line of one handover: the outcome, the time and the counts of the datagrams that
 /// passed through the hit socket (QUIC sent, QUIC received, kept from QUIC, of those from another
-/// source than the hit peer, and how many such sources), nothing else.
+/// source than the hit peer, how many such sources, and whether the transport followed the source
+/// of the first QUIC datagram), nothing else.
 pub(super) fn outcome_line(
     outcome: Result<(), &'static str>,
     elapsed: Duration,
@@ -190,12 +194,13 @@ pub(super) fn outcome_line(
         Err(token) => format!("failed:{token}"),
     };
     format!(
-        "shaar: spray handover outcome={outcome} elapsed_ms={} quic_tx={} quic_rx={} quic_dropped={} quic_foreign={} foreign_sources={}",
+        "shaar: spray handover outcome={outcome} elapsed_ms={} quic_tx={} quic_rx={} quic_dropped={} quic_foreign={} foreign_sources={} quic_follow={}",
         elapsed.as_millis(),
         counts.sent,
         counts.received,
         counts.dropped,
         counts.foreign,
-        counts.foreign_sources
+        counts.foreign_sources,
+        u8::from(counts.followed)
     )
 }

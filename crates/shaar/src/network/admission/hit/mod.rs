@@ -165,9 +165,16 @@ impl HitEndpoint {
         Self::session(connection, admission)
     }
 
-    /// Whether a source is the attached hit peer and nothing else.
+    /// Lets the transport follow the source of the first QUIC datagram when the hit peer has said
+    /// nothing (leaf HANDOVER-2); the side that accepts the handshake calls it before `accept`.
+    pub(crate) fn follow_first_source(&self) {
+        self.handle.follow_first_source();
+    }
+
+    /// Whether a source is the peer that the transport serves now (the hit peer, or the source it
+    /// followed) and nothing else.
     fn is_peer(&self, source: &IncomingAddr) -> bool {
-        match (source, self.peer) {
+        match (source, self.handle.peer()) {
             (IncomingAddr::Custom(address), Some(peer)) => hit_endpoint(address) == Some(peer),
             _ => false,
         }
