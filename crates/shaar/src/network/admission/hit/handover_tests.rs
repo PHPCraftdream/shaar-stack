@@ -276,10 +276,11 @@ fn the_handover_line_names_the_outcome_and_the_time_and_nothing_else() {
         dropped: 3,
         foreign: 2,
         foreign_sources: 1,
+        followed: false,
     };
     assert_eq!(
         outcome_line(Ok(()), Duration::from_millis(1234), counts),
-        "shaar: spray handover outcome=ok elapsed_ms=1234 quic_tx=12 quic_rx=9 quic_dropped=3 quic_foreign=2 foreign_sources=1"
+        "shaar: spray handover outcome=ok elapsed_ms=1234 quic_tx=12 quic_rx=9 quic_dropped=3 quic_foreign=2 foreign_sources=1 quic_follow=0"
     );
     assert_eq!(
         outcome_line(
@@ -287,20 +288,34 @@ fn the_handover_line_names_the_outcome_and_the_time_and_nothing_else() {
             Duration::from_millis(15_001),
             HitCounts::default()
         ),
-        "shaar: spray handover outcome=failed:deadline elapsed_ms=15001 quic_tx=0 quic_rx=0 quic_dropped=0 quic_foreign=0 foreign_sources=0"
+        "shaar: spray handover outcome=failed:deadline elapsed_ms=15001 quic_tx=0 quic_rx=0 quic_dropped=0 quic_foreign=0 foreign_sources=0 quic_follow=0"
     );
-    // The shape of run 73 of item 67: nothing reached QUIC, every datagram came from a source other
+    // The shape of run 174 of item 80: nothing reached QUIC, every datagram came from a source other
     // than the hit peer's, and the line shows it.
-    let run73 = HitCounts {
+    let run174 = HitCounts {
         sent: 0,
         received: 0,
         dropped: 7,
         foreign: 5,
         foreign_sources: 1,
+        followed: false,
     };
     assert_eq!(
-        outcome_line(Err("deadline"), Duration::from_millis(15_021), run73),
-        "shaar: spray handover outcome=failed:deadline elapsed_ms=15021 quic_tx=0 quic_rx=0 quic_dropped=7 quic_foreign=5 foreign_sources=1"
+        outcome_line(Err("deadline"), Duration::from_millis(15_023), run174),
+        "shaar: spray handover outcome=failed:deadline elapsed_ms=15023 quic_tx=0 quic_rx=0 quic_dropped=7 quic_foreign=5 foreign_sources=1 quic_follow=0"
+    );
+    // A transport that followed the source of the first QUIC datagram says so (leaf HANDOVER-2).
+    let followed = HitCounts {
+        sent: 4,
+        received: 5,
+        dropped: 0,
+        foreign: 0,
+        foreign_sources: 0,
+        followed: true,
+    };
+    assert_eq!(
+        outcome_line(Ok(()), Duration::from_millis(480), followed),
+        "shaar: spray handover outcome=ok elapsed_ms=480 quic_tx=4 quic_rx=5 quic_dropped=0 quic_foreign=0 foreign_sources=0 quic_follow=1"
     );
     for (error, token) in [
         (NetworkError::Deadline, "deadline"),

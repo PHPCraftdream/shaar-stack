@@ -178,7 +178,8 @@ async fn only_the_hit_peer_and_only_what_the_caller_does_not_reject_reaches_quic
             received: 1,
             dropped: 2,
             foreign: 1,
-            foreign_sources: 1
+            foreign_sources: 1,
+            followed: false
         }
     );
     assert!(
@@ -218,7 +219,8 @@ async fn a_quic_sized_datagram_from_another_source_counts_as_foreign_and_never_a
             received: 1,
             dropped: 2,
             foreign: 2,
-            foreign_sources: 1
+            foreign_sources: 1,
+            followed: false
         }
     );
 }
@@ -248,7 +250,8 @@ async fn the_trials_own_datagram_is_dropped_and_never_foreign_from_any_source() 
             received: 1,
             dropped: 2,
             foreign: 0,
-            foreign_sources: 0
+            foreign_sources: 0,
+            followed: false
         }
     );
 }
@@ -399,4 +402,185 @@ async fn a_transport_binds_once() {
         second.err().map(|error| error.kind()),
         Some(io::ErrorKind::AddrInUse)
     );
+}
+
+fn rejects_everything(_: &[u8]) -> bool {
+    true
+}
+
+/// A datagram with the shape of a QUIC client's Initial: a long header, the fixed bit, the Initial
+/// type and the least size.
+fn initial() -> Vec<u8> {
+    vec![0xC3; 1200]
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_armed_transport_follows_the_source_of_the_first_initial_once() {
+    let (transport, handle) = HitTransport::new();
+    let mut bound = transport.bind().unwrap();
+    let (mine, mine_addr) = socket().await;
+    let (named, named_addr) = socket().await;
+    let (actual, actual_addr) = socket().await;
+    let (other, _) = socket().await;
+    handle.attach(mine, named_addr, trial).unwrap();
+    handle.follow_first_source();
+    actual.send_to(&initial(), mine_addr).await.unwrap();
+    assert_eq!(
+        receive(&mut bound, Duration::from_secs(5)).await,
+        [initial()]
+    );
+    assert_eq!(handle.peer(), Some(actual_addr));
+    let counts = handle.counts();
+    assert!(counts.followed, "{counts:?}");
+    // The datagram that was followed is neither dropped nor foreign.
+    assert_eq!(
+        (counts.received, counts.dropped, counts.foreign),
+        (1, 0, 0),
+        "{counts:?}"
+    );
+    // The old peer and a second source with the same shape are foreign now: one switch only.
+    named.send_to(b"old peer", mine_addr).await.unwrap();
+    other.send_to(&initial(), mine_addr).await.unwrap();
+    actual.send_to(b"quic packet", mine_addr).await.unwrap();
+    assert_eq!(
+        receive(&mut bound, Duration::from_secs(5)).await,
+        [b"quic packet".to_vec()]
+    );
+    assert_eq!(handle.peer(), Some(actual_addr));
+    let counts = handle.counts();
+    assert_eq!(
+        (counts.foreign, counts.foreign_sources),
+        (2, 2),
+        "{counts:?}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn nothing_is_followed_once_the_hit_peer_has_spoken() {
+    let (transport, handle) = HitTransport::new();
+    let mut bound = transport.bind().unwrap();
+    let (mine, mine_addr) = socket().await;
+    let (named, named_addr) = socket().await;
+    let (stranger, _) = socket().await;
+    handle.attach(mine, named_addr, trial).unwrap();
+    handle.follow_first_source();
+    named.send_to(b"quic packet", mine_addr).await.unwrap();
+    assert_eq!(
+        receive(&mut bound, Duration::from_secs(5)).await,
+        [b"quic packet".to_vec()]
+    );
+    stranger.send_to(&initial(), mine_addr).await.unwrap();
+    named.send_to(b"quic again", mine_addr).await.unwrap();
+    assert_eq!(
+        receive(&mut bound, Duration::from_secs(5)).await,
+        [b"quic again".to_vec()]
+    );
+    assert_eq!(handle.peer(), Some(named_addr));
+    let counts = handle.counts();
+    assert!(!counts.followed, "{counts:?}");
+    assert_eq!(counts.foreign, 1, "{counts:?}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn only_an_armed_transport_and_only_the_initial_shape_and_not_the_callers_own_is_followed() {
+    // Not armed: the shape alone changes nothing.
+    let (transport, handle) = HitTransport::new();
+    let mut bound = transport.bind().unwrap();
+    let (mine, mine_addr) = socket().await;
+    let (named, named_addr) = socket().await;
+    let (stranger, _) = socket().await;
+    handle.attach(mine, named_addr, trial).unwrap();
+    stranger.send_to(&initial(), mine_addr).await.unwrap();
+    named.send_to(b"quic packet", mine_addr).await.unwrap();
+    assert_eq!(
+        receive(&mut bound, Duration::from_secs(5)).await,
+        [b"quic packet".to_vec()]
+    );
+    assert!(!handle.counts().followed);
+    // Armed, but the datagram is one byte short, or a short header, or a Handshake packet.
+    let (transport, handle) = HitTransport::new();
+    let mut bound = transport.bind().unwrap();
+    let (mine, mine_addr) = socket().await;
+    let (named, named_addr) = socket().await;
+    handle.attach(mine, named_addr, trial).unwrap();
+    handle.follow_first_source();
+    for bytes in [vec![0xC3; 1199], vec![0x43; 1200], vec![0xE3; 1200]] {
+        stranger.send_to(&bytes, mine_addr).await.unwrap();
+    }
+    named.send_to(b"quic packet", mine_addr).await.unwrap();
+    assert_eq!(
+        receive(&mut bound, Duration::from_secs(5)).await,
+        [b"quic packet".to_vec()]
+    );
+    let counts = handle.counts();
+    assert!(!counts.followed, "{counts:?}");
+    assert_eq!(handle.peer(), Some(named_addr));
+    assert_eq!(counts.foreign, 3, "{counts:?}");
+    // Armed and shaped, but the caller's rule names it: never a switch.
+    let (transport, handle) = HitTransport::new();
+    let mut bound = transport.bind().unwrap();
+    let (mine, mine_addr) = socket().await;
+    let (_, named_addr) = socket().await;
+    handle.attach(mine, named_addr, rejects_everything).unwrap();
+    handle.follow_first_source();
+    stranger.send_to(&initial(), mine_addr).await.unwrap();
+    assert!(
+        receive(&mut bound, Duration::from_millis(300))
+            .await
+            .is_empty()
+    );
+    let counts = handle.counts();
+    assert!(!counts.followed, "{counts:?}");
+    assert_eq!((counts.dropped, counts.foreign), (1, 0), "{counts:?}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_real_handshake_completes_when_the_accepting_side_follows_the_dialers_source() {
+    tokio::time::timeout(Duration::from_secs(25), async {
+        let (ta, ha) = HitTransport::new();
+        let (tb, hb) = HitTransport::new();
+        let a = endpoint(ta).await;
+        let b = endpoint(tb).await;
+        let (sa, addr_a) = socket().await;
+        let (sb, addr_b) = socket().await;
+        // The accepting side names an endpoint that is not the dialer's socket: the shape of run 174.
+        let (_named, addr_named) = socket().await;
+        ha.attach(sa, addr_b, never).unwrap();
+        hb.attach(sb, addr_named, never).unwrap();
+        hb.follow_first_source();
+        let remote =
+            EndpointAddr::from_parts(b.id(), [TransportAddr::Custom(hit_custom_addr(addr_b))]);
+        let client = async {
+            let connection = a.connect(remote, ALPN).await.unwrap();
+            let (mut send, mut recv) = connection.open_bi().await.unwrap();
+            send.write_all(b"ping").await.unwrap();
+            send.finish().unwrap();
+            let reply = recv.read_to_end(64).await.unwrap();
+            connection.close(0_u32.into(), b"done");
+            reply
+        };
+        let server = async {
+            let connection = b.accept().await.unwrap().await.unwrap();
+            let (mut send, mut recv) = connection.accept_bi().await.unwrap();
+            let got = recv.read_to_end(64).await.unwrap();
+            send.write_all(b"pong").await.unwrap();
+            send.finish().unwrap();
+            connection.closed().await;
+            got
+        };
+        let (reply, got) = tokio::join!(client, server);
+        assert_eq!(
+            (reply.as_slice(), got.as_slice()),
+            (&b"pong"[..], &b"ping"[..])
+        );
+        let served = hb.counts();
+        assert!(served.followed, "{served:?}");
+        assert_eq!(served.foreign, 0, "{served:?}");
+        assert_eq!(hb.peer(), Some(addr_a));
+        assert!(!ha.counts().followed);
+        a.close().await;
+        b.close().await;
+    })
+    .await
+    .expect("QUIC over a followed source deadline");
 }
