@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #![forbid(unsafe_code)]
 
+use std::time::Duration;
+
 use n0_mainline::errors::{ConcurrencyError, PutError, PutQueryError};
 use n0_mainline::{
     OwnedDhtHandle, OwnedPutAdmission, OwnedPutCleanup, OwnedPutError, OwnedPutOperation,
@@ -119,6 +121,15 @@ pub(super) fn addresses_are_ready(snapshot: &Result<Vec<TransportAddr>, Snapshot
     matches!(snapshot, Ok(addresses) if !addresses.is_empty())
 }
 
+/// The first refresh after an initial publication succeeded (leaf PUT-REACH-1, item 89): the first
+/// put of a Server often reaches few nodes, so a second one follows soon, not after `REFRESH`.
+pub(super) const EARLY_REFRESH: Duration = Duration::from_secs(10);
+
+/// Arms the refresh timer after an initial publication: one early tick, then the regular period.
+pub(super) fn arm_after_initial(timer: &mut tokio::time::Interval) {
+    timer.reset_after(EARLY_REFRESH);
+}
+
 pub(super) fn finish_completed(
     state: &mut PublisherState,
     flight: &mut Flight,
@@ -164,7 +175,7 @@ pub(super) fn finish_completed(
                 let generation = state.generation();
                 publication.send_replace(PublicationStatus::unavailable(generation));
             } else {
-                timer.reset();
+                arm_after_initial(timer);
                 publication.send_replace(PublicationStatus::published(
                     flight.generation,
                     flight.signed_at,
@@ -475,5 +486,28 @@ mod token_tests {
         let policy = RuntimeError::Resolve(super::ResolveError::Policy(RecordError::TooOld));
         assert_eq!(trace_token(&policy), "policy:TooOld");
         assert_eq!(trace_token(&RuntimeError::PutFailed), "put");
+    }
+}
+
+#[cfg(test)]
+mod early_refresh_tests {
+    use super::super::loop_state::REFRESH;
+    use super::{EARLY_REFRESH, arm_after_initial};
+    use std::time::Duration;
+
+    #[tokio::test(start_paused = true)]
+    async fn the_first_refresh_after_an_initial_publication_comes_early_then_every_period() {
+        let mut timer = tokio::time::interval(REFRESH);
+        timer.tick().await;
+        arm_after_initial(&mut timer);
+        let armed = tokio::time::Instant::now();
+        timer.tick().await;
+        let first = armed.elapsed();
+        assert!(first >= EARLY_REFRESH && first < EARLY_REFRESH + Duration::from_secs(1));
+        timer.tick().await;
+        let second = armed.elapsed();
+        assert!(second >= EARLY_REFRESH + REFRESH);
+        assert!(second < EARLY_REFRESH + REFRESH + Duration::from_secs(1));
+        assert!(EARLY_REFRESH < REFRESH);
     }
 }

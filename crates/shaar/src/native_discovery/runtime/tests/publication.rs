@@ -321,7 +321,8 @@ async fn refresh_failure_clears_published() {
     clock.set_wall(1_700_000_060_000_000);
     clock.set_monotonic(60_000_000);
     tokio::time::pause();
-    tokio::time::advance(std::time::Duration::from_secs(60)).await;
+    // The first refresh after an initial publication is early (EARLY_REFRESH, 10 s), not at 60 s.
+    tokio::time::advance(std::time::Duration::from_secs(10)).await;
     tokio::time::resume();
 
     // Resume real network work before capturing and rejecting the refresh PUT.
