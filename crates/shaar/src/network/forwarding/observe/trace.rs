@@ -1,6 +1,8 @@
 //! Further operator trace lines (leaf FIX-2): the record lookup, the direct attempts of one
 //! dial and the NAT port mapping. Counts and typed tokens only: never keys or addresses.
 
+use shaar_p2p::HitSilence;
+
 /// The client's line when one record lookup has finished. `outcome` is `found`, `not-found` or
 /// `failed:<token>`; `record` counts the addresses the record held; `late` says that the route
 /// decision had already stopped waiting for this lookup.
@@ -22,20 +24,32 @@ pub fn client_direct(listed: usize, local: usize, connected: bool, elapsed_ms: u
 
 /// The client's line when its native link ended (leaf LOST-1). `age_ms` is the time since a hit
 /// session was established (`-` for any other session); `reason` is a typed token, never text
-/// from the peer. `max_gap_ms` and `silent_ms` (leaf SILENCE-1) are the longest gap between two
-/// datagrams of the hit path and the time since the last one, `-` when not measured.
+/// from the peer. The silence of a hit session (leaves SILENCE-1 and SILENCE-2: the longest gap
+/// between two datagrams, the time since the last one and the datagrams of another source) is
+/// named by `silence`; every field reads `-` for a session that no hit made.
 pub fn client_native_lost(
     age_ms: Option<u64>,
     reason: &str,
-    max_gap_ms: Option<u64>,
-    silent_ms: Option<u64>,
+    silence: Option<HitSilence>,
 ) -> String {
     format!(
-        "shaar-client: native link lost age_ms={} reason={reason} max_gap_ms={} silent_ms={}",
+        "shaar-client: native link lost age_ms={} reason={reason} {}",
         ms_or_dash(age_ms),
-        ms_or_dash(max_gap_ms),
-        ms_or_dash(silent_ms)
+        silence_fields(silence)
     )
+}
+
+/// The fields of the silence of a hit path, or dashes for a session that no hit made.
+fn silence_fields(silence: Option<HitSilence>) -> String {
+    match silence {
+        Some(silence) => format!(
+            "max_gap_ms={} silent_ms={} quic_foreign={}",
+            ms_or_dash(silence.max_gap_ms),
+            ms_or_dash(silence.silent_ms),
+            silence.foreign
+        ),
+        None => "max_gap_ms=- silent_ms=- quic_foreign=-".to_owned(),
+    }
 }
 
 /// A number of milliseconds, or `-` when it was not measured.
@@ -84,12 +98,12 @@ pub fn forward_lost_line(cause: &str) -> String {
 }
 
 /// The line of a served connection that ended (leaf SERVE-CAUSE-1): the cause token and, for a
-/// session that a hit made, how long its path was silent (leaf SILENCE-1), nothing else.
-pub fn serve_ended_line(cause: &str, max_gap_ms: Option<u64>, silent_ms: Option<u64>) -> String {
+/// session that a hit made, how long its path was silent and how many datagrams of another source
+/// it dropped (leaves SILENCE-1 and SILENCE-2), nothing else.
+pub fn serve_ended_line(cause: &str, silence: Option<HitSilence>) -> String {
     format!(
-        "shaar: serve ended cause={cause} max_gap_ms={} silent_ms={}",
-        ms_or_dash(max_gap_ms),
-        ms_or_dash(silent_ms)
+        "shaar: serve ended cause={cause} {}",
+        silence_fields(silence)
     )
 }
 
@@ -182,17 +196,25 @@ mod tests {
     #[test]
     fn the_lost_link_line_has_the_age_or_a_dash_and_a_token() {
         assert_eq!(
-            client_native_lost(Some(2_239), "timed-out", None, None),
-            "shaar-client: native link lost age_ms=2239 reason=timed-out max_gap_ms=- silent_ms=-"
+            client_native_lost(Some(2_239), "timed-out", None),
+            "shaar-client: native link lost age_ms=2239 reason=timed-out max_gap_ms=- silent_ms=- quic_foreign=-"
         );
         assert_eq!(
-            client_native_lost(None, "paths-gone", None, None),
-            "shaar-client: native link lost age_ms=- reason=paths-gone max_gap_ms=- silent_ms=-"
+            client_native_lost(None, "paths-gone", None),
+            "shaar-client: native link lost age_ms=- reason=paths-gone max_gap_ms=- silent_ms=- quic_foreign=-"
         );
         // A hit session names how long its path was silent (leaf SILENCE-1).
         assert_eq!(
-            client_native_lost(Some(40_648), "timed-out", Some(2_011), Some(5_013)),
-            "shaar-client: native link lost age_ms=40648 reason=timed-out max_gap_ms=2011 silent_ms=5013"
+            client_native_lost(
+                Some(40_648),
+                "timed-out",
+                Some(HitSilence {
+                    max_gap_ms: Some(2_011),
+                    silent_ms: Some(5_013),
+                    foreign: 0
+                })
+            ),
+            "shaar-client: native link lost age_ms=40648 reason=timed-out max_gap_ms=2011 silent_ms=5013 quic_foreign=0"
         );
     }
 
@@ -230,13 +252,20 @@ mod tests {
                 format!("shaar: forward lost cause={token}")
             );
             assert_eq!(
-                serve_ended_line(close_cause(&reason), None, None),
-                format!("shaar: serve ended cause={token} max_gap_ms=- silent_ms=-")
+                serve_ended_line(close_cause(&reason), None),
+                format!("shaar: serve ended cause={token} max_gap_ms=- silent_ms=- quic_foreign=-")
             );
         }
         assert_eq!(
-            serve_ended_line("timed-out", Some(1_998), Some(5_004)),
-            "shaar: serve ended cause=timed-out max_gap_ms=1998 silent_ms=5004"
+            serve_ended_line(
+                "timed-out",
+                Some(HitSilence {
+                    max_gap_ms: Some(1_998),
+                    silent_ms: None,
+                    foreign: 3
+                })
+            ),
+            "shaar: serve ended cause=timed-out max_gap_ms=1998 silent_ms=- quic_foreign=3"
         );
         // The line carries the token and nothing of the close's own text.
         assert_eq!(

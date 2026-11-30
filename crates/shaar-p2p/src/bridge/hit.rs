@@ -149,6 +149,8 @@ fn millis(duration: Duration) -> u64 {
 pub struct HitSilence {
     pub max_gap_ms: Option<u64>,
     pub silent_ms: Option<u64>,
+    /// Datagrams from another source so far (leaf SILENCE-2): the count of `HitCounts::foreign`.
+    pub foreign: u64,
 }
 
 /// What passed through a hit transport so far, in datagrams.
@@ -321,12 +323,17 @@ impl HitHandle {
     /// went to QUIC.
     pub fn silence(&self) -> HitSilence {
         let last = self.shared.last_rx_ms.load(Ordering::Relaxed);
+        let foreign = self.shared.foreign.load(Ordering::Relaxed);
         if last == NO_RX {
-            return HitSilence::default();
+            return HitSilence {
+                foreign,
+                ..HitSilence::default()
+            };
         }
         HitSilence {
             max_gap_ms: Some(self.shared.max_gap_ms.load(Ordering::Relaxed)),
             silent_ms: Some(millis(self.shared.started.elapsed()).saturating_sub(last)),
+            foreign,
         }
     }
 
