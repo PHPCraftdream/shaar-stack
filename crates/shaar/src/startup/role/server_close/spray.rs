@@ -134,7 +134,10 @@ impl<G: Ground> Spray<G> {
             return;
         }
         self.dropped = Some(reason);
-        self.say(format!("shaar: spray offer-in outcome=dropped:{reason}"));
+        let role = spray::role_word(self.ground.role());
+        self.say(format!(
+            "shaar: spray offer-in outcome=dropped:{reason} role={role}"
+        ));
     }
 
     fn say(&mut self, line: String) {
@@ -213,7 +216,7 @@ impl<G: Ground> Spray<G> {
         let _ = link.send_raw(&response.answer, EXCHANGE_BUDGET).await;
         self.answered = Some((admitted.offer.epoch, response.answer));
         self.dropped = None;
-        self.say("shaar: spray offer-in outcome=answered".to_owned());
+        self.say("shaar: spray offer-in outcome=answered role=easy".to_owned());
         if let Some(agreement) = response.start {
             self.trials.spawn(self.ground.run(agreement, port));
         }

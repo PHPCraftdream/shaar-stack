@@ -87,6 +87,11 @@ impl Role {
     }
 }
 
+/// The word of a device's role for the operator lines: `unknown` while no role is classified.
+pub(crate) fn role_word(role: Option<Role>) -> &'static str {
+    role.map_or("unknown", Role::word)
+}
+
 /// What a datagram of the trial says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mark {
