@@ -173,8 +173,16 @@ impl Session {
         result.map_err(|error| match self.connection.close_reason() {
             // Denied and clean-close classification flows through the shared
             // mapping; without a close reason the original error stays.
-            Some(reason) => ForwardError::from_connection_error(reason),
-            None => error,
+            Some(reason) => {
+                observe::emit(observe::forward_lost_line(observe::close_cause(&reason)));
+                ForwardError::from_connection_error(reason)
+            }
+            None => {
+                if matches!(error, ForwardError::PathUnavailable) {
+                    observe::emit(observe::forward_lost_line("open-failed"));
+                }
+                error
+            }
         })
     }
 
