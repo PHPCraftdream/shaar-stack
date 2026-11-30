@@ -16,6 +16,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
     task::{Context, Poll, Waker},
+    time::{Duration, Instant},
 };
 
 use iroh::endpoint::transports::{
@@ -126,6 +127,28 @@ struct Shared {
     received: AtomicU64,
     dropped: AtomicU64,
     foreign: AtomicU64,
+    /// The clock of the silence counters below.
+    started: Instant,
+    /// Milliseconds after `started` of the last batch handed to QUIC; `NO_RX` before the first.
+    last_rx_ms: AtomicU64,
+    /// The longest time between two batches handed to QUIC.
+    max_gap_ms: AtomicU64,
+}
+
+/// Marks that nothing has been handed to QUIC yet.
+const NO_RX: u64 = u64::MAX;
+
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// How long the hit path was silent (leaf SILENCE-1): over the batches of datagrams that were handed
+/// to QUIC, the longest time between two of them and the time since the last one. `None` for both
+/// until the first batch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HitSilence {
+    pub max_gap_ms: Option<u64>,
+    pub silent_ms: Option<u64>,
 }
 
 /// What passed through a hit transport so far, in datagrams.
@@ -152,6 +175,16 @@ impl Shared {
         self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Notes that a batch was handed to QUIC now: the clock is read once per batch.
+    fn note_rx(&self) {
+        let now = millis(self.started.elapsed());
+        let before = self.last_rx_ms.swap(now, Ordering::Relaxed);
+        if before != NO_RX {
+            self.max_gap_ms
+                .fetch_max(now.saturating_sub(before), Ordering::Relaxed);
+        }
     }
 
     /// Takes `source` as the peer when following is armed and the peer has not spoken (`spoken`
@@ -201,6 +234,9 @@ impl HitTransport {
             received: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
             foreign: AtomicU64::new(0),
+            started: Instant::now(),
+            last_rx_ms: AtomicU64::new(NO_RX),
+            max_gap_ms: AtomicU64::new(0),
         });
         let handle = HitHandle {
             shared: shared.clone(),
@@ -279,6 +315,19 @@ impl HitHandle {
             .attached
             .as_ref()
             .map(|attached| attached.peer)
+    }
+
+    /// How long the path was silent (leaf SILENCE-1); both `None` before the first datagram that
+    /// went to QUIC.
+    pub fn silence(&self) -> HitSilence {
+        let last = self.shared.last_rx_ms.load(Ordering::Relaxed);
+        if last == NO_RX {
+            return HitSilence::default();
+        }
+        HitSilence {
+            max_gap_ms: Some(self.shared.max_gap_ms.load(Ordering::Relaxed)),
+            silent_ms: Some(millis(self.shared.started.elapsed()).saturating_sub(last)),
+        }
     }
 
     /// The datagrams that passed so far; the counts are not reset by a detach.
@@ -420,6 +469,7 @@ impl CustomEndpoint for Bound {
             self.shared
                 .received
                 .fetch_add(count as u64, Ordering::Relaxed);
+            self.shared.note_rx();
             return Poll::Ready(Ok(count));
         }
         if !drained {
