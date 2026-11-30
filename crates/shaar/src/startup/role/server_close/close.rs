@@ -5,7 +5,7 @@ use tokio::task::JoinSet;
 
 use crate::config::ServerConfig;
 use crate::network::observe;
-use crate::network::{ForwardError, ServeReport, Session};
+use crate::network::{ForwardError, HitDirection, RESUME_WINDOW, ServeReport, Session, may_resume};
 use crate::path::PathKind;
 use crate::startup::StartupError;
 use crate::startup::StreamHandler;
@@ -28,6 +28,14 @@ impl Drop for ServerParts {
         self.resources
             .restore_live_owners(self.endpoint.take(), self.payload.take());
     }
+}
+
+/// Completes when the stop signal is set or its sender is gone.
+async fn stopped(mut stop: watch::Receiver<bool>) {
+    if *stop.borrow() {
+        return;
+    }
+    let _ = stop.changed().await;
 }
 
 /// Emits the stable OBS-1 session line for one reaped session and answers
@@ -155,24 +163,54 @@ pub(in crate::startup::role) fn spawn_session(
 ) {
     let target = config.target();
     let handler = handler.cloned();
-    let mut stop = stop_rx.clone();
+    let stop_rx = stop_rx.clone();
     sessions.spawn(async move {
-        let stop = async move {
-            if *stop.borrow() {
-                return;
+        let mut resume = session.hit_resume();
+        let mut resumes = 0_u8;
+        loop {
+            let stop = stopped(stop_rx.clone());
+            // `serve` enforces the fixed loopback target and pre-admitted peer; a handler
+            // replaces the target and sees only admitted peers.
+            let result = match handler.clone() {
+                Some(handler) => {
+                    session
+                        .serve_streams(move |peer, stream| handler(peer, stream), stop)
+                        .await
+                }
+                None => session.serve(target, stop).await,
+            };
+            // A hit session that the path lost (leaf RESUME-1) is accepted again over its own
+            // socket for a while: the mapping may be alive. Anything else ends the task.
+            let lost = matches!(result, Err(ForwardError::PathUnavailable));
+            let kept = if may_resume(lost, resumes) {
+                resume.take()
+            } else {
+                None
+            };
+            drop(session);
+            let Some(kept) = kept else {
+                return (kind, result);
+            };
+            resumes += 1;
+            let began = std::time::Instant::now();
+            let opened = kept
+                .open_until(
+                    HitDirection::Accept,
+                    RESUME_WINDOW,
+                    stopped(stop_rx.clone()),
+                )
+                .await;
+            observe::emit(observe::native_resume_line(
+                opened.as_ref().map(|_| ()).map_err(|token| *token),
+                observe::elapsed_ms(began),
+            ));
+            match opened {
+                Ok(next) => {
+                    resume = next.hit_resume();
+                    session = next;
+                }
+                Err(_) => return (kind, result),
             }
-            let _ = stop.changed().await;
-        };
-        // `serve` enforces the fixed loopback target and pre-admitted peer; a handler
-        // replaces the target and sees only admitted peers.
-        let result = match handler {
-            Some(handler) => {
-                session
-                    .serve_streams(move |peer, stream| handler(peer, stream), stop)
-                    .await
-            }
-            None => session.serve(target, stop).await,
-        };
-        (kind, result)
+        }
     });
 }

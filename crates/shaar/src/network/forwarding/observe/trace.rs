@@ -52,6 +52,17 @@ fn silence_fields(silence: Option<HitSilence>) -> String {
     }
 }
 
+/// The line of one resume of a lost hit session over its kept socket (leaf RESUME-1): `ok` or
+/// `failed:<token>` of the handover, and the time it took.
+pub fn native_resume_line(outcome: Result<(), &str>, elapsed_ms: u64) -> String {
+    match outcome {
+        Ok(()) => format!("shaar: native resume outcome=ok elapsed_ms={elapsed_ms}"),
+        Err(token) => {
+            format!("shaar: native resume outcome=failed:{token} elapsed_ms={elapsed_ms}")
+        }
+    }
+}
+
 /// A number of milliseconds, or `-` when it was not measured.
 fn ms_or_dash(value: Option<u64>) -> String {
     value.map_or_else(|| "-".to_owned(), |ms| ms.to_string())
@@ -190,6 +201,18 @@ mod tests {
         assert_eq!(
             client_direct(1, 0, true, 40),
             "shaar-client: direct attempts candidates=1 local=0 connected=yes elapsed_ms=40"
+        );
+    }
+
+    #[test]
+    fn the_resume_line_names_the_outcome_and_the_time() {
+        assert_eq!(
+            native_resume_line(Ok(()), 412),
+            "shaar: native resume outcome=ok elapsed_ms=412"
+        );
+        assert_eq!(
+            native_resume_line(Err("deadline"), 3_001),
+            "shaar: native resume outcome=failed:deadline elapsed_ms=3001"
         );
     }
 

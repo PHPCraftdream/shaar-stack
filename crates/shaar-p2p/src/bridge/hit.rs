@@ -257,6 +257,17 @@ impl HitHandle {
     /// socket attached before. `InvalidInput` for a socket that is not IPv4, `BrokenPipe` once the
     /// endpoint has closed.
     pub fn attach(&self, socket: UdpSocket, peer: SocketAddrV4, reject: Reject) -> io::Result<()> {
+        self.attach_shared(Arc::new(socket), peer, reject)
+    }
+
+    /// [`Self::attach`] for a socket that is shared (leaf RESUME-1): the NAT mapping lives in the
+    /// socket, so a later endpoint can be attached over the same socket after this one is gone.
+    pub fn attach_shared(
+        &self,
+        socket: Arc<UdpSocket>,
+        peer: SocketAddrV4,
+        reject: Reject,
+    ) -> io::Result<()> {
         let SocketAddr::V4(local) = socket.local_addr()? else {
             return Err(io::ErrorKind::InvalidInput.into());
         };
@@ -267,7 +278,7 @@ impl HitHandle {
                 return Err(io::ErrorKind::BrokenPipe.into());
             }
             state.attached = Some(Attached {
-                socket: Arc::new(socket),
+                socket,
                 peer,
                 local: local.clone(),
                 reject,
@@ -279,6 +290,15 @@ impl HitHandle {
             waker.wake();
         }
         Ok(())
+    }
+
+    /// The attached socket, shared: what a resume keeps when the endpoint ends (leaf RESUME-1).
+    pub fn socket(&self) -> Option<Arc<UdpSocket>> {
+        self.shared
+            .state()
+            .attached
+            .as_ref()
+            .map(|attached| attached.socket.clone())
     }
 
     /// Releases the attached socket, if any.

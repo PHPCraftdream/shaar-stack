@@ -309,3 +309,21 @@ async fn attach_rules_one_socket_once_and_no_dial_before_it() {
     let rebound = UdpSocket::bind(first_address).await;
     assert!(rebound.is_ok(), "the attached socket was not released");
 }
+
+#[tokio::test]
+async fn a_background_close_lets_go_of_the_socket_before_anything_yields() {
+    let mut endpoint = bind(0xC1, &[key(0xC2)], pool(2)).await;
+    let (kept, _) = socket().await;
+    let (_other, peer) = socket().await;
+    let kept = Arc::new(kept);
+    endpoint
+        .attach_shared(Arc::clone(&kept), peer, never)
+        .unwrap();
+    let handle = endpoint.handle.clone();
+    assert!(handle.is_attached());
+    endpoint.close_in_background();
+    // The close task has not run yet on this runtime: the socket is free all the same, so that a
+    // new endpoint over it never shares it with this one.
+    assert!(!handle.is_attached());
+    assert_eq!(Arc::strong_count(&kept), 1);
+}

@@ -329,3 +329,164 @@ fn the_handover_line_names_the_outcome_and_the_time_and_nothing_else() {
         assert_eq!(failure_token(&error), token);
     }
 }
+
+/// A hit pair whose sessions know the handover that made them, as the sink leaves them.
+async fn open_resumable_pair() -> (Session, Session) {
+    let client = Arc::new(handover(0xD1, 0xD2, Arc::new(Semaphore::new(2))));
+    let server = Arc::new(handover(0xD2, 0xD1, Arc::new(Semaphore::new(2))));
+    let (client_socket, client_address) = socket().await;
+    let (server_socket, server_address) = socket().await;
+    let window = Duration::from_secs(15);
+    let (dialed, accepted) = tokio::join!(
+        client.open(
+            client_socket,
+            server_address,
+            Direction::Dial(key(0xD2)),
+            window
+        ),
+        server.open(server_socket, client_address, Direction::Accept, window),
+    );
+    let (mut dialed, mut accepted) = (dialed.unwrap(), accepted.unwrap());
+    dialed.resume = Some(client);
+    accepted.resume = Some(server);
+    (dialed, accepted)
+}
+
+/// The kept parts of a hit that has no session any more: two sockets that know each other.
+async fn kept_pair(server_allows: u8) -> (HitResume, HitResume) {
+    let (client_socket, client_address) = socket().await;
+    let (server_socket, server_address) = socket().await;
+    let client = HitResume {
+        socket: Arc::new(client_socket),
+        peer: server_address,
+        handover: Arc::new(handover(0xD1, 0xD2, Arc::new(Semaphore::new(2)))),
+    };
+    let server = HitResume {
+        socket: Arc::new(server_socket),
+        peer: client_address,
+        handover: Arc::new(handover(0xD2, server_allows, Arc::new(Semaphore::new(2)))),
+    };
+    (client, server)
+}
+
+#[tokio::test]
+async fn a_lost_hit_session_comes_back_over_its_own_socket_without_a_new_hit() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let (dialed, accepted) = open_resumable_pair().await;
+        echo(&dialed, &accepted).await;
+        let client_kept = dialed.hit_resume().unwrap();
+        let server_kept = accepted.hit_resume().unwrap();
+        // The sessions end; only the sockets that hold the mappings are kept.
+        drop((dialed, accepted));
+        let window = Duration::from_secs(15);
+        let (dialed, accepted) = tokio::join!(
+            client_kept.open(Direction::Dial(key(0xD2)), window),
+            server_kept.open(Direction::Accept, window),
+        );
+        let (dialed, accepted) = (dialed.unwrap(), accepted.unwrap());
+        echo(&dialed, &accepted).await;
+        // Both ends can be resumed again: the handover and the socket travel with the session.
+        assert!(dialed.hit_resume().is_some() && accepted.hit_resume().is_some());
+    })
+    .await
+    .expect("resume deadline");
+}
+
+#[tokio::test]
+async fn a_resume_that_hears_nothing_fails_in_its_window_and_releases_the_socket() {
+    let (client, server) = kept_pair(0xD1).await;
+    let (client_socket, server_socket) = (client.socket.clone(), server.socket.clone());
+    // The accepting side first: nothing has been sent to it yet.
+    let accepted = server
+        .open(Direction::Accept, Duration::from_millis(400))
+        .await;
+    assert_eq!(accepted.err(), Some("deadline"));
+    let dialed = client
+        .open(Direction::Dial(key(0xD2)), Duration::from_millis(400))
+        .await;
+    assert_eq!(dialed.err(), Some("deadline"));
+    // The endpoints are closed: the clones held here are the last owners of the sockets.
+    assert_eq!(Arc::strong_count(&client_socket), 1);
+    assert_eq!(Arc::strong_count(&server_socket), 1);
+}
+
+#[tokio::test]
+async fn a_resume_of_a_key_that_is_not_allowed_is_refused_with_access_denied() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        // The accepting side allows another key than the dialer's.
+        let (client, server) = kept_pair(0xD9).await;
+        let window = Duration::from_secs(15);
+        let (dialed, accepted) = tokio::join!(
+            client.open(Direction::Dial(key(0xD2)), window),
+            server.open(Direction::Accept, window),
+        );
+        assert_eq!(accepted.err(), Some("access-denied"));
+        // The handshake had completed on the dialer's side when the allowlist was checked, so its
+        // side holds a session. The accepting side closes its endpoint at once and the close
+        // detaches the socket first (a new endpoint may attach it), so the close frame with the
+        // access-denied code may not leave: the session ends with that code or by its idle timeout.
+        let session = dialed.unwrap();
+        let reason = tokio::time::timeout(Duration::from_secs(10), session.connection.closed())
+            .await
+            .expect("the denied session is closed");
+        assert!(
+            matches!(
+                reason,
+                iroh::endpoint::ConnectionError::TimedOut
+                    | iroh::endpoint::ConnectionError::ApplicationClosed(_)
+            ),
+            "{reason:?}"
+        );
+        if let iroh::endpoint::ConnectionError::ApplicationClosed(close) = &reason {
+            assert_eq!(
+                close.error_code,
+                iroh::endpoint::VarInt::from_u32(ACCESS_DENIED)
+            );
+        }
+    })
+    .await
+    .expect("access denied deadline");
+}
+
+#[test]
+fn only_a_lost_session_with_resumes_left_is_resumed() {
+    use super::handover::{MAX_RESUMES, may_resume};
+    assert!(may_resume(true, 0));
+    assert!(may_resume(true, MAX_RESUMES - 1));
+    assert!(!may_resume(true, MAX_RESUMES));
+    assert!(!may_resume(false, 0));
+}
+
+#[test]
+fn only_a_path_loss_is_resumable_by_its_token() {
+    use super::handover::resumable_loss;
+    for token in [
+        "timed-out",
+        "reset",
+        "paths-gone",
+        "transport-closed",
+        "other",
+    ] {
+        assert!(resumable_loss(token), "{token}");
+    }
+    for token in ["peer-closed", "local"] {
+        assert!(!resumable_loss(token), "{token}");
+    }
+}
+
+#[tokio::test]
+async fn a_stop_ends_the_wait_for_a_resume_and_releases_the_socket() {
+    let (_client, server) = kept_pair(0xD1).await;
+    let server_socket = server.socket.clone();
+    let began = tokio::time::Instant::now();
+    let accepted = server
+        .open_until(
+            Direction::Accept,
+            Duration::from_secs(30),
+            tokio::time::sleep(Duration::from_millis(300)),
+        )
+        .await;
+    assert_eq!(accepted.err(), Some("closed"));
+    assert!(began.elapsed() < Duration::from_secs(10));
+    assert_eq!(Arc::strong_count(&server_socket), 1);
+}

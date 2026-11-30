@@ -613,6 +613,7 @@ impl Endpoint {
             direct_custom: false,
             established: None,
             owner: None,
+            resume: None,
         })
     }
 
