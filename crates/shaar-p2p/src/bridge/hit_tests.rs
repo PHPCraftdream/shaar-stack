@@ -612,6 +612,8 @@ async fn the_silence_is_the_longest_gap_between_batches_and_the_time_since_the_l
     );
     let quiet = handle.silence();
     assert_eq!(quiet.max_gap_ms, Some(0), "{quiet:?}");
+    // The datagram of the other source is counted, the trial's own is not (leaf SILENCE-2).
+    assert_eq!(quiet.foreign, 1, "{quiet:?}");
     assert!(quiet.silent_ms.unwrap() >= 250, "{quiet:?}");
     // The next batch closes the gap: it is at least as long as the pause (bounds from below only).
     peer.send_to(b"second", mine_addr).await.unwrap();
