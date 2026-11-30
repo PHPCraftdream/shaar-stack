@@ -34,6 +34,14 @@ impl Session {
         self.established.map(|at| at.elapsed())
     }
 
+    /// How long the hit path of a hit session was silent (leaf SILENCE-1); `None` for every other
+    /// session.
+    pub(crate) fn hit_silence(&self) -> Option<shaar_p2p::HitSilence> {
+        self.owner
+            .as_ref()
+            .map(super::admission::hit::HitEndpoint::silence)
+    }
+
     /// Whether the connection has not been closed, by either side or by a failure.
     pub(crate) fn is_open(&self) -> bool {
         self.connection.close_reason().is_none()

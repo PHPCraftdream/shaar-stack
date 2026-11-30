@@ -476,9 +476,12 @@ impl Dialer for NativeDialer {
     /// cancel-safe: yes — each subscription replays the current path snapshot.
     async fn lost(&mut self, link: &Self::Link) {
         link.native_lost().await;
+        let silence = link.hit_silence().unwrap_or_default();
         emit(client_native_lost(
             link.established_age().map(duration_ms),
             link.loss_token(),
+            silence.max_gap_ms,
+            silence.silent_ms,
         ));
         // A still-valid record can name the socket of the lost process.
         self.candidates.clear();

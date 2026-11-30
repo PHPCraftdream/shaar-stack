@@ -25,7 +25,8 @@ use tokio::sync::mpsc;
 use crate::{CarrierHandle, Datagram, Link, MAX_DATAGRAM, Received};
 pub use driver::SignalingPump;
 pub use hit::{
-    HIT_TRANSPORT_ID, HitCounts, HitHandle, HitTransport, Reject, hit_custom_addr, hit_endpoint,
+    HIT_TRANSPORT_ID, HitCounts, HitHandle, HitSilence, HitTransport, Reject, hit_custom_addr,
+    hit_endpoint,
 };
 use state::{QUEUE, Shared};
 

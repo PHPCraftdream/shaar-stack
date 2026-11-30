@@ -584,3 +584,42 @@ async fn a_real_handshake_completes_when_the_accepting_side_follows_the_dialers_
     .await
     .expect("QUIC over a followed source deadline");
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_silence_is_the_longest_gap_between_batches_and_the_time_since_the_last_one() {
+    let (transport, handle) = HitTransport::new();
+    let mut bound = transport.bind().unwrap();
+    let (mine, mine_addr) = socket().await;
+    let (peer, peer_addr) = socket().await;
+    let (stranger, _) = socket().await;
+    handle.attach(mine, peer_addr, trial).unwrap();
+    // Nothing went to QUIC yet: no gap and no silence are named.
+    assert_eq!(handle.silence(), HitSilence::default());
+    peer.send_to(b"first", mine_addr).await.unwrap();
+    assert_eq!(
+        receive(&mut bound, Duration::from_secs(5)).await,
+        [b"first".to_vec()]
+    );
+    assert_eq!(handle.silence().max_gap_ms, Some(0));
+    // A datagram of another source and one of the trial's own are dropped and break no silence.
+    stranger.send_to(b"stranger", mine_addr).await.unwrap();
+    peer.send_to(b"spr1 trial", mine_addr).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        receive(&mut bound, Duration::from_millis(200))
+            .await
+            .is_empty()
+    );
+    let quiet = handle.silence();
+    assert_eq!(quiet.max_gap_ms, Some(0), "{quiet:?}");
+    assert!(quiet.silent_ms.unwrap() >= 250, "{quiet:?}");
+    // The next batch closes the gap: it is at least as long as the pause (bounds from below only).
+    peer.send_to(b"second", mine_addr).await.unwrap();
+    assert_eq!(
+        receive(&mut bound, Duration::from_secs(5)).await,
+        [b"second".to_vec()]
+    );
+    let after = handle.silence();
+    assert!(after.max_gap_ms.unwrap() >= 250, "{after:?}");
+    assert!(after.silent_ms.is_some(), "{after:?}");
+}

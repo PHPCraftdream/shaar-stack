@@ -236,7 +236,12 @@ impl Session {
                     match pair {
                         Ok(pair) => spawn(&mut tasks, pair),
                         Err(reason) => {
-                            observe::emit(observe::serve_ended_line(observe::close_cause(&reason)));
+                            let silence = self.hit_silence().unwrap_or_default();
+                            observe::emit(observe::serve_ended_line(
+                                observe::close_cause(&reason),
+                                silence.max_gap_ms,
+                                silence.silent_ms,
+                            ));
                             match ForwardError::from_connection_error(reason) {
                                 // The peer's application close is a clean session
                                 // end; only a non-application failure is a lost path.

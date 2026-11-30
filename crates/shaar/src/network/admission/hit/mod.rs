@@ -14,7 +14,9 @@ use iroh::{
     endpoint::{IncomingAddr, VarInt},
 };
 use iroh_base::PublicKey;
-use shaar_p2p::{HitCounts, HitHandle, HitTransport, Reject, hit_custom_addr, hit_endpoint};
+use shaar_p2p::{
+    HitCounts, HitHandle, HitSilence, HitTransport, Reject, hit_custom_addr, hit_endpoint,
+};
 use tokio::{
     net::UdpSocket,
     sync::{OwnedSemaphorePermit, Semaphore},
@@ -77,6 +79,11 @@ impl HitEndpoint {
     /// The datagrams that passed through the hit socket so far, in each direction.
     pub(crate) fn counts(&self) -> HitCounts {
         self.handle.counts()
+    }
+
+    /// How long the hit path was silent (leaf SILENCE-1).
+    pub(crate) fn silence(&self) -> HitSilence {
+        self.handle.silence()
     }
 
     /// Hands the hit socket and the hit peer's endpoint to the endpoint, once: from now on the
