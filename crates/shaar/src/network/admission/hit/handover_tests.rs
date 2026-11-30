@@ -422,7 +422,9 @@ async fn a_resume_of_a_key_that_is_not_allowed_is_refused_with_access_denied() {
         );
         assert_eq!(accepted.err(), Some("access-denied"));
         // The handshake had completed on the dialer's side when the allowlist was checked, so its
-        // side holds a session that the accepting side then closes with the access-denied code.
+        // side holds a session. The accepting side closes its endpoint at once and the close
+        // detaches the socket first (a new endpoint may attach it), so the close frame with the
+        // access-denied code may not leave: the session ends with that code or by its idle timeout.
         let session = dialed.unwrap();
         let reason = tokio::time::timeout(Duration::from_secs(10), session.connection.closed())
             .await
@@ -430,11 +432,17 @@ async fn a_resume_of_a_key_that_is_not_allowed_is_refused_with_access_denied() {
         assert!(
             matches!(
                 reason,
-                iroh::endpoint::ConnectionError::ApplicationClosed(ref close)
-                    if close.error_code == iroh::endpoint::VarInt::from_u32(ACCESS_DENIED)
+                iroh::endpoint::ConnectionError::TimedOut
+                    | iroh::endpoint::ConnectionError::ApplicationClosed(_)
             ),
             "{reason:?}"
         );
+        if let iroh::endpoint::ConnectionError::ApplicationClosed(close) = &reason {
+            assert_eq!(
+                close.error_code,
+                iroh::endpoint::VarInt::from_u32(ACCESS_DENIED)
+            );
+        }
     })
     .await
     .expect("access denied deadline");
@@ -447,4 +455,38 @@ fn only_a_lost_session_with_resumes_left_is_resumed() {
     assert!(may_resume(true, MAX_RESUMES - 1));
     assert!(!may_resume(true, MAX_RESUMES));
     assert!(!may_resume(false, 0));
+}
+
+#[test]
+fn only_a_path_loss_is_resumable_by_its_token() {
+    use super::handover::resumable_loss;
+    for token in [
+        "timed-out",
+        "reset",
+        "paths-gone",
+        "transport-closed",
+        "other",
+    ] {
+        assert!(resumable_loss(token), "{token}");
+    }
+    for token in ["peer-closed", "local"] {
+        assert!(!resumable_loss(token), "{token}");
+    }
+}
+
+#[tokio::test]
+async fn a_stop_ends_the_wait_for_a_resume_and_releases_the_socket() {
+    let (_client, server) = kept_pair(0xD1).await;
+    let server_socket = server.socket.clone();
+    let began = tokio::time::Instant::now();
+    let accepted = server
+        .open_until(
+            Direction::Accept,
+            Duration::from_secs(30),
+            tokio::time::sleep(Duration::from_millis(300)),
+        )
+        .await;
+    assert_eq!(accepted.err(), Some("closed"));
+    assert!(began.elapsed() < Duration::from_secs(10));
+    assert_eq!(Arc::strong_count(&server_socket), 1);
 }

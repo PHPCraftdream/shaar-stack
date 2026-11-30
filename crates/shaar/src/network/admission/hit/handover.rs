@@ -85,6 +85,21 @@ impl Handover {
         direction: Direction,
         window: Duration,
     ) -> (Result<Session, NetworkError>, HitCounts) {
+        self.open_shared_until(socket, peer, direction, window, std::future::pending())
+            .await
+    }
+
+    /// [`Self::open_shared`] that ends with `Closed` when `stop` completes first; the endpoint is
+    /// closed and the socket released on that path too.
+    /// cancel-safe: NO — cancellation drops a bound endpoint without a drain.
+    pub(crate) async fn open_shared_until(
+        &self,
+        socket: Arc<UdpSocket>,
+        peer: SocketAddrV4,
+        direction: Direction,
+        window: Duration,
+        stop: impl std::future::Future<Output = ()>,
+    ) -> (Result<Session, NetworkError>, HitCounts) {
         let allowlist = match Allowlist::new(&self.allowed) {
             Ok(allowlist) => allowlist,
             Err(error) => return (Err(error), HitCounts::default()),
@@ -104,14 +119,20 @@ impl Handover {
             endpoint.close().await;
             return (Err(error), HitCounts::default());
         }
-        let opened = match direction {
-            Direction::Dial(key) => tokio::time::timeout(window, endpoint.connect(key)).await,
-            Direction::Accept => {
-                endpoint.follow_first_source();
-                tokio::time::timeout(window, endpoint.accept()).await
+        let wait = async {
+            match direction {
+                Direction::Dial(key) => tokio::time::timeout(window, endpoint.connect(key)).await,
+                Direction::Accept => {
+                    endpoint.follow_first_source();
+                    tokio::time::timeout(window, endpoint.accept()).await
+                }
             }
-        }
-        .unwrap_or(Err(NetworkError::Deadline));
+            .unwrap_or(Err(NetworkError::Deadline))
+        };
+        let opened = tokio::select! {
+            opened = wait => opened,
+            () = stop => Err(NetworkError::Closed),
+        };
         let counts = endpoint.counts();
         match opened {
             Ok(mut session) => {
@@ -195,6 +216,12 @@ pub(crate) fn may_resume(lost: bool, resumes: u8) -> bool {
     lost && resumes < MAX_RESUMES
 }
 
+/// Whether the end of a link, by its token, is a loss of the path. A close by the peer or by this
+/// side is not: the accepting side does not resume such a session, so a dial would only wait.
+pub(crate) fn resumable_loss(token: &str) -> bool {
+    !matches!(token, "peer-closed" | "local")
+}
+
 impl HitResume {
     /// Dials the peer again, or accepts it again, over the socket that the lost session kept: the
     /// NAT mapping may still be alive. No trial and no search; the token names why it failed.
@@ -204,12 +231,27 @@ impl HitResume {
         direction: Direction,
         window: Duration,
     ) -> Result<Session, &'static str> {
+        self.open_until(direction, window, std::future::pending())
+            .await
+    }
+
+    /// [`Self::open`] that ends with the token `closed` when `stop` completes first, with the
+    /// endpoint closed and the socket released.
+    /// cancel-safe: NO — cancellation drops a bound endpoint without a drain.
+    pub(crate) async fn open_until(
+        self,
+        direction: Direction,
+        window: Duration,
+        stop: impl std::future::Future<Output = ()>,
+    ) -> Result<Session, &'static str> {
         let Self {
             socket,
             peer,
             handover,
         } = self;
-        let (opened, _) = handover.open_shared(socket, peer, direction, window).await;
+        let (opened, _) = handover
+            .open_shared_until(socket, peer, direction, window, stop)
+            .await;
         match opened {
             Ok(mut session) => {
                 session.resume = Some(handover);

@@ -19,6 +19,7 @@ pub(crate) use admission::ProbeHandle;
 pub(crate) use admission::hit::HitResume;
 pub(crate) use admission::hit::handover::{
     Direction as HitDirection, Handover, HitSink, RESUME_DIAL, RESUME_WINDOW, may_resume,
+    resumable_loss,
 };
 pub use error::NetworkError;
 pub use forwarding::{ForwardError, ForwardStats, ServeReport, ServiceStream, observe};

@@ -241,6 +241,9 @@ impl HitEndpoint {
     /// The close of an endpoint that a session owned, started from the session's drop. A drop
     /// outside a runtime has nothing to run it on, and the endpoint is dropped instead.
     pub(in crate::network) fn close_in_background(self) {
+        // Detached before anything yields: a resume attaches a new endpoint to the same socket and
+        // the two must never read it together.
+        self.handle.detach();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(self.close());
         }

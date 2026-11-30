@@ -511,6 +511,7 @@ impl Dialer for NativeDialer {
         ));
         self.resume = link
             .hit_resume()
+            .filter(|_| crate::network::resumable_loss(link.loss_token()))
             .map(|kept| (kept, std::time::Instant::now()));
         // A still-valid record can name the socket of the lost process.
         self.candidates.clear();

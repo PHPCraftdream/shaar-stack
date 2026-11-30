@@ -30,6 +30,14 @@ impl Drop for ServerParts {
     }
 }
 
+/// Completes when the stop signal is set or its sender is gone.
+async fn stopped(mut stop: watch::Receiver<bool>) {
+    if *stop.borrow() {
+        return;
+    }
+    let _ = stop.changed().await;
+}
+
 /// Emits the stable OBS-1 session line for one reaped session and answers
 /// whether the outcome is fatal for the serving role (a task failure is).
 pub(in crate::startup::role) fn reap_session(
@@ -160,13 +168,7 @@ pub(in crate::startup::role) fn spawn_session(
         let mut resume = session.hit_resume();
         let mut resumes = 0_u8;
         loop {
-            let mut stop = stop_rx.clone();
-            let stop = async move {
-                if *stop.borrow() {
-                    return;
-                }
-                let _ = stop.changed().await;
-            };
+            let stop = stopped(stop_rx.clone());
             // `serve` enforces the fixed loopback target and pre-admitted peer; a handler
             // replaces the target and sees only admitted peers.
             let result = match handler.clone() {
@@ -191,7 +193,13 @@ pub(in crate::startup::role) fn spawn_session(
             };
             resumes += 1;
             let began = std::time::Instant::now();
-            let opened = kept.open(HitDirection::Accept, RESUME_WINDOW).await;
+            let opened = kept
+                .open_until(
+                    HitDirection::Accept,
+                    RESUME_WINDOW,
+                    stopped(stop_rx.clone()),
+                )
+                .await;
             observe::emit(observe::native_resume_line(
                 opened.as_ref().map(|_| ()).map_err(|token| *token),
                 observe::elapsed_ms(began),
