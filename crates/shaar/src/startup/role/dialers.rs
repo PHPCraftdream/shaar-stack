@@ -22,7 +22,7 @@ use tokio::time::{Instant, timeout_at};
 use crate::native_discovery::runtime::owner::{ResolvedAddresses, RuntimeError};
 use crate::network::observe::{
     ResolveObservation, RoutePath, client_direct, client_lookup, client_native_lost, client_route,
-    duration_ms, elapsed_ms, emit,
+    duration_ms, elapsed_ms, emit, native_resume_line,
 };
 use crate::network::signaling::{RelayOperations, punch};
 use crate::network::{Session, SignaledEndpoint, YggEndpoint};
@@ -97,6 +97,8 @@ pub(crate) struct NativeDialer {
     /// a fresh record does not list them again until the native link is lost.
     failed: Vec<SocketAddr>,
     refresh_after_loss: bool,
+    /// What the lost hit session left for a resume, with the time of the loss (leaf RESUME-1).
+    resume: Option<(crate::network::HitResume, std::time::Instant)>,
     /// The record lookup an attempt stopped waiting for; the next attempt collects it.
     pending_resolve: Option<JoinHandle<(Duration, Result<ResolvedAddresses, RuntimeError>)>>,
     /// Configured relay pair (pinned address, retained ops handle); present
@@ -146,6 +148,7 @@ impl NativeDialer {
             candidates,
             failed: Vec::new(),
             refresh_after_loss: false,
+            resume: None,
             pending_resolve: None,
             relay,
             punch,
@@ -312,6 +315,31 @@ impl Dialer for NativeDialer {
                 0,
             ));
             return Ok(session);
+        }
+        // A hit session that was just lost may come back over its own socket (leaf RESUME-1): one
+        // bounded dial, before any new search; a failure drops what was kept.
+        if let Some((kept, lost_at)) = self.resume.take()
+            && lost_at.elapsed() <= crate::network::RESUME_WINDOW
+        {
+            let began = std::time::Instant::now();
+            let window = deadline
+                .saturating_duration_since(Instant::now())
+                .min(crate::network::RESUME_DIAL);
+            let opened = kept
+                .open(crate::network::HitDirection::Dial(self.peer), window)
+                .await;
+            emit(native_resume_line(
+                opened.as_ref().map(|_| ()).map_err(|token| *token),
+                elapsed_ms(began),
+            ));
+            if let Ok(session) = opened {
+                emit(client_route(
+                    RoutePath::Native,
+                    ResolveObservation::from_answer(None),
+                    0,
+                ));
+                return Ok(session);
+            }
         }
         let started = std::time::Instant::now();
         // A failed cold lookup only means "no direct candidates": fall through
@@ -481,6 +509,9 @@ impl Dialer for NativeDialer {
             link.loss_token(),
             link.hit_silence(),
         ));
+        self.resume = link
+            .hit_resume()
+            .map(|kept| (kept, std::time::Instant::now()));
         // A still-valid record can name the socket of the lost process.
         self.candidates.clear();
         self.failed.clear();

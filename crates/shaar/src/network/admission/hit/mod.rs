@@ -34,6 +34,17 @@ mod tests;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// What a hit session leaves for a resume (leaf RESUME-1): the socket that holds the NAT mapping,
+/// and the endpoint of the peer on it. The socket is shared, so it outlives the endpoint of the
+/// session; a later endpoint is attached over it with [`HitEndpoint::attach_shared`].
+#[derive(Clone)]
+pub(crate) struct HitResume {
+    pub(crate) socket: Arc<UdpSocket>,
+    pub(crate) peer: SocketAddrV4,
+    /// The handover that made the session: it makes the next one.
+    pub(crate) handover: Arc<handover::Handover>,
+}
+
 /// One endpoint serves one hit peer; a new hit is a new endpoint.
 pub(crate) struct HitEndpoint {
     inner: iroh::Endpoint,
@@ -86,6 +97,16 @@ impl HitEndpoint {
         self.handle.silence()
     }
 
+    /// What a resume keeps of this endpoint (leaf RESUME-1): the socket and the peer's endpoint that
+    /// the transport serves now; `None` without a socket.
+    pub(crate) fn resume(&self, handover: Arc<handover::Handover>) -> Option<HitResume> {
+        Some(HitResume {
+            socket: self.handle.socket()?,
+            peer: self.handle.peer()?,
+            handover,
+        })
+    }
+
     /// Hands the hit socket and the hit peer's endpoint to the endpoint, once: from now on the
     /// QUIC packets for `peer` leave through `socket`, and what arrives on it from `peer`, except
     /// what `reject` names (the trial's own datagrams), goes to QUIC.
@@ -95,11 +116,22 @@ impl HitEndpoint {
         peer: SocketAddrV4,
         reject: Reject,
     ) -> Result<(), NetworkError> {
+        self.attach_shared(Arc::new(socket), peer, reject)
+    }
+
+    /// [`Self::attach`] for a shared socket (leaf RESUME-1): the socket of a lost hit session, which
+    /// still holds the NAT mapping.
+    pub(crate) fn attach_shared(
+        &mut self,
+        socket: Arc<UdpSocket>,
+        peer: SocketAddrV4,
+        reject: Reject,
+    ) -> Result<(), NetworkError> {
         if self.peer.is_some() {
             return Err(NetworkError::InvalidAddress);
         }
         self.handle
-            .attach(socket, peer, reject)
+            .attach_shared(socket, peer, reject)
             .map_err(|error| match error.kind() {
                 io::ErrorKind::InvalidInput => NetworkError::InvalidAddress,
                 io::ErrorKind::BrokenPipe => NetworkError::Closed,

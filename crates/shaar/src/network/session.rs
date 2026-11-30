@@ -22,6 +22,9 @@ pub struct Session {
     /// Set only by the handover: the hit endpoint lives and ends with its session, because iroh
     /// ends an endpoint that is dropped without a close and the socket of the hit with it.
     pub(super) owner: Option<super::admission::hit::HitEndpoint>,
+    /// Set only by the hit sink: the handover that made the session, so that a resume can make
+    /// another over the same socket (leaf RESUME-1).
+    pub(super) resume: Option<std::sync::Arc<super::Handover>>,
 }
 
 impl Session {
@@ -32,6 +35,14 @@ impl Session {
     /// How long ago a hit session was established; `None` for every other session.
     pub(crate) fn established_age(&self) -> Option<std::time::Duration> {
         self.established.map(|at| at.elapsed())
+    }
+
+    /// What a resume keeps of a hit session (leaf RESUME-1): its socket and the peer's endpoint,
+    /// read while the session lives, since its end closes the endpoint; `None` for every other
+    /// session.
+    pub(crate) fn hit_resume(&self) -> Option<super::admission::hit::HitResume> {
+        let handover = self.resume.as_ref()?;
+        self.owner.as_ref()?.resume(std::sync::Arc::clone(handover))
     }
 
     /// How long the hit path of a hit session was silent (leaf SILENCE-1); `None` for every other

@@ -625,3 +625,38 @@ async fn the_silence_is_the_longest_gap_between_batches_and_the_time_since_the_l
     assert!(after.max_gap_ms.unwrap() >= 250, "{after:?}");
     assert!(after.silent_ms.is_some(), "{after:?}");
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_shared_socket_outlives_its_transport_and_serves_the_next_one() {
+    let (first, first_handle) = HitTransport::new();
+    let mut first_bound = first.bind().unwrap();
+    let (mine, mine_addr) = socket().await;
+    let (peer, peer_addr) = socket().await;
+    first_handle.attach(mine, peer_addr, trial).unwrap();
+    peer.send_to(b"before", mine_addr).await.unwrap();
+    assert_eq!(
+        receive(&mut first_bound, Duration::from_secs(5)).await,
+        [b"before".to_vec()]
+    );
+    // What a resume keeps: the socket and, from the handle, the peer's endpoint.
+    let kept = first_handle.socket().expect("a socket is attached");
+    assert_eq!(kept.local_addr().unwrap(), SocketAddr::V4(mine_addr));
+    first_handle.detach();
+    assert!(first_handle.socket().is_none());
+    drop(first_bound);
+    // The mapping is still the same socket: a second transport attaches it and receives on it.
+    let (second, second_handle) = HitTransport::new();
+    let mut second_bound = second.bind().unwrap();
+    second_handle
+        .attach_shared(kept.clone(), peer_addr, trial)
+        .unwrap();
+    peer.send_to(b"after", mine_addr).await.unwrap();
+    assert_eq!(
+        receive(&mut second_bound, Duration::from_secs(5)).await,
+        [b"after".to_vec()]
+    );
+    assert!(std::sync::Arc::ptr_eq(
+        &kept,
+        &second_handle.socket().unwrap()
+    ));
+}
