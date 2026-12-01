@@ -317,28 +317,31 @@ impl Dialer for NativeDialer {
             return Ok(session);
         }
         // A hit session that was just lost may come back over its own socket (leaf RESUME-1): one
-        // bounded dial, before any new search; a failure drops what was kept.
+        // bounded dial, before any new search; a failure drops what was kept. The dial ends short
+        // of the attempt's deadline and always leaves one line, even if it is cancelled (RESUME-2).
         if let Some((kept, lost_at)) = self.resume.take()
             && lost_at.elapsed() <= crate::network::RESUME_WINDOW
         {
-            let began = std::time::Instant::now();
-            let window = deadline
-                .saturating_duration_since(Instant::now())
-                .min(crate::network::RESUME_DIAL);
-            let opened = kept
-                .open(crate::network::HitDirection::Dial(self.peer), window)
-                .await;
-            emit(native_resume_line(
-                opened.as_ref().map(|_| ()).map_err(|token| *token),
-                elapsed_ms(began),
-            ));
-            if let Ok(session) = opened {
-                emit(client_route(
-                    RoutePath::Native,
-                    ResolveObservation::from_answer(None),
-                    0,
-                ));
-                return Ok(session);
+            let left = deadline.saturating_duration_since(Instant::now());
+            match crate::network::resume_window(left) {
+                Some(window) => {
+                    let report = crate::network::ResumeReport::begin(|outcome, ms| {
+                        emit(native_resume_line(outcome, ms));
+                    });
+                    let opened = kept
+                        .open(crate::network::HitDirection::Dial(self.peer), window)
+                        .await;
+                    report.finish(opened.as_ref().map(|_| ()).map_err(|token| *token));
+                    if let Ok(session) = opened {
+                        emit(client_route(
+                            RoutePath::Native,
+                            ResolveObservation::from_answer(None),
+                            0,
+                        ));
+                        return Ok(session);
+                    }
+                }
+                None => emit(native_resume_line(Err("no-time"), 0)),
             }
         }
         let started = std::time::Instant::now();
@@ -503,16 +506,22 @@ impl Dialer for NativeDialer {
     /// Observes payload-path loss even while signaling keeps the connection alive.
     /// cancel-safe: yes — each subscription replays the current path snapshot.
     async fn lost(&mut self, link: &Self::Link) {
+        // The socket of a hit session is read while the session still holds its endpoint, before
+        // the wait (the Server reads it at the start of its task): after a loss the transport may
+        // no longer name it (leaf RESUME-2).
+        let kept = link.hit_resume();
         link.native_lost().await;
         emit(client_native_lost(
             link.established_age().map(duration_ms),
             link.loss_token(),
             link.hit_silence(),
         ));
-        self.resume = link
-            .hit_resume()
-            .filter(|_| crate::network::resumable_loss(link.loss_token()))
-            .map(|kept| (kept, std::time::Instant::now()));
+        let (kept, skipped) =
+            crate::network::keep_resume(kept, link.loss_token(), link.hit_silence().is_some());
+        if let Some(token) = skipped {
+            emit(native_resume_line(Err(token), 0));
+        }
+        self.resume = kept.map(|kept| (kept, std::time::Instant::now()));
         // A still-valid record can name the socket of the lost process.
         self.candidates.clear();
         self.failed.clear();

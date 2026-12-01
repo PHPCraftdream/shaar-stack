@@ -4,7 +4,11 @@
 //! peer's key (the hard side) or waits for the peer's handshake (the easy side). The session that
 //! comes out owns its endpoint, so the endpoint and the socket live exactly as long as the session.
 
-use std::{net::SocketAddrV4, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddrV4,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use iroh_base::PublicKey;
 use shaar_p2p::HitCounts;
@@ -221,6 +225,75 @@ pub(crate) fn may_resume(lost: bool, resumes: u8) -> bool {
 /// side is not: the accepting side does not resume such a session, so a dial would only wait.
 pub(crate) fn resumable_loss(token: &str) -> bool {
     !matches!(token, "peer-closed" | "local")
+}
+
+/// What the dialing side keeps of a lost link for a resume, and the token of the line that says
+/// why it keeps nothing (leaf RESUME-2): `kept` was read from the session while it still held its
+/// endpoint, `token` names how the link ended, `hit` says whether it was a hit session. A link
+/// that is not a hit session has nothing to resume and says nothing.
+pub(crate) fn keep_resume<T>(
+    kept: Option<T>,
+    token: &str,
+    hit: bool,
+) -> (Option<T>, Option<&'static str>) {
+    match kept {
+        Some(kept) if resumable_loss(token) => (Some(kept), None),
+        Some(_) => (None, Some("not-resumable")),
+        None if hit => (None, Some("not-kept")),
+        None => (None, None),
+    }
+}
+
+/// Room that a dial over the kept socket leaves before the deadline of its attempt (leaf
+/// RESUME-2): its window starts only after the endpoint is bound, so a window equal to the time
+/// left would end after the deadline and the owner would cancel the dial before any outcome.
+pub(crate) const RESUME_MARGIN: Duration = Duration::from_millis(500);
+
+/// The window of one dial over the kept socket when `remaining` of the attempt is left: at most
+/// [`RESUME_DIAL`] and short of the deadline by [`RESUME_MARGIN`]; `None` when no time is left.
+pub(crate) fn resume_window(remaining: Duration) -> Option<Duration> {
+    remaining
+        .checked_sub(RESUME_MARGIN)
+        .filter(|window| !window.is_zero())
+        .map(|window| window.min(RESUME_DIAL))
+}
+
+/// The report of one resume attempt, made exactly once: by [`Self::finish`] with the outcome or,
+/// when the attempt is dropped before it ends (the owner's deadline, a cancel), by the drop with
+/// the token `cancelled` (leaf RESUME-2).
+pub(crate) struct ResumeReport<F: FnOnce(Result<(), &str>, u64)> {
+    began: Instant,
+    sink: Option<F>,
+}
+
+impl<F: FnOnce(Result<(), &str>, u64)> ResumeReport<F> {
+    /// Starts the clock of an attempt that `sink` reports with the outcome and the milliseconds.
+    pub(crate) fn begin(sink: F) -> Self {
+        Self {
+            began: Instant::now(),
+            sink: Some(sink),
+        }
+    }
+
+    /// Reports the end of the attempt.
+    pub(crate) fn finish(mut self, outcome: Result<(), &str>) {
+        self.report(outcome);
+    }
+
+    fn report(&mut self, outcome: Result<(), &str>) {
+        if let Some(sink) = self.sink.take() {
+            sink(
+                outcome,
+                u64::try_from(self.began.elapsed().as_millis()).unwrap_or(u64::MAX),
+            );
+        }
+    }
+}
+
+impl<F: FnOnce(Result<(), &str>, u64)> Drop for ResumeReport<F> {
+    fn drop(&mut self) {
+        self.report(Err("cancelled"));
+    }
 }
 
 impl HitResume {

@@ -9,6 +9,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+use super::receivers::{consecutive_receivers, next_from};
 use super::{Catch, Knock, Listen, Sweep, catch, datagram, listen_on, parse, probe};
 use crate::network::forwarding::observe::nat_ports::top_level_bytes;
 
@@ -109,31 +110,6 @@ async fn loopback_socket() -> (UdpSocket, SocketAddrV4) {
         panic!("an IPv4 socket");
     };
     (socket, address)
-}
-
-/// `count` loopback sockets on consecutive ports. Holding the whole run means no other socket of
-/// the test process can sit inside a sweep over it, so a stray datagram cannot disturb a test.
-async fn consecutive_receivers(count: u16) -> Vec<(UdpSocket, u16)> {
-    for _ in 0..200 {
-        let first = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .expect("socket");
-        let port = first.local_addr().expect("address").port();
-        let mut run = vec![(first, port)];
-        for offset in 1..count {
-            let Some(next) = port.checked_add(offset) else {
-                break;
-            };
-            match UdpSocket::bind((Ipv4Addr::LOCALHOST, next)).await {
-                Ok(socket) => run.push((socket, next)),
-                Err(_) => break,
-            }
-        }
-        if run.len() == usize::from(count) {
-            return run;
-        }
-    }
-    panic!("no run of {count} consecutive free ports");
 }
 
 #[test]
@@ -397,13 +373,13 @@ async fn the_sweep_sends_one_datagram_to_every_port_of_its_range_from_the_listen
     let local: u16 = field(&first, "local_port").parse().expect("a port");
     let opened = Instant::now();
 
-    let mut buffer = [0_u8; 64];
+    // Only datagrams of the listening socket count; those of other senders are named on failure.
+    let mut strays = Vec::new();
     for (index, (receiver, port)) in receivers.iter().enumerate() {
-        let (length, from) =
-            tokio::time::timeout(Duration::from_millis(1200), receiver.recv_from(&mut buffer))
-                .await
-                .expect("the sweep reached the port")
-                .expect("received");
+        let wait = Duration::from_millis(1200);
+        let Some(sent) = next_from(receiver, local, wait, &mut strays).await else {
+            panic!("the listening socket sent nothing to port {port}; others sent {strays:?}");
+        };
         if index == 0 {
             assert!(
                 opened.elapsed() >= Duration::from_millis(250),
@@ -411,17 +387,15 @@ async fn the_sweep_sends_one_datagram_to_every_port_of_its_range_from_the_listen
                 opened.elapsed()
             );
         }
-        assert_eq!(from.port(), local, "the sweep leaves the listening socket");
         assert_eq!(
-            parse(&buffer[..length]),
+            parse(&sent),
             Some((b'S', *port)),
             "the datagram carries its destination port"
         );
+        let more = next_from(receiver, local, Duration::from_millis(100), &mut strays).await;
         assert!(
-            tokio::time::timeout(Duration::from_millis(100), receiver.recv_from(&mut buffer))
-                .await
-                .is_err(),
-            "one datagram per port"
+            more.is_none(),
+            "one datagram per port; others sent {strays:?}"
         );
     }
     listener.await.expect("joined").expect("listened");
