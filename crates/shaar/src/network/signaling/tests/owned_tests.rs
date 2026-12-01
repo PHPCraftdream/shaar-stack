@@ -1,5 +1,7 @@
 #[path = "relay_fixture.rs"]
 pub(super) mod relay_fixture;
+#[path = "release.rs"]
+mod release;
 
 use super::*;
 use crate::network::{ALPN, Session};
@@ -54,8 +56,9 @@ async fn explicit_native_bind_keeps_only_the_requested_socket_family() {
             let sockets = endpoint.endpoint.bound_native_sockets();
             assert_eq!(sockets, vec![endpoint.local_addr()]);
             assert_eq!(sockets[0].is_ipv6(), native.starts_with('['));
+            let witness = release::held_inodes(&sockets);
             endpoint.close().await.unwrap();
-            std::net::UdpSocket::bind(sockets[0]).unwrap();
+            release::assert_released(&sockets, &witness);
         }
     })
     .await
@@ -146,12 +149,11 @@ async fn composed_native_ipv6_carries_app_with_fresh_and_shared_admission() {
             if shared {
                 assert_eq!(slots.available_permits(), 2);
             }
+            let witness = release::held_inodes(&composed_sockets);
             let (a_close, b_close) = tokio::join!(client.close(), server.close());
             a_close.unwrap();
             b_close.unwrap();
-            for address in composed_sockets {
-                std::net::UdpSocket::bind(address).unwrap();
-            }
+            release::assert_released(&composed_sockets, &witness);
         }
     })
     .await

@@ -13,7 +13,7 @@ use tokio::sync::{Notify, mpsc};
 use super::spray::{Ground, Spray};
 use crate::network::signaling::punch::{PunchLink, PunchMessage, SendError};
 use crate::network::signaling::spray::{
-    self, Agreement, DEFAULT_PROBES, Kind, MIN_INTERVAL, Role, SprayMessage,
+    self, Agreement, DEFAULT_PROBES, DEFAULT_SOCKETS, Kind, MIN_INTERVAL, Role, SprayMessage,
 };
 
 const PEER: [u8; 32] = [7; 32];
@@ -60,6 +60,7 @@ impl PunchLink for Link {
 struct Fake {
     role: Option<Role>,
     endpoint: Option<SocketAddrV4>,
+    public_ip: Option<Ipv4Addr>,
     opened: Arc<AtomicUsize>,
     started: mpsc::UnboundedSender<Agreement>,
     release: Arc<Notify>,
@@ -89,6 +90,18 @@ impl Ground for Fake {
             release.notified().await;
         })
     }
+
+    fn public_ip(&self) -> Option<Ipv4Addr> {
+        self.public_ip
+    }
+
+    fn run_hard(
+        &self,
+        agreement: Agreement,
+        _: [u8; 32],
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+        self.run(agreement, ())
+    }
 }
 
 struct Rig {
@@ -100,12 +113,21 @@ struct Rig {
 }
 
 fn rig(role: Option<Role>, endpoint: Option<SocketAddrV4>) -> Rig {
+    rig_with(role, endpoint, Some(*HARD_PEER.ip()))
+}
+
+fn rig_with(
+    role: Option<Role>,
+    endpoint: Option<SocketAddrV4>,
+    public_ip: Option<Ipv4Addr>,
+) -> Rig {
     let opened = Arc::new(AtomicUsize::new(0));
     let (tx, started) = mpsc::unbounded_channel();
     let release = Arc::new(Notify::new());
     let ground = Fake {
         role,
         endpoint,
+        public_ip,
         opened: Arc::clone(&opened),
         started: tx,
         release: Arc::clone(&release),
@@ -238,7 +260,10 @@ async fn an_endpoint_that_cannot_be_learned_books_nothing_and_the_next_copy_trie
 
 #[tokio::test(start_paused = true)]
 async fn an_offer_that_is_dropped_prints_one_line_for_its_reason_however_many_copies_come() {
-    for (role, reason) in [(None, "role-unknown"), (Some(Role::Hard), "role-hard")] {
+    for (role, reason, word) in [
+        (None, "role-unknown", "unknown"),
+        (Some(Role::Hard), "role-hard", "hard"),
+    ] {
         let mut rig = rig(role, Some(ENDPOINT));
         for _ in 0..3 {
             assert!(rig.spray.handle(&hard_offer(7), PEER, &mut rig.link).await);
@@ -246,7 +271,9 @@ async fn an_offer_that_is_dropped_prints_one_line_for_its_reason_however_many_co
         assert!(rig.link.sent().is_empty());
         assert_eq!(
             rig.spray.said,
-            [format!("shaar: spray offer-in outcome=dropped:{reason}")]
+            [format!(
+                "shaar: spray offer-in outcome=dropped:{reason} role={word}"
+            )]
         );
     }
 }
@@ -259,8 +286,8 @@ async fn a_new_epoch_inside_the_cooldown_and_an_unknown_endpoint_name_their_own_
     assert_eq!(
         rig.spray.said,
         [
-            "shaar: spray offer-in outcome=answered",
-            "shaar: spray offer-in outcome=dropped:cooldown"
+            "shaar: spray offer-in outcome=answered role=easy",
+            "shaar: spray offer-in outcome=dropped:cooldown role=easy"
         ]
     );
     let mut rig = self::rig(Some(Role::Easy), None);
@@ -268,7 +295,7 @@ async fn a_new_epoch_inside_the_cooldown_and_an_unknown_endpoint_name_their_own_
     assert!(rig.spray.handle(&hard_offer(7), PEER, &mut rig.link).await);
     assert_eq!(
         rig.spray.said,
-        ["shaar: spray offer-in outcome=dropped:endpoint"]
+        ["shaar: spray offer-in outcome=dropped:endpoint role=easy"]
     );
 }
 
@@ -286,8 +313,8 @@ async fn each_answered_offer_prints_a_line_and_a_copy_of_it_prints_none() {
     assert_eq!(
         rig.spray.said,
         [
-            "shaar: spray offer-in outcome=answered",
-            "shaar: spray offer-in outcome=answered"
+            "shaar: spray offer-in outcome=answered role=easy",
+            "shaar: spray offer-in outcome=answered role=easy"
         ]
     );
 }
@@ -312,4 +339,66 @@ async fn what_is_no_message_of_the_trial_is_left_to_the_punch_code() {
     assert!(rig.spray.handle(&answer, PEER, &mut rig.link).await);
     assert!(rig.link.sent().is_empty());
     assert_eq!(rig.opened.load(Ordering::SeqCst), 0);
+}
+
+fn easy_offer(epoch: u32) -> Vec<u8> {
+    message(Kind::Offer, epoch, Role::Easy, ENDPOINT)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hard_device_answers_an_easy_peer_with_its_public_address_and_starts_one_hard_run() {
+    let mut rig = rig(Some(Role::Hard), None);
+    assert!(rig.spray.handle(&easy_offer(7), PEER, &mut rig.link).await);
+    let sent = rig.link.sent();
+    assert_eq!(sent.len(), 1);
+    let answer = spray::decode(&sent[0]).expect("an Answer");
+    assert_eq!(
+        (answer.kind, answer.epoch, answer.token),
+        (Kind::Answer, 7, TOKEN)
+    );
+    assert_eq!(
+        (answer.role, answer.address),
+        (Role::Hard, SocketAddrV4::new(*HARD_PEER.ip(), 0))
+    );
+    assert_eq!(
+        usize::from(answer.planned),
+        usize::from(DEFAULT_SOCKETS),
+        "the plan of the hard run"
+    );
+    settle().await;
+    let agreement = rig.started.try_recv().expect("one hard run started");
+    assert_eq!((agreement.role, agreement.peer), (Role::Hard, ENDPOINT));
+    assert_eq!((agreement.epoch, agreement.token), (7, TOKEN));
+    assert!(rig.started.try_recv().is_err());
+    assert_eq!(rig.spray.running(), 1);
+    assert_eq!(rig.opened.load(Ordering::SeqCst), 0, "no spray socket");
+    assert_eq!(
+        rig.spray.said,
+        ["shaar: spray offer-in outcome=answered role=hard"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_repeated_easy_offer_gets_the_same_answer_from_a_hard_device_and_starts_nothing() {
+    let mut rig = rig(Some(Role::Hard), None);
+    assert!(rig.spray.handle(&easy_offer(7), PEER, &mut rig.link).await);
+    assert!(rig.spray.handle(&easy_offer(7), PEER, &mut rig.link).await);
+    let sent = rig.link.sent();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0], sent[1], "the same Answer again");
+    settle().await;
+    assert!(rig.started.try_recv().is_ok());
+    assert!(rig.started.try_recv().is_err(), "one hard run per epoch");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hard_device_that_does_not_know_its_public_address_stays_silent_and_says_why() {
+    let mut rig = rig_with(Some(Role::Hard), None, None);
+    assert!(rig.spray.handle(&easy_offer(7), PEER, &mut rig.link).await);
+    assert!(rig.link.sent().is_empty());
+    assert_eq!(rig.spray.running(), 0);
+    assert_eq!(
+        rig.spray.said,
+        ["shaar: spray offer-in outcome=dropped:address role=hard"]
+    );
 }

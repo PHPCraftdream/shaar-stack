@@ -91,16 +91,19 @@ pub(in crate::startup::role) struct SprayDial<G: Ground> {
 }
 
 /// The operator line of one Offer round (leaf BDAY-5a): how it ended, the time the dial had left
-/// when it was decided and the time the exchange took (zero when nothing was sent).
+/// when it was decided, the time the exchange took (zero when nothing was sent) and the role of
+/// this device (leaf BDAY-1b-4b-0).
 pub(in crate::startup::role) fn offer_line(
     outcome: &str,
     left: Duration,
     waited: Duration,
+    role: Option<Role>,
 ) -> String {
     format!(
-        "shaar: spray offer outcome={outcome} left_ms={} waited_ms={}",
+        "shaar: spray offer outcome={outcome} left_ms={} waited_ms={} role={}",
         left.as_millis(),
-        waited.as_millis()
+        waited.as_millis(),
+        spray::role_word(role)
     )
 }
 
@@ -142,6 +145,7 @@ impl<G: Ground> SprayDial<G> {
             &format!("skipped:{reason}"),
             left,
             Duration::ZERO,
+            self.ground.role(),
         ))
     }
 
@@ -253,7 +257,10 @@ impl<G: Ground> SprayDial<G> {
         } else {
             "no-answer"
         };
-        eprintln!("{}", offer_line(outcome, left, began.elapsed()));
+        eprintln!(
+            "{}",
+            offer_line(outcome, left, began.elapsed(), Some(Role::Hard))
+        );
         let Some(agreement) = agreement else {
             self.silent += 1;
             if self.silent < MAX_SILENT {

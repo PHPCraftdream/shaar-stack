@@ -466,17 +466,31 @@ async fn an_answer_resets_the_count_of_silent_offers() {
 fn the_offer_line_names_the_outcome_and_the_times_and_a_skip_is_noted_once_per_reason() {
     let left = Duration::from_millis(1234);
     assert_eq!(
-        offer_line("answered", left, Duration::from_millis(87)),
-        "shaar: spray offer outcome=answered left_ms=1234 waited_ms=87"
+        offer_line(
+            "answered",
+            left,
+            Duration::from_millis(87),
+            Some(Role::Hard)
+        ),
+        "shaar: spray offer outcome=answered left_ms=1234 waited_ms=87 role=hard"
     );
     assert_eq!(
-        offer_line("no-answer", Duration::ZERO, Duration::from_millis(3000)),
-        "shaar: spray offer outcome=no-answer left_ms=0 waited_ms=3000"
+        offer_line(
+            "no-answer",
+            Duration::ZERO,
+            Duration::from_millis(3000),
+            Some(Role::Easy)
+        ),
+        "shaar: spray offer outcome=no-answer left_ms=0 waited_ms=3000 role=easy"
+    );
+    assert_eq!(
+        offer_line("skipped:role", left, Duration::ZERO, None),
+        "shaar: spray offer outcome=skipped:role left_ms=1234 waited_ms=0 role=unknown"
     );
     let (mut dial, _started) = dial(None, None);
     assert_eq!(
         dial.note_skip("role", left).as_deref(),
-        Some("shaar: spray offer outcome=skipped:role left_ms=1234 waited_ms=0")
+        Some("shaar: spray offer outcome=skipped:role left_ms=1234 waited_ms=0 role=unknown")
     );
     // The same reason again says nothing; another reason is a new fact.
     assert_eq!(dial.note_skip("role", left), None);

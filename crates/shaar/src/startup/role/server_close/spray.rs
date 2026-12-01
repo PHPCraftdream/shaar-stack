@@ -3,12 +3,16 @@
 //! left to the punch code as before. When this device is the easy side, an Offer of the allowlisted
 //! peer is answered with the endpoint of a fresh spray socket (learned from one DHT ping) and the
 //! easy side of the trial runs in a task the responder owns; it is aborted with the responder, so
-//! nothing outlives the composition. One trial at a time, one per peer per 600 s.
+//! nothing outlives the composition. When this device is the hard side (leaf BDAY-1b-4b, slice
+//! 4b-1), an easy Offer is answered with the public address of the device (port zero) and the hard
+//! side runs in the same way, a hit being dialed back to the peer. One trial at a time, one per
+//! peer per 600 s.
 
 use std::future::Future;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
 use std::pin::Pin;
 
+use iroh_base::PublicKey;
 use tokio::net::UdpSocket;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -16,9 +20,11 @@ use tokio::time::Instant;
 
 use crate::network::signaling::punch::{EXCHANGE_BUDGET, PunchLink};
 use crate::network::signaling::spray::{
-    self, Agreement, Cooldown, Counters, DISCOVER_WINDOW, Kind, Rng, Role, Side,
+    self, Agreement, Cooldown, Counters, DEFAULT_SOCKETS, DISCOVER_WINDOW, Kind, Rng, Role, Side,
+    UdpOpener,
 };
 use crate::network::{HitDirection, HitSink};
+use crate::startup::resources::SharedResources;
 
 /// What the responder needs from the world, so the cases can stand in for it.
 pub(super) trait Ground: Send + 'static {
@@ -37,6 +43,16 @@ pub(super) trait Ground: Send + 'static {
         agreement: Agreement,
         port: Self::Port,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+
+    /// The public IPv4 address of this device, from its DHT votes (leaf BDAY-1b-4b).
+    fn public_ip(&self) -> Option<Ipv4Addr>;
+
+    /// The hard side of an agreement with `peer`, to its end; a hit is dialed back to the peer.
+    fn run_hard(
+        &self,
+        agreement: Agreement,
+        peer: [u8; 32],
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 }
 
 /// The real world: the role from the DHT votes, the endpoint from the DHT hosts the process was
@@ -44,6 +60,7 @@ pub(super) trait Ground: Send + 'static {
 /// handed over into a session for the accept loop (leaf BDAY-2c-2); without one it ends at the line.
 pub(super) struct Real {
     pub(super) sink: Option<HitSink>,
+    pub(super) resources: SharedResources,
 }
 
 impl Ground for Real {
@@ -97,6 +114,35 @@ impl Ground for Real {
             }
         })
     }
+
+    fn public_ip(&self) -> Option<Ipv4Addr> {
+        match self.resources.punch_address()? {
+            IpAddr::V4(ip) => Some(ip),
+            IpAddr::V6(_) => None,
+        }
+    }
+
+    fn run_hard(
+        &self,
+        agreement: Agreement,
+        peer: [u8; 32],
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+        let sink = self.sink.clone();
+        Box::pin(async move {
+            // The task is aborted to cancel; the sender stays alive for the whole run.
+            let (_keep, cancel) = watch::channel(false);
+            let done = spray::run_hard_agreed(&mut UdpOpener, &agreement, cancel).await;
+            eprintln!("{}", done.line(Role::Hard));
+            // The socket that heard the easy side holds the mapping that the hit created; this
+            // side dials the peer over it.
+            if let (Some(sink), Some(hit), Ok(key)) =
+                (sink, done.found, PublicKey::from_bytes(&peer))
+            {
+                sink.deliver(hit.port, hit.peer, HitDirection::Dial(key))
+                    .await;
+            }
+        })
+    }
 }
 
 /// The responder's state for the trial of one peer.
@@ -134,7 +180,10 @@ impl<G: Ground> Spray<G> {
             return;
         }
         self.dropped = Some(reason);
-        self.say(format!("shaar: spray offer-in outcome=dropped:{reason}"));
+        let role = spray::role_word(self.ground.role());
+        self.say(format!(
+            "shaar: spray offer-in outcome=dropped:{reason} role={role}"
+        ));
     }
 
     fn say(&mut self, line: String) {
@@ -164,12 +213,16 @@ impl<G: Ground> Spray<G> {
         if message.kind != Kind::Offer {
             return true;
         }
-        // Only the easy side answers in this slice; the hard side of a Server is slice 4b.
+        // The easy side answers a hard Offer with its endpoint; the hard side answers an easy one
+        // with its address (slice 4b-1); two sides of one kind need no trial.
         match self.ground.role() {
             Some(Role::Easy) => {}
             Some(Role::Hard) => {
-                self.drop_offer("role-hard");
-                return true;
+                if message.role == Role::Hard {
+                    self.drop_offer("role-hard");
+                    return true;
+                }
+                return self.handle_as_hard(raw, peer, link).await;
             }
             None => {
                 self.drop_offer("role-unknown");
@@ -213,9 +266,62 @@ impl<G: Ground> Spray<G> {
         let _ = link.send_raw(&response.answer, EXCHANGE_BUDGET).await;
         self.answered = Some((admitted.offer.epoch, response.answer));
         self.dropped = None;
-        self.say("shaar: spray offer-in outcome=answered".to_owned());
+        self.say("shaar: spray offer-in outcome=answered role=easy".to_owned());
         if let Some(agreement) = response.start {
             self.trials.spawn(self.ground.run(agreement, port));
+        }
+        true
+    }
+
+    /// The hard side of a Server (leaf BDAY-1b-4b, slice 4b-1): an easy Offer is answered with the
+    /// public address of this device, port zero (a hard side cannot tell its port), and the plan of
+    /// the hard run, which starts after the Answer. A copy of the Offer gets the same Answer and
+    /// starts nothing.
+    async fn handle_as_hard<L: PunchLink>(
+        &mut self,
+        raw: &[u8],
+        peer: [u8; 32],
+        link: &mut L,
+    ) -> bool {
+        let Some(admitted) = spray::prepare(raw, Role::Hard, peer, &self.cooldown, Instant::now())
+        else {
+            self.drop_offer("cooldown");
+            return true;
+        };
+        if !admitted.fresh {
+            if let Some((epoch, bytes)) = &self.answered
+                && *epoch == admitted.offer.epoch
+            {
+                let _ = link.send_raw(bytes, EXCHANGE_BUDGET).await;
+            }
+            return true;
+        }
+        while self.trials.try_join_next().is_some() {}
+        if !self.trials.is_empty() {
+            self.drop_offer("busy");
+            return true;
+        }
+        let Some(ip) = self.ground.public_ip() else {
+            self.drop_offer("address");
+            return true;
+        };
+        let side = Side {
+            role: Role::Hard,
+            address: SocketAddrV4::new(ip, 0),
+            planned: DEFAULT_SOCKETS,
+        };
+        let Some(response) =
+            spray::answer(&admitted, side, peer, &mut self.cooldown, Instant::now())
+        else {
+            self.drop_offer("cooldown");
+            return true;
+        };
+        let _ = link.send_raw(&response.answer, EXCHANGE_BUDGET).await;
+        self.answered = Some((admitted.offer.epoch, response.answer));
+        self.dropped = None;
+        self.say("shaar: spray offer-in outcome=answered role=hard".to_owned());
+        if let Some(agreement) = response.start {
+            self.trials.spawn(self.ground.run_hard(agreement, peer));
         }
         true
     }

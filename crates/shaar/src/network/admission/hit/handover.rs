@@ -184,6 +184,7 @@ impl HitSink {
         direction: Direction,
     ) -> bool {
         let started = tokio::time::Instant::now();
+        let dir = direction_word(&direction);
         let (opened, counts) = self
             .handover
             .open_counted(socket, peer, direction, HANDOVER_WINDOW)
@@ -198,7 +199,7 @@ impl HitSink {
             }
             Err(error) => Err(failure_token(&error)),
         };
-        eprintln!("{}", outcome_line(outcome, started.elapsed(), counts));
+        eprintln!("{}", outcome_line(outcome, started.elapsed(), counts, dir));
         outcome.is_ok()
     }
 }
@@ -262,6 +263,15 @@ impl HitResume {
     }
 }
 
+/// The word of the direction of a handover's QUIC handshake for the operator line: the side that
+/// dials or the side that accepts (leaf BDAY-1b-4b-0).
+fn direction_word(direction: &Direction) -> &'static str {
+    match direction {
+        Direction::Dial(_) => "dial",
+        Direction::Accept => "accept",
+    }
+}
+
 /// The word that names why a handover failed: a fixed token, never an address or a key.
 pub(super) fn failure_token(error: &NetworkError) -> &'static str {
     match error {
@@ -285,13 +295,14 @@ pub(super) fn outcome_line(
     outcome: Result<(), &'static str>,
     elapsed: Duration,
     counts: HitCounts,
+    direction: &'static str,
 ) -> String {
     let outcome = match outcome {
         Ok(()) => "ok".to_owned(),
         Err(token) => format!("failed:{token}"),
     };
     format!(
-        "shaar: spray handover outcome={outcome} elapsed_ms={} quic_tx={} quic_rx={} quic_dropped={} quic_foreign={} foreign_sources={} quic_follow={}",
+        "shaar: spray handover outcome={outcome} elapsed_ms={} quic_tx={} quic_rx={} quic_dropped={} quic_foreign={} foreign_sources={} quic_follow={} dir={direction}",
         elapsed.as_millis(),
         counts.sent,
         counts.received,

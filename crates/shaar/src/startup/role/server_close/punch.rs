@@ -110,6 +110,7 @@ fn spawn_responder(
         .expect("server holds the native endpoint while live")
         .local_addr();
     let provider = candidate_provider(local, parts.resources.clone());
+    let resources = parts.resources.clone();
     // Slotless probe capability (Finding 3): a cloneable handle over the same
     // native socket — no admission slot, no allowlist, no `Session` built;
     // the accept loop keeps exclusive `&mut` ownership of the endpoint.
@@ -132,7 +133,7 @@ fn spawn_responder(
         if failed > 0 {
             eprintln!("shaar: punch registration unavailable");
         }
-        drive_links(channels, provider, probes, sink).await;
+        drive_links(channels, provider, probes, sink, resources).await;
     });
     parts.punch_task = Some(task);
 }
@@ -145,6 +146,7 @@ pub(super) async fn drive_links<L, P>(
     provider: P,
     probes: crate::network::ProbeHandle,
     sink: Option<HitSink>,
+    resources: crate::startup::resources::SharedResources,
 ) where
     L: PunchLink + Send + 'static,
     P: Fn() -> Vec<SocketAddr> + Clone + Send + 'static,
@@ -175,7 +177,10 @@ pub(super) async fn drive_links<L, P>(
                 provider,
                 batches.clone(),
                 channel,
-                Some(Spray::new(Real { sink: sink.clone() })),
+                Some(Spray::new(Real {
+                    sink: sink.clone(),
+                    resources: resources.clone(),
+                })),
             )) as Pin<Box<dyn std::future::Future<Output = ()> + Send>>
         })
         .collect();
