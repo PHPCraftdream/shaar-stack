@@ -219,18 +219,26 @@ async fn the_listener_knocks_from_its_socket_only_after_the_delay() {
     let (first, _) = external_target(&mut lines).await;
     let local: u16 = field(&first, "local_port").parse().expect("a port");
 
+    // Only datagrams of the listening socket count; those of other senders are named on failure.
     let mut knocks = Vec::new();
-    let mut buffer = [0_u8; 64];
+    let mut strays = Vec::new();
     let window_end = Instant::now() + Duration::from_millis(1300);
-    while let Ok(Ok((length, from))) =
-        tokio::time::timeout_at(window_end, receiver.recv_from(&mut buffer)).await
+    while let Some(sent) = next_from(
+        &receiver,
+        local,
+        window_end.saturating_duration_since(Instant::now()),
+        &mut strays,
+    )
+    .await
     {
-        assert_eq!(from.port(), local, "knocks leave the listening socket");
-        knocks.push(parse(&buffer[..length]).expect("a knock"));
+        knocks.push(parse(&sent).expect("a knock"));
     }
     listener.await.expect("joined").expect("listened");
 
-    assert!(!knocks.is_empty(), "no knock arrived");
+    assert!(
+        !knocks.is_empty(),
+        "no knock arrived from the listening socket; others sent {strays:?}"
+    );
     assert!(
         knocks.len() <= 6,
         "knocks started before the delay: {knocks:?}"

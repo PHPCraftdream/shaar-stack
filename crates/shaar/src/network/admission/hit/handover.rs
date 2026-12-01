@@ -246,16 +246,17 @@ pub(crate) fn keep_resume<T>(
 
 /// Room that a dial over the kept socket leaves before the deadline of its attempt (leaf
 /// RESUME-2): its window starts only after the endpoint is bound, so a window equal to the time
-/// left would end after the deadline and the owner would cancel the dial before any outcome.
+/// left would end after the deadline and the owner would cancel the dial before any outcome. The
+/// bind and the close after a failed handshake are not bounded by it: when they take longer, the
+/// owner cancels the dial and the report says `cancelled`.
 pub(crate) const RESUME_MARGIN: Duration = Duration::from_millis(500);
 
 /// The window of one dial over the kept socket when `remaining` of the attempt is left: at most
-/// [`RESUME_DIAL`] and short of the deadline by [`RESUME_MARGIN`]; `None` when no time is left.
+/// [`RESUME_DIAL`], short of the deadline by [`RESUME_MARGIN`] or by half of the time left when
+/// that is less (a short attempt keeps a window); `None` when no time is left.
 pub(crate) fn resume_window(remaining: Duration) -> Option<Duration> {
-    remaining
-        .checked_sub(RESUME_MARGIN)
-        .filter(|window| !window.is_zero())
-        .map(|window| window.min(RESUME_DIAL))
+    let window = remaining - RESUME_MARGIN.min(remaining / 2);
+    (!window.is_zero()).then_some(window.min(RESUME_DIAL))
 }
 
 /// The report of one resume attempt, made exactly once: by [`Self::finish`] with the outcome or,
