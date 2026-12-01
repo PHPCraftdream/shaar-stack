@@ -8,7 +8,71 @@ use std::net::SocketAddr;
 use std::sync::PoisonError;
 use tokio::sync::{mpsc, oneshot, watch};
 
+/// The detached shared state behind [`SharedResources::detached_for_tests`] and
+/// `SharedResourcesStart::detached_start_for_tests`: an empty slot and live watch channels.
+#[cfg(test)]
+pub(super) fn detached_shared_state() -> std::sync::Arc<super::SharedState> {
+    let (status_tx, status_rx) = watch::channel(super::Status::Pending);
+    let (completion_tx, _) = watch::channel(None);
+    std::sync::Arc::new(super::SharedState {
+        configured_relay: None,
+        slot: std::sync::Mutex::new(super::CompositionSlot {
+            resources: None,
+            closing: None,
+            orphan_native: Vec::new(),
+            orphan_ygg: Vec::new(),
+        }),
+        status_tx,
+        status_rx,
+        first_close_error: std::sync::Mutex::new(None),
+        completion_tx,
+        publication_watch_for_tests: std::sync::Mutex::new(None),
+        close_fault_for_tests: std::sync::atomic::AtomicBool::new(false),
+        native_close_fault_for_tests: std::sync::atomic::AtomicBool::new(false),
+        mainline_close_skip_for_tests: std::sync::atomic::AtomicBool::new(false),
+        payload_fault_for_tests: std::sync::atomic::AtomicBool::new(false),
+        cleanup_hold_armed_for_tests: std::sync::atomic::AtomicBool::new(false),
+        cleanup_hold_observer_for_tests: std::sync::Mutex::new(None),
+        mainline_actor_id_for_tests: std::sync::Mutex::new(None),
+    })
+}
+
+/// The detached owner-command channel: no test of these seams sends a request, so the bounded
+/// receiver is dropped normally (nothing can block on a send).
+#[cfg(test)]
+fn detached_owner_commands() -> mpsc::Sender<super::OwnerRequest> {
+    let (commands, commands_rx) = mpsc::channel(1);
+    drop(commands_rx);
+    commands
+}
+
 impl SharedResources {
+    /// The smallest construction seam for the dialer resume cases (leaf RESUME-2): a handle over
+    /// an empty slot. Every retained operation answers its typed `Closed` at once — `resolve`
+    /// and `resolve_fresh` find no retained maintenance and answer `RuntimeError::Closed` before
+    /// any owner command is sent, `punch_address` reads the empty slot and answers `None`, and
+    /// `release_relay` answers `NetworkError::Closed` — so a dial that falls through a failed
+    /// resume ends fast and contacts nothing.
+    #[cfg(test)]
+    pub(crate) fn detached_for_tests() -> Self {
+        Self {
+            shared: detached_shared_state(),
+            owner_commands: detached_owner_commands(),
+        }
+    }
+
+    /// Pairs with [`Self::detached_for_tests`] for the hit accept-arm case: a start handle over
+    /// the same empty slot, with no owner task and no outcome.
+    #[cfg(test)]
+    pub(crate) fn detached_start_for_tests() -> super::SharedResourcesStart {
+        super::SharedResourcesStart {
+            shared: detached_shared_state(),
+            owner_commands: None,
+            task: None,
+            outcome: None,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) async fn submit_watcher_snapshot_for_tests(
         &self,

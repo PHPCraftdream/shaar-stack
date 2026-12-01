@@ -114,3 +114,7 @@ impl ServerRole {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/role_tests/signal_cases/server_hit_arm_case.rs"]
+mod server_hit_arm_case;

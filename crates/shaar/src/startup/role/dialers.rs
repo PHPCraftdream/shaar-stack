@@ -39,6 +39,9 @@ mod dial_order_tests;
 #[cfg(test)]
 #[path = "../tests/lease_tests.rs"]
 mod lease_tests;
+#[cfg(test)]
+#[path = "client/spray_tests/resume_dial_cases.rs"]
+mod resume_dial_cases;
 
 /// Maximum direct addresses carried from one resolve (matches the
 /// composition's snapshot bound).
@@ -184,6 +187,11 @@ impl NativeDialer {
         &mut self,
         deadline: Instant,
     ) -> Result<ResolveObservation, DialError> {
+        // Test-only marker: this is the entry of the search step, not a started DHT lookup.
+        #[cfg(test)]
+        if let Some(events) = &self.events {
+            events.record_trace("resolve-entry", None);
+        }
         let listed = self.candidates.len();
         let observation = if listed > 0 {
             // Candidates already carried: the configured hint, or the retained
@@ -314,6 +322,17 @@ impl Dialer for NativeDialer {
                 ResolveObservation::from_answer(None),
                 0,
             ));
+            #[cfg(test)]
+            if let Some(events) = &self.events {
+                events.record_trace(
+                    "route",
+                    Some(client_route(
+                        RoutePath::Native,
+                        ResolveObservation::from_answer(None),
+                        0,
+                    )),
+                );
+            }
             return Ok(session);
         }
         // A hit session that was just lost may come back over its own socket (leaf RESUME-1): one
@@ -325,9 +344,20 @@ impl Dialer for NativeDialer {
             let left = deadline.saturating_duration_since(Instant::now());
             match crate::network::resume_window(left) {
                 Some(window) => {
+                    #[cfg(test)]
+                    let events = self.events.clone();
                     let report = crate::network::ResumeReport::begin(|outcome, ms| {
                         emit(native_resume_line(outcome, ms));
+                        #[cfg(test)]
+                        if let Some(events) = &events {
+                            events.record_trace("resume", Some(native_resume_line(outcome, ms)));
+                        }
                     });
+                    // Test-only marker: the resume dial over the kept socket was started.
+                    #[cfg(test)]
+                    if let Some(events) = &self.events {
+                        events.record_trace("resume-open", None);
+                    }
                     let opened = kept
                         .open(crate::network::HitDirection::Dial(self.peer), window)
                         .await;
@@ -338,6 +368,17 @@ impl Dialer for NativeDialer {
                             ResolveObservation::from_answer(None),
                             0,
                         ));
+                        #[cfg(test)]
+                        if let Some(events) = &self.events {
+                            events.record_trace(
+                                "route",
+                                Some(client_route(
+                                    RoutePath::Native,
+                                    ResolveObservation::from_answer(None),
+                                    0,
+                                )),
+                            );
+                        }
                         return Ok(session);
                     }
                 }
@@ -365,11 +406,18 @@ impl Dialer for NativeDialer {
             .filter(|a| candidate_is_local(**a))
             .count();
         let direct_started = std::time::Instant::now();
+        // Test-only: the closure records each candidate connect start in the event log.
+        #[cfg(test)]
+        let events = self.events.clone();
         let connected = dial_candidate_list(
             &mut self.candidates,
             &mut self.failed,
             deadline,
             move |address| {
+                #[cfg(test)]
+                if let Some(events) = &events {
+                    events.record_trace("candidate", None);
+                }
                 let endpoint = Arc::clone(&endpoint);
                 async move { endpoint.connect(peer, address).await }
             },
@@ -520,6 +568,10 @@ impl Dialer for NativeDialer {
             crate::network::keep_resume(kept, link.loss_token(), link.hit_silence().is_some());
         if let Some(token) = skipped {
             emit(native_resume_line(Err(token), 0));
+            #[cfg(test)]
+            if let Some(events) = &self.events {
+                events.record_trace("resume", Some(native_resume_line(Err(token), 0)));
+            }
         }
         self.resume = kept.map(|kept| (kept, std::time::Instant::now()));
         // A still-valid record can name the socket of the lost process.
