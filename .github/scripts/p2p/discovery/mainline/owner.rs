@@ -71,8 +71,23 @@ impl OwnedDhtHandle {
         target: crate::Id,
         deadline: tokio::time::Instant,
     ) -> Result<OwnedQueryCompletion, ResourceError> {
+        self.resolve_mutable_until_with_hint(target, deadline, None)
+            .await
+    }
+
+    /// Sibling of `resolve_mutable_until` that carries an optional shared freshness
+    /// predicate over each stored mutable item; G1 only records its verdict per query.
+    /// cancel-safe: NO — cancellation requests actor cleanup but does not join it.
+    pub async fn resolve_mutable_until_with_hint(
+        &self,
+        target: crate::Id,
+        deadline: tokio::time::Instant,
+        hint: Option<crate::resource::FreshnessHint>,
+    ) -> Result<OwnedQueryCompletion, ResourceError> {
         let mut trace = GetTrace::start();
-        let result = self.resolve_mutable_traced(target, deadline, &mut trace).await;
+        let result = self
+            .resolve_mutable_traced(target, deadline, hint, &mut trace)
+            .await;
         trace.finish(&result);
         result
     }
@@ -81,6 +96,7 @@ impl OwnedDhtHandle {
         &self,
         target: crate::Id,
         deadline: tokio::time::Instant,
+        hint: Option<crate::resource::FreshnessHint>,
         trace: &mut GetTrace,
     ) -> Result<OwnedQueryCompletion, ResourceError> {
         let entry = tokio::time::Instant::now();
@@ -110,6 +126,7 @@ impl OwnedDhtHandle {
             admission_sender,
             deadline,
             request_lease,
+            hint,
         ));
         trace.stage = 2;
         let result_receiver = match tokio::time::timeout_at(deadline, admission_receiver)

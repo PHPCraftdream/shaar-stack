@@ -42,6 +42,7 @@ struct PendingAdmission {
     sender: tokio::sync::oneshot::Sender<RequestReply>,
     deadline: tokio::time::Instant,
     request_lease: Arc<RequestLease>,
+    fresh_hint: Option<crate::resource::FreshnessHint>,
 }
 #[derive(Debug)]
 pub(super) struct PendingPut {
@@ -127,6 +128,7 @@ impl OwnedActor {
         sender: tokio::sync::oneshot::Sender<RequestReply>,
         deadline: tokio::time::Instant,
         request_lease: Arc<RequestLease>,
+        fresh_hint: Option<crate::resource::FreshnessHint>,
     ) {
         if self.pending.len() + self.admissions.len() + self.put_admissions.len() >= 16 {
             let _ = sender.send(RequestReply::Error(ResourceError::OperationLimit));
@@ -136,6 +138,7 @@ impl OwnedActor {
                 sender,
                 deadline,
                 request_lease,
+                fresh_hint,
             });
         }
     }
@@ -341,5 +344,55 @@ impl Actor {
         self.owned_resources
             .as_ref()
             .is_some_and(|owner| owner.response_operations.contains(&operation))
+    }
+
+    /// Test-only: whether the walk for `target` exists and still carries a freshness hint.
+    #[cfg(test)]
+    pub(crate) fn owned_fresh_hint_present(&self, target: &Id) -> bool {
+        self.core
+            .iterative_queries
+            .get(target)
+            .is_some_and(|query| query.fresh_hint_is_present())
+    }
+
+    /// Test-only: the walk's existence plus its hint state in one read, so tests can tell
+    /// an absent walk from a present hintless one (`None` when no walk exists).
+    #[cfg(test)]
+    pub(crate) fn owned_walk_hint_state(&self, target: &Id) -> Option<bool> {
+        self.core
+            .iterative_queries
+            .get(target)
+            .map(|query| query.fresh_hint_is_present())
+    }
+
+    /// Test-only: mutable access to the KRPC socket for loopback response pumping.
+    #[cfg(test)]
+    pub(crate) fn owned_test_socket(&mut self) -> &mut crate::actor::socket::KrpcSocket {
+        &mut self.socket
+    }
+
+    /// Test-only: disables periodic node maintenance so a loopback walk harness only
+    /// observes the traffic of the walk it drives.
+    #[cfg(test)]
+    pub(crate) fn owned_disable_maintenance_for_test(&mut self) {
+        self.owned_disable_maintenance_for_test = true;
+    }
+
+    /// Test-only: whether an owned walk for `target` is still active (not yet completed).
+    #[cfg(test)]
+    pub(crate) fn owned_walk_active(&self, target: &Id) -> bool {
+        self.core.iterative_queries.contains_key(target)
+    }
+
+    /// Test-only: the round counter of the active owned walk for `target`, if admitted.
+    #[cfg(test)]
+    pub(crate) fn owned_walk_rounds(&self, target: &Id) -> Option<u8> {
+        let operation = self
+            .owned_resources
+            .as_ref()?
+            .operations
+            .get(target)
+            .copied()?;
+        Some(self.socket.owned_get_rounds(operation))
     }
 }

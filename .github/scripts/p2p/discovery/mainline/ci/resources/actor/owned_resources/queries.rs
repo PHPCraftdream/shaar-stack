@@ -20,6 +20,16 @@ impl Actor {
         extra_nodes: Option<&[SocketAddrV4]>,
         deadline: tokio::time::Instant,
     ) -> Result<Vec<crate::core::Response>, ResourceError> {
+        self.owned_get_until_hinted(request, extra_nodes, deadline, None)
+    }
+
+    pub(crate) fn owned_get_until_hinted(
+        &mut self,
+        request: GetRequestSpecific,
+        extra_nodes: Option<&[SocketAddrV4]>,
+        deadline: tokio::time::Instant,
+        hint: Option<crate::resource::FreshnessHint>,
+    ) -> Result<Vec<crate::core::Response>, ResourceError> {
         if tokio::time::Instant::now() >= deadline {
             return Err(ResourceError::DeadlineExceeded);
         }
@@ -32,7 +42,8 @@ impl Actor {
         {
             return Err(error);
         }
-        if let Some(query) = self.core.iterative_queries.get(&target) {
+        if let Some(query) = self.core.iterative_queries.get_mut(&target) {
+            query.join_fresh_hint(hint.as_ref());
             if let Some(error) = query.owner_error() {
                 return Err(error);
             }
@@ -68,6 +79,7 @@ impl Actor {
         );
         let mut query = IterativeQuery::new(requester, target, request);
         query.enable_owned(operation, budget);
+        query.set_fresh_hint(hint);
         match query.request.request_type {
             RequestTypeSpecific::FindNode(_) => {
                 for node in self

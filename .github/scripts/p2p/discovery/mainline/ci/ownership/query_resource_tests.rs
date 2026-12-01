@@ -694,3 +694,7 @@ async fn the_done_query_event_counts_owned_visited_nodes_and_the_address_votes()
     assert!(done.contains(" voted_addresses=2"), "{done}");
     assert!(done.contains(" voted_ports=2"), "{done}");
 }
+
+#[cfg(test)]
+#[path = "resource_tests/get_early_tests.rs"]
+pub(crate) mod get_early_tests;

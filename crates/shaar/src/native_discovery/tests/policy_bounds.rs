@@ -427,3 +427,19 @@ fn network_batch_count_and_bytes_are_bounded_before_admission() {
     );
     assert_eq!(owner.winner_sequence(key), None);
 }
+
+/// Leaf GET-EARLY-1 (G1), resolver side: the GET hint applies the same policy window
+/// (300 s past, 30 s future) to a record item's `seq`.
+#[test]
+fn resolver_freshness_hint_accepts_fresh_and_refuses_stale_and_future_sequences() {
+    use n0_mainline::MutableItem;
+    let now = 1_800_000_000_000_000_i64;
+    let hint = crate::native_discovery::policy::freshness_hint_for_seq(now);
+    let item =
+        |seq: i64| MutableItem::new_signed_unchecked([0x11; 32], [0x22; 64], &[1, 2, 3], seq, None);
+    assert!(hint.accepts(&item(now)));
+    assert!(hint.accepts(&item(now - 299_000_000)));
+    assert!(!hint.accepts(&item(now - 301_000_000)));
+    assert!(hint.accepts(&item(now + 29_000_000)));
+    assert!(!hint.accepts(&item(now + 31_000_000)));
+}

@@ -9,6 +9,7 @@ use std::sync::atomic::Ordering;
 use iroh_base::EndpointId;
 use n0_mainline::{MutableItem, OwnedQueryCompletion, ResourceError};
 
+use super::super::super::clock::ClockSample;
 use super::super::{RuntimeError, RuntimeOwner};
 use super::{ResolveError, ResolvedAddresses};
 use crate::native_discovery::runtime::publisher::relay::{Answer, Fetched, RelayRead, read_line};
@@ -33,6 +34,7 @@ impl RuntimeOwner {
         &mut self,
         key: EndpointId,
         deadline: tokio::time::Instant,
+        sample: ClockSample,
     ) -> Result<ResolvedAddresses, RuntimeError> {
         let handle = self.dht.as_ref().ok_or(RuntimeError::Closed)?.handle();
         let target = MutableItem::target_from_key(key.as_bytes(), None);
@@ -40,7 +42,13 @@ impl RuntimeOwner {
             .reader
             .as_mut()
             .map(|reader| reader.begin(key, tokio::time::Instant::now()));
-        let dht = handle.resolve_mutable_until(target, deadline);
+        // The hint only reports freshness: the policy window applied to the item's `seq`
+        // with the exact clock sample this lookup already acquired for the resolver; the
+        // unchanged policy still judges the batch at the commit.
+        let hint = Some(crate::native_discovery::policy::freshness_hint_for_seq(
+            sample.wall_us,
+        ));
+        let dht = handle.resolve_mutable_until_with_hint(target, deadline, hint);
         tokio::pin!(dht);
         let result = loop {
             tokio::select! {
