@@ -488,4 +488,6 @@ pub async fn catch(options: &Catch, emit: &mut (dyn FnMut(String) + Send)) -> Re
 }
 
 #[cfg(test)]
+mod receivers;
+#[cfg(test)]
 mod tests;
