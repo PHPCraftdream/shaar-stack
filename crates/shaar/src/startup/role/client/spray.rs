@@ -10,13 +10,14 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use iroh_base::PublicKey;
+use tokio::net::UdpSocket;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::network::signaling::punch::{EndReason, PunchLink};
 use crate::network::signaling::spray::{
-    self, Admit, Agreement, Cooldown, DEFAULT_SOCKETS, MIN_EXCHANGE, OverPunch, Rng, Role, Side,
-    UdpOpener,
+    self, Admit, Agreement, Cooldown, DEFAULT_PROBES, DEFAULT_SOCKETS, MIN_EXCHANGE, OverPunch,
+    Rng, Role, Side, UdpOpener,
 };
 use crate::network::{Handover, HitDirection, HitSink, Session};
 use crate::startup::resources::SharedResources;
@@ -31,6 +32,19 @@ pub(in crate::startup::role) trait Ground: Send + 'static {
 
     /// The hard side of an agreement, to its end.
     fn run(&self, agreement: Agreement) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+
+    /// A spray socket, for the easy side (leaf BDAY-1b-4b, slice 4b-2).
+    type Port: Send + 'static;
+
+    /// A fresh spray socket and the external endpoint it has; `None` when that cannot be learned.
+    fn open(&mut self) -> impl Future<Output = Option<(Self::Port, SocketAddrV4)>> + Send;
+
+    /// The easy side of an agreement, to its end, on the socket `open` gave.
+    fn run_easy(
+        &self,
+        agreement: Agreement,
+        port: Self::Port,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 }
 
 /// The real world: the role from the DHT votes, the address from the reflexive hint, the trial
@@ -42,8 +56,34 @@ pub(in crate::startup::role) struct Real {
 }
 
 impl Ground for Real {
+    type Port = UdpSocket;
+
     fn role(&self) -> Option<Role> {
         spray::local_role()
+    }
+
+    async fn open(&mut self) -> Option<(UdpSocket, SocketAddrV4)> {
+        spray::open_socket().await
+    }
+
+    fn run_easy(
+        &self,
+        agreement: Agreement,
+        mut port: UdpSocket,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+        let sink = self.sink.as_ref().map(|(sink, _)| sink.clone());
+        Box::pin(async move {
+            // The sender stays alive for the whole run: dropping it would cancel the trial.
+            let (_keep, cancel) = watch::channel(false);
+            let done =
+                spray::run_easy_agreed(&mut port, &agreement, &mut Rng::from_os(), cancel).await;
+            eprintln!("{}", done.line(Role::Easy));
+            // The endpoint heard is the hard side's; the spray socket is the one it heard us on, and
+            // this side accepts the handshake that the hard side dials.
+            if let (Some(sink), Some(peer)) = (sink, done.found) {
+                sink.deliver(port, peer, HitDirection::Accept).await;
+            }
+        })
     }
 
     fn public_ip(&self) -> Option<Ipv4Addr> {
@@ -224,13 +264,16 @@ impl<G: Ground> SprayDial<G> {
             return false;
         }
         let left = deadline.saturating_duration_since(Instant::now());
-        if self.ground.role() != Some(Role::Hard) {
+        let Some(role) = self.ground.role() else {
             self.skip("role", left);
             return false;
-        }
-        let Some(ip) = self.ground.public_ip() else {
-            self.skip("address", left);
-            return false;
+        };
+        let ip = match (role, self.ground.public_ip()) {
+            (Role::Hard, None) => {
+                self.skip("address", left);
+                return false;
+            }
+            (_, ip) => ip,
         };
         if left < MIN_EXCHANGE {
             self.skip("time", left);
@@ -240,13 +283,44 @@ impl<G: Ground> SprayDial<G> {
             self.skip("retry", left);
             return false;
         }
+        // An easy side opens a socket and pings for its endpoint first, so a peer that would refuse
+        // the Offer anyway is checked before that costs anything.
+        let mut port = None;
+        if role == Role::Easy {
+            if self.cooldown.check(peer, epoch, Instant::now()) != Admit::Fresh {
+                return false;
+            }
+            let Some((socket, endpoint)) = self.ground.open().await else {
+                self.skip("endpoint", left);
+                return false;
+            };
+            if deadline.saturating_duration_since(Instant::now()) < MIN_EXCHANGE {
+                self.skip("time", left);
+                return false;
+            }
+            port = Some((socket, endpoint));
+        }
         if self.cooldown.admit(peer, epoch, Instant::now()) != Admit::Fresh {
             return false;
         }
-        let side = Side {
-            role: Role::Hard,
-            address: SocketAddrV4::new(ip, 0),
-            planned: DEFAULT_SOCKETS,
+        let (side, port) = match (port, ip) {
+            (Some((socket, endpoint)), _) => (
+                Side {
+                    role: Role::Easy,
+                    address: endpoint,
+                    planned: DEFAULT_PROBES,
+                },
+                Some(socket),
+            ),
+            (None, Some(ip)) => (
+                Side {
+                    role: Role::Hard,
+                    address: SocketAddrV4::new(ip, 0),
+                    planned: DEFAULT_SOCKETS,
+                },
+                None,
+            ),
+            (None, None) => return false,
         };
         let token = Rng::from_os().token();
         let began = Instant::now();
@@ -257,10 +331,7 @@ impl<G: Ground> SprayDial<G> {
         } else {
             "no-answer"
         };
-        eprintln!(
-            "{}",
-            offer_line(outcome, left, began.elapsed(), Some(Role::Hard))
-        );
+        eprintln!("{}", offer_line(outcome, left, began.elapsed(), Some(role)));
         let Some(agreement) = agreement else {
             self.silent += 1;
             if self.silent < MAX_SILENT {
@@ -276,7 +347,10 @@ impl<G: Ground> SprayDial<G> {
         };
         self.silent = 0;
         self.retry_at = None;
-        tokio::spawn(self.ground.run(agreement));
+        match port {
+            Some(port) => tokio::spawn(self.ground.run_easy(agreement, port)),
+            None => tokio::spawn(self.ground.run(agreement)),
+        };
         true
     }
 

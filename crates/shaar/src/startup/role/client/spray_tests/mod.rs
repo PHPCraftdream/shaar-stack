@@ -5,11 +5,14 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::sync::{Notify, mpsc};
 use tokio::time::Instant;
+
+mod easy;
 
 use super::spray::{Ground, SprayDial, offer_line};
 use crate::identity::Identity;
@@ -109,12 +112,31 @@ impl PunchLink for Link {
 struct Fake {
     role: Option<Role>,
     ip: Option<Ipv4Addr>,
+    /// The endpoint a fresh spray socket would learn, if any.
+    endpoint: Option<SocketAddrV4>,
+    /// How many spray sockets were opened.
+    opened: Arc<AtomicUsize>,
     started: mpsc::UnboundedSender<Agreement>,
 }
 
 impl Ground for Fake {
+    type Port = ();
+
     fn role(&self) -> Option<Role> {
         self.role
+    }
+
+    async fn open(&mut self) -> Option<((), SocketAddrV4)> {
+        self.opened.fetch_add(1, Ordering::SeqCst);
+        self.endpoint.map(|endpoint| ((), endpoint))
+    }
+
+    fn run_easy(
+        &self,
+        agreement: Agreement,
+        _: (),
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+        self.run(agreement)
     }
 
     fn public_ip(&self) -> Option<Ipv4Addr> {
@@ -134,7 +156,14 @@ fn dial(
     ip: Option<Ipv4Addr>,
 ) -> (SprayDial<Fake>, mpsc::UnboundedReceiver<Agreement>) {
     let (started, receiver) = mpsc::unbounded_channel();
-    (SprayDial::new(Fake { role, ip, started }), receiver)
+    let ground = Fake {
+        role,
+        ip,
+        endpoint: None,
+        opened: Arc::new(AtomicUsize::new(0)),
+        started,
+    };
+    (SprayDial::new(ground), receiver)
 }
 
 fn later() -> Instant {
