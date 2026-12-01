@@ -381,10 +381,10 @@ async fn close_while_parked_drops_the_pending_handshake() {
             matches!(fix.server.accept().await, Err(NetworkError::Closed)),
             "accept after close answers Closed"
         );
-        // The dialing side observes the close: the parked handshake was
-        // dropped, so the dial can never complete — it fails rather than
-        // succeeding or hanging. The exact Connect-vs-Deadline token of the
-        // failed dial is iroh-defined; only the observed error is required.
+        // The dialing side observes the close. The wire handshake can finish on the
+        // client before the server's close arrives (seen on windows: the dial returned
+        // a session), so the dial either fails or its session must end; it never
+        // stays up. The exact error token is iroh-defined.
         let outcome = tokio::time::timeout(Duration::from_secs(30), async {
             tokio::select! {
                 result = &mut connect => result,
@@ -393,10 +393,11 @@ async fn close_while_parked_drops_the_pending_handshake() {
         })
         .await
         .expect("the dial observes the server close within the deadline");
-        assert!(
-            outcome.is_err(),
-            "the dial must fail after the server closed: {outcome:?}"
-        );
+        if let Ok(session) = outcome {
+            tokio::time::timeout(Duration::from_secs(30), session.closed())
+                .await
+                .expect("a session that the dial returned ends after the server closed");
+        }
         // Release the pinned connect's shared borrow of `fix.client` before
         // the mutable close below.
         drop(connect);
