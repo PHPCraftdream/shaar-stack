@@ -410,6 +410,18 @@ class ProcessFeedbackTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             RUN.POLICY.select(["crates/shaar/tests/unknown/support.rs"])
 
+    def test_role_library_and_wrapper_sources_select_the_lib_unit_test_target(self):
+        for package, name in (("shaar-server", "shaar_server"), ("shaar-client", "shaar_client")):
+            for source in (f"crates/{package}/src/cli/lib.rs", f"crates/{package}/src/main.rs"):
+                with self.subTest(package=package, source=source):
+                    selected = RUN.POLICY.select([source])
+                    self.assertEqual(
+                        selected["targets"],
+                        [{"package": package, "kind": "lib", "name": name, "filters": [""]}],
+                    )
+                    self.assertTrue(selected["selection"]["rust"])
+                    self.assertIn("package:" + package, selected["suites"])
+
     def test_guide_examples_select_only_the_tests_that_parse_them(self):
         cases = {
             "docs/guide/examples/server-direct.ktav": [RUN.POLICY.target("shaar", ("config::",))],

@@ -1,8 +1,9 @@
 //! Subcommands of `shaar-client`: init, address, connect, config and key.
 //!
 //! The legacy invocations (`shaar-client`, `shaar-client <server-key> [address]`,
-//! `shaar-client --config <path>`) are parsed by `main.rs` and stay unchanged; this module
-//! only answers when the first argument names a subcommand (or asks for help or the version).
+//! `shaar-client --config <path>`) are parsed by the package library entry and stay
+//! unchanged; this module only answers when the first argument names a subcommand (or
+//! asks for help or the version).
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
