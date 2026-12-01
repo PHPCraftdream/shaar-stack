@@ -91,6 +91,67 @@ impl ServerRole {
         }
     }
 
+    /// Test-only receiver of the retained Yggdrasil endpoint's parked-handshake
+    /// mirror; `Err(())` before the payload pair is live.
+    #[cfg(test)]
+    pub(crate) fn ygg_parked_for_tests(&self) -> Result<tokio::sync::watch::Receiver<usize>, ()> {
+        match &self.phase {
+            ServerPhase::Live(parts) => parts
+                .payload
+                .as_ref()
+                .map(|pair| pair.0.parked_for_tests())
+                .ok_or(()),
+            _ => Err(()),
+        }
+    }
+
+    /// Test-only installation of the pending-handshake release gate on THIS
+    /// role's live Yggdrasil endpoint (`YggEndpoint::install_release_gate_
+    /// for_tests`): handshakes parked after the installation await the gate's
+    /// release before their completion is polled. `Err(())` before the
+    /// payload pair is live.
+    #[cfg(test)]
+    pub(crate) fn ygg_install_release_gate_for_tests(
+        &mut self,
+        gate: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(), ()> {
+        match &mut self.phase {
+            ServerPhase::Live(parts) => parts
+                .payload
+                .as_mut()
+                .map(|pair| pair.0.install_release_gate_for_tests(gate))
+                .ok_or(()),
+            _ => Err(()),
+        }
+    }
+
+    /// Test-only replacement of the hit-session receiver: installs a channel
+    /// whose sender the test holds, so a real hit `Session` built by the
+    /// `Handover` fixture pattern reaches the UNCHANGED accept loop. The
+    /// responder slot is pre-claimed with an already-finished task, so
+    /// [`ServerRole::run`] skips `spawn_responders` entirely: no production
+    /// responder runs (no duplicate hit sender, no punch task of its own),
+    /// and the pre-claimed handle is aborted AND joined by the production
+    /// close like any responder handle. The dropped production receiver has
+    /// no sender to fail. `Err(())` before the role is live.
+    #[cfg(test)]
+    pub(crate) fn install_test_hits_for_tests(
+        &mut self,
+    ) -> Result<tokio::sync::mpsc::Sender<Session>, ()> {
+        match &mut self.phase {
+            ServerPhase::Live(parts) => {
+                let (sender, receiver) = tokio::sync::mpsc::channel(4);
+                parts.hits = Some(receiver);
+                parts.hits_down = false;
+                if parts.punch_task.is_none() {
+                    parts.punch_task = Some(tokio::spawn(async {}));
+                }
+                Ok(sender)
+            }
+            _ => Err(()),
+        }
+    }
+
     /// Test-only observer of the armed Mainline cleanup hold; `None` before
     /// the composition's owner stage stored it.
     #[cfg(test)]

@@ -21,16 +21,16 @@
 //! Cancellation contract: waiter cancellation of [`ServerRole::start`],
 //! [`ServerRole::run`] or [`ServerRole::shutdown`] never drops an owner —
 //! ownership is retained across cancellation by keeping every owner inside
-//! the phase. The Yggdrasil accept arm is itself cancellation-unsafe per
-//! its SDK contract (`network/admission/ygg/mod.rs`): a losing select arm
-//! can abandon a consumed handshake, which is not replayed, and the SDK
-//! returns the admission slot. The native accept arm is cancel-safe per
-//! its SDK contract — a losing select arm parks the polled attempt in the
-//! endpoint and the next loop iteration completes it, so no native
-//! handshake is abandoned. Dropping the whole role restores the owned owners into
-//! the retained composition synchronously; the composition owner task's
-//! ordered close (watcher stop + withdraw + Mainline close, payload before
-//! bridge, native endpoint close last) then closes them.
+//! the phase. The native accept arm and the Yggdrasil accept arm are both
+//! cancel-safe per their SDK contracts (`network/admission/mod.rs` and
+//! `network/admission/ygg/mod.rs`): a losing select arm parks the polled
+//! attempt in its endpoint's pending set and the next loop iteration
+//! completes the SAME handshake, so no handshake is abandoned; a failed
+//! parked handshake is returned as its own error. Dropping the whole role
+//! restores the owned owners into the retained composition synchronously;
+//! the composition owner task's ordered close (watcher stop + withdraw +
+//! Mainline close, payload before bridge, native endpoint close last) then
+//! closes them and drops still-parked handshakes.
 
 use iroh_base::PublicKey;
 use shaar_p2p::RelayAddr;
@@ -234,7 +234,7 @@ impl ServerRole {
     /// Resumable startup: preflight, composition start, live transfer and
     /// the reservation. Cancel-safe: YES — ownership is retained across
     /// cancellation (state lives in the phase); `run`'s accept arms are
-    /// individually cancellation-unsafe per the SDK contracts.
+    /// individually cancel-safe per the SDK contracts.
     pub async fn start(&mut self) -> Result<(), StartupError> {
         loop {
             // Terminal phases are answered without touching the state.
@@ -415,13 +415,12 @@ impl ServerRole {
     /// Resumable accept loop over the native endpoint and, while the
     /// transferred payload pair is live, the Yggdrasil endpoint, with the
     /// pump drive and a bounded session set. Cancel-safe: YES — ownership
-    /// is retained across cancellation (the phase keeps every owner), but
-    /// the native accept arm is cancel-safe per `network/admission/mod.rs`
-    /// (a losing select arm parks the attempt; the next call completes it),
-    /// while the Yggdrasil accept arm remains cancellation-unsafe per
-    /// `network/admission/ygg/mod.rs` (a losing select arm can abandon a
-    /// consumed handshake, which is not replayed; the SDK returns the
-    /// admission slot).
+    /// is retained across cancellation (the phase keeps every owner), and
+    /// both accept arms are cancel-safe per `network/admission/mod.rs` and
+    /// `network/admission/ygg/mod.rs`: a losing select arm parks the polled
+    /// attempt in its endpoint (bounded by the pending cap), the next run
+    /// completes the SAME handshake, and a failed parked handshake is
+    /// returned as its own error; close drops still-parked handshakes.
     pub async fn run(
         &mut self,
         shutdown: &mut std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
@@ -557,7 +556,9 @@ async fn drive_loop(
         if parts.outcome.is_some() {
             break;
         }
-        // Split borrows: endpoint accepts by shared reference, pump mutably.
+        // Split borrows: Ygg `accept(&mut self)` requires the exclusive
+        // mutable endpoint, so both the endpoint and the pump are
+        // split-borrowed mutably.
         let (mut ygg_endpoint, mut pump) = match parts.payload.as_mut() {
             Some(pair) => (Some(&mut pair.0), Some(&mut pair.1)),
             None => (None, None),

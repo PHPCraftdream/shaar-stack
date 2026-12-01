@@ -118,6 +118,11 @@ impl Pending {
         self.set().push(handshake);
     }
 
+    /// Drops every parked handshake (used when an endpoint closes).
+    fn clear(&mut self) {
+        self.set().clear();
+    }
+
     /// cancel-safe: yes — a completed handshake is taken only in the poll that returns it.
     async fn next(&mut self) -> Option<HandshakeOutcome> {
         self.set().next().await
