@@ -33,13 +33,14 @@ pub(in crate::startup::role) fn spawn_carrier_responder(
         return;
     };
     let provider = candidate_provider(endpoint.local_addr(), parts.resources.clone());
+    let resources = parts.resources.clone();
     let probes = endpoint.probe_handle();
     let (links, router) = punch::route(port, &peers);
     parts.punch_task = Some(tokio::spawn(async move {
         // The router ends with the transport; the workers end once every link closed.
         tokio::select! {
             () = router => {}
-            () = drive_links(links, provider, probes, sink) => {}
+            () = drive_links(links, provider, probes, sink, resources) => {}
         }
     }));
 }
