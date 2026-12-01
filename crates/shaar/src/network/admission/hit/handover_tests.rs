@@ -510,12 +510,16 @@ fn a_dial_over_the_kept_socket_ends_short_of_the_deadline_of_its_attempt() {
     assert!(resume_window(attempt).unwrap() < attempt);
     // Plenty of time left: the bound of one dial.
     assert_eq!(resume_window(Duration::from_secs(60)), Some(RESUME_DIAL));
-    // Barely more than the margin: a window of what is over; at or below it: no dial.
+    // A short attempt gives up half of what is left, not all of it; nothing left: no dial.
     assert_eq!(
-        resume_window(RESUME_MARGIN + Duration::from_millis(1)),
-        Some(Duration::from_millis(1))
+        resume_window(RESUME_MARGIN * 2),
+        Some(RESUME_MARGIN),
+        "the margin is whole while half of the time left covers it"
     );
-    assert_eq!(resume_window(RESUME_MARGIN), None);
+    assert_eq!(
+        resume_window(Duration::from_millis(400)),
+        Some(Duration::from_millis(200))
+    );
     assert_eq!(resume_window(Duration::ZERO), None);
 }
 

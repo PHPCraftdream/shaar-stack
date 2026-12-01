@@ -538,6 +538,8 @@ impl Dialer for NativeDialer {
         if let Some(lookup) = self.pending_resolve.take() {
             lookup.abort();
         }
+        // The kept socket goes with the dialer, not at some later dial (leaf RESUME-2).
+        self.resume = None;
         if self.lease.take().is_some()
             && let Some((relay_addr, ops)) = self.relay.as_ref()
         {
