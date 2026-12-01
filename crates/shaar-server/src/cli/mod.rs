@@ -1,8 +1,8 @@
 //! Subcommands of `shaar-server`: init, address, address-key, key, allow, config, diag and run.
 //!
 //! The legacy invocations (`shaar-server`, `shaar-server <target>`, `shaar-server --config
-//! <path>`) are parsed by `main.rs` and stay unchanged; this module only answers when the
-//! first argument names a subcommand (or asks for help or the version).
+//! <path>`) are parsed by the package library entry and stay unchanged; this module only
+//! answers when the first argument names a subcommand (or asks for help or the version).
 
 use std::ffi::OsString;
 use std::net::{Ipv4Addr, SocketAddrV4};

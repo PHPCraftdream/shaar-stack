@@ -7,7 +7,8 @@ PACKAGES = {
     "shaar-p2p": ("lib", "shaar_p2p"), "shaar": ("lib", "shaar"),
     "shaar-platform": ("lib", "shaar_platform"), "shaar-ygg": ("lib", "shaar_ygg"),
     "shaar-ygg-core": ("lib", "shaar_ygg_core"),
-    "shaar-server": ("bin", "shaar-server"), "shaar-client": ("bin", "shaar-client"),
+    # S1: the role packages are library-plus-binary; the unit-test inventory lives in the libraries.
+    "shaar-server": ("lib", "shaar_server"), "shaar-client": ("lib", "shaar_client"),
 }
 # Packages outside the root workspace: own manifest and lock, run by manifest path.
 NESTED = {"shaar-ygg-core": "crates/shaar-ygg-core/Cargo.toml"}
