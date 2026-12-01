@@ -26,6 +26,10 @@ For the x86_64 emulator use `-t x86_64`, the ABI `x86_64` and `bash emulator-up.
 
 The case initialises a server and a client with the new subcommands, allowlists the client key, runs both roles in the app and checks that an exact payload crosses client, direct QUIC, server and the echo target and returns. It leaves the app installed so its logs can be read; remove it with `adb -s <serial> uninstall dev.shaar.harness`.
 
+## Unified executable
+
+The package may also carry the unified executable, packed as `lib/<abi>/libshaar_unified.so` (fifth argument to `build-apk.sh`). Its role commands start with the role word: `libshaar_unified.so server ...` and `libshaar_unified.so client ...`; `emulator-case.sh` runs the same echo case through it when present. The legacy `libshaar_server.so` / `libshaar_client.so` libraries remain in the package. CI does not run this directory; a device or emulator run is a separate gate and is not claimed here.
+
 ## Evidence boundary
 
 CI does not execute this directory (it only checks structure); every result comes from a local run on one device and is reported as such. Observed on 2026-11-17: the case passed on one physical arm64-v8a phone (Xiaomi, Android 17, debug build of both products, USB-installed app removed afterwards): the exact payload crossed client, direct QUIC, server and echo target and returned (`route path=native`, 23 bytes each way). The case is loopback-only: carrier NAT, battery policies, vendor process killers and any path between two devices are not exercised. Observed on the development machine (Windows, WHPX): the x86_64 emulator did not boot when started inside a `wnice` Job Object (hard CPU rate cap, and again with only an affinity limit: the qemu process stayed at 0-2 s of CPU time for tens of minutes); the cause was not isolated.
