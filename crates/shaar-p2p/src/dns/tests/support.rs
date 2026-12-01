@@ -157,10 +157,19 @@ where
     FT: Future<Output = io::Result<TcpListener>>,
     FU: Future<Output = io::Result<UdpSocket>>,
 {
-    let tcp = bind_tcp(local).await.ok()?;
-    let address = tcp.local_addr().ok()?;
-    let udp = bind_udp(address).await.ok()?;
-    Some(Server { udp, tcp, address })
+    // A TCP-chosen port can still be unusable for UDP (an excluded block on Windows, or a port
+    // taken by another socket). Keep each such listener alive so that the allocator offers
+    // another port instead of the same one, and try more ports than a block is wide.
+    let mut held = Vec::new();
+    for _ in 0..4 * PAIR_ATTEMPTS {
+        let tcp = bind_tcp(local).await.ok()?;
+        let address = tcp.local_addr().ok()?;
+        match bind_udp(address).await {
+            Ok(udp) => return Some(Server { udp, tcp, address }),
+            Err(_) => held.push(tcp),
+        }
+    }
+    None
 }
 
 #[tokio::test]
