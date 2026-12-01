@@ -423,7 +423,9 @@ class UnsafePolicyTests(TempCase):
                 (b"crates/shaar/src/lib.rs", "shaar"),
                 (b"crates/shaar-p2p/src/lib.rs", "shaar-p2p"),
                 (b"crates/shaar-server/src/main.rs", "shaar-server"),
+                (b"crates/shaar-server/src/cli/lib.rs", "shaar-server"),
                 (b"crates/shaar-client/src/main.rs", "shaar-client"),
+                (b"crates/shaar-client/src/cli/lib.rs", "shaar-client"),
                 (b"crates/shaar-ygg/src/lib.rs", "shaar-ygg"),
                 (b"crates/shaar-platform/src/lib.rs", "shaar-platform"),
             ]
