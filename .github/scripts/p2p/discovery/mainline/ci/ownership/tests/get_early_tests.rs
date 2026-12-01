@@ -611,7 +611,7 @@ async fn walked_completion(hint: Option<FreshnessHint>) -> (crate::resource::Own
             }) if arguments.target == walk_target),
             "round {round} request must be a GetValue for the walk target");
         assert!(
-            actor.owned_test_socket().owned_inflight(&tid),
+            actor.owned_test_socket().owned_inflight(tid),
             "round {round} tid {tid} must still be inflight before the response"
         );
         assert_eq!(source, actor_addr, "round {round} request must originate at the actor's own socket");
