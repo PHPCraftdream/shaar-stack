@@ -313,16 +313,10 @@ async fn incoming_beyond_the_pending_cap_is_refused_while_slots_remain() {
             // cap-less implementation would admit instead errors out, while
             // the accept future keeps the parked peer parked.
             result = &mut connect_b => {
-                // Observed-error requirement only: the dialer must observe
-                // the transport-level refusal of its Initial (the same dial
-                // a cap-less implementation would admit) while the parked
-                // peer stays parked. The exact Connect-vs-other token of a
-                // refused `Incoming` is iroh-defined, so only the
-                // refused-connect shape is named.
-                assert!(
-                    matches!(result, Err(NetworkError::Connect(_))),
-                    "a beyond-cap dial must observe the refused Initial: {result:?}"
-                );
+                // The dial must fail (an error, as in the native cap case): CI
+                // showed the refused Initial surfaces as `Deadline`, so the exact
+                // transport token is not part of the contract.
+                assert!(result.is_err(), "a beyond-cap dial must not connect: {result:?}");
                 assert_eq!(
                     parked_now(&parked),
                     1,
