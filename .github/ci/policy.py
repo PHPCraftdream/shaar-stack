@@ -168,10 +168,25 @@ PROOFS = (
 )
 
 
-def target(package, filters=("",), kind=None, name=None):
+# Identity harness inputs that can change which role prefix the unified process starts with;
+# only these additionally select the unified bin (ordinary fixtures stay identity-only).
+IDENTITY_PROCESS_INPUTS = frozenset(
+    "crates/shaar/tests/identity/process_smoke/" + relative for relative in (
+        "mod.rs", "startup.rs", "unavailable.rs", "rejection.rs", "shutdown.rs", "cancellation.rs",
+        "composed/mod.rs", "composed/operator.rs", "composed/outage.rs", "composed/payload.rs",
+        "composed/denial.rs", "composed/resources/mod.rs",
+    ))
+# Bin targets whose tests only compile with manifest required-features enabled.
+REQUIRED_FEATURES = {("shaar-server", "bin", "shaar"): ("unified",)}
+
+
+def target(package, filters=("",), kind=None, name=None, features=None):
     default_kind, default_name = PACKAGES[package]
-    return {"package": package, "kind": kind or default_kind, "name": name or default_name,
+    spec = {"package": package, "kind": kind or default_kind, "name": name or default_name,
             "filters": sorted(set(filters))}
+    if features:
+        spec["features"] = sorted(set(features))
+    return spec
 
 
 def select(paths, *, full=False):
@@ -242,8 +257,39 @@ def select(paths, *, full=False):
                     add(target("shaar", kind="test", name="sdk_network"))
                     owned = ["integration:sdk_network"]
                 elif path.startswith("crates/shaar/tests/identity/"):
+                    # Harness changes must re-run the reviewed process cases; only role-prefix-
+                    # affecting inputs (module wiring, startup) also need the unified bin.
                     add(target("shaar", kind="test", name="identity"))
                     owned = ["integration:identity"]
+                    if path in IDENTITY_PROCESS_INPUTS:
+                        add(target("shaar-server", kind="bin", name="shaar",
+                                   features=REQUIRED_FEATURES[("shaar-server", "bin", "shaar")]))
+                        owned = ["integration:identity", "bin:shaar"]
+                elif path == "crates/shaar-server/Cargo.toml":
+                    # The S2 manifest owns both the library and the unified bin.
+                    add(target("shaar-server"))
+                    add(target("shaar-server", kind="bin", name="shaar",
+                               features=REQUIRED_FEATURES[("shaar-server", "bin", "shaar")]))
+                    flags["license"] = True
+                    owned = ["package:shaar-server", "bin:shaar"]
+                elif path.startswith("crates/shaar-server/src/cli/"):
+                    source = path[len("crates/shaar-server/src/cli/"):]
+                    if source == "shaar.rs":
+                        # The bin entry point only needs "unified".
+                        add(target("shaar-server", kind="bin", name="shaar",
+                                   features=REQUIRED_FEATURES[("shaar-server", "bin", "shaar")]))
+                        owned = ["bin:shaar"]
+                    else:
+                        # The cli library is shared: it feeds both the server library tests and
+                        # the unified bin, so neither selection may replace the other. The
+                        # shared contract sources (lib.rs, mod.rs, tests.rs) need both; every
+                        # other cli file keeps the plain server library mapping.
+                        add(target("shaar-server"))
+                        owned = ["package:shaar-server"]
+                        if source in {"lib.rs", "mod.rs", "tests.rs"}:
+                            add(target("shaar-server", kind="bin", name="shaar",
+                                       features=REQUIRED_FEATURES[("shaar-server", "bin", "shaar")]))
+                            owned = ["package:shaar-server", "bin:shaar"]
                 elif match and match[1] in PACKAGES:
                     add(target(match[1], kind="test", name=match[2]))
                     owned = ["integration:" + match[2]]

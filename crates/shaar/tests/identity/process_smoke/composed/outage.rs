@@ -84,9 +84,9 @@ pub(super) async fn scenario(
         .map_err(|e| e.to_string())?;
     let server_exe = std::env::var("SHAAR_SERVER_EXE").map_err(|e| e.to_string())?;
     let client_exe = std::env::var("SHAAR_CLIENT_EXE").map_err(|e| e.to_string())?;
-    let server = processes.spawn(&server_exe, &server_config, &temp.0)?;
+    let server = processes.spawn(Role::Server, &server_exe, &server_config, &temp.0)?;
     observe_query(&server_bootstrap).await?;
-    let client = processes.spawn(&client_exe, &client_config, &temp.0)?;
+    let client = processes.spawn(Role::Client, &client_exe, &client_config, &temp.0)?;
     observe_query(&client_bootstrap).await?;
     // No DHT reply means a service GET is not a valid readiness prerequisite.
     // Reuse bounded fresh APP transactions, not sleeps or readiness-flag polling.

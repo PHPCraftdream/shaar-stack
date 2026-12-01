@@ -44,7 +44,14 @@ pub(super) async fn scenario(
         format!("bind: 127.0.0.1:0\n{server_head}{network}"),
     )?;
     let log = temp.0.join("op-bind.log");
-    let index = spawn_logged(processes, &server_exe, "op-bind.ktav", temp, &log)?;
+    let index = spawn_logged(
+        processes,
+        Role::Server,
+        &server_exe,
+        "op-bind.ktav",
+        temp,
+        &log,
+    )?;
     require_failure(processes, index, &log, &["`bind`", "NotApplicable"]).await?;
 
     // Finding 3: more than 16 distinct allowlisted keys fail before any network I/O.
@@ -57,13 +64,27 @@ pub(super) async fn scenario(
         format!("{}{network}", server_head.replace("op-allowed", "op-many")),
     )?;
     let log = temp.0.join("op-many.log");
-    let index = spawn_logged(processes, &server_exe, "op-many.ktav", temp, &log)?;
+    let index = spawn_logged(
+        processes,
+        Role::Server,
+        &server_exe,
+        "op-many.ktav",
+        temp,
+        &log,
+    )?;
     require_failure(processes, index, &log, &["`allowlist_path`", "16"]).await?;
 
     // Findings 4 and 5 for the server: bound address line, then service stop.
     write("op-server.ktav", format!("{server_head}{network}"))?;
     let log = temp.0.join("op-server.log");
-    let index = spawn_logged(processes, &server_exe, "op-server.ktav", temp, &log)?;
+    let index = spawn_logged(
+        processes,
+        Role::Server,
+        &server_exe,
+        "op-server.ktav",
+        temp,
+        &log,
+    )?;
     let line = ready_line(&mut processes.0[index].stdout).await?;
     let fields: Vec<_> = line.split_whitespace().collect();
     let address: SocketAddr = match fields.as_slice() {
@@ -92,7 +113,14 @@ pub(super) async fn scenario(
         ),
     )?;
     let log = temp.0.join("op-client.log");
-    let index = spawn_logged(processes, &client_exe, "op-client.ktav", temp, &log)?;
+    let index = spawn_logged(
+        processes,
+        Role::Client,
+        &client_exe,
+        "op-client.ktav",
+        temp,
+        &log,
+    )?;
     let line = ready_line(&mut processes.0[index].stdout).await?;
     let listening: SocketAddr = line
         .trim()
@@ -120,6 +148,7 @@ pub(super) async fn scenario(
 /// Spawns a child with stderr captured to `log`; the config is relative to `temp`.
 fn spawn_logged(
     processes: &mut Processes,
+    role: Role,
     exe: &str,
     config: &str,
     temp: &Temp,
@@ -127,6 +156,7 @@ fn spawn_logged(
 ) -> Result<usize, String> {
     let stderr = std::fs::File::create(log).map_err(|e| e.to_string())?;
     let mut command = Command::new(exe);
+    role.apply(&mut command)?;
     command
         .arg("--config")
         .arg(temp.0.join(config))

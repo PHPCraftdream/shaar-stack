@@ -64,7 +64,7 @@ pub(super) async fn shutdown_scenario(
         .map_err(|error| error.to_string())?;
     let server_exe = std::env::var("SHAAR_SERVER_EXE").map_err(|error| error.to_string())?;
     let client_exe = std::env::var("SHAAR_CLIENT_EXE").map_err(|error| error.to_string())?;
-    let server_index = processes.spawn(&server_exe, &server_config, &temp.0)?;
+    let server_index = processes.spawn(Role::Server, &server_exe, &server_config, &temp.0)?;
     let line = ready_line(&mut processes.0[server_index].stdout).await?;
     let fields: Vec<_> = line.split_whitespace().collect();
     if fields.len() != 2
@@ -82,7 +82,7 @@ pub(super) async fn shutdown_scenario(
     }
     fs::write(&client_config, format!("server: {server_key}\nserver_address: {bound}\nlisten: 127.0.0.1:0\nkey_file:: client.key\nfallback: signal\n"))
         .map_err(|error| error.to_string())?;
-    let client_index = processes.spawn(&client_exe, &client_config, &temp.0)?;
+    let client_index = processes.spawn(Role::Client, &client_exe, &client_config, &temp.0)?;
     let line = ready_line(&mut processes.0[client_index].stdout).await?;
     let client_addr: SocketAddr = line
         .trim()
@@ -140,7 +140,7 @@ pub(super) async fn shutdown_scenario(
     drop(rebound);
     fs::write(&server_config, format!("target: {target_addr}\nbind: {bound}\nkey_file:: server.key\nallowlist_path:: allowed.txt\nfallback: signal\n"))
         .map_err(|error| error.to_string())?;
-    let restarted = processes.spawn(&server_exe, &server_config, &temp.0)?;
+    let restarted = processes.spawn(Role::Server, &server_exe, &server_config, &temp.0)?;
     let line = ready_line(&mut processes.0[restarted].stdout).await?;
     let expected = format!("bound={bound} public_key={server_key}");
     if line.trim() != expected {

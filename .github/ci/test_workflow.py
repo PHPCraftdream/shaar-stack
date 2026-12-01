@@ -16,6 +16,10 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github/workflows/ci.yml"
 
+RUN_SPEC = importlib.util.spec_from_file_location("workflow_selected_runner", Path(__file__).with_name("run.py"))
+RUN = importlib.util.module_from_spec(RUN_SPEC)
+RUN_SPEC.loader.exec_module(RUN)
+
 
 def named_steps(text):
     starts = list(re.finditer(r"^      - name: (.+)$", text, re.MULTILINE))
@@ -204,6 +208,67 @@ def network_tool_probe():
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_features_are_required_to_match_the_exact_target_identity(self):
+        unified = RUN.POLICY.target("shaar-server", kind="bin", name="shaar", features=("unified",))
+        RUN.validate([unified])
+        # Feature-bearing targets with the wrong identity are rejected.
+        for change in ({"package": "shaar-client"}, {"kind": "lib"},
+                       {"name": "shaar_server"}, {"package": "shaar"}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                RUN.validate([{**unified, **change}])
+        # The exact identity accepts only the exact required feature list.
+        with self.assertRaises(ValueError):
+            RUN.validate([{**unified, "features": []}])
+        with self.assertRaises(ValueError):
+            RUN.validate([{**unified, "features": ["unified", "other"]}])
+        # Omitting features on the exact registered identity is also rejected.
+        with self.assertRaises(ValueError):
+            RUN.validate([{key: value for key, value in unified.items() if key != "features"}])
+        # Features are rejected on targets without registered required features.
+        with self.assertRaises(ValueError):
+            RUN.validate([{**RUN.POLICY.target("shaar-p2p"), "features": ["unified"]}])
+
+    def test_unified_cli_source_selects_the_shaar_bin_test_target_with_features(self):
+        selected = RUN.POLICY.select(["crates/shaar-server/src/cli/shaar.rs"])
+        self.assertEqual(
+            selected["targets"],
+            [RUN.POLICY.target("shaar-server", kind="bin", name="shaar", features=("unified",))],
+        )
+        self.assertTrue(selected["selection"]["rust"])
+        self.assertIn("bin:shaar", selected["suites"])
+
+    def test_process_input_paths_select_the_unified_bin_and_runner_runs_process_feedback(self):
+        unified = RUN.POLICY.target("shaar-server", kind="bin", name="shaar", features=("unified",))
+        for path in ("crates/shaar-server/src/cli/shaar.rs", "crates/shaar-server/src/cli/lib.rs",
+                     "crates/shaar/tests/identity/process_smoke/mod.rs", "crates/shaar/tests/identity/process_smoke/startup.rs"):
+            self.assertIn(unified, RUN.POLICY.select([path])["targets"])
+        self.assertTrue(RUN.process_feedback_required([unified]))
+        self.assertFalse(RUN.process_feedback_required([RUN.POLICY.target("shaar")]))
+        self.assertFalse(RUN.process_feedback_required([{**unified, "features": ["other"]}]))
+        self.assertFalse(RUN.process_feedback_required([]))
+
+    def test_ordinary_identity_fixtures_select_only_the_identity_integration_target(self):
+        identity = RUN.POLICY.target("shaar", kind="test", name="identity")
+        paths = ("crates/shaar/tests/identity/process_smoke/composed.rs", "crates/shaar/tests/identity/support.rs",
+                 "crates/shaar/tests/identity/security.rs", "crates/shaar/tests/identity/vectors.rs")
+        for path in paths:
+            self.assertEqual(RUN.POLICY.select([path])["targets"], [identity])
+        self.assertLessEqual({"crates/shaar/tests/identity/process_smoke/mod.rs", "crates/shaar/tests/identity/process_smoke/startup.rs"}, RUN.POLICY.IDENTITY_PROCESS_INPUTS)
+
+    def test_unified_bin_target_runner_adds_unified_feature_to_test_and_lint_commands(self):
+        spec = RUN.POLICY.target("shaar-server", kind="bin", name="shaar", features=("unified",))
+        RUN.validate([spec])
+        test_arguments = ["cargo", "test", "--locked", *RUN.package_arguments(spec),
+                          *RUN.cargo_target(spec), *RUN.feature_arguments(spec)]
+        self.assertIn("--bin=shaar", test_arguments)
+        for arguments in (test_arguments, RUN.lint_arguments(spec)):
+            self.assertIn("--features", arguments)
+            self.assertIn("unified", arguments)
+        # The feature gate must not leak into targets without required features.
+        plain = RUN.POLICY.target("shaar-server", ("tests::allowlist::",))
+        self.assertEqual(RUN.feature_arguments(plain), [])
+        self.assertEqual(RUN.lint_arguments(plain), ["-p", "shaar-server", "--all-targets"])
+
     def test_network_tool_preflight_is_owned_exclusive_and_unprivileged(self):
         text = (ROOT / ".github/workflows/sdk-lock.yml").read_text(encoding="utf-8")
         jobs = job_blocks(text)

@@ -605,8 +605,15 @@ async fn start_until_shutdown<T>(
 /// `argv[0]`, in one invocation per process (the command handlers may exit and
 /// the password sources install once).
 pub async fn run(args: Vec<String>) -> std::process::ExitCode {
+    run_as("shaar-client", args).await
+}
+
+/// The same entry under the display name `program`: it names the subcommand
+/// help and usage (the unified `shaar` binary passes `shaar client`) and
+/// prefixes the errors of the legacy forms; the legacy outputs are unchanged.
+pub async fn run_as(program: &'static str, args: Vec<String>) -> std::process::ExitCode {
     if cli::is_cli_invocation(&args) {
-        return cli::main(args).await;
+        return cli::main_as(program, args).await;
     }
     let result = match parse_invocation(args) {
         Ok(Invocation::Config(path)) => run_from_config(path).await,
@@ -620,10 +627,21 @@ pub async fn run(args: Vec<String>) -> std::process::ExitCode {
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("shaar-client: {error}");
+            eprintln!("{program}: {error}");
             std::process::ExitCode::FAILURE
         }
     }
+}
+
+/// The Client subcommand tree under the given display program name, for help,
+/// usage and parse checks by the unified binary.
+pub fn client_role_command(program: &'static str) -> clap::Command {
+    cli::command_named(program)
+}
+
+/// Whether the arguments (display name included) name a Client subcommand.
+pub fn is_client_role_invocation(program_args: &[String]) -> bool {
+    cli::is_cli_invocation(program_args)
 }
 
 /// The `connect` subcommand: the legacy `--config` start on the file of the chosen place.
