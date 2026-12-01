@@ -63,10 +63,7 @@ async fn answer_request(
 ) {
     let mut buffer = [0_u8; 4096];
     socket.flush_owned().await;
-    let (length, _) = tokio::time::timeout(Duration::from_secs(2), capture.recv_from(&mut buffer))
-        .await
-        .expect("request timeout")
-        .expect("receive request");
+    let (length, _) = tokio::time::timeout(Duration::from_secs(2), capture.recv_from(&mut buffer)).await.expect("request timeout").expect("receive request");
     let request = crate::common::Message::from_bytes(&buffer[..length]).expect("decode request");
     assert!(socket.accept_owned_response(request.transaction_id, from));
 }
@@ -572,24 +569,18 @@ async fn receive_walk_request(
 
 /// Receives the walk response the peer sent back to the actual actor socket.
 async fn receive_walk_response(actor: &mut Actor) -> (crate::common::Message, SocketAddrV4) {
-    tokio::time::timeout(Duration::from_secs(2), actor.owned_test_socket().recv_from())
-        .await
-        .expect("actual walk response arrives at actor")
-        .expect("socket accepts expected response")
+    tokio::time::timeout(Duration::from_secs(2), actor.owned_test_socket().recv_from()).await.expect("actual walk response arrives at actor").expect("socket accepts expected response")
 }
 
 /// Receipt harness (g): drives one real owned walk over loopback UDP to the six-round cap
 /// with `start_paused` clock advances (no sleeps). Every round but the last answers with a
-/// real signed mutable record plus one fresh referral, so the walk cannot end early and
-/// the hint runs on actually stored responses; a completion below the cap would clear the
-/// active-walk accessor and fail. Returns the actual completion receipt and the round
+/// real signed mutable record plus one fresh referral, so the walk cannot end early. Returns the actual completion receipt and the round
 /// count the actor admitted.
 async fn walked_completion(hint: Option<FreshnessHint>) -> (crate::resource::OwnedQueryCompletion, u8) {
     let captures: Vec<(tokio::net::UdpSocket, SocketAddrV4)> =
         (0..6).map(|_| captured_peer()).collect();
     let mut actor = actor(captures[0].1);
-    // Periodic maintenance could send its own FindNode traffic that a capture would
-    // mistake for a walk request; disable it before the GET is admitted.
+    // Disable periodic maintenance so its FindNode traffic cannot be mistaken for a walk request.
     actor.owned_disable_maintenance_for_test();
     let item = walk_item();
     let walk_target = *item.target();
@@ -611,8 +602,21 @@ async fn walked_completion(hint: Option<FreshnessHint>) -> (crate::resource::Own
     for round in 1..=6_usize {
         actor.owned_test_socket().flush_owned().await;
         let (request, source) = receive_walk_request(&captures[round - 1].0).await;
-        // Each round but the last carries one fresh referral; the sixth round reaches the
-        // cap. The record is a real signed mutable item stored by the query every round.
+        let actor_addr = actor.owned_test_socket().local_addr();
+        let tid = request.transaction_id;
+        assert!(matches!(&request.message_type,
+            crate::common::MessageType::Request(crate::common::RequestSpecific {
+                request_type: crate::common::RequestTypeSpecific::GetValue(arguments),
+                ..
+            }) if arguments.target == walk_target),
+            "round {round} request must be a GetValue for the walk target");
+        assert!(
+            actor.owned_test_socket().owned_inflight(&tid),
+            "round {round} tid {tid} must still be inflight before the response"
+        );
+        assert_eq!(source, actor_addr, "round {round} request must originate at the actor's own socket");
+        let capture_addr = match captures[round - 1].0.local_addr().unwrap() { std::net::SocketAddr::V4(a) => a, _ => unreachable!("IPv4 capture") };
+        assert_eq!(captures[round - 1].1, capture_addr, "response capture must be the addressed peer");
         let nodes = if round < 6 {
             Some(
                 vec![Node::new(Id::from([0xA0 + round as u8; 20]), captures[round].1)]
@@ -640,22 +644,18 @@ async fn walked_completion(hint: Option<FreshnessHint>) -> (crate::resource::Own
             ),
             read_only: false,
         };
-        captures[round - 1]
-            .0
-            .send_to(&response.to_bytes().expect("encode KRPC response"), source)
-            .await
-            .expect("send walk response");
-        let (decoded, from) = receive_walk_response(&mut actor).await;
+        assert_eq!(response.transaction_id, tid, "response must echo the request tid");
+        assert_eq!(source, actor_addr, "response must go to the verified actor source");
+        let response_bytes = response.to_bytes().expect("encode KRPC response");
+        // Race the response against the actor's receive: no delayed-receive expiry window.
+        let ((decoded, from), sent) = tokio::join!(receive_walk_response(&mut actor), captures[round - 1].0.send_to(&response_bytes, source));
+        sent.expect("send walk response");
         actor.process_owned_publication_message(decoded, from);
         if round < 6 {
-            // `tick_owned` evaluates is_done and sends completions, so tick before the
-            // sub-cap assertions: the receipt must still be pending and the walk active.
+            // tick_owned evaluates is_done and sends completions, so tick before these assertions.
             actor.tick_owned();
             assert!(
-                matches!(
-                    result.try_recv(),
-                    Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-                ),
+                matches!(result.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)),
                 "round {round} must not complete the walk"
             );
             assert!(
@@ -664,15 +664,11 @@ async fn walked_completion(hint: Option<FreshnessHint>) -> (crate::resource::Own
             );
             tokio::time::advance(Duration::from_millis(250)).await;
             actor.tick_owned(); // schedules the next round; never visits in the same tick
-            tokio::time::advance(Duration::from_millis(250)).await;
-            actor.tick_owned(); // admits and visits the next round
+            tokio::time::advance(Duration::from_millis(250)).await; actor.tick_owned(); // admits and visits the next round
             assert_eq!(actor.owned_walk_rounds(&walk_target), Some(round as u8 + 1));
         }
     }
-    let rounds = actor
-        .owned_walk_rounds(&walk_target)
-        .expect("cap round reached");
-    assert_eq!(rounds, 6);
+    assert_eq!(actor.owned_walk_rounds(&walk_target).expect("cap round reached"), 6);
     actor.tick_owned();
     // No actor task remains to drive an awaited receiver: require the completion now.
     let completion = match result.try_recv() {
@@ -681,7 +677,7 @@ async fn walked_completion(hint: Option<FreshnessHint>) -> (crate::resource::Own
     };
     assert!(completion.network_completed());
     drop((actor, admission, captures));
-    (completion, rounds)
+    (completion, 6)
 }
 
 /// (g) Hinted and plain real walks both run the same six rounds and deliver equal actual
