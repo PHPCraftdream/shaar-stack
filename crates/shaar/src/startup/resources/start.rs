@@ -56,10 +56,10 @@ struct StartupSettings {
 
 /// Retained construction owner. Waiter cancellation never owns partial resources.
 pub(crate) struct SharedResourcesStart {
-    shared: Arc<SharedState>,
-    owner_commands: Option<OwnerCommands>,
-    task: Option<JoinHandle<Result<(), StartupError>>>,
-    outcome: Option<Result<(), StartupError>>,
+    pub(super) shared: Arc<SharedState>,
+    pub(super) owner_commands: Option<OwnerCommands>,
+    pub(super) task: Option<JoinHandle<Result<(), StartupError>>>,
+    pub(super) outcome: Option<Result<(), StartupError>>,
 }
 
 impl fmt::Debug for SharedResourcesStart {

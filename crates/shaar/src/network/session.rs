@@ -100,6 +100,54 @@ impl Session {
         Err(NetworkError::Closed)
     }
 
+    /// Test-only deterministic stand-in for a loss of the path (leaf RESUME-2 cases): makes the
+    /// custom path of a hit session ineligible while the connection stays live, so the very next
+    /// `native_lost` resolves without a wait and `lost` runs against a declared loss. A real
+    /// loss of the path is only provoked live; no timing is weakened here.
+    #[cfg(test)]
+    pub(crate) fn declare_custom_path_lost_for_tests(&mut self) {
+        self.direct_custom = false;
+    }
+
+    /// Test-only peer close that does not drop the session: requests an application close
+    /// (code 0) while the hit endpoint and its socket are still attached, so the close frame
+    /// really travels — dropping a hit session detaches the socket first and cannot be trusted
+    /// to put the close on the wire.
+    #[cfg(test)]
+    pub(crate) fn request_peer_close_for_tests(&self) {
+        self.connection.close(VarInt::from_u32(0), b"");
+    }
+
+    /// Test-only application echo over raw QUIC streams (the `handover_tests::echo` pattern):
+    /// `self` opens one bidirectional stream and `peer` answers it. The exchange finishes before
+    /// this returns and leaves no serving task behind, so a later loss is observed on a quiet
+    /// session.
+    #[cfg(test)]
+    pub(crate) async fn echo_bi_for_tests(&self, peer: &Session, payload: &[u8]) {
+        let asking = async {
+            let (mut send, mut receive) = self.connection.open_bi().await.expect("stream opens");
+            send.write_all(payload).await.expect("echo ask writes");
+            send.finish().expect("echo ask finishes");
+            receive
+                .read_to_end(64 * 1024)
+                .await
+                .expect("echo ask reads")
+        };
+        let answering = async {
+            let (mut send, mut receive) = peer.connection.accept_bi().await.expect("echo answers");
+            let got = receive
+                .read_to_end(64 * 1024)
+                .await
+                .expect("echo answers reads");
+            send.write_all(&got).await.expect("echo answers writes");
+            send.finish().expect("echo answers finishes");
+            got
+        };
+        let (echoed, got) = tokio::join!(asking, answering);
+        assert_eq!(got, payload);
+        assert_eq!(echoed, payload);
+    }
+
     /// Observes loss of every eligible Native payload path, not signaling health.
     /// cancel-safe: YES — a fresh subscription replays current state before waiting.
     pub(crate) async fn native_lost(&self) {

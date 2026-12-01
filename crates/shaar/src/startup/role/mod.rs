@@ -131,6 +131,16 @@ pub(crate) enum RoleEvent {
 #[cfg(test)]
 pub(crate) const MAX_ROLE_EVENTS: usize = 4096;
 
+/// One test-only trace marker of the dial path, with the kind of the step, the emitted line if
+/// the step has one, and the virtual time the marker was recorded at.
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub(crate) struct RoleTrace {
+    pub(crate) kind: &'static str,
+    pub(crate) line: Option<String>,
+    pub(crate) at: tokio::time::Instant,
+}
+
 /// Bounded role-event log for the cfg(test) fixtures: the first
 /// `MAX_ROLE_EVENTS` events are retained in insertion order and replay
 /// truthfully (`find`/`snapshot`/`wait` keep their semantics over the
@@ -141,6 +151,7 @@ pub(crate) const MAX_ROLE_EVENTS: usize = 4096;
 #[derive(Clone)]
 pub(crate) struct RoleEventLog {
     events: std::sync::Arc<std::sync::Mutex<Vec<RoleEvent>>>,
+    traces: std::sync::Arc<std::sync::Mutex<Vec<RoleTrace>>>,
     version: std::sync::Arc<tokio::sync::watch::Sender<usize>>,
     native_frames: Option<std::sync::Arc<crate::network::RoleFrames>>,
 }
@@ -151,6 +162,7 @@ impl RoleEventLog {
         let (version, _) = tokio::sync::watch::channel(0usize);
         Self {
             events: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            traces: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             version: std::sync::Arc::new(version),
             native_frames: None,
         }
@@ -170,6 +182,31 @@ impl RoleEventLog {
         if let Some(capture) = &self.native_frames {
             capture.capture(session);
         }
+    }
+
+    /// Records one test-only trace marker, bounded like the events (the seal drops further
+    /// markers silently; bounded fixtures consume them promptly). Synchronous (mutex only).
+    pub(crate) fn record_trace(&self, kind: &'static str, line: Option<String>) {
+        let mut traces = self
+            .traces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if traces.len() >= MAX_ROLE_EVENTS {
+            return;
+        }
+        traces.push(RoleTrace {
+            kind,
+            line,
+            at: tokio::time::Instant::now(),
+        });
+    }
+
+    /// Ordered snapshot of every recorded trace marker.
+    pub(crate) fn trace_snapshot(&self) -> Vec<RoleTrace> {
+        self.traces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Appends one event and wakes every waiter. Synchronous (mutex only).
