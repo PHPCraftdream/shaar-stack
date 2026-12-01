@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #![forbid(unsafe_code)]
 
-//! Leaf GET-EARLY-1 slice G1: the resolver freshness hint reaches the iterative query
-//! and is recorded per query; no early stop, round, or result behavior changes.
+//! Leaf GET-EARLY-1 slice G2: the freshness hint ends an owned record GET one round
+//! after the round that stored its first accepted item (the effective cap); every
+//! other walk keeps the present cap.
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -31,11 +32,20 @@ fn owned_socket() -> KrpcSocket {
 }
 
 fn query(socket: &mut KrpcSocket, budget: &Arc<StoreBudget>) -> IterativeQuery {
+    query_for(socket, budget, Id::from([0_u8; 20]), Id::from([1_u8; 20]))
+}
+
+fn query_for(
+    socket: &mut KrpcSocket,
+    budget: &Arc<StoreBudget>,
+    requester: Id,
+    target: Id,
+) -> IterativeQuery {
     let mut query = IterativeQuery::new(
-        Id::from([0_u8; 20]),
-        Id::from([1_u8; 20]),
+        requester,
+        target,
         GetRequestSpecific::GetValue(GetValueRequestArguments {
-            target: Id::from([1_u8; 20]),
+            target,
             seq: None,
             salt: None,
         }),
@@ -55,6 +65,10 @@ fn constant_hint(accept: bool) -> FreshnessHint {
     FreshnessHint::new(move |_item: &MutableItem| accept)
 }
 
+fn seq_hint(from: i64) -> FreshnessHint {
+    FreshnessHint::new(move |item: &MutableItem| item.seq() >= from)
+}
+
 /// Receives the request a visit sent to `capture` and answers it through the socket.
 async fn answer_request(
     socket: &mut KrpcSocket,
@@ -68,21 +82,29 @@ async fn answer_request(
     assert!(socket.accept_owned_response(request.transaction_id, from));
 }
 
-/// Runs an owned walk round by round to the round cap with the given hint, storing one
-/// mutable response per round, and reports (rounds, first recorded fresh round, stored
-/// item summaries as (seq, key, signature, value, salt)).
+/// Runs an owned walk round by round to the walk's effective cap with the given hint,
+/// storing one mutable response per round with `seq` equal to the round it was stored
+/// in (the first request's response is stored as round 1, right after its answer), and
+/// reports (rounds, requests sent and received, first recorded fresh round, stored item
+/// summaries as (seq, key, signature, value, salt)). `maintenance` flags
+/// the walk as maintenance (requester equals target), whose present cap is three
+/// rounds.
 async fn walk_with_hint(
     hint: Option<FreshnessHint>,
-) -> (usize, Option<u8>, Vec<(i64, Vec<u8>, Vec<u8>, Vec<u8>, Option<Vec<u8>>)>) {
+    maintenance: bool,
+) -> (usize, usize, Option<u8>, Vec<(i64, Vec<u8>, Vec<u8>, Vec<u8>, Option<Vec<u8>>)>) {
     let budget = Arc::new(StoreBudget::default());
     let mut socket = owned_socket();
-    let mut query = query(&mut socket, &budget);
+    let mut query = if maintenance {
+        query_for(&mut socket, &budget, Id::from([1_u8; 20]), Id::from([1_u8; 20]))
+    } else {
+        query(&mut socket, &budget)
+    };
     query.set_fresh_hint(hint);
     let operation = query.operation().expect("owned operation");
-    let cap = usize::from(socket.owned_round_cap(false));
 
     let mut captures = Vec::new();
-    for _ in 0..cap {
+    for _ in 0..usize::from(socket.owned_round_cap(false)) {
         captures.push(
             tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
                 .await
@@ -99,33 +121,40 @@ async fn walk_with_hint(
 
     query.visit(&mut socket, destinations[0]);
     answer_request(&mut socket, &captures[0], destinations[0]).await;
+    query.response(destinations[0], mutable_response(1, 100));
+    let mut requests_sent = 1_usize;
     assert_eq!(socket.owned_get_rounds(operation), 1);
-    // Round 1 answered: keep another round possible so the query must stay unfinished.
     query.add_candidate(Node::new(Id::from([2_u8; 20]), destinations[1]));
-    assert!(!query.is_done(&socket));
 
     let base = tokio::time::Instant::now();
-    for round in 1..cap {
+    let mut round = 1_u8;
+    loop {
+        if usize::from(socket.owned_get_rounds(operation))
+            >= usize::from(query.owned_effective_round_cap(&socket))
+        {
+            break;
+        }
         let scheduled = base + Duration::from_secs(round as u64);
         query.visit_closest_at(&mut socket, scheduled);
         query.visit_closest_at(&mut socket, scheduled + Duration::from_millis(200));
-        answer_request(&mut socket, &captures[round], destinations[round]).await;
-        assert_eq!(usize::from(socket.owned_get_rounds(operation)), round + 1);
-        query.response(destinations[round], mutable_response(5, 100));
-        if round + 1 < cap {
-            // Still below the cap: seed the next round's candidate and assert unfinished,
-            // hinted or not, so an is_done-only early stop is detected counterfactually.
+        answer_request(&mut socket, &captures[round as usize], destinations[round as usize]).await;
+        requests_sent += 1;
+        assert_eq!(usize::from(socket.owned_get_rounds(operation)), round as usize + 1);
+        query.response(destinations[round as usize], mutable_response(i64::from(round) + 1, 100));
+        round += 1;
+        if (round as usize) < usize::from(query.owned_effective_round_cap(&socket)) {
             query.add_candidate(Node::new(
-                Id::from([round as u8 + 2; 20]),
-                destinations[round + 1],
+                Id::from([round + 2; 20]),
+                destinations[round as usize],
             ));
             assert!(!query.is_done(&socket));
-        } else {
-            // Final admitted round reached: with no candidate left, the query is done.
-            assert!(query.is_done(&socket));
         }
     }
-    assert_eq!(usize::from(socket.owned_get_rounds(operation)), cap);
+    assert_eq!(
+        usize::from(socket.owned_get_rounds(operation)),
+        usize::from(query.owned_effective_round_cap(&socket))
+    );
+    assert!(query.is_done(&socket));
     let stored = query
         .responses()
         .iter()
@@ -142,6 +171,7 @@ async fn walk_with_hint(
         .collect::<Vec<_>>();
     (
         usize::from(socket.owned_get_rounds(operation)),
+        requests_sent,
         query.first_fresh_round(),
         stored,
     )
@@ -189,13 +219,18 @@ async fn hint_runs_once_per_stored_item_and_first_true_records_the_round() {
     assert_eq!(query.owner_error(), None);
 }
 
-/// (b) A rejected item stores no round, and the walk keeps its rounds and stored results.
+/// (b) A rejected item stores no round and does not stop the walk; (c) a hinted walk
+/// with no accepted item runs to the six-round cap with the same stored results as an
+/// unhinted walk.
 #[tokio::test]
 async fn rejected_hint_records_no_round_and_keeps_rounds_and_results() {
-    let (hinted_rounds, hinted_fresh, hinted_stored) =
-        walk_with_hint(Some(constant_hint(false))).await;
-    let (plain_rounds, plain_fresh, plain_stored) = walk_with_hint(None).await;
+    let (hinted_rounds, hinted_requests, hinted_fresh, hinted_stored) =
+        walk_with_hint(Some(constant_hint(false)), false).await;
+    let (plain_rounds, plain_requests, plain_fresh, plain_stored) = walk_with_hint(None, false).await;
+    assert_eq!(hinted_requests, 6);
+    assert_eq!(plain_requests, 6);
     assert_eq!(hinted_rounds, plain_rounds);
+    assert_eq!(hinted_rounds, 6);
     assert_eq!(hinted_fresh, None);
     assert_eq!(plain_fresh, None);
     assert_eq!(hinted_stored, plain_stored);
@@ -516,14 +551,150 @@ async fn put_join_clears_a_hinted_walk_and_a_hinted_get_join_clears_the_put_walk
     drop((get_result, charged, cancel, get_receiver, put_first));
 }
 
-/// (f) A walk whose first item is accepted still runs the same six-round cap.
+/// (a) The first accepted item stored in round 2 ends the walk after round 3: the
+/// effective cap is three, no fourth round is admitted, and the stored responses
+/// of every walked round (starting with round 1) are preserved.
 #[tokio::test]
-async fn hinted_walk_runs_the_same_round_cap_as_the_plain_walk() {
-    let (fresh_rounds, fresh_first, fresh_stored) = walk_with_hint(Some(constant_hint(true))).await;
-    let (plain_rounds, plain_first, plain_stored) = walk_with_hint(None).await;
-    assert_eq!(fresh_rounds, plain_rounds);
-    assert_eq!(fresh_rounds, 6);
-    assert_eq!(fresh_first, Some(2));
-    assert_eq!(plain_first, None);
-    assert_eq!(fresh_stored, plain_stored);
+async fn first_fresh_in_round_2_stops_after_round_3() {
+    let (rounds, requests_sent, fresh, stored) = walk_with_hint(Some(seq_hint(2)), false).await;
+    assert_eq!(rounds, 3);
+    assert_eq!(requests_sent, 3);
+    assert_eq!(fresh, Some(2));
+    assert_eq!(stored.iter().map(|item| item.0).collect::<Vec<_>>(), vec![1, 2, 3]);
+}
+
+/// (d) Maintenance keeps its three-round cap even with a hint targeting its own ID:
+/// a first fresh item in round 1 does not lower the present cap of three.
+#[tokio::test]
+async fn maintenance_keeps_three_rounds_without_an_early_stop() {
+    let (rounds, requests_sent, fresh, stored) = walk_with_hint(Some(constant_hint(true)), true).await;
+    assert_eq!(rounds, 3);
+    assert_eq!(requests_sent, 3);
+    assert_eq!(fresh, Some(1));
+    assert_eq!(stored.iter().map(|item| item.0).collect::<Vec<_>>(), vec![1, 2, 3]);
+}
+
+/// (f) A cleared join restores the full present cap: a hinted walk with a recorded
+/// first fresh round holds the reduced cap only while its hint is live; a joiner
+/// without a hint clears it (order 1), and a no-hint query stays unhinted even when a
+/// hint joins it (order 2). Both GET and PUT join orders are proven at the actor level
+/// above.
+#[tokio::test]
+async fn join_clears_the_hint_and_restores_the_present_cap() {
+    let budget = Arc::new(StoreBudget::default());
+    let mut socket = owned_socket();
+    let from = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4);
+
+    // Order 1: a hinted GET with a stored fresh response, then `join_fresh_hint(None)`
+    // drops the hint and restores the present cap of six.
+    let mut query = query(&mut socket, &budget);
+    query.set_fresh_hint(Some(constant_hint(true)));
+    query.response(from, mutable_response(9, 100));
+    assert_eq!(query.first_fresh_round(), Some(0));
+    assert_eq!(query.owned_effective_round_cap(&socket), 1);
+    query.join_fresh_hint(None);
+    assert!(!query.fresh_hint_is_present());
+    assert_eq!(query.first_fresh_round(), Some(0));
+    assert_eq!(query.owned_effective_round_cap(&socket), 6);
+
+    // Order 2: a no-hint query with a stored response, then `join_fresh_hint(Some(&hint))`
+    // leaves it unhinted and keeps the present cap of six.
+    let mut query = query_for(&mut socket, &budget, Id::from([0_u8; 20]), Id::from([1_u8; 20]));
+    query.response(from, mutable_response(9, 100));
+    assert!(!query.fresh_hint_is_present());
+    let hint = constant_hint(true);
+    query.join_fresh_hint(Some(&hint));
+    assert!(!query.fresh_hint_is_present());
+    assert_eq!(query.first_fresh_round(), None);
+    assert_eq!(query.owned_effective_round_cap(&socket), 6);
+}
+
+/// (e) The round-3 drain: after the first fresh item (round 2) the walk admits round
+/// 3, its request finishes, and with a fourth peer ready no fourth request is sent;
+/// the query is done and every stored item is preserved.
+#[tokio::test]
+async fn round_3_drain_with_a_fourth_peer_sends_no_fourth_request() {
+    let budget = Arc::new(StoreBudget::default());
+    let mut socket = owned_socket();
+    let mut query = query(&mut socket, &budget);
+    query.set_fresh_hint(Some(seq_hint(2)));
+    let operation = query.operation().expect("owned operation");
+
+    let mut captures = Vec::new();
+    for _ in 0..4 {
+        captures.push(
+            tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("loopback peer"),
+        );
+    }
+    let destinations: Vec<SocketAddrV4> = captures
+        .iter()
+        .map(|capture| match capture.local_addr().unwrap() {
+            std::net::SocketAddr::V4(address) => address,
+            std::net::SocketAddr::V6(_) => unreachable!("IPv4 peer"),
+        })
+        .collect();
+
+    let base = tokio::time::Instant::now();
+    for round in 0..3_u8 {
+        if round == 0 {
+            query.visit(&mut socket, destinations[0]);
+        } else {
+            // No jitter: each scheduled round consumes one injected value.
+            query.set_owned_next_jitter(0);
+            query.add_candidate(Node::new(Id::from([round + 1; 20]), destinations[round as usize]));
+            let scheduled = base + Duration::from_secs(round as u64);
+            query.visit_closest_at(&mut socket, scheduled);
+            query.visit_closest_at(&mut socket, scheduled + Duration::from_millis(200));
+        }
+        answer_request(&mut socket, &captures[round as usize], destinations[round as usize]).await;
+        assert_eq!(usize::from(socket.owned_get_rounds(operation)), round as usize + 1);
+        query.response(destinations[round as usize], mutable_response(i64::from(round) + 1, 100));
+    }
+    assert_eq!(query.first_fresh_round(), Some(2));
+
+    // Fourth peer ready, zero jitter armed: only the effective cap (3) keeps round 4 unsent.
+    query.add_candidate(Node::new(Id::from([9_u8; 20]), destinations[3]));
+    query.set_owned_next_jitter(0);
+    query.visit_closest_at(&mut socket, base + Duration::from_secs(10));
+    query.visit_closest_at(&mut socket, base + Duration::from_secs(11));
+    assert_eq!(usize::from(socket.owned_get_rounds(operation)), 3);
+    let mut scratch = [0_u8; 4096];
+    assert!(
+        matches!(
+            captures[3].try_recv_from(&mut scratch),
+            Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock
+        ),
+        "the fourth peer must receive no fourth request"
+    );
+    assert!(query.is_done(&socket));
+    // One drained batch with every stored item; the actor's completion send is not tested.
+    let completion: Vec<i64> = query
+        .take_owned_responses()
+        .iter()
+        .filter_map(|response| match response {
+            Response::Mutable(item) => Some(item.seq()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(completion, vec![1, 2, 3]);
+    assert!(query.take_owned_responses().is_empty());
+}
+
+/// (g) A first fresh item in the last allowed round neither raises nor lowers the
+/// cap: fresh in round 5 or in round 6 keeps the six-round cap and the walk runs all
+/// six rounds.
+#[tokio::test]
+async fn first_fresh_in_the_last_rounds_does_not_change_the_cap() {
+    let (rounds, requests_sent, fresh, stored) = walk_with_hint(Some(seq_hint(5)), false).await;
+    assert_eq!(rounds, 6);
+    assert_eq!(requests_sent, 6);
+    assert_eq!(fresh, Some(5));
+    assert_eq!(stored.iter().map(|item| item.0).collect::<Vec<_>>(), vec![1, 2, 3, 4, 5, 6]);
+    let (rounds, requests_sent, fresh, stored) = walk_with_hint(Some(seq_hint(6)), false).await;
+    assert_eq!(rounds, 6);
+    assert_eq!(requests_sent, 6);
+    assert_eq!(fresh, Some(6));
+    assert_eq!(stored.iter().map(|item| item.0).collect::<Vec<_>>(), vec![1, 2, 3, 4, 5, 6]);
 }
