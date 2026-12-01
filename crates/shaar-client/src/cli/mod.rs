@@ -92,8 +92,10 @@ fn place_args(command: Command, global: bool) -> Command {
         .arg(dir_arg(global))
 }
 
-pub(crate) fn command() -> Command {
-    Command::new("shaar-client")
+/// The same command tree under another display name, for the unified `shaar`
+/// binary; the legacy name stays the default.
+pub(crate) fn command_named(program: &'static str) -> Command {
+    Command::new(program)
         .version(env!("CARGO_PKG_VERSION"))
         .about("Sha'ar Client: reach a Server by its key and forward a local TCP port to it")
         .arg(
@@ -191,9 +193,18 @@ pub(crate) enum ParseError {
     Value(String),
 }
 
-/// Parses the arguments of a subcommand invocation.
+/// The legacy name, for the tests of this module.
+#[cfg(test)]
 pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Invocation, ParseError> {
-    let matches = command()
+    parse_named("shaar-client", args)
+}
+
+/// Parses the arguments of a subcommand invocation under `program`.
+pub(crate) fn parse_named(
+    program: &'static str,
+    args: impl IntoIterator<Item = String>,
+) -> Result<Invocation, ParseError> {
+    let matches = command_named(program)
         .try_get_matches_from(args)
         .map_err(ParseError::Clap)?;
     let (name, sub) = matches.subcommand().expect("a subcommand is required");
@@ -358,10 +369,9 @@ async fn init(
     Ok(lines)
 }
 
-/// Entry point of the subcommand layer. `connect` is handed back to `main.rs`.
-/// The password sources the command line names; none when the arguments do not parse.
-fn password_sources(args: &[String]) -> PasswordSources {
-    command()
+/// The password sources the command line names under `program`.
+fn password_sources_named(program: &'static str, args: &[String]) -> PasswordSources {
+    command_named(program)
         .try_get_matches_from(args)
         .ok()
         .map(|matches| {
@@ -373,13 +383,15 @@ fn password_sources(args: &[String]) -> PasswordSources {
         .unwrap_or_default()
 }
 
-pub(crate) async fn main(args: Vec<String>) -> ExitCode {
-    install_password_sources(password_sources(&args));
-    let invocation = match parse(args) {
+/// Entry point of the subcommand layer under the display name `program`.
+/// `connect` is handed back to `main.rs`.
+pub(crate) async fn main_as(program: &'static str, args: Vec<String>) -> ExitCode {
+    install_password_sources(password_sources_named(program, &args));
+    let invocation = match parse_named(program, args) {
         Ok(invocation) => invocation,
         Err(ParseError::Clap(error)) => error.exit(),
         Err(ParseError::Value(message)) => {
-            eprintln!("shaar-client: {message}");
+            eprintln!("{program}: {message}");
             return ExitCode::FAILURE;
         }
     };
@@ -394,7 +406,7 @@ pub(crate) async fn main(args: Vec<String>) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(error) => {
-            eprintln!("shaar-client: {error}");
+            eprintln!("{program}: {error}");
             ExitCode::FAILURE
         }
     }

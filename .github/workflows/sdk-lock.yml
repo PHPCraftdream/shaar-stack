@@ -87,7 +87,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: 120
     env:
       RUSTUP_TOOLCHAIN: "1.99.1"
     steps:
@@ -116,7 +116,7 @@ jobs:
           cargo fmt --manifest-path crates/shaar-ygg-core/Cargo.toml -- --check
       - name: Scoped all-target clippy
         run: cargo clippy -p shaar -p shaar-server -p shaar-client --all-targets --locked -- -D warnings
-      - name: Verify reviewed process lifecycle cases and binary provenance
+      - name: Verify reviewed process lifecycle cases and binary provenance (legacy and unified 13-case suites)
         run: python -I .github/ci/run.py process-feedback
       - name: Preserve direct-process execution and preparation receipts
         if: always()

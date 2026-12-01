@@ -25,7 +25,7 @@ pub(super) async fn unavailable_scenario(
         .map_err(|error| error.to_string())?;
     let server_exe = std::env::var("SHAAR_SERVER_EXE").map_err(|error| error.to_string())?;
     let client_exe = std::env::var("SHAAR_CLIENT_EXE").map_err(|error| error.to_string())?;
-    let server_index = processes.spawn(&server_exe, &server_config, &temp.0)?;
+    let server_index = processes.spawn(Role::Server, &server_exe, &server_config, &temp.0)?;
     let line = ready_line(&mut processes.0[server_index].stdout).await?;
     let fields: Vec<_> = line.split_whitespace().collect();
     if fields.len() != 2
@@ -44,7 +44,9 @@ pub(super) async fn unavailable_scenario(
     let direct_address = SocketAddr::from(([127, 0, 0, 1], bound.port()));
     fs::write(&client_config, format!("server: {server_key}\nserver_address: {direct_address}\nlisten: 127.0.0.1:0\nkey_file:: client.key\nfallback: signal\n"))
         .map_err(|error| error.to_string())?;
-    let mut client = Command::new(&client_exe)
+    let mut client_command = Command::new(&client_exe);
+    Role::Client.apply(&mut client_command)?;
+    let mut client = client_command
         .arg("--config")
         .arg(&client_config)
         .current_dir(&temp.0)

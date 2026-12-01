@@ -300,83 +300,108 @@ class ProcessFeedbackTests(unittest.TestCase):
             with self.subTest(ordinary=ordinary, ignored=ignored), self.assertRaises(ValueError):
                 RUN.process_inventory(ordinary, ignored)
 
-    def test_product_binary_requires_exact_source_profile_and_target_directory(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            binary = root / "target/debug/shaar-server"
-            binary.parent.mkdir(parents=True)
-            binary.write_bytes(b"compiled fixture")
-            artifact = {"reason": "compiler-artifact", "profile": {"test": False},
-                        "target": {"kind": ["bin"], "name": "shaar-server",
-                                   "src_path": str(root / "crates/shaar-server/src/main.rs")},
-                        "executable": str(binary)}
-            with patch.object(RUN, "ROOT", root):
-                self.assertEqual(RUN.product_executable(json.dumps(artifact), "shaar-server"), binary)
-                for changed in ({"profile": {"test": True}},
-                                {"executable": str(root / "outside/server")},
-                                {"executable": str(root / "target/missing")},
-                                {"target": {**artifact["target"], "src_path": str(root / "other/main.rs")}}):
-                    with self.subTest(changed=changed), self.assertRaises(ValueError):
-                        RUN.product_executable(json.dumps({**artifact, **changed}), "shaar-server")
-                with self.assertRaises(ValueError):
-                    RUN.product_executable("", "shaar-client")
-                with self.assertRaises(ValueError):
-                    RUN.product_executable(json.dumps(artifact), "unknown")
-                second = root / "target/other-server"
-                second.write_bytes(b"second fixture")
-                with self.assertRaises(ValueError):
-                    RUN.product_executable(json.dumps(artifact) + "\n" +
-                                           json.dumps({**artifact, "executable": str(second)}), "shaar-server")
+    def test_product_binaries_require_exact_source_profile_and_target_directory(self):
+        for name, source in (("shaar-server", "crates/shaar-server/src/main.rs"),
+                             ("shaar", "crates/shaar-server/src/cli/shaar.rs")):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                binary = root / ("target/debug/" + name)
+                binary.parent.mkdir(parents=True)
+                binary.write_bytes(b"compiled fixture")
+                artifact = {"reason": "compiler-artifact", "profile": {"test": False},
+                            "target": {"kind": ["bin"], "name": name,
+                                       "src_path": str(root / source)}, "executable": str(binary)}
+                arguments = (("shaar-server", None) if name == "shaar-server" else ("shaar", "crates/shaar-server/src/cli/shaar.rs"))
+                with patch.object(RUN, "ROOT", root):
+                    self.assertEqual(RUN.product_executable(json.dumps(artifact), *arguments), binary)
+                    for changed in ({"profile": {"test": True}}, {"executable": str(root / ("outside/" + name))},
+                                    {"executable": str(root / "target/missing")},
+                                    {"target": {**artifact["target"], "src_path": str(root / "other/main.rs")}}):
+                        with self.subTest(changed=changed), self.assertRaises(ValueError):
+                            RUN.product_executable(json.dumps({**artifact, **changed}), *arguments)
+                    with self.assertRaises(ValueError):
+                        RUN.product_executable("", "shaar-client" if name == "shaar-server" else name)
+                    with self.assertRaises(ValueError):
+                        RUN.product_executable(json.dumps(artifact), "unknown")
+                    second = root / ("target/other-" + name)
+                    second.write_bytes(b"second fixture")
+                    with self.assertRaises(ValueError):
+                        RUN.product_executable(json.dumps(artifact) + "\n" +
+                                               json.dumps({**artifact, "executable": str(second)}), *arguments)
 
     def test_process_receipt_preserves_exact_success_or_first_failure(self):
-        for fail in (False, True):
-            with self.subTest(fail=fail), tempfile.TemporaryDirectory() as directory:
+        text = ("running 1 test\ntest {} ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; "
+                "0 measured; 0 filtered out; finished in 0.01s\n")
+        for phase in ("legacy", "unified", "success"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
-                products = {name: root / ("target/" + name) for name in ("shaar-server", "shaar-client")}
-                for name, path in products.items():
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    path.write_bytes(name.encode())
+                paths = {name: root / ("target/" + name) for name in ("shaar-server", "shaar-client", "shaar")}
+                for path in paths.values():
+                    path.parent.mkdir(parents=True, exist_ok=True); path.write_bytes(path.name.encode())
+                environments = {"legacy": {"SHAAR_SERVER_EXE": str(paths["shaar-server"]),
+                                           "SHAAR_CLIENT_EXE": str(paths["shaar-client"]),
+                                           "SHAAR_SERVER_PREFIX": "", "SHAAR_CLIENT_PREFIX": ""},
+                                "unified": {"SHAAR_SERVER_EXE": str(paths["shaar"]), "SHAAR_CLIENT_EXE": str(paths["shaar"]),
+                                            "SHAAR_SERVER_PREFIX": "server", "SHAAR_CLIENT_PREFIX": "client"}}
                 listing = "".join(name + ": test\n" for name in RUN.PROCESS_CASES)
+                # captures: 0..3 builds/listings, 4..16 legacy cases, 17 unified product build, 18..30 unified cases.
                 outputs = [("products", 0), ("tests", 0), (listing, 0), (listing, 0)]
-                for case in RUN.PROCESS_CASES:
-                    text = (f"running 1 test\ntest {case} ... ok\n"
-                            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; "
-                            "0 filtered out; finished in 0.01s\n")
-                    outputs.append(("failed batch" if fail else text, 101 if fail else 0))
+                cases = [(label, case) for label in ("legacy", "unified") for case in RUN.PROCESS_CASES]
+                for label, case in cases[:13] + [("unified", None)] + cases[13:]:
+                    failing = label == phase and case == RUN.PROCESS_CASES[0]
+                    outputs.append((("unified", 0) if case is None else
+                                    ("failed batch" if failing else text.format(case), 101 if failing else 0)))
                 seen = []
                 def capture(arguments, log, *, stderr=None, extra_env=None):
                     seen.append((arguments, extra_env))
-                    text, code = outputs[len(seen) - 1]
-                    log.write_text(text, encoding="utf-8")
-                    if extra_env:
-                        self.assertIsNotNone(stderr, "child stderr must not enter the harness transcript")
+                    written, code = outputs[len(seen) - 1]
+                    log.write_text(written, encoding="utf-8")
                     if stderr:
-                        stderr.write_text("shaar-client: child diagnostic\n" if extra_env else "", encoding="utf-8")
-                    return text, code
+                        stderr.write_text("shaar-client: child diagnostic\n" if extra_env else "", encoding="utf-8")  # noqa: E501
+                    self.assertFalse(extra_env and stderr is None, "child stderr must not enter the harness transcript")
+                    return written, code
                 with patch.object(RUN, "ROOT", root), \
                      patch.object(RUN, "capture", side_effect=capture), \
-                     patch.object(RUN, "product_executable", side_effect=lambda _, name: products[name]), \
+                     patch.object(RUN, "product_executable", side_effect=lambda _, name, source=None: paths[name]), \
                      patch.object(RUN, "executable", return_value=root / "target/identity"), \
                      patch.object(RUN.subprocess, "check_output", return_value="a" * 40):
-                    if fail:
-                        with self.assertRaisesRegex(ValueError, "Cargo exit code: 101"):
-                            RUN.process_feedback()
-                    else:
+                    if phase == "success":
                         RUN.process_feedback()
+                    else:
+                        with self.assertRaisesRegex(ValueError, phase + " process case failed; Cargo exit code: 101"): RUN.process_feedback()
+                expected_calls = {"legacy": 5, "unified": 19, "success": 31}[phase]
                 receipt = json.loads((root / "target/ci-process/receipt.json").read_text(encoding="utf-8"))
-                self.assertEqual(receipt["head"], "a" * 40)
-                self.assertEqual(receipt["selected"], list(RUN.PROCESS_CASES))
-                self.assertEqual(receipt["verified_passed"], [] if fail else list(RUN.PROCESS_CASES))
-                self.assertEqual(receipt["status"], "failed" if fail else "passed")
-                self.assertEqual(len(seen), 5 if fail else 4 + len(RUN.PROCESS_CASES))
-                for arguments, environment in seen[4:]:
-                    self.assertIn("--ignored", arguments)
-                    self.assertIn("--exact", arguments)
-                    self.assertEqual(environment, {"SHAAR_SERVER_EXE": str(products["shaar-server"]),
-                                                   "SHAAR_CLIENT_EXE": str(products["shaar-client"])})
-                if fail:
-                    self.assertEqual(receipt["exit_code"], 101)
-                    self.assertEqual(receipt["unverified_case"], RUN.PROCESS_CASES[0])
+                self.assertEqual((receipt["head"], sorted(receipt["products"]), receipt["selected"]),
+                                 ("a" * 40, ["shaar-client", "shaar-server"], list(RUN.PROCESS_CASES)))
+                if phase == "success":
+                    self.assertEqual((receipt["status"], "unverified_run" in receipt, sorted(receipt["runs"])), ("passed", False, ["legacy", "unified"]))
+                    for completed in receipt["runs"].values():
+                        self.assertEqual((completed["status"], completed["verified_passed"]), ("passed", list(RUN.PROCESS_CASES)))
+                    self.assertEqual(receipt["unified_products"]["shaar"],
+                                     {"executable": str(paths["shaar"]), "sha256": hashlib.sha256(b"shaar").hexdigest(),
+                                      "bytes": len(b"shaar"), "source_path": "crates/shaar-server/src/cli/shaar.rs",
+                                      "features": ["unified"], "profile_test": False})
+                else:
+                    failing_run = receipt["runs"][phase]
+                    self.assertEqual((receipt["unverified_run"], failing_run["status"], failing_run["exit_code"], failing_run["unverified_case"],
+                                      failing_run["verified_passed"], len(seen)), (phase, "failed", 101, RUN.PROCESS_CASES[0], [], expected_calls))
+                    self.assertEqual(failing_run["prefixes"], {key: value for key, value in environments[phase].items() if "PREFIX" in key})
+                    keys = ["head", "products", "runs", "scope", "selected", "unverified_run"]
+                    self.assertEqual(sorted(receipt), sorted(keys + ([] if phase == "legacy" else ["unified_products"])))
+                    if phase == "unified":
+                        legacy = receipt["runs"]["legacy"]
+                        self.assertEqual((legacy["prefixes"], legacy["verified_passed"], legacy["status"]),
+                                         ({"SHAAR_SERVER_PREFIX": "", "SHAAR_CLIENT_PREFIX": ""}, list(RUN.PROCESS_CASES), "passed"))
+                        self.assertEqual(receipt["unified_products"]["shaar"]["source_path"],
+                                         "crates/shaar-server/src/cli/shaar.rs")
+                for offset, (arguments, environment) in enumerate(seen[4:]):
+                    if offset == 13:
+                        self.assertEqual(arguments, ["cargo", "build", "--locked", "-p", "shaar-server", "--features", "unified", "--bin", "shaar", "--message-format=json"])
+                        self.assertIsNone(environment)
+                        continue
+                    label, case = (("legacy", RUN.PROCESS_CASES[offset]) if offset < 13 else ("unified", RUN.PROCESS_CASES[offset - 14]))
+                    self.assertEqual(arguments[:7], ["cargo", "test", "--locked", "-p", "shaar", "--test", "identity"]); self.assertEqual(arguments[-6:], ["--", "--ignored", "--exact", "--color", "never", case])
+                    self.assertEqual(environment, environments[label])
 
     def test_child_stderr_is_preserved_separately_without_weakening_the_verifier(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -411,16 +436,16 @@ class ProcessFeedbackTests(unittest.TestCase):
             RUN.POLICY.select(["crates/shaar/tests/unknown/support.rs"])
 
     def test_role_library_and_wrapper_sources_select_the_lib_unit_test_target(self):
-        for package, name in (("shaar-server", "shaar_server"), ("shaar-client", "shaar_client")):
-            for source in (f"crates/{package}/src/cli/lib.rs", f"crates/{package}/src/main.rs"):
-                with self.subTest(package=package, source=source):
-                    selected = RUN.POLICY.select([source])
-                    self.assertEqual(
-                        selected["targets"],
-                        [{"package": package, "kind": "lib", "name": name, "filters": [""]}],
-                    )
-                    self.assertTrue(selected["selection"]["rust"])
-                    self.assertIn("package:" + package, selected["suites"])
+        lib_only = (("shaar-client", "shaar_client", "crates/shaar-client/src/cli/lib.rs"), ("shaar-server", "shaar_server", "crates/shaar-server/src/main.rs"), ("shaar-client", "shaar_client", "crates/shaar-client/src/main.rs"))
+        for package, name, source in lib_only:
+            with self.subTest(source=source):
+                selected = RUN.POLICY.select([source])
+                self.assertEqual(selected["targets"], [{"package": package, "kind": "lib", "name": name, "filters": [""]}])
+                self.assertTrue(selected["selection"]["rust"])
+                self.assertIn("package:" + package, selected["suites"])
+        selected = RUN.POLICY.select(["crates/shaar-server/src/cli/lib.rs"])
+        self.assertEqual(selected["targets"], [RUN.POLICY.target("shaar-server"), RUN.POLICY.target("shaar-server", kind="bin", name="shaar", features=("unified",))])
+        self.assertIn("bin:shaar", selected["suites"])
 
     def test_guide_examples_select_only_the_tests_that_parse_them(self):
         cases = {

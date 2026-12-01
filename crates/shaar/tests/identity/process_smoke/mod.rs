@@ -59,11 +59,54 @@ struct Process {
     stdout: BufReader<ChildStdout>,
 }
 
+/// Child role: selects which optional launcher prefix variable applies.
+#[derive(Clone, Copy)]
+enum Role {
+    Client,
+    Server,
+}
+impl Role {
+    /// Exact one-token prefix from SHAAR_SERVER_PREFIX / SHAAR_CLIENT_PREFIX.
+    /// Unset or empty means none; any other nonempty value is rejected instead
+    /// of being parsed as a shell string. The two variables may point to the
+    /// same executable; the role alone decides which prefix applies.
+    fn prefix(self) -> Result<Option<String>, String> {
+        let (variable, expected) = match self {
+            Role::Client => ("SHAAR_CLIENT_PREFIX", "client"),
+            Role::Server => ("SHAAR_SERVER_PREFIX", "server"),
+        };
+        match std::env::var(variable) {
+            Ok(value) if value == expected => Ok(Some(value)),
+            Ok(value) if value.is_empty() => Ok(None),
+            Ok(value) => Err(format!(
+                "{variable} must be unset, empty, or exactly \"{expected}\", got {value:?}"
+            )),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    /// Prepends the role prefix before all existing arguments, if any.
+    fn apply(self, command: &mut Command) -> Result<(), String> {
+        if let Some(prefix) = self.prefix()? {
+            command.arg(prefix);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct Processes(Vec<Process>);
 impl Processes {
-    fn spawn(&mut self, exe: &str, config: &Path, working_dir: &Path) -> Result<usize, String> {
+    fn spawn(
+        &mut self,
+        role: Role,
+        exe: &str,
+        config: &Path,
+        working_dir: &Path,
+    ) -> Result<usize, String> {
         let mut command = Command::new(exe);
+        role.apply(&mut command)?;
         command
             .arg("--config")
             .arg(config)
@@ -449,7 +492,7 @@ async fn scenario(
     fs::write(&server_config, format!("target: {target_addr}\nbind: 127.0.0.1:0\nkey_file:: server.key\nallowlist_path:: allowed.txt\nfallback: signal\n")).map_err(|error| error.to_string())?;
     let server_exe = std::env::var("SHAAR_SERVER_EXE").map_err(|error| error.to_string())?;
     let client_exe = std::env::var("SHAAR_CLIENT_EXE").map_err(|error| error.to_string())?;
-    let server_index = processes.spawn(&server_exe, &server_config, &temp.0)?;
+    let server_index = processes.spawn(Role::Server, &server_exe, &server_config, &temp.0)?;
     let line = ready_line(&mut processes.0[server_index].stdout).await?;
     let fields: Vec<_> = line.split_whitespace().collect();
     if fields.len() != 2
@@ -467,7 +510,7 @@ async fn scenario(
     }
     let direct_address = SocketAddr::from(([127, 0, 0, 1], bound.port()));
     fs::write(&client_config, format!("server: {server_key}\nserver_address: {direct_address}\nlisten: 127.0.0.1:0\nkey_file:: client.key\nfallback: signal\n")).map_err(|error| error.to_string())?;
-    let client_index = processes.spawn(&client_exe, &client_config, &temp.0)?;
+    let client_index = processes.spawn(Role::Client, &client_exe, &client_config, &temp.0)?;
     let client_line = ready_line(&mut processes.0[client_index].stdout).await?;
     let client_addr: SocketAddr = client_line
         .trim()
@@ -539,7 +582,7 @@ async fn scenario(
     {
         return Err("server exited before client restart".into());
     }
-    let restarted = processes.spawn(&client_exe, &client_config, &temp.0)?;
+    let restarted = processes.spawn(Role::Client, &client_exe, &client_config, &temp.0)?;
     let line = ready_line(&mut processes.0[restarted].stdout).await?;
     let address: SocketAddr = line
         .trim()

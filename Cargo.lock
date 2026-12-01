@@ -4370,6 +4370,7 @@ dependencies = [
  "clap",
  "iroh-base",
  "shaar",
+ "shaar-client",
  "tokio",
 ]
 

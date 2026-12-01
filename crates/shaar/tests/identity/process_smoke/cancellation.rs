@@ -15,7 +15,7 @@ pub(super) async fn cancel_pending_dial(
     fs::write(&config, format!("server: {server_key}\nserver_address: {server_address}\nlisten: 127.0.0.1:0\nkey_file:: client.key\nfallback: signal\n"))
         .map_err(|error| error.to_string())?;
     let client_exe = std::env::var("SHAAR_CLIENT_EXE").map_err(|error| error.to_string())?;
-    let client_index = processes.spawn(&client_exe, &config, &temp.0)?;
+    let client_index = processes.spawn(Role::Client, &client_exe, &config, &temp.0)?;
     let line = ready_line(&mut processes.0[client_index].stdout).await?;
     let client_addr: SocketAddr = line
         .trim()

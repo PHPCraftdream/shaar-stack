@@ -56,9 +56,10 @@ enum Invocation {
 }
 
 fn parse_invocation(
+    program: &str,
     args: impl IntoIterator<Item = std::ffi::OsString>,
 ) -> Result<Invocation, String> {
-    const USAGE: &str = "usage: shaar-server [--config <path.ktav> | <target>]";
+    let usage = format!("usage: {program} [--config <path.ktav> | <target>]");
     let mut args = args.into_iter();
     let _program = args.next();
     match (args.next(), args.next()) {
@@ -67,12 +68,12 @@ fn parse_invocation(
         }
         (None, None) => Ok(Invocation::FirstRun { target: None }),
         (Some(arg), None) if !arg.to_string_lossy().starts_with('-') => {
-            let text = arg.to_str().ok_or_else(|| USAGE.to_owned())?;
+            let text = arg.to_str().ok_or_else(|| usage.clone())?;
             Ok(Invocation::FirstRun {
                 target: Some(text.to_owned()),
             })
         }
-        _ => Err(USAGE.to_owned()),
+        _ => Err(usage.clone()),
     }
 }
 
@@ -80,13 +81,20 @@ fn parse_invocation(
 /// `argv[0]`, in one invocation per process (the command handlers may exit and
 /// the password sources install once).
 pub async fn run(args: Vec<std::ffi::OsString>) -> ExitCode {
+    run_as("shaar-server", args).await
+}
+
+/// The same entry under the display name `program`: it names the subcommand
+/// help and usage (the unified `shaar` binary passes `shaar server`) and
+/// prefixes the errors of the legacy forms; the legacy outputs are unchanged.
+pub async fn run_as(program: &'static str, args: Vec<std::ffi::OsString>) -> ExitCode {
     if cli::is_cli_invocation(&args) {
-        return cli::main(args).await;
+        return cli::main_as(program, args).await;
     }
-    let invocation = match parse_invocation(args) {
+    let invocation = match parse_invocation(program, args) {
         Ok(invocation) => invocation,
         Err(error) => {
-            eprintln!("shaar-server: {error}");
+            eprintln!("{program}: {error}");
             return ExitCode::FAILURE;
         }
     };
@@ -97,10 +105,21 @@ pub async fn run(args: Vec<std::ffi::OsString>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("shaar-server: {error}");
+            eprintln!("{program}: {error}");
             ExitCode::FAILURE
         }
     }
+}
+
+/// The Server subcommand tree under the display name `program`, for help,
+/// usage and parse checks by the unified binary.
+pub fn server_role_command(program: &'static str) -> clap::Command {
+    cli::command_named(program)
+}
+
+/// Whether the arguments (display name included) name a Server subcommand.
+pub fn is_server_role_invocation(args: &[std::ffi::OsString]) -> bool {
+    cli::is_cli_invocation(args)
 }
 
 async fn run_from_config(config_path: PathBuf, target: Option<String>) -> Result<(), String> {

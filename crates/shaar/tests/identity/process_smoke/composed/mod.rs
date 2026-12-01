@@ -21,11 +21,7 @@ mod relay_fixture;
 #[cfg(target_os = "linux")]
 mod resources;
 
-#[derive(Clone, Copy)]
-enum Role {
-    Client,
-    Server,
-}
+// Role is inherited from the parent module (Client / Server with prefix support).
 
 #[derive(Clone, Copy)]
 enum Case {
@@ -232,7 +228,7 @@ async fn scenario(
             .map_err(|error| error.to_string())?;
         for _ in 0..2 {
             drain_queries(&bootstrap)?;
-            let index = processes.spawn(&exe, &config, &temp.0)?;
+            let index = processes.spawn(role, &exe, &config, &temp.0)?;
             let mut packet = [0_u8; 2048];
             let (length, source) = timeout(IO_TIMEOUT, bootstrap.recv_from(&mut packet))
                 .await

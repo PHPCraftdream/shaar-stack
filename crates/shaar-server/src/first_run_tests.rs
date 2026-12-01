@@ -63,9 +63,11 @@ fn ktav_value(path: &Path) -> String {
 
 #[test]
 fn parse_config_flag_preserves_the_path() {
-    let invocation =
-        parse_invocation([os("shaar-server"), os("--config"), os("C:/cfg/server.ktav")])
-            .expect("valid --config invocation");
+    let invocation = parse_invocation(
+        "shaar-server",
+        [os("shaar-server"), os("--config"), os("C:/cfg/server.ktav")],
+    )
+    .expect("valid --config invocation");
     match invocation {
         Invocation::Config(path) => {
             assert_eq!(path, PathBuf::from("C:/cfg/server.ktav"));
@@ -76,7 +78,7 @@ fn parse_config_flag_preserves_the_path() {
 
 #[test]
 fn parse_no_arguments_is_first_run_without_target() {
-    match parse_invocation([os("shaar-server")]).expect("valid bare invocation") {
+    match parse_invocation("shaar-server", [os("shaar-server")]).expect("valid bare invocation") {
         Invocation::FirstRun { target } => assert_eq!(target, None),
         other => panic!("expected FirstRun, got {other:?}"),
     }
@@ -84,7 +86,9 @@ fn parse_no_arguments_is_first_run_without_target() {
 
 #[test]
 fn parse_single_positional_is_first_run_with_target() {
-    match parse_invocation([os("shaar-server"), os("127.0.0.1:8080")]).expect("valid positional") {
+    match parse_invocation("shaar-server", [os("shaar-server"), os("127.0.0.1:8080")])
+        .expect("valid positional")
+    {
         Invocation::FirstRun { target } => assert_eq!(target.as_deref(), Some("127.0.0.1:8080")),
         other => panic!("expected FirstRun, got {other:?}"),
     }
@@ -92,26 +96,32 @@ fn parse_single_positional_is_first_run_with_target() {
 
 #[test]
 fn parse_two_positionals_is_a_usage_error() {
-    let err = parse_invocation([os("shaar-server"), os("a"), os("b")]).expect_err("usage error");
-    assert!(err.contains("usage: shaar-server"), "unexpected: {err}");
-}
-
-#[test]
-fn parse_config_without_value_is_a_usage_error() {
-    let err = parse_invocation([os("shaar-server"), os("--config")]).expect_err("usage error");
-    assert!(err.contains("usage: shaar-server"), "unexpected: {err}");
-}
-
-#[test]
-fn parse_config_with_extra_argument_is_a_usage_error() {
-    let err = parse_invocation([os("shaar-server"), os("--config"), os("a"), os("b")])
+    let err = parse_invocation("shaar-server", [os("shaar-server"), os("a"), os("b")])
         .expect_err("usage error");
     assert!(err.contains("usage: shaar-server"), "unexpected: {err}");
 }
 
 #[test]
+fn parse_config_without_value_is_a_usage_error() {
+    let err = parse_invocation("shaar-server", [os("shaar-server"), os("--config")])
+        .expect_err("usage error");
+    assert!(err.contains("usage: shaar-server"), "unexpected: {err}");
+}
+
+#[test]
+fn parse_config_with_extra_argument_is_a_usage_error() {
+    let err = parse_invocation(
+        "shaar-server",
+        [os("shaar-server"), os("--config"), os("a"), os("b")],
+    )
+    .expect_err("usage error");
+    assert!(err.contains("usage: shaar-server"), "unexpected: {err}");
+}
+
+#[test]
 fn parse_unknown_flag_is_a_usage_error() {
-    let err = parse_invocation([os("shaar-server"), os("-x")]).expect_err("usage error");
+    let err =
+        parse_invocation("shaar-server", [os("shaar-server"), os("-x")]).expect_err("usage error");
     assert!(err.contains("usage: shaar-server"), "unexpected: {err}");
 }
 

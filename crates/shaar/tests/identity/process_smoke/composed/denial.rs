@@ -75,7 +75,7 @@ async fn mode(
         .await
         .map_err(|e| e.to_string())?;
     let server_exe = std::env::var("SHAAR_SERVER_EXE").map_err(|e| e.to_string())?;
-    let server = processes.spawn(&server_exe, &server_config, &temp.0)?;
+    let server = processes.spawn(Role::Server, &server_exe, &server_config, &temp.0)?;
     let item = payload::publication(&mut observed, server_key).await?;
     record.send(Some(item)).map_err(|e| e.to_string())?;
 
@@ -223,7 +223,7 @@ async fn start_client(
         .await
         .map_err(|e| e.to_string())?;
     let exe = std::env::var("SHAAR_CLIENT_EXE").map_err(|e| e.to_string())?;
-    let index = processes.spawn(&exe, &config, &temp.0)?;
+    let index = processes.spawn(Role::Client, &exe, &config, &temp.0)?;
     timeout(IO_TIMEOUT, received)
         .await
         .map_err(|_| "no actual service-key GET from Client")?

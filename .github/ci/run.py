@@ -57,7 +57,15 @@ def validate(targets):
     seen = set()
     allowed = {value for _, values in POLICY.SUITES.values() for value in values} | {""}
     for target in targets:
-        if set(target) != {"package", "kind", "name", "filters"} or target["package"] not in POLICY.PACKAGES:
+        keys = {"package", "kind", "name", "filters"}
+        required_features = POLICY.REQUIRED_FEATURES.get((target.get("package"), target.get("kind"), target.get("name")))
+        if required_features is not None:
+            keys = keys | {"features"}
+            if target.get("features") != list(required_features):
+                raise ValueError("selected target features differ from the required features")
+        elif "features" in target:
+            raise ValueError("feature key is only allowed on a registered feature-bearing target")
+        if set(target) != keys or target["package"] not in POLICY.PACKAGES:
             raise ValueError("unknown selected target")
         kind, name = target["kind"], target["name"]
         if kind not in {"lib", "bin", "test"} or not isinstance(name, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]{0,100}", name):
@@ -81,6 +89,10 @@ def package_arguments(spec):
 
 def cargo_target(spec):
     return ["--lib"] if spec["kind"] == "lib" else ["--" + spec["kind"] + "=" + spec["name"]]
+
+
+def feature_arguments(spec):
+    return ["--features", ",".join(spec["features"])] if "features" in spec else []
 
 
 def executable(messages, spec):
@@ -137,6 +149,14 @@ def batches(names, limit=12000):
         yield batch
 
 
+def process_feedback_required(targets):
+    """Exactly the unified shaar bin selection owns the reviewed process passes."""
+    features = POLICY.REQUIRED_FEATURES.get(("shaar-server", "bin", "shaar"))
+    return any(spec.get("package") == "shaar-server" and spec.get("kind") == "bin"
+               and spec.get("name") == "shaar" and spec.get("features") == list(features)
+               for spec in targets)
+
+
 def tests(targets):
     directory = ROOT / "target/ci-selected"
     directory.mkdir(parents=True, exist_ok=True)
@@ -146,7 +166,7 @@ def tests(targets):
     built = []
     for index, spec in enumerate(targets):
         prefix = directory / str(index)
-        arguments = ["cargo", "test", "--locked", *package_arguments(spec), *cargo_target(spec)]
+        arguments = ["cargo", "test", "--locked", *package_arguments(spec), *cargo_target(spec), *feature_arguments(spec)]
         messages, status = capture(arguments + ["--no-run", "--message-format=json"],
                                    prefix.with_suffix(".build.jsonl"), stderr=prefix.with_suffix(".build.stderr"))
         if status:
@@ -179,6 +199,10 @@ def tests(targets):
             raise ValueError("selected and executed test inventories differ")
         receipt.append({**spec, "executed": executed, "ignored_not_executed": skipped})
         (directory / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    if process_feedback_required(targets):
+        # The selected unified bin target also runs the 13 ignored legacy+unified
+        # process cases; without this the ordinary runner never executes them.
+        process_feedback()
     print("Verified selected cases:", sum(len(item["executed"]) for item in receipt))
 
 
@@ -230,8 +254,8 @@ def lint_arguments(spec):
     # Workspace members lint every target, so test code meets the same gate as
     # the all-target clippy of process feedback; nested manifests keep the target.
     if NESTED.get(spec["package"]):
-        return [*package_arguments(spec), *cargo_target(spec)]
-    return [*package_arguments(spec), "--all-targets"]
+        return [*package_arguments(spec), *cargo_target(spec), *feature_arguments(spec)]
+    return [*package_arguments(spec), *feature_arguments(spec), "--all-targets"]
 
 
 def lint(targets):
@@ -266,10 +290,10 @@ PROCESS_CASES = tuple(sorted(tuple("process_smoke::" + name for name in (
 )))
 
 
-def product_executable(messages, name):
-    if name not in {"shaar-server", "shaar-client"}:
+def product_executable(messages, name, source_path=None):
+    if name not in {"shaar-server", "shaar-client", "shaar"}:
         raise ValueError("unknown process-feedback product")
-    source = (ROOT / "crates" / name / "src/main.rs").resolve()
+    source = (ROOT / source_path).resolve() if source_path else (ROOT / "crates" / name / "src/main.rs").resolve()
     found = set()
     for line in messages.splitlines():
         item = json.loads(line)
@@ -313,13 +337,15 @@ def process_feedback():
     if status:
         raise ValueError("process-feedback product build failed: " + str(status))
     products = {}
-    environment = {}
+    legacy_environment = {}
     for name, variable in (("shaar-server", "SHAAR_SERVER_EXE"), ("shaar-client", "SHAAR_CLIENT_EXE")):
         binary = product_executable(build, name)
         with binary.open("rb") as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
         products[name] = {"executable": str(binary), "sha256": digest, "bytes": binary.stat().st_size}
-        environment[variable] = str(binary)
+        legacy_environment[variable] = str(binary)
+    legacy_environment["SHAAR_SERVER_PREFIX"] = ""
+    legacy_environment["SHAAR_CLIENT_PREFIX"] = ""
     arguments = ["cargo", "test", "--locked", "-p", "shaar", "--test", "identity"]
     messages, status = capture(arguments + ["--no-run", "--message-format=json"],
                                directory / "identity.build.jsonl", stderr=directory / "identity.build.stderr")
@@ -336,28 +362,61 @@ def process_feedback():
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     if not re.fullmatch(r"[0-9a-f]{40}", revision):
         raise ValueError("process-feedback source revision is not an exact SHA")
+    # One reviewed case selection drives both role-prefixed harness passes.
     receipt = {"head": revision, "scope": "process-lifecycle-feedback-not-full-P13",
-               "products": products, "selected": selected, "verified_passed": []}
+               "products": products, "selected": selected, "runs": {}}
     path = directory / "receipt.json"
-    for index, case in enumerate(selected):
-        receipt["unverified_case"] = case
-        path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
-        output, status = capture(arguments + ["--", "--ignored", "--exact", "--color", "never", case],
-                                 directory / f"run-{index}.log", stderr=directory / f"run-{index}.stderr.log",
-                                 extra_env=environment)
-        if status:
-            receipt.update(status="failed", exit_code=status)
+
+    def run_pass(label, environment):
+        runs = {"prefixes": {key: environment[key] for key in ("SHAAR_SERVER_PREFIX", "SHAAR_CLIENT_PREFIX")},
+                "selected": selected, "verified_passed": []}
+        receipt["runs"][label] = runs
+        receipt["unverified_run"] = label
+        for index, case in enumerate(selected):
+            runs["unverified_case"] = case
             path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
-            raise ValueError("process case failed; Cargo exit code: " + str(status))
-        VERIFY.verify({"process": case + ": test\n"},
-                      {"process": (VERIFY.cargo_execution(output), status)}, "")
-        receipt["verified_passed"].append(case)
-    if Counter(receipt["verified_passed"]) != Counter(selected):
-        raise ValueError("selected and executed process cases differ")
-    receipt.pop("unverified_case")
+            output, status = capture(arguments + ["--", "--ignored", "--exact", "--color", "never", case],
+                                     directory / f"run-{label}-{index}.log", stderr=directory / f"run-{label}-{index}.stderr.log",
+                                     extra_env=environment)
+            if status:
+                runs.update(status="failed", exit_code=status)
+                path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+                raise ValueError(label + " process case failed; Cargo exit code: " + str(status))
+            VERIFY.verify({"process": case + ": test\n"},
+                          {"process": (VERIFY.cargo_execution(output), status)}, "")
+            runs["verified_passed"].append(case)
+        if Counter(runs["verified_passed"]) != Counter(selected):
+            raise ValueError("selected and executed process cases differ")
+        runs.pop("unverified_case")
+        runs["status"] = "passed"
+        # The completed pass clears the unverified marker on disk before the
+        # next phase, so a later unified build failure still leaves the legacy
+        # pass recorded as verified.
+        receipt.pop("unverified_run")
+        path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+
+    run_pass("legacy", legacy_environment)
+    unified, status = capture(
+        ["cargo", "build", "--locked", "-p", "shaar-server", "--features", "unified",
+         "--bin", "shaar", "--message-format=json"],
+        directory / "unified.build.jsonl", stderr=directory / "unified.build.stderr")
+    if status:
+        receipt["unified_build"] = {"status": "failed", "exit_code": status}
+        path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+        raise ValueError("unified process-feedback product build failed: " + str(status))
+    binary = product_executable(unified, "shaar", "crates/shaar-server/src/cli/shaar.rs")
+    with binary.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    receipt["unified_products"] = {"shaar": {"executable": str(binary), "sha256": digest,
+                                             "bytes": binary.stat().st_size,
+                                             "source_path": "crates/shaar-server/src/cli/shaar.rs",
+                                             "features": ["unified"], "profile_test": False}}
+    path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    run_pass("unified", {"SHAAR_SERVER_EXE": str(binary), "SHAAR_CLIENT_EXE": str(binary),
+                         "SHAAR_SERVER_PREFIX": "server", "SHAAR_CLIENT_PREFIX": "client"})
     receipt["status"] = "passed"
     path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
-    print("Verified reviewed process lifecycle cases:", len(selected))
+    print("Verified reviewed process lifecycle cases:", len(selected), "legacy and unified")
 
 
 def product_manifest():

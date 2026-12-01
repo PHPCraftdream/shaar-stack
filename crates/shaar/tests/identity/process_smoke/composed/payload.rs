@@ -99,11 +99,11 @@ async fn mode(
         .map_err(|e| e.to_string())?;
     let server_exe = std::env::var("SHAAR_SERVER_EXE").map_err(|e| e.to_string())?;
     let client_exe = std::env::var("SHAAR_CLIENT_EXE").map_err(|e| e.to_string())?;
-    let server = processes.spawn(&server_exe, &server_config, &temp.0)?;
+    let server = processes.spawn(Role::Server, &server_exe, &server_config, &temp.0)?;
     let first = publication(&mut observed, server_key).await?;
     let first_sequence = first.sequence;
     record.send(Some(first)).map_err(|e| e.to_string())?;
-    let client = processes.spawn(&client_exe, &client_config, &temp.0)?;
+    let client = processes.spawn(Role::Client, &client_exe, &client_config, &temp.0)?;
     let client_pid = processes.0[client]
         .child
         .id()
@@ -119,7 +119,7 @@ async fn mode(
         .map_err(|error| format!("initial APP exchange: {error}"))?;
     super::super::shutdown::signal_owned(processes, server).await?;
     require_exit(processes, server).await?;
-    let restarted = processes.spawn(&server_exe, &server_config, &temp.0)?;
+    let restarted = processes.spawn(Role::Server, &server_exe, &server_config, &temp.0)?;
     let second = publication(&mut observed, server_key).await?;
     if second.sequence <= first_sequence {
         return Err("restarted Server did not publish a newer signed record".to_owned());

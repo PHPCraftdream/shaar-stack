@@ -16,7 +16,14 @@ pub(super) async fn startup_scenario(temp: &Temp, processes: &mut Processes) -> 
     let server_config = temp.0.join("invalid-server.ktav");
     fs::write(&server_config, format!("target: 127.0.0.1:0\nbind: {udp_address}\nkey_file:: missing.key\nallowlist_path:: missing.txt\nfallback: signal\n"))
         .map_err(|error| error.to_string())?;
-    let server_error = failed_start(processes, &server_exe, &server_config, &temp.0).await?;
+    let server_error = failed_start(
+        processes,
+        Role::Server,
+        &server_exe,
+        &server_config,
+        &temp.0,
+    )
+    .await?;
     if !server_error.contains("field `target`") {
         return Err("server did not report invalid target before bind".into());
     }
@@ -24,7 +31,14 @@ pub(super) async fn startup_scenario(temp: &Temp, processes: &mut Processes) -> 
     let client_config = temp.0.join("invalid-client.ktav");
     fs::write(&client_config, format!("server: not-a-public-key\nserver_address: 127.0.0.1:1\nlisten: {tcp_address}\nkey_file:: missing.key\nfallback: signal\n"))
         .map_err(|error| error.to_string())?;
-    let client_error = failed_start(processes, &client_exe, &client_config, &temp.0).await?;
+    let client_error = failed_start(
+        processes,
+        Role::Client,
+        &client_exe,
+        &client_config,
+        &temp.0,
+    )
+    .await?;
     if !client_error.contains("field `server`") {
         return Err("client did not report invalid server key before bind".into());
     }
@@ -34,7 +48,8 @@ pub(super) async fn startup_scenario(temp: &Temp, processes: &mut Processes) -> 
     let busy_config = temp.0.join("busy-client.ktav");
     fs::write(&busy_config, format!("server: {server_key}\nserver_address: 127.0.0.1:1\nlisten: {tcp_address}\nkey_file:: client.key\nfallback: signal\n"))
         .map_err(|error| error.to_string())?;
-    let busy_error = failed_start(processes, &client_exe, &busy_config, &temp.0).await?;
+    let busy_error =
+        failed_start(processes, Role::Client, &client_exe, &busy_config, &temp.0).await?;
     // EADDRINUSE: 98 on Linux, 48 on macOS; 10048 and 10013 are the Windows bind refusals.
     if ![
         "(os error 98)",
@@ -55,11 +70,14 @@ pub(super) async fn startup_scenario(temp: &Temp, processes: &mut Processes) -> 
 
 async fn failed_start(
     processes: &mut Processes,
+    role: Role,
     exe: &str,
     config: &Path,
     working_dir: &Path,
 ) -> Result<String, String> {
-    let mut child = Command::new(exe)
+    let mut command = Command::new(exe);
+    role.apply(&mut command)?;
+    let mut child = command
         .arg("--config")
         .arg(config)
         .current_dir(working_dir)
@@ -128,12 +146,14 @@ async fn run_first_run() -> Result<(), String> {
 /// per-user data root by setting LOCALAPPDATA, HOME and XDG_DATA_HOME on the
 /// child.
 async fn spawn_first_run(
+    role: Role,
     exe: &str,
     args: &[String],
     data_root: &Path,
     working_dir: &Path,
 ) -> Result<Child, String> {
     let mut command = Command::new(exe);
+    role.apply(&mut command)?;
     command
         .args(args)
         .current_dir(working_dir)
@@ -233,7 +253,7 @@ async fn first_run_scenario(
 
     // Step 1: bare shaar-server provisions the data dir, prints the summary,
     // refuses to guess the forward target, and exits with failure.
-    let mut child = spawn_first_run(&server_exe, &[], &temp.0, &temp.0).await?;
+    let mut child = spawn_first_run(Role::Server, &server_exe, &[], &temp.0, &temp.0).await?;
     let (status, stdout) = timeout(IO_TIMEOUT, run_to_exit(&mut child))
         .await
         .map_err(|_| "bare server deadline")??;
@@ -261,7 +281,7 @@ async fn first_run_scenario(
     ensure_file(&allowed)?;
 
     // Step 2: bare shaar-client provisions client files but no allowlist.
-    let mut child = spawn_first_run(&client_exe, &[], &temp.0, &temp.0).await?;
+    let mut child = spawn_first_run(Role::Client, &client_exe, &[], &temp.0, &temp.0).await?;
     let (status, stdout) = timeout(IO_TIMEOUT, run_to_exit(&mut child))
         .await
         .map_err(|_| "bare client deadline")??;
@@ -287,7 +307,7 @@ async fn first_run_scenario(
 
     // Step 3: a second bare run reuses the provisioned files byte for byte.
     let ktav_before = fs::read(&server_ktav).map_err(|error| error.to_string())?;
-    let mut child = spawn_first_run(&server_exe, &[], &temp.0, &temp.0).await?;
+    let mut child = spawn_first_run(Role::Server, &server_exe, &[], &temp.0, &temp.0).await?;
     let (status, stdout) = timeout(IO_TIMEOUT, run_to_exit(&mut child))
         .await
         .map_err(|_| "reuse server deadline")??;
@@ -345,6 +365,7 @@ async fn first_run_scenario(
     // Step 5: positional target run keeps serving; parse readiness, then the
     // operator block with the empty allowlist line.
     let mut child = spawn_first_run(
+        Role::Server,
         &server_exe,
         std::slice::from_ref(&forward_target),
         &temp.0,
@@ -424,6 +445,7 @@ async fn first_run_scenario(
             .map_err(|error| error.to_string())?;
     }
     let mut child = spawn_first_run(
+        Role::Server,
         &server_exe,
         std::slice::from_ref(&forward_target),
         &temp.0,
@@ -468,6 +490,7 @@ async fn first_run_scenario(
     // verify one exact echo exchange through the pair.
     let ktav_before = fs::read(&client_ktav).map_err(|error| error.to_string())?;
     let mut child = spawn_first_run(
+        Role::Client,
         &client_exe,
         &[server_hex.clone(), server_address.clone()],
         &temp.0,

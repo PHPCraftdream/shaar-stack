@@ -222,6 +222,33 @@ fn refused_arguments_name_the_problem() {
     }
 }
 
+/// The display name the unified `shaar` binary passes for the Server role.
+pub(super) const SERVER_PROGRAM: &str = "shaar server";
+
+#[test]
+fn role_scoped_help_names_the_role_qualified_command() {
+    for command in ["init", "address", "config", "key"] {
+        let arguments = [SERVER_PROGRAM, command, "--help"]
+            .map(OsString::from)
+            .into_iter();
+        match parse_named(SERVER_PROGRAM, arguments) {
+            Err(ParseError::Clap(error)) => {
+                assert_eq!(
+                    error.kind(),
+                    clap::error::ErrorKind::DisplayHelp,
+                    "{command}"
+                );
+                let text = error.to_string();
+                assert!(
+                    text.contains(&format!("Usage: shaar server {command}")),
+                    "{text}"
+                );
+            }
+            other => panic!("{command}: expected help, got {other:?}"),
+        }
+    }
+}
+
 #[tokio::test]
 async fn init_creates_the_files_and_prints_the_address_forms() {
     let fixture = Fixture::new();
