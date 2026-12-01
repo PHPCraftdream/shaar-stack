@@ -12,6 +12,17 @@ impl Actor {
         deadline: tokio::time::Instant,
         request_lease: Arc<RequestLease>,
     ) {
+        self.owned_admission_until_hinted(target, sender, deadline, request_lease, None);
+    }
+
+    pub(crate) fn owned_admission_until_hinted(
+        &mut self,
+        target: Id,
+        sender: tokio::sync::oneshot::Sender<RequestReply>,
+        deadline: tokio::time::Instant,
+        request_lease: Arc<RequestLease>,
+        hint: Option<crate::resource::FreshnessHint>,
+    ) {
         if let Some(error) = self.owned_error() {
             let _ = sender.send(RequestReply::Error(error));
             return;
@@ -25,6 +36,7 @@ impl Actor {
             sender,
             deadline,
             request_lease,
+            fresh_hint: hint,
         });
     }
 
@@ -42,6 +54,7 @@ impl Actor {
             sender,
             deadline,
             request_lease,
+            fresh_hint,
         } = request;
         if sender.is_closed() {
             return;
@@ -69,7 +82,7 @@ impl Actor {
             self.owned_resources
                 .as_mut()
                 .expect("owned actor initialized")
-                .enqueue_admission(target, sender, deadline, request_lease);
+                .enqueue_admission(target, sender, deadline, request_lease, fresh_hint.clone());
             return;
         }
         for waiters in self
@@ -91,7 +104,7 @@ impl Actor {
             self.owned_resources
                 .as_mut()
                 .expect("owned actor initialized")
-                .enqueue_admission(target, sender, deadline, request_lease);
+                .enqueue_admission(target, sender, deadline, request_lease, fresh_hint.clone());
             return;
         };
         let request = GetRequestSpecific::GetValue(crate::common::GetValueRequestArguments {
@@ -99,13 +112,13 @@ impl Actor {
             seq: None,
             salt: None,
         });
-        match self.owned_get_until(request, None, deadline) {
+        match self.owned_get_until_hinted(request, None, deadline, fresh_hint.clone()) {
             Err(ResourceError::OperationLimit) => {
                 drop(lease);
                 self.owned_resources
                     .as_mut()
                     .expect("owned actor initialized")
-                    .enqueue_admission(target, sender, deadline, request_lease);
+                    .enqueue_admission(target, sender, deadline, request_lease, fresh_hint.clone());
             }
             Err(error) => {
                 let _ = sender.send(RequestReply::Error(error));
@@ -187,7 +200,7 @@ impl Actor {
             seq: None,
             salt: None,
         });
-        match self.owned_get_until(request, None, deadline) {
+        match self.owned_get_until_hinted(request, None, deadline, None) {
             Ok(_) => self
                 .owned_resources
                 .as_mut()

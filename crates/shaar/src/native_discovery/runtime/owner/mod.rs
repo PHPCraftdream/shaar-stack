@@ -366,7 +366,7 @@ impl RuntimeOwner {
             }
             return Ok(cached);
         }
-        self.network_lookup(key, deadline).await
+        self.network_lookup(key, deadline, sample).await
     }
 
     async fn sample_until(

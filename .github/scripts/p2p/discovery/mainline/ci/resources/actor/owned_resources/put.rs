@@ -392,4 +392,25 @@ impl Actor {
             let _ = active.cleanup.send(());
         }
     }
+
+    /// Test-only: whether a PUT actually joined the active GET walk for `target`: an
+    /// iterative query for the target must exist, the owner must map the target to an
+    /// operation, and the active PUT must use that same operation. Distinguishes a real
+    /// join from a startup failure that also answers `Ok(ChargedPutReceiver)`.
+    #[cfg(test)]
+    pub(crate) fn owned_put_joins_active_walk_for_test(&self, target: &Id) -> bool {
+        let Some(owner) = self.owned_resources.as_ref() else {
+            return false;
+        };
+        if !self.core.iterative_queries.contains_key(target) {
+            return false;
+        }
+        let Some(operation) = owner.operations.get(target) else {
+            return false;
+        };
+        owner
+            .active_puts
+            .get(target)
+            .is_some_and(|active| active.operation == *operation)
+    }
 }

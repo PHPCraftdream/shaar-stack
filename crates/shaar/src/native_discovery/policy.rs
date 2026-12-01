@@ -557,6 +557,13 @@ pub(super) fn check_freshness(now_wall_us: i64, signed_at_us: i64) -> Result<u64
     }
     Ok(MAX_AGE_US.saturating_sub(delta.max(0)) as u64)
 }
+/// The resolver's GET freshness hint (leaf GET-EARLY-1, G1): the same policy window
+/// applied to a record item's `seq` with the resolver's clock sample.
+pub(super) fn freshness_hint_for_seq(now_wall_us: i64) -> n0_mainline::FreshnessHint {
+    n0_mainline::FreshnessHint::new(move |item: &n0_mainline::MutableItem| {
+        check_freshness(now_wall_us, item.seq()).is_ok()
+    })
+}
 #[cfg_attr(not(test), expect(dead_code, reason = "pending P09 wiring"))]
 pub(super) fn sequence_from_unsigned(value: u64) -> Result<i64, RecordError> {
     i64::try_from(value).map_err(|_| RecordError::InvalidSequence)

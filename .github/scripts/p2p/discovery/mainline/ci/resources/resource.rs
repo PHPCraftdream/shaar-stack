@@ -23,6 +23,39 @@ pub(crate) use completion::{ResultBudget, ResultLease};
 pub(crate) use store_owner::{HolderLease, StoreBudget, VisitedLease};
 pub(crate) use visited_store::VisitedStore;
 
+/// Optional resolver freshness hint for an owned GET (leaf GET-EARLY-1, G1): it is
+/// carried to the query and recorded there, never read to decide behavior yet.
+pub struct FreshnessHint(std::sync::Arc<dyn Fn(&crate::MutableItem) -> bool + Send + Sync + 'static>);
+
+impl FreshnessHint {
+    /// The predicate runs on the actor's thread once per stored mutable item; it must be
+    /// cheap (one comparison) and nonblocking — no I/O, locking, or waiting — since `Fn`
+    /// does not enforce this.
+    pub fn new(f: impl Fn(&crate::MutableItem) -> bool + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(f))
+    }
+    /// Reports whether this hint accepts `item` as fresh. G1 only records the verdict per
+    /// stored item; it never changes the walk's rounds, results, or stop decisions.
+    pub fn accepts(&self, item: &crate::MutableItem) -> bool {
+        (self.0)(item)
+    }
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Clone for FreshnessHint {
+    fn clone(&self) -> Self {
+        Self(std::sync::Arc::clone(&self.0))
+    }
+}
+
+impl std::fmt::Debug for FreshnessHint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FreshnessHint")
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct OperationId(u64);
 
