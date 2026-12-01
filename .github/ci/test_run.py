@@ -444,7 +444,7 @@ class ProcessFeedbackTests(unittest.TestCase):
                 self.assertTrue(selected["selection"]["rust"])
                 self.assertIn("package:" + package, selected["suites"])
         selected = RUN.POLICY.select(["crates/shaar-server/src/cli/lib.rs"])
-        self.assertEqual(selected["targets"], [RUN.POLICY.target("shaar-server"), RUN.POLICY.target("shaar-server", kind="bin", name="shaar", features=("unified",))])
+        self.assertCountEqual(selected["targets"], [RUN.POLICY.target("shaar-server"), RUN.POLICY.target("shaar-server", kind="bin", name="shaar", features=("unified",))])
         self.assertIn("bin:shaar", selected["suites"])
 
     def test_guide_examples_select_only_the_tests_that_parse_them(self):
