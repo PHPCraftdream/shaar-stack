@@ -144,7 +144,10 @@ impl Handover {
                 (Ok(session), counts)
             }
             Err(error) => {
-                endpoint.close().await;
+                // Reported at once: the socket is detached first, and the drain of the endpoint
+                // (which waits for a peer that never answered) runs in the background, so a failed
+                // dial ends inside its window and not after it (leaf RESUME-2, CI run 46618568363).
+                endpoint.close_in_background();
                 (Err(error), counts)
             }
         }
@@ -247,8 +250,8 @@ pub(crate) fn keep_resume<T>(
 /// Room that a dial over the kept socket leaves before the deadline of its attempt (leaf
 /// RESUME-2): its window starts only after the endpoint is bound, so a window equal to the time
 /// left would end after the deadline and the owner would cancel the dial before any outcome. The
-/// bind and the close after a failed handshake are not bounded by it: when they take longer, the
-/// owner cancels the dial and the report says `cancelled`.
+/// bind is not bounded by it: when it takes longer, the owner cancels the dial and the report says
+/// `cancelled`.
 pub(crate) const RESUME_MARGIN: Duration = Duration::from_millis(500);
 
 /// The window of one dial over the kept socket when `remaining` of the attempt is left: at most

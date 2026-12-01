@@ -519,10 +519,12 @@ async fn native_loss_is_observed_while_the_same_signaling_connection_stays_alive
         .await;
         assert!(
             fresh.is_ok(),
-            "no fresh signaling control while Native was blocked: before={before} after={} elapsed={:?} paths={:?}",
+            "no fresh signaling control while Native was blocked: before={before} after={} elapsed={:?} paths={:?} close={:?}/{:?}",
             custom_pings(&control),
             blocked_at.elapsed(),
-            describe()
+            describe(),
+            control.connection.close_reason(),
+            accepted.connection.close_reason()
         );
         // Re-entry after loss must immediately observe the current state.
         timeout(Duration::from_secs(1), control.native_lost())
