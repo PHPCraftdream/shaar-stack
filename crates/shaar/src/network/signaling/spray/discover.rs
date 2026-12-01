@@ -10,6 +10,7 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use tokio::net::UdpSocket;
 use tokio::time::{Instant, timeout_at};
 
 use super::run::Datagrams;
@@ -140,6 +141,35 @@ pub(crate) fn remember_nodes(nodes: &[SocketAddrV4]) {
 /// The configured DHT hosts of this process; empty before a DHT owner started.
 pub(crate) fn known_nodes() -> Vec<SocketAddrV4> {
     NODES.get().cloned().unwrap_or_default()
+}
+
+/// A fresh spray socket and the external endpoint it has, learned from the DHT hosts this process
+/// was configured with (leaf BDAY-1b-4b: the easy side of either role). One operator line says what
+/// the pings cost. `None` when no host is known, the socket cannot be bound or no host answers.
+pub(crate) async fn open_socket() -> Option<(UdpSocket, SocketAddrV4)> {
+    let nodes = known_nodes();
+    if nodes.is_empty() {
+        return None;
+    }
+    let mut socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await.ok()?;
+    let counters = Counters::new();
+    let found = discover(
+        &mut socket,
+        &nodes,
+        &mut Rng::from_os(),
+        &counters,
+        Instant::now() + DISCOVER_WINDOW,
+    )
+    .await;
+    let report = counters.report();
+    eprintln!(
+        "shaar: spray discover pings={} sent_bytes={} recv_bytes={} found={}",
+        report.sent_datagrams,
+        report.sent_bytes,
+        report.recv_bytes,
+        if found.is_some() { "yes" } else { "no" }
+    );
+    Some((socket, found?))
 }
 
 /// Asks the configured DHT nodes, one after the other, for the endpoint this socket has outside:

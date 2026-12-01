@@ -20,8 +20,7 @@ use tokio::time::Instant;
 
 use crate::network::signaling::punch::{EXCHANGE_BUDGET, PunchLink};
 use crate::network::signaling::spray::{
-    self, Agreement, Cooldown, Counters, DEFAULT_SOCKETS, DISCOVER_WINDOW, Kind, Rng, Role, Side,
-    UdpOpener,
+    self, Agreement, Cooldown, DEFAULT_SOCKETS, Kind, Rng, Role, Side, UdpOpener,
 };
 use crate::network::{HitDirection, HitSink};
 use crate::startup::resources::SharedResources;
@@ -71,29 +70,7 @@ impl Ground for Real {
     }
 
     async fn open(&mut self) -> Option<(UdpSocket, SocketAddrV4)> {
-        let nodes = spray::known_nodes();
-        if nodes.is_empty() {
-            return None;
-        }
-        let mut socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await.ok()?;
-        let counters = Counters::new();
-        let found = spray::discover(
-            &mut socket,
-            &nodes,
-            &mut Rng::from_os(),
-            &counters,
-            Instant::now() + DISCOVER_WINDOW,
-        )
-        .await;
-        let report = counters.report();
-        eprintln!(
-            "shaar: spray discover pings={} sent_bytes={} recv_bytes={} found={}",
-            report.sent_datagrams,
-            report.sent_bytes,
-            report.recv_bytes,
-            if found.is_some() { "yes" } else { "no" }
-        );
-        Some((socket, found?))
+        spray::open_socket().await
     }
 
     fn run(
