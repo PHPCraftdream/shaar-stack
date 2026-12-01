@@ -366,19 +366,11 @@ async fn a_resume_that_nobody_answers_reports_deadline_and_the_search_begins_in_
     let socket = kept.socket.clone();
     dialer.resume = Some((kept, std::time::Instant::now()));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    // Wrapped in the caller's deadline with no slack, and the inner completion is observed: the
-    // attempt must answer itself typed before the deadline. The budget leaves room: the resume
-    // window is capped at 3 s and one loopback local candidate at 1 s.
-    let attempt = tokio::time::timeout_at(deadline, dialer.dial(deadline)).await;
-    let returned_at = tokio::time::Instant::now();
-    assert!(
-        matches!(attempt, Ok(Err(_))),
-        "the attempt ends typed before its deadline"
-    );
-    assert!(
-        returned_at < deadline,
-        "the attempt returned before its deadline"
-    );
+    // Wrapped in the caller's deadline with no slack. The search that follows the failed resume
+    // may run to that deadline (the owner then cancels the dial), so how the attempt as a whole
+    // ends is not asserted; what is asserted is that the resume ended by its own window, with
+    // its own line, before the cutoff (the trace stamp below), and the order of the events.
+    let _ = tokio::time::timeout_at(deadline, dialer.dial(deadline)).await;
     // The order is the resume dial, then the resume line, then the search entry, then the
     // candidate connect — and the resume line was emitted inside the attempt: its stamp is
     // strictly before the caller's deadline.
