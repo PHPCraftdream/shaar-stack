@@ -480,6 +480,90 @@ fn only_a_path_loss_is_resumable_by_its_token() {
     }
 }
 
+#[test]
+fn a_lost_link_keeps_its_resume_only_after_a_loss_of_the_path_and_says_why_it_keeps_none() {
+    use super::handover::keep_resume;
+    // A hit session lost by the path: kept, and no line.
+    assert_eq!(keep_resume(Some(7_u8), "timed-out", true), (Some(7), None));
+    assert_eq!(keep_resume(Some(7_u8), "paths-gone", true), (Some(7), None));
+    // A hit session that the peer or this side closed: not resumed, and the line says so.
+    assert_eq!(
+        keep_resume(Some(7_u8), "peer-closed", true),
+        (None, Some("not-resumable"))
+    );
+    // A hit session with no socket to resume over (the symptom of run 307): the line says so.
+    assert_eq!(
+        keep_resume(None::<u8>, "timed-out", true),
+        (None, Some("not-kept"))
+    );
+    // A link that is not a hit session has nothing to resume and prints nothing.
+    assert_eq!(keep_resume(None::<u8>, "timed-out", false), (None, None));
+}
+
+#[test]
+fn a_dial_over_the_kept_socket_ends_short_of_the_deadline_of_its_attempt() {
+    use super::handover::{RESUME_DIAL, RESUME_MARGIN, resume_window};
+    use std::time::Duration;
+    // The default attempt of 3 s: the window ends before the deadline, so the dial reports itself.
+    let attempt = Duration::from_secs(3);
+    assert_eq!(resume_window(attempt), Some(attempt - RESUME_MARGIN));
+    assert!(resume_window(attempt).unwrap() < attempt);
+    // Plenty of time left: the bound of one dial.
+    assert_eq!(resume_window(Duration::from_secs(60)), Some(RESUME_DIAL));
+    // Barely more than the margin: a window of what is over; at or below it: no dial.
+    assert_eq!(
+        resume_window(RESUME_MARGIN + Duration::from_millis(1)),
+        Some(Duration::from_millis(1))
+    );
+    assert_eq!(resume_window(RESUME_MARGIN), None);
+    assert_eq!(resume_window(Duration::ZERO), None);
+}
+
+/// A report whose lines are collected, in the form `ok` or `failed:<token>`.
+fn tracked(
+    lines: &std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+) -> super::handover::ResumeReport<impl FnOnce(Result<(), &str>, u64)> {
+    let lines = std::sync::Arc::clone(lines);
+    super::handover::ResumeReport::begin(move |outcome, _| {
+        lines.lock().unwrap().push(match outcome {
+            Ok(()) => "ok".to_owned(),
+            Err(token) => format!("failed:{token}"),
+        });
+    })
+}
+
+#[test]
+fn a_resume_attempt_is_reported_once_by_its_outcome() {
+    let lines = Default::default();
+    tracked(&lines).finish(Ok(()));
+    tracked(&lines).finish(Err("deadline"));
+    assert_eq!(*lines.lock().unwrap(), ["ok", "failed:deadline"]);
+}
+
+#[test]
+fn a_resume_attempt_dropped_before_its_end_says_it_was_cancelled() {
+    let lines = Default::default();
+    drop(tracked(&lines));
+    assert_eq!(*lines.lock().unwrap(), ["failed:cancelled"]);
+}
+
+#[tokio::test]
+async fn a_resume_cancelled_by_the_deadline_of_its_attempt_still_leaves_its_line() {
+    use std::time::Duration;
+    let lines = Default::default();
+    let report = tracked(&lines);
+    let attempt = async move {
+        std::future::pending::<()>().await;
+        report.finish(Ok(()));
+    };
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), attempt)
+            .await
+            .is_err()
+    );
+    assert_eq!(*lines.lock().unwrap(), ["failed:cancelled"]);
+}
+
 #[tokio::test]
 async fn a_stop_ends_the_wait_for_a_resume_and_releases_the_socket() {
     let (_client, server) = kept_pair(0xD1).await;

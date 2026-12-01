@@ -18,8 +18,8 @@ pub(crate) use admission::ProbeHandle;
 // The handover of a birthday-trial hit into a session (leaf BDAY-2c), used by both roles.
 pub(crate) use admission::hit::HitResume;
 pub(crate) use admission::hit::handover::{
-    Direction as HitDirection, Handover, HitSink, RESUME_DIAL, RESUME_WINDOW, may_resume,
-    resumable_loss,
+    Direction as HitDirection, Handover, HitSink, RESUME_WINDOW, ResumeReport, keep_resume,
+    may_resume, resume_window,
 };
 pub use error::NetworkError;
 pub use forwarding::{ForwardError, ForwardStats, ServeReport, ServiceStream, observe};
