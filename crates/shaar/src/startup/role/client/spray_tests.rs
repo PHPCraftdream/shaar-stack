@@ -490,7 +490,7 @@ fn the_offer_line_names_the_outcome_and_the_times_and_a_skip_is_noted_once_per_r
     let (mut dial, _started) = dial(None, None);
     assert_eq!(
         dial.note_skip("role", left).as_deref(),
-        Some("shaar: spray offer outcome=skipped:role left_ms=1234 waited_ms=0")
+        Some("shaar: spray offer outcome=skipped:role left_ms=1234 waited_ms=0 role=unknown")
     );
     // The same reason again says nothing; another reason is a new fact.
     assert_eq!(dial.note_skip("role", left), None);
