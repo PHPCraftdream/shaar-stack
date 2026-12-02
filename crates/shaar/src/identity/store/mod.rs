@@ -194,43 +194,84 @@ pub fn create_private_new_blocking(path: &Path, data: &[u8]) -> Result<(), Ident
     )
 }
 
-/// Replaces the key file `path` by `bytes` (a plain seed or an encrypted file). The new content
-/// goes to a new owner-only file next to the old one, is read back and checked by `verify`, and
-/// only then moved over the old file; on any failure the new file is removed and the old one is
-/// left as it was. A stale `.new` file from an earlier failure is never overwritten either.
-pub(super) fn replace_blocking(
-    path: &Path,
-    bytes: &[u8],
-    verify: impl FnOnce(&[u8]) -> bool,
-) -> Result<(), IdentityError> {
+/// An exclusive claim on the staged file `<key file>.new`, taken before the key file is read so
+/// that it covers the whole replacement: the read of the old content, the check of the old
+/// password, the write of the new content and the rename. A second replacement of the same key
+/// finds the claim and stops with a "file in the way" error before it reads anything. Dropping
+/// the claim without `commit` removes the staged file; a stale `.new` file from an earlier
+/// failure is never overwritten.
+pub(super) struct StagedClaim {
+    path: std::path::PathBuf,
+    file: Option<File>,
+    committed: bool,
+}
+
+/// Claims the staged file of the key file `path` (an owner-only new file).
+pub(super) fn claim_staged(path: &Path) -> Result<StagedClaim, IdentityError> {
     let mut name = path
         .file_name()
         .ok_or(IdentityError::InvalidFormat)?
         .to_owned();
     name.push(".new");
     let staged = path.with_file_name(name);
-    create_private_new_blocking(&staged, bytes)?;
-    let remove = |error: IdentityError| {
-        let _ = std::fs::remove_file(&staged);
-        error
-    };
-    let read = zeroize::Zeroizing::new(std::fs::read(&staged).map_err(|e| remove(e.into()))?);
-    if read.as_slice() != bytes || !verify(&read) {
-        return Err(remove(IdentityError::InvalidFormat));
-    }
-    std::fs::rename(&staged, path).map_err(|e| remove(e.into()))
+    let file = open_private_new(&staged)?;
+    Ok(StagedClaim {
+        path: staged,
+        file: Some(file),
+        committed: false,
+    })
 }
 
-fn create_new_with_io<W, S>(
+impl StagedClaim {
+    /// Replaces the key file `key` by `bytes` (a plain seed or an encrypted file): the bytes go
+    /// to the claimed file, are read back and checked by `verify`, and only then moved over the
+    /// old file; on any failure the staged file is removed and the old one is left as it was.
+    pub(super) fn commit(
+        mut self,
+        key: &Path,
+        bytes: &[u8],
+        verify: impl FnOnce(&[u8]) -> bool,
+    ) -> Result<(), IdentityError> {
+        use std::io::Write;
+        let mut file = self
+            .file
+            .take()
+            .expect("a claim holds its file until commit");
+        let written = file.write_all(bytes).and_then(|()| file.sync_all());
+        // Closed before the read-back by path: a Windows private handle shares nothing.
+        drop(file);
+        written?;
+        let read = zeroize::Zeroizing::new(std::fs::read(&self.path)?);
+        if read.as_slice() != bytes || !verify(&read) {
+            return Err(IdentityError::InvalidFormat);
+        }
+        std::fs::rename(&self.path, key)?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for StagedClaim {
+    fn drop(&mut self) {
+        drop(self.file.take());
+        if !self.committed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// The claim and the commit in one call, for a replacement whose bytes are known beforehand.
+#[cfg(test)]
+pub(super) fn replace_blocking(
     path: &Path,
-    data: &[u8],
-    write: W,
-    sync: S,
-) -> Result<(), IdentityError>
-where
-    W: FnOnce(&mut File, &[u8]) -> std::io::Result<()>,
-    S: FnOnce(&File) -> std::io::Result<()>,
-{
+    bytes: &[u8],
+    verify: impl FnOnce(&[u8]) -> bool,
+) -> Result<(), IdentityError> {
+    claim_staged(path)?.commit(path, bytes, verify)
+}
+
+/// Creates a NEW file with the key file's owner-only rights; an existing file is never touched.
+fn open_private_new(path: &Path) -> Result<File, IdentityError> {
     #[cfg(unix)]
     let file = {
         use std::os::unix::fs::OpenOptionsExt;
@@ -250,14 +291,26 @@ where
         .create_new(true)
         .open(path);
 
-    let mut file = match file {
-        Ok(f) => f,
+    match file {
+        Ok(file) => Ok(file),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            return Err(IdentityError::AlreadyExists);
+            Err(IdentityError::AlreadyExists)
         }
-        Err(e) => return Err(IdentityError::from(e)),
-    };
+        Err(e) => Err(IdentityError::from(e)),
+    }
+}
 
+fn create_new_with_io<W, S>(
+    path: &Path,
+    data: &[u8],
+    write: W,
+    sync: S,
+) -> Result<(), IdentityError>
+where
+    W: FnOnce(&mut File, &[u8]) -> std::io::Result<()>,
+    S: FnOnce(&File) -> std::io::Result<()>,
+{
+    let mut file = open_private_new(path)?;
     // We own this file exclusively (O_EXCL / CREATE_NEW succeeded): on any
     // write failure remove it — no pre-existing key bytes were involved.
     let write_result = write(&mut file, data).and_then(|()| sync(&file));
