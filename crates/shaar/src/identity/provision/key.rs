@@ -92,13 +92,14 @@ fn key_error(error: &IdentityError) -> String {
     format!("key file: {}", describe(error, "the key file"))
 }
 
-/// A failed replacement: a leftover new file is named, anything else is the key file's own error.
-fn replace_error(error: &IdentityError) -> String {
+/// A failed replacement of `key_file`: a leftover staged file is named, anything else is the key
+/// file's own error.
+fn replace_error(error: &IdentityError, key_file: &Path) -> String {
     match error {
-        IdentityError::AlreadyExists => {
-            "a file named like the key file with `.new` added is in the way; remove it and try again"
-                .to_owned()
-        }
+        IdentityError::AlreadyExists => format!(
+            "the staged file {} is in the way; remove it and try again",
+            store::staged_path(key_file).display()
+        ),
         other => key_error(other),
     }
 }
@@ -129,8 +130,8 @@ pub async fn encrypt_key(
     let password = Zeroizing::new(password.to_owned());
     tokio::task::spawn_blocking(move || -> Result<(), String> {
         // The claim comes first and covers the read: two runs cannot both start from one old file.
-        let claim = store::claim_staged(&path).map_err(|e| replace_error(&e))?;
-        let seed = match store::load_stored_blocking(&path).map_err(|e| key_error(&e))? {
+        let claim = store::claim_staged(&path).map_err(|e| replace_error(&e, &path))?;
+        let seed = match store::load_stored_blocking(claim.target()).map_err(|e| key_error(&e))? {
             Stored::Plain(seed) => seed,
             Stored::Sealed(_) => return Err("the key file is already encrypted".to_owned()),
         };
@@ -139,7 +140,7 @@ pub async fn encrypt_key(
             .commit(&bytes, |read| {
                 seal::open(read, &password).is_ok_and(|opened| *opened == *seed)
             })
-            .map_err(|e| replace_error(&e))
+            .map_err(|e| replace_error(&e, &path))
     })
     .await
     .map_err(|error| format!("key file: {error}"))??;
@@ -157,15 +158,15 @@ pub async fn decrypt_key(key_file: &Path, password: &str) -> Result<Vec<String>,
     let path = key_file.to_path_buf();
     let password = Zeroizing::new(password.to_owned());
     tokio::task::spawn_blocking(move || -> Result<(), String> {
-        let claim = store::claim_staged(&path).map_err(|e| replace_error(&e))?;
-        let bytes = match store::load_stored_blocking(&path).map_err(|e| key_error(&e))? {
+        let claim = store::claim_staged(&path).map_err(|e| replace_error(&e, &path))?;
+        let bytes = match store::load_stored_blocking(claim.target()).map_err(|e| key_error(&e))? {
             Stored::Sealed(bytes) => bytes,
             Stored::Plain(_) => return Err("the key file is not encrypted".to_owned()),
         };
         let seed = seal::open(&bytes, &password).map_err(|e| key_error(&e))?;
         claim
             .commit(&seed[..], |read| read == &seed[..])
-            .map_err(|e| replace_error(&e))
+            .map_err(|e| replace_error(&e, &path))
     })
     .await
     .map_err(|error| format!("key file: {error}"))??;
@@ -193,8 +194,8 @@ pub async fn change_key_password(
         Zeroizing::new(new.to_owned()),
     );
     tokio::task::spawn_blocking(move || -> Result<(), String> {
-        let claim = store::claim_staged(&path).map_err(|e| replace_error(&e))?;
-        let bytes = match store::load_stored_blocking(&path).map_err(|e| key_error(&e))? {
+        let claim = store::claim_staged(&path).map_err(|e| replace_error(&e, &path))?;
+        let bytes = match store::load_stored_blocking(claim.target()).map_err(|e| key_error(&e))? {
             Stored::Sealed(bytes) => bytes,
             Stored::Plain(_) => return Err("the key file is not encrypted".to_owned()),
         };
@@ -204,7 +205,7 @@ pub async fn change_key_password(
             .commit(&sealed, |read| {
                 seal::open(read, &new).is_ok_and(|opened| *opened == *seed)
             })
-            .map_err(|e| replace_error(&e))
+            .map_err(|e| replace_error(&e, &path))
     })
     .await
     .map_err(|error| format!("key file: {error}"))??;
@@ -566,6 +567,31 @@ mod tests {
         let loaded = Identity::load(&link).await.unwrap();
         assert_eq!(loaded.public_key_bytes(), identity.public_key_bytes());
         assert!(!here.join("link.new").exists() && !there.join("key.new").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_leftover_staged_file_is_named_beside_the_target_of_a_symlinked_key() {
+        let (here, there) = (Fixture::new(), Fixture::new());
+        let (target, _) = key_in(&there).await;
+        let link = here.join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        std::fs::write(there.join("key.new"), "stale").unwrap();
+        let error = encrypt_key(&link, "pw", FAST).await.unwrap_err();
+        assert!(
+            error.contains("key.new") && !error.contains("link.new"),
+            "{error}"
+        );
+        assert_eq!(std::fs::metadata(&target).unwrap().len(), 32);
+        // A stale file beside the link is not in the way and is left alone.
+        std::fs::remove_file(there.join("key.new")).unwrap();
+        std::fs::write(here.join("link.new"), "other").unwrap();
+        encrypt_key(&link, "pw", FAST).await.unwrap();
+        assert_eq!(std::fs::metadata(&target).unwrap().len(), 94);
+        assert_eq!(
+            std::fs::read_to_string(here.join("link.new")).unwrap(),
+            "other"
+        );
     }
 
     #[tokio::test]

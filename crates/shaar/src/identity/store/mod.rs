@@ -33,7 +33,11 @@
 //!
 //! We protect the FILE, not the directory. Whoever can modify the parent
 //! directory can swap/rename/delete the path entry between operations;
-//! callers needing more must secure the parent themselves. Creation is
+//! callers needing more must secure the parent themselves. For a key file
+//! that is a symbolic link this holds for every directory entry that resolves
+//! the link or holds its target and the staged file, not only for the link's
+//! parent; the replacement follows the link once and then acts on the target.
+//! Creation is
 //! also not crash-atomic: a crash mid-write can leave a short file that
 //! fails to LOAD — the safe direction (a broken file never resurrects a
 //! fake identity and is never silently overwritten). `load_or_create`
@@ -207,20 +211,39 @@ pub(super) struct StagedClaim {
     committed: bool,
 }
 
-/// Claims the staged file of the key file `path` (an owner-only new file). A key file that is a
-/// symbolic link is followed once, here: the staged file lies beside the link's target and the
-/// replacement changes the target, so the link stays and no old copy of the key is left behind.
-pub(super) fn claim_staged(path: &Path) -> Result<StagedClaim, IdentityError> {
-    let target = match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => std::fs::canonicalize(path)?,
-        _ => path.to_path_buf(),
-    };
+/// The file a replacement of `path` acts on: the key file itself, or, for a symbolic link, the
+/// link's target (followed once, so the link stays and no staged file lies beside the link).
+fn replacement_target(path: &Path) -> Result<std::path::PathBuf, IdentityError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Ok(std::fs::canonicalize(path)?),
+        _ => Ok(path.to_path_buf()),
+    }
+}
+
+fn staged_beside(target: &Path) -> Result<std::path::PathBuf, IdentityError> {
     let mut name = target
         .file_name()
         .ok_or(IdentityError::InvalidFormat)?
         .to_owned();
     name.push(".new");
-    let staged = target.with_file_name(name);
+    Ok(target.with_file_name(name))
+}
+
+/// The staged file that a replacement of `path` claims, for a message: beside the key file, or
+/// beside the target of a symbolic link. Best effort: the key file's own path when it cannot be
+/// resolved.
+pub(super) fn staged_path(path: &Path) -> std::path::PathBuf {
+    let target = replacement_target(path).unwrap_or_else(|_| path.to_path_buf());
+    staged_beside(&target).unwrap_or(target)
+}
+
+/// Claims the staged file of the key file `path` (an owner-only new file). A key file that is a
+/// symbolic link is followed once, here: the staged file lies beside the link's target and the
+/// replacement changes the target, so the link stays. The claim keeps the resolved target, and
+/// the key commands read and replace that one path.
+pub(super) fn claim_staged(path: &Path) -> Result<StagedClaim, IdentityError> {
+    let target = replacement_target(path)?;
+    let staged = staged_beside(&target)?;
     let file = open_private_new(&staged)?;
     Ok(StagedClaim {
         path: staged,
@@ -231,6 +254,11 @@ pub(super) fn claim_staged(path: &Path) -> Result<StagedClaim, IdentityError> {
 }
 
 impl StagedClaim {
+    /// The key file this replacement reads and replaces (the target of a symbolic link).
+    pub(super) fn target(&self) -> &Path {
+        &self.target
+    }
+
     /// Replaces the claimed key file by `bytes` (a plain seed or an encrypted file): the bytes go
     /// to the staged file, are read back and checked by `verify`, and only then moved over the
     /// old file; on any failure the staged file is removed and the old one is left as it was.
