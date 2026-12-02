@@ -1,12 +1,14 @@
 """CI-only pure product schema/ownership contracts; no privileged network operations."""
 
 import copy
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location("shaar_product_contract", Path(__file__).resolve().parents[2] / "contract.py")
 contract = importlib.util.module_from_spec(spec)
@@ -14,6 +16,9 @@ spec.loader.exec_module(contract)
 spec = importlib.util.spec_from_file_location("shaar_product_network", Path(__file__).resolve().parents[2] / "network.py")
 network = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(network)
+spec = importlib.util.spec_from_file_location("shaar_ci_run", Path(__file__).resolve().parents[6] / "ci" / "run.py")
+ci_run = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ci_run)
 
 
 class ProductContractTests(unittest.TestCase):
@@ -272,12 +277,17 @@ class ProductContractTests(unittest.TestCase):
     def test_normal_product_manifest_cannot_use_test_profiles_or_enable_the_packet_gate(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            manifest = {"source_revision": "a" * 40, "normal_native_gate_enabled": False,
-                        "products": {name: {"executable": str(root / name), "bytes": 1, "sha256": "b" * 64,
-                                            "source_path": "/repo/crates/" + name + "/src/main.rs", "profile_test": False}
-                                     for name in ("shaar-server", "shaar-client", "identity-helper")}}
+            products = {name: {"executable": str(root / name), "bytes": 1, "sha256": "b" * 64,
+                               "source_path": "/repo/crates/" + name + "/src/main.rs", "profile_test": False}
+                        for name in ("shaar-server", "shaar-client", "identity-helper")}
+            products["shaar"] = {"executable": str(root / "shaar"), "bytes": 1, "sha256": "b" * 64,
+                                 "source_path": "/repo/crates/shaar-server/src/cli/shaar.rs",
+                                 "profile_test": False, "features": ["unified"]}
+            manifest = {"source_revision": "a" * 40, "normal_native_gate_enabled": False, "products": products}
             contract.validate_manifest(manifest, "a" * 40)
-            for mutation in ("source", "gate", "profile", "path", "set"):
+            for mutation in ("source", "gate", "profile", "path", "set", "extra",
+                             "shaar-source", "shaar-profile", "shaar-features", "shaar-features-extra",
+                             "shaar-no-features", "shaar-digest", "shaar-size", "shaar-missing"):
                 changed = copy.deepcopy(manifest)
                 if mutation == "source":
                     changed["source_revision"] = "c" * 40
@@ -287,8 +297,27 @@ class ProductContractTests(unittest.TestCase):
                     changed["products"]["shaar-server"]["profile_test"] = True
                 elif mutation == "path":
                     changed["products"]["shaar-client"]["source_path"] = "/repo/fixture/main.rs"
-                else:
+                elif mutation == "extra":
+                    changed["products"]["legacy-extra"] = dict(
+                        changed["products"]["shaar-client"], source_path="/repo/crates/legacy-extra/src/main.rs")
+                elif mutation == "shaar-source":
+                    changed["products"]["shaar"]["source_path"] = "/repo/crates/shaar-server/src/main.rs"
+                elif mutation == "shaar-profile":
+                    changed["products"]["shaar"]["profile_test"] = True
+                elif mutation == "shaar-features":
+                    changed["products"]["shaar"]["features"] = ["other"]
+                elif mutation == "shaar-features-extra":
+                    changed["products"]["shaar"]["features"] = ["unified", "other"]
+                elif mutation == "shaar-no-features":
+                    changed["products"]["shaar"].pop("features")
+                elif mutation == "shaar-digest":
+                    changed["products"]["shaar"]["sha256"] = "b" * 63
+                elif mutation == "shaar-size":
+                    changed["products"]["shaar"]["bytes"] = 0
+                elif mutation == "set":
                     changed["products"].pop("identity-helper")
+                else:
+                    changed["products"].pop("shaar")
                 with self.subTest(mutation=mutation), self.assertRaises(ValueError):
                     contract.validate_manifest(changed, "a" * 40)
 
@@ -538,3 +567,60 @@ class NetworkContractTests(unittest.TestCase):
                 self.object(document, "counter", "tcp_drop")["packets"] = -1
             with self.subTest(mutation=mutation), self.assertRaises(ValueError):
                 network.snapshot(document, "snaabbcc", "product")
+
+
+class ProducerManifestTests(unittest.TestCase):
+    def test_the_manifest_stage_records_the_unified_shaar_and_passes_the_contract(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            names = ("shaar-server", "shaar-client", "shaar", "identity-helper")
+            paths = {name: root / "target" / "debug" / name for name in names}
+            for path in paths.values():
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(path.name.encode())
+
+            def artifact(name, source):
+                return {"reason": "compiler-artifact", "profile": {"test": False},
+                        "target": {"kind": ["bin"], "name": name, "src_path": str(root / source)},
+                        "executable": str(paths[name])}
+
+            legacy = [{"reason": "compiler-artifact", "features": ["default"], "target": {"name": "iroh"}},
+                      artifact("shaar-server", "crates/shaar-server/src/main.rs"),
+                      artifact("shaar-client", "crates/shaar-client/src/main.rs")]
+            unified = [artifact("shaar", "crates/shaar-server/src/cli/shaar.rs")]
+            seen = []
+
+            def capture(arguments, log, *, stderr=None, extra_env=None):
+                seen.append(list(arguments))
+                if arguments[0] == "cargo":
+                    items = unified if "--features" in arguments else legacy
+                    text = chr(10).join(json.dumps(item) for item in items) + chr(10)
+                else:
+                    text = "listing" + chr(10)
+                log.write_text(text, encoding="utf-8")
+                return text, 0
+
+            listing = ["process_smoke::composed::nat::fixture_child"]
+            with patch.object(ci_run, "ROOT", root), patch.object(ci_run, "capture", side_effect=capture), \
+                    patch.object(ci_run, "load", return_value=contract), \
+                    patch.object(ci_run, "executable", return_value=paths["identity-helper"]), \
+                    patch.object(ci_run.VERIFY, "parse_listing", return_value=listing), \
+                    patch.object(ci_run.subprocess, "check_output", return_value="a" * 40):
+                ci_run.product_manifest()
+            manifest = json.loads((root / "target/ci-product/manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(sorted(manifest["products"]), sorted(names))
+            self.assertEqual(seen[0], ["cargo", "build", "--locked", "-p", "shaar-server", "-p", "shaar-client",
+                                       "--message-format=json"])
+            self.assertEqual(seen[1], ["cargo", "build", "--locked", "-p", "shaar-server", "--features", "unified",
+                                       "--bin", "shaar", "--message-format=json"])
+            shaar = manifest["products"]["shaar"]
+            self.assertEqual(Path(shaar["executable"]).resolve(), paths["shaar"].resolve())
+            self.assertEqual((shaar["sha256"], shaar["bytes"], shaar["profile_test"], shaar["features"]),
+                             (hashlib.sha256(b"shaar").hexdigest(), len(b"shaar"), False, ["unified"]))
+            self.assertEqual(Path(shaar["source_path"]), root / "crates/shaar-server/src/cli/shaar.rs")
+            for name in ("shaar-server", "shaar-client"):
+                entry = manifest["products"][name]
+                self.assertEqual(Path(entry["executable"]).resolve(), paths[name].resolve())
+                self.assertEqual((entry["sha256"], entry["bytes"], entry["profile_test"], Path(entry["source_path"])),
+                                 (hashlib.sha256(name.encode()).hexdigest(), len(name), False,
+                                  root / "crates" / name / "src/main.rs"))
