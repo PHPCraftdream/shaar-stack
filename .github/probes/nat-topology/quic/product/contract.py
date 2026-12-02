@@ -247,13 +247,18 @@ def validate_manifest(manifest, source):
     require(manifest.get("source_revision") == source and hex_value(source, 40), "product manifest source mismatch")
     require(manifest.get("normal_native_gate_enabled") is False, "normal product test gate must remain OFF")
     products = manifest.get("products", {})
-    require(set(products) == {"shaar-server", "shaar-client", "identity-helper"}, "compiled product set mismatch")
+    require(set(products) == {"shaar-server", "shaar-client", "shaar", "identity-helper"}, "compiled product set mismatch")
     for name, product in products.items():
         require(hex_value(product.get("sha256"), 64) and type(product.get("bytes")) is int
                 and 0 < product["bytes"] <= 1024 * 1024 * 1024, "product digest/size malformed")
         path = Path(product.get("executable", ""))
         require(path.is_absolute(), "product executable must be an absolute reviewed build artifact")
-        if name != "identity-helper":
+        if name == "shaar":
+            require(product.get("profile_test") is False
+                    and product.get("source_path", "").replace(chr(92), "/").endswith("/crates/shaar-server/src/cli/shaar.rs")
+                    and product.get("features") == ["unified"],
+                    "unified shaar source/profile/features provenance mismatch")
+        elif name != "identity-helper":
             require(product.get("profile_test") is False
                     and product.get("source_path", "").replace(chr(92), "/").endswith("/crates/" + name + "/src/main.rs"),
                     "normal product source/profile provenance mismatch")

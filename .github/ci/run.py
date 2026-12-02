@@ -439,6 +439,18 @@ def product_manifest():
             if item.get("reason") == "compiler-artifact" and item.get("target", {}).get("name") == "iroh"]
     if not iroh or any("shaar-native-gate" in item.get("features", []) for item in iroh):
         raise ValueError("normal products must be built with the native packet gate feature OFF")
+    unified, status = capture(
+        ["cargo", "build", "--locked", "-p", "shaar-server", "--features", "unified",
+         "--bin", "shaar", "--message-format=json"],
+        directory / "shaar.build.jsonl", stderr=directory / "shaar.build.stderr")
+    if status:
+        raise ValueError("unified shaar product build failed: " + str(status))
+    shaar_binary = product_executable(unified, "shaar", "crates/shaar-server/src/cli/shaar.rs")
+    with shaar_binary.open("rb") as stream:
+        shaar_digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    products["shaar"] = {"executable": str(shaar_binary), "sha256": shaar_digest, "bytes": shaar_binary.stat().st_size,
+                         "source_path": str(ROOT / "crates/shaar-server/src/cli/shaar.rs"),
+                         "profile_test": False, "features": ["unified"]}
     arguments = ["cargo", "test", "--locked", "-p", "shaar", "--test", "identity"]
     messages, status = capture(arguments + ["--no-run", "--message-format=json"],
                                directory / "identity.build.jsonl", stderr=directory / "identity.build.stderr")
