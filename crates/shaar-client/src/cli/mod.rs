@@ -298,14 +298,17 @@ async fn key_file(place: &Place) -> Result<PathBuf, String> {
 }
 
 /// Runs every subcommand except `connect` and returns the lines to print.
-pub(crate) async fn execute(invocation: Invocation) -> Result<Vec<String>, String> {
+pub(crate) async fn execute(
+    invocation: Invocation,
+    program: &'static str,
+) -> Result<Vec<String>, String> {
     match invocation {
         Invocation::Init {
             server,
             address,
             dir,
             private,
-        } => init(server, address, dir, private).await,
+        } => init(server, address, dir, private, program).await,
         Invocation::Address(place) => {
             let identity = load_unlocked_default(key_file(&place).await?, "Key password: ")
                 .await
@@ -325,6 +328,7 @@ async fn init(
     address: Option<SocketAddr>,
     dir: Option<PathBuf>,
     private: bool,
+    program: &'static str,
 ) -> Result<Vec<String>, String> {
     let base = base_dir(&dir)?;
     let choice = if private {
@@ -352,20 +356,27 @@ async fn init(
         "pinned server: public_key={server} address={}",
         address_text.as_deref().unwrap_or("none")
     ));
+    let server_program: &str = if program == "shaar client" {
+        "shaar server"
+    } else {
+        "shaar-server"
+    };
     lines.push(
         match (provisioned.report.config, private) {
             (FileState::Kept, _) => {
                 "network: unchanged, the existing configuration was kept (the server key and address of this call were not applied)"
+                    .to_owned()
             }
-            (_, true) => "network: direct-only",
-            (_, false) => {
-                "network: public DHT bootstrap hosts and Yggdrasil peers (switch with `shaar-client config network private`)"
-            }
-        }
-        .to_owned(),
+            (_, true) => "network: direct-only".to_owned(),
+            (_, false) => format!(
+                "network: public DHT bootstrap hosts and Yggdrasil peers (switch with `{program} config network private`)"
+            ),
+        },
     );
-    lines.push(format!("on the Server run: shaar-server allow add {own}"));
-    lines.push("then run: shaar-client connect".to_owned());
+    lines.push(format!(
+        "on the Server run: {server_program} allow add {own}"
+    ));
+    lines.push(format!("then run: {program} connect"));
     Ok(lines)
 }
 
@@ -396,9 +407,9 @@ pub(crate) async fn main_as(program: &'static str, args: Vec<String>) -> ExitCod
         }
     };
     if let Invocation::Connect(place) = invocation {
-        return crate::connect_command(place).await;
+        return crate::connect_command(place, program).await;
     }
-    match execute(invocation).await {
+    match execute(invocation, program).await {
         Ok(lines) => {
             for line in lines {
                 println!("{line}");

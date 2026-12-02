@@ -408,9 +408,12 @@ async fn file_paths(place: &Place) -> Result<(PathBuf, PathBuf), String> {
 }
 
 /// Runs every subcommand except `run` and returns the lines to print.
-pub(crate) async fn execute(invocation: Invocation) -> Result<Vec<String>, String> {
+pub(crate) async fn execute(
+    invocation: Invocation,
+    program: &'static str,
+) -> Result<Vec<String>, String> {
     match invocation {
-        Invocation::Init { dir, private } => init(dir, private).await,
+        Invocation::Init { dir, private } => init(dir, private, program).await,
         Invocation::Address(place) => {
             let (key_file, _) = file_paths(&place).await?;
             let identity = load_unlocked_default(key_file, "Key password: ")
@@ -462,11 +465,11 @@ pub(crate) async fn execute(invocation: Invocation) -> Result<Vec<String>, Strin
 }
 
 /// Prints the failure of a streamed command, or succeeds.
-fn finish(result: Result<(), String>) -> ExitCode {
+fn finish(result: Result<(), String>, program: &'static str) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("shaar-server: {error}");
+            eprintln!("{program}: {error}");
             ExitCode::FAILURE
         }
     }
@@ -491,7 +494,11 @@ async fn mainline_of(place: &Place) -> Result<MainlineNetwork, String> {
         })
 }
 
-async fn init(dir: Option<PathBuf>, private: bool) -> Result<Vec<String>, String> {
+pub(super) async fn init(
+    dir: Option<PathBuf>,
+    private: bool,
+    program: &'static str,
+) -> Result<Vec<String>, String> {
     let base = base_dir(&dir)?;
     let choice = if private {
         NetworkChoice::Private
@@ -508,20 +515,18 @@ async fn init(dir: Option<PathBuf>, private: bool) -> Result<Vec<String>, String
     lines.push(format!("ygg_ip={}", key.ygg_ip()));
     lines.push(
         match (provisioned.report.config, private) {
-            (shaar::identity::FileState::Kept, _) => {
-                "network: unchanged, the existing configuration was kept (see `shaar-server config network`)"
-            }
-            (_, true) => "network: direct-only, clients need this machine's address and port",
-            (_, false) => {
-                "network: public DHT bootstrap hosts and Yggdrasil peers (switch with `shaar-server config network private`)"
-            }
-        }
-        .to_owned(),
+            (shaar::identity::FileState::Kept, _) => format!(
+                "network: unchanged, the existing configuration was kept (see `{program} config network`)"
+            ),
+            (_, true) => "network: direct-only, clients need this machine's address and port".to_owned(),
+            (_, false) => format!(
+                "network: public DHT bootstrap hosts and Yggdrasil peers (switch with `{program} config network private`)"
+            ),
+        },
     );
-    lines.push(
-        "next step: shaar-server config set target 127.0.0.1:<port of the service to forward to>"
-            .to_owned(),
-    );
+    lines.push(format!(
+        "next step: {program} config set target 127.0.0.1:<port of the service to forward to>"
+    ));
     lines.push(format!("clients connect with this address: {key}"));
     Ok(lines)
 }
@@ -554,14 +559,16 @@ pub(crate) async fn main_as(program: &'static str, args: Vec<OsString>) -> ExitC
     };
     // The measuring commands print as they go, so a log shows the first line before the end.
     let invocation = match invocation {
-        Invocation::Run { place, target } => return crate::run_command(place, target).await,
+        Invocation::Run { place, target } => {
+            return crate::run_command(place, target, program).await;
+        }
         measuring if diag::is_streaming(&measuring) => {
             let result = diag::run_streaming(measuring, &mut |line| println!("{line}")).await;
-            return finish(result);
+            return finish(result, program);
         }
         other => other,
     };
-    match execute(invocation).await {
+    match execute(invocation, program).await {
         Ok(lines) => {
             for line in lines {
                 println!("{line}");
@@ -569,7 +576,7 @@ pub(crate) async fn main_as(program: &'static str, args: Vec<OsString>) -> ExitC
             ExitCode::SUCCESS
         }
         Err(error) => {
-            eprintln!("shaar-server: {error}");
+            eprintln!("{program}: {error}");
             ExitCode::FAILURE
         }
     }

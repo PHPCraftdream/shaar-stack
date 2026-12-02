@@ -32,6 +32,7 @@ async fn shutdown_releases_listener_port() {
                 let _ = shutdown_rx.await;
                 Ok(())
             },
+            "shaar-client",
         ));
         shutdown_tx.send(()).unwrap();
         timeout(Duration::from_secs(2), coordinator)
@@ -102,6 +103,7 @@ async fn coordinator_reports_worker_failure_after_joining_other_workers() {
             "127.0.0.1:9".parse().unwrap(),
             std::future::pending(),
             workers,
+            "shaar-client",
         )
         .await;
         let error = result.expect_err("worker failure must be returned");
@@ -149,7 +151,11 @@ async fn binary_run_reports_an_occupied_local_listener() {
     .unwrap();
     assert_eq!(parsed.key_file(), std::path::Path::new(&key_path));
     Identity::load(parsed.key_file()).await.unwrap();
-    let result = timeout(Duration::from_secs(10), run_from_config(config_path)).await;
+    let result = timeout(
+        Duration::from_secs(10),
+        run_from_config(config_path, "shaar-client"),
+    )
+    .await;
     std::fs::remove_dir_all(directory).unwrap();
     let error = result
         .expect("busy listener must fail promptly")
@@ -254,6 +260,7 @@ async fn coordinator_forwards_and_reconnects_after_session_loss() {
                 let _ = shutdown_rx.await;
                 Ok(())
             },
+            "shaar-client",
         ));
         let mut first_app = tcp_connect(local).await;
         first_app.write_all(b"first stream").await.unwrap();

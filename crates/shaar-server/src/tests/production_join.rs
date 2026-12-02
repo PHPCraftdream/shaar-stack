@@ -102,6 +102,7 @@ async fn shutdown_joins_the_production_accepted_session_worker() {
                 &mut shutdown,
                 &mut sessions,
                 gate,
+                "shaar-server",
             );
             tokio::pin!(server_loop);
             let session = tokio::select! {

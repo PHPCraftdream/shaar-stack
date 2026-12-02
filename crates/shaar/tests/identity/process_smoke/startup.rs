@@ -2,6 +2,17 @@ use std::process::ExitStatus;
 
 use super::*;
 
+impl Role {
+    fn program(self) -> Result<&'static str, String> {
+        Ok(match (self, self.prefix()?.is_some()) {
+            (Role::Client, true) => "shaar client",
+            (Role::Client, false) => "shaar-client",
+            (Role::Server, true) => "shaar server",
+            (Role::Server, false) => "shaar-server",
+        })
+    }
+}
+
 pub(super) async fn startup_scenario(temp: &Temp, processes: &mut Processes) -> Result<(), String> {
     let udp = tokio::net::UdpSocket::bind("127.0.0.1:0")
         .await
@@ -273,7 +284,10 @@ async fn first_run_scenario(
         "bare server output missing no-target line",
     )?;
     require(
-        stdout.contains("next step: run shaar-server <target:port> or set target: in "),
+        stdout.contains(&format!(
+            "next step: run {} <target:port> or set target: in ",
+            Role::Server.program()?
+        )),
         "bare server output missing next-step line",
     )?;
     ensure_file(&server_ktav)?;
@@ -291,7 +305,10 @@ async fn first_run_scenario(
         "bare client output missing no-server-key line",
     )?;
     require(
-        stdout.contains("next step: run shaar-client <server-public-key> <server-address>"),
+        stdout.contains(&format!(
+            "next step: run {} <server-public-key> <server-address>",
+            Role::Client.program()?
+        )),
         "bare client output missing next-step line",
     )?;
     require(
@@ -313,7 +330,10 @@ async fn first_run_scenario(
         .map_err(|_| "reuse server deadline")??;
     require(!status.success(), "reused shaar-server exited successfully")?;
     require(
-        stdout.contains("next step: run shaar-server <target:port> or set target: in "),
+        stdout.contains(&format!(
+            "next step: run {} <target:port> or set target: in ",
+            Role::Server.program()?
+        )),
         "reused server output missing next-step line",
     )?;
     require(

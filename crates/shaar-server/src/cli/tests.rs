@@ -58,7 +58,18 @@ impl Drop for Fixture {
 }
 
 pub(super) async fn run(parts: &[&str]) -> Result<Vec<String>, String> {
-    execute(parsed(parts)).await
+    run_as("shaar-server", parts).await
+}
+
+pub(super) async fn run_as(program: &'static str, parts: &[&str]) -> Result<Vec<String>, String> {
+    let arguments = std::iter::once(program)
+        .chain(parts.iter().copied())
+        .map(OsString::from)
+        .collect::<Vec<_>>();
+    match parse_named(program, arguments) {
+        Ok(invocation) => execute(invocation, program).await,
+        Err(error) => panic!("{parts:?} must parse, got {error:?}"),
+    }
 }
 
 #[test]
@@ -261,11 +272,10 @@ async fn init_creates_the_files_and_prints_the_address_forms() {
     assert!(lines.iter().any(|line| line.starts_with("peer_id=")));
     assert!(lines.iter().any(|line| line.starts_with("ygg_ip=")));
     assert!(lines.contains(&format!("clients connect with this address: {public_key}")));
-    assert!(
-        lines
-            .iter()
-            .any(|line| line.starts_with("next step: shaar-server config set target"))
-    );
+    assert!(lines.contains(
+        &"next step: shaar-server config set target 127.0.0.1:<port of the service to forward to>"
+            .to_owned()
+    ));
     let config = std::fs::read_to_string(fixture.server_dir().join("server.ktav")).unwrap();
     assert!(config.contains("network: {") && config.contains("dht.libtorrent.org"));
     assert!(fixture.server_dir().join("shaar.key").exists());
@@ -397,10 +407,13 @@ async fn address_key_new_creates_a_key_and_never_overwrites() {
 
 #[tokio::test]
 async fn run_is_not_an_administration_command() {
-    let error = execute(Invocation::Run {
-        place: Place::default(),
-        target: None,
-    })
+    let error = execute(
+        Invocation::Run {
+            place: Place::default(),
+            target: None,
+        },
+        "shaar-server",
+    )
     .await
     .unwrap_err();
     assert_eq!(error, "run is not an administration command");

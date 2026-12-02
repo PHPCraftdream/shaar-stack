@@ -72,6 +72,7 @@ async fn coordinator_forwards_concurrent_streams_over_one_session() {
                 let _ = stop_rx.await;
                 Ok(())
             },
+            "shaar-client",
         ));
         let mut apps = Vec::new();
         let mut expected = Vec::new();
@@ -143,6 +144,7 @@ async fn coordinator_shutdown_joins_active_forwarding() {
                 let _ = stop_rx.await;
                 Ok(())
             },
+            "shaar-client",
         ));
         let application = TcpStream::connect(address).await.unwrap();
         target_rx.await.unwrap();
@@ -194,6 +196,7 @@ async fn coordinator_does_not_forward_with_wrong_pinned_key() {
                 let _ = stop_rx.await;
                 Ok(())
             },
+            "shaar-client",
         ));
         let mut application = TcpStream::connect(address).await.unwrap();
         application
@@ -248,7 +251,7 @@ async fn coordinator_does_not_forward_with_wrong_pinned_key() {
         let coordinator = coordinate_until(listener, client, key(&server_id), server_address, async {
             let _ = stop_rx.await;
             Ok(())
-        });
+        }, "shaar-client");
         let (_, _, _, result) = tokio::join!(serve, target_response, application, coordinator);
         result.unwrap();
     })
