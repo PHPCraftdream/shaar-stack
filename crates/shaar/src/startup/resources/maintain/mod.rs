@@ -2,6 +2,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+#[cfg(test)]
 use std::time::Duration;
 
 use iroh::{EndpointAddr, TransportAddr, Watcher};
@@ -16,19 +17,16 @@ use crate::native_discovery::runtime::owner::{
     vote_changed,
 };
 use crate::native_discovery::runtime::publisher::PublicationStatus;
-use crate::network::observe::{emit, server_publication, server_publication_cut};
+use crate::network::observe::{emit, server_publication, server_publication_queued};
 
 use super::MAX_SNAPSHOT_ADDRESSES;
 
+mod publication;
+#[cfg(test)]
+use publication::RETRIES;
+use publication::{Publication, SnapshotAction};
+
 pub(super) const COMMANDS: usize = 8;
-/// Pauses after a failed publication. A failing live put holds most of the DHT budget for its whole
-/// run, so the pauses grow to a minute: the lookups of the same node need that budget too.
-const RETRIES: [Duration; 4] = [
-    Duration::from_secs(2),
-    Duration::from_secs(10),
-    Duration::from_secs(30),
-    Duration::from_secs(60),
-];
 
 type ResolveReply = oneshot::Sender<Result<ResolvedAddresses, RuntimeError>>;
 type ResolveFuture<'a> = Pin<
@@ -283,14 +281,12 @@ async fn maintain(
     // stays in the spawning frame for the joined close.
     let mut owner_lease: Option<&mut RuntimeOwner> = Some(owner);
     let mut base = snapshot(watcher.get());
-    let mut latest = Some(compose_published(&base, current_vote(&votes), publish_mode));
-    let mut current: Option<Vec<TransportAddr>> = None;
+    let mut publication =
+        Publication::new(compose_published(&base, current_vote(&votes), publish_mode));
     let mut publish: Option<PublishFuture> = None;
     let mut publish_admission: Option<oneshot::Receiver<()>> = None;
     let mut status_query: Option<StatusFuture> = None;
     let mut status_reply: Option<oneshot::Sender<Option<PublicationStatus>>> = None;
-    let mut retry_at: Option<tokio::time::Instant> = None;
-    let mut retry_step = 0usize;
     // Resolver future slot: occupied only while the lease above is moved out.
     let mut resolve: Option<ResolveFuture<'_>> = None;
     let mut resolve_cancel: Option<oneshot::Sender<()>> = None;
@@ -306,10 +302,10 @@ async fn maintain(
 
     loop {
         if publish.is_none()
-            && retry_at.is_none()
-            && let Some(next) = latest.take()
+            && !publication.active()
+            && publication.retry_at().is_none()
+            && let Some(next) = publication.begin()
         {
-            current = Some(next.clone());
             #[cfg(test)]
             {
                 active_reply = waiting_reply.take();
@@ -323,7 +319,7 @@ async fn maintain(
                     .replace_with_admission(next, admitted)
                     .await
             }));
-            if status_reply.is_some() {
+            if status_reply.is_some() && status_query.is_none() {
                 status_query = status_future(query_publisher, publish_admission.take());
             }
         }
@@ -344,7 +340,11 @@ async fn maintain(
                     Event::VoteIgnored
                 } else {
                     let next = compose_published(&base, current_vote(&votes), publish_mode);
-                    if current.as_ref() == Some(&next) || latest.as_ref() == Some(&next) {
+                    // A list equal to the one in flight still counts when another waits: it
+                    // returns the desired state to the flight and drops the waiting list.
+                    let already = publication.latest() == Some(&next)
+                        || (publication.latest().is_none() && publication.current() == Some(&next));
+                    if already {
                         Event::VoteIgnored
                     } else {
                         Event::Snapshot(next)
@@ -355,7 +355,7 @@ async fn maintain(
             _ = async { resolve_reply.as_mut().expect("guarded resolve reply").closed().await }, if resolve_reply.is_some() => Event::ResolveCanceled,
             result = status_query_result(&mut status_query), if status_query.is_some() => Event::StatusQueried(result),
             command = commands.recv() => Event::Command(command),
-            _ = retry(retry_at) => Event::Retry,
+            _ = retry(publication.retry_at()) => Event::Retry,
             _ = resolve_result(&mut resolve, &mut resolve_output), if resolve.is_some() => {
                 Event::Resolved
             }
@@ -396,13 +396,10 @@ async fn maintain(
             #[cfg(test)]
             Event::Command(Some(MaintenanceCommand::Submit(address, reply))) => {
                 base = snapshot(address);
-                latest = Some(compose_published(&base, current_vote(&votes), publish_mode));
+                publication.submit(compose_published(&base, current_vote(&votes), publish_mode));
                 publish = None;
                 publish_admission = None;
                 status_query = None;
-                current = None;
-                retry_at = None;
-                retry_step = 0;
                 if let Some(old) = waiting_reply.replace(reply) {
                     let _ = old.send(Err(RuntimeError::Closed));
                 }
@@ -431,29 +428,29 @@ async fn maintain(
             }
             Event::Command(None) => break,
             Event::Snapshot(next) => {
-                // A put in flight is cut by this snapshot (leaf PUT-CUT): say whether the list changed.
-                if publish.is_some() {
-                    emit(server_publication_cut(current.as_ref() != Some(&next)));
-                }
-                latest = Some(next);
-                publish = None;
-                publish_admission = None;
-                status_query = None;
-                current = None;
-                retry_at = None;
-                retry_step = 0;
-                #[cfg(test)]
-                {
-                    if let Some(reply) = waiting_reply.take() {
-                        let _ = reply.send(Err(RuntimeError::Closed));
-                    }
-                    if let Some(reply) = active_reply.take() {
-                        let _ = reply.send(Err(RuntimeError::Closed));
+                // A publication in flight keeps running and the newest list waits behind it (leaf
+                // PUT-CUT-2); with no flight the new list replaces the old one as before.
+                match publication.snapshot(next) {
+                    SnapshotAction::Ignored => {}
+                    SnapshotAction::Queued { changed } => emit(server_publication_queued(changed)),
+                    SnapshotAction::Replace => {
+                        publish = None;
+                        publish_admission = None;
+                        status_query = None;
+                        #[cfg(test)]
+                        {
+                            if let Some(reply) = waiting_reply.take() {
+                                let _ = reply.send(Err(RuntimeError::Closed));
+                            }
+                            if let Some(reply) = active_reply.take() {
+                                let _ = reply.send(Err(RuntimeError::Closed));
+                            }
+                        }
                     }
                 }
             }
             Event::VoteIgnored => {}
-            Event::Retry => retry_at = None,
+            Event::Retry => publication.retry_elapsed(),
             Event::Published(result) => {
                 publish = None;
                 publish_admission = None;
@@ -461,11 +458,10 @@ async fn maintain(
                     Ok(()) => "ok".to_owned(),
                     Err(error) => format!("failed:{}", error.trace_token()),
                 };
-                emit(server_publication(&outcome, retry_step));
+                emit(server_publication(&outcome, publication.retry_step()));
                 match result {
                     Ok(()) => {
-                        current = None;
-                        retry_step = 0;
+                        publication.succeeded();
                         #[cfg(test)]
                         if let Some(reply) = active_reply.take() {
                             let _ = reply.send(Ok(()));
@@ -476,10 +472,8 @@ async fn maintain(
                         if let Some(reply) = active_reply.take() {
                             let _ = reply.send(Err(_error.clone()));
                         }
-                        latest = current.take();
-                        let delay = RETRIES[retry_step.min(RETRIES.len() - 1)];
-                        retry_at = Some(tokio::time::Instant::now() + delay);
-                        retry_step = retry_step.saturating_add(1);
+                        let now = tokio::time::Instant::now();
+                        publication.failed(now);
                     }
                 }
             }
@@ -529,8 +523,8 @@ async fn maintain(
 
         #[cfg(test)]
         if publish.is_none()
-            && latest.is_none()
-            && retry_at.is_none()
+            && publication.latest().is_none()
+            && publication.retry_at().is_none()
             && let Some(reply) = waiting_reply.take()
         {
             let _ = reply.send(Ok(()));
@@ -670,29 +664,4 @@ fn snapshot(address: EndpointAddr) -> Vec<TransportAddr> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn terminal_join_failure_is_cached_and_never_repolled() {
-        let mut maintenance = Maintenance::spawn_failing_for_tests();
-        maintenance.signal_stop();
-        assert!(maintenance.wait_watcher_stopped().await);
-        assert!(matches!(
-            maintenance.join_task().await,
-            Some(MaintenanceJoin::Failed(MaintenanceJoinFailure::Panicked))
-        ));
-        // A second observation replays the cached failure; re-polling the
-        // consumed handle would panic and fail this test.
-        assert!(matches!(
-            maintenance.join_task().await,
-            Some(MaintenanceJoin::Failed(MaintenanceJoinFailure::Panicked))
-        ));
-    }
-
-    #[test]
-    fn publication_retry_pauses_grow_and_end_at_a_minute() {
-        assert!(RETRIES.windows(2).all(|pair| pair[0] < pair[1]));
-        assert_eq!(RETRIES[RETRIES.len() - 1], Duration::from_secs(60));
-    }
-}
+mod tests;
