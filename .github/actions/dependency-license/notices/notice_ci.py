@@ -21,6 +21,7 @@ import notice_corpus as corpus  # noqa: E402
 LEGACY = "legacy-pair"
 UNIFIED = "unified"
 GRAPHS = frozenset({LEGACY, UNIFIED})
+SCHEMA = 2
 MAX_REPORTED = 20
 
 
@@ -48,14 +49,23 @@ def validate_records(products):
         if record["name"] in seen:
             raise NoticeError("duplicate product record name: %s" % record["name"])
         seen.add(record["name"])
+    missing = sorted(GRAPHS - {record["graph"] for record in products})
+    if missing:
+        raise NoticeError("every graph needs at least one product record, missing=%s" % missing)
     return products
+
+
+def validate_policy(policy):
+    """Require schema 2 and valid records; one validator for the helper and the generator."""
+    if not isinstance(policy, dict) or policy.get("schema") != SCHEMA:
+        raise NoticeError("the release policy must be an object of schema %d" % SCHEMA)
+    return validate_records(policy.get("products"))
 
 
 def load_records(root):
     """Read the release policy of a repository root and return its validated records."""
-    policy = json.loads(corpus.read_bounded(Path(root), corpus.BASE + "/release/policy.json",
-                                            corpus.MAX_JSON))
-    return validate_records(policy["products"])
+    return validate_policy(json.loads(corpus.read_bounded(
+        Path(root), corpus.BASE + "/release/policy.json", corpus.MAX_JSON)))
 
 
 def graph_plan(records, graph_name, host):
@@ -95,6 +105,11 @@ def plan(records, host):
     return {name: graph_plan(records, name, host) for name in sorted(GRAPHS)}
 
 
+def order(key):
+    """Sort key of an identity; a path package has no source, which must not meet a string."""
+    return (key[0], key[1], key[2] or "")
+
+
 def compare_graphs(legacy, unified):
     """Fail unless both graphs hold exactly the same third-party identities.
 
@@ -106,21 +121,23 @@ def compare_graphs(legacy, unified):
         return
     unified_pairs = {(k[0], k[1]) for k in unified}
     legacy_pairs = {(k[0], k[1]) for k in legacy}
-    for key in sorted(legacy - unified):
+    only_legacy = sorted(legacy - unified, key=order)
+    only_unified = sorted(unified - legacy, key=order)
+    for key in only_legacy:
         if key[:2] in unified_pairs:
             other = next(k[2] for k in unified if k[:2] == key[:2])
             raise NoticeError("identity %s %s is linked from %s in the legacy-pair graph but from another "
                               "source (%s) in the unified graph" % (key[0], key[1], key[2], other))
-    for key in sorted(unified - legacy):
+    for key in only_unified:
         if key[:2] in legacy_pairs:
             other = next(k[2] for k in legacy if k[:2] == key[:2])
             raise NoticeError("identity %s %s is linked from %s in the unified graph but from another "
                               "source (%s) in the legacy-pair graph" % (key[0], key[1], key[2], other))
-    missing = [k for k in sorted(legacy - unified) if k[:2] not in unified_pairs]
+    missing = [k for k in only_legacy if k[:2] not in unified_pairs]
     if missing:
         raise NoticeError("the unified graph misses identities the legacy pair links: %s"
                           % [(k[0], k[1]) for k in missing[:MAX_REPORTED]])
-    extra = [k for k in sorted(unified - legacy) if k[:2] not in legacy_pairs]
+    extra = [k for k in only_unified if k[:2] not in legacy_pairs]
     raise NoticeError("the unified graph links identities the legacy pair does not: %s"
                       % [(k[0], k[1]) for k in extra[:MAX_REPORTED]])
 
@@ -173,7 +190,7 @@ def main(argv=None):
             print(json.dumps(plan(load_records(args.root), args.host), indent=1))
             return 0
         return run_check(args)
-    except (NoticeError, corpus.CorpusError, OSError, ValueError) as error:
+    except (NoticeError, corpus.CorpusError, OSError, KeyError, ValueError) as error:
         print("notice_ci: FAIL: %s" % error, file=sys.stderr)
         return 1
 

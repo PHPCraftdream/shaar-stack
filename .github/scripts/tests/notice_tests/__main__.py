@@ -1,7 +1,8 @@
 """Isolated discovery: load BOTH notice test modules and run them in one unittest pass.
 
-Run as `python -I -X utf8 .github/scripts/tests/notice_tests` by the license action;
-no other discovery collects this directory.
+Run as `python -I -X utf8 .github/scripts/tests/notice_tests` by the license action. The broad
+`unittest discover -s .github/scripts/tests` of the workflows collects the same modules too, so an
+ordinary run executes them twice; they need no cargo and take about a second.
 """
 
 import importlib.util

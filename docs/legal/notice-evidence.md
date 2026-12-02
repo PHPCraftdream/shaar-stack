@@ -484,9 +484,12 @@ corpus record or with a different lock checksum, a reviewed gap list that differ
 the corpus (unreviewed or stale), a changed text or inventory byte, a differing committed
 manifest, a Cargo tree outside the cfg superset or without the products, and no verified
 target. Regenerate the record after a corpus or graph change with
-`notices.py generate --manifest-only --out <dir> --tree <target>=<cargo tree file>` for
-both targets, using the CI metadata and the `third-party-notices-<OS>` tree artifacts, and
-copy the manifests into `release/`.
+`notices.py generate --manifest-only --out <dir> --tree <target>=<graph>=<cargo tree file>
+--graph-metadata <target>=<graph>=<cargo metadata file>` for both graphs (`legacy-pair`,
+`unified`) of both targets, using the CI metadata, the `cargo-tree-<target>-<graph>.txt` files
+of the `third-party-notices-<OS>` artifacts and the feature-aware metadata that
+`notice_ci.py plan --host <target>` derives (it stays outside the artifacts), or copy the two
+generated `manifest-<target>.json` of one candidate run into `release/`.
 
 Status: written and CI-executed. Run `43243902226` (first design) executed the new test
 module (39 tests, all passing) and its check step failed on both runners only on the

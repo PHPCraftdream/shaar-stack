@@ -43,7 +43,7 @@ def read_input(path, cap=MAX_INPUT):
 
 def load_policy(root):
     policy = json.loads(corpus.read_bounded(root, RELEASE + "/policy.json", corpus.MAX_JSON))
-    policy["products"] = notice_ci.validate_records(policy["products"])
+    policy["products"] = notice_ci.validate_policy(policy)
     gaps = {}
     for item in policy["gaps"]:
         key = (item["name"], item["version"])
@@ -113,13 +113,20 @@ def tree_linked(ctx, target, tree_text, metadata, records, graph_name, cfgs):
                           % (target, graph_name, missing))
     if graph_name == notice_ci.LEGACY:
         # The cfg evaluation does not model features, so it bounds the legacy graph only; the
-        # unified graph reaches shaar-client through the feature `unified`.
-        evaluated = set().union(*graph.closure(metadata, packages, target, cfgs).values())
+        # unified graph reaches shaar-client through the feature `unified`. It runs over the
+        # shared, unfiltered metadata, so a platform filter cannot narrow the guard.
+        evaluated = set().union(*graph.closure(ctx["metadata"], packages, target, cfgs).values())
         extra = linked - evaluated
         if extra:
             raise NoticeError("cargo tree links packages the cfg evaluation excluded for %s: %s" % (
                 target, sorted((k[0], k[1]) for k in extra)[:20]))
     return linked, "cargo-tree"
+
+
+def third_party(metadata, tree_text, first_party):
+    """Third-party identities of one tree: only a path package of a first-party name is left out."""
+    return {key for key in graph.tree_keys(metadata, graph.tree_identities(tree_text))
+            if not (key[2] is None and key[:2] in first_party)}
 
 
 def compare_host_graphs(ctx, target, legacy_tree, legacy_meta, unified_tree, unified_meta, cfgs):
@@ -133,11 +140,8 @@ def compare_host_graphs(ctx, target, legacy_tree, legacy_meta, unified_tree, uni
                 [record for record in products if record["graph"] == notice_ci.UNIFIED],
                 notice_ci.UNIFIED, cfgs)
     first_party = {tuple(x.split(" ")) for x in ctx["policy"]["first_party"]}
-    legacy = {key for key in graph.tree_keys(legacy_meta, graph.tree_identities(legacy_tree))
-              if key[:2] not in first_party}
-    unified = {key for key in graph.tree_keys(unified_meta, graph.tree_identities(unified_tree))
-               if key[:2] not in first_party}
-    notice_ci.compare_graphs(legacy, unified)
+    notice_ci.compare_graphs(third_party(legacy_meta, legacy_tree, first_party),
+                             third_party(unified_meta, unified_tree, first_party))
 
 
 def build_target(ctx, target, legacy_tree=None, legacy_meta=None):
@@ -228,7 +232,7 @@ def main(argv=None):
         for key in trees:
             if key[1] not in notice_ci.GRAPHS:
                 raise NoticeError("--tree names a graph outside the product records: %s" % key[1])
-        if trees and set(metas) != set(trees):
+        if set(metas) != set(trees):
             raise NoticeError("every (host, graph) tree needs the feature-aware metadata of its "
                               "graph: trees=%s metadata=%s" % (sorted(trees), sorted(metas)))
         for host in sorted(hosts):

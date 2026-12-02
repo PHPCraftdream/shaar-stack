@@ -64,6 +64,18 @@ class RecordTests(unittest.TestCase):
                 err = call(notice_ci.validate_records, products)
                 self.assertIn("record", err)
 
+    def test_every_graph_needs_a_record(self):
+        for products in (RECORDS[:2], RECORDS[2:]):
+            with self.subTest(len(products)):
+                self.assertIn("missing=", call(notice_ci.validate_records, products))
+
+    def test_policy_needs_schema_two_and_its_records(self):
+        self.assertEqual(notice_ci.validate_policy({"schema": 2, "products": RECORDS}), RECORDS)
+        for policy in ({"schema": 1, "products": RECORDS}, {"products": RECORDS}, [RECORDS]):
+            with self.subTest(str(policy)[:30]):
+                self.assertIn("schema", call(notice_ci.validate_policy, policy))
+        self.assertIn("record", call(notice_ci.validate_policy, {"schema": 2}))
+
 
 class CompareTests(unittest.TestCase):
     """The two graphs must hold the same third-party identities, reported difference by difference."""
@@ -93,6 +105,36 @@ class CompareTests(unittest.TestCase):
         self.assertIn("another source", err)
         self.assertIn(GIT, err)
 
+    def test_a_path_and_a_registry_identity_of_one_name_are_ordered_and_reported(self):
+        # Sorting raw triples would compare None with a string and raise a TypeError.
+        both = {("zeta", "1.0.0", None), ("zeta", "1.0.0", SRC)}
+        err = call(notice_ci.compare_graphs, self.LEGACY, self.LEGACY | both)
+        self.assertIn("links identities", err)
+        self.assertIn("('zeta', '1.0.0')", err)
+
+
+class ThirdPartyTests(unittest.TestCase):
+    """Only a path package of a first-party name leaves the comparison, whatever its source says."""
+
+    FIRST_PARTY = {("shaar-client", "0.1.0"), ("shaar-server", "0.1.0")}
+
+    def metadata(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            metadata = sibling("test_notices").Env(tmp).metadata()
+        client = {"id": SRC + "#shaar-client@0.1.0", "name": "shaar-client", "version": "0.1.0", "source": SRC}
+        metadata["packages"].append(client)
+        metadata["resolve"]["nodes"].append({"id": client["id"], "deps": []})
+        return metadata
+
+    def test_a_first_party_path_package_is_left_out(self):
+        tree = "shaar-server v0.1.0 (/w/s)\nshaar-client v0.1.0 (/w/c)\nalpha v1.0.0\n"
+        found = notices.third_party(self.metadata(), tree, self.FIRST_PARTY)
+        self.assertEqual({key[0] for key in found}, {"alpha"})
+
+    def test_a_registry_package_with_a_first_party_name_stays(self):
+        found = notices.third_party(self.metadata(), "shaar-client v0.1.0\nalpha v1.0.0\n", self.FIRST_PARTY)
+        self.assertEqual({key[:2] for key in found}, {("shaar-client", "0.1.0"), ("alpha", "1.0.0")})
+
 
 class PlanTests(unittest.TestCase):
     """The cargo commands come from the records, not from hard-coded action arguments."""
@@ -106,11 +148,10 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(plan["unified"]["tree"],
                          ["cargo", "tree", "--locked", "-p", "shaar-server", "--features", "unified",
                           "-e", "normal", "--target", LINUX, "--prefix", "none", "--format", "{p}"])
-        self.assertIn("--filter-platform", plan["legacy-pair"]["metadata"])
         # cargo metadata has no package selector; the graph is proven through features.
-        self.assertNotIn("-p", plan["legacy-pair"]["metadata"])
-        self.assertEqual(plan["unified"]["metadata"][-2:], ["--features", "shaar-server/unified"])
-        self.assertNotIn("--no-default-features", plan["unified"]["metadata"])
+        base = ["cargo", "metadata", "--locked", "--format-version", "1", "--filter-platform", LINUX]
+        self.assertEqual(plan["legacy-pair"]["metadata"], base)
+        self.assertEqual(plan["unified"]["metadata"], base + ["--features", "shaar-server/unified"])
         self.assertNotIn("shaar-server/unified", plan["unified"]["tree"])
         # The derivation follows a record change instead of a fixed argument list.
         renamed = [dict(RECORDS[0], name="c2", package="client-two"),
@@ -164,12 +205,12 @@ class ContractTests(unittest.TestCase):
         argv = ["generate", "--root", self.env.root, "--metadata", self.env.tmp / "metadata.json",
                 "--lock", self.env.tmp / "Cargo.lock", "--out", self.env.tmp / "records",
                 "--manifest-only", *self.tree_flags()]
-        code, _, err = self.run(*argv)
+        code, _, err = self.run_notices(*argv)
         assert code == 0, err
         for path in (self.env.tmp / "records").glob("manifest-*.json"):
             (self.env.base / "release" / path.name).write_bytes(path.read_bytes())
 
-    def run(self, *args):
+    def run_notices(self, *args):
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err):
             code = notices.main([str(a) for a in args])
@@ -177,7 +218,7 @@ class ContractTests(unittest.TestCase):
 
     def test_matching_pair_passes_and_lists_all_three_products(self):
         self.record()
-        code, out, err = self.run(*self.args())
+        code, out, err = self.run_notices(*self.args())
         self.assertEqual((code, err), (0, ""))
         manifest = json.loads((self.env.tmp / "checked" / ("manifest-%s.json" % LINUX)).read_text("utf-8"))
         self.assertEqual(manifest["products"], ["shaar-client", "shaar-server", "shaar"])
@@ -186,14 +227,14 @@ class ContractTests(unittest.TestCase):
 
     def test_missing_graph_is_rejected_without_a_cfg_fallback(self):
         self.pairs = self.pairs[:1]
-        code, _, err = self.run(*self.args())
+        code, _, err = self.run_notices(*self.args())
         self.assertEqual(code, 1)
         self.assertIn("incomplete graph set", err)
         self.assertIn("does not fall back", err)
 
     def test_duplicated_pair_is_rejected(self):
         self.pairs = self.pairs + [self.pairs[1]]
-        code, _, err = self.run(*self.args())
+        code, _, err = self.run_notices(*self.args())
         self.assertEqual(code, 1)
         self.assertIn("duplicated", err)
 
@@ -201,7 +242,7 @@ class ContractTests(unittest.TestCase):
         # The metadata of the unified tree is supplied for another host: the pairs differ.
         args = self.args()
         args[-1] = "aarch64-apple-darwin=unified=%s" % self.meta
-        code, _, err = self.run(*args)
+        code, _, err = self.run_notices(*args)
         self.assertEqual(code, 1)
         self.assertIn("feature-aware metadata", err)
 
@@ -211,22 +252,43 @@ class ContractTests(unittest.TestCase):
         no_root = self.legacy_text().replace("shaar-server v0.1.0 (/w/s)\n", "")
         self.pairs = [(LINUX, "legacy-pair", self.tree),
                       (LINUX, "unified", self.file("no-root.txt", self.env, no_root))]
-        code, _, err = self.run(*self.args())
+        code, _, err = self.run_notices(*self.args())
         self.assertEqual(code, 1)
         self.assertIn("does not contain every product root", err)
 
     def test_tree_without_its_graph_metadata_is_rejected(self):
         args = [item for item in self.args()
                 if "--graph-metadata" not in str(item) and str(self.meta) not in str(item)]
-        code, _, err = self.run(*args)
+        code, _, err = self.run_notices(*args)
         self.assertEqual(code, 1)
         self.assertIn("feature-aware metadata", err)
 
     def test_unknown_graph_name_is_rejected(self):
         self.pairs = [(LINUX, "pair", self.tree), (LINUX, "unified", self.unified)]
-        code, _, err = self.run(*self.args())
+        code, _, err = self.run_notices(*self.args())
         self.assertEqual(code, 1)
         self.assertIn("outside the product records", err)
+
+    def test_an_identity_only_in_the_unified_tree_is_rejected_by_the_check(self):
+        extra = self.file("extra.txt", self.env, self.legacy_text() + "beta v1.0.0\n")
+        self.pairs = [(LINUX, "legacy-pair", self.tree), (LINUX, "unified", extra)]
+        code, _, err = self.run_notices(*self.args())
+        self.assertEqual(code, 1)
+        self.assertIn("links identities", err)
+        self.assertIn("('beta', '1.0.0')", err)
+
+    def test_a_duplicated_metadata_input_is_rejected_on_its_own(self):
+        code, _, err = self.run_notices(*self.args("--graph-metadata", "%s=unified=%s" % (LINUX, self.meta)))
+        self.assertEqual(code, 1)
+        self.assertIn("duplicated --graph-metadata", err)
+
+    def test_metadata_without_its_tree_is_rejected_instead_of_ignored(self):
+        argv = ["generate", "--root", self.env.root, "--metadata", self.env.tmp / "metadata.json",
+                "--lock", self.env.tmp / "Cargo.lock", "--out", self.env.tmp / "orphan",
+                "--manifest-only", "--graph-metadata", "%s=unified=%s" % (LINUX, self.meta)]
+        code, _, err = self.run_notices(*argv)
+        self.assertEqual(code, 1)
+        self.assertIn("feature-aware metadata", err)
 
 
 class WiringTests(unittest.TestCase):
