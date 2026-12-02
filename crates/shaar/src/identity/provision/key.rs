@@ -136,7 +136,7 @@ pub async fn encrypt_key(
         };
         let bytes = seal::seal(&seed, &password, cost).map_err(|e| key_error(&e))?;
         claim
-            .commit(&path, &bytes, |read| {
+            .commit(&bytes, |read| {
                 seal::open(read, &password).is_ok_and(|opened| *opened == *seed)
             })
             .map_err(|e| replace_error(&e))
@@ -164,7 +164,7 @@ pub async fn decrypt_key(key_file: &Path, password: &str) -> Result<Vec<String>,
         };
         let seed = seal::open(&bytes, &password).map_err(|e| key_error(&e))?;
         claim
-            .commit(&path, &seed[..], |read| read == &seed[..])
+            .commit(&seed[..], |read| read == &seed[..])
             .map_err(|e| replace_error(&e))
     })
     .await
@@ -201,7 +201,7 @@ pub async fn change_key_password(
         let seed = seal::open(&bytes, &old).map_err(|e| key_error(&e))?;
         let sealed = seal::seal(&seed, &new, cost).map_err(|e| key_error(&e))?;
         claim
-            .commit(&path, &sealed, |read| {
+            .commit(&sealed, |read| {
                 seal::open(read, &new).is_ok_and(|opened| *opened == *seed)
             })
             .map_err(|e| replace_error(&e))
@@ -536,6 +536,36 @@ mod tests {
         assert!(wrong.contains("wrong password"), "{wrong}");
         assert!(!dir.join("sealed.new").exists());
         assert!(!dir.join("key.new").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_key_commands_change_the_target_of_a_symlinked_key_file() {
+        let (here, there) = (Fixture::new(), Fixture::new());
+        let (target, identity) = key_in(&there).await;
+        let link = here.join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        encrypt_key(&link, "pw", FAST).await.unwrap();
+        let on_disk = std::fs::read(&target).unwrap();
+        assert_eq!(
+            on_disk.len(),
+            94,
+            "the target is encrypted, no plain copy is left"
+        );
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        change_key_password(&link, "pw", "next", FAST)
+            .await
+            .unwrap();
+        decrypt_key(&link, "next").await.unwrap();
+        assert_eq!(std::fs::metadata(&target).unwrap().len(), 32);
+        let loaded = Identity::load(&link).await.unwrap();
+        assert_eq!(loaded.public_key_bytes(), identity.public_key_bytes());
+        assert!(!here.join("link.new").exists() && !there.join("key.new").exists());
     }
 
     #[tokio::test]

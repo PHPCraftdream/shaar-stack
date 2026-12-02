@@ -567,3 +567,54 @@ fn a_replacement_goes_through_a_new_file_and_a_failed_check_keeps_the_old_one() 
         "stale"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn a_replacement_through_a_symlink_changes_the_target_and_keeps_the_link() {
+    let (here, there) = (FixtureDir::new(), FixtureDir::new());
+    let target = there.0.join("real");
+    create_new_blocking(&target, &[1_u8; 32]).unwrap();
+    let link = here.0.join("key");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    replace_blocking(&link, &[2_u8; 32], |read| read == [2_u8; 32]).unwrap();
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "the link stays a link"
+    );
+    assert_eq!(std::fs::read(&target).unwrap(), [2_u8; 32], "the target");
+    assert!(
+        !here.0.join("key.new").exists(),
+        "no staged file by the link"
+    );
+    assert!(!there.0.join("real.new").exists());
+    let refused = replace_blocking(&link, &[3_u8; 32], |_| false).unwrap_err();
+    assert!(
+        matches!(refused, IdentityError::InvalidFormat),
+        "{refused:?}"
+    );
+    assert_eq!(std::fs::read(&target).unwrap(), [2_u8; 32]);
+    assert!(!there.0.join("real.new").exists(), "the staged file goes");
+    assert!(!here.0.join("key.new").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_dangling_symlink_is_refused_and_leaves_no_staged_file() {
+    let dir = FixtureDir::new();
+    let link = dir.0.join("key");
+    std::os::unix::fs::symlink(dir.0.join("gone"), &link).unwrap();
+    let error = replace_blocking(&link, &[2_u8; 32], |_| true).unwrap_err();
+    assert!(matches!(error, IdentityError::Io(_)), "{error:?}");
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(!dir.0.join("key.new").exists());
+    assert!(!dir.0.join("gone").exists());
+    assert!(!dir.0.join("gone.new").exists());
+}
