@@ -15,6 +15,8 @@ use super::super::MapError;
 pub(super) const MAX_RESPONSE: usize = 128 * 1024;
 /// The most bytes before the end of the answer's head.
 const MAX_HEAD: usize = 16 * 1024;
+/// The separator between the head and the body.
+const HEAD_END: &[u8] = b"\r\n\r\n";
 
 pub(super) struct Response {
     pub status: u16,
@@ -81,13 +83,17 @@ async fn read_response(stream: &mut TcpStream) -> Result<Response, MapError> {
 /// The answer in `buffer` when it is complete. At the end of the stream (`eof`) a body without a
 /// length is complete too. `Ok(None)` means more bytes are needed.
 fn parse(buffer: &[u8], eof: bool) -> Result<Option<Response>, MapError> {
-    let Some(head_end) = find(buffer, b"\r\n\r\n") else {
-        return if buffer.len() > MAX_HEAD {
+    let Some(head_end) = find(buffer, HEAD_END) else {
+        // A head of `MAX_HEAD` bytes may still be waiting for the rest of its separator.
+        return if buffer.len() >= MAX_HEAD + HEAD_END.len() {
             Err(MapError::Unsupported)
         } else {
             Ok(None)
         };
     };
+    if head_end > MAX_HEAD {
+        return Err(MapError::Unsupported);
+    }
     let head = std::str::from_utf8(&buffer[..head_end]).map_err(|_| MapError::Unsupported)?;
     let mut lines = head.split("\r\n");
     let status = lines
@@ -111,7 +117,7 @@ fn parse(buffer: &[u8], eof: bool) -> Result<Option<Response>, MapError> {
     }
     let body = &buffer[head_end + 4..];
     let complete = if chunked {
-        dechunk(body)
+        dechunk(body)?
     } else if let Some(length) = length {
         if length > MAX_RESPONSE {
             return Err(MapError::Unsupported);
@@ -131,21 +137,46 @@ fn parse(buffer: &[u8], eof: bool) -> Result<Option<Response>, MapError> {
 }
 
 /// The body of a chunked answer once its last chunk has arrived; trailers are ignored.
-fn dechunk(mut rest: &[u8]) -> Option<Vec<u8>> {
+fn dechunk(mut rest: &[u8]) -> Result<Option<Vec<u8>>, MapError> {
     let mut body = Vec::new();
     loop {
-        let line_end = find(rest, b"\r\n")?;
-        let size_text = std::str::from_utf8(&rest[..line_end]).ok()?;
-        let size = usize::from_str_radix(size_text.split(';').next()?.trim(), 16).ok()?;
+        let Some(line_end) = find(rest, b"\r\n") else {
+            return Ok(None);
+        };
+        let Some(size_text) = std::str::from_utf8(&rest[..line_end]).ok() else {
+            return Ok(None);
+        };
+        let Some(size) = size_text
+            .split(';')
+            .next()
+            .and_then(|text| usize::from_str_radix(text.trim(), 16).ok())
+        else {
+            return Ok(None);
+        };
         rest = &rest[line_end + 2..];
         if size == 0 {
-            return Some(body);
+            loop {
+                let Some(trailer_end) = find(rest, b"\r\n") else {
+                    return Ok(None);
+                };
+                if trailer_end == 0 {
+                    return Ok(Some(body));
+                }
+                rest = &rest[trailer_end + 2..];
+            }
         }
         if size > MAX_RESPONSE || body.len() + size > MAX_RESPONSE {
-            return None;
+            return Ok(None);
         }
-        let chunk = rest.get(..size)?;
-        rest.get(size..size + 2)?;
+        let Some(chunk) = rest.get(..size) else {
+            return Ok(None);
+        };
+        let Some(separator) = rest.get(size..size + 2) else {
+            return Ok(None);
+        };
+        if separator != b"\r\n" {
+            return Err(MapError::Unsupported);
+        }
         body.extend_from_slice(chunk);
         rest = &rest[size + 2..];
     }
@@ -191,6 +222,62 @@ mod tests {
     }
 
     #[test]
+    fn a_chunked_body_requires_a_valid_chunk_separator() {
+        let answer = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\naXX0\r\n\r\n";
+        assert!(matches!(parse(answer, false), Err(MapError::Unsupported)));
+    }
+
+    #[test]
+    fn a_zero_chunk_waits_for_the_empty_trailer_line() {
+        let prefix = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let incomplete = [prefix.as_slice(), b"0\r\n"].concat();
+        assert!(parse(&incomplete, false).unwrap().is_none());
+        assert!(matches!(parse(&incomplete, true), Err(MapError::Io)));
+
+        let empty_trailers = [prefix.as_slice(), b"0\r\n\r\n"].concat();
+        assert_eq!(complete(&empty_trailers).body, "");
+        let one_trailer = [prefix.as_slice(), b"0\r\nTrailer: value\r\n\r\n"].concat();
+        assert_eq!(complete(&one_trailer).body, "");
+    }
+
+    #[test]
+    fn a_head_over_the_cap_is_refused_whole_or_after_accumulation() {
+        let answer = format!(
+            "HTTP/1.1 200 OK\r\nX-Pad: {}\r\nContent-Length: 0\r\n\r\n",
+            "a".repeat(MAX_HEAD)
+        );
+        assert!(matches!(
+            parse(answer.as_bytes(), false),
+            Err(MapError::Unsupported)
+        ));
+
+        // Prefixes before the separator may still grow into a head of at most `MAX_HEAD` bytes
+        // until they are `HEAD_END.len()` bytes over it; every longer one is refused.
+        for end in [1024, 4096, MAX_HEAD, MAX_HEAD + 1, MAX_HEAD + 3] {
+            assert!(parse(&answer.as_bytes()[..end], false).unwrap().is_none());
+        }
+        for end in [MAX_HEAD + HEAD_END.len(), answer.len() - 1] {
+            assert!(matches!(
+                parse(&answer.as_bytes()[..end], false),
+                Err(MapError::Unsupported)
+            ));
+        }
+    }
+
+    #[test]
+    fn a_head_of_exactly_the_cap_is_accepted_however_its_separator_is_split() {
+        let (open, close) = ("HTTP/1.1 200 OK\r\nX-Pad: ", "\r\nContent-Length: 0");
+        let pad = "a".repeat(MAX_HEAD - open.len() - close.len());
+        let answer = format!("{open}{pad}{close}\r\n\r\n");
+        assert_eq!(answer.len(), MAX_HEAD + HEAD_END.len());
+        assert_eq!(complete(answer.as_bytes()).status, 200);
+        for cut in 1..HEAD_END.len() {
+            let prefix = &answer.as_bytes()[..MAX_HEAD + cut];
+            assert!(parse(prefix, false).unwrap().is_none(), "cut {cut}");
+        }
+    }
+
+    #[test]
     fn a_head_that_is_not_http_or_is_too_long_is_refused() {
         assert!(matches!(
             parse(b"garbage\r\n\r\n", false),
@@ -201,7 +288,7 @@ mod tests {
             Err(MapError::Unsupported)
         ));
         assert!(matches!(
-            parse(&vec![b'a'; MAX_HEAD + 1], false),
+            parse(&vec![b'a'; MAX_HEAD + HEAD_END.len()], false),
             Err(MapError::Unsupported)
         ));
         assert!(
