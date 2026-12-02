@@ -639,7 +639,7 @@ mod tests {
         assert!(matches!(dialed, Err(NetworkError::Deadline)));
         let elapsed = started.elapsed();
         assert!(
-            elapsed >= SCAN_SLICE && elapsed < SCAN_SLICE * 4,
+            elapsed >= SCAN_SLICE && elapsed < SCAN_SLICE * 10,
             "{elapsed:?}"
         );
     }

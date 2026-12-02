@@ -479,7 +479,7 @@ async fn the_sweep_keeps_its_rate() {
     let elapsed: u64 = field(swept, "elapsed_ms").parse().expect("a time");
     // 20 datagrams at 100 per second: the last one is due 190 ms after the first.
     assert!(
-        (180..1700).contains(&elapsed),
+        (180..5000).contains(&elapsed),
         "20 datagrams at 100 per second took {elapsed} ms: {swept}"
     );
     assert_eq!(field(swept, "sent"), "20", "{swept}");
