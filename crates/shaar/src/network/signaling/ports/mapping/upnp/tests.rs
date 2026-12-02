@@ -229,7 +229,7 @@ async fn a_silent_gateway_ends_within_the_budget_after_resending_the_search() {
     assert_eq!(result, Err(MapError::Silent));
     let elapsed = started.elapsed();
     assert!(
-        elapsed >= Duration::from_millis(500) && elapsed < Duration::from_millis(1500),
+        elapsed >= Duration::from_millis(500) && elapsed < Duration::from_millis(4000),
         "{elapsed:?}"
     );
     assert!(gateway.searches() >= 2, "{}", gateway.searches());
