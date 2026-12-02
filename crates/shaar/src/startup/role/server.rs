@@ -626,7 +626,7 @@ async fn drive_loop(
                     eprintln!("shaar: rejected/failed session");
                 }
                 // Single rejected/failed admission attempt; the loop serves on.
-                Err(_) => eprintln!("shaar: rejected/failed session"),
+                Err(error) => eprintln!("{}", error.rejected_line()),
             },
             accepted = async {
                 ygg_endpoint
@@ -657,7 +657,7 @@ async fn drive_loop(
                     );
                     eprintln!("shaar: rejected/failed session");
                 }
-                Err(_) => eprintln!("shaar: rejected/failed session"),
+                Err(error) => eprintln!("{}", error.rejected_line()),
             },
             // A session that a birthday-trial hit made (leaf BDAY-2c-2): direct, so Native, and
             // counted by the same session cap as any other.
