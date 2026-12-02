@@ -67,3 +67,37 @@ reply=$(adb shell "printf $payload | toybox nc -w 5 127.0.0.1 2222" | tr -d '\r'
 echo "server log:"; file srv.log; echo "client log:"; file cli.log
 [ "$reply" = "$payload" ] || fail "expected '$payload', got '$reply'"
 echo "PASS: $payload crossed client -> QUIC -> server -> echo and back on $(adb shell getprop ro.product.cpu.abi | tr -d '\r')"
+
+# --- unified pass: runs only when the APK carries the unified executable ---
+abi=$(adb shell getprop ro.product.cpu.abi | tr -d '\r')
+if command -v unzip >/dev/null 2>&1; then listing=$(unzip -Z1 "$apk")
+elif command -v jar >/dev/null 2>&1; then listing=$(jar tf "$apk")
+else fail "neither unzip nor jar is available to inspect the APK for the unified pass"; fi
+if printf '%s\n' "$listing" | grep -q '^lib/[^/]*/libshaar_unified\.so$'; then
+    # The legacy pass leaves its server, client and echo running; stop the app so the
+    # unified client can bind the same ports (files under files/ survive force-stop).
+    adb shell am force-stop "$pkg"
+    adb shell run-as "$pkg" rm -rf files/u-s files/u-c
+    start echo2 '@echo 47110'
+    wait_for echo2.log 'listening=' 20
+    ulib='@LIB@/libshaar_unified.so'
+    step u-sinit "$ulib server init --dir @FILES@/u-s --private"
+    server_key=$(key_of u-sinit)
+    [ -n "$server_key" ] || fail "no unified server key: $(file u-sinit.log)"
+    step u-stgt "$ulib server config set target 127.0.0.1:47110 --dir @FILES@/u-s"
+    step u-sbind "$ulib server config set bind 127.0.0.1:47111 --dir @FILES@/u-s"
+    step u-cinit "$ulib client init $server_key --address 127.0.0.1:47111 --dir @FILES@/u-c --private"
+    client_key=$(key_of u-cinit)
+    [ -n "$client_key" ] || fail "no unified client key: $(file u-cinit.log)"
+    step u-sallow "$ulib server allow add $client_key --dir @FILES@/u-s"
+    start u-srv "$ulib server run --dir @FILES@/u-s"
+    wait_for u-srv.log '^bound=' 60
+    start u-cli "$ulib client connect --dir @FILES@/u-c"
+    wait_for u-cli.log '^listening=' 60
+    ureply=$(adb shell "printf $payload | toybox nc -w 5 127.0.0.1 2222" | tr -d '\r')
+    echo "unified server log:"; file u-srv.log; echo "unified client log:"; file u-cli.log
+    [ "$ureply" = "$payload" ] || fail "unified: expected '$payload', got '$ureply'"
+    echo "PASS: unified executable served the same echo case on $abi"
+else
+    echo "SKIP: no libshaar_unified.so in the APK, the unified pass did not run"
+fi

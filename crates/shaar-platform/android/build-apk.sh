@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds the debug-signed harness APK around the two product executables, without Gradle.
-# usage: build-apk.sh ABI SERVER_EXE CLIENT_EXE OUT_DIR      (ANDROID_HOME must be set)
+# usage: build-apk.sh ABI SERVER_EXE CLIENT_EXE OUT_DIR [UNIFIED_EXE]   (ANDROID_HOME must be set)
 # The executables are packed as native libraries (libshaar_*.so) so the package manager
 # extracts them to the native library directory, the one place an app may execute from.
 set -euo pipefail
@@ -24,6 +24,8 @@ java -cp "$(w "$bt/lib/d8.jar")" com.android.tools.r8.D8 --release --min-api 26 
     --version-code 1 --version-name harness
 cp "$server" "$out/stage/lib/$abi/libshaar_server.so"
 cp "$client" "$out/stage/lib/$abi/libshaar_client.so"
+# Optional unified executable is packed alongside the legacy libraries.
+if [ $# -ge 5 ]; then cp "$5" "$out/stage/lib/$abi/libshaar_unified.so"; fi
 (cd "$out/stage" && jar --update --no-manifest --file ../base.apk classes.dex lib)
 "$bt/zipalign.exe" -f -p 4 "$(w "$out/base.apk")" "$(w "$out/aligned.apk")"
 # A throwaway key for this one build; it never leaves the output directory.
