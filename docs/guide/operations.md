@@ -4,7 +4,14 @@ Claims are tagged where it matters. **Verified** means exercised by tests that r
 
 ## Binaries
 
-`shaar-server` and `shaar-client` are built by CI. A fresh checkout cannot run a plain `cargo build`: the manifests depend on pinned third-party sources that the CI recipes prepare under `target/` (`.github/actions/prepare-sources/action.yml`; CI pins toolchain 1.99.1). No packages, installers or release artifacts exist (non-goal of v1). **Unverified**: building on a machine outside the CI recipes.
+`shaar-server` and `shaar-client` are built by CI. CI also builds the single unified binary `shaar` from the `shaar-server` package with the `unified` feature: its first argument selects the role (`shaar server ...` or `shaar client ...`) and the remaining arguments are handled by that role's CLI. The exact CI build commands are:
+
+```text
+cargo build --locked -p shaar-server -p shaar-client --message-format=json
+cargo build --locked -p shaar-server --features unified --bin shaar --message-format=json
+```
+
+The legacy `shaar-server` and `shaar-client` executables continue to be built as before. A fresh checkout cannot run a plain `cargo build`: the manifests depend on pinned third-party sources that the CI recipes prepare under `target/` (`.github/actions/prepare-sources/action.yml`; CI pins toolchain 1.99.1). No packages, installers or release artifacts exist (non-goal of v1). **Unverified**: building on a machine outside the CI recipes.
 
 ## Keys
 
@@ -33,6 +40,7 @@ Both binaries can now set themselves up with zero configuration. Label: **Source
 
 ### CLI grammar
 
+- `shaar <role> [<role arguments>...]` — the unified binary routes by the first word (`server` or `client`) into that role's command set; the remaining arguments are handled exactly like the corresponding `shaar-server`/`shaar-client` form below, and the first-run guidance names the program that was started (`shaar server` or `shaar client`).
 - `shaar-server` — provision only, no target: prints the next step and exits 1. A bare run never guesses the TCP forward target.
 - `shaar-server <target>` — provision, then serve; the positional target overrides the config file value for that run (the file is untouched).
 - `shaar-server --config <path.ktav>` — explicit config, as before. Mixing the forms is a usage error: `usage: shaar-server [--config <path.ktav> | <target>]`.
@@ -131,6 +139,8 @@ With no arguments, both binaries now bootstrap themselves ([First run](#first-ru
 shaar-server --config server.ktav
 shaar-client --config client.ktav
 ```
+
+With the unified binary the same roles start as `shaar server --config server.ktav` and `shaar client --config client.ktav`; the role is selected by the first word and the rest of the arguments are the legacy ones above.
 
 The server prints a notice that the configured fallback is not active, then one stdout line `bound=<ip:port> public_key=<64 hex>`. `bound=0.0.0.0:PORT` means "listening on all interfaces"; give the client a reachable host address with that PORT as `server_address`. The client prints `listening=<ip:port>` on stdout when its local listener is ready. Connect your application to that address. **Verified** end to end with real processes on loopback in CI (D1); not on any real network.
 

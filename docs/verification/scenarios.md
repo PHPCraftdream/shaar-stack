@@ -618,7 +618,11 @@ the introduction of this section), so the measurement stands for the final candi
   all five targets at `1e6da6c`, run 43834970372); no single SHA has all five targets built since the L3b change. A re-run when capacity
   returns would close the row. Android stays build-only: no device or emulator ran it.
 - First execution on macOS: the `Process feedback` matrix of 2026-11-16 (run 43846060445) ran the 13 reviewed process
-  cases on `macos-latest` (aarch64) and passed; debug products, loopback only.
+  cases on `macos-latest` (aarch64) and passed; debug products, loopback only. (Later note, added without revising the
+  record above: the CI process-feedback recipe now runs the same reviewed cases a second time through the unified
+  `shaar` binary, started as `shaar server` / `shaar client` with role-prefix environment variables, after first
+  building it with `cargo build --locked -p shaar-server --features unified --bin shaar --message-format=json`; the
+  legacy `shaar-server`/`shaar-client` build and pass are unchanged, see `.github/ci/run.py`.)
 - Licence gate: cargo-deny reports `licenses ok` in the full-scope run. The committed notice manifests were regenerated for 373
   linked packages (L3b adds `chacha20` 0.9.1 and `chacha20poly1305` 0.10.1 to the linked set) and the CI notice check compares them
   byte for byte; it is green. The release-blocker counts of the new manifests were not re-read in this pass; the earlier Linux
