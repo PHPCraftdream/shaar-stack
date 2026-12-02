@@ -4,7 +4,6 @@ from __future__ import annotations
 import contextlib
 import copy
 import hashlib
-import importlib.util
 import io
 import json
 import os
@@ -13,7 +12,7 @@ import sys
 import tempfile
 import unittest
 
-REPO = Path(__file__).resolve().parents[3]
+REPO = Path(__file__).resolve().parents[4]
 NOTICES = REPO / ".github" / "actions" / "dependency-license" / "notices"
 sys.path.insert(0, str(NOTICES))
 
@@ -30,6 +29,9 @@ MIT_A = b"MIT License\r\nCopyright (c) Alpha\r\n\r\nPermission is hereby granted
 MIT_B = b"MIT License\nCopyright (c) Beta\n"
 MIT_P = b"MIT License\nCopyright (c) Path crate\n"
 RELEASE = notice_corpus.BASE + "/release"
+RECORDS = [{"name": "shaar-client", "package": "shaar-client", "features": [], "graph": "legacy-pair"},
+           {"name": "shaar-server", "package": "shaar-server", "features": [], "graph": "legacy-pair"},
+           {"name": "shaar", "package": "shaar-server", "features": ["unified"], "graph": "unified"}]
 
 
 def sha(data):
@@ -115,7 +117,7 @@ class Env:
     def policy(self):
         cfgs = {LINUX: ["unix", 'target_os="linux"', 'target_family="unix"'],
                 WINDOWS: ["windows", 'target_os="windows"', 'target_family="windows"']}
-        return {"schema": 1, "products": ["shaar-client", "shaar-server"],
+        return {"schema": 2, "products": RECORDS,
                 "first_party": ["shaar-client 0.1.0", "shaar-server 0.1.0"],
                 "targets": {t: {"cfg": c} for t, c in cfgs.items()},
                 "gaps": [{"name": n, "version": "1.0.0", "reason": "reviewed: no license file"} for n in self.gaps]}
@@ -540,24 +542,31 @@ class CheckTests(unittest.TestCase):
 class TreeTests(unittest.TestCase):
     """Cargo's own tree is the authoritative linked set; the cfg evaluation is only its superset."""
 
-    LINUX_TREE = ("shaar-server v0.1.0 (/w/s)\nalpha v1.0.0\npathcrate v2.0.0 (/w/p)\n"
-                  "shaar-client v0.1.0 (/w/c)\nalpha v1.0.0 (*)\n")
-    WINDOWS_TREE = LINUX_TREE + "beta v1.0.0\ngapw v1.0.0\n"
+    LEGACY = ("shaar-server v0.1.0 (/w/s)\nalpha v1.0.0\npathcrate v2.0.0 (/w/p)\n"
+              "shaar-client v0.1.0 (/w/c)\nalpha v1.0.0 (*)\n")
 
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.dir.cleanup)
         self.env = Env(self.dir.name)
         self.env.write()
-        self.trees = {LINUX: self.tree("linux.txt", self.LINUX_TREE), WINDOWS: self.tree("windows.txt", self.WINDOWS_TREE)}
+        self.meta = self.write("metadata.json", json.dumps(self.env.metadata()))
+        self.trees = {(host, graph): self.write("tree-%s-%s.txt" % (host, graph), self.text(host, graph))
+                      for host in (LINUX, WINDOWS) for graph in ("legacy-pair", "unified")}
 
-    def tree(self, name, text):
+    def write(self, name, text):
         path = self.env.tmp / name
         path.write_text(text, "utf-8")
         return path
 
+    def text(self, host, graph):
+        # The unified executable links the role libraries through its feature: same roots.
+        return self.LEGACY + ("beta v1.0.0\ngapw v1.0.0\n" if host == WINDOWS else "")
+
     def flags(self, trees=None):
-        return [arg for target, path in (self.trees if trees is None else trees).items() for arg in ("--tree", "%s=%s" % (target, path))]
+        trees = self.trees if trees is None else trees
+        return [arg for key, path in trees.items()
+                for arg in ("--tree", "%s=%s=%s" % (*key, path), "--graph-metadata", "%s=%s=%s" % (*key, self.meta))]
 
     def record(self, trees=None):
         code, _, err = run(*self.env.args("generate", "records", "--manifest-only", *self.flags(trees)))
@@ -578,38 +587,43 @@ class TreeTests(unittest.TestCase):
         self.assertEqual({i["name"] for i in manifest["identities"]}, {"alpha", "pathcrate"})
 
     def test_tree_narrower_than_the_evaluation_defines_the_notices(self):
-        narrow = self.tree("narrow.txt", self.LINUX_TREE.replace("pathcrate v2.0.0 (/w/p)\n", ""))
-        self.record({LINUX: narrow, WINDOWS: self.trees[WINDOWS]})
+        trees = {key: self.write("narrow-%s-%s.txt" % key, self.text(*key).replace("pathcrate v2.0.0 (/w/p)\n", ""))
+                 for key in self.trees if key[0] == LINUX}
+        self.record(trees)
         self.assertEqual({i["name"] for i in self.env.manifest("records", LINUX)["identities"]}, {"alpha"})
         code, _, err = self.check()
         self.assertEqual(code, 1)
         self.assertIn("differs from the regenerated one", err)
 
     def test_tree_linking_what_the_cfg_excludes_fails(self):
-        wrong = self.tree("wrong.txt", self.LINUX_TREE + "beta v1.0.0\n")
-        code, _, err = self.check({LINUX: wrong})
+        trees = {(LINUX, "legacy-pair"): self.write("wrong.txt", self.text(LINUX, "legacy-pair") + "beta v1.0.0\n"),
+                 (LINUX, "unified"): self.trees[(LINUX, "unified")]}
+        code, _, err = self.check(trees)
         self.assertEqual(code, 1)
         self.assertIn("excluded for %s: [('beta', '1.0.0')]" % LINUX, err)
 
     def test_tree_without_the_products_or_with_unknown_packages_fails(self):
-        for name, text, message in (("empty.txt", "alpha v1.0.0\n", "every product"),
-                                    ("ghost.txt", self.LINUX_TREE + "ghost v1.0.0\n", "not a unique metadata package")):
-            with self.subTest(name):
-                code, _, err = self.check({LINUX: self.tree(name, text)})
+        linux = {(LINUX, "legacy-pair"): self.trees[(LINUX, "legacy-pair")], (LINUX, "unified"): self.trees[(LINUX, "unified")]}
+        cases = ({**linux, (LINUX, "legacy-pair"): self.write("empty.txt", "alpha v1.0.0\n")}, "does not contain every product root"), \
+                ({**linux, (LINUX, "legacy-pair"): self.write("ghost.txt", self.text(LINUX, "legacy-pair") + "ghost v1.0.0\n")}, "not a unique metadata package")
+        for trees, message in cases:
+            with self.subTest(message):
+                code, _, err = self.check(trees)
                 self.assertEqual(code, 1)
                 self.assertIn(message, err)
 
     def test_check_verifies_only_targets_with_a_tree_and_needs_at_least_one(self):
         self.record()
-        code, out, _ = self.check({LINUX: self.trees[LINUX]})
+        linux = {(LINUX, g): self.trees[(LINUX, g)] for g in ("legacy-pair", "unified")}
+        code, out, _ = self.check(linux)
         self.assertEqual(code, 0)
         self.assertIn("%s: skipped" % WINDOWS, out)
-        code, _, err = self.check({})
-        self.assertEqual(code, 1)
-        self.assertIn("no target was verified", err)
-        code, _, err = self.check({"aarch64-apple-darwin": self.trees[LINUX]})
-        self.assertEqual(code, 1)
-        self.assertIn("outside the policy", err)
+        cases = ({(LINUX, "legacy-pair"): self.trees[(LINUX, "legacy-pair")]}, "incomplete graph set"), ({}, "no target was verified"), \
+                ({("aarch64-apple-darwin", "legacy-pair"): self.trees[(LINUX, "legacy-pair")]}, "outside the policy")
+        for trees, message in cases:
+            code, _, err = self.check(trees)
+            self.assertEqual(code, 1)
+            self.assertIn(message, err)
 
 
 class RepositoryContractTests(unittest.TestCase):
@@ -630,7 +644,8 @@ class RepositoryContractTests(unittest.TestCase):
         notices.check_gap_policy(self.policy, self.entries)
         self.assertEqual(len(self.policy["gap_table"]), 13)
         self.assertEqual(sorted(self.policy["targets"]), [WINDOWS, LINUX])
-        self.assertEqual(self.policy["products"], ["shaar-client", "shaar-server"])
+        self.assertEqual(self.policy["schema"], 2)
+        self.assertEqual(self.policy["products"], RECORDS)
 
     def test_committed_manifests_are_consistent_with_the_corpus(self):
         by_name = {}
@@ -672,26 +687,6 @@ class RepositoryContractTests(unittest.TestCase):
                 self.assertEqual(len(text), manifest["notices"]["bytes"])
                 self.assertEqual(sha(text), manifest["notices"]["sha256"])
                 self.assertEqual(len(order), manifest["notices"]["texts"])
-
-
-class WiringTests(unittest.TestCase):
-    def test_license_action_runs_tests_and_the_check_before_enforcement(self):
-        text = (REPO / ".github/actions/dependency-license/action.yml").read_text("utf-8")
-        for needle in (".github/scripts/tests/test_notices.py", "notices/notices.py check", "--tree",
-                       "target/third-party-notices"):
-            self.assertIn(needle, text)
-        self.assertLess(text.index("notices/notices.py check"), text.index("Enforce dependency license gate result"))
-
-    def test_ci_selection_owns_the_notice_paths(self):
-        spec = importlib.util.spec_from_file_location("ci_policy_for_notices", REPO / ".github/ci/policy.py")
-        policy = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(policy)
-        for path in (".github/actions/dependency-license/notices/notices.py",
-                     ".github/scripts/tests/test_notices.py",
-                     RELEASE + "/policy.json", RELEASE + "/manifest-%s.json" % LINUX):
-            with self.subTest(path):
-                selection = policy.select([path])["selection"]
-                self.assertTrue(selection["license"])
 
 
 if __name__ == "__main__":

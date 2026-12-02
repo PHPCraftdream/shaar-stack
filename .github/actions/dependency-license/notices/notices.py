@@ -1,7 +1,12 @@
 """Generate and check per-target THIRD-PARTY-NOTICES for the shipped binaries.
 
     notices.py generate --root . --metadata M --lock Cargo.lock --out DIR [--manifest-only]
-    notices.py check    --root . --metadata M --lock Cargo.lock --out DIR [--tree TARGET=FILE] [--evaluator-only] [--release]
+    notices.py check    --root . --metadata M --lock Cargo.lock --out DIR [--tree HOST=GRAPH=FILE]
+                        [--graph-metadata HOST=GRAPH=FILE] [--evaluator-only] [--release]
+
+The release policy carries ordered product records (schema 2); every `--tree` input is an
+exact (host, graph) pair with the feature-aware metadata of its graph, and a missing,
+duplicated or mispaired graph fails instead of falling back to the cfg closure.
 
 Stdlib only; run with `python -I -X utf8`. Never touches the network.
 """
@@ -19,6 +24,7 @@ import notice_corpus as corpus  # noqa: E402
 import notice_cfg as cfg  # noqa: E402
 import notice_graph as graph  # noqa: E402
 import notice_render as render  # noqa: E402
+import notice_ci  # noqa: E402
 
 RELEASE = corpus.BASE + "/release"
 MAX_INPUT = 64 * 1024 * 1024
@@ -37,6 +43,7 @@ def read_input(path, cap=MAX_INPUT):
 
 def load_policy(root):
     policy = json.loads(corpus.read_bounded(root, RELEASE + "/policy.json", corpus.MAX_JSON))
+    policy["products"] = notice_ci.validate_records(policy["products"])
     gaps = {}
     for item in policy["gaps"]:
         key = (item["name"], item["version"])
@@ -75,27 +82,74 @@ def resolve_entries(linked, entries, lock, first_party):
     return found, excluded
 
 
-def linked_set(ctx, target, cfgs, tree):
-    """Cargo's own tree is authoritative; cfg evaluation is its superset (features are not modelled)."""
-    products = ctx["policy"]["products"]
-    evaluated = set().union(*graph.closure(ctx["metadata"], products, target, cfgs).values())
-    if tree is None:
-        return evaluated, "cfg-evaluation"
-    linked = graph.tree_keys(ctx["metadata"], graph.tree_identities(tree))
-    if not set(products) <= {key[0] for key in linked}:
-        raise NoticeError("cargo tree for %s does not contain every product" % target)
-    extra = linked - evaluated
-    if extra:
-        raise NoticeError("cargo tree links packages the cfg evaluation excluded for %s: %s" % (
-            target, sorted((k[0], k[1]) for k in extra)[:20]))
+def parse_inputs(items, flag):
+    """Parse exact HOST=GRAPH=FILE inputs; a duplicated pair fails instead of shadowing."""
+    out = {}
+    for item in items:
+        parts = item.split("=", 2)
+        if len(parts) != 3 or not all(parts):
+            raise NoticeError("malformed %s input, expected HOST=GRAPH=FILE: %s" % (flag, item))
+        key = (parts[0], parts[1])
+        if key in out:
+            raise NoticeError("duplicated %s input for host %s graph %s" % (flag, key[0], key[1]))
+        out[key] = parts[2]
+    return out
+
+
+def cfg_linked(ctx, target, cfgs, packages):
+    """The cfg evaluation is the superset of the linked set (features are not modelled)."""
+    evaluated = set().union(*graph.closure(ctx["metadata"], packages, target, cfgs).values())
+    return evaluated, "cfg-evaluation"
+
+
+def tree_linked(ctx, target, tree_text, metadata, records, graph_name, cfgs):
+    """Cargo's own tree is authoritative; its roots are checked against the records of its graph."""
+    packages = [record["package"] for record in records]
+    linked = graph.tree_keys(metadata, graph.tree_identities(tree_text))
+    present = {key[0] for key in linked}
+    missing = [name for name in packages if name not in present]
+    if missing:
+        raise NoticeError("cargo tree for %s graph %s does not contain every product root: %s"
+                          % (target, graph_name, missing))
+    if graph_name == notice_ci.LEGACY:
+        # The cfg evaluation does not model features, so it bounds the legacy graph only; the
+        # unified graph reaches shaar-client through the feature `unified`.
+        evaluated = set().union(*graph.closure(metadata, packages, target, cfgs).values())
+        extra = linked - evaluated
+        if extra:
+            raise NoticeError("cargo tree links packages the cfg evaluation excluded for %s: %s" % (
+                target, sorted((k[0], k[1]) for k in extra)[:20]))
     return linked, "cargo-tree"
 
 
-def build_target(ctx, target, tree=None):
+def compare_host_graphs(ctx, target, legacy_tree, legacy_meta, unified_tree, unified_meta, cfgs):
+    """The unified tree must hold its own roots; then both graphs are compared by identity.
+
+    The unified executable links the legacy role libraries through its feature, so the
+    two trees hold the same first-party roots and the comparison is of third-party identities.
+    """
+    products = ctx["policy"]["products"]
+    tree_linked(ctx, target, unified_tree, unified_meta,
+                [record for record in products if record["graph"] == notice_ci.UNIFIED],
+                notice_ci.UNIFIED, cfgs)
+    first_party = {tuple(x.split(" ")) for x in ctx["policy"]["first_party"]}
+    legacy = {key for key in graph.tree_keys(legacy_meta, graph.tree_identities(legacy_tree))
+              if key[:2] not in first_party}
+    unified = {key for key in graph.tree_keys(unified_meta, graph.tree_identities(unified_tree))
+               if key[:2] not in first_party}
+    notice_ci.compare_graphs(legacy, unified)
+
+
+def build_target(ctx, target, legacy_tree=None, legacy_meta=None):
     policy, root = ctx["policy"], ctx["root"]
     cfgs = cfg.parse_rustc_cfg(policy["targets"][target]["cfg"])
     products = policy["products"]
-    linked, source = linked_set(ctx, target, cfgs, tree)
+    legacy_records = [record for record in products if record["graph"] == notice_ci.LEGACY]
+    if legacy_tree is None:
+        linked, source = cfg_linked(ctx, target, cfgs, [r["package"] for r in legacy_records])
+    else:
+        linked, source = tree_linked(ctx, target, legacy_tree, legacy_meta, legacy_records,
+                                     notice_ci.LEGACY, cfgs)
     first_party = {tuple(x.split(" ")) for x in policy["first_party"]}
     found, excluded = resolve_entries(linked, ctx["entries"], ctx["lock"], first_party)
     reasons = policy["gap_table"]
@@ -105,10 +159,12 @@ def build_target(ctx, target, tree=None):
     outside = [{"name": n, "version": v, "reason": reasons[(n, v)],
                 "boundary": [list(r) for r in graph.boundary(ctx["metadata"], (n, v), linked, target, cfgs)]}
                for (n, v) in sorted(reasons) if (n, v) not in present]
-    text, order = render.render_notices(root, target, products, found, ctx["digests"], blockers)
+    text, order = render.render_notices(root, target, [r["name"] for r in products], found,
+                                        ctx["digests"], blockers)
     name = "THIRD-PARTY-NOTICES-%s.txt" % target
     fields = {
-        "schema": 1, "generator": render.GENERATOR, "target": target, "products": products,
+        "schema": 1, "generator": render.GENERATOR, "target": target,
+        "products": [r["name"] for r in products],
         "inventories": ctx["digests"], "linked_source": source, "release_ready": not blockers,
         "counts": {"third_party": len(found), "complete": len(found) - len(blockers), "blockers": len(blockers),
                    "registry": sum(1 for e in found if e.kind == "registry"),
@@ -149,7 +205,9 @@ def main(argv=None):
     parser.add_argument("--lock", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--manifest-only", action="store_true")
-    parser.add_argument("--tree", action="append", default=[], metavar="TARGET=FILE")
+    parser.add_argument("--tree", action="append", default=[], metavar="HOST=GRAPH=FILE")
+    parser.add_argument("--graph-metadata", action="append", default=[], metavar="HOST=GRAPH=FILE",
+                        help="the feature-aware cargo metadata of each (host, graph) tree")
     parser.add_argument("--evaluator-only", action="store_true",
                         help="check targets without a cargo tree using the cfg-evaluation superset")
     parser.add_argument("--release", action="store_true", help="also fail while distributed blockers remain")
@@ -161,16 +219,41 @@ def main(argv=None):
         check_gap_policy(policy, entries)
         ctx = {"root": root, "policy": policy, "entries": entries, "digests": digests,
                "metadata": json.loads(read_input(args.metadata)), "lock": graph.load_lock(read_input(args.lock))}
-        trees = dict(item.split("=", 1) for item in args.tree)
-        if not set(trees) <= set(policy["targets"]):
-            raise NoticeError("--tree names a target outside the policy")
+        trees = parse_inputs(args.tree, "--tree")
+        metas = parse_inputs(args.graph_metadata, "--graph-metadata")
+        hosts = {host for host, _ in trees}
+        if not hosts <= set(policy["targets"]):
+            raise NoticeError("--tree names a host outside the policy: %s"
+                              % sorted(hosts - set(policy["targets"])))
+        for key in trees:
+            if key[1] not in notice_ci.GRAPHS:
+                raise NoticeError("--tree names a graph outside the product records: %s" % key[1])
+        if trees and set(metas) != set(trees):
+            raise NoticeError("every (host, graph) tree needs the feature-aware metadata of its "
+                              "graph: trees=%s metadata=%s" % (sorted(trees), sorted(metas)))
+        for host in sorted(hosts):
+            missing = sorted(notice_ci.GRAPHS - {g for h, g in trees if h == host})
+            if missing:
+                raise NoticeError("host %s has an incomplete graph set, missing=%s; the check does "
+                                  "not fall back to the cfg closure" % (host, missing))
+        graph_meta = {key: json.loads(read_input(path)) for key, path in metas.items()}
         failed, verified = False, 0
         for target in sorted(policy["targets"]):
-            if args.command == "check" and target not in trees and not args.evaluator_only:
+            if args.command == "check" and target not in hosts and not args.evaluator_only:
                 print("%s: skipped (no cargo tree supplied; verified by the job running on that host)" % target)
                 continue
-            tree = read_input(trees[target]).decode("utf-8") if target in trees else None
-            result = build_target(ctx, target, tree)
+            legacy_tree = read_input(trees[(target, notice_ci.LEGACY)]).decode("utf-8") \
+                if (target, notice_ci.LEGACY) in trees else None
+            unified_tree = read_input(trees[(target, notice_ci.UNIFIED)]).decode("utf-8") \
+                if (target, notice_ci.UNIFIED) in trees else None
+            legacy_meta = graph_meta[(target, notice_ci.LEGACY)] if legacy_tree is not None \
+                else ctx["metadata"]
+            unified_meta = graph_meta[(target, notice_ci.UNIFIED)] if unified_tree is not None else None
+            result = build_target(ctx, target, legacy_tree, legacy_meta)
+            if unified_tree is not None:
+                cfgs = cfg.parse_rustc_cfg(policy["targets"][target]["cfg"])
+                compare_host_graphs(ctx, target, legacy_tree, legacy_meta, unified_tree,
+                                    unified_meta, cfgs)
             if not args.manifest_only:
                 write_atomic(args.out / result["name"], result["text"])
             write_atomic(args.out / ("manifest-%s.json" % target), result["manifest"])
@@ -185,7 +268,8 @@ def main(argv=None):
         if args.command == "check" and not verified:
             raise NoticeError("no target was verified")
         return 1 if failed else 0
-    except (NoticeError, corpus.CorpusError, graph.GraphError, cfg.CfgError, OSError, KeyError, ValueError) as error:
+    except (NoticeError, notice_ci.NoticeError, corpus.CorpusError, graph.GraphError, cfg.CfgError,
+            OSError, KeyError, ValueError) as error:
         print("notices: FAIL: %s" % error, file=sys.stderr)
         return 1
 

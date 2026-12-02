@@ -373,13 +373,13 @@ release permission, packaging of an actual artifact, and any new text acquisitio
 
 Code lives in `.github/actions/dependency-license/notices/` (`notices.py` entry point;
 `notice_cfg.py`, `notice_graph.py`, `notice_corpus.py`, `notice_render.py`), tests in
-`.github/scripts/tests/test_notices.py`, and the reviewed record in
+`.github/scripts/tests/notice_tests/` (the moved `test_notices.py` and `test_notice_products.py`), and the reviewed record in
 `docs/legal/notices-material/release/` (`policy.json`, `manifest-<target>.json`). The
 existing `dependency-license` composite action runs the tests and the check
 (`notices.py check`) on both CI runners and uploads the generated files as the
 `third-party-notices-<OS>` artifact; no new workflow exists. `.github/ci/policy.py` already
 mapped the generator and corpus paths to the `license` domain and now also maps
-`test_notices*` there, because the action runs those tests directly.
+`notice_tests/` there, because the action runs that test package directly.
 
 ### Supported targets and applicability rule
 

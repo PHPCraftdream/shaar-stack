@@ -1,7 +1,11 @@
 {
- "schema": 1,
- "note": "Reviewed release scope. Targets are the CI hosts; cfg lists are `rustc --print cfg --target <triple>` output. Gaps must equal the corpus identities without complete authentic text; each is a release blocker only where it is linked. No distributed blocker remains; the elected-canonical-text rows record an engineering election made on the owner's 2026-11-14 delegation, not legal clearance.",
- "products": ["shaar-client", "shaar-server"],
+ "schema": 2,
+ "note": "Reviewed release scope. Products are ordered records: name is the displayed binary, package the Cargo root, features the extra Cargo features of its graph, and graph groups the roots that share one locked resolution (legacy-pair, unified). Targets are the CI hosts; cfg lists are `rustc --print cfg --target <triple>` output. Gaps must equal the corpus identities without complete authentic text; each is a release blocker only where it is linked. No distributed blocker remains; the elected-canonical-text rows record an engineering election made on the owner's 2026-11-14 delegation, not legal clearance.",
+ "products": [
+  {"name": "shaar-client", "package": "shaar-client", "features": [], "graph": "legacy-pair"},
+  {"name": "shaar-server", "package": "shaar-server", "features": [], "graph": "legacy-pair"},
+  {"name": "shaar", "package": "shaar-server", "features": ["unified"], "graph": "unified"}
+ ],
  "first_party": ["shaar 0.1.0", "shaar-client 0.1.0", "shaar-p2p 0.1.0", "shaar-platform 0.1.0", "shaar-server 0.1.0", "shaar-ygg 0.1.0", "shaar-ygg-core 0.1.0"],
  "targets": {
   "x86_64-pc-windows-msvc": {"cfg": ["debug_assertions", "panic=\"unwind\"", "target_abi=\"\"", "target_arch=\"x86_64\"", "target_endian=\"little\"", "target_env=\"msvc\"", "target_family=\"windows\"", "target_feature=\"cmpxchg16b\"", "target_feature=\"fxsr\"", "target_feature=\"sse\"", "target_feature=\"sse2\"", "target_feature=\"sse3\"", "target_has_atomic=\"128\"", "target_has_atomic=\"16\"", "target_has_atomic=\"32\"", "target_has_atomic=\"64\"", "target_has_atomic=\"8\"", "target_has_atomic=\"ptr\"", "target_has_atomic_primitive_alignment=\"128\"", "target_has_atomic_primitive_alignment=\"16\"", "target_has_atomic_primitive_alignment=\"32\"", "target_has_atomic_primitive_alignment=\"64\"", "target_has_atomic_primitive_alignment=\"8\"", "target_has_atomic_primitive_alignment=\"ptr\"", "target_os=\"windows\"", "target_pointer_width=\"64\"", "target_vendor=\"pc\"", "windows"]},
