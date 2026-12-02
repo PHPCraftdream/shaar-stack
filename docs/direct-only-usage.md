@@ -49,6 +49,8 @@ shaar-server --config server.ktav
 shaar-client --config client.ktav
 ```
 
+The unified binary offers the role-qualified equivalents `shaar server --config server.ktav` and `shaar client --config client.ktav`: the first argument selects the role, and the remaining arguments follow the same grammar as the legacy executables above.
+
 The client also accepts no arguments, in which case it reads `client.ktav`. Connect a local application to `127.0.0.1:2222`; its TCP streams are forwarded through the authenticated direct session to the server's configured loopback `target`. The client retries failed dials up to three times with bounded timeouts/backoff. Errors classified as access-denied or peer-mismatch are not retried, but a wrong pinned key can surface as a generic connection failure and consume the retry budget. A live session is reused. If it closes, workers for that session are retired and a later accepted local connection initiates a new dial. This is not a promise that existing streams survive reconnection.
 
 ## 5. Limits and transport restrictions
