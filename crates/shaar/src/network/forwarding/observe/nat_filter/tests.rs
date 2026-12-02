@@ -13,7 +13,8 @@ use super::receivers::{consecutive_receivers, next_from};
 use super::{Catch, Knock, Listen, Sweep, catch, datagram, listen_on, parse, probe};
 use crate::network::forwarding::observe::nat_ports::top_level_bytes;
 
-const ANSWER: Duration = Duration::from_millis(300);
+/// The wait of a listener for each answer of the fake host; a passing run never waits for it.
+const ANSWER: Duration = Duration::from_millis(1500);
 
 /// A fake bootstrap host: it answers a ping with the sender's address and port.
 async fn bootstrap_host() -> (SocketAddrV4, JoinHandle<()>) {
@@ -25,7 +26,20 @@ async fn bootstrap_host() -> (SocketAddrV4, JoinHandle<()>) {
     };
     let task = tokio::spawn(async move {
         let mut buffer = [0_u8; 1500];
-        while let Ok((length, from)) = socket.recv_from(&mut buffer).await {
+        let mut failures = 0_u8;
+        loop {
+            // Windows reports the ICMP refusal of an earlier reply as a receive error: keep serving.
+            let (length, from) = match socket.recv_from(&mut buffer).await {
+                Ok(received) => {
+                    failures = 0;
+                    received
+                }
+                Err(_) if failures < 16 => {
+                    failures += 1;
+                    continue;
+                }
+                Err(_) => break,
+            };
             let (Some(transaction), SocketAddr::V4(from)) =
                 (top_level_bytes(&buffer[..length], b"t"), from)
             else {
@@ -68,6 +82,20 @@ fn spawn_listener(
         listen_on(&[host], &options, &mut emit).await
     });
     (lines, task)
+}
+
+/// Waits for a listener to end and fails with the state of the fake host when it ended in an
+/// error, so that a miss of the host names its cause.
+async fn listened(listener: JoinHandle<Result<(), String>>, bootstrap: &JoinHandle<()>) {
+    let started = Instant::now();
+    let ended = listener.await.expect("joined");
+    if let Err(error) = ended {
+        panic!(
+            "listened: {error:?}; the fake host task finished: {}; {} ms since the wait began",
+            bootstrap.is_finished(),
+            started.elapsed().as_millis()
+        );
+    }
 }
 
 /// Runs a catcher in a task; its lines arrive on the returned channel.
@@ -167,7 +195,7 @@ async fn every_probe_of_both_phases_comes_from_its_own_socket_and_is_counted() {
             "nat-filter probe phase=B sent=3"
         ]
     );
-    listener.await.expect("joined").expect("listened");
+    listened(listener, &bootstrap).await;
 
     let mut all = Vec::new();
     drain(&mut lines, &mut all);
@@ -202,7 +230,7 @@ async fn the_external_address_is_printed_only_when_asked() {
     let (mut lines, listener) = spawn_listener(host, listening(200, None, true));
     let first = lines.recv().await.expect("the endpoint line");
     assert_eq!(field(&first, "external_ip"), "127.0.0.1", "{first}");
-    listener.await.expect("joined").expect("listened");
+    listened(listener, &bootstrap).await;
     bootstrap.abort();
 }
 
@@ -233,7 +261,7 @@ async fn the_listener_knocks_from_its_socket_only_after_the_delay() {
     {
         knocks.push(parse(&sent).expect("a knock"));
     }
-    listener.await.expect("joined").expect("listened");
+    listened(listener, &bootstrap).await;
 
     assert!(
         !knocks.is_empty(),
@@ -275,7 +303,7 @@ async fn datagrams_that_are_not_probes_are_ignored() {
         .send_to(&datagram(b'Z', 9), target)
         .await
         .expect("other label");
-    listener.await.expect("joined").expect("listened");
+    listened(listener, &bootstrap).await;
 
     let mut all = Vec::new();
     drain(&mut lines, &mut all);
@@ -406,7 +434,7 @@ async fn the_sweep_sends_one_datagram_to_every_port_of_its_range_from_the_listen
             "one datagram per port; others sent {strays:?}"
         );
     }
-    listener.await.expect("joined").expect("listened");
+    listened(listener, &bootstrap).await;
 
     let mut all = Vec::new();
     drain(&mut lines, &mut all);
@@ -440,7 +468,7 @@ async fn the_sweep_keeps_its_rate() {
         ..listening(3000, None, false)
     };
     let (mut lines, listener) = spawn_listener(host, options);
-    listener.await.expect("joined").expect("listened");
+    listened(listener, &bootstrap).await;
 
     let mut all = Vec::new();
     drain(&mut lines, &mut all);
