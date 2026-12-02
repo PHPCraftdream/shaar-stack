@@ -74,12 +74,10 @@ pub fn server_publication(outcome: &str, retries: usize) -> String {
     format!("shaar-server: record publication outcome={outcome} retries={retries}")
 }
 
-/// The Server's line when a newer snapshot of its address cut a publication that was still in
-/// flight (leaf PUT-CUT). `changed` says whether the list to publish differs from the one cut: a
-/// change of content is a legitimate replacement, an unchanged list a restart for nothing.
-pub fn server_publication_cut(changed: bool) -> String {
+/// The Server's line when a newer list waits behind an active publication.
+pub fn server_publication_queued(changed: bool) -> String {
     format!(
-        "shaar-server: record publication cut changed={}",
+        "shaar-server: record publication queued changed={}",
         yes_no(changed)
     )
 }
@@ -181,14 +179,14 @@ mod tests {
     }
 
     #[test]
-    fn the_cut_line_says_only_whether_the_content_changed() {
+    fn the_queued_publication_line_names_a_newer_list_waiting_behind_the_flight() {
         assert_eq!(
-            server_publication_cut(true),
-            "shaar-server: record publication cut changed=yes"
+            server_publication_queued(true),
+            "shaar-server: record publication queued changed=yes"
         );
         assert_eq!(
-            server_publication_cut(false),
-            "shaar-server: record publication cut changed=no"
+            server_publication_queued(false),
+            "shaar-server: record publication queued changed=no"
         );
     }
 
