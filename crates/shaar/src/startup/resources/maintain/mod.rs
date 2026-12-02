@@ -340,7 +340,11 @@ async fn maintain(
                     Event::VoteIgnored
                 } else {
                     let next = compose_published(&base, current_vote(&votes), publish_mode);
-                    if publication.current() == Some(&next) || publication.latest() == Some(&next) {
+                    // A list equal to the one in flight still counts when another waits: it
+                    // returns the desired state to the flight and drops the waiting list.
+                    let already = publication.latest() == Some(&next)
+                        || (publication.latest().is_none() && publication.current() == Some(&next));
+                    if already {
                         Event::VoteIgnored
                     } else {
                         Event::Snapshot(next)

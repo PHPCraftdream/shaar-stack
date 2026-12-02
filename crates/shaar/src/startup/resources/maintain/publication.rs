@@ -73,12 +73,16 @@ impl Publication {
     /// With no active flight, preserve the loop's replacement/reset behavior.
     pub(super) fn snapshot(&mut self, next: Vec<TransportAddr>) -> SnapshotAction {
         if self.active {
-            if self.current.as_ref() == Some(&next) || self.latest.as_ref() == Some(&next) {
+            if self.current.as_ref() == Some(&next) {
+                // The newest list is the one in flight: a list that waited is out of date.
+                self.latest = None;
                 return SnapshotAction::Ignored;
             }
-            let changed = self.current.as_ref() != Some(&next);
+            if self.latest.as_ref() == Some(&next) {
+                return SnapshotAction::Ignored;
+            }
             self.latest = Some(next);
-            return SnapshotAction::Queued { changed };
+            return SnapshotAction::Queued { changed: true };
         }
 
         self.current = None;
@@ -169,8 +173,23 @@ mod tests {
             publication.snapshot(list(2)),
             SnapshotAction::Queued { changed: true }
         );
-        assert_eq!(publication.snapshot(list(1)), SnapshotAction::Ignored);
+        assert_eq!(publication.snapshot(list(2)), SnapshotAction::Ignored);
         assert_eq!(publication.latest(), Some(&list(2)));
+    }
+
+    #[test]
+    fn a_snapshot_that_returns_to_the_flight_drops_the_waiting_list() {
+        let mut publication = started();
+        assert_eq!(
+            publication.snapshot(list(2)),
+            SnapshotAction::Queued { changed: true }
+        );
+        assert_eq!(publication.snapshot(list(1)), SnapshotAction::Ignored);
+        assert_eq!(publication.latest(), None);
+        assert_eq!(publication.current(), Some(&list(1)));
+        // The flight ends and nothing stale starts after it.
+        assert_eq!(publication.succeeded(), 0);
+        assert_eq!(publication.begin(), None);
     }
 
     #[test]
