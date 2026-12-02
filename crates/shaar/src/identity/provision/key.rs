@@ -128,15 +128,18 @@ pub async fn encrypt_key(
     let path = key_file.to_path_buf();
     let password = Zeroizing::new(password.to_owned());
     tokio::task::spawn_blocking(move || -> Result<(), String> {
+        // The claim comes first and covers the read: two runs cannot both start from one old file.
+        let claim = store::claim_staged(&path).map_err(|e| replace_error(&e))?;
         let seed = match store::load_stored_blocking(&path).map_err(|e| key_error(&e))? {
             Stored::Plain(seed) => seed,
             Stored::Sealed(_) => return Err("the key file is already encrypted".to_owned()),
         };
         let bytes = seal::seal(&seed, &password, cost).map_err(|e| key_error(&e))?;
-        store::replace_blocking(&path, &bytes, |read| {
-            seal::open(read, &password).is_ok_and(|opened| *opened == *seed)
-        })
-        .map_err(|e| replace_error(&e))
+        claim
+            .commit(&path, &bytes, |read| {
+                seal::open(read, &password).is_ok_and(|opened| *opened == *seed)
+            })
+            .map_err(|e| replace_error(&e))
     })
     .await
     .map_err(|error| format!("key file: {error}"))??;
@@ -154,12 +157,14 @@ pub async fn decrypt_key(key_file: &Path, password: &str) -> Result<Vec<String>,
     let path = key_file.to_path_buf();
     let password = Zeroizing::new(password.to_owned());
     tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let claim = store::claim_staged(&path).map_err(|e| replace_error(&e))?;
         let bytes = match store::load_stored_blocking(&path).map_err(|e| key_error(&e))? {
             Stored::Sealed(bytes) => bytes,
             Stored::Plain(_) => return Err("the key file is not encrypted".to_owned()),
         };
         let seed = seal::open(&bytes, &password).map_err(|e| key_error(&e))?;
-        store::replace_blocking(&path, &seed[..], |read| read == &seed[..])
+        claim
+            .commit(&path, &seed[..], |read| read == &seed[..])
             .map_err(|e| replace_error(&e))
     })
     .await
@@ -188,16 +193,18 @@ pub async fn change_key_password(
         Zeroizing::new(new.to_owned()),
     );
     tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let claim = store::claim_staged(&path).map_err(|e| replace_error(&e))?;
         let bytes = match store::load_stored_blocking(&path).map_err(|e| key_error(&e))? {
             Stored::Sealed(bytes) => bytes,
             Stored::Plain(_) => return Err("the key file is not encrypted".to_owned()),
         };
         let seed = seal::open(&bytes, &old).map_err(|e| key_error(&e))?;
         let sealed = seal::seal(&seed, &new, cost).map_err(|e| key_error(&e))?;
-        store::replace_blocking(&path, &sealed, |read| {
-            seal::open(read, &new).is_ok_and(|opened| *opened == *seed)
-        })
-        .map_err(|e| replace_error(&e))
+        claim
+            .commit(&path, &sealed, |read| {
+                seal::open(read, &new).is_ok_and(|opened| *opened == *seed)
+            })
+            .map_err(|e| replace_error(&e))
     })
     .await
     .map_err(|error| format!("key file: {error}"))??;
@@ -490,6 +497,45 @@ mod tests {
             std::fs::read_to_string(dir.join("key.new")).unwrap(),
             "stale"
         );
+    }
+
+    #[tokio::test]
+    async fn a_held_claim_stops_each_key_change_before_it_reads_the_key() {
+        let dir = Fixture::new();
+        let (plain, _) = key_in(&dir).await;
+        let sealed = dir.join("sealed");
+        Identity::create_new(&sealed).await.unwrap();
+        encrypt_key(&sealed, "old", FAST).await.unwrap();
+        let before = (
+            std::fs::read(&plain).unwrap(),
+            std::fs::read(&sealed).unwrap(),
+        );
+
+        // Read first, each call would fail with another error (already encrypted, wrong
+        // password, not encrypted); the held claim is reported instead, so a second run of
+        // a change never starts from the old content of the key.
+        let held = store::claim_staged(&sealed).unwrap();
+        let encrypt = encrypt_key(&sealed, "pw", FAST).await.unwrap_err();
+        let change = change_key_password(&sealed, "wrong", "new", FAST)
+            .await
+            .unwrap_err();
+        drop(held);
+        let held = store::claim_staged(&plain).unwrap();
+        let decrypt = decrypt_key(&plain, "pw").await.unwrap_err();
+        drop(held);
+        for error in [encrypt, change, decrypt] {
+            assert!(error.contains(".new"), "{error}");
+        }
+        assert_eq!(std::fs::read(&plain).unwrap(), before.0);
+        assert_eq!(std::fs::read(&sealed).unwrap(), before.1);
+
+        // A claim that is dropped leaves no staged file, after a failed change too.
+        let wrong = change_key_password(&sealed, "wrong", "new", FAST)
+            .await
+            .unwrap_err();
+        assert!(wrong.contains("wrong password"), "{wrong}");
+        assert!(!dir.join("sealed.new").exists());
+        assert!(!dir.join("key.new").exists());
     }
 
     #[tokio::test]
