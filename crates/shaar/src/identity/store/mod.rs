@@ -202,33 +202,40 @@ pub fn create_private_new_blocking(path: &Path, data: &[u8]) -> Result<(), Ident
 /// failure is never overwritten.
 pub(super) struct StagedClaim {
     path: std::path::PathBuf,
+    target: std::path::PathBuf,
     file: Option<File>,
     committed: bool,
 }
 
-/// Claims the staged file of the key file `path` (an owner-only new file).
+/// Claims the staged file of the key file `path` (an owner-only new file). A key file that is a
+/// symbolic link is followed once, here: the staged file lies beside the link's target and the
+/// replacement changes the target, so the link stays and no old copy of the key is left behind.
 pub(super) fn claim_staged(path: &Path) -> Result<StagedClaim, IdentityError> {
-    let mut name = path
+    let target = match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => std::fs::canonicalize(path)?,
+        _ => path.to_path_buf(),
+    };
+    let mut name = target
         .file_name()
         .ok_or(IdentityError::InvalidFormat)?
         .to_owned();
     name.push(".new");
-    let staged = path.with_file_name(name);
+    let staged = target.with_file_name(name);
     let file = open_private_new(&staged)?;
     Ok(StagedClaim {
         path: staged,
+        target,
         file: Some(file),
         committed: false,
     })
 }
 
 impl StagedClaim {
-    /// Replaces the key file `key` by `bytes` (a plain seed or an encrypted file): the bytes go
-    /// to the claimed file, are read back and checked by `verify`, and only then moved over the
+    /// Replaces the claimed key file by `bytes` (a plain seed or an encrypted file): the bytes go
+    /// to the staged file, are read back and checked by `verify`, and only then moved over the
     /// old file; on any failure the staged file is removed and the old one is left as it was.
     pub(super) fn commit(
         mut self,
-        key: &Path,
         bytes: &[u8],
         verify: impl FnOnce(&[u8]) -> bool,
     ) -> Result<(), IdentityError> {
@@ -245,7 +252,7 @@ impl StagedClaim {
         if read.as_slice() != bytes || !verify(&read) {
             return Err(IdentityError::InvalidFormat);
         }
-        std::fs::rename(&self.path, key)?;
+        std::fs::rename(&self.path, &self.target)?;
         self.committed = true;
         Ok(())
     }
@@ -267,7 +274,7 @@ pub(super) fn replace_blocking(
     bytes: &[u8],
     verify: impl FnOnce(&[u8]) -> bool,
 ) -> Result<(), IdentityError> {
-    claim_staged(path)?.commit(path, bytes, verify)
+    claim_staged(path)?.commit(bytes, verify)
 }
 
 /// Creates a NEW file with the key file's owner-only rights; an existing file is never touched.

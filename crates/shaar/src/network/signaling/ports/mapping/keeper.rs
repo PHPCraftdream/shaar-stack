@@ -435,13 +435,13 @@ mod tests {
     async fn a_lease_shorter_than_the_renewal_pace_leaves_mapped_when_it_ends() {
         let gateway_fake = fake(|_, request| vec![grant(request, INTERNAL, 1)]).await;
         let pace = Timing {
-            min_renew: Duration::from_millis(1500),
+            min_renew: Duration::from_millis(4000),
             ..FAST
         };
         let keeper = Keeper::start(gateway(gateway_fake.address), INTERNAL, pace);
         let mut state = keeper.watch();
         reaches(&mut state, INTERNAL).await;
-        // The lease ends after one second and the renewal is due at one and a half.
+        // The lease ends after one second and the renewal is due at four: three seconds of margin.
         tokio::time::timeout(
             Duration::from_secs(3),
             state.wait_for(|now| *now == State::Pending),
