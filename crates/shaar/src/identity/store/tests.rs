@@ -618,3 +618,22 @@ fn a_dangling_symlink_is_refused_and_leaves_no_staged_file() {
     assert!(!dir.0.join("gone").exists());
     assert!(!dir.0.join("gone.new").exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn the_claim_names_the_resolved_target_of_a_link_and_the_path_of_a_plain_file() {
+    let (here, there) = (FixtureDir::new(), FixtureDir::new());
+    let plain = here.0.join("plain");
+    create_new_blocking(&plain, &[1_u8; 32]).unwrap();
+    assert_eq!(claim_staged(&plain).unwrap().target(), plain);
+    let target = there.0.join("real");
+    create_new_blocking(&target, &[1_u8; 32]).unwrap();
+    let link = here.0.join("link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let claim = claim_staged(&link).unwrap();
+    assert_eq!(claim.target(), std::fs::canonicalize(&target).unwrap());
+    assert!(staged_path(&link).ends_with("real.new"));
+    assert!(staged_path(&plain).ends_with("plain.new"));
+    drop(claim);
+    assert!(!there.0.join("real.new").exists());
+}
