@@ -59,7 +59,7 @@ fn hex(bytes: &[u8]) -> String {
 #[test]
 fn parse_two_positionals_is_first_run_with_server_and_address() {
     assert_eq!(
-        parse_invocation(["client".into(), "a".into(), "b".into()]),
+        parse_invocation("shaar-client", ["client".into(), "a".into(), "b".into()]),
         Ok(Invocation::FirstRun {
             server: Some("a".to_owned()),
             server_address: Some("b".to_owned())
@@ -69,17 +69,23 @@ fn parse_two_positionals_is_first_run_with_server_and_address() {
 
 #[test]
 fn parse_config_flag_without_value_is_a_usage_error() {
-    assert!(parse_invocation(["client".into(), "--config".into()]).is_err());
+    assert!(parse_invocation("shaar-client", ["client".into(), "--config".into()]).is_err());
 }
 
 #[test]
 fn parse_three_positionals_is_a_usage_error() {
-    assert!(parse_invocation(["client".into(), "a".into(), "b".into(), "c".into()]).is_err());
+    assert!(
+        parse_invocation(
+            "shaar-client",
+            ["client".into(), "a".into(), "b".into(), "c".into()]
+        )
+        .is_err()
+    );
 }
 
 #[test]
 fn parse_flag_in_positional_pair_is_a_usage_error() {
-    assert!(parse_invocation(["client".into(), "-k".into(), "a".into()]).is_err());
+    assert!(parse_invocation("shaar-client", ["client".into(), "-k".into(), "a".into()]).is_err());
 }
 
 #[tokio::test]
@@ -95,7 +101,7 @@ async fn legacy_config_present_detects_existing_and_missing_files() {
 #[tokio::test]
 async fn first_run_without_arguments_reports_missing_key() {
     let dir = FixtureDir::new();
-    let state = first_run_state(&dir.0, None, None)
+    let state = first_run_state(&dir.0, None, None, "shaar-client")
         .await
         .expect("first run MissingKey");
     let FirstRunState::MissingKey { block, error } = state else {
@@ -130,7 +136,7 @@ async fn first_run_without_arguments_reports_missing_key() {
 async fn first_run_with_key_but_no_address_reports_missing_address() {
     let dir = FixtureDir::new();
     let key_hex = hex(&Identity::from_seed([9; 32]).public_key_bytes());
-    let state = first_run_state(&dir.0, Some(key_hex.clone()), None)
+    let state = first_run_state(&dir.0, Some(key_hex.clone()), None, "shaar-client")
         .await
         .expect("first run MissingAddress");
     let FirstRunState::MissingAddress { block, error } = state else {
@@ -148,6 +154,56 @@ async fn first_run_with_key_but_no_address_reports_missing_address() {
 }
 
 #[tokio::test]
+async fn first_run_guidance_names_the_program_exactly_in_both_styles() {
+    for program in ["shaar-client", "shaar client"] {
+        let dir = FixtureDir::new();
+        let state = first_run_state(&dir.0, None, None, program)
+            .await
+            .expect("first run MissingKey");
+        let FirstRunState::MissingKey { block, .. } = state else {
+            panic!("expected MissingKey");
+        };
+        assert_eq!(
+            block[block.len() - 1],
+            format!("next step: run {program} <server-public-key> <server-address>")
+        );
+    }
+}
+
+#[tokio::test]
+async fn first_run_missing_address_guidance_names_the_program_exactly_in_both_styles() {
+    let key_hex = hex(&Identity::from_seed([9; 32]).public_key_bytes());
+    for program in ["shaar-client", "shaar client"] {
+        let dir = FixtureDir::new();
+        let state = first_run_state(&dir.0, Some(key_hex.clone()), None, program)
+            .await
+            .expect("first run MissingAddress");
+        let FirstRunState::MissingAddress { block, .. } = state else {
+            panic!("expected MissingAddress");
+        };
+        assert_eq!(
+            block[block.len() - 1],
+            format!("next step: run {program} {key_hex} <server-address>")
+        );
+    }
+}
+
+#[test]
+fn parse_usage_error_names_the_program_exactly_in_both_styles() {
+    for program in ["shaar-client", "shaar client"] {
+        let err = parse_invocation(
+            program,
+            ["client".into(), "a".into(), "b".into(), "c".into()],
+        )
+        .expect_err("usage error");
+        assert_eq!(
+            err,
+            format!("usage: {program} [--config PATH] | [server-key [server-address]]")
+        );
+    }
+}
+
+#[tokio::test]
 async fn first_run_ready_pins_server_and_announces_the_allowlist_key() {
     let dir = FixtureDir::new();
     let key_hex = hex(&Identity::from_seed([9; 32]).public_key_bytes());
@@ -155,6 +211,7 @@ async fn first_run_ready_pins_server_and_announces_the_allowlist_key() {
         &dir.0,
         Some(key_hex.clone()),
         Some("127.0.0.1:9".to_owned()),
+        "shaar-client",
     )
     .await
     .expect("first run Ready");
@@ -197,6 +254,7 @@ async fn second_first_run_reuses_the_provisioned_directory_and_config() {
         &dir.0,
         Some(key_hex.clone()),
         Some("127.0.0.1:9".to_owned()),
+        "shaar-client",
     )
     .await
     .expect("first run");
@@ -210,9 +268,14 @@ async fn second_first_run_reuses_the_provisioned_directory_and_config() {
     };
     let first_key = first_identity.public_key_bytes();
 
-    let second = first_run_state(&dir.0, Some(key_hex), Some("127.0.0.1:9".to_owned()))
-        .await
-        .expect("second run");
+    let second = first_run_state(
+        &dir.0,
+        Some(key_hex),
+        Some("127.0.0.1:9".to_owned()),
+        "shaar-client",
+    )
+    .await
+    .expect("second run");
     assert_eq!(dir.read_bytes(), bytes, "client.ktav must not be rewritten");
     let FirstRunState::Ready {
         block, identity, ..
@@ -249,6 +312,7 @@ async fn first_run_never_overwrites_a_pre_existing_config() {
         &dir.0,
         Some(override_hex.clone()),
         Some("127.0.0.1:9".to_owned()),
+        "shaar-client",
     )
     .await
     .expect("first run Ready");
@@ -274,6 +338,7 @@ async fn first_run_rejects_an_invalid_server_key() {
         &dir.0,
         Some("not-a-key".to_owned()),
         Some("127.0.0.1:9".to_owned()),
+        "shaar-client",
     )
     .await
     else {
@@ -285,9 +350,14 @@ async fn first_run_rejects_an_invalid_server_key() {
 #[tokio::test]
 async fn first_run_keeps_a_digit_only_server_key_as_a_string() {
     let dir = FixtureDir::new();
-    let state = first_run_state(&dir.0, Some("1".repeat(64)), Some("127.0.0.1:9".to_owned()))
-        .await
-        .expect("digit-only key is a valid 32-byte hex key");
+    let state = first_run_state(
+        &dir.0,
+        Some("1".repeat(64)),
+        Some("127.0.0.1:9".to_owned()),
+        "shaar-client",
+    )
+    .await
+    .expect("digit-only key is a valid 32-byte hex key");
     let FirstRunState::Ready { config, .. } = state else {
         panic!("expected Ready");
     };

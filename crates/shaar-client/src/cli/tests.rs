@@ -57,7 +57,17 @@ impl Drop for Fixture {
 }
 
 async fn run(parts: &[&str]) -> Result<Vec<String>, String> {
-    execute(parsed(parts)).await
+    execute(parsed(parts), "shaar-client").await
+}
+
+async fn run_as(program: &'static str, parts: &[&str]) -> Result<Vec<String>, String> {
+    let arguments = std::iter::once(program.to_owned())
+        .chain(parts.iter().map(|part| part.to_string()))
+        .collect::<Vec<_>>();
+    match parse_named(program, arguments) {
+        Ok(invocation) => execute(invocation, program).await,
+        Err(error) => panic!("{parts:?} must parse, got {error:?}"),
+    }
 }
 
 #[test]
@@ -264,6 +274,44 @@ async fn init_pins_the_server_and_prints_the_key_to_give_it() {
 }
 
 #[tokio::test]
+async fn init_guidance_lines_name_the_invocation_program_exactly() {
+    let server: &str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+    for (program, prefix, server_prefix) in [
+        ("shaar-client", "shaar-client", "shaar-server"),
+        (CLIENT_PROGRAM, "shaar client", "shaar server"),
+    ] {
+        let fixture = Fixture::new();
+        let lines = run_as(program, &["init", server, "--dir", fixture.dir()])
+            .await
+            .unwrap();
+        let own = lines
+            .iter()
+            .find_map(|line| line.strip_prefix("public_key="))
+            .expect("the summary carries the client key");
+        assert!(lines.contains(&format!(
+            "network: public DHT bootstrap hosts and Yggdrasil peers (switch with `{prefix} config network private`)"
+        )));
+        assert!(lines.contains(&format!(
+            "on the Server run: {server_prefix} allow add {own}"
+        )));
+        assert!(lines.contains(&format!("then run: {prefix} connect")));
+    }
+}
+
+#[test]
+fn the_missing_config_message_names_the_invocation_program_exactly() {
+    let path = std::path::Path::new("client.ktav");
+    assert_eq!(
+        crate::missing_config_message("shaar-client", path),
+        "no configuration at client.ktav: run `shaar-client init <server-key>` first"
+    );
+    assert_eq!(
+        crate::missing_config_message(CLIENT_PROGRAM, path),
+        "no configuration at client.ktav: run `shaar client init <server-key>` first"
+    );
+}
+
+#[tokio::test]
 async fn a_private_init_needs_the_address_and_writes_a_direct_only_file() {
     let fixture = Fixture::new();
     let lines = run(&[
@@ -347,7 +395,7 @@ async fn a_missing_file_is_reported_and_connect_is_not_an_administration_command
         .await
         .unwrap_err();
     assert_eq!(none, "could not read the configuration");
-    let error = execute(Invocation::Connect(Place::default()))
+    let error = execute(Invocation::Connect(Place::default()), "shaar-client")
         .await
         .unwrap_err();
     assert_eq!(error, "connect is not an administration command");

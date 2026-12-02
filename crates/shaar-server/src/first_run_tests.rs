@@ -125,10 +125,22 @@ fn parse_unknown_flag_is_a_usage_error() {
     assert!(err.contains("usage: shaar-server"), "unexpected: {err}");
 }
 
+#[test]
+fn parse_usage_error_names_the_program_exactly_in_both_styles() {
+    for program in ["shaar-server", "shaar server"] {
+        let err = parse_invocation(program, [os("shaar-server"), os("a"), os("b")])
+            .expect_err("usage error");
+        assert_eq!(
+            err,
+            format!("usage: {program} [--config <path.ktav> | <target>]")
+        );
+    }
+}
+
 #[tokio::test]
 async fn first_run_with_target_provisions_and_announces() {
     let dir = FixtureDir::new();
-    let state = first_run_state(&dir.0, Some("127.0.0.1:8080".to_owned()))
+    let state = first_run_state(&dir.0, Some("127.0.0.1:8080".to_owned()), "shaar-server")
         .await
         .expect("first run ready");
     let FirstRunState::Ready {
@@ -187,7 +199,7 @@ async fn first_run_with_target_provisions_and_announces() {
 #[tokio::test]
 async fn second_first_run_keeps_files_and_key() {
     let dir = FixtureDir::new();
-    let first = first_run_state(&dir.0, Some("127.0.0.1:8080".to_owned()))
+    let first = first_run_state(&dir.0, Some("127.0.0.1:8080".to_owned()), "shaar-server")
         .await
         .expect("first run");
     let bytes = dir.read_bytes();
@@ -200,7 +212,7 @@ async fn second_first_run_keeps_files_and_key() {
     };
     let first_key = first_identity.public_key_bytes();
 
-    let second = first_run_state(&dir.0, Some("127.0.0.1:8080".to_owned()))
+    let second = first_run_state(&dir.0, Some("127.0.0.1:8080".to_owned()), "shaar-server")
         .await
         .expect("second run");
     assert_eq!(dir.read_bytes(), bytes, "server.ktav must not be rewritten");
@@ -223,9 +235,29 @@ async fn second_first_run_keeps_files_and_key() {
 }
 
 #[tokio::test]
+async fn missing_target_guidance_names_the_program_exactly_in_both_styles() {
+    for program in ["shaar-server", "shaar server"] {
+        let dir = FixtureDir::new();
+        let state = first_run_state(&dir.0, None, program)
+            .await
+            .expect("provisioning itself succeeds");
+        let FirstRunState::MissingTarget { block, .. } = state else {
+            panic!("expected MissingTarget");
+        };
+        assert_eq!(
+            block[block.len() - 1],
+            format!(
+                "next step: run {program} <target:port> or set target: in {}",
+                dir.server_dir().join("server.ktav").display()
+            )
+        );
+    }
+}
+
+#[tokio::test]
 async fn first_run_without_target_reports_missing_target() {
     let dir = FixtureDir::new();
-    let state = first_run_state(&dir.0, None)
+    let state = first_run_state(&dir.0, None, "shaar-server")
         .await
         .expect("provisioning itself succeeds");
     let FirstRunState::MissingTarget { block, error } = state else {
@@ -260,7 +292,7 @@ async fn first_run_never_overwrites_a_pre_existing_config() {
     );
     std::fs::write(dir.config_path(), &sentinel).expect("sentinel write");
 
-    let state = first_run_state(&dir.0, Some("127.0.0.1:8080".to_owned()))
+    let state = first_run_state(&dir.0, Some("127.0.0.1:8080".to_owned()), "shaar-server")
         .await
         .expect("first run ready");
     let FirstRunState::Ready { config, .. } = state else {
@@ -278,7 +310,8 @@ async fn first_run_never_overwrites_a_pre_existing_config() {
 #[tokio::test]
 async fn first_run_rejects_an_invalid_positional_target() {
     let dir = FixtureDir::new();
-    let Err(err) = first_run_state(&dir.0, Some("not-an-address".to_owned())).await else {
+    let Err(err) = first_run_state(&dir.0, Some("not-an-address".to_owned()), "shaar-server").await
+    else {
         panic!("invalid target must fail");
     };
     assert!(err.contains("field `target`"), "unexpected: {err}");
@@ -295,7 +328,7 @@ async fn positional_target_overrides_a_configured_target_line() {
     );
     std::fs::write(dir.config_path(), &file_text).expect("config write");
 
-    let state = first_run_state(&dir.0, Some("127.0.0.1:8080".to_owned()))
+    let state = first_run_state(&dir.0, Some("127.0.0.1:8080".to_owned()), "shaar-server")
         .await
         .expect("first run ready");
     let FirstRunState::Ready { config, .. } = state else {
@@ -311,4 +344,43 @@ async fn positional_target_overrides_a_configured_target_line() {
         file_text.as_bytes(),
         "file bytes must remain untouched"
     );
+}
+
+#[tokio::test]
+async fn init_guidance_lines_name_the_invocation_program_exactly() {
+    use super::cli::init;
+    for (program, prefix) in [
+        ("shaar-server", "shaar-server"),
+        ("shaar server", "shaar server"),
+    ] {
+        let dir = FixtureDir::new();
+        let lines = init(Some(dir.0.clone()), false, program).await.unwrap();
+        let public_key = lines
+            .iter()
+            .find_map(|line| line.strip_prefix("public_key="))
+            .expect("the summary carries the public key");
+        assert!(lines.contains(&format!(
+            "network: public DHT bootstrap hosts and Yggdrasil peers (switch with `{prefix} config network private`)"
+        )));
+        assert_eq!(
+            lines[lines.len() - 2],
+            format!(
+                "next step: {prefix} config set target 127.0.0.1:<port of the service to forward to>"
+            )
+        );
+        assert_eq!(
+            lines[lines.len() - 1],
+            format!("clients connect with this address: {public_key}")
+        );
+        let again = init(Some(dir.0.clone()), false, program).await.unwrap();
+        assert_eq!(
+            again
+                .iter()
+                .find(|line| line.contains("existing configuration was kept"))
+                .map(String::as_str),
+            Some(format!(
+                "network: unchanged, the existing configuration was kept (see `{program} config network`)"
+            ).as_str()),
+        );
+    }
 }

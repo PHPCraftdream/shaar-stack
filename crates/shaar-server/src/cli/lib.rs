@@ -99,8 +99,8 @@ pub async fn run_as(program: &'static str, args: Vec<std::ffi::OsString>) -> Exi
         }
     };
     let result = match invocation {
-        Invocation::Config(path) => run_from_config(path, None).await,
-        Invocation::FirstRun { target } => run_first_run(target).await,
+        Invocation::Config(path) => run_from_config(path, None, program).await,
+        Invocation::FirstRun { target } => run_first_run(target, program).await,
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -122,7 +122,11 @@ pub fn is_server_role_invocation(args: &[std::ffi::OsString]) -> bool {
     cli::is_cli_invocation(args)
 }
 
-async fn run_from_config(config_path: PathBuf, target: Option<String>) -> Result<(), String> {
+async fn run_from_config(
+    config_path: PathBuf,
+    target: Option<String>,
+    program: &'static str,
+) -> Result<(), String> {
     let overrides = ServerOverrides {
         target,
         ..ServerOverrides::default()
@@ -134,7 +138,7 @@ async fn run_from_config(config_path: PathBuf, target: Option<String>) -> Result
         .await
         .map_err(|error| shaar::identity::key_load_message(&error))?;
     let keys = test_support::read_allowlist(config.allowlist_path()).await?;
-    run_configured(config, identity, keys, None).await
+    run_configured(config, identity, keys, None, program).await
 }
 
 enum FirstRunState {
@@ -150,7 +154,11 @@ enum FirstRunState {
     },
 }
 
-async fn first_run_state(base: &Path, target: Option<String>) -> Result<FirstRunState, String> {
+async fn first_run_state(
+    base: &Path,
+    target: Option<String>,
+    program: &'static str,
+) -> Result<FirstRunState, String> {
     let provisioned = provision(Role::Server, base, None, None)
         .await
         .map_err(|error| format!("first run: {error}"))?;
@@ -168,7 +176,7 @@ async fn first_run_state(base: &Path, target: Option<String>) -> Result<FirstRun
             let mut block = first_run_summary_lines(Role::Server, report, &identity);
             block.push("no forward target configured".to_owned());
             block.push(format!(
-                "next step: run shaar-server <target:port> or set target: in {}",
+                "next step: run {program} <target:port> or set target: in {}",
                 report.paths.config.display()
             ));
             return Ok(FirstRunState::MissingTarget {
@@ -210,30 +218,34 @@ async fn first_run_state(base: &Path, target: Option<String>) -> Result<FirstRun
     })
 }
 
-async fn run_first_run(target: Option<String>) -> Result<(), String> {
+async fn run_first_run(target: Option<String>, program: &'static str) -> Result<(), String> {
     let base =
         shaar::identity::default_data_dir().map_err(|error| format!("first run: {error}"))?;
-    run_first_run_in(base, target).await
+    run_first_run_in(base, target, program).await
 }
 
 /// The `run` subcommand: the same three starts as the legacy forms, in the chosen place.
-async fn run_command(place: cli::Place, target: Option<String>) -> ExitCode {
+async fn run_command(place: cli::Place, target: Option<String>, program: &'static str) -> ExitCode {
     let result = match (place.config, place.dir) {
-        (Some(path), _) => run_from_config(path, target).await,
-        (None, Some(dir)) => run_first_run_in(dir, target).await,
-        (None, None) => run_first_run(target).await,
+        (Some(path), _) => run_from_config(path, target, program).await,
+        (None, Some(dir)) => run_first_run_in(dir, target, program).await,
+        (None, None) => run_first_run(target, program).await,
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("shaar-server: {error}");
+            eprintln!("{program}: {error}");
             ExitCode::FAILURE
         }
     }
 }
 
-async fn run_first_run_in(base: PathBuf, target: Option<String>) -> Result<(), String> {
-    match first_run_state(&base, target).await? {
+async fn run_first_run_in(
+    base: PathBuf,
+    target: Option<String>,
+    program: &'static str,
+) -> Result<(), String> {
+    match first_run_state(&base, target, program).await? {
         FirstRunState::MissingTarget { block, error } => {
             for line in &block {
                 println!("{line}");
@@ -245,7 +257,7 @@ async fn run_first_run_in(base: PathBuf, target: Option<String>) -> Result<(), S
             identity,
             keys,
             block,
-        } => run_configured(*config, *identity, keys, Some(&block)).await,
+        } => run_configured(*config, *identity, keys, Some(&block), program).await,
     }
 }
 
@@ -254,6 +266,7 @@ async fn run_configured(
     identity: Identity,
     keys: Vec<PublicKey>,
     announce: Option<&[String]>,
+    program: &'static str,
 ) -> Result<(), String> {
     let allowlist =
         Allowlist::new(&keys).map_err(|_| "allowlist exceeds 256 entries".to_owned())?;
@@ -269,7 +282,7 @@ async fn run_configured(
         for byte in identity.public_key_bytes() {
             write!(&mut key_hex, "{byte:02x}").expect("hex formatting cannot fail");
         }
-        eprintln!("shaar-server: composed startup: public_key={key_hex} fallback={fallback}");
+        eprintln!("{program}: composed startup: public_key={key_hex} fallback={fallback}");
         let limits =
             Limits::new(MAX_SESSIONS).map_err(|_| "session limit out of range".to_owned())?;
         // Truthful signal errors: a failed console handler is reported, not
@@ -337,24 +350,18 @@ async fn run_configured(
     }
     // Legacy direct-only path: no network settings configured.
     eprintln!(
-        "shaar-server: warning: {}",
+        "{program}: warning: {}",
         direct_only_notice(config.fallback())
     );
     let bind = config.bind();
     if bind.ip().is_unspecified() {
+        eprintln!("{program}: warning: signal negotiation is unsupported; direct connections only");
         eprintln!(
-            "shaar-server: warning: signal negotiation is unsupported; direct connections only"
+            "{program}: listening on wildcard bind {bind}; this is not a dialable destination"
         );
-        eprintln!(
-            "shaar-server: listening on wildcard bind {bind}; this is not a dialable destination"
-        );
-        eprintln!(
-            "shaar-server: provide clients a reachable host address and port for this listener"
-        );
+        eprintln!("{program}: provide clients a reachable host address and port for this listener");
     } else {
-        eprintln!(
-            "shaar-server: warning: signal negotiation is unsupported; direct connections only"
-        );
+        eprintln!("{program}: warning: signal negotiation is unsupported; direct connections only");
     }
     let mut endpoint = Endpoint::bind(
         &identity,
@@ -377,7 +384,7 @@ async fn run_configured(
 
     let target = config.target();
     let mut shutdown = Box::pin(shutdown_signal());
-    let outcome = server_loop(&mut endpoint, target, MAX_SESSIONS, &mut shutdown).await;
+    let outcome = server_loop(&mut endpoint, target, MAX_SESSIONS, &mut shutdown, program).await;
     endpoint.close().await;
     outcome
 }
@@ -413,8 +420,17 @@ async fn server_loop(
     target: std::net::SocketAddr,
     session_limit: usize,
     shutdown: &mut std::pin::Pin<Box<impl std::future::Future<Output = std::io::Result<()>>>>,
+    program: &'static str,
 ) -> Result<(), String> {
-    server_loop_with_sessions(endpoint, target, session_limit, shutdown, JoinSet::new()).await
+    server_loop_with_sessions(
+        endpoint,
+        target,
+        session_limit,
+        shutdown,
+        JoinSet::new(),
+        program,
+    )
+    .await
 }
 
 async fn server_loop_with_sessions(
@@ -423,6 +439,7 @@ async fn server_loop_with_sessions(
     session_limit: usize,
     shutdown: &mut std::pin::Pin<Box<impl std::future::Future<Output = std::io::Result<()>>>>,
     mut sessions: JoinSet<Result<ServeReport, ForwardError>>,
+    program: &'static str,
 ) -> Result<(), String> {
     server_loop_with_gate(
         endpoint,
@@ -431,6 +448,7 @@ async fn server_loop_with_sessions(
         shutdown,
         &mut sessions,
         || std::future::ready(()),
+        program,
     )
     .await
 }
@@ -462,6 +480,7 @@ async fn server_loop_with_gate<F, G>(
     shutdown: &mut std::pin::Pin<Box<impl std::future::Future<Output = std::io::Result<()>>>>,
     sessions: &mut JoinSet<Result<ServeReport, ForwardError>>,
     after_serve: F,
+    program: &'static str,
 ) -> Result<(), String>
 where
     F: Fn() -> G + Clone + Send + 'static,
@@ -536,7 +555,7 @@ where
                         });
                     }
                     Err(shaar::network::NetworkError::Closed) => break 'run Err("SDK endpoint closed unexpectedly".into()),
-                    Err(error) => eprintln!("shaar-server: rejected/failed session: {error}"),
+                    Err(error) => eprintln!("{program}: rejected/failed session: {error}"),
                 }
             }
         }

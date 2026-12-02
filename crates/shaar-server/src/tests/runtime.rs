@@ -58,8 +58,14 @@ async fn actual_loop_shutdown_joins_inflight_stream_and_releases_udp_bind() {
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
         let mut shutdown = Box::pin(async move { stop_rx.await.map_err(std::io::Error::other) });
         let loop_task = tokio::spawn(async move {
-            let result =
-                super::super::server_loop(&mut server, target_addr, 1, &mut shutdown).await;
+            let result = super::super::server_loop(
+                &mut server,
+                target_addr,
+                1,
+                &mut shutdown,
+                "shaar-server",
+            )
+            .await;
             server.close().await;
             result
         });
@@ -90,8 +96,14 @@ async fn actual_loop_denial_has_no_target_connection_and_capacity_recovers() {
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
         let mut shutdown = Box::pin(async move { stop_rx.await.map_err(std::io::Error::other) });
         let loop_task = tokio::spawn(async move {
-            let result =
-                super::super::server_loop(&mut server, target_addr, 1, &mut shutdown).await;
+            let result = super::super::server_loop(
+                &mut server,
+                target_addr,
+                1,
+                &mut shutdown,
+                "shaar-server",
+            )
+            .await;
             server.close().await;
             result
         });

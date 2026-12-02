@@ -110,6 +110,7 @@ async fn ready_session_waits_for_server_worker_capacity() {
                 &mut shutdown,
                 &mut workers,
                 || std::future::ready(()),
+                "shaar-server",
             );
             tokio::pin!(runtime);
             {

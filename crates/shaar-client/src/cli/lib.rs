@@ -3,6 +3,10 @@
 #[path = "mod.rs"]
 mod cli;
 
+mod legacy;
+
+use legacy::{Invocation, parse_invocation};
+
 use std::{
     error::Error, fmt::Write as _, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration,
 };
@@ -30,41 +34,6 @@ const MAX_CLIENTS: usize = 16;
 const MAX_ATTEMPTS: u32 = 3;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const BACKOFF: Duration = Duration::from_millis(250);
-
-/// Startup selection: explicit config file, zero-config auto mode, or the
-/// guided first run with positional server key/address.
-#[derive(Debug, PartialEq, Eq)]
-enum Invocation {
-    Config(PathBuf),
-    Auto,
-    FirstRun {
-        server: Option<String>,
-        server_address: Option<String>,
-    },
-}
-
-fn parse_invocation(args: impl IntoIterator<Item = String>) -> Result<Invocation, &'static str> {
-    let mut args = args.into_iter();
-    let _ = args.next();
-    let positionals: Vec<String> = args.collect();
-    match positionals.as_slice() {
-        [] => Ok(Invocation::Auto),
-        [flag, path] if flag == "--config" && !path.is_empty() => {
-            Ok(Invocation::Config(path.into()))
-        }
-        [server] if !server.starts_with('-') => Ok(Invocation::FirstRun {
-            server: Some(server.clone()),
-            server_address: None,
-        }),
-        [server, address] if !server.starts_with('-') && !address.starts_with('-') => {
-            Ok(Invocation::FirstRun {
-                server: Some(server.clone()),
-                server_address: Some(address.clone()),
-            })
-        }
-        _ => Err("usage: shaar-client [--config PATH] | [server-key [server-address]]"),
-    }
-}
 
 async fn read_config(
     path: &std::path::Path,
@@ -183,7 +152,10 @@ async fn abort_workers(
 }
 
 /// cancel-safe: NO — dropping the binary future can abandon joined cleanup.
-async fn run_from_config(config_path: PathBuf) -> Result<(), Box<dyn Error>> {
+async fn run_from_config(
+    config_path: PathBuf,
+    program: &'static str,
+) -> Result<(), Box<dyn Error>> {
     let config = read_config(
         &config_path,
         &ClientOverrides::default(),
@@ -193,7 +165,7 @@ async fn run_from_config(config_path: PathBuf) -> Result<(), Box<dyn Error>> {
     let identity =
         shaar::identity::load_unlocked_default(config.key_file().to_path_buf(), "Key password: ")
             .await?;
-    run_configured(config, identity, None).await
+    run_configured(config, identity, None, program).await
 }
 
 /// Shared startup tail: composed or legacy direct-only. `announce` lines are
@@ -202,6 +174,7 @@ async fn run_configured(
     config: ClientConfig,
     identity: Identity,
     announce: Option<&[String]>,
+    program: &'static str,
 ) -> Result<(), Box<dyn Error>> {
     let key_hex = peer_from_config(&config)?;
     // Composed startup: the shared role layer owns dialing and fallback; the
@@ -217,7 +190,7 @@ async fn run_configured(
             None => "none".to_owned(),
         };
         eprintln!(
-            "shaar-client: {}",
+            "{program}: {}",
             composed_banner(&identity, &key_hex, fallback, &hint)
         );
         let limits = Limits::new(1).map_err(|_| "client session limit out of range")?;
@@ -299,10 +272,10 @@ async fn run_configured(
         .ok_or("server_address is required for direct-only operation without network settings")?;
     match config.fallback() {
         Fallback::Standby => eprintln!(
-            "shaar-client: no composed network settings; running direct-only; configured fallback standby is not active"
+            "{program}: no composed network settings; running direct-only; configured fallback standby is not active"
         ),
         Fallback::Signal => eprintln!(
-            "shaar-client: no composed network settings; running direct-only; configured fallback signal is not active"
+            "{program}: no composed network settings; running direct-only; configured fallback signal is not active"
         ),
     }
     let listener = TcpListener::bind(config.listen()).await?;
@@ -314,7 +287,7 @@ async fn run_configured(
     let endpoint = Endpoint::bind(&identity, bind, Allowlist::default(), Limits::new(1)?).await?;
     println!("listening={}", listener.local_addr()?);
     print_announce(announce);
-    coordinate(listener, endpoint, key_hex, address).await
+    coordinate(listener, endpoint, key_hex, address, program).await
 }
 
 /// Print the first-run guidance block, one line per stdout line, in order.
@@ -330,10 +303,10 @@ async fn legacy_config_present(path: &std::path::Path) -> Result<bool, std::io::
     tokio::fs::try_exists(path).await
 }
 
-async fn run_auto() -> Result<(), Box<dyn Error>> {
+async fn run_auto(program: &'static str) -> Result<(), Box<dyn Error>> {
     match legacy_config_present(std::path::Path::new("client.ktav")).await {
-        Ok(true) => run_from_config(PathBuf::from("client.ktav")).await,
-        Ok(false) => run_first_run(None, None).await,
+        Ok(true) => run_from_config(PathBuf::from("client.ktav"), program).await,
+        Ok(false) => run_first_run(None, None, program).await,
         Err(error) => Err(error.into()),
     }
 }
@@ -360,6 +333,7 @@ async fn first_run_state(
     base: &std::path::Path,
     server: Option<String>,
     server_address: Option<String>,
+    program: &'static str,
 ) -> Result<FirstRunState, String> {
     let provisioned = provision(
         Role::Client,
@@ -391,9 +365,9 @@ async fn first_run_state(
             {
                 let mut block = summary;
                 block.push("no server key configured".to_owned());
-                block.push(
-                    "next step: run shaar-client <server-public-key> <server-address>".to_owned(),
-                );
+                block.push(format!(
+                    "next step: run {program} <server-public-key> <server-address>"
+                ));
                 return Ok(FirstRunState::MissingKey {
                     block,
                     error: error.to_string(),
@@ -406,7 +380,7 @@ async fn first_run_state(
         let mut block = summary;
         block.push("no server address configured".to_owned());
         block.push(format!(
-            "next step: run shaar-client {} <server-address>",
+            "next step: run {program} {} <server-address>",
             hex_bytes(config.server_key_bytes())
         ));
         return Ok(FirstRunState::MissingAddress {
@@ -441,9 +415,10 @@ async fn first_run_state(
 async fn run_first_run(
     server: Option<String>,
     server_address: Option<String>,
+    program: &'static str,
 ) -> Result<(), Box<dyn Error>> {
     let base = default_data_dir().map_err(|error| format!("first run: {error}"))?;
-    match first_run_state(&base, server, server_address).await {
+    match first_run_state(&base, server, server_address, program).await {
         Err(error) => Err(error.into()),
         Ok(FirstRunState::MissingKey { block, error })
         | Ok(FirstRunState::MissingAddress { block, error }) => {
@@ -456,7 +431,7 @@ async fn run_first_run(
             config,
             identity,
             block,
-        }) => run_configured(*config, *identity, Some(block.as_slice())).await,
+        }) => run_configured(*config, *identity, Some(block.as_slice()), program).await,
     }
 }
 
@@ -465,10 +440,18 @@ async fn coordinate(
     endpoint: Endpoint,
     key_hex: String,
     address: SocketAddr,
+    program: &'static str,
 ) -> Result<(), Box<dyn Error>> {
-    coordinate_until(listener, endpoint, key_hex, address, shutdown_signal())
-        .await
-        .map_err(|error| error as Box<dyn Error>)
+    coordinate_until(
+        listener,
+        endpoint,
+        key_hex,
+        address,
+        shutdown_signal(),
+        program,
+    )
+    .await
+    .map_err(|error| error as Box<dyn Error>)
 }
 
 /// cancel-safe: NO — dropping a listener can discard a notification.
@@ -503,6 +486,7 @@ async fn coordinate_until<F: std::future::Future<Output = Result<(), std::io::Er
     key_hex: String,
     address: SocketAddr,
     shutdown: F,
+    program: &'static str,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     coordinate_with_workers(
         listener,
@@ -511,6 +495,7 @@ async fn coordinate_until<F: std::future::Future<Output = Result<(), std::io::Er
         address,
         shutdown,
         JoinSet::new(),
+        program,
     )
     .await
 }
@@ -522,6 +507,7 @@ async fn coordinate_with_workers<F: std::future::Future<Output = Result<(), std:
     address: SocketAddr,
     shutdown: F,
     mut workers: JoinSet<Result<ForwardStats, ForwardError>>,
+    program: &'static str,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let mut session: Option<Arc<Session>> = None;
     let mut stopping = Box::pin(shutdown);
@@ -560,7 +546,7 @@ async fn coordinate_with_workers<F: std::future::Future<Output = Result<(), std:
                         }
                         result = dial(&endpoint, &key_hex, address) => match result {
                             Ok(value) => Some(value),
-                            Err(error) => { eprintln!("shaar-client: dial failed: {error}"); None }
+                            Err(error) => { eprintln!("{program}: dial failed: {error}"); None }
                         }
                     };
                     let Some(connected) = connected else { continue; };
@@ -615,13 +601,13 @@ pub async fn run_as(program: &'static str, args: Vec<String>) -> std::process::E
     if cli::is_cli_invocation(&args) {
         return cli::main_as(program, args).await;
     }
-    let result = match parse_invocation(args) {
-        Ok(Invocation::Config(path)) => run_from_config(path).await,
-        Ok(Invocation::Auto) => run_auto().await,
+    let result = match parse_invocation(program, args) {
+        Ok(Invocation::Config(path)) => run_from_config(path, program).await,
+        Ok(Invocation::Auto) => run_auto(program).await,
         Ok(Invocation::FirstRun {
             server,
             server_address,
-        }) => run_first_run(server, server_address).await,
+        }) => run_first_run(server, server_address, program).await,
         Err(error) => Err(error.into()),
     };
     match result {
@@ -645,15 +631,11 @@ pub fn is_client_role_invocation(program_args: &[String]) -> bool {
 }
 
 /// The `connect` subcommand: the legacy `--config` start on the file of the chosen place.
-async fn connect_command(place: cli::Place) -> std::process::ExitCode {
+async fn connect_command(place: cli::Place, program: &'static str) -> std::process::ExitCode {
     let result: Result<(), Box<dyn Error>> = match cli::config_path(&place) {
         Ok(path) => match tokio::fs::try_exists(&path).await {
-            Ok(true) => run_from_config(path).await,
-            Ok(false) => Err(format!(
-                "no configuration at {}: run `shaar-client init <server-key>` first",
-                path.display()
-            )
-            .into()),
+            Ok(true) => run_from_config(path, program).await,
+            Ok(false) => Err(missing_config_message(program, &path).into()),
             Err(error) => Err(error.into()),
         },
         Err(error) => Err(error.into()),
@@ -661,10 +643,18 @@ async fn connect_command(place: cli::Place) -> std::process::ExitCode {
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("shaar-client: {error}");
+            eprintln!("{program}: {error}");
             std::process::ExitCode::FAILURE
         }
     }
+}
+
+/// The failure of `connect` before any `init`, naming the command of the running program.
+fn missing_config_message(program: &str, path: &std::path::Path) -> String {
+    format!(
+        "no configuration at {}: run `{program} init <server-key>` first",
+        path.display()
+    )
 }
 
 #[cfg(test)]
