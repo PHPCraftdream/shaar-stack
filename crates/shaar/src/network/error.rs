@@ -101,6 +101,13 @@ impl fmt::Display for NetworkError {
     }
 }
 
+impl NetworkError {
+    /// The operator line for a refused or failed session; the reason is a fixed text, never an address or a key.
+    pub(crate) fn rejected_line(&self) -> String {
+        format!("shaar: rejected/failed session: {self}")
+    }
+}
+
 impl Error for NetworkError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
@@ -111,6 +118,31 @@ impl Error for NetworkError {
             | Self::SignalingOperation(source)
             | Self::NativePath(source) => Some(source),
             _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::NetworkError;
+
+    #[test]
+    fn the_rejected_line_names_the_fixed_reason_of_each_kind() {
+        for (error, reason) in [
+            (NetworkError::Deadline, "handshake deadline exceeded"),
+            (NetworkError::AccessDenied, "peer is not allowed"),
+            (
+                NetworkError::PeerMismatch,
+                "authenticated peer does not match the pinned key",
+            ),
+            (NetworkError::Capacity, "session admission limit reached"),
+            (NetworkError::Closed, "endpoint or session is closed"),
+            (NetworkError::Protocol, "unexpected application protocol"),
+        ] {
+            assert_eq!(
+                error.rejected_line(),
+                format!("shaar: rejected/failed session: {reason}")
+            );
         }
     }
 }
