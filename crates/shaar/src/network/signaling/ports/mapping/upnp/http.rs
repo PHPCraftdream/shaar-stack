@@ -62,26 +62,62 @@ pub(super) async fn exchange(
         .map_err(|_| MapError::Silent)?
 }
 
-async fn read_response(stream: &mut TcpStream) -> Result<Response, MapError> {
+async fn read_response<R: tokio::io::AsyncRead + Unpin>(
+    stream: &mut R,
+) -> Result<Response, MapError> {
     let mut buffer = Vec::with_capacity(4096);
     let mut chunk = [0_u8; 4096];
+    let mut head_end = None;
+    let mut head = None;
+    let mut head_search_from = 0;
     loop {
-        if let Some(response) = parse(&buffer, false)? {
-            return Ok(response);
-        }
-        if buffer.len() >= MAX_RESPONSE {
+        if buffer.len() > MAX_RESPONSE {
             return Err(MapError::Unsupported);
         }
-        let read = stream.read(&mut chunk).await.map_err(|_| MapError::Io)?;
+        if let (Some(head_end), Some(head)) = (head_end, head.as_ref())
+            && let Some(response) = parse_body(&buffer[head_end + HEAD_END.len()..], head, false)?
+        {
+            return Ok(response);
+        }
+        let read_len = (MAX_RESPONSE - buffer.len() + 1).min(chunk.len());
+        let read = stream
+            .read(&mut chunk[..read_len])
+            .await
+            .map_err(|_| MapError::Io)?;
         if read == 0 {
-            return parse(&buffer, true)?.ok_or(MapError::Io);
+            return match (head_end, head.as_ref()) {
+                (Some(head_end), Some(head)) => {
+                    parse_body(&buffer[head_end + HEAD_END.len()..], head, true)?
+                        .ok_or(MapError::Io)
+                }
+                _ if buffer.len() >= MAX_HEAD + HEAD_END.len() => Err(MapError::Unsupported),
+                _ => Err(MapError::Io),
+            };
         }
         buffer.extend_from_slice(&chunk[..read]);
+        if head.is_none() {
+            if let Some(relative_end) = find(&buffer[head_search_from..], HEAD_END) {
+                let found_end = head_search_from + relative_end;
+                if found_end > MAX_HEAD {
+                    return Err(MapError::Unsupported);
+                }
+                head = Some(parse_head(&buffer[..found_end])?);
+                head_end = Some(found_end);
+            } else {
+                // Retain only the possible separator overlap for the next incremental search.
+                head_search_from = buffer.len().saturating_sub(HEAD_END.len() - 1);
+                if buffer.len() >= MAX_HEAD + HEAD_END.len() {
+                    return Err(MapError::Unsupported);
+                }
+            }
+        }
     }
 }
 
 /// The answer in `buffer` when it is complete. At the end of the stream (`eof`) a body without a
-/// length is complete too. `Ok(None)` means more bytes are needed.
+/// length is complete too. `Ok(None)` means more bytes are needed. The reader parses incrementally;
+/// this whole-buffer form is the reference the tests compare against.
+#[cfg(test)]
 fn parse(buffer: &[u8], eof: bool) -> Result<Option<Response>, MapError> {
     let Some(head_end) = find(buffer, HEAD_END) else {
         // A head of `MAX_HEAD` bytes may still be waiting for the rest of its separator.
@@ -94,7 +130,18 @@ fn parse(buffer: &[u8], eof: bool) -> Result<Option<Response>, MapError> {
     if head_end > MAX_HEAD {
         return Err(MapError::Unsupported);
     }
-    let head = std::str::from_utf8(&buffer[..head_end]).map_err(|_| MapError::Unsupported)?;
+    let head = parse_head(&buffer[..head_end])?;
+    parse_body(&buffer[head_end + HEAD_END.len()..], &head, eof)
+}
+
+struct ResponseHead {
+    status: u16,
+    length: Option<usize>,
+    chunked: bool,
+}
+
+fn parse_head(bytes: &[u8]) -> Result<ResponseHead, MapError> {
+    let head = std::str::from_utf8(bytes).map_err(|_| MapError::Unsupported)?;
     let mut lines = head.split("\r\n");
     let status = lines
         .next()
@@ -115,10 +162,17 @@ fn parse(buffer: &[u8], eof: bool) -> Result<Option<Response>, MapError> {
             chunked = true;
         }
     }
-    let body = &buffer[head_end + 4..];
-    let complete = if chunked {
+    Ok(ResponseHead {
+        status,
+        length,
+        chunked,
+    })
+}
+
+fn parse_body(body: &[u8], head: &ResponseHead, eof: bool) -> Result<Option<Response>, MapError> {
+    let complete = if head.chunked {
         dechunk(body)?
-    } else if let Some(length) = length {
+    } else if let Some(length) = head.length {
         if length > MAX_RESPONSE {
             return Err(MapError::Unsupported);
         }
@@ -128,7 +182,7 @@ fn parse(buffer: &[u8], eof: bool) -> Result<Option<Response>, MapError> {
     };
     match complete {
         Some(bytes) => Ok(Some(Response {
-            status,
+            status: head.status,
             body: String::from_utf8_lossy(&bytes).into_owned(),
         })),
         None if eof => Err(MapError::Io),
@@ -191,6 +245,280 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        io,
+        pin::Pin,
+        task::{Context, Poll},
+    };
+    use tokio::io::ReadBuf;
+
+    struct FakeStream {
+        bytes: Vec<u8>,
+        position: usize,
+        cuts: Vec<usize>,
+        next_cut: usize,
+        default_chunk: usize,
+        endless: bool,
+        reads: Vec<(usize, usize, usize)>,
+    }
+
+    impl FakeStream {
+        fn new(bytes: Vec<u8>, cuts: Vec<usize>, default_chunk: usize) -> Self {
+            Self {
+                bytes,
+                position: 0,
+                cuts,
+                next_cut: 0,
+                default_chunk,
+                endless: false,
+                reads: Vec::new(),
+            }
+        }
+
+        fn endless() -> Self {
+            Self {
+                bytes: b"HTTP/1.1 200 OK\r\n\r\n".to_vec(),
+                position: 0,
+                cuts: Vec::new(),
+                next_cut: 0,
+                default_chunk: usize::MAX,
+                endless: true,
+                reads: Vec::new(),
+            }
+        }
+    }
+
+    impl tokio::io::AsyncRead for FakeStream {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _context: &mut Context<'_>,
+            buffer: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            let requested = buffer.remaining();
+            let start = this.position;
+            while this.next_cut < this.cuts.len() && this.cuts[this.next_cut] <= this.position {
+                this.next_cut += 1;
+            }
+            let cut = this.cuts.get(this.next_cut).copied().unwrap_or(usize::MAX);
+            let count = requested
+                .min(this.default_chunk)
+                .min(cut.saturating_sub(this.position))
+                .min(this.bytes.len().saturating_sub(this.position));
+            if this.endless && count == 0 && requested > 0 {
+                let count = requested
+                    .min(this.default_chunk)
+                    .min(cut.saturating_sub(this.position));
+                buffer.put_slice(&[b'x'; 4096][..count]);
+                this.position += count;
+                this.reads.push((requested, start, count));
+                return Poll::Ready(Ok(()));
+            }
+            if !this.endless && count == 0 {
+                this.reads.push((requested, start, 0));
+                return Poll::Ready(Ok(()));
+            }
+            buffer.put_slice(&this.bytes[this.position..this.position + count]);
+            this.position += count;
+            this.reads.push((requested, start, count));
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Framing {
+        ContentLength,
+        UntilEof,
+        Chunked,
+    }
+
+    fn sized_answer(total: usize, framing: Framing) -> Vec<u8> {
+        let head = match framing {
+            Framing::ContentLength => "",
+            Framing::UntilEof => "HTTP/1.1 200 OK\r\n\r\n",
+            Framing::Chunked => "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+        };
+        match framing {
+            Framing::ContentLength => {
+                let mut body_len = total;
+                loop {
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {body_len}\r\n\r\n");
+                    let next = total - head.len();
+                    if next == body_len {
+                        return [head.as_bytes(), &vec![b'a'; body_len]].concat();
+                    }
+                    body_len = next;
+                }
+            }
+            Framing::UntilEof => {
+                let body_len = total - head.len();
+                [head.as_bytes(), &vec![b'a'; body_len]].concat()
+            }
+            Framing::Chunked => {
+                let mut body_len = total - head.len() - 7;
+                loop {
+                    let size_line = format!("{body_len:X}\r\n");
+                    let next = total - head.len() - size_line.len() - 7;
+                    if next == body_len {
+                        return [
+                            head.as_bytes(),
+                            size_line.as_bytes(),
+                            &vec![b'a'; body_len],
+                            b"\r\n0\r\n\r\n",
+                        ]
+                        .concat();
+                    }
+                    body_len = next;
+                }
+            }
+        }
+    }
+
+    fn assert_read_budgets(stream: &FakeStream) {
+        for &(requested, position, read) in &stream.reads {
+            assert!(position <= MAX_RESPONSE);
+            assert!(requested <= MAX_RESPONSE - position + 1);
+            assert!(requested <= 4096);
+            assert!(read <= requested);
+        }
+    }
+
+    fn assert_read_cuts(stream: &FakeStream, cuts: &[usize]) {
+        let mut next_cut = 0;
+        for &(_, start, read) in &stream.reads {
+            if next_cut < cuts.len() && start + read == cuts[next_cut] {
+                next_cut += 1;
+            }
+        }
+        assert_eq!(
+            next_cut,
+            cuts.len(),
+            "not all target cuts were read: {cuts:?}"
+        );
+    }
+
+    fn assert_final_overrun_read(stream: &FakeStream) {
+        assert_eq!(stream.position, MAX_RESPONSE + 1);
+        assert_eq!(stream.reads.last(), Some(&(1, MAX_RESPONSE, 1)));
+    }
+
+    #[tokio::test]
+    async fn the_reader_enforces_the_raw_response_cap_across_framings_and_splits() {
+        let framings = [Framing::ContentLength, Framing::UntilEof, Framing::Chunked];
+        for framing in framings {
+            for total in [MAX_RESPONSE, MAX_RESPONSE + 1] {
+                let answer = sized_answer(total, framing);
+                assert_eq!(answer.len(), total);
+                let head_len = find(&answer, HEAD_END).unwrap() + HEAD_END.len();
+                let mut cap_cuts = vec![head_len, MAX_RESPONSE - 1, MAX_RESPONSE];
+                if total > MAX_RESPONSE {
+                    cap_cuts.push(MAX_RESPONSE + 1);
+                }
+                let mut deliveries = vec![Vec::new(), vec![head_len], cap_cuts];
+                if total > MAX_RESPONSE
+                    && matches!(framing, Framing::ContentLength | Framing::Chunked)
+                {
+                    deliveries.push(vec![MAX_RESPONSE - 4095]);
+                }
+                for cuts in deliveries {
+                    let mut stream = FakeStream::new(answer.clone(), cuts.clone(), usize::MAX);
+                    let result = read_response(&mut stream).await;
+                    if total == MAX_RESPONSE {
+                        let response = result.expect("exactly the cap is accepted");
+                        assert_eq!(response.status, 200);
+                    } else {
+                        assert!(matches!(result, Err(MapError::Unsupported)));
+                        if matches!(framing, Framing::ContentLength | Framing::Chunked)
+                            && cuts.len() == 1
+                            && cuts[0] == MAX_RESPONSE - 4095
+                        {
+                            assert_eq!(
+                                stream.reads.last(),
+                                Some(&(4096, MAX_RESPONSE - 4095, 4096))
+                            );
+                        } else {
+                            assert_final_overrun_read(&stream);
+                        }
+                    }
+                    assert_eq!(stream.position, total);
+                    assert_read_cuts(&stream, &cuts);
+                    assert_read_budgets(&stream);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_reader_enforces_the_raw_response_cap_with_one_byte_reads() {
+        let framings = [Framing::ContentLength, Framing::UntilEof, Framing::Chunked];
+        for framing in framings {
+            for total in [MAX_RESPONSE, MAX_RESPONSE + 1] {
+                let answer = sized_answer(total, framing);
+                assert_eq!(answer.len(), total);
+                let head_len = find(&answer, HEAD_END).unwrap() + HEAD_END.len();
+                let expected_body_len = match framing {
+                    Framing::ContentLength | Framing::UntilEof => total - head_len,
+                    Framing::Chunked => {
+                        let line_end = find(&answer[head_len..], b"\r\n").unwrap();
+                        usize::from_str_radix(
+                            std::str::from_utf8(&answer[head_len..head_len + line_end]).unwrap(),
+                            16,
+                        )
+                        .unwrap()
+                    }
+                };
+                // For chunked framing the size line precedes the payload, so incomplete payloads
+                // are rejected by a constant-time length check rather than rescanning the body.
+                let mut stream = FakeStream::new(answer, Vec::new(), 1);
+                let result = read_response(&mut stream).await;
+                if total == MAX_RESPONSE {
+                    let response = result.expect("exactly the cap is accepted");
+                    assert_eq!(response.status, 200);
+                    assert_eq!(response.body.len(), expected_body_len);
+                    assert!(response.body.bytes().all(|byte| byte == b'a'));
+                } else {
+                    assert!(matches!(result, Err(MapError::Unsupported)));
+                }
+                assert_eq!(stream.position, total);
+                assert_eq!(
+                    stream.reads.iter().map(|&(_, _, read)| read).sum::<usize>(),
+                    total
+                );
+                assert!(stream.reads.iter().all(|&(_, _, read)| read <= 1));
+                assert_read_budgets(&stream);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_reader_handles_one_byte_reads() {
+        let framings = [Framing::ContentLength, Framing::UntilEof, Framing::Chunked];
+        for framing in framings {
+            let answer = sized_answer(256, framing);
+            let mut stream = FakeStream::new(answer.clone(), Vec::new(), 1);
+            let response = read_response(&mut stream)
+                .await
+                .expect("small response is accepted");
+            assert_eq!(response.status, 200);
+            assert_eq!(stream.position, answer.len());
+            assert_read_budgets(&stream);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_reader_stops_an_endless_stream_after_one_overrun_byte() {
+        let mut stream = FakeStream::endless();
+        assert!(matches!(
+            read_response(&mut stream).await,
+            Err(MapError::Unsupported)
+        ));
+        assert!(stream.position <= MAX_RESPONSE + 1);
+        assert!(stream.position > MAX_RESPONSE);
+        let (_, start, read) = stream.reads.last().expect("the stream was read");
+        assert!(*start <= MAX_RESPONSE);
+        assert_eq!(start + read, stream.position);
+        assert_read_budgets(&stream);
+    }
 
     fn complete(bytes: &[u8]) -> Response {
         parse(bytes, false).unwrap().expect("complete")
