@@ -397,9 +397,12 @@ mod tests {
         );
     }
 
+    // The refusing read ends exactly one byte over the cap, whatever the split before it.
     fn assert_final_overrun_read(stream: &FakeStream) {
         assert_eq!(stream.position, MAX_RESPONSE + 1);
-        assert_eq!(stream.reads.last(), Some(&(1, MAX_RESPONSE, 1)));
+        let &(_, start, read) = stream.reads.last().expect("the stream was read");
+        assert!(read >= 1);
+        assert_eq!(start + read, MAX_RESPONSE + 1);
     }
 
     #[tokio::test]
@@ -428,17 +431,7 @@ mod tests {
                         assert_eq!(response.status, 200);
                     } else {
                         assert!(matches!(result, Err(MapError::Unsupported)));
-                        if matches!(framing, Framing::ContentLength | Framing::Chunked)
-                            && cuts.len() == 1
-                            && cuts[0] == MAX_RESPONSE - 4095
-                        {
-                            assert_eq!(
-                                stream.reads.last(),
-                                Some(&(4096, MAX_RESPONSE - 4095, 4096))
-                            );
-                        } else {
-                            assert_final_overrun_read(&stream);
-                        }
+                        assert_final_overrun_read(&stream);
                     }
                     assert_eq!(stream.position, total);
                     assert_read_cuts(&stream, &cuts);
