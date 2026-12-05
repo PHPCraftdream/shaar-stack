@@ -210,16 +210,27 @@ def select(paths, *, full=False):
             owned = ["documentation"]
         elif full:
             owned = ["full"]
+        elif path.startswith(".github/actions/prepare-sources/sdk-consumer/"):
+            flags["sdk"] = True
+            owned = ["sdk-consumer"]
+        elif path in {
+            ".github/scripts/tests/notice_tests/sdk_consumer_lock.py",
+            ".github/scripts/tests/notice_tests/test_sdk_consumer_lock.py",
+        }:
+            flags["sdk"] = True
+            owned = ["sdk-consumer"]
         elif path in {"LICENSE-MIT", "LICENSE-APACHE"}:
             flags["license"] = True
             owned = ["license"]
         elif path == "crates/shaar/Cargo.toml":
             add(target("shaar"))
+            flags["sdk"] = True
             flags["license"] = True
             owned = ["package:shaar"]
         elif path == "Cargo.toml":
             for package in ("shaar", "shaar-p2p"):
                 add(target(package))
+            flags["sdk"] = True
             flags["license"] = True
             owned = ["workspace-manifest"]
         elif path == "Cargo.lock":
@@ -306,6 +317,8 @@ def select(paths, *, full=False):
                             break
         if not owned:
             raise ValueError("No test impact rule for " + path + "; add its owner mapping (no automatic full fallback)")
+        if path == "crates/shaar/src/lib.rs" or path.startswith(("crates/shaar/src/startup/facade/", "docs/guide/sdk-example")):
+            flags["sdk"] = True
         if path.startswith("crates/shaar/src/identity/store"):
             flags["identity_probe"] = True
         suites.update(owned)

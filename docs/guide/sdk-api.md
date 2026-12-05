@@ -2,6 +2,53 @@
 
 The crate is `publish = false` and lives in this workspace. Add it as a path dependency of a crate in the same workspace (or with the same pinned lock). Items below are the `pub` surface of `crates/shaar/src/lib.rs`; signatures are taken from the source. The two binaries are the reference callers: `crates/shaar-server/src/main.rs`, `crates/shaar-client/src/main.rs`, and the public-API integration tests `crates/shaar/tests/sdk_network.rs`.
 
+## Detached Direct consumer checkout
+
+This recipe assumes the product checkout is at `../shaar-stack`, with its prepared `target/` trees, and an independent consumer application is at `../shaar-sdk-consumer`. The consumer has its own workspace and lockfile; it is not a member of the product workspace. In `../shaar-sdk-consumer/Cargo.toml`:
+
+```toml
+[workspace]
+resolver = "3"
+
+[package]
+name = "shaar-sdk-consumer"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+shaar = { path = "../shaar-stack/crates/shaar" }
+tokio = { version = "=1.54.1", features = ["io-util", "macros", "rt-multi-thread"] }
+
+[patch.crates-io]
+hickory-resolver = { path = "../shaar-stack/target/p2p/resolver/hickory-resolver-0.26.3" }
+libp2p-dns = { path = "../shaar-stack/target/p2p/dns/libp2p-dns-0.45.0" }
+libp2p-kad = { path = "../shaar-stack/target/p2p/kad/libp2p-kad-0.49.0" }
+simple-dns = { path = "../shaar-stack/target/p2p/simple-dns/simple-dns-0.12.0" }
+libp2p-relay = { path = "../shaar-stack/target/p2p/relay/libp2p-relay-0.22.0" }
+n0-mainline = { path = "../shaar-stack/target/native-graph/n0-mainline-0.7.0" }
+n0-future = { path = "../shaar-stack/target/native-graph/n0-future-0.3.2" }
+serde_bencode = { path = "../shaar-stack/target/native-graph/serde_bencode-0.2.4" }
+iroh-dns = { path = "../shaar-stack/target/native-graph/iroh-dns-1.3.0" }
+multibase = { path = "../shaar-stack/target/native-graph/multibase-0.9.3" }
+libp2p-swarm = { path = "../shaar-stack/target/p2p/swarm/libp2p-swarm-0.48.0" }
+noq-proto = { path = "../shaar-stack/target/backend/noq-proto/noq-proto-1.3.0" }
+iroh = { path = "../shaar-stack/target/backend/iroh/iroh-1.3.0" }
+noq = { path = "../shaar-stack/target/backend/noq/noq-1.3.0" }
+```
+
+Use a binary root beginning with `#![forbid(unsafe_code)]`. To demonstrate the bounded public API path, copy `../shaar-stack/.github/actions/prepare-sources/sdk-consumer/src/main.rs` to `src/main.rs`. It starts an in-process handler Server and a Client explicitly configured for `Network::Direct`, exchanges and compares 300,000 exact binary bytes, reports a nonzero mismatch error, then shuts down Client before Server. With the product sources prepared, from the consumer application directory generate and verify its lock without hand-writing it:
+
+```sh
+cp ../shaar-stack/Cargo.lock Cargo.lock
+cargo build
+python -I ../shaar-stack/.github/actions/prepare-sources/sdk-consumer/lock_check.py --product-lock ../shaar-stack/Cargo.lock --consumer-lock Cargo.lock --root-package shaar-sdk-consumer
+cargo build --locked
+cargo run --locked
+```
+
+The first build is intentionally unlocked so Cargo can add the consumer root package to the copied product lock. The checker requires every non-root consumer package to match the product lock's name, version, source and checksum, and confirms the root depends on `shaar`; the consumer-only root is ignored. **CI acceptance scope:** this fixture covers only public-facade Direct loopback with an in-process handler and an exact byte exchange. It does not verify composed networking, discovery, external service forwarding, or publication/install from a registry. The fixture's lockfile is CI-generated and is not checked in.
+
 Cancellation: unless an item says otherwise, **dropping a future is not a clean shutdown**. Await the explicit `close`/`shutdown`/`stop` operations. Many futures are documented `cancel-safe: NO` in their doc comments.
 
 ## The facade (crate root)
@@ -109,4 +156,4 @@ Wire protocol `shaar/tcp/1`: the client writes request byte 1, the server answer
 
 `RoleOptions::default()` carries the path-policy tuning described in [operations.md](operations.md#path-modes). The roles are not `Send`. Server `Limits` of 32 and a client `Limits` of 1 mirror the binaries. `StartupError` variants are listed with their messages in [operations.md](operations.md#error-messages-and-recovery); they name stages and fields, never values.
 
-The binaries wire exactly this sequence, plus signal handling and error printing, in `main.rs`. **Verified**: the real binaries in CI. **Unverified**: use of the roles from a third-party crate.
+The binaries wire exactly this sequence, plus signal handling and error printing, in `main.rs`. **Verified**: the real binaries in CI. **Unverified**: use of the composed roles from a third-party crate. See the detached-consumer recipe above for the narrower Direct loopback facade path covered by the CI acceptance case; composed roles from a third-party crate remain unverified.
