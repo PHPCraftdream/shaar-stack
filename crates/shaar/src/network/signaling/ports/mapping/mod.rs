@@ -13,6 +13,7 @@ mod natpmp;
 mod pcp;
 mod probe;
 #[cfg(test)]
+#[path = "tests/mod.rs"]
 pub(crate) mod tests;
 mod upnp;
 
@@ -75,6 +76,13 @@ pub struct Mapping {
     pub external_ip: Option<IpAddr>,
     /// How long the gateway keeps the mapping without a renewal.
     pub lifetime: Duration,
+    details: MappingDetails,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MappingDetails {
+    /// The grant's expiry; `None` means that the gateway granted no expiry.
+    lease_deadline: Option<Instant>,
     nonce: pcp::Nonce,
     /// The control endpoint of a UPnP mapping.
     igd: Option<Arc<upnp::Igd>>,
@@ -224,7 +232,7 @@ pub async fn map_upnp(
     lifetime: Duration,
     budget: Duration,
 ) -> Result<Mapping, MapError> {
-    let (igd, external_ip) =
+    let (igd, external_ip, lease_deadline) =
         upnp::map(gateway.upnp, gateway.local, (port, port), lifetime, budget).await?;
     Ok(Mapping {
         protocol: Protocol::Upnp,
@@ -232,8 +240,11 @@ pub async fn map_upnp(
         external_port: port,
         external_ip,
         lifetime,
-        nonce: [0; 12],
-        igd: Some(Arc::new(igd)),
+        details: MappingDetails {
+            lease_deadline,
+            nonce: [0; 12],
+            igd: Some(Arc::new(igd)),
+        },
     })
 }
 
@@ -249,14 +260,26 @@ pub async fn renew(
     budget: Duration,
 ) -> Result<Mapping, MapError> {
     let ports = (mapping.internal_port, mapping.external_port);
-    if let Some(igd) = &mapping.igd {
-        upnp::renew(igd, local, ports, lifetime, budget).await?;
+    if let Some(igd) = &mapping.details.igd {
+        let lease_deadline = upnp::renew(igd, local, ports, lifetime, budget).await?;
         return Ok(Mapping {
             lifetime,
+            details: MappingDetails {
+                lease_deadline,
+                ..mapping.details.clone()
+            },
             ..mapping.clone()
         });
     }
-    map_with(mapping.nonce, gateway, local, ports, lifetime, budget).await
+    map_with(
+        mapping.details.nonce,
+        gateway,
+        local,
+        ports,
+        lifetime,
+        budget,
+    )
+    .await
 }
 
 async fn map_with(
@@ -278,14 +301,18 @@ async fn map_with(
     .await
     {
         Ok(pcp::Reply::Granted(granted)) => {
+            let granted_at = Instant::now();
             return Ok(Mapping {
                 protocol: Protocol::Pcp,
                 internal_port,
                 external_port: granted.external_port,
                 external_ip: Some(granted.external_ip).filter(|ip| !ip.is_unspecified()),
                 lifetime: Duration::from_secs(granted.lifetime.into()),
-                nonce,
-                igd: None,
+                details: MappingDetails {
+                    lease_deadline: Some(granted_at + Duration::from_secs(granted.lifetime.into())),
+                    nonce,
+                    igd: None,
+                },
             });
         }
         Ok(pcp::Reply::Refused(code)) => return Err(MapError::Refused(code.into())),
@@ -298,6 +325,8 @@ async fn map_with(
     })
     .await?
     .map_err(MapError::Refused)?;
+    let granted_at = Instant::now();
+    let lease_deadline = Some(granted_at + Duration::from_secs(granted.lifetime.into()));
     let external_ip = exchange(
         &socket,
         &natpmp::external_address_request(),
@@ -314,8 +343,11 @@ async fn map_with(
         external_port: granted.external_port,
         external_ip,
         lifetime: Duration::from_secs(granted.lifetime.into()),
-        nonce,
-        igd: None,
+        details: MappingDetails {
+            lease_deadline,
+            nonce,
+            igd: None,
+        },
     })
 }
 
@@ -327,7 +359,7 @@ pub async fn release(
     local: IpAddr,
     mapping: &Mapping,
 ) -> Result<(), MapError> {
-    if let Some(igd) = &mapping.igd {
+    if let Some(igd) = &mapping.details.igd {
         return upnp::delete(igd, mapping.external_port, RELEASE_BUDGET).await;
     }
     let socket = socket_for(gateway).await?;
@@ -335,9 +367,9 @@ pub async fn release(
     let internal = mapping.internal_port;
     match mapping.protocol {
         Protocol::Pcp => {
-            let request = pcp::map_request(local, &mapping.nonce, internal, 0, 0);
+            let request = pcp::map_request(local, &mapping.details.nonce, internal, 0, 0);
             match exchange(&socket, &request, deadline, |reply| {
-                pcp::decode(reply, &mapping.nonce, internal)
+                pcp::decode(reply, &mapping.details.nonce, internal)
             })
             .await?
             {
