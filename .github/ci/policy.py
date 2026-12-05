@@ -224,7 +224,6 @@ def select(paths, *, full=False):
             owned = ["license"]
         elif path == "crates/shaar/Cargo.toml":
             add(target("shaar"))
-            flags["sdk"] = True
             flags["license"] = True
             owned = ["package:shaar"]
         elif path == "Cargo.toml":
@@ -317,7 +316,7 @@ def select(paths, *, full=False):
                             break
         if not owned:
             raise ValueError("No test impact rule for " + path + "; add its owner mapping (no automatic full fallback)")
-        if path == "crates/shaar/src/lib.rs" or path.startswith(("crates/shaar/src/startup/facade/", "docs/guide/sdk-example")):
+        if path.startswith(("crates/shaar/src/startup/facade/", "docs/guide/sdk-example")):
             flags["sdk"] = True
         if path.startswith("crates/shaar/src/identity/store"):
             flags["identity_probe"] = True
