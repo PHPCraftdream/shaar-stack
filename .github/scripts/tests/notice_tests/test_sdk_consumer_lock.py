@@ -98,7 +98,6 @@ class SdkSelectionTests(unittest.TestCase):
         for path in (
             "crates/shaar/src/startup/facade/server.rs",
             "crates/shaar/src/startup/facade/client.rs",
-            "crates/shaar/src/lib.rs",
             "docs/guide/sdk-example.rs",
         ):
             with self.subTest(path=path):
@@ -106,11 +105,16 @@ class SdkSelectionTests(unittest.TestCase):
                 self.assertTrue(selected["selection"]["sdk"])
                 self.assertFalse(selected["selection"]["full"])
 
-    def test_product_manifests_select_sdk(self):
-        for path in ("Cargo.toml", "crates/shaar/Cargo.toml"):
+    def test_the_workspace_manifest_with_the_patch_table_selects_sdk(self):
+        selected = POLICY.select(["Cargo.toml"])
+        self.assertTrue(selected["selection"]["sdk"])
+        self.assertFalse(selected["selection"]["full"])
+
+    def test_the_crate_root_and_its_manifest_keep_the_package_default(self):
+        for path in ("crates/shaar/src/lib.rs", "crates/shaar/Cargo.toml"):
             with self.subTest(path=path):
                 selected = POLICY.select([path])
-                self.assertTrue(selected["selection"]["sdk"])
+                self.assertFalse(selected["selection"]["sdk"])
                 self.assertFalse(selected["selection"]["full"])
 
 
