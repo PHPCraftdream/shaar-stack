@@ -408,6 +408,8 @@ def main() -> int:
             try:
                 verified = verify_batch(batch, text, status, verify)
             except ValueError as error:
+                # Name the failing case in the job log: the receipt keeps only the verifier's verdict.
+                print("selected test output tail:\n" + "\n".join(text.splitlines()[-150:]), file=sys.stderr)
                 raise ValueError("selected test execution invalid: " + str(error)) from error
             if status:
                 raise ValueError("selected fixture tests failed: " + str(status))
