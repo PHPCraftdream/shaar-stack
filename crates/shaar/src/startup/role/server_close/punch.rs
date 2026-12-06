@@ -18,6 +18,7 @@ use crate::identity::Identity;
 use crate::network::signaling::punch::{
     self, Kind, OfferBatch, PunchChannel, PunchLink, PunchMessage, SendError,
 };
+use crate::network::signaling::spray::KnownNodes;
 use crate::network::{Handover, HitSink, Limits};
 use crate::startup::role::server::ServerParts;
 
@@ -111,6 +112,7 @@ fn spawn_responder(
         .local_addr();
     let provider = candidate_provider(local, parts.resources.clone());
     let resources = parts.resources.clone();
+    let nodes = parts.nodes.clone();
     // Slotless probe capability (Finding 3): a cloneable handle over the same
     // native socket — no admission slot, no allowlist, no `Session` built;
     // the accept loop keeps exclusive `&mut` ownership of the endpoint.
@@ -133,7 +135,7 @@ fn spawn_responder(
         if failed > 0 {
             eprintln!("shaar: punch registration unavailable");
         }
-        drive_links(channels, provider, probes, sink, resources).await;
+        drive_links(channels, provider, probes, sink, resources, nodes).await;
     });
     parts.punch_task = Some(task);
 }
@@ -147,6 +149,7 @@ pub(super) async fn drive_links<L, P>(
     probes: crate::network::ProbeHandle,
     sink: Option<HitSink>,
     resources: crate::startup::resources::SharedResources,
+    nodes: KnownNodes,
 ) where
     L: PunchLink + Send + 'static,
     P: Fn() -> Vec<SocketAddr> + Clone + Send + 'static,
@@ -172,6 +175,8 @@ pub(super) async fn drive_links<L, P>(
         .into_iter()
         .map(|(peer, channel)| {
             let provider = provider.clone();
+            let resources = resources.clone();
+            let nodes = nodes.clone();
             Box::pin(serve_peer_with(
                 peer,
                 provider,
@@ -179,7 +184,8 @@ pub(super) async fn drive_links<L, P>(
                 channel,
                 Some(Spray::new(Real {
                     sink: sink.clone(),
-                    resources: resources.clone(),
+                    resources,
+                    nodes,
                 })),
             )) as Pin<Box<dyn std::future::Future<Output = ()> + Send>>
         })

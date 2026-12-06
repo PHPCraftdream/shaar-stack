@@ -24,10 +24,10 @@ use crate::startup::resources::SharedResources;
 
 /// What the dial needs from the world, so the cases can stand in for it.
 pub(in crate::startup::role) trait Ground: Send + 'static {
-    /// The role this device plays now; `None` while its own walks have not shown it.
+    /// The role this device plays now; `None` while the host observation has not classified it.
     fn role(&self) -> Option<Role>;
 
-    /// The public IPv4 address of this device, from its DHT votes.
+    /// The public IPv4 address of this device, from the host's DHT observation.
     fn public_ip(&self) -> Option<Ipv4Addr>;
 
     /// The hard side of an agreement, to its end.
@@ -47,10 +47,11 @@ pub(in crate::startup::role) trait Ground: Send + 'static {
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 }
 
-/// The real world: the role from the DHT votes, the address from the reflexive hint, the trial
-/// over UDP sockets, one operator line at its end. With a sink and the key of the Server, a hit is
-/// handed over into a session for the next dial (leaf BDAY-2c-3); without one it ends at the line.
+/// This Client's Mainline bootstrap set discovers its spray endpoint. With a sink and Server key, a
+/// birthday-trial hit is handed over into a session for the next dial (leaf BDAY-2c-3).
 pub(in crate::startup::role) struct Real {
+    /// Mainline bootstrap hosts configured for this Client identity's spray endpoint discovery.
+    pub(in crate::startup::role) nodes: spray::KnownNodes,
     pub(in crate::startup::role) resources: SharedResources,
     pub(in crate::startup::role) sink: Option<(HitSink, PublicKey)>,
 }
@@ -63,7 +64,7 @@ impl Ground for Real {
     }
 
     async fn open(&mut self) -> Option<(UdpSocket, SocketAddrV4)> {
-        spray::open_socket().await
+        spray::open_socket(&self.nodes).await
     }
 
     fn run_easy(

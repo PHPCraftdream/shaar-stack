@@ -1,6 +1,7 @@
 //! Facade contracts: value types, builders and the direct shape over real loopback QUIC.
 
 mod builders;
+mod composed;
 mod direct;
 mod guide;
 mod peers;

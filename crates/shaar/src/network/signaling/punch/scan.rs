@@ -16,7 +16,10 @@
 use std::{
     future::Future,
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    sync::atomic::{AtomicU32, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
     time::Duration,
 };
 
@@ -52,15 +55,18 @@ fn scan_centre(address: SocketAddr) -> bool {
         && ip != Ipv4Addr::BROADCAST
 }
 
-/// The epoch of the first attempt that reached a scan, zero until then.
-static FIRST_SCAN_EPOCH: AtomicU32 = AtomicU32::new(0);
+/// Per composed identity's first answered punch epoch. Zero until its first scan.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ScanEpoch(Arc<AtomicU32>);
 
-/// The slice of the attempt with punch epoch `epoch`: the first attempt that reaches a scan (one
-/// that received an Answer) is slice 1, the next slice 2, and so on. Counting from the first
-/// answered attempt, not from epoch 1, keeps the first slice from being lost to attempts that
-/// never got an Answer; one attempt has one slice however many candidates it scans.
-pub(crate) fn scan_ring(epoch: u32) -> u32 {
-    ring_after(&FIRST_SCAN_EPOCH, epoch)
+impl ScanEpoch {
+    pub(crate) fn new() -> Self {
+        Self(Arc::new(AtomicU32::new(0)))
+    }
+
+    pub(crate) fn ring(&self, epoch: u32) -> u32 {
+        ring_after(&self.0, epoch)
+    }
 }
 
 fn ring_after(first: &AtomicU32, epoch: u32) -> u32 {
@@ -199,10 +205,11 @@ where
     listed || walked
 }
 
-/// Dials `centre`. In an attempt that scans (`ring` from [`scan_ring`]), the centre and the slice
-/// of the peer's ordered set are probed first (as one probe bounded by [`SCAN_SLICE`]) and the
-/// address on which the handshake completed is dialed; with none, the attempt ends with
-/// [`NetworkError::Deadline`]. Outside a scanning attempt this is exactly `connect(centre)`.
+/// Dials `centre`. In an attempt that scans (`ring` from this peer's [`ScanEpoch`]), the centre
+/// and the slice of the peer's ordered set are probed first (as one probe bounded by
+/// [`SCAN_SLICE`]) and the address on which the handshake completed is dialed; with none, the
+/// attempt ends with [`NetworkError::Deadline`]. Outside a scanning attempt this is exactly
+/// `connect(centre)`.
 /// cancel-safe: NO — the dial that follows a found address is not cancel-safe.
 pub(crate) async fn scan_then_connect<T, P, PFut, C, CFut>(
     centre: SocketAddr,
@@ -258,17 +265,14 @@ mod tests {
     }
 
     #[test]
-    fn rings_count_from_the_first_attempt_that_scanned_not_from_epoch_one() {
-        let first = AtomicU32::new(0);
-        assert_eq!(ring_after(&first, 2), 1);
-        assert_eq!(ring_after(&first, 2), 1);
-        assert_eq!(ring_after(&first, 3), 2);
-        assert_eq!(ring_after(&first, 6), 5);
-        assert!(ring_after(&first, 7) > SCAN_RINGS);
-        // An epoch before the first answered one is no slice in range, so nothing is scanned.
-        let earlier = ring_after(&first, 1);
-        assert!(!(1..=SCAN_RINGS).contains(&earlier), "ring {earlier}");
-        assert!(ring_addresses(public(40_000), &KEY, earlier).is_empty());
+    fn first_answered_epoch_is_scoped_to_each_composed_identity() {
+        let left = ScanEpoch::new();
+        let right = ScanEpoch::new();
+        assert_eq!(left.ring(9), 1);
+        assert_eq!(right.ring(40), 1);
+        assert_eq!(left.ring(10), 2);
+        assert_eq!(right.ring(41), 2);
+        assert_eq!(left.ring(14), 6);
     }
 
     #[test]

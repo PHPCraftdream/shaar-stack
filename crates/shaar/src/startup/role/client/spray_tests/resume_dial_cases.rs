@@ -130,6 +130,7 @@ async fn detached_dialer_with(
         None,
         note,
         None,
+        crate::network::signaling::spray::remember_nodes(&[]),
         Some(events.clone()),
     )
 }
