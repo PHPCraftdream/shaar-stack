@@ -186,7 +186,11 @@ async fn crossed_client_is_refused(
         }
     }
     assert_eq!(handler_calls.load(Ordering::SeqCst), expected_calls);
-    client.shutdown().await.unwrap();
+    // A refused client reports its stored denial when it closes.
+    match client.shutdown().await {
+        Ok(()) | Err(SdkError::Network(NetworkError::AccessDenied)) => {}
+        Err(error) => panic!("crossed client closed with an unexpected error: {error}"),
+    }
 }
 
 #[tokio::test]
