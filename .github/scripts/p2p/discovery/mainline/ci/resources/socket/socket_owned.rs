@@ -124,6 +124,18 @@ impl super::KrpcSocket {
             .register_owned_deadline(operation, deadline)
     }
 
+    pub(crate) fn extend_owned_deadline(
+        &mut self,
+        operation: OperationId,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), ResourceError> {
+        self.owned
+            .as_mut()
+            .ok_or(ResourceError::RpcLimit)?
+            .resources
+            .extend_owned_deadline(operation, deadline)
+    }
+
     pub(crate) fn owned_deadline(&self, operation: OperationId) -> Option<tokio::time::Instant> {
         self.owned.as_ref()?.resources.owned_deadline(operation)
     }

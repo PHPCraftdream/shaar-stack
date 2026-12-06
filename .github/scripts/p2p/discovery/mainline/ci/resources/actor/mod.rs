@@ -206,14 +206,16 @@ impl OwnedActor {
         socket: &mut KrpcSocket,
         deadline: tokio::time::Instant,
     ) -> Result<OperationId, ResourceError> {
-        if let Some(operation) = self.operations.get(&target) {
+        if let Some(operation) = self.operations.get(&target).copied() {
             if socket
-                .owned_deadline(*operation)
+                .owned_deadline(operation)
                 .is_some_and(|current| current <= tokio::time::Instant::now())
+                || deadline <= tokio::time::Instant::now()
             {
                 return Err(ResourceError::DeadlineExceeded);
             }
-            return Ok(*operation);
+            socket.extend_owned_deadline(operation, deadline)?;
+            return Ok(operation);
         }
         let charged = self.operations.values().copied().collect::<HashSet<_>>();
         let total =
@@ -236,9 +238,11 @@ impl OwnedActor {
             if socket
                 .owned_deadline(operation)
                 .is_some_and(|current| current <= tokio::time::Instant::now())
+                || deadline <= tokio::time::Instant::now()
             {
                 return Err(ResourceError::DeadlineExceeded);
             }
+            socket.extend_owned_deadline(operation, deadline)?;
             return Ok(operation);
         }
         let charged = self.operations.values().copied().collect::<HashSet<_>>();

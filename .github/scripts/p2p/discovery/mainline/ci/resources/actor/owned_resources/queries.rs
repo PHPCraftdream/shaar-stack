@@ -34,6 +34,8 @@ impl Actor {
             return Err(ResourceError::DeadlineExceeded);
         }
         let target = request.target();
+        let requester = *self.core.routing_table.id();
+        let target_is_requester = target == requester;
         if let Some(error) = self
             .owned_resources
             .as_ref()
@@ -42,25 +44,44 @@ impl Actor {
         {
             return Err(error);
         }
-        if let Some(query) = self.core.iterative_queries.get_mut(&target) {
+        if self.core.iterative_queries.contains_key(&target) {
+            let operation = if target_is_requester {
+                self.owned_resources
+                    .as_mut()
+                    .expect("owned actor initialized")
+                    .maintenance_operation(&mut self.socket, deadline)?
+            } else {
+                self.owned_resources
+                    .as_mut()
+                    .expect("owned actor initialized")
+                    .operation_for(target, &mut self.socket, deadline)?
+            };
+            self.socket.extend_owned_deadline(operation, deadline)?;
+            let query = self
+                .core
+                .iterative_queries
+                .get_mut(&target)
+                .expect("query remains available");
             query.join_fresh_hint(hint.as_ref());
             if let Some(error) = query.owner_error() {
                 return Err(error);
             }
             return Ok(Vec::new());
         }
-        let requester = *self.core.routing_table.id();
-        let operation = {
-            let owner = self
-                .owned_resources
+        let operation = if target_is_requester {
+            self.owned_resources
                 .as_mut()
-                .expect("owned actor initialized");
-            if target == requester {
-                owner.maintenance_operation(&mut self.socket, deadline)?
-            } else {
-                owner.operation_for(target, &mut self.socket, deadline)?
-            }
+                .expect("owned actor initialized")
+                .maintenance_operation(&mut self.socket, deadline)?
+        } else {
+            self.owned_resources
+                .as_mut()
+                .expect("owned actor initialized")
+                .operation_for(target, &mut self.socket, deadline)?
         };
+        if target_is_requester {
+            self.socket.extend_owned_deadline(operation, deadline)?;
+        }
         if self.socket.owned_get_rounds(operation)
             >= self.socket.owned_round_cap(target == requester) {
             return Err(ResourceError::DeadlineExceeded);
@@ -189,6 +210,8 @@ impl Actor {
             return Err(PutQueryError::Resource(ResourceError::DeadlineExceeded).into());
         }
         let target = *request.target();
+        let requester = *self.core.routing_table.id();
+        let target_is_requester = target == requester;
         if self
             .owned_resources
             .as_ref()
@@ -227,7 +250,15 @@ impl Actor {
         self.socket
             .register_owned_put_deadline(target, deadline)
             .map_err(PutQueryError::Resource)?;
-        let operation = match owner.operation_for(target, &mut self.socket, deadline) {
+        let operation_result = if target_is_requester {
+            owner.maintenance_operation(&mut self.socket, deadline).and_then(|operation| {
+                self.socket.extend_owned_deadline(operation, deadline)?;
+                Ok(operation)
+            })
+        } else {
+            owner.operation_for(target, &mut self.socket, deadline)
+        };
+        let operation = match operation_result {
             Ok(operation) => operation,
             Err(error) => {
                 self.socket.retire_owned_put_deadline(target);

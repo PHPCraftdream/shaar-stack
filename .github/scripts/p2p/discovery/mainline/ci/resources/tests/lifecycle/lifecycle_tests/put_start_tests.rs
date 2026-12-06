@@ -228,3 +228,173 @@ async fn shared_socket_put_deadline_preserves_get_packet_deadline() {
         "expired PUT must not be transmitted"
     );
 }
+
+async fn joined_get_put_with_deadlines(put_first: bool) {
+    use crate::common::{
+        Message, MessageType, NoValuesResponseArguments, PingResponseArguments, ResponseSpecific,
+    };
+
+    let (peer, bootstrap) = captured_peer();
+    let mut actor = actor(bootstrap);
+    actor.owned_disable_maintenance_for_test = true;
+    let request = put_request();
+    let target = *request.target();
+    let base = tokio::time::Instant::now();
+    let get_deadline = base + Duration::from_secs(10);
+    let put_deadline = base + Duration::from_secs(45);
+    let (get_sender, mut get_receiver) = oneshot::channel();
+    let (put_sender, mut put_receiver) = oneshot::channel();
+
+    if put_first {
+        actor
+            .owned_put_until(request.clone(), None, put_deadline)
+            .expect("admit PUT first");
+        let operation = actor.owned_resources.as_ref().unwrap().operations[&target];
+        assert_eq!(actor.socket.owned_deadline(operation), Some(put_deadline));
+        actor
+            .owned_mutable_until(target, get_sender, get_deadline)
+            .expect("GET joins the PUT walk");
+        assert_eq!(actor.socket.owned_deadline(operation), Some(put_deadline));
+    } else {
+        actor
+            .owned_mutable_until(target, get_sender, get_deadline)
+            .expect("admit GET first");
+        let operation = actor.owned_resources.as_ref().unwrap().operations[&target];
+        assert_eq!(actor.socket.owned_deadline(operation), Some(get_deadline));
+        actor
+            .owned_put_until(request.clone(), None, put_deadline)
+            .expect("PUT joins the GET walk");
+        assert_eq!(actor.socket.owned_deadline(operation), Some(put_deadline));
+    }
+    actor.put_senders.entry(target).or_default().push(put_sender);
+    let operation = actor.owned_resources.as_ref().unwrap().operations[&target];
+    assert_eq!(
+        actor.socket.owned_deadline(operation),
+        Some(put_deadline),
+        "the joining GET must not reduce the retained PUT deadline"
+    );
+    actor.socket.flush_owned().await;
+
+    let mut bytes = [0_u8; 4096];
+    let (length, source) = tokio::time::timeout(Duration::from_secs(2), peer.recv_from(&mut bytes))
+        .await
+        .expect("GET receipt timeout")
+        .expect("receive actual GET");
+    let get = Message::from_bytes(&bytes[..length]).expect("decode actual GET");
+    assert!(matches!(get.message_type, MessageType::Request(_)));
+
+    tokio::time::advance(Duration::from_secs(10)).await;
+    assert_eq!(tokio::time::Instant::now(), get_deadline);
+    actor.maintain_owned_admissions_at(get_deadline);
+    assert!(matches!(
+        get_receiver.try_recv(),
+        Ok(Err(ResourceError::DeadlineExceeded))
+    ));
+    assert_eq!(actor.socket.owned_deadline(operation), Some(put_deadline));
+
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert_eq!(tokio::time::Instant::now(), base + Duration::from_secs(12));
+    let get_reply = Message {
+        transaction_id: get.transaction_id,
+        version: Some([82, 83, 0, 6]),
+        requester_ip: None,
+        message_type: MessageType::Response(ResponseSpecific::NoValues(
+            NoValuesResponseArguments {
+                responder_id: Id::from([0x64; 20]),
+                token: vec![7].into_boxed_slice(),
+                nodes: None,
+            },
+        )),
+        read_only: false,
+    };
+    peer.send_to(&get_reply.to_bytes().expect("encode delayed GET reply"), source)
+        .await
+        .expect("send delayed GET reply");
+    let (response, from) = actor.socket.recv_from().await.expect("receive delayed GET reply");
+    actor.process_message(response, from);
+    actor.owned_note_response(get.transaction_id);
+    actor.tick_owned();
+    actor.socket.flush_owned().await;
+
+    let (length, put_source) = tokio::time::timeout(Duration::from_secs(2), peer.recv_from(&mut bytes))
+        .await
+        .expect("PUT receipt timeout")
+        .expect("receive actual PUT");
+    let put = Message::from_bytes(&bytes[..length]).expect("decode actual PUT");
+    assert!(matches!(
+        put.message_type,
+        MessageType::Request(crate::common::RequestSpecific {
+            request_type: crate::common::RequestTypeSpecific::Put(_),
+            ..
+        })
+    ));
+    let put_reply = Message {
+        transaction_id: put.transaction_id,
+        version: Some([82, 83, 0, 6]),
+        requester_ip: None,
+        message_type: MessageType::Response(ResponseSpecific::Ping(PingResponseArguments {
+            responder_id: Id::from([0x65; 20]),
+        })),
+        read_only: false,
+    };
+    peer.send_to(&put_reply.to_bytes().expect("encode PUT acknowledgement"), put_source)
+        .await
+        .expect("acknowledge actual PUT");
+    let (response, from) = actor.socket.recv_from().await.expect("receive PUT acknowledgement");
+    actor.process_message(response, from);
+    actor.owned_note_response(put.transaction_id);
+    actor.tick_owned();
+    assert!(matches!(put_receiver.try_recv(), Ok(Ok(actual)) if actual == target));
+    assert_eq!(actor.owned_error(), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn get_deadline_then_later_put_keeps_put_alive_after_get_waiter_expires() {
+    joined_get_put_with_deadlines(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn put_deadline_then_joining_get_keeps_get_waiter_individually_bounded() {
+    joined_get_put_with_deadlines(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn put_alone_returns_deadline_exceeded_at_its_own_deadline() {
+    use crate::common::{Message, MessageType};
+
+    let (peer, bootstrap) = captured_peer();
+    let mut actor = actor(bootstrap);
+    actor.owned_disable_maintenance_for_test = true;
+    let request = put_request();
+    let target = *request.target();
+    let base = tokio::time::Instant::now();
+    let deadline = base + Duration::from_secs(10);
+    actor
+        .owned_put_until(request, None, deadline)
+        .expect("admit PUT");
+    let (sender, mut receiver) = oneshot::channel();
+    actor.put_senders.entry(target).or_default().push(sender);
+    actor.socket.flush_owned().await;
+    let mut bytes = [0_u8; 4096];
+    let (length, _) = tokio::time::timeout(Duration::from_secs(2), peer.recv_from(&mut bytes))
+        .await
+        .expect("GET receipt timeout")
+        .expect("receive PUT's GET");
+    let get = Message::from_bytes(&bytes[..length]).expect("decode actual GET");
+    assert!(matches!(get.message_type, MessageType::Request(_)));
+    let operation = actor.owned_resources.as_ref().unwrap().operations[&target];
+
+    tokio::time::advance(Duration::from_secs(10)).await;
+    assert_eq!(tokio::time::Instant::now(), deadline);
+    assert!(matches!(receiver.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+    actor.tick_owned();
+    assert!(matches!(
+        receiver.try_recv(),
+        Ok(Err(crate::core::PutError::Query(
+            crate::core::PutQueryError::Resource(ResourceError::DeadlineExceeded)
+        )))
+    ));
+    assert_eq!(actor.socket.owned_deadline(operation), None);
+    assert!(!actor.core.put_queries.contains_key(&target));
+    assert!(!actor.core.iterative_queries.contains_key(&target));
+}
