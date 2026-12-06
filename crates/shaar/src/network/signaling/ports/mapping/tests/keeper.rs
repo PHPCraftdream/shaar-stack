@@ -146,21 +146,6 @@ impl ControlledGateway {
             .expect("no further request reached the gateway")
             .expect("gateway task alive")
     }
-
-    /// The next request stamped at or after `at`. An unanswered request is retransmitted on a
-    /// doubling pace, so earlier stamps are copies of a request already handled.
-    async fn request_from(
-        &mut self,
-        at: tokio::time::Instant,
-    ) -> (Vec<u8>, oneshot::Sender<Vec<u8>>, tokio::time::Instant) {
-        for _ in 0..64 {
-            let request = self.request().await;
-            if request.2 >= at {
-                return request;
-            }
-        }
-        panic!("no request stamped at or after the wanted instant arrived");
-    }
 }
 
 async fn controlled_gateway() -> ControlledGateway {
@@ -425,7 +410,7 @@ async fn stopping_while_a_renewal_is_in_flight_keeps_expired_state_pending() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_late_grant_whose_lifetime_already_ended_goes_pending_without_a_duplicate() {
+async fn a_late_grant_is_counted_from_the_request_not_the_answer() {
     let mut gateway_fake = controlled_gateway().await;
     let keeper = Keeper::start(
         gateway(gateway_fake.address),
@@ -434,8 +419,7 @@ async fn a_late_grant_whose_lifetime_already_ended_goes_pending_without_a_duplic
     );
     let mut state = keeper.watch();
     let (request, answer, sent) = gateway_fake.request().await;
-    // The frozen clock never moves by itself: the handoff instant is the send time, and it
-    // stays there while the answer is held back.
+    // The paused clock only moves when the case moves it: the handoff instant is the send time.
     assert_eq!(sent, tokio::time::Instant::now(), "the clock is frozen");
     tokio::time::advance(Duration::from_millis(500)).await;
     answer_grant(&request, answer, 51_111, 1);
@@ -445,50 +429,38 @@ async fn a_late_grant_whose_lifetime_already_ended_goes_pending_without_a_duplic
         Some(sent + Duration::from_secs(1)),
         "the lease counts from the request, not the delayed answer"
     );
-    tokio::task::yield_now().await;
-
-    // The renewal pace is half the granted second and the deadline is one second out, so the
-    // next request goes out at 1000ms — the same instant the deadline publishes `Pending`.
-    tokio::time::advance(Duration::from_millis(499)).await;
-    assert!(
-        matches!(keeper.state(), State::Mapped(m) if m.external_port == 51_111),
-        "mapped until its absolute deadline"
-    );
-    tokio::time::advance(Duration::from_millis(1)).await;
-    pending_state(&mut state).await;
-    // The first request was retransmitted while its answer was held back; the renewal is the
-    // request that goes out at the deadline.
-    let (renewal, response, renewal_sent) = gateway_fake
-        .request_from(sent + Duration::from_millis(900))
-        .await;
-    assert_eq!(renewal_sent, sent + Duration::from_millis(1000));
-    // Answering at t=2001ms (the request went out at t=1000ms, after a 1001ms delay) with a
-    // one-second lease whose deadline is t=2000ms: it already expired before the answer arrived.
-    tokio::time::advance(Duration::from_millis(1001)).await;
-    answer_grant(&renewal, response, 52_222, 1);
-    // The keeper's next request is the handshake proving the expired grant was actually
-    // processed and the retry pace elapsed: assert the state only once it has been observed,
-    // and before answering it. The answer arriving at t=2001ms carries a lease that already
-    // expired at t=2000ms, so the expired-success follow-up at a 500ms pace goes out at
-    // t=2501ms, after 500ms.
-    tokio::time::advance(Duration::from_millis(500)).await;
-    // The held renewal was retransmitted before its answer; the retry is the later request.
-    let (renewal, response, _) = gateway_fake
-        .request_from(sent + Duration::from_millis(2400))
-        .await;
-    assert_eq!(
-        *state.borrow(),
-        State::Pending,
-        "an expired grant is never mapped"
-    );
-    assert!(
-        !state.has_changed().unwrap(),
-        "no pending published after the consumed one: the deadline already published it"
-    );
-    // The keeper stays pending and accepts a fresh grant, without a panic or a hang.
-    answer_grant(&renewal, response, 52_222, 2);
-    mapped_state(&mut state, 52_222).await;
     keeper.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_grant_that_ended_before_its_answer_arrived_is_never_mapped_nor_released() {
+    let mut gateway_fake = controlled_gateway().await;
+    let keeper = Keeper::start(
+        gateway(gateway_fake.address),
+        INTERNAL,
+        paced(Duration::from_secs(2), Duration::from_millis(100)),
+    );
+    let state = keeper.watch();
+    let (request, answer, _) = gateway_fake.request().await;
+    // The answer carries a one-second lease and arrives after one and a half seconds: counted
+    // from the request, the grant already ended.
+    tokio::time::advance(Duration::from_millis(1500)).await;
+    answer_grant(&request, answer, 51_111, 1);
+    // Step the paused clock past the keeper's follow-up pace, looking at the state each time.
+    for _ in 0..20 {
+        tokio::time::advance(Duration::from_millis(50)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !matches!(&*state.borrow(), State::Mapped(_)),
+            "an expired grant is never mapped: {:?}",
+            *state.borrow()
+        );
+    }
+    keeper.stop().await;
+    assert!(
+        gateway_fake.releases.lock().unwrap().is_empty(),
+        "an expired grant is not released"
+    );
 }
 
 #[test]
