@@ -1,35 +1,21 @@
 //! The composed production server role: a retained, cancellation-safe phase machine.
 //!
-//! One shared bounded admission pool covers native/signaling and Yggdrasil
-//! payload paths (the server contract: `start_shared(.., true)`). Sessions
-//! on either path are served against the fixed loopback target with
-//! watch-driven stop and a bounded, joined session set.
+//! One shared bounded admission pool covers native/signaling and Yggdrasil payload paths
+//! (`start_shared(.., true)`); sessions on either path run against the fixed loopback target
+//! with watch-driven stop and a bounded, joined session set.
 //!
-//! Destination-relay reservation lifecycle: after the live transfer of the
-//! native endpoint, the server reserves the configured pinned relay address
-//! with a bounded retry, storing any in-flight reserve on the role so a
-//! cancelled waiter parks it (the carrier record stays `Pending`) and a
-//! resumed waiter polls the SAME operation. The reservation is what makes
-//! key-directed negotiation through the relay reachable for connecting
-//! clients; it is released during the role's joined close while signaling is
-//! still alive, and reconciled carrier-side by the endpoint close otherwise.
-//! This reservation lifecycle applies ONLY when a relay is configured: the
-//! relay-optional composition (leaf L0) skips the reservation entirely and
-//! goes live directly.
+//! Relay reservation (only when a relay is configured; leaf L0 skips it): after the live
+//! transfer of the native endpoint the server reserves the pinned relay address with a
+//! bounded retry. An in-flight reserve is stored on the role, so a cancelled waiter parks it
+//! and a resumed waiter polls the SAME operation. The reservation is released during the
+//! joined close while signaling is still alive.
 //!
-//! Cancellation contract: waiter cancellation of [`ServerRole::start`],
-//! [`ServerRole::run`] or [`ServerRole::shutdown`] never drops an owner —
-//! ownership is retained across cancellation by keeping every owner inside
-//! the phase. The native accept arm and the Yggdrasil accept arm are both
-//! cancel-safe per their SDK contracts (`network/admission/mod.rs` and
-//! `network/admission/ygg/mod.rs`): a losing select arm parks the polled
-//! attempt in its endpoint's pending set and the next loop iteration
-//! completes the SAME handshake, so no handshake is abandoned; a failed
-//! parked handshake is returned as its own error. Dropping the whole role
-//! restores the owned owners into the retained composition synchronously;
-//! the composition owner task's ordered close (watcher stop + withdraw +
-//! Mainline close, payload before bridge, native endpoint close last) then
-//! closes them and drops still-parked handshakes.
+//! Cancellation contract: waiter cancellation of `start`, `run` or `shutdown` never drops an
+//! owner, because every owner stays inside the phase. Both accept arms are cancel-safe: a
+//! losing select arm parks the polled attempt in its endpoint's pending set and the next
+//! iteration completes the SAME handshake. Dropping the role restores the owned owners into
+//! the retained composition, whose owner task closes them in order (watcher stop, withdraw,
+//! Mainline close, payload before bridge, native endpoint last).
 
 use iroh_base::PublicKey;
 use shaar_p2p::RelayAddr;
