@@ -21,6 +21,7 @@ use crate::network::observe::{emit, server_publication, server_publication_queue
 
 use super::MAX_SNAPSHOT_ADDRESSES;
 
+pub(super) mod held_lookup;
 mod publication;
 #[cfg(test)]
 use publication::RETRIES;
