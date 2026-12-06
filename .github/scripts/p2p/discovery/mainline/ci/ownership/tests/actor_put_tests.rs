@@ -212,14 +212,21 @@ async fn held_put_keeps_operation_charge_after_shared_get_deadline() {
     assert_eq!(cleanup_rx.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty));
     assert_eq!(actor.owned_resources.as_ref().unwrap().active_put_len(), 1);
 
+    // The PUT raised the shared operation to its own deadline: at the GET's deadline only the
+    // GET waiter ends, the operation and the held PUT stay.
     actor.expire_owned_operations_at(deadline);
+    assert!(matches!(get_receiver.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+    actor.maintain_owned_admissions_at(deadline);
     assert!(matches!(get_receiver.try_recv(), Ok(Err(ResourceError::DeadlineExceeded))));
     assert_eq!(actor.owned_resources.as_ref().unwrap().active_put_len(), 1);
     assert_eq!(actor.owned_resources.as_ref().unwrap().operations.get(&target), Some(&operation));
+    assert_eq!(actor.socket.owned_deadline(operation), Some(put_deadline));
     assert_eq!(actor.socket.owned_put_deadline_for_test(target), Some(put_deadline));
 
+    // The held PUT ends at its own deadline.
+    actor.expire_owned_operations_at(put_deadline);
     hold.release();
-    actor.maintain_owned_puts_at(deadline);
+    actor.maintain_owned_puts_at(put_deadline);
     assert!(matches!(
         charged_operation.await,
         Ok(Err(crate::resource::OwnedPutError::Resource(ResourceError::DeadlineExceeded)))

@@ -209,7 +209,7 @@ impl Actor {
                 .owned_resources
                 .as_mut()
                 .expect("owner checked")
-                .operation_for(put.target, &mut self.socket, put.deadline)
+                .operation_for_put(put.target, &mut self.socket, put.deadline)
             {
                 Ok(operation) => operation,
                 Err(ResourceError::OperationLimit) => {

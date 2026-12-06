@@ -206,16 +206,14 @@ impl OwnedActor {
         socket: &mut KrpcSocket,
         deadline: tokio::time::Instant,
     ) -> Result<OperationId, ResourceError> {
-        if let Some(operation) = self.operations.get(&target).copied() {
+        if let Some(operation) = self.operations.get(&target) {
             if socket
-                .owned_deadline(operation)
+                .owned_deadline(*operation)
                 .is_some_and(|current| current <= tokio::time::Instant::now())
-                || deadline <= tokio::time::Instant::now()
             {
                 return Err(ResourceError::DeadlineExceeded);
             }
-            socket.extend_owned_deadline(operation, deadline)?;
-            return Ok(operation);
+            return Ok(*operation);
         }
         let charged = self.operations.values().copied().collect::<HashSet<_>>();
         let total =
@@ -229,6 +227,19 @@ impl OwnedActor {
         Ok(operation)
     }
 
+    /// `operation_for` for a PUT: a PUT that joins an operation with an earlier deadline raises it
+    /// to its own, so a shared walk does not cut the PUT short. A joining GET never moves it.
+    fn operation_for_put(
+        &mut self,
+        target: Id,
+        socket: &mut KrpcSocket,
+        deadline: tokio::time::Instant,
+    ) -> Result<OperationId, ResourceError> {
+        let operation = self.operation_for(target, socket, deadline)?;
+        socket.extend_owned_deadline(operation, deadline)?;
+        Ok(operation)
+    }
+
     fn maintenance_operation(
         &mut self,
         socket: &mut KrpcSocket,
@@ -238,11 +249,9 @@ impl OwnedActor {
             if socket
                 .owned_deadline(operation)
                 .is_some_and(|current| current <= tokio::time::Instant::now())
-                || deadline <= tokio::time::Instant::now()
             {
                 return Err(ResourceError::DeadlineExceeded);
             }
-            socket.extend_owned_deadline(operation, deadline)?;
             return Ok(operation);
         }
         let charged = self.operations.values().copied().collect::<HashSet<_>>();
