@@ -15,6 +15,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn owned_deadline_can_be_extended_without_shortening_existing_deadlines() {
+        let mut resources = SocketResources::default();
+        let operation = OperationId::new(1);
+        let start = tokio::time::Instant::now();
+        let first = start + Duration::from_secs(10);
+        let later = start + Duration::from_secs(45);
+        resources.register_owned_deadline(operation, first).unwrap();
+        resources.extend_owned_deadline(operation, later).unwrap();
+        assert_eq!(resources.owned_deadline(operation), Some(later));
+        resources.extend_owned_deadline(operation, first).unwrap();
+        assert_eq!(resources.owned_deadline(operation), Some(later));
+    }
+
+    #[test]
     fn owned_put_deadline_index_is_bounded_and_reusable() {
         let mut resources = SocketResources::default();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -124,6 +138,18 @@ impl SocketResources {
 
     pub(crate) fn retire_owned_put_deadline(&mut self, target: crate::Id) {
         self.put_deadlines.remove(&target);
+    }
+
+    pub(crate) fn extend_owned_deadline(
+        &mut self,
+        operation: OperationId,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), ResourceError> {
+        let Some((current, _)) = self.deadlines.get_mut(&operation) else {
+            return Err(ResourceError::DeadlineExceeded);
+        };
+        *current = (*current).max(deadline);
+        Ok(())
     }
 
     pub(crate) fn owned_deadline(&self, operation: OperationId) -> Option<tokio::time::Instant> {

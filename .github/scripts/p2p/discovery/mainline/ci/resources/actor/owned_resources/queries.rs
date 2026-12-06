@@ -227,7 +227,7 @@ impl Actor {
         self.socket
             .register_owned_put_deadline(target, deadline)
             .map_err(PutQueryError::Resource)?;
-        let operation = match owner.operation_for(target, &mut self.socket, deadline) {
+        let operation = match owner.operation_for_put(target, &mut self.socket, deadline) {
             Ok(operation) => operation,
             Err(error) => {
                 self.socket.retire_owned_put_deadline(target);

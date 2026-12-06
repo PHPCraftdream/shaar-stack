@@ -227,6 +227,19 @@ impl OwnedActor {
         Ok(operation)
     }
 
+    /// `operation_for` for a PUT: a PUT that joins an operation with an earlier deadline raises it
+    /// to its own, so a shared walk does not cut the PUT short. A joining GET never moves it.
+    fn operation_for_put(
+        &mut self,
+        target: Id,
+        socket: &mut KrpcSocket,
+        deadline: tokio::time::Instant,
+    ) -> Result<OperationId, ResourceError> {
+        let operation = self.operation_for(target, socket, deadline)?;
+        socket.extend_owned_deadline(operation, deadline)?;
+        Ok(operation)
+    }
+
     fn maintenance_operation(
         &mut self,
         socket: &mut KrpcSocket,
