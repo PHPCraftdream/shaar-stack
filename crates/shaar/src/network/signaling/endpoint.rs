@@ -49,7 +49,7 @@ impl RelayOperations {
         self.handle
             .reserve(relay)
             .await
-            .map_err(NetworkError::SignalingOperation)
+            .map_err(NetworkError::signaling_operation)
     }
 
     pub(crate) fn has_reservation(&self, relay: RelayAddr) -> bool {
@@ -64,7 +64,7 @@ impl RelayOperations {
         self.handle
             .release_relay(relay.peer_id())
             .await
-            .map_err(NetworkError::SignalingOperation)
+            .map_err(NetworkError::signaling_operation)
     }
 }
 
@@ -221,7 +221,7 @@ impl SignaledEndpoint {
             .handle
             .discover_relays()
             .await
-            .map_err(NetworkError::SignalingOperation)
+            .map_err(NetworkError::signaling_operation)
     }
 
     pub async fn reserve_discovered_relay(
@@ -232,7 +232,7 @@ impl SignaledEndpoint {
             .handle
             .reserve_discovered_relay(candidate)
             .await
-            .map_err(NetworkError::SignalingOperation)
+            .map_err(NetworkError::signaling_operation)
     }
 
     pub fn id(&self) -> PublicKey {
@@ -279,17 +279,17 @@ impl SignaledEndpoint {
         peer: PublicKey,
         address: SocketAddr,
     ) -> Result<Session, NetworkError> {
-        let remote = peer_id(&peer).map_err(NetworkError::SignalingOperation)?;
+        let remote = peer_id(&peer).map_err(NetworkError::signaling_operation)?;
         self.signaling
             .handle
             .connect(remote, address)
             .await
-            .map_err(NetworkError::SignalingOperation)?;
+            .map_err(NetworkError::signaling_operation)?;
         let address = self
             .signaling
             .factory
             .peer_address(remote)
-            .map_err(NetworkError::SignalingOperation)?;
+            .map_err(NetworkError::signaling_operation)?;
         self.endpoint.connect_custom(peer, address).await
     }
 
@@ -311,24 +311,24 @@ impl SignaledEndpoint {
         peer: PublicKey,
         relay: RelayAddr,
     ) -> Result<(), NetworkError> {
-        let remote = peer_id(&peer).map_err(NetworkError::SignalingOperation)?;
+        let remote = peer_id(&peer).map_err(NetworkError::signaling_operation)?;
         self.signaling
             .handle
             .connect_via(remote, relay)
             .await
-            .map_err(NetworkError::SignalingOperation)?;
+            .map_err(NetworkError::signaling_operation)?;
         Ok(())
     }
 
     /// Negotiates over the carrier link that [`Self::link_via`] brought up.
     /// cancel-safe: NO — handshakes may complete after waiter cancellation.
     pub(crate) async fn connect_linked(&self, peer: PublicKey) -> Result<Session, NetworkError> {
-        let remote = peer_id(&peer).map_err(NetworkError::SignalingOperation)?;
+        let remote = peer_id(&peer).map_err(NetworkError::signaling_operation)?;
         let address = self
             .signaling
             .factory
             .peer_address(remote)
-            .map_err(NetworkError::SignalingOperation)?;
+            .map_err(NetworkError::signaling_operation)?;
         self.endpoint.connect_custom(peer, address).await
     }
 
@@ -339,12 +339,12 @@ impl SignaledEndpoint {
         peer: PublicKey,
         address: SocketAddr,
     ) -> Result<(), NetworkError> {
-        let remote = peer_id(&peer).map_err(NetworkError::SignalingOperation)?;
+        let remote = peer_id(&peer).map_err(NetworkError::signaling_operation)?;
         self.signaling
             .handle
             .connect(remote, address)
             .await
-            .map_err(NetworkError::SignalingOperation)?;
+            .map_err(NetworkError::signaling_operation)?;
         Ok(())
     }
 
@@ -359,7 +359,7 @@ impl SignaledEndpoint {
             .handle
             .reserve(relay)
             .await
-            .map_err(NetworkError::SignalingOperation)
+            .map_err(NetworkError::signaling_operation)
     }
 
     pub fn relay_leases(&self) -> watch::Receiver<Vec<RelayLease>> {
@@ -372,7 +372,7 @@ impl SignaledEndpoint {
             .handle
             .release_relay(relay.peer_id())
             .await
-            .map_err(NetworkError::SignalingOperation)
+            .map_err(NetworkError::signaling_operation)
     }
 
     /// cancel-safe: YES — inherits the native admission contract: in-flight

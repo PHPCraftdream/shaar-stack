@@ -33,7 +33,9 @@ use std::time::Duration;
 use shaar_ygg::{YggBridge, YggConfig, YggError, YggTransport};
 
 use crate::identity::Identity;
-use crate::startup::{RetainedYggStart, SameIdentityYgg, StartupError, start_ygg_same_identity};
+use crate::startup::{
+    RetainedYggStart, SameIdentityYgg, StartupError, YggStartFailure, start_ygg_same_identity,
+};
 
 const STEP: Duration = Duration::from_millis(20);
 const BUDGET: Duration = Duration::from_secs(10);
@@ -148,7 +150,7 @@ async fn same_identity_start_admits_identity_and_shutdown_closes_and_caches() {
         .await
         .expect_err("closed start is not admitted");
     assert!(
-        matches!(error, StartupError::Ygg(YggError::Closed)),
+        matches!(error, StartupError::Ygg(YggStartFailure::Closed)),
         "wrong closed error: {error:?}"
     );
     close_within(&listener, "infra listener").await;
@@ -172,7 +174,7 @@ async fn failed_start_error_is_retained_until_shutdown_then_closed() {
         .await
         .expect_err("the startup failure must be reported");
     assert!(
-        matches!(error, StartupError::Ygg(YggError::KeyInUse)),
+        matches!(error, StartupError::Ygg(YggStartFailure::KeyInUse)),
         "wrong retained error: {error:?}"
     );
     let text = format!("{error} {error:?}");
@@ -182,7 +184,10 @@ async fn failed_start_error_is_retained_until_shutdown_then_closed() {
         .wait()
         .await
         .expect_err("failure stays observable before shutdown");
-    assert!(matches!(error_again, StartupError::Ygg(YggError::KeyInUse)));
+    assert!(matches!(
+        error_again,
+        StartupError::Ygg(YggStartFailure::KeyInUse)
+    ));
     retained
         .shutdown()
         .await
@@ -193,7 +198,7 @@ async fn failed_start_error_is_retained_until_shutdown_then_closed() {
         .await
         .expect_err("closed start is not admitted");
     assert!(
-        matches!(closed, StartupError::Ygg(YggError::Closed)),
+        matches!(closed, StartupError::Ygg(YggStartFailure::Closed)),
         "wait after shutdown must be Closed: {closed:?}"
     );
     drop(retained);
@@ -223,7 +228,7 @@ async fn failure_is_published_without_any_subscribed_waiter() {
         .await
         .expect_err("retained failure must survive without waiters");
     assert!(
-        matches!(error, StartupError::Ygg(YggError::KeyInUse)),
+        matches!(error, StartupError::Ygg(YggStartFailure::KeyInUse)),
         "wrong retained error: {error:?}"
     );
     retained
@@ -234,7 +239,7 @@ async fn failure_is_published_without_any_subscribed_waiter() {
         .wait()
         .await
         .expect_err("closed start is not admitted");
-    assert!(matches!(closed, StartupError::Ygg(YggError::Closed)));
+    assert!(matches!(closed, StartupError::Ygg(YggStartFailure::Closed)));
     drop(retained);
     close_within(&holder, "key holder").await;
     probe_claim_free(seed_byte, "key reusable after holder close").await;
@@ -322,13 +327,21 @@ async fn shutdown_propagates_and_caches_the_production_close_result() {
         .shutdown()
         .await
         .expect_err("the production close failure must propagate");
-    assert!(
-        matches!(
-            &first,
-            StartupError::Ygg(YggError::Io(text)) if text.contains("synthetic close failure")
-        ),
+    assert_eq!(
+        first,
+        StartupError::Ygg(YggStartFailure::Io),
         "wrong close failure: {first:?}"
     );
+    // The synthetic failure is redacted to the fixed text; neither the
+    // adapter error value nor any sentinel text survives rendering, and
+    // there is no source to walk.
+    let rendered = format!("{first} {first:?}");
+    assert_eq!(
+        first.to_string(),
+        "Yggdrasil start failed: core I/O error (details withheld)"
+    );
+    assert!(!rendered.contains("synthetic close failure"));
+    assert!(std::error::Error::source(&first).is_none());
     let second = retained
         .shutdown()
         .await
@@ -344,7 +357,7 @@ async fn shutdown_propagates_and_caches_the_production_close_result() {
         .await
         .expect_err("closed start is not admitted");
     assert!(
-        matches!(closed, StartupError::Ygg(YggError::Closed)),
+        matches!(closed, StartupError::Ygg(YggStartFailure::Closed)),
         "wait after shutdown must be Closed: {closed:?}"
     );
     // Real cleanup happened although the close REPORTED failure: the port
@@ -360,7 +373,7 @@ async fn join_failure_is_reported_and_cached() {
     let task = tokio::spawn(async {
         panic!("synthetic owner join failure");
         #[allow(unreachable_code)]
-        Err::<(), StartupError>(StartupError::Ygg(YggError::Closed))
+        Err::<(), StartupError>(StartupError::Ygg(YggStartFailure::Closed))
     });
     let mut retained = RetainedYggStart::assemble_for_tests(task);
     let first = retained
@@ -372,10 +385,16 @@ async fn join_failure_is_reported_and_cached() {
         .await
         .expect_err("cached join failure must persist");
     assert_eq!(first, second);
-    assert!(
-        matches!(first, StartupError::Ygg(YggError::Io(_))),
+    assert_eq!(
+        first,
+        StartupError::Ygg(YggStartFailure::Io),
         "wrong join failure mapping: {first:?}"
     );
+    assert_eq!(
+        first.to_string(),
+        "Yggdrasil start failed: core I/O error (details withheld)"
+    );
+    assert!(std::error::Error::source(&first).is_none());
 }
 
 #[tokio::test]
@@ -500,7 +519,7 @@ async fn invalid_peer_uri_is_reported_with_redacted_diagnostic() {
     assert!(
         matches!(
             error,
-            StartupError::Ygg(YggError::InvalidConfig { field: "peers" })
+            StartupError::Ygg(YggStartFailure::InvalidConfig { field: "peers" })
         ),
         "wrong error: {error:?}"
     );
@@ -508,4 +527,105 @@ async fn invalid_peer_uri_is_reported_with_redacted_diagnostic() {
     assert!(!text.contains("http://127.0.0.1:9"), "URI leaked: {text}");
     drop(retained);
     probe_claim_free(0x8D, "failed start released the claim").await;
+}
+
+#[test]
+fn ygg_start_failures_preserve_the_redacted_texts_with_debug_equal_to_display_and_no_source() {
+    let cases = [
+        (
+            StartupError::Ygg(YggStartFailure::Closed),
+            "Yggdrasil start failed: transport closed",
+        ),
+        (
+            StartupError::Ygg(YggStartFailure::InvalidConfig { field: "peers" }),
+            "Yggdrasil start failed: invalid configuration: peers",
+        ),
+        (
+            StartupError::Ygg(YggStartFailure::Start { stage: "core" }),
+            "Yggdrasil start failed: start failed at core",
+        ),
+        (
+            StartupError::Ygg(YggStartFailure::KeyInUse),
+            "Yggdrasil start failed: key already in use by a live transport",
+        ),
+        (
+            StartupError::Ygg(YggStartFailure::Io),
+            "Yggdrasil start failed: core I/O error (details withheld)",
+        ),
+        (
+            StartupError::Ygg(YggStartFailure::Other),
+            "Yggdrasil start failed: Yggdrasil start failed",
+        ),
+    ];
+    for (error, expected) in cases {
+        assert_eq!(error.to_string(), expected, "display of {error:?}");
+        // Debug is redacted and identical to Display.
+        assert_eq!(format!("{error:?}"), expected);
+        // The owned payload carries no upstream error value: no source.
+        assert!(
+            std::error::Error::source(&error).is_none(),
+            "unexpected source on {error:?}"
+        );
+    }
+}
+
+/// The crate-private boundary mapper exercises every adapter variant against
+/// the exact historical redacted texts; unknown variants fall back to Other
+/// and upstream text never survives rendering.
+#[test]
+fn from_ygg_maps_every_adapter_variant_to_the_redacted_payload() {
+    const SENTINEL: &str = "sentinel-secret-io-41b2";
+    let cases = [
+        (YggError::Closed, "Yggdrasil start failed: transport closed"),
+        (
+            YggError::InvalidConfig { field: "listen" },
+            "Yggdrasil start failed: invalid configuration: listen",
+        ),
+        (
+            YggError::KeyInUse,
+            "Yggdrasil start failed: key already in use by a live transport",
+        ),
+        (
+            YggError::Start { stage: "peer" },
+            "Yggdrasil start failed: start failed at peer",
+        ),
+        (
+            YggError::Io(SENTINEL.to_string()),
+            "Yggdrasil start failed: core I/O error (details withheld)",
+        ),
+    ];
+    for (adapter, expected) in cases {
+        let error = StartupError::from_ygg(adapter);
+        assert_eq!(error.to_string(), expected, "display of {error:?}");
+        // Debug is redacted and identical to Display.
+        assert_eq!(format!("{error:?}"), expected);
+        // The adapter error value is never retained: no source to walk.
+        assert!(
+            std::error::Error::source(&error).is_none(),
+            "unexpected source on {error:?}"
+        );
+    }
+    // Unknown adapter variants fall back to the redacted Other payload; no
+    // numeric detail or upstream text survives rendering.
+    let unknown = StartupError::from_ygg(YggError::Oversize {
+        len: 4097,
+        mtu: 4096,
+    });
+    assert_eq!(unknown, StartupError::Ygg(YggStartFailure::Other));
+    assert_eq!(
+        unknown.to_string(),
+        "Yggdrasil start failed: Yggdrasil start failed"
+    );
+    assert_eq!(format!("{unknown:?}"), unknown.to_string());
+    assert!(std::error::Error::source(&unknown).is_none());
+    assert!(
+        !format!("{unknown} {unknown:?}").contains("4096"),
+        "unknown variant detail leaked"
+    );
+    // The sentinel from the adapter I/O reason never survives the mapper.
+    let sentinel = StartupError::from_ygg(YggError::Io(SENTINEL.to_string()));
+    assert!(
+        !format!("{sentinel} {sentinel:?}").contains(SENTINEL),
+        "upstream I/O text leaked"
+    );
 }

@@ -63,9 +63,9 @@ fn signaling_construction_without_a_runtime_returns_a_typed_initialization_error
     let Err(error) = bind_signaling(&identity, loopback(), &[]) else {
         panic!("signaling construction unexpectedly succeeded without a runtime");
     };
-    assert!(matches!(error, NetworkError::Signaling(_)));
+    assert!(matches!(error, NetworkError::Signaling { .. }));
     assert_eq!(error.to_string(), "signaling carrier initialization failed");
-    assert!(error.source().is_some());
+    assert!(error.source().is_none());
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -75,9 +75,7 @@ async fn input_count_is_bounded_before_deduplication_and_owned_run_joins() {
     let Err(error) = bind_signaling(&identity, loopback(), &[peer; 17]) else {
         panic!("oversized signaling allowlist was accepted");
     };
-    assert!(
-        matches!(error, NetworkError::Signaling(ref error) if error.kind() == io::ErrorKind::WouldBlock)
-    );
+    assert!(matches!(error, NetworkError::Signaling { kind } if kind == FailureKind::Rejected));
     let (owner, handle, _incoming) = bind_signaling(&identity, loopback(), &[peer; 16]).unwrap();
     assert_eq!(handle.peer_id().to_bytes(), identity.peer_id_bytes());
     owner.run(async {}).await.unwrap();

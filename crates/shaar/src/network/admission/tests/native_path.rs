@@ -1,7 +1,10 @@
 #![forbid(unsafe_code)]
 
 use super::*;
-use crate::network::signaling::{SignaledEndpoint, bind_signaling, peer_id};
+use crate::network::{
+    FailureKind,
+    signaling::{SignaledEndpoint, bind_signaling, peer_id},
+};
 use shaar_p2p::CarrierHandle;
 use std::{cell::Cell, future::Future, io};
 use tokio::{
@@ -266,8 +269,8 @@ async fn failed_finalization(cancel: bool) {
             let result = finish.as_mut().await;
             eprintln!("native finalization result: {result:?}");
             assert!(matches!(result, Err(NetworkError::Deadline))
-                || matches!(result, Err(NetworkError::NativePath(ref error))
-                    if error.kind() == io::ErrorKind::NotConnected), "unexpected finalization: {result:?}");
+                || matches!(result, Err(NetworkError::NativePath { kind: FailureKind::Unreachable })),
+                "unexpected finalization: {result:?}");
             drop(finish);
         }
         assert_eq!(fixture.client.slots.available_permits(), 1);

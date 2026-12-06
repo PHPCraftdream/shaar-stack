@@ -13,7 +13,8 @@ use crate::identity::Identity;
 use crate::network::ports;
 
 use super::{
-    ALPN, NetworkError, STREAM_LIMIT, STREAM_TRANSPORT_LIMIT, Session, session::ACCESS_DENIED,
+    ALPN, FailureKind, NetworkError, STREAM_LIMIT, STREAM_TRANSPORT_LIMIT, Session,
+    session::ACCESS_DENIED,
 };
 
 mod policy;
@@ -328,10 +329,9 @@ impl Endpoint {
             Some(factory) => builder.add_custom_transport(factory.clone()),
             None => builder,
         };
-        builder
-            .bind()
-            .await
-            .map_err(|error| NetworkError::Bind(Box::new(error)))
+        builder.bind().await.map_err(|error| NetworkError::Bind {
+            kind: FailureKind::from_bind(&error),
+        })
     }
 
     /// Binds over a caller-provided admission pool. The shared pool bounds LIVE
@@ -500,7 +500,7 @@ impl Endpoint {
                 .connection
                 .ensure_native_path(address)
                 .await
-                .map_err(NetworkError::NativePath)?;
+                .map_err(NetworkError::native_path)?;
         }
         Ok(session)
     }

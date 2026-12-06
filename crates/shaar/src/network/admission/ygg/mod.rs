@@ -11,7 +11,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use super::PendingHandshake;
 use super::{Pending, park_handshake};
 use crate::network::{
-    ALPN, Allowlist, Limits, NetworkError, STREAM_TRANSPORT_LIMIT, Session, session::ACCESS_DENIED,
+    ALPN, Allowlist, FailureKind, Limits, NetworkError, STREAM_TRANSPORT_LIMIT, Session,
+    session::ACCESS_DENIED,
 };
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -78,13 +79,12 @@ impl YggEndpoint {
         let peers: Vec<[u8; 32]> = peer_keys.iter().map(|key| *key.as_bytes()).collect();
         let (carrier, pump) = YggCarrier::attach(bridge, local_key, &peers, HANDSHAKE_TIMEOUT)
             .await
-            .map_err(NetworkError::SignalingOperation)?;
+            .map_err(NetworkError::signaling_operation)?;
         let builder =
             custom_only_builder(identity, limits, false).add_custom_transport(carrier.clone());
-        let inner = builder
-            .bind()
-            .await
-            .map_err(|error| NetworkError::Bind(Box::new(error)))?;
+        let inner = builder.bind().await.map_err(|error| NetworkError::Bind {
+            kind: FailureKind::from_bind(&error),
+        })?;
         if !inner.bound_sockets().is_empty() {
             inner.close().await;
             return Err(NetworkError::InvalidAddress);
@@ -114,7 +114,7 @@ impl YggEndpoint {
     pub(crate) fn peer_address(&self, peer: &PublicKey) -> Result<CustomAddr, NetworkError> {
         self.carrier
             .peer_address(peer.as_bytes())
-            .map_err(NetworkError::SignalingOperation)
+            .map_err(NetworkError::signaling_operation)
     }
 
     fn admit(&self) -> Result<OwnedSemaphorePermit, NetworkError> {
@@ -322,7 +322,9 @@ impl YggEndpoint {
         #[cfg(test)]
         self.note_pending_change();
         self.inner.close().await;
-        pump.close().await.map_err(NetworkError::SignalingOperation)
+        pump.close()
+            .await
+            .map_err(NetworkError::signaling_operation)
     }
 }
 

@@ -49,8 +49,9 @@ pub enum StartupError {
     /// `"service"` — the configured service identity cannot be the local
     /// identity or pinned infrastructure), never key bytes.
     IdentityConflict { role: &'static str },
-    /// Adapter startup failure, redacted on rendering.
-    Ygg(YggError),
+    /// Adapter startup failure, carried only as the Sha'ar-owned redacted
+    /// [`YggStartFailure`] value; the adapter's own error type is never exposed.
+    Ygg(YggStartFailure),
     /// Native endpoint/signaling bind failure. Names the stage only;
     /// upstream bind text is withheld (it can echo addresses).
     NativeBind,
@@ -98,7 +99,7 @@ impl fmt::Display for StartupError {
                 f,
                 "identity role conflict: {role} identity collides with a distinct required role"
             ),
-            Self::Ygg(e) => write!(f, "Yggdrasil start failed: {}", redact_ygg(e)),
+            Self::Ygg(failure) => write!(f, "Yggdrasil start failed: {failure}"),
             Self::NativeBind => write!(f, "native endpoint/signaling bind failed"),
             Self::MainlineStart => write!(f, "Mainline discovery runtime start failed"),
             Self::YggPayload => write!(f, "Yggdrasil payload endpoint construction failed"),
@@ -116,15 +117,58 @@ impl fmt::Display for StartupError {
     }
 }
 
-/// Redacted rendering: upstream I/O text is withheld, fields and stages only.
-fn redact_ygg(e: &YggError) -> String {
-    match e {
-        YggError::Io(_) => "core I/O error (details withheld)".to_string(),
-        YggError::InvalidConfig { field } => format!("invalid configuration: {field}"),
-        YggError::Start { stage } => format!("start failed at {stage}"),
-        YggError::KeyInUse => "key already in use by a live transport".to_string(),
-        YggError::Closed => "transport closed".to_string(),
-        _ => "Yggdrasil start failed".to_string(),
+/// Sha'ar-owned, redacted Yggdrasil start failure. It never carries the
+/// adapter's error value: upstream I/O text is withheld, fields and stages
+/// only. Rendering matches the historical redacted texts exactly.
+#[derive(Clone, PartialEq, Eq)]
+pub enum YggStartFailure {
+    /// The transport was closed.
+    Closed,
+    /// A setting is invalid; only the field is named, never its value.
+    InvalidConfig { field: &'static str },
+    /// Another live transport already uses this key.
+    KeyInUse,
+    /// Starting failed at the named stage; upstream text is withheld.
+    Start { stage: &'static str },
+    /// A core I/O failure; details are withheld.
+    Io,
+    /// Any other adapter failure; details are withheld.
+    Other,
+}
+
+impl fmt::Display for YggStartFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Closed => f.write_str("transport closed"),
+            Self::InvalidConfig { field } => write!(f, "invalid configuration: {field}"),
+            Self::KeyInUse => f.write_str("key already in use by a live transport"),
+            Self::Start { stage } => write!(f, "start failed at {stage}"),
+            Self::Io => f.write_str("core I/O error (details withheld)"),
+            Self::Other => f.write_str("Yggdrasil start failed"),
+        }
+    }
+}
+
+impl fmt::Debug for YggStartFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Redacted, identical to Display: no upstream text.
+        fmt::Display::fmt(self, f)
+    }
+}
+
+impl StartupError {
+    /// The adapter's failure is reduced to the owned redacted value at the
+    /// boundary; the adapter error type is never stored in a [`StartupError`]
+    /// and never crosses a public trait impl. This mapper is crate-private.
+    pub(crate) fn from_ygg(error: YggError) -> Self {
+        Self::Ygg(match error {
+            YggError::Closed => YggStartFailure::Closed,
+            YggError::InvalidConfig { field } => YggStartFailure::InvalidConfig { field },
+            YggError::KeyInUse => YggStartFailure::KeyInUse,
+            YggError::Start { stage } => YggStartFailure::Start { stage },
+            YggError::Io(_) => YggStartFailure::Io,
+            _ => YggStartFailure::Other,
+        })
     }
 }
 

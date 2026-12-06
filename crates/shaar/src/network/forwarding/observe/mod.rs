@@ -465,7 +465,7 @@ mod tests {
             ForwardError::Deadline,
             ForwardError::StreamReset,
             ForwardError::TaskFailure,
-            ForwardError::Io(io::Error::other("no details parsed")),
+            ForwardError::Io(io::ErrorKind::Other),
         ];
         for error in errors {
             let outcome = SessionOutcome::Error {
@@ -545,7 +545,7 @@ mod tests {
             }
         );
         assert_eq!(
-            SessionOutcome::of_error(&ForwardError::Io(io::Error::other("x"))),
+            SessionOutcome::of_error(&ForwardError::Io(io::ErrorKind::Other)),
             SessionOutcome::Error { code: "io" }
         );
         let report = super::super::ServeReport {

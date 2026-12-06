@@ -24,7 +24,9 @@ use tokio::{
 
 use super::ygg::custom_only_builder;
 use crate::identity::Identity;
-use crate::network::{ALPN, Allowlist, Limits, NetworkError, Session, session::ACCESS_DENIED};
+use crate::network::{
+    ALPN, Allowlist, FailureKind, Limits, NetworkError, Session, session::ACCESS_DENIED,
+};
 
 pub(crate) mod handover;
 #[cfg(test)]
@@ -69,7 +71,9 @@ impl HitEndpoint {
             .add_custom_transport(transport)
             .bind()
             .await
-            .map_err(|error| NetworkError::Bind(Box::new(error)))?;
+            .map_err(|error| NetworkError::Bind {
+                kind: FailureKind::from_bind(&error),
+            })?;
         if !inner.bound_sockets().is_empty() {
             inner.close().await;
             return Err(NetworkError::InvalidAddress);
@@ -135,7 +139,7 @@ impl HitEndpoint {
             .map_err(|error| match error.kind() {
                 io::ErrorKind::InvalidInput => NetworkError::InvalidAddress,
                 io::ErrorKind::BrokenPipe => NetworkError::Closed,
-                _ => NetworkError::NativePath(error),
+                _ => NetworkError::native_path(error),
             })?;
         self.peer = Some(peer);
         Ok(())
@@ -196,7 +200,9 @@ impl HitEndpoint {
         let connection = tokio::time::timeout(HANDSHAKE_TIMEOUT, incoming)
             .await
             .map_err(|_| NetworkError::Deadline)?
-            .map_err(|error| NetworkError::Handshake(Box::new(error)))?;
+            .map_err(|error| NetworkError::Handshake {
+                kind: FailureKind::from_connecting(&error),
+            })?;
         if !self.allowlist.contains(&connection.remote_id()) {
             connection.close(VarInt::from_u32(ACCESS_DENIED), b"");
             return Err(NetworkError::AccessDenied);

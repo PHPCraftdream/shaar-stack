@@ -17,7 +17,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use crate::native_discovery::runtime::owner::{ResolvedAddresses, RuntimeError, RuntimeOwner};
 use crate::native_discovery::runtime::publisher::PublicationStatus;
 use crate::network::signaling::RelayOperations;
-use crate::network::{NetworkError, SignaledEndpoint, YggEndpoint};
+use crate::network::{FailureKind, NetworkError, SignaledEndpoint, YggEndpoint};
 
 use super::StartupError;
 use super::ygg_start::RetainedYggStart;
@@ -499,12 +499,12 @@ impl SharedResources {
     pub(crate) async fn reserve_configured_relay(
         &self,
     ) -> Result<shaar_p2p::RelayLease, NetworkError> {
-        let relay = self.shared.configured_relay.ok_or_else(|| {
-            NetworkError::SignalingOperation(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "no signaling relay is configured",
-            ))
-        })?;
+        let relay = self
+            .shared
+            .configured_relay
+            .ok_or(NetworkError::SignalingOperation {
+                kind: FailureKind::Protocol,
+            })?;
         let operation = {
             let slot = slot_lock(&self.shared.slot);
             slot.resources
@@ -543,12 +543,12 @@ impl SharedResources {
         )
     )]
     pub(crate) async fn release_configured_relay(&self) -> Result<(), NetworkError> {
-        let relay = self.shared.configured_relay.ok_or_else(|| {
-            NetworkError::SignalingOperation(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "no signaling relay is configured",
-            ))
-        })?;
+        let relay = self
+            .shared
+            .configured_relay
+            .ok_or(NetworkError::SignalingOperation {
+                kind: FailureKind::Protocol,
+            })?;
         let operation = {
             let slot = slot_lock(&self.shared.slot);
             slot.resources
