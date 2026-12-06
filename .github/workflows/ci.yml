@@ -171,6 +171,9 @@ jobs:
         if: fromJSON(needs.plan.outputs.selection).prepare && (fromJSON(needs.plan.outputs.selection).product || fromJSON(needs.plan.outputs.selection).dns || fromJSON(needs.plan.outputs.selection).discovery || fromJSON(needs.plan.outputs.selection).carrier || fromJSON(needs.plan.outputs.selection).carrier_frames || fromJSON(needs.plan.outputs.selection).relay || fromJSON(needs.plan.outputs.selection).resolver || fromJSON(needs.plan.outputs.selection).kad || fromJSON(needs.plan.outputs.selection).backend || fromJSON(needs.plan.outputs.selection).sdk || fromJSON(needs.plan.outputs.selection).apps || fromJSON(needs.plan.outputs.selection).license || fromJSON(needs.plan.outputs.selection).native_graph || fromJSON(needs.plan.outputs.selection).ygg)
         with:
           selection: ${{ needs.plan.outputs.selection }}
+      - name: Verify detached SDK consumer
+        if: fromJSON(needs.plan.outputs.selection).sdk
+        run: bash .github/actions/prepare-sources/sdk-consumer/run.sh
       - name: Preserve source preparation diagnostics
         if: always() && steps.prepare_sources.outcome != 'skipped' && steps.prepare_sources.outcome != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
