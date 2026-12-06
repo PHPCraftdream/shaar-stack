@@ -138,8 +138,13 @@ impl Drop for ControlledGateway {
 }
 
 impl ControlledGateway {
+    /// The next request. The wait is bounded (in test time) so a request that never comes fails
+    /// the case at once, instead of leaving a paused clock to spin.
     async fn request(&mut self) -> (Vec<u8>, oneshot::Sender<Vec<u8>>, tokio::time::Instant) {
-        self.requests.recv().await.expect("gateway task alive")
+        tokio::time::timeout(Duration::from_secs(30), self.requests.recv())
+            .await
+            .expect("no further request reached the gateway")
+            .expect("gateway task alive")
     }
 
     /// The next request stamped at or after `at`. An unanswered request is retransmitted on a
@@ -148,12 +153,13 @@ impl ControlledGateway {
         &mut self,
         at: tokio::time::Instant,
     ) -> (Vec<u8>, oneshot::Sender<Vec<u8>>, tokio::time::Instant) {
-        loop {
+        for _ in 0..64 {
             let request = self.request().await;
             if request.2 >= at {
                 return request;
             }
         }
+        panic!("no request stamped at or after the wanted instant arrived");
     }
 }
 
@@ -214,12 +220,16 @@ fn answer_grant(
 }
 
 async fn mapped_state(state: &mut watch::Receiver<State>, external_port: u16) -> Mapping {
-    let mapped = state
-        .wait_for(
+    // Bounded in test time: a state that never comes fails the case instead of spinning.
+    let mapped = tokio::time::timeout(
+        Duration::from_secs(30),
+        state.wait_for(
             |now| matches!(now, State::Mapped(mapping) if mapping.external_port == external_port),
-        )
-        .await
-        .expect("keeper alive");
+        ),
+    )
+    .await
+    .expect("the keeper did not report the wanted mapping")
+    .expect("keeper alive");
     match &*mapped {
         State::Mapped(mapping) => mapping.clone(),
         other => panic!("{other:?}"),
