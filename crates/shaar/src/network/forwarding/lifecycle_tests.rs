@@ -28,8 +28,28 @@ fn errors_preserve_types_without_parsing_remote_text() {
         ForwardError::PathUnavailable
     ));
     let ordinary = ForwardError::from_io(io::Error::other("target TCP connection failed"));
-    assert!(matches!(ordinary, ForwardError::Io(_)));
-    assert!(ordinary.source().is_some());
+    assert_eq!(ordinary, ForwardError::Io(io::ErrorKind::Other));
+    assert_eq!(ordinary.to_string(), "forwarding I/O failed");
+    assert!(ordinary.source().is_none());
+}
+
+#[test]
+fn an_ordinary_io_error_is_reduced_to_its_kind_without_a_source_or_text() {
+    const SENTINEL: &str = "sentinel-secret-9d1c";
+    // A representative recognized kind maps directly to the stored kind.
+    let refused = ForwardError::from_io(io::Error::new(io::ErrorKind::ConnectionRefused, SENTINEL));
+    assert_eq!(refused, ForwardError::Io(io::ErrorKind::ConnectionRefused));
+    assert_eq!(refused.to_string(), "forwarding I/O failed");
+    // The error value is never retained: no source, no text in any rendering.
+    assert!(refused.source().is_none());
+    let rendered = format!("{refused} {refused:?}");
+    assert!(!rendered.contains(SENTINEL));
+    // An unrecognized kind stores the plain kind value; nothing else survives.
+    let unknown = ForwardError::from_io(io::Error::new(io::ErrorKind::WouldBlock, SENTINEL));
+    assert_eq!(unknown, ForwardError::Io(io::ErrorKind::WouldBlock));
+    assert!(unknown.source().is_none());
+    assert_eq!(unknown.to_string(), "forwarding I/O failed");
+    assert!(!format!("{unknown:?}").contains(SENTINEL));
 }
 
 #[tokio::test(flavor = "multi_thread")]

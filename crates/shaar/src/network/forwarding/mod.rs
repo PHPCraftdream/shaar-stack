@@ -56,7 +56,7 @@ impl ServeReport {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ForwardError {
     InvalidTarget,
     Capacity,
@@ -70,7 +70,9 @@ pub enum ForwardError {
     Deadline,
     StreamReset,
     TaskFailure,
-    Io(io::Error),
+    /// An ordinary local I/O failure, reduced to its standard kind; the
+    /// underlying error value is never retained.
+    Io(io::ErrorKind),
 }
 
 impl ForwardError {
@@ -96,7 +98,7 @@ impl ForwardError {
         ) {
             return Self::StreamReset;
         }
-        Self::Io(error)
+        Self::Io(error.kind())
     }
 
     /// Classifies a QUIC-level connection close. Only an access-denied close is
@@ -141,10 +143,8 @@ impl fmt::Display for ForwardError {
 
 impl Error for ForwardError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Io(error) => Some(error),
-            _ => None,
-        }
+        // Only the standard kind is retained; there is never a source.
+        None
     }
 }
 

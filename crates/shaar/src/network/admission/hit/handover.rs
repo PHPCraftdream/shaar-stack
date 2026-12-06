@@ -357,7 +357,7 @@ pub(super) fn failure_token(error: &NetworkError) -> &'static str {
         NetworkError::PeerMismatch => "peer-mismatch",
         NetworkError::Capacity => "capacity",
         NetworkError::Closed => "closed",
-        NetworkError::Connect(_) | NetworkError::Handshake(_) | NetworkError::Protocol => {
+        NetworkError::Connect { .. } | NetworkError::Handshake { .. } | NetworkError::Protocol => {
             "handshake"
         }
         _ => "other",

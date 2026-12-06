@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 
 use crate::identity::Identity;
 
-use super::NetworkError;
+use super::{FailureKind, NetworkError};
 
 /// Constructs a caller-driven signaling carrier using the same identity as native QUIC.
 /// Accepts at most 16 public-key entries, before deduplication, and requires a Tokio runtime.
@@ -50,21 +50,20 @@ fn bind_configured(
         .iter()
         .map(peer_id)
         .collect::<io::Result<Vec<_>>>()
-        .map_err(NetworkError::Signaling)?;
-    let key = identity.signaling_key().map_err(NetworkError::Signaling)?;
+        .map_err(NetworkError::signaling)?;
+    let key = identity.signaling_key().map_err(NetworkError::signaling)?;
     match discovery {
         Some(discovery) => Carrier::bind_with_discovery(key, address, peers, discovery),
         None => Carrier::bind(key, address, peers),
     }
-    .map_err(NetworkError::Signaling)
+    .map_err(NetworkError::signaling)
 }
 
 fn check_peers(peers: &[PublicKey]) -> Result<(), NetworkError> {
     if peers.len() > 16 {
-        return Err(NetworkError::Signaling(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "signaling allowlist exceeds 16 entries",
-        )));
+        return Err(NetworkError::Signaling {
+            kind: FailureKind::Rejected,
+        });
     }
     Ok(())
 }

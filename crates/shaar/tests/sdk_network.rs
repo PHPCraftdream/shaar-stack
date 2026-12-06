@@ -146,10 +146,10 @@ async fn denied_or_impersonated_peers_open_zero_target_tcp_connections() {
             let (accepted, connected) =
                 tokio::join!(server.accept(), client.connect(expected, address));
             if impersonated {
-                assert!(matches!(accepted, Err(NetworkError::Handshake(_))));
+                assert!(matches!(accepted, Err(NetworkError::Handshake { .. })));
                 assert!(matches!(
                     connected,
-                    Err(NetworkError::Connect(_) | NetworkError::PeerMismatch)
+                    Err(NetworkError::Connect { .. } | NetworkError::PeerMismatch)
                 ));
             } else {
                 assert!(matches!(accepted, Err(NetworkError::AccessDenied)));

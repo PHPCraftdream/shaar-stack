@@ -48,9 +48,12 @@ fn configured_discovery_without_runtime_returns_typed_initialization_error() {
         &[],
         config(seed(&remote), "127.0.0.1:53".parse().unwrap()),
     );
-    assert!(
-        matches!(result, Err(NetworkError::Signaling(ref error)) if error.kind() == io::ErrorKind::Other)
-    );
+    assert!(matches!(
+        result,
+        Err(NetworkError::Signaling {
+            kind: crate::network::FailureKind::Other
+        })
+    ));
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -62,21 +65,46 @@ async fn configured_identity_conflicts_and_peer_limit_fail_before_socket_binding
         let occupied = TcpListener::bind(loopback()).await.unwrap();
         let address = occupied.local_addr().unwrap();
         let cases = [
-            (seed(&identity), vec![], io::ErrorKind::InvalidInput),
-            (seed(&app), vec![public(&app)], io::ErrorKind::InvalidInput),
-            (seed(&remote), vec![public(&identity)], io::ErrorKind::InvalidInput),
-            (seed(&remote), vec![public(&app); 17], io::ErrorKind::WouldBlock),
+            (
+                seed(&identity),
+                vec![],
+                crate::network::FailureKind::Protocol,
+            ),
+            (
+                seed(&app),
+                vec![public(&app)],
+                crate::network::FailureKind::Protocol,
+            ),
+            (
+                seed(&remote),
+                vec![public(&identity)],
+                crate::network::FailureKind::Protocol,
+            ),
+            (
+                seed(&remote),
+                vec![public(&app); 17],
+                crate::network::FailureKind::Rejected,
+            ),
         ];
         for (peer, peers, expected) in cases {
             let result = SignaledEndpoint::bind_with_discovery(
-                &identity, loopback(), address, &peers, Limits::default(),
+                &identity,
+                loopback(),
+                address,
+                &peers,
+                Limits::default(),
                 config(peer, "127.0.0.1:53".parse().unwrap()),
-            ).await;
-            assert!(matches!(result, Err(NetworkError::Signaling(ref error)) if error.kind() == expected),
-                "invalid discovery input did not precede occupied signaling listener: {result:?}");
+            )
+            .await;
+            assert!(
+                matches!(result, Err(NetworkError::Signaling { kind }) if kind == expected),
+                "invalid discovery input did not precede occupied signaling listener: {result:?}"
+            );
         }
         drop(occupied);
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -103,7 +131,7 @@ async fn configured_and_default_endpoints_keep_identity_and_join_with_factories_
                 "startup issued DNS before explicit discovery");
             if !configured {
                 assert!(matches!(endpoint.discover_relays().await,
-                    Err(NetworkError::SignalingOperation(ref error)) if error.kind() == io::ErrorKind::InvalidInput));
+                    Err(NetworkError::SignalingOperation { kind: crate::network::FailureKind::Protocol })));
             }
             let native = endpoint.local_addr();
             let signaling = endpoint.signaling_addr();

@@ -162,13 +162,13 @@ impl RetainedYggStart {
                     });
                 }
                 Status::Failed(error) => return Err(error.clone()),
-                Status::Closed => return Err(StartupError::Ygg(YggError::Closed)),
+                Status::Closed => return Err(StartupError::from_ygg(YggError::Closed)),
                 Status::Pending => {}
             }
             status_rx
                 .changed()
                 .await
-                .map_err(|_| StartupError::Ygg(YggError::Closed))?;
+                .map_err(|_| StartupError::from_ygg(YggError::Closed))?;
         }
     }
 
@@ -195,7 +195,7 @@ impl RetainedYggStart {
         };
         let result = match task.await {
             Ok(result) => result,
-            Err(_) => Err(StartupError::Ygg(YggError::Io(
+            Err(_) => Err(StartupError::from_ygg(YggError::Io(
                 "startup task terminated unexpectedly".to_string(),
             ))),
         };
@@ -224,7 +224,7 @@ impl RetainedYggStart {
         };
         let result = match task.await {
             Ok(result) => result,
-            Err(_) => Err(StartupError::Ygg(YggError::Io(
+            Err(_) => Err(StartupError::from_ygg(YggError::Io(
                 "startup task terminated unexpectedly".to_string(),
             ))),
         };
@@ -338,7 +338,7 @@ pub(crate) fn start_ygg_same_identity(
                 // A failed start releases its key claim (adapter contract);
                 // nothing is retained. The original error stays observable
                 // via `wait` only until a joined shutdown records Closed.
-                task_shared.set_status(Status::Failed(StartupError::Ygg(error)));
+                task_shared.set_status(Status::Failed(StartupError::from_ygg(error)));
                 return Ok(());
             }
         };
@@ -370,7 +370,7 @@ pub(crate) fn start_ygg_same_identity(
                 let result = transport.close().await;
                 #[cfg(test)]
                 let result = apply_close_fault_for_tests(&task_shared, result);
-                result.map_err(StartupError::Ygg)
+                result.map_err(StartupError::from_ygg)
             }
             None => Ok(()),
         }

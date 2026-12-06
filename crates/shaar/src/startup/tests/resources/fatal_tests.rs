@@ -7,7 +7,7 @@ use std::net::SocketAddrV4;
 use std::net::TcpListener;
 
 use crate::startup::SharedResourcesStart;
-use crate::startup::StartupError;
+use crate::startup::{StartupError, YggStartFailure};
 
 use super::{
     BUDGET, identity, parse_server_config, probe_claim_free, reserve_tcp_port, reserve_udp_port,
@@ -48,7 +48,7 @@ async fn join_fatal_shutdown(start: &mut SharedResourcesStart, expected: Startup
         .await
         .expect("wait after shutdown completes within the budget")
         .expect_err("wait after shutdown is closed");
-    assert_eq!(closed_wait, StartupError::Ygg(shaar_ygg::YggError::Closed));
+    assert_eq!(closed_wait, StartupError::Ygg(YggStartFailure::Closed));
 }
 
 #[tokio::test]
