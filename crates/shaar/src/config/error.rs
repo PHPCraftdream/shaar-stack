@@ -66,6 +66,9 @@ pub enum ValidationKind {
     /// The field is valid in general but has no effect in this configuration
     /// shape, so it is rejected instead of being silently ignored.
     NotApplicable,
+    /// A path value is not representable as a config value (not UTF-8
+    /// text, or contains control characters); no path text is reported.
+    UnrepresentablePath,
 }
 
 /// Configuration error: loading, parsing, or validation.
