@@ -8,7 +8,9 @@
 use std::{future::Future, pin::Pin, sync::Mutex, time::Duration};
 
 use super::*;
+use crate::native_discovery::runtime::owner::RuntimeError;
 use crate::network::NetworkError;
+use crate::startup::resources::lookup_outcome;
 use crate::startup::role::client::candidates::public_first_order;
 
 type ConnectFuture = Pin<Box<dyn Future<Output = Result<Session, NetworkError>>>>;
@@ -397,55 +399,281 @@ async fn the_record_lookup_leaves_the_punch_phase_its_share_of_the_attempt() {
     );
 }
 
-/// DHT-L2: an attempt that stops waiting for the record lookup must not cancel it. The next
-/// attempt collects the same task, nothing is started twice, and a finished, aborted or
-/// failed lookup never lingers in the slot.
+/// The seam of the LOOKUP-LATE-1 cases: a lookup whose answer arrives through a channel
+/// handshake, rendered by the same production token function the dialer uses. Every start of
+/// the injected work increments `walks` and signals `started`, so a case can assert counts
+/// only once the future has actually run. All waits stay timeout-bounded.
+fn gated_lookup(
+    walks: Arc<Mutex<usize>>,
+) -> (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+    HeldLookup<Vec<SocketAddr>>,
+) {
+    let (release, gate) = tokio::sync::oneshot::channel::<()>();
+    let (signal_started, started) = tokio::sync::oneshot::channel::<()>();
+    let lookup = HeldLookup::spawn(
+        {
+            let walks = Arc::clone(&walks);
+            async move {
+                *walks.lock().expect("walk count lock") += 1;
+                let _ = signal_started.send(());
+                let _ = gate.await;
+                Ok(vec![
+                    "203.0.113.7:9001".parse::<SocketAddr>().expect("address"),
+                ])
+            }
+        },
+        |answer| lookup_outcome(answer.as_ref().map_or(0, Vec::len), answer.as_ref().err()),
+    );
+    (release, started, lookup)
+}
+
+/// LOOKUP-LATE-1a: a lookup the dial stopped waiting for emits its one existing-format line,
+/// `late=yes` and elapsed from the original lookup start, as soon as it finishes — with no
+/// further dial.
 #[tokio::test(start_paused = true)]
-async fn an_attempt_that_stops_waiting_leaves_the_lookup_for_the_next_attempt() {
-    let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let start = |starts: &Arc<std::sync::atomic::AtomicUsize>| {
-        let starts = Arc::clone(starts);
-        move || {
-            starts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            tokio::spawn(async {
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                7_u32
-            })
-        }
-    };
+async fn held_lookup_finishing_late_is_reported_found_once() {
+    let walks = Arc::new(Mutex::new(0));
+    let (release, mut started, mut lookup) = gated_lookup(Arc::clone(&walks));
+    // The oracle measures from the original lookup start, proven by the start handshake.
+    tokio::time::timeout(Duration::from_secs(1), &mut started)
+        .await
+        .expect("the injected work starts")
+        .expect("start signal");
     let begin = Instant::now();
-    let mut slot = None;
-    // The first attempt waits one second and leaves empty-handed; the lookup keeps running.
-    assert_eq!(
-        await_held(&mut slot, begin + Duration::from_secs(1), start(&starts)).await,
-        None
-    );
-    assert!(slot.is_some(), "the unfinished lookup is kept");
-    // The next attempt collects that very lookup once it finishes, without a second start.
-    let answer = await_held(
-        &mut slot,
-        begin + Duration::from_millis(2500),
-        start(&starts),
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        lookup.wait(begin + Duration::from_secs(1)),
     )
-    .await;
-    assert_eq!(answer, Some(7));
-    assert!(slot.is_none(), "a finished lookup is consumed");
-    assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 1);
-    // With nothing held the next attempt starts a fresh lookup.
-    let later = Instant::now();
+    .await
+    .expect("the bounded wait settles");
+    assert!(result.is_none(), "empty-handed, lookup kept");
+    release.send(()).expect("the gate opens");
+    tokio::time::timeout(Duration::from_secs(1), lookup.finish())
+        .await
+        .expect("the lookup task exits after reporting");
+    let lines = lookup.taken_lines();
+    let [line] = lines.as_slice() else {
+        panic!("exactly one line without any further dial, got {lines:?}");
+    };
     assert_eq!(
-        await_held(&mut slot, later + Duration::from_secs(1), start(&starts)).await,
-        None
+        line, "shaar-client: record lookup outcome=found record=1 late=yes elapsed_ms=1000",
+        "one line, late=yes, elapsed from the original lookup start"
     );
-    assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 2);
-    // An aborted lookup answers nothing and is not kept.
-    let aborted = tokio::spawn(std::future::pending::<u32>());
-    aborted.abort();
-    let mut slot = Some(aborted);
-    let answer = await_held(&mut slot, Instant::now() + Duration::from_secs(1), || {
-        unreachable!("a held lookup is never restarted")
-    })
-    .await;
-    assert_eq!(answer, None);
-    assert!(slot.is_none());
+}
+
+/// LOOKUP-LATE-1b: the same lookup fails after the dial stopped waiting; the line names the
+/// failure token, still exactly once and still without any further dial.
+#[tokio::test(start_paused = true)]
+async fn held_lookup_finishing_late_reports_the_failure_token() {
+    let (release, gate) = tokio::sync::oneshot::channel::<()>();
+    let (signal_started, mut started) = tokio::sync::oneshot::channel::<()>();
+    let mut lookup = HeldLookup::spawn(
+        async move {
+            let _ = signal_started.send(());
+            let _ = gate.await;
+            Err::<Vec<SocketAddr>, _>(RuntimeError::Closed)
+        },
+        |answer| lookup_outcome(0, answer.as_ref().err()),
+    );
+    // The oracle measures from the original lookup start, proven by the start handshake.
+    tokio::time::timeout(Duration::from_secs(1), &mut started)
+        .await
+        .expect("the injected work starts")
+        .expect("start signal");
+    let begin = Instant::now();
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        lookup.wait(begin + Duration::from_secs(1)),
+    )
+    .await
+    .expect("the bounded wait settles");
+    assert!(result.is_none(), "empty-handed, lookup kept");
+    release.send(()).expect("the gate opens");
+    tokio::time::timeout(Duration::from_secs(1), lookup.finish())
+        .await
+        .expect("the lookup task exits after reporting");
+    assert_eq!(
+        lookup.taken_lines(),
+        vec!["shaar-client: record lookup outcome=failed:closed record=0 late=yes elapsed_ms=1000"],
+    );
+}
+
+/// LOOKUP-LATE-1c: a later dial collects the same logged result — the answer is reused, no
+/// second line is emitted and no second walk is started.
+#[tokio::test(start_paused = true)]
+async fn later_dial_collects_the_same_logged_result_once_without_a_second_walk() {
+    let walks = Arc::new(Mutex::new(0));
+    let (release, mut started, mut lookup) = gated_lookup(Arc::clone(&walks));
+    let begin = Instant::now();
+    tokio::time::timeout(Duration::from_secs(1), &mut started)
+        .await
+        .expect("the injected work starts")
+        .expect("start signal");
+    assert_eq!(
+        *walks.lock().expect("walk count lock"),
+        1,
+        "exactly one walk started"
+    );
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        lookup.wait(begin + Duration::from_secs(1)),
+    )
+    .await
+    .expect("the bounded wait settles");
+    assert!(result.is_none(), "empty-handed, lookup kept");
+    release.send(()).expect("the gate opens");
+    tokio::time::timeout(Duration::from_secs(1), lookup.finish())
+        .await
+        .expect("the late line is reported");
+    assert_eq!(lookup.taken_lines().len(), 1, "the late line only");
+    // The later dial: the stored result is reused, silently, with no new walk.
+    let (took, answer) = tokio::time::timeout(
+        Duration::from_secs(1),
+        lookup.wait(Instant::now() + Duration::from_secs(5)),
+    )
+    .await
+    .expect("bounded collection")
+    .expect("the answer is reused");
+    assert_eq!(
+        answer.expect("found"),
+        vec!["203.0.113.7:9001".parse::<SocketAddr>().expect("address")]
+    );
+    assert!(
+        took >= Duration::from_secs(1),
+        "the reused elapsed time is kept from the original lookup start"
+    );
+    assert_eq!(*walks.lock().expect("walk count lock"), 1, "no second walk");
+    assert!(
+        lookup.taken_lines().is_empty(),
+        "the collecting dial emits no second line"
+    );
+    assert!(
+        !lookup.has_task(),
+        "the walk is consumed: a further dial starts a fresh lookup only then"
+    );
+}
+
+/// LOOKUP-LATE-1d: closing while the lookup is still pending aborts that same task — no line is
+/// emitted and no logger task survives the abort.
+#[tokio::test(start_paused = true)]
+async fn closing_aborts_the_held_lookup_without_a_line_or_a_surviving_logger() {
+    let walks = Arc::new(Mutex::new(0));
+    let (_release, mut started, mut lookup) = gated_lookup(walks);
+    // The close aborts a demonstrably live lookup: the handshake proves the task reached
+    // the held gate before the wait begins.
+    tokio::time::timeout(Duration::from_secs(1), &mut started)
+        .await
+        .expect("the injected work starts")
+        .expect("start signal");
+    let begin = Instant::now();
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        lookup.wait(begin + Duration::from_secs(1)),
+    )
+    .await
+    .expect("the bounded wait settles");
+    assert!(result.is_none(), "empty-handed, lookup kept");
+    tokio::time::timeout(Duration::from_secs(5), lookup.abort_and_wait())
+        .await
+        .expect("the aborted task is joined");
+    assert!(
+        lookup.taken_lines().is_empty(),
+        "an aborted lookup emits no line"
+    );
+    assert!(!lookup.has_task(), "no logger task survives the abort");
+}
+
+/// A stored answer is handed over even when the dial that asks has no budget left: a finished
+/// lookup was always collected, whatever the time.
+#[tokio::test(start_paused = true)]
+async fn a_stored_answer_is_collected_even_with_a_spent_budget() {
+    let walks = Arc::new(Mutex::new(0));
+    let (release, mut started, mut lookup) = gated_lookup(walks);
+    tokio::time::timeout(Duration::from_secs(1), &mut started)
+        .await
+        .expect("the injected work starts")
+        .expect("start signal");
+    release.send(()).expect("the gate opens");
+    // The woken lookup task runs ahead of this one, to the point where it holds its answer.
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    let answer = tokio::time::timeout(Duration::from_secs(1), lookup.wait(Instant::now()))
+        .await
+        .expect("the bounded collection settles")
+        .expect("the stored answer is handed over");
+    assert_eq!(answer.1.expect("found").len(), 1);
+    let lines = lookup.taken_lines();
+    assert!(
+        matches!(lines.as_slice(), [line] if line.contains("late=no")),
+        "one line, from the dial that collected it in time: {lines:?}"
+    );
+    tokio::time::timeout(Duration::from_secs(1), lookup.finish())
+        .await
+        .expect("the reporter task exits without a second line");
+    assert!(lookup.taken_lines().is_empty(), "no second line");
+}
+
+/// An aborted lookup is spent: the slot can be dropped and the next dial starts afresh.
+#[tokio::test(start_paused = true)]
+async fn an_aborted_lookup_is_spent_so_the_slot_can_be_refilled() {
+    let walks = Arc::new(Mutex::new(0));
+    let (_release, mut started, mut lookup) = gated_lookup(walks);
+    tokio::time::timeout(Duration::from_secs(1), &mut started)
+        .await
+        .expect("the injected work starts")
+        .expect("start signal");
+    assert!(!lookup.is_spent(), "a running lookup is not spent");
+    tokio::time::timeout(Duration::from_secs(5), lookup.abort_and_wait())
+        .await
+        .expect("the aborted task is joined");
+    assert!(lookup.is_spent(), "an aborted lookup is spent");
+    let again = tokio::time::timeout(
+        Duration::from_secs(1),
+        lookup.wait(Instant::now() + Duration::from_secs(1)),
+    )
+    .await
+    .expect("the bounded wait settles");
+    assert!(again.is_none(), "a spent lookup answers nothing");
+}
+
+/// Dropping the holder drops the lookup future with it: no reporter task is left parked.
+#[tokio::test(start_paused = true)]
+async fn dropping_the_holder_ends_the_lookup_task() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct Dropped(Arc<AtomicBool>);
+    impl Drop for Dropped {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let ended = Arc::new(AtomicBool::new(false));
+    let guard = Dropped(Arc::clone(&ended));
+    let (signal_started, started) = tokio::sync::oneshot::channel::<()>();
+    let lookup = HeldLookup::spawn(
+        async move {
+            let _guard = guard;
+            let _ = signal_started.send(());
+            std::future::pending::<Result<Vec<SocketAddr>, RuntimeError>>().await
+        },
+        |answer| lookup_outcome(answer.as_ref().map_or(0, Vec::len), answer.as_ref().err()),
+    );
+    tokio::time::timeout(Duration::from_secs(1), started)
+        .await
+        .expect("the injected work starts")
+        .expect("start signal");
+    drop(lookup);
+    for _ in 0..16 {
+        if ended.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        ended.load(Ordering::SeqCst),
+        "the lookup future was dropped"
+    );
 }

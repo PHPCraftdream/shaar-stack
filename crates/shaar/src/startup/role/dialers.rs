@@ -16,19 +16,18 @@ use std::time::Duration;
 
 use iroh_base::{EndpointId, PublicKey};
 use shaar_p2p::{RelayAddr, RelayLease};
-use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout_at};
 
-use crate::native_discovery::runtime::owner::{ResolvedAddresses, RuntimeError};
+use crate::native_discovery::runtime::owner::ResolvedAddresses;
 use crate::network::observe::{
-    ResolveObservation, RoutePath, client_direct, client_lookup, client_native_lost, client_route,
-    duration_ms, elapsed_ms, emit, native_resume_line,
+    ResolveObservation, RoutePath, client_direct, client_native_lost, client_route, duration_ms,
+    elapsed_ms, emit, native_resume_line,
 };
 use crate::network::signaling::punch::ScanEpoch;
 use crate::network::signaling::{RelayOperations, punch, spray};
 use crate::network::{Session, SignaledEndpoint, YggEndpoint};
 use crate::path::{DialError, Dialer};
-use crate::startup::resources::SharedResources;
+use crate::startup::resources::{HeldLookup, SharedResources};
 
 use super::client::candidates::{candidate_is_local, dial_candidate_list, without_failed};
 pub(crate) use super::client::route_link::{ErasedClientOwner, RouteLink};
@@ -56,25 +55,6 @@ const RESOLVE_BUDGET: Duration = Duration::from_secs(5);
 /// punch phase began (live smoke 43784413811: nine attempts, `reason=deadline` after 0 ms).
 const RESOLVE_BUDGET_WITH_PUNCH: Duration = Duration::from_secs(1);
 
-/// One lookup at a time on a task of its own. An attempt that gives up waiting leaves the
-/// task running and the next attempt collects it: a live lookup outlasts a 3 s attempt and
-/// only a lookup that finishes can answer, so cancelling it every attempt answered nothing
-/// and made the owner repeat the whole query (live smoke 43788557511: `CandidateLimit`,
-/// three times the DHT bytes). `None` is an unfinished or failed lookup.
-async fn await_held<T, F>(slot: &mut Option<JoinHandle<T>>, until: Instant, start: F) -> Option<T>
-where
-    F: FnOnce() -> JoinHandle<T>,
-{
-    let mut task = slot.take().unwrap_or_else(start);
-    match timeout_at(until, &mut task).await {
-        Ok(joined) => joined.ok(),
-        Err(_) => {
-            *slot = Some(task);
-            None
-        }
-    }
-}
-
 /// The instant by which the record lookup of this attempt must have answered.
 fn resolve_budget(now: Instant, deadline: Instant, punch_present: bool) -> Instant {
     let ceiling = if punch_present {
@@ -101,8 +81,10 @@ pub(crate) struct NativeDialer {
     refresh_after_loss: bool,
     /// What the lost hit session left for a resume, with the time of the loss (leaf RESUME-1).
     resume: Option<(crate::network::HitResume, std::time::Instant)>,
-    /// The record lookup an attempt stopped waiting for; the next attempt collects it.
-    pending_resolve: Option<JoinHandle<(Duration, Result<ResolvedAddresses, RuntimeError>)>>,
+    /// The record lookup an attempt stopped waiting for; the lookup task itself reports the
+    /// existing-format line once it finishes (leaf LOOKUP-LATE-1) and the next attempt collects
+    /// the answer from it.
+    pending_resolve: Option<HeldLookup<ResolvedAddresses>>,
     /// Configured relay pair (pinned address, retained ops handle); present
     /// only when the signaling settings carry `relay`/`relay_address` (L0).
     /// The reserved lease is owned here and released in [`Dialer::close`].
@@ -209,24 +191,19 @@ impl NativeDialer {
             let key = EndpointId::from_bytes(self.peer.as_bytes()).map_err(|_| DialError)?;
             let punching = self.punch.is_some() || self.carrier_punch.is_some();
             let budget = resolve_budget(Instant::now(), deadline, punching);
-            // A lookup an earlier attempt stopped waiting for finishes "late" (FIX-2 trace).
-            let late = self.pending_resolve.is_some();
-            let answer = await_held(&mut self.pending_resolve, budget, || {
-                let resources = self.resources.clone();
-                let fresh = self.refresh_after_loss;
-                tokio::spawn(async move {
-                    let begun = std::time::Instant::now();
-                    let result = if fresh {
-                        resources.resolve_fresh(key).await
-                    } else {
-                        resources.resolve(key).await
-                    };
-                    (begun.elapsed(), result)
-                })
-            })
-            .await;
+            // A lookup an earlier attempt stopped waiting for finishes "late" (FIX-2 trace): its
+            // own task reports the existing-format line when it finishes, even without another
+            // dial, and this attempt only collects the answer (leaf LOOKUP-LATE-1).
+            let held = self.pending_resolve.get_or_insert_with(|| {
+                HeldLookup::start(self.resources.clone(), key, self.refresh_after_loss)
+            });
+            let answer = held.wait(budget).await;
+            // A collected or spent lookup leaves the slot, so the next attempt starts afresh.
+            if answer.is_some() || held.is_spent() {
+                self.pending_resolve = None;
+            }
             match answer {
-                Some((took, Ok(resolved))) => {
+                Some((_, Ok(resolved))) => {
                     let mut addresses: Vec<SocketAddr> = resolved
                         .addresses()
                         .iter()
@@ -236,18 +213,11 @@ impl NativeDialer {
                     std::mem::swap(&mut self.candidates, &mut addresses);
                     self.refresh_after_loss = false;
                     let record = self.candidates.len();
-                    let outcome = if record == 0 { "not-found" } else { "found" };
-                    emit(client_lookup(outcome, record, late, duration_ms(took)));
                     without_failed(&mut self.candidates, &self.failed);
                     ResolveObservation::from_answer(Some(record))
                 }
-                Some((took, Err(error))) => {
-                    let outcome = format!("failed:{}", error.trace_token());
-                    emit(client_lookup(&outcome, 0, late, duration_ms(took)));
-                    ResolveObservation::from_answer(None)
-                }
-                // An unfinished lookup answers nothing (stable value: timeout).
-                None => ResolveObservation::from_answer(None),
+                // A failed or unfinished lookup answers nothing (stable value: timeout).
+                Some((_, Err(_))) | None => ResolveObservation::from_answer(None),
             }
         };
         let _ = self.note.send(Some(observation));
@@ -592,10 +562,13 @@ impl Dialer for NativeDialer {
     /// error is invented here.
     /// cancel-safe: yes — an interrupted close is resumable by another call.
     async fn close(&mut self) -> Result<(), DialError> {
-        // Aborting drops the waiter, which makes the owner cancel the lookup cleanly.
-        if let Some(lookup) = self.pending_resolve.take() {
-            lookup.abort();
+        // Aborting and joining drops the waiter, which makes the owner cancel the lookup
+        // cleanly; the abort request is issued before the join await. The lookup stays
+        // borrowed in the slot while joining, so a close cancelled mid-join is resumable.
+        if let Some(lookup) = self.pending_resolve.as_mut() {
+            lookup.abort_and_wait().await;
         }
+        self.pending_resolve = None;
         // The kept socket goes with the dialer, not at some later dial (leaf RESUME-2).
         self.resume = None;
         if self.lease.take().is_some()

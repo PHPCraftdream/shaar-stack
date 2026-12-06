@@ -30,6 +30,9 @@ mod start;
 mod test_access;
 
 pub(crate) use maintain::Maintenance;
+pub(crate) use maintain::held_lookup::HeldLookup;
+#[cfg(test)]
+pub(crate) use maintain::held_lookup::lookup_outcome;
 // The startup facade re-export consumes this path in non-test builds, so
 // the former unused-imports expectation is retired, not replaced.
 pub(crate) use start::SharedResourcesStart;
