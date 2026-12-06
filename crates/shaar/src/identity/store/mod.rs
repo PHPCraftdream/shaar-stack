@@ -243,6 +243,15 @@ pub(super) fn staged_path(path: &Path) -> std::path::PathBuf {
 /// the key commands read and replace that one path.
 pub(super) fn claim_staged(path: &Path) -> Result<StagedClaim, IdentityError> {
     let target = replacement_target(path)?;
+    // WIN-KEY-TESTS-1: a read-only target can never take the replacement rename, so the
+    // change is refused BEFORE the staged file exists; the read-only attribute itself is
+    // never cleared here.
+    #[cfg(windows)]
+    if std::fs::metadata(&target)?.permissions().readonly() {
+        return Err(IdentityError::Io(std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied,
+        )));
+    }
     let staged = staged_beside(&target)?;
     let file = open_private_new(&staged)?;
     Ok(StagedClaim {
@@ -359,3 +368,6 @@ where
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, windows))]
+mod windows_tests;
