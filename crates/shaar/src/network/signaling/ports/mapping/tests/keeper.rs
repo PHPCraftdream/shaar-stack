@@ -141,6 +141,20 @@ impl ControlledGateway {
     async fn request(&mut self) -> (Vec<u8>, oneshot::Sender<Vec<u8>>, tokio::time::Instant) {
         self.requests.recv().await.expect("gateway task alive")
     }
+
+    /// The next request stamped at or after `at`. An unanswered request is retransmitted on a
+    /// doubling pace, so earlier stamps are copies of a request already handled.
+    async fn request_from(
+        &mut self,
+        at: tokio::time::Instant,
+    ) -> (Vec<u8>, oneshot::Sender<Vec<u8>>, tokio::time::Instant) {
+        loop {
+            let request = self.request().await;
+            if request.2 >= at {
+                return request;
+            }
+        }
+    }
 }
 
 async fn controlled_gateway() -> ControlledGateway {
@@ -432,7 +446,11 @@ async fn a_late_grant_whose_lifetime_already_ended_goes_pending_without_a_duplic
     );
     tokio::time::advance(Duration::from_millis(1)).await;
     pending_state(&mut state).await;
-    let (renewal, response, renewal_sent) = gateway_fake.request().await;
+    // The first request was retransmitted while its answer was held back; the renewal is the
+    // request that goes out at the deadline.
+    let (renewal, response, renewal_sent) = gateway_fake
+        .request_from(sent + Duration::from_millis(900))
+        .await;
     assert_eq!(renewal_sent, sent + Duration::from_millis(1000));
     // Answering at t=2001ms (the request went out at t=1000ms, after a 1001ms delay) with a
     // one-second lease whose deadline is t=2000ms: it already expired before the answer arrived.
@@ -444,7 +462,10 @@ async fn a_late_grant_whose_lifetime_already_ended_goes_pending_without_a_duplic
     // expired at t=2000ms, so the expired-success follow-up at a 500ms pace goes out at
     // t=2501ms, after 500ms.
     tokio::time::advance(Duration::from_millis(500)).await;
-    let (renewal, response, _) = gateway_fake.request().await;
+    // The held renewal was retransmitted before its answer; the retry is the later request.
+    let (renewal, response, _) = gateway_fake
+        .request_from(sent + Duration::from_millis(2400))
+        .await;
     assert_eq!(
         *state.borrow(),
         State::Pending,
