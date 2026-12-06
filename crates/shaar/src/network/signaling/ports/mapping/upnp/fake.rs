@@ -4,11 +4,13 @@
 use std::{
     net::{Ipv4Addr, SocketAddr},
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
+    sync::Notify,
     task::JoinHandle,
 };
 
@@ -30,6 +32,9 @@ pub(super) struct Script {
     pub chunked: bool,
     /// The answer to a SOAP action, from its name and its body: the HTTP status and the text.
     pub soap: Soap,
+    /// The pause before an `AddPortMapping` answer; `Duration::ZERO` answers at once. Other
+    /// actions are never delayed.
+    pub soap_delay: Duration,
 }
 
 impl Script {
@@ -47,6 +52,7 @@ impl Script {
                 "AddPortMapping" | "DeletePortMapping" => (200, answer(action, "")),
                 _ => fault(401),
             }),
+            soap_delay: Duration::ZERO,
         }
     }
 }
@@ -95,6 +101,9 @@ pub(super) struct Post {
     /// The `SOAPAction` header without its quotes.
     pub action: String,
     pub body: String,
+    /// The frozen instant at which the request arrived at the gateway, before any scripted
+    /// delay.
+    pub sent: tokio::time::Instant,
 }
 
 #[derive(Default)]
@@ -108,6 +117,8 @@ pub(super) struct Fake {
     /// Where the SSDP search goes.
     pub ssdp: SocketAddr,
     log: Arc<Mutex<Log>>,
+    /// Woken (with `notify_waiters`) each time a SOAP post is logged.
+    posts_notify: Arc<Notify>,
     tasks: [JoinHandle<()>; 2],
 }
 
@@ -146,6 +157,27 @@ impl Fake {
             })
             .collect()
     }
+
+    /// Waits until at least `count` SOAP posts are logged and returns them. The notification is
+    /// registered (pinned and enabled) before the log is checked, so no wakeup is lost —
+    /// `notify_waiters` does not store a permit.
+    pub(super) async fn wait_for_posts(&self, count: usize) -> Vec<Post> {
+        loop {
+            let notified = self.posts_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let posts = self.posts();
+            if posts.len() >= count {
+                return posts;
+            }
+            notified.await;
+        }
+    }
+
+    /// Waits for the first SOAP post to be logged.
+    pub(super) async fn wait_for_post(&self) -> Post {
+        self.wait_for_posts(1).await.into_iter().next().unwrap()
+    }
 }
 
 pub(super) async fn start(script: Script) -> Fake {
@@ -154,6 +186,7 @@ pub(super) async fn start(script: Script) -> Fake {
     let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let ssdp = udp.local_addr().unwrap();
     let log = Arc::new(Mutex::new(Log::default()));
+    let posts_notify = Arc::new(Notify::new());
     let script = Arc::new(script);
 
     let ssdp_log = Arc::clone(&log);
@@ -178,23 +211,31 @@ pub(super) async fn start(script: Script) -> Fake {
     });
 
     let serve_log = Arc::clone(&log);
+    let serve_notify = Arc::clone(&posts_notify);
     let serve = tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             tokio::spawn(connection(
                 stream,
                 Arc::clone(&script),
                 Arc::clone(&serve_log),
+                Arc::clone(&serve_notify),
             ));
         }
     });
     Fake {
         ssdp,
         log,
+        posts_notify,
         tasks: [search, serve],
     }
 }
 
-async fn connection(mut stream: TcpStream, script: Arc<Script>, log: Arc<Mutex<Log>>) {
+async fn connection(
+    mut stream: TcpStream,
+    script: Arc<Script>,
+    log: Arc<Mutex<Log>>,
+    posts_notify: Arc<Notify>,
+) {
     let mut buffer = Vec::new();
     let mut chunk = [0_u8; 2048];
     let (head_end, length) = loop {
@@ -243,7 +284,12 @@ async fn connection(mut stream: TcpStream, script: Arc<Script>, log: Arc<Mutex<L
             path,
             action,
             body: body.to_owned(),
+            sent: tokio::time::Instant::now(),
         });
+        posts_notify.notify_waiters();
+        if name == "AddPortMapping" && !script.soap_delay.is_zero() {
+            tokio::time::sleep(script.soap_delay).await;
+        }
         (script.soap)(&name, body)
     };
     let head = if script.chunked && method == "GET" {

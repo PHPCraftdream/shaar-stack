@@ -1,7 +1,7 @@
 use super::super::tests::{INTERNAL, LOCAL, fake, pcp_answer};
 use super::*;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use tokio::{net::UdpSocket, sync::mpsc, task::JoinHandle};
@@ -125,7 +125,9 @@ async fn a_named_gateway_is_never_looked_up() {
 
 struct ControlledGateway {
     address: SocketAddr,
-    requests: mpsc::Receiver<(Vec<u8>, oneshot::Sender<Vec<u8>>)>,
+    requests: mpsc::Receiver<(Vec<u8>, oneshot::Sender<Vec<u8>>, tokio::time::Instant)>,
+    /// The requests the gateway answers by itself: the releases.
+    releases: Arc<Mutex<Vec<Vec<u8>>>>,
     task: JoinHandle<()>,
 }
 
@@ -136,7 +138,7 @@ impl Drop for ControlledGateway {
 }
 
 impl ControlledGateway {
-    async fn request(&mut self) -> (Vec<u8>, oneshot::Sender<Vec<u8>>) {
+    async fn request(&mut self) -> (Vec<u8>, oneshot::Sender<Vec<u8>>, tokio::time::Instant) {
         self.requests.recv().await.expect("gateway task alive")
     }
 }
@@ -149,6 +151,8 @@ async fn controlled_gateway() -> ControlledGateway {
     );
     let address = socket.local_addr().unwrap();
     let (send, requests) = mpsc::channel(8);
+    let releases = Arc::new(Mutex::new(Vec::new()));
+    let logged = Arc::clone(&releases);
     let task = tokio::spawn(async move {
         let mut buffer = [0_u8; 128];
         loop {
@@ -157,14 +161,19 @@ async fn controlled_gateway() -> ControlledGateway {
             };
             let request = buffer[..length].to_vec();
             if request.get(4..8) == Some(&[0_u8; 4][..]) {
+                logged.lock().unwrap().push(request.clone());
                 let _ = socket.send_to(&grant(&request, 0, 0), from).await;
                 continue;
             }
+            // The frozen instant at which the request reached the gateway: recorded here in
+            // the parent, immediately after `recv_from` returns, so no spawned task can let
+            // paused time advance before the handoff timestamp is taken.
+            let sent = tokio::time::Instant::now();
             let socket = Arc::clone(&socket);
             let send = send.clone();
             tokio::spawn(async move {
                 let (answer, response) = oneshot::channel::<Vec<u8>>();
-                if send.send((request.clone(), answer)).await.is_err() {
+                if send.send((request.clone(), answer, sent)).await.is_err() {
                     return;
                 }
                 if let Ok(answer) = response.await {
@@ -176,6 +185,7 @@ async fn controlled_gateway() -> ControlledGateway {
     ControlledGateway {
         address,
         requests,
+        releases,
         task,
     }
 }
@@ -189,13 +199,17 @@ fn answer_grant(
     answer.send(grant(request, external_port, seconds)).unwrap();
 }
 
-async fn mapped_state(state: &mut watch::Receiver<State>, external_port: u16) {
-    state
+async fn mapped_state(state: &mut watch::Receiver<State>, external_port: u16) -> Mapping {
+    let mapped = state
         .wait_for(
             |now| matches!(now, State::Mapped(mapping) if mapping.external_port == external_port),
         )
         .await
         .expect("keeper alive");
+    match &*mapped {
+        State::Mapped(mapping) => mapping.clone(),
+        other => panic!("{other:?}"),
+    }
 }
 
 async fn pending_state(state: &mut watch::Receiver<State>) {
@@ -227,13 +241,13 @@ async fn a_late_successful_renewal_maps_again_after_the_old_lease_expires() {
         paced(Duration::from_secs(2), Duration::from_millis(100)),
     );
     let mut state = keeper.watch();
-    let (request, answer) = gateway_fake.request().await;
+    let (request, answer, _) = gateway_fake.request().await;
     answer_grant(&request, answer, 51_111, 1);
     mapped_state(&mut state, 51_111).await;
     tokio::task::yield_now().await;
 
     tokio::time::advance(Duration::from_millis(500)).await;
-    let (renewal, response) = gateway_fake.request().await;
+    let (renewal, response, _) = gateway_fake.request().await;
     tokio::time::advance(Duration::from_millis(750)).await;
     pending_state(&mut state).await;
     assert_eq!(keeper.state(), State::Pending);
@@ -252,7 +266,7 @@ async fn a_one_second_lease_equal_to_minimum_renewal_pacing_expires_at_renewal_b
         paced(Duration::from_secs(2), Duration::from_secs(1)),
     );
     let mut state = keeper.watch();
-    let (request, answer) = gateway_fake.request().await;
+    let (request, answer, _) = gateway_fake.request().await;
     answer_grant(&request, answer, 51_111, 1);
     mapped_state(&mut state, 51_111).await;
     tokio::task::yield_now().await;
@@ -270,7 +284,7 @@ async fn a_one_second_lease_equal_to_minimum_renewal_pacing_expires_at_renewal_b
         State::Pending,
         "lease expires at pacing boundary"
     );
-    let (renewal, response) = gateway_fake.request().await;
+    let (renewal, response, _) = gateway_fake.request().await;
     answer_grant(&renewal, response, 52_222, 2);
     mapped_state(&mut state, 52_222).await;
     assert!(matches!(keeper.state(), State::Mapped(mapping) if mapping.external_port == 52_222));
@@ -286,7 +300,7 @@ async fn a_short_lease_expires_before_minimum_renewal_pacing_is_due() {
         paced(Duration::from_secs(2), Duration::from_secs(2)),
     );
     let mut state = keeper.watch();
-    let (request, answer) = gateway_fake.request().await;
+    let (request, answer, _) = gateway_fake.request().await;
     answer_grant(&request, answer, INTERNAL, 1);
     mapped_state(&mut state, INTERNAL).await;
     tokio::task::yield_now().await;
@@ -298,7 +312,7 @@ async fn a_short_lease_expires_before_minimum_renewal_pacing_is_due() {
         Err(mpsc::error::TryRecvError::Empty)
     ));
     tokio::time::advance(Duration::from_secs(1)).await;
-    let (renewal, response) = gateway_fake.request().await;
+    let (renewal, response, _) = gateway_fake.request().await;
     answer_grant(&renewal, response, INTERNAL, 2);
     mapped_state(&mut state, INTERNAL).await;
     keeper.stop().await;
@@ -313,7 +327,7 @@ async fn a_lease_longer_than_renewal_pace_waits_until_pacing_is_due() {
         paced(Duration::from_secs(2), Duration::from_millis(100)),
     );
     let mut state = keeper.watch();
-    let (request, answer) = gateway_fake.request().await;
+    let (request, answer, _) = gateway_fake.request().await;
     answer_grant(&request, answer, 51_111, 2);
     mapped_state(&mut state, 51_111).await;
     tokio::task::yield_now().await;
@@ -324,7 +338,7 @@ async fn a_lease_longer_than_renewal_pace_waits_until_pacing_is_due() {
         Err(mpsc::error::TryRecvError::Empty)
     ));
     tokio::time::advance(Duration::from_millis(1)).await;
-    let (renewal, response) = gateway_fake.request().await;
+    let (renewal, response, _) = gateway_fake.request().await;
     answer_grant(&renewal, response, 52_222, 2);
     mapped_state(&mut state, 52_222).await;
     keeper.stop().await;
@@ -339,13 +353,13 @@ async fn a_failed_renewal_after_expiry_reports_unavailable() {
         paced(Duration::from_secs(2), Duration::from_millis(100)),
     );
     let mut state = keeper.watch();
-    let (request, answer) = gateway_fake.request().await;
+    let (request, answer, _) = gateway_fake.request().await;
     answer_grant(&request, answer, INTERNAL, 1);
     mapped_state(&mut state, INTERNAL).await;
     tokio::task::yield_now().await;
 
     tokio::time::advance(Duration::from_millis(500)).await;
-    let (renewal, response) = gateway_fake.request().await;
+    let (renewal, response, _) = gateway_fake.request().await;
     tokio::time::advance(Duration::from_millis(500)).await;
     pending_state(&mut state).await;
     response
@@ -368,16 +382,124 @@ async fn stopping_while_a_renewal_is_in_flight_keeps_expired_state_pending() {
         paced(Duration::from_secs(2), Duration::from_millis(100)),
     );
     let mut state = keeper.watch();
-    let (request, answer) = gateway_fake.request().await;
+    let (request, answer, _) = gateway_fake.request().await;
     answer_grant(&request, answer, INTERNAL, 1);
     mapped_state(&mut state, INTERNAL).await;
     tokio::task::yield_now().await;
 
     tokio::time::advance(Duration::from_millis(500)).await;
-    let (_renewal, response) = gateway_fake.request().await;
+    let (_renewal, response, _) = gateway_fake.request().await;
     tokio::time::advance(Duration::from_millis(500)).await;
     pending_state(&mut state).await;
     keeper.stop().await;
     drop(response);
     assert_eq!(*state.borrow(), State::Pending);
+    assert!(
+        gateway_fake.releases.lock().unwrap().is_empty(),
+        "no release after the old lease deadline"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_grant_whose_lifetime_already_ended_goes_pending_without_a_duplicate() {
+    let mut gateway_fake = controlled_gateway().await;
+    let keeper = Keeper::start(
+        gateway(gateway_fake.address),
+        INTERNAL,
+        paced(Duration::from_secs(2), Duration::from_millis(100)),
+    );
+    let mut state = keeper.watch();
+    let (request, answer, sent) = gateway_fake.request().await;
+    // The frozen clock never moves by itself: the handoff instant is the send time, and it
+    // stays there while the answer is held back.
+    assert_eq!(sent, tokio::time::Instant::now(), "the clock is frozen");
+    tokio::time::advance(Duration::from_millis(500)).await;
+    answer_grant(&request, answer, 51_111, 1);
+    let mapping = mapped_state(&mut state, 51_111).await;
+    assert_eq!(
+        mapping.details.lease_deadline,
+        Some(sent + Duration::from_secs(1)),
+        "the lease counts from the request, not the delayed answer"
+    );
+    tokio::task::yield_now().await;
+
+    // The renewal pace is half the granted second and the deadline is one second out, so the
+    // next request goes out at 1000ms — the same instant the deadline publishes `Pending`.
+    tokio::time::advance(Duration::from_millis(499)).await;
+    assert!(
+        matches!(keeper.state(), State::Mapped(m) if m.external_port == 51_111),
+        "mapped until its absolute deadline"
+    );
+    tokio::time::advance(Duration::from_millis(1)).await;
+    pending_state(&mut state).await;
+    let (renewal, response, renewal_sent) = gateway_fake.request().await;
+    assert_eq!(renewal_sent, sent + Duration::from_millis(1000));
+    // Answering at t=2001ms (the request went out at t=1000ms, after a 1001ms delay) with a
+    // one-second lease whose deadline is t=2000ms: it already expired before the answer arrived.
+    tokio::time::advance(Duration::from_millis(1001)).await;
+    answer_grant(&renewal, response, 52_222, 1);
+    // The keeper's next request is the handshake proving the expired grant was actually
+    // processed and the retry pace elapsed: assert the state only once it has been observed,
+    // and before answering it. The answer arriving at t=2001ms carries a lease that already
+    // expired at t=2000ms, so the expired-success follow-up at a 500ms pace goes out at
+    // t=2501ms, after 500ms.
+    tokio::time::advance(Duration::from_millis(500)).await;
+    let (renewal, response, _) = gateway_fake.request().await;
+    assert_eq!(
+        *state.borrow(),
+        State::Pending,
+        "an expired grant is never mapped"
+    );
+    assert!(
+        !state.has_changed().unwrap(),
+        "no pending published after the consumed one: the deadline already published it"
+    );
+    // The keeper stays pending and accepts a fresh grant, without a panic or a hang.
+    answer_grant(&renewal, response, 52_222, 2);
+    mapped_state(&mut state, 52_222).await;
+    keeper.stop().await;
+}
+
+#[test]
+fn a_pending_is_published_once_until_another_state_is_seen() {
+    let (state, mut watch) = watch::channel(State::Unavailable(MapError::Silent));
+    let mut pending = false;
+    publish_pending(&mut pending, &state);
+    assert!(watch.has_changed().unwrap());
+    drop(watch.borrow_and_update());
+    publish_pending(&mut pending, &state);
+    assert!(!watch.has_changed().unwrap(), "no second identical pending");
+    pending = false;
+    publish_pending(&mut pending, &state);
+    assert!(watch.has_changed().unwrap(), "pending again after a change");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_renewal_while_the_grant_is_live_keeps_it_for_the_release_on_stop() {
+    let mut gateway_fake = controlled_gateway().await;
+    let keeper = Keeper::start(
+        gateway(gateway_fake.address),
+        INTERNAL,
+        paced(Duration::from_secs(2), Duration::from_millis(100)),
+    );
+    let mut state = keeper.watch();
+    let (request, answer, _) = gateway_fake.request().await;
+    answer_grant(&request, answer, INTERNAL, 1);
+    mapped_state(&mut state, INTERNAL).await;
+    tokio::task::yield_now().await;
+
+    tokio::time::advance(Duration::from_millis(500)).await;
+    let (renewal, response, _) = gateway_fake.request().await;
+    response
+        .send(pcp_answer(&renewal, 2, 0))
+        .expect("renewal response is held");
+    state
+        .wait_for(|now| *now == State::Unavailable(MapError::Refused(2)))
+        .await
+        .expect("keeper alive");
+    keeper.stop().await;
+    let releases = gateway_fake.releases.lock().unwrap().clone();
+    assert_eq!(releases.len(), 1, "the live old grant is released on stop");
+    assert_eq!(&releases[0][4..8], &[0, 0, 0, 0], "lifetime zero");
+    assert_eq!(&releases[0][24..36], &request[24..36], "same nonce");
 }

@@ -265,9 +265,10 @@ async fn add(
         let arguments = format!(
             "<NewRemoteHost></NewRemoteHost><NewExternalPort>{external}</NewExternalPort><NewProtocol>UDP</NewProtocol><NewInternalPort>{internal}</NewInternalPort><NewInternalClient>{local}</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>{MAPPING_NAME}</NewPortMappingDescription><NewLeaseDuration>{lease}</NewLeaseDuration>"
         );
+        let sent = Instant::now();
         match soap(igd, "AddPortMapping", &arguments, deadline).await {
             Ok(_) => {
-                return Ok((lease != 0).then(|| Instant::now() + Duration::from_secs(lease.into())));
+                return Ok((lease != 0).then(|| sent + Duration::from_secs(lease.into())));
             }
             Err(MapError::Refused(ONLY_PERMANENT_LEASES)) if lease != 0 => lease = 0,
             Err(error) => return Err(error),

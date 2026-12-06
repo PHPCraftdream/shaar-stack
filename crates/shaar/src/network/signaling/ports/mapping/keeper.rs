@@ -191,6 +191,18 @@ impl Drop for Keeper {
     }
 }
 
+/// Publishes `Pending`, but only once: after a `Pending`, no identical state is published again
+/// until another state was seen. A watch receiver keeps only the latest value, so a repeated
+/// `Pending` would overwrite the first unseen one and could never be observed as a new change;
+/// without the flag, `wait_for_renewal` could send a second `Pending` on top of the one the
+/// expiry already published.
+fn publish_pending(pending: &mut bool, state: &watch::Sender<State>) {
+    if !*pending {
+        state.send_replace(State::Pending);
+        *pending = true;
+    }
+}
+
 /// Waits until the renewal pace is due, leaving `Mapped` at the original grant's deadline even
 /// when that deadline comes first. Returns false when the keeper is stopped.
 async fn wait_for_renewal(
@@ -198,6 +210,7 @@ async fn wait_for_renewal(
     pace: Duration,
     stopped: &mut oneshot::Receiver<()>,
     state: &watch::Sender<State>,
+    pending: &mut bool,
 ) -> bool {
     let now = tokio::time::Instant::now();
     let due = now + pace;
@@ -207,7 +220,7 @@ async fn wait_for_renewal(
             _ = &mut *stopped => return false,
             () = sleep_until(deadline) => {}
         }
-        state.send_replace(State::Pending);
+        publish_pending(pending, state);
     }
     tokio::select! {
         biased;
@@ -215,6 +228,14 @@ async fn wait_for_renewal(
         () = sleep_until(due) => {}
     }
     true
+}
+
+/// Whether the grant of `mapping` is still live at the gateway.
+fn is_live(mapping: &Mapping) -> bool {
+    match mapping.details.lease_deadline {
+        None => true,
+        Some(deadline) => tokio::time::Instant::now() < deadline,
+    }
 }
 
 /// The task of a keeper; `lookup` names the home router (a parameter so that a test can move the
@@ -233,6 +254,9 @@ async fn keep<F, Fut>(
     let mut held: Option<Mapping> = None;
     let mut known: Option<Gateway> = None;
     let mut reported: Option<Outcome> = None;
+    // Whether the last state published was `Pending`: watch receivers only keep the latest
+    // value, so a consecutive identical `Pending` is suppressed until another state was seen.
+    let mut pending = true;
     'keeping: loop {
         // A home router is looked up until one is named; the mapping starts after that.
         let gateway = if let Some(found) = known {
@@ -249,6 +273,7 @@ async fn keep<F, Fut>(
             let Some(found) = found else {
                 announce(&mut reported, &Err(MapError::NoGateway));
                 state.send_replace(State::Unavailable(MapError::NoGateway));
+                pending = false;
                 tokio::select! {
                     biased;
                     _ = &mut stopped => break,
@@ -274,7 +299,7 @@ async fn keep<F, Fut>(
                     biased;
                     _ = &mut stopped => break 'keeping,
                     () = sleep_until(deadline) => {
-                        state.send_replace(State::Pending);
+                        publish_pending(&mut pending, &state);
                         tokio::select! {
                             biased;
                             _ = &mut stopped => break 'keeping,
@@ -300,24 +325,26 @@ async fn keep<F, Fut>(
         let wait = match result {
             Ok(mapping) => {
                 let wait = (mapping.lifetime / 2).max(timing.min_renew);
-                let live = match mapping.details.lease_deadline {
-                    None => true,
-                    Some(deadline) => tokio::time::Instant::now() < deadline,
-                };
+                let live = is_live(&mapping);
                 if live {
+                    pending = false;
                     state.send_replace(State::Mapped(mapping.clone()));
                 } else {
-                    state.send_replace(State::Pending);
+                    publish_pending(&mut pending, &state);
                 }
                 let deadline = mapping.details.lease_deadline;
                 held = Some(mapping);
-                if !wait_for_renewal(deadline, wait, &mut stopped, &state).await {
+                if !wait_for_renewal(deadline, wait, &mut stopped, &state, &mut pending).await {
                     break 'keeping;
                 }
                 continue;
             }
             Err(error) => {
-                held = None;
+                // A grant that is still live stays held: it is renewed again, and a stop
+                // releases it. One past its deadline it is gone.
+                if !held.as_ref().is_some_and(is_live) {
+                    held = None;
+                }
                 // Silence or a socket error may mean that the home router or the local address
                 // changed; the next try looks the router up again. A named gateway stays.
                 if matches!(source, Source::Home)
@@ -326,6 +353,7 @@ async fn keep<F, Fut>(
                     known = None;
                 }
                 state.send_replace(State::Unavailable(error));
+                pending = false;
                 if matches!(
                     error,
                     MapError::Silent | MapError::Unsupported | MapError::NoGateway
@@ -342,7 +370,9 @@ async fn keep<F, Fut>(
             () = sleep(wait) => {}
         }
     }
-    if let (Some(mapping), Some(gateway)) = (held, known) {
+    if let (Some(mapping), Some(gateway)) = (held, known)
+        && is_live(&mapping)
+    {
         let _ = release(gateway.address, gateway.local, &mapping).await;
     }
 }
