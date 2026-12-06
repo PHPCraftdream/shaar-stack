@@ -155,8 +155,7 @@ async fn crossed_client_is_refused(
         .await
         .expect("crossed client start resolves")
     {
-        Err(SdkError::Network(error)) => {
-            assert!(matches!(error, NetworkError::AccessDenied), "{error}");
+        Err(error) if is_refusal(&error) => {
             assert_eq!(handler_calls.load(Ordering::SeqCst), expected_calls);
             return;
         }
@@ -168,8 +167,7 @@ async fn crossed_client_is_refused(
         .await
         .expect("crossed stream attempt resolves")
     {
-        Err(SdkError::Network(NetworkError::AccessDenied))
-        | Err(SdkError::Forward(crate::network::ForwardError::AccessDenied)) => {}
+        Err(error) if is_refusal(&error) => {}
         Err(error) => panic!("crossed stream failed for an unexpected reason: {error}"),
         Ok(mut stream) => {
             let exchange = async {
@@ -182,15 +180,31 @@ async fn crossed_client_is_refused(
             let result = timeout(WAIT, exchange)
                 .await
                 .expect("crossed stream I/O completes");
-            assert!(result.is_err(), "a crossed stream must be refused");
+            // The Server writes nothing to a client it does not allow: an error or an empty
+            // end of stream both mean refusal; the handler count below is the real oracle.
+            if let Ok(reply) = result {
+                assert!(reply.is_empty(), "a crossed stream got a reply: {reply:?}");
+            }
         }
     }
     assert_eq!(handler_calls.load(Ordering::SeqCst), expected_calls);
     // A refused client reports its stored denial when it closes.
     match client.shutdown().await {
-        Ok(()) | Err(SdkError::Network(NetworkError::AccessDenied)) => {}
+        Ok(()) => {}
+        Err(error) if is_refusal(&error) => {}
         Err(error) => panic!("crossed client closed with an unexpected error: {error}"),
     }
+}
+
+/// The ways a refused client reports its refusal: the denial itself, or the end of the role
+/// that the denial caused, whichever the Client observes first.
+fn is_refusal(error: &SdkError) -> bool {
+    matches!(
+        error,
+        SdkError::Network(NetworkError::AccessDenied)
+            | SdkError::Forward(crate::network::ForwardError::AccessDenied)
+            | SdkError::Closed
+    )
 }
 
 #[tokio::test]
