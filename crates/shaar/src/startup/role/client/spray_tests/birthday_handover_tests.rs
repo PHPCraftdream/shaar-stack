@@ -69,7 +69,10 @@ async fn resources(
         .collect();
     let config = ClientConfig::from_text(
         &format!(
-            "server: {peer_hex}\nlisten: 127.0.0.1:0\nfallback: signal\nnetwork: {{ mainline: {{ bind: 127.0.0.1:0 bootstrap: [{bootstrap}] }} signaling: {{ bind: 127.0.0.1:0 }} ygg: {{ peers: [tcp://127.0.0.1:{ygg_port}] }} }}\n",
+            "server: {peer_hex}\nlisten: 127.0.0.1:0\nfallback: signal\nnetwork: {{\n    mainline: {{\n        \
+             bind: 127.0.0.1:0\n        bootstrap: [\n            {bootstrap}\n        ]\n    }}\n    \
+             signaling: {{\n        bind: 127.0.0.1:0\n    }}\n    ygg: {{\n        peers: [\n            \
+             tcp://127.0.0.1:{ygg_port}\n        ]\n    }}\n}}\n",
         ),
         &ClientOverrides::default(),
     )
