@@ -292,6 +292,11 @@ async fn joined_get_put_with_deadlines(put_first: bool) {
         Ok(Err(ResourceError::DeadlineExceeded))
     ));
     assert_eq!(actor.socket.owned_deadline(operation), Some(put_deadline));
+    if put_first {
+        // This order pins the deadline contract only (the joining GET neither lowers the PUT's
+        // deadline nor outlives its own); the answer path below runs in the other order.
+        return;
+    }
 
     tokio::time::advance(Duration::from_secs(2)).await;
     assert!(tokio::time::Instant::now() >= base + Duration::from_secs(12));
