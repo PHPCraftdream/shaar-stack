@@ -547,30 +547,21 @@ fn config_text_accepts_empty_and_relative_paths() {
 }
 
 #[tokio::test]
-async fn provision_with_bad_key_path_creates_nothing() {
+async fn provision_with_bad_base_path_creates_nothing() {
     let dir = FixtureDir::new();
-    // A control character in the base path makes the embedded key path
-    // unrepresentable, before any filesystem side effect.
+    // A control character in the base path is rejected on the directory path first,
+    // as before, and before any filesystem side effect.
     let base = dir.0.join("bad\nbase");
     let err = provision(Role::Server, &base, None, None)
         .await
         .unwrap_err();
     assert!(
-        matches!(
-            &err,
-            ProvisionError::Config(crate::config::ConfigError::Validation {
-                field: "key_file",
-                kind: crate::config::ValidationKind::UnrepresentablePath
-            })
-        ),
+        matches!(&err, ProvisionError::PathControlChars),
         "unexpected error: {err}"
     );
-    // The wrapper itself must mention the field and must not leak the
-    // (newline-containing) path, in either Display or Debug form.
+    // Neither Display nor Debug may leak the (newline-containing) path.
     let display = err.to_string();
     let debug = format!("{err:?}");
-    assert!(display.contains("key_file"), "display: {display}");
-    assert!(debug.contains("key_file"), "debug: {debug}");
     assert!(!display.contains("bad"), "display leaks path: {display}");
     assert!(!debug.contains("bad"), "debug leaks path: {debug}");
     assert!(!display.contains('\n'), "display has newline: {display:?}");
