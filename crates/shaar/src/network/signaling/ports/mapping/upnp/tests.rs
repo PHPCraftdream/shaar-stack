@@ -152,6 +152,136 @@ async fn a_description_without_a_mapping_service_is_unsupported() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_delayed_grant_is_deadlined_from_the_request_not_the_answer() {
+    let script = Script {
+        soap_delay: Duration::from_millis(500),
+        ..Script::standard()
+    };
+    let gateway = fake::start(script).await;
+    let ssdp = gateway.ssdp;
+    let mapped = tokio::spawn(map(
+        ssdp,
+        LOCAL,
+        (INTERNAL, INTERNAL),
+        LIFETIME,
+        Duration::from_secs(10),
+    ));
+    tokio::time::advance(Duration::from_millis(200)).await;
+    let post = gateway.wait_for_post().await;
+    assert_eq!(
+        gateway.posts().len(),
+        1,
+        "the request was posted before its delayed answer"
+    );
+    tokio::time::advance(Duration::from_millis(500)).await;
+    let (_, _, lease_deadline) = mapped.await.unwrap().unwrap();
+    assert_eq!(post.action, format!("{IP1}#AddPortMapping"));
+    // Paused time drifts a little over real sockets, so the check is a tolerance far below the
+    // 500 ms answer delay: a deadline counted from the answer would miss it.
+    assert_near(lease_deadline.unwrap(), post.sent + LIFETIME);
+}
+
+fn assert_near(actual: tokio::time::Instant, expected: tokio::time::Instant) {
+    let skew = if actual > expected {
+        actual - expected
+    } else {
+        expected - actual
+    };
+    assert!(
+        skew < Duration::from_millis(100),
+        "the deadline starts at the Add request, not the answer: off by {skew:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_kept_delayed_upnp_mapping_goes_pending_at_the_request_based_deadline() {
+    let script = Script {
+        soap_delay: Duration::from_millis(500),
+        ..Script::standard()
+    };
+    let gateway = fake::start(script).await;
+    let lifetime = Duration::from_secs(1);
+    let keeper = Keeper::start(
+        Gateway {
+            address: gateway.ssdp,
+            upnp: gateway.ssdp,
+            local: LOCAL,
+        },
+        INTERNAL,
+        Timing {
+            lifetime,
+            // Small and deterministic: `map_any` burns this budget on the PCP and the NAT-PMP
+            // stages before falling back to UPnP, so a large budget would push the whole
+            // mapping past any reasonable outer wait. It still admits the 500 ms Add delay.
+            request_budget: Duration::from_millis(700),
+            min_renew: Duration::from_millis(100),
+            retry: Duration::from_millis(100),
+            silent_retry: Duration::from_millis(100),
+        },
+    );
+    let mut state = keeper.watch();
+    let mapped_wait = tokio::spawn({
+        let mut state = state.clone();
+        async move {
+            let mapped = tokio::time::timeout(
+                Duration::from_secs(30),
+                state.wait_for(|now| {
+                    matches!(now, State::Mapped(mapping) if mapping.protocol == Protocol::Upnp)
+                }),
+            )
+            .await
+            .expect("mapped in time")
+            .expect("keeper alive");
+            (*mapped).clone()
+        }
+    });
+    // Paused time only moves when we advance it: step it until the delayed Add request has
+    // arrived, then keep stepping until the keeper reports the UPnP mapping as `Mapped`.
+    tokio::time::advance(Duration::from_millis(200)).await;
+    let add = gateway
+        .wait_for_posts(1)
+        .await
+        .into_iter()
+        .find(|post| post.action.ends_with("#AddPortMapping"))
+        .expect("the Add request was posted before the answer");
+    let mapped = mapped_wait.await.unwrap();
+    let sent = add.sent;
+    let State::Mapped(mapping) = &mapped else {
+        panic!("{mapped:?}")
+    };
+    assert_near(mapping.details.lease_deadline.unwrap(), sent + lifetime);
+    // The keeper's own deadline, not the stamp of the fake, ends the lease below.
+    let deadline = mapping.details.lease_deadline.unwrap();
+    // Nothing but `advance` moves paused time: stay strictly `Mapped` until right before the
+    // request-based deadline.
+    while tokio::time::Instant::now() + Duration::from_millis(50) < deadline {
+        tokio::time::advance(Duration::from_millis(50)).await;
+        tokio::task::yield_now().await;
+        assert!(matches!(&*state.borrow(), State::Mapped(_)), "still mapped");
+    }
+    let step = deadline - tokio::time::Instant::now();
+    tokio::time::advance(step).await;
+    // The lease ends one second after the request, half a second after the answer; the state
+    // turns `Pending` at that absolute deadline, not a whole delay later. The tolerance is far
+    // below the 500 ms answer delay, so expiry-at-the-answer-time would still fail here.
+    tokio::time::timeout(
+        Duration::from_millis(1),
+        state.wait_for(|now| matches!(now, State::Pending)),
+    )
+    .await
+    .expect("pending at the request-based deadline")
+    .expect("keeper alive");
+    let adds = gateway
+        .wait_for_posts(3)
+        .await
+        .iter()
+        .filter(|post| post.action.ends_with("#AddPortMapping"))
+        .count();
+    assert!(adds >= 2, "the keeper asks again after the expiry: {adds}");
+    keeper.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_gateway_that_grants_only_permanent_leases_stays_mapped_past_the_requested_lifetime() {
     let standard = Script::standard();
     let script = Script {

@@ -74,7 +74,9 @@ pub struct Mapping {
     pub external_port: u16,
     /// The external address of the gateway when it told it.
     pub external_ip: Option<IpAddr>,
-    /// How long the gateway keeps the mapping without a renewal.
+    /// How long the gateway keeps the mapping without a renewal. A UPnP mapping that the gateway
+    /// only grants without a lease (a permanent one) reports the lifetime that was requested,
+    /// although it has no expiry.
     pub lifetime: Duration,
     details: MappingDetails,
 }
@@ -295,13 +297,13 @@ async fn map_with(
     let started = Instant::now();
     let request = pcp::map_request(local, &nonce, internal_port, external_port, seconds);
     let pcp_deadline = started + budget * 2 / 5;
+    let sent = Instant::now();
     match exchange(&socket, &request, pcp_deadline, |reply| {
         pcp::decode(reply, &nonce, internal_port)
     })
     .await
     {
         Ok(pcp::Reply::Granted(granted)) => {
-            let granted_at = Instant::now();
             return Ok(Mapping {
                 protocol: Protocol::Pcp,
                 internal_port,
@@ -309,7 +311,7 @@ async fn map_with(
                 external_ip: Some(granted.external_ip).filter(|ip| !ip.is_unspecified()),
                 lifetime: Duration::from_secs(granted.lifetime.into()),
                 details: MappingDetails {
-                    lease_deadline: Some(granted_at + Duration::from_secs(granted.lifetime.into())),
+                    lease_deadline: Some(sent + Duration::from_secs(granted.lifetime.into())),
                     nonce,
                     igd: None,
                 },
@@ -320,13 +322,13 @@ async fn map_with(
         Err(error) => return Err(error),
     }
     let request = natpmp::map_request(internal_port, external_port, seconds);
+    let sent = Instant::now();
     let granted = exchange(&socket, &request, started + budget, |reply| {
         natpmp::decode_map(reply, internal_port)
     })
     .await?
     .map_err(MapError::Refused)?;
-    let granted_at = Instant::now();
-    let lease_deadline = Some(granted_at + Duration::from_secs(granted.lifetime.into()));
+    let lease_deadline = Some(sent + Duration::from_secs(granted.lifetime.into()));
     let external_ip = exchange(
         &socket,
         &natpmp::external_address_request(),
