@@ -40,17 +40,15 @@ use super::server_close::{
     RELAY_RESERVE_ATTEMPTS, ReserveOperation, ServerCloseContinuation, reserve_pause,
 };
 use crate::config::ServerConfig;
-use crate::identity::Identity;
-use crate::network::observe;
-use crate::network::signaling::RelayOperations;
+use crate::identity::{AddressKey, Identity};
 use crate::network::{
     Allowlist, ForwardError, Limits, NetworkError, ServeReport, Session, SignaledEndpoint,
     YggEndpoint,
 };
+use crate::network::{observe, signaling::RelayOperations};
 use crate::path::PathKind;
 use crate::startup::StartupError;
-use crate::startup::preflight::preflight_server;
-use crate::startup::preflight::resolve::resolve_network;
+use crate::startup::preflight::{preflight_server, resolve::resolve_network};
 use crate::startup::resources::{SharedResources, SharedResourcesStart};
 #[cfg(test)]
 use crate::startup::role::{RoleEvent, RoleEventLog, emit};
@@ -59,6 +57,12 @@ use crate::startup::role::{RoleOptions, StreamHandler, server_close};
 #[cfg(test)]
 #[path = "server_seams.rs"]
 mod test_seams;
+
+/// Watch sender/receiver pair that stops the accept loop's session arms.
+type StopWatch = (
+    tokio::sync::watch::Sender<bool>,
+    tokio::sync::watch::Receiver<bool>,
+);
 
 /// Everything the live role owns, kept together so cancellation strands nothing.
 pub(super) struct ServerParts {
@@ -77,10 +81,7 @@ pub(super) struct ServerParts {
     pub(super) relay_addr: Option<RelayAddr>,
     /// The destination reservation was established at startup.
     pub(super) reserved: bool,
-    pub(super) stop: Option<(
-        tokio::sync::watch::Sender<bool>,
-        tokio::sync::watch::Receiver<bool>,
-    )>,
+    pub(super) stop: Option<StopWatch>,
     pub(super) sessions: JoinSet<(PathKind, Result<ServeReport, ForwardError>)>,
     /// Set once `YggPump::run` returned its cached outcome; disables the pump.
     pub(super) pump_finished: bool,
@@ -170,6 +171,8 @@ pub struct ServerRole {
     options: RoleOptions,
     /// Serves admitted streams in-process instead of the configured TCP target.
     handler: Option<StreamHandler>,
+    /// The facade builder's in-memory address key, if any.
+    address_key: Option<AddressKey>,
     #[cfg(test)]
     events: Option<RoleEventLog>,
     phase: ServerPhase,
@@ -193,6 +196,7 @@ impl ServerRole {
             limits,
             options,
             handler: None,
+            address_key: None,
             #[cfg(test)]
             events: None,
             phase: ServerPhase::New,
@@ -202,6 +206,12 @@ impl ServerRole {
     /// Serves admitted streams with `handler` instead of the configured TCP target.
     pub fn with_handler(mut self, handler: StreamHandler) -> Self {
         self.handler = Some(handler);
+        self
+    }
+
+    /// Installs the facade builder's in-memory address key for encrypted publication.
+    pub(crate) fn with_address_key(mut self, key: AddressKey) -> Self {
+        self.address_key = Some(key);
         self
     }
 
@@ -246,7 +256,8 @@ impl ServerRole {
                         self.config.set_network(network);
                     }
                     let keys: Vec<PublicKey> = self.allowlist.keys().collect();
-                    let plan = preflight_server(&self.config, &self.identity, &keys)?;
+                    let mut plan = preflight_server(&self.config, &self.identity, &keys)?;
+                    plan.install_in_memory_address_key(self.address_key.as_ref());
                     // The server contract: ONE shared bounded admission pool.
                     let start = SharedResourcesStart::start_shared(
                         &self.identity,

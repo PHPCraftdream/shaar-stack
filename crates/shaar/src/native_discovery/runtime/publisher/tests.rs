@@ -445,7 +445,7 @@ fn a_sealing_publisher_publishes_no_plain_address_and_only_the_key_opens_it() {
 
     let identity = test_identity();
     let secret = AddressKey::from_bytes([0x5a; 32]);
-    let mut state = PublisherState::new(test_key(&identity)).with_seal(Some(secret.clone()));
+    let mut state = PublisherState::new(test_key(&identity)).with_seal(Some(secret.duplicate()));
     let (_, packet) = state
         .replace(
             &identity,

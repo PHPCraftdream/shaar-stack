@@ -14,7 +14,7 @@ use super::runtime::{self, Ready, Running};
 use super::text::{Network, Text};
 use super::{PeerKey, SdkError};
 use crate::config::{ClientConfig, ClientOverrides, Fallback, load_client};
-use crate::identity::Identity;
+use crate::identity::{AddressKey, Identity};
 use crate::network::{
     Allowlist, Endpoint, ForwardError, Limits, NetworkError, ServiceStream, Session,
 };
@@ -39,6 +39,7 @@ pub struct ClientBuilder {
     fallback: Fallback,
     listen: Option<SocketAddr>,
     address_key_file: Option<PathBuf>,
+    address_key: Option<AddressKey>,
 }
 
 impl ClientBuilder {
@@ -51,6 +52,7 @@ impl ClientBuilder {
             fallback: Fallback::default(),
             listen: None,
             address_key_file: None,
+            address_key: None,
         }
     }
 
@@ -87,8 +89,21 @@ impl ClientBuilder {
         self
     }
 
+    /// The key that opens an encrypted address record of the Server, held in
+    /// memory; the configuration then carries no key file path. Mutually
+    /// exclusive with [`ClientBuilder::address_key_file`].
+    pub fn address_key(mut self, key: AddressKey) -> Self {
+        self.address_key = Some(key);
+        self
+    }
+
     /// Validates everything and builds the Client; nothing is bound or contacted yet.
     pub fn build(self) -> Result<Client, SdkError> {
+        if self.address_key.is_some() && self.address_key_file.is_some() {
+            return Err(SdkError::Setup(
+                "address_key and address_key_file cannot both be set",
+            ));
+        }
         if self.network == Network::Direct && self.server_address.is_none() {
             return Err(SdkError::Setup(
                 "the direct shape needs the Server's address (server_address)",
@@ -120,6 +135,7 @@ impl ClientBuilder {
             config,
             identity: self.identity,
             listener: self.listen.is_some(),
+            address_key: self.address_key,
         })
     }
 }
@@ -131,6 +147,7 @@ pub struct Client {
     identity: Identity,
     /// Whether the direct shape also listens for local TCP connections.
     listener: bool,
+    address_key: Option<AddressKey>,
 }
 
 impl Client {
@@ -171,6 +188,7 @@ impl Client {
             config,
             identity,
             listener: true,
+            address_key: None,
         }
     }
 
@@ -223,9 +241,17 @@ impl Client {
             mut config,
             identity,
             listener,
+            address_key,
         } = self;
         if config.network().is_some() {
-            composed(&mut config, &identity, shutdown, ready).await
+            composed(
+                &mut config,
+                &identity,
+                address_key.as_ref(),
+                shutdown,
+                ready,
+            )
+            .await
         } else {
             direct(&config, &identity, listener, shutdown, ready).await
         }
@@ -255,12 +281,16 @@ impl std::fmt::Debug for Open {
 async fn composed(
     config: &mut ClientConfig,
     identity: &Identity,
+    address_key: Option<&AddressKey>,
     shutdown: &mut std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
     ready: &mut Ready<Up>,
 ) -> Result<(), SdkError> {
     let limits = Limits::new(1).map_err(SdkError::Network)?;
     let mut role = ClientRole::new(config.clone(), identity, limits, RoleOptions::default())
         .map_err(SdkError::Startup)?;
+    if let Some(key) = address_key {
+        role = role.with_address_key(key.duplicate());
+    }
     let started = tokio::select! {
         biased;
         () = shutdown.as_mut() => None,

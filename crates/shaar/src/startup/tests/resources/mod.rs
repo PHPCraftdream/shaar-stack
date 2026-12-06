@@ -272,3 +272,73 @@ pub(super) async fn probe_claim_free(seed_byte: u8, who: &str) {
         }
     }
 }
+
+/// Regression: the composed startup settings carry the facade builder's
+/// in-memory address key to the owner settings (a zeroizing duplicate),
+/// the configured file source is unchanged when no key is installed, and
+/// neither the plan nor the source Debug output leaks key material or the
+/// path. This is the settings handoff seam — there is no in-crate facade
+/// composition publication seam, so a started-facade publication is NOT
+/// exercised here; the record-level open behavior is covered by the
+/// native_discovery sealed-record tests over the same source helper.
+#[tokio::test]
+async fn the_startup_settings_carry_the_in_memory_address_key() {
+    use crate::identity::AddressKey;
+    use crate::startup::resources::native::{AddressKeySource, load_address_key};
+
+    let secret = AddressKey::from_bytes([0x77; 32]);
+    let text = secret.export_text().unwrap();
+    let hex = "77".repeat(32);
+    let identity = identity(0x51);
+    let text_config = parse_server_config(&server_config_text(
+        SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 0),
+        &[SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 9)],
+        "127.0.0.1:0".parse().expect("signaling bind"),
+        &[],
+        None,
+    ));
+    let mut plan = plan_for(&text_config, &identity, &[]);
+    plan.install_in_memory_address_key(Some(&secret));
+    let source =
+        AddressKeySource::from_parts(plan.address_key_file(), plan.in_memory_address_key());
+    let rendered = format!("{source:?} {plan:?}");
+    assert!(!rendered.contains(&hex), "debug leaked the raw bytes");
+    assert!(
+        !rendered.contains(text.as_str()),
+        "debug leaked the text form"
+    );
+
+    let held = tokio::time::timeout(BUDGET, load_address_key(source))
+        .await
+        .expect("resolution within the budget")
+        .expect("the in-memory source never fails")
+        .expect("the key reaches the owner settings");
+    let sealed = crate::identity::address_key::seal_addresses(
+        &secret,
+        &identity.public_key_bytes(),
+        1_700_000_000_000_000,
+        &["203.0.113.7:4433".parse().unwrap()],
+    )
+    .expect("sealed");
+    let opened = crate::identity::address_key::open_addresses(
+        &held,
+        &identity.public_key_bytes(),
+        1_700_000_000_000_000,
+        &sealed,
+    )
+    .expect("the settings-loaded key opens what the original sealed");
+    assert_eq!(opened, vec!["203.0.113.7:4433".parse().unwrap()]);
+
+    let file = AddressKeySource::from_parts(Some(std::path::Path::new("a.key")), None);
+    assert!(
+        matches!(file, AddressKeySource::File(_)),
+        "no installed key keeps the configured file source"
+    );
+    assert!(
+        matches!(
+            AddressKeySource::from_parts(None, Some(&secret)),
+            AddressKeySource::Memory(_)
+        ),
+        "the installed key takes the memory source"
+    );
+}

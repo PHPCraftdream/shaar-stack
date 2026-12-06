@@ -14,7 +14,7 @@ use iroh_base::PublicKey;
 use libp2p_identity::PeerId;
 
 use crate::config::{ClientConfig, Fallback, NetworkSettings, PublishAddress, ServerConfig};
-use crate::identity::Identity;
+use crate::identity::{AddressKey, Identity};
 
 use super::StartupError;
 
@@ -36,9 +36,11 @@ pub(crate) struct ComposedStartupPlan<'a> {
     publish: PublishAddress,
     /// Key file that seals (Server) or opens (Client) an encrypted address record.
     address_key_file: Option<&'a Path>,
+    /// In-memory key installed by the facade builder, sealing/opening instead of the file.
+    in_memory_address_key: Option<&'a AddressKey>,
 }
 
-impl ComposedStartupPlan<'_> {
+impl<'a> ComposedStartupPlan<'a> {
     /// Validated shared infrastructure settings.
     pub(crate) fn network(&self) -> &NetworkSettings {
         self.network
@@ -62,6 +64,17 @@ impl ComposedStartupPlan<'_> {
     /// The address key file, when configured.
     pub(crate) fn address_key_file(&self) -> Option<&Path> {
         self.address_key_file
+    }
+
+    /// The builder's in-memory address key, when installed; it takes
+    /// precedence over `address_key_file` in the startup settings.
+    pub(crate) fn in_memory_address_key(&self) -> Option<&AddressKey> {
+        self.in_memory_address_key
+    }
+
+    /// Installs (or clears) the in-memory key the facade builder holds.
+    pub(crate) fn install_in_memory_address_key(&mut self, key: Option<&'a AddressKey>) {
+        self.in_memory_address_key = key;
     }
 }
 
@@ -168,6 +181,7 @@ fn preflight_shared<'a>(
         mode,
         publish,
         address_key_file,
+        in_memory_address_key: None,
     })
 }
 

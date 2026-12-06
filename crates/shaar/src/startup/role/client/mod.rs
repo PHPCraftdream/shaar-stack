@@ -43,7 +43,7 @@ use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 
 use crate::config::{ClientConfig, Fallback};
-use crate::identity::Identity;
+use crate::identity::{AddressKey, Identity};
 use crate::network::observe;
 use crate::network::signaling::punch;
 use crate::network::{ForwardError, ForwardStats, Limits, SignaledEndpoint, YggEndpoint};
@@ -176,6 +176,8 @@ pub struct ClientRole {
     events: Option<RoleEventLog>,
     /// Bound local listener address, published once by the run loop.
     listening: tokio::sync::watch::Sender<Option<SocketAddr>>,
+    /// The facade builder's in-memory address key, if any.
+    address_key: Option<AddressKey>,
     phase: ClientPhase,
 }
 
@@ -232,8 +234,15 @@ impl ClientRole {
             #[cfg(test)]
             events,
             listening: tokio::sync::watch::channel(None).0,
+            address_key: None,
             phase: ClientPhase::New,
         })
+    }
+
+    /// Installs the facade builder's in-memory address key for sealed address records.
+    pub(crate) fn with_address_key(mut self, key: AddressKey) -> Self {
+        self.address_key = Some(key);
+        self
     }
 
     /// Resolves with the bound local listener address once the run loop has
@@ -262,7 +271,8 @@ impl ClientRole {
                 let service_key = PublicKey::from_bytes(self.config.server_key_bytes())
                     .map_err(|_| StartupError::InvalidPolicy)?;
                 let service_keys = [service_key];
-                let plan = preflight_client(&self.config, &self.identity, &service_keys)?;
+                let mut plan = preflight_client(&self.config, &self.identity, &service_keys)?;
+                plan.install_in_memory_address_key(self.address_key.as_ref());
                 SharedResourcesStart::start_shared(&self.identity, &plan, self.limits, false)
             };
             self.phase = ClientPhase::Starting(start);

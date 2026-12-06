@@ -15,7 +15,7 @@
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::path::Path;
+use std::path::PathBuf;
 
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
@@ -56,9 +56,9 @@ pub(crate) enum SealError {
 }
 
 /// The secret a Client must hold to read an encrypted record. `Debug` is redacted and the bytes
-/// are erased on drop.
-#[derive(Clone)]
-pub(crate) struct AddressKey(Zeroizing<[u8; KEY_BYTES]>);
+/// are erased on drop. Not `Clone`: the runtime duplicates it only through the crate-private
+/// [`AddressKey::duplicate`], so no public API can quietly spread copies of the secret.
+pub struct AddressKey(Zeroizing<[u8; KEY_BYTES]>);
 
 impl fmt::Debug for AddressKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -67,10 +67,58 @@ impl fmt::Debug for AddressKey {
 }
 
 impl AddressKey {
+    /// Generates a fresh address key from the same OS-backed entropy as identity generation.
+    pub fn generate() -> Self {
+        Self(Zeroizing::new(iroh_base::SecretKey::generate().to_bytes()))
+    }
+
+    /// Duplicates the key for the publisher and the resolver. The copy is a fresh
+    /// `Zeroizing<[u8; 32]>`, erased on drop like the original; the bytes are never exposed.
+    pub(crate) fn duplicate(&self) -> Self {
+        Self(Zeroizing::new(*self.0))
+    }
+
     /// Loads a key file: exactly 32 bytes, owner-only, checked on the opened handle.
-    /// Blocking: call it from `spawn_blocking`.
-    pub(crate) fn load_blocking(path: &Path) -> Result<Self, IdentityError> {
+    ///
+    /// The blocking file I/O runs in `tokio::task::spawn_blocking` so a slow or contended disk
+    /// cannot stall the async reactor. cancel-safe: NO — an already-running OS read continues
+    /// after the waiter is dropped; loading performs no writes.
+    pub async fn load(path: impl Into<PathBuf>) -> Result<Self, IdentityError> {
+        let path = path.into();
+        let bytes = tokio::task::spawn_blocking(move || load_blocking(&path))
+            .await
+            .map_err(|e| IdentityError::Io(std::io::Error::other(e)))??;
+        Ok(Self(bytes))
+    }
+
+    /// The blocking core behind [`AddressKey::load`], for the startup path that already runs on
+    /// a blocking worker. Visibility is crate-only. Blocking: call it from `spawn_blocking`.
+    pub(crate) fn load_blocking(path: &std::path::Path) -> Result<Self, IdentityError> {
         Ok(Self(load_blocking(path)?))
+    }
+
+    /// Writes a NEW key file at `path` from an existing key; never overwrites an existing one.
+    /// The key is staged as an owned `Zeroizing<[u8; 32]>` copy for the blocking worker, so
+    /// every duplicate is erased on drop. cancel-safe: NO — a running worker may finish creation
+    /// after the waiter is dropped.
+    pub async fn store_new(&self, path: impl Into<PathBuf>) -> Result<(), IdentityError> {
+        let path = path.into();
+        let staged = Zeroizing::new(*self.0);
+        tokio::task::spawn_blocking(move || super::store::create_new_blocking(&path, &staged))
+            .await
+            .map_err(|e| IdentityError::Io(std::io::Error::other(e)))?
+    }
+
+    /// The portable text form of this key: the versioned base58 identity format. It IS the
+    /// secret; the buffer is zeroized on drop.
+    pub fn export_text(&self) -> Result<Zeroizing<String>, IdentityError> {
+        super::store::text::encode(&self.0)
+    }
+
+    /// Reads a key from its portable text form. A text that is not a key, or whose checksum
+    /// does not match, is refused; the errors never echo any part of `text`.
+    pub fn import_text(text: &str) -> Result<Self, IdentityError> {
+        Ok(Self(super::store::text::decode(text)?))
     }
 
     #[cfg(test)]
@@ -511,5 +559,142 @@ mod tests {
         );
         assert!(AddressKey::load_blocking(&directory.join("missing.key")).is_err());
         std::fs::remove_dir_all(&directory).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod facade_tests {
+    use super::*;
+
+    const SERVER: [u8; 32] = [7; 32];
+    const STAMP: u64 = 1_700_000_000_000_000;
+
+    fn scratch() -> std::path::PathBuf {
+        let directory = std::env::temp_dir().join(format!(
+            "shaar-address-key-facade-{}-{}",
+            std::process::id(),
+            iroh_base::SecretKey::generate().public()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        directory
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    #[test]
+    fn imported_text_opens_what_the_original_sealed() {
+        let original = AddressKey::from_bytes([0xC7; 32]);
+        let text = original.export_text().unwrap();
+        let imported = AddressKey::import_text(text.as_str()).unwrap();
+        let value = seal_addresses(&original, &SERVER, STAMP, &mixed()).unwrap();
+        assert_eq!(
+            open_addresses(&imported, &SERVER, STAMP, &value).unwrap(),
+            mixed()
+        );
+    }
+
+    #[test]
+    fn bad_text_is_refused_without_echoing_it() {
+        let versioned = |version: u8| {
+            let mut payload = vec![version];
+            payload.extend_from_slice(&[0x11; 32]);
+            payload.extend_from_slice(&[0x22; 4]);
+            bs58::encode(&payload).into_string()
+        };
+        let cases: Vec<String> = vec![
+            String::new(),
+            "   \t\n ".to_owned(),
+            "!!! not base58 at all !!!".to_owned(),
+            versioned(2),
+            bs58::encode(&[0x11; 16]).into_string(),
+        ];
+        for text in &cases {
+            let error = AddressKey::import_text(text).expect_err(text);
+            let rendered = error.to_string();
+            let trimmed = text.trim();
+            assert!(
+                !rendered.contains(trimmed) || trimmed.is_empty(),
+                "error echoed the input: {rendered}"
+            );
+        }
+        assert!(matches!(
+            AddressKey::import_text(&versioned(2)),
+            Err(IdentityError::KeyChecksum) | Err(IdentityError::InvalidKeyText)
+        ));
+    }
+
+    #[tokio::test]
+    async fn store_new_then_load_matches_and_an_existing_file_is_untouched() {
+        let directory = scratch();
+        let path = directory.join("address.key");
+        let key = AddressKey::from_bytes([0x5A; 32]);
+        key.store_new(&path).await.unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        let before = std::fs::read(&path).unwrap();
+        let other = AddressKey::from_bytes([0x66; 32]);
+        assert!(matches!(
+            other.store_new(&path).await,
+            Err(IdentityError::AlreadyExists)
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), before, "bytes changed");
+
+        let loaded = AddressKey::load(&path).await.unwrap();
+        let value = seal_addresses(&key, &SERVER, STAMP, &mixed()).unwrap();
+        assert_eq!(
+            open_addresses(&loaded, &SERVER, STAMP, &value).unwrap(),
+            mixed()
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_missing_or_wrong_size_file_is_an_error() {
+        let directory = scratch();
+        assert!(
+            AddressKey::load(&directory.join("missing.key"))
+                .await
+                .is_err()
+        );
+
+        let path = directory.join("short.key");
+        AddressKey::from_bytes([1; 32])
+            .store_new(&path)
+            .await
+            .unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        std::io::Write::write_all(&mut file, &[0xAB; 31]).unwrap();
+        drop(file);
+        assert!(AddressKey::load(&path).await.is_err());
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn debug_hides_the_bytes_and_the_exported_text() {
+        let key = AddressKey::from_bytes([0xA5; 32]);
+        let rendered = format!("{:?}", key);
+        assert_eq!(rendered, "AddressKey(..)");
+        assert!(!rendered.contains(&hex(&[0xA5; 32])));
+        let text = key.export_text().unwrap();
+        assert!(!rendered.contains(text.as_str()));
+    }
+
+    fn mixed() -> Vec<SocketAddr> {
+        vec![
+            "203.0.113.7:4433".parse().unwrap(),
+            "[2001:db8::7]:4433".parse().unwrap(),
+        ]
     }
 }

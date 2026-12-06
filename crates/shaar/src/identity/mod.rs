@@ -23,6 +23,7 @@ pub mod provision;
 mod store;
 mod ygg;
 
+pub use address_key::AddressKey;
 pub use error::IdentityError;
 pub use provision::{
     ConfigAction, ConfigEditError, FileState, NEW_PASSWORD_ENV, NetworkChoice, PASSWORD_ENV,

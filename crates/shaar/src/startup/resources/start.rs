@@ -2,7 +2,6 @@
 
 use std::fmt;
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use iroh_base::PublicKey;
@@ -13,7 +12,6 @@ use tokio::task::JoinHandle;
 
 use crate::config::{Fallback, PublishAddress};
 use crate::identity::Identity;
-use crate::identity::address_key::AddressKey;
 use crate::native_discovery::runtime::owner::RuntimeOwner;
 use crate::native_discovery::runtime::publisher::relay::RelayUrl;
 use crate::network::{Allowlist, Limits, SignaledEndpoint, YggEndpoint};
@@ -48,7 +46,7 @@ struct StartupSettings {
     app_peers: Vec<PublicKey>,
     mode: Fallback,
     publish: PublishAddress,
-    address_key_file: Option<PathBuf>,
+    address_key: super::native::AddressKeySource,
     /// When true, native/signaling and Ygg payload endpoints share ONE
     /// bounded admission pool instead of fresh per-endpoint pools.
     shared_admission: bool,
@@ -230,7 +228,10 @@ impl SharedResourcesStart {
             app_peers,
             mode,
             publish: plan.publish_address(),
-            address_key_file: plan.address_key_file().map(std::path::Path::to_path_buf),
+            address_key: super::native::AddressKeySource::from_parts(
+                plan.address_key_file(),
+                plan.in_memory_address_key(),
+            ),
             shared_admission,
         };
         let (status_tx, status_rx) = watch::channel(Status::Pending);
@@ -384,7 +385,7 @@ async fn run_startup(
         app_peers,
         mode,
         publish,
-        address_key_file,
+        address_key,
         shared_admission,
     } = settings;
     #[cfg(test)]
@@ -417,14 +418,9 @@ async fn run_startup(
     } = mainline;
 
     // The address key is read before anything binds, so a bad key fails the start cleanly.
-    let address_key = match address_key_file {
-        None => None,
-        Some(path) => {
-            match tokio::task::spawn_blocking(move || AddressKey::load_blocking(&path)).await {
-                Ok(Ok(key)) => Some(key),
-                _ => return finish_fatal(shared, StartupError::AddressKey, owner_requests).await,
-            }
-        }
+    let address_key = match super::native::load_address_key(address_key).await {
+        Ok(key) => key,
+        Err(()) => return finish_fatal(shared, StartupError::AddressKey, owner_requests).await,
     };
 
     // One shared admission pool when requested, created BEFORE the signaling

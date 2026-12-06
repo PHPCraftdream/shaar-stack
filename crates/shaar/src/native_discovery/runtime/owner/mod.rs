@@ -238,7 +238,7 @@ impl RuntimeOwner {
         let publisher = tokio::spawn(loop_state::publisher_loop(
             identity,
             PublisherState::new(key)
-                .with_seal(address_key.clone())
+                .with_seal(address_key.as_ref().map(AddressKey::duplicate))
                 .with_mirror(RelayMirror::start(key, mirror)),
             handle,
             receiver,
