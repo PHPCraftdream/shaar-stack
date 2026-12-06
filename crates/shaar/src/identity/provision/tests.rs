@@ -46,7 +46,7 @@ fn server_config_text_round_trips_with_target_missing() {
         key: dir.0.join("shaar.key"),
         allowlist: Some(dir.0.join("allowed.txt")),
     };
-    let text = server_config_text(&paths);
+    let text = server_config_text(&paths).expect("valid server paths");
     let err = ServerConfig::from_text(&text, &ServerOverrides::default()).unwrap_err();
     assert!(
         matches!(
@@ -74,7 +74,8 @@ fn client_config_text_round_trips_with_server_fields() {
         allowlist: None,
     };
     let server_key = hex(&Identity::from_seed([7; 32]).public_key_bytes());
-    let text = client_config_text(&paths, Some(server_key.as_str()), Some("127.0.0.1:9"));
+    let text = client_config_text(&paths, Some(server_key.as_str()), Some("127.0.0.1:9"))
+        .expect("valid client paths");
     let cfg = ClientConfig::from_text(&text, &ClientOverrides::default()).expect("client config");
     assert_eq!(
         cfg.server_key_bytes(),
@@ -84,7 +85,7 @@ fn client_config_text_round_trips_with_server_fields() {
     assert_eq!(cfg.server_address(), Some(addr));
     assert_eq!(cfg.key_file(), paths.key.as_path());
 
-    let bare = client_config_text(&paths, None, None);
+    let bare = client_config_text(&paths, None, None).expect("valid client paths");
     let err = ClientConfig::from_text(&bare, &ClientOverrides::default()).unwrap_err();
     assert!(
         matches!(
@@ -112,7 +113,7 @@ fn digit_only_server_key_stays_a_ktav_string() {
         allowlist: None,
     };
     let digits: String = "1".repeat(64);
-    let text = client_config_text(&paths, Some(digits.as_str()), None);
+    let text = client_config_text(&paths, Some(digits.as_str()), None).expect("valid client paths");
     let probe: Probe = ktav::from_str(&text).expect("ktav parse");
     assert_eq!(probe.server.as_deref(), Some(digits.as_str()));
 }
@@ -402,4 +403,175 @@ fn allowlist_template_lines_are_all_comments_and_empty_list_is_valid() {
         );
     }
     assert!(crate::network::Allowlist::new(&[]).is_ok());
+}
+
+fn unrepresentable_key_path() -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        PathBuf::from(std::ffi::OsStr::from_bytes(b"bad\xffSENTINEL"))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        PathBuf::from(std::ffi::OsString::from_wide(&[
+            b'b' as u16,
+            b'a' as u16,
+            b'd' as u16,
+            0xD800,
+            b'S' as u16,
+            b'E' as u16,
+            b'N' as u16,
+            b'T' as u16,
+            b'I' as u16,
+            b'N' as u16,
+            b'E' as u16,
+            b'L' as u16,
+        ]))
+    }
+}
+
+fn assert_unrepresentable(err: &crate::config::ConfigError, field: &'static str) {
+    assert!(
+        matches!(
+            err,
+            crate::config::ConfigError::Validation {
+                field: got,
+                kind: crate::config::ValidationKind::UnrepresentablePath
+            } if *got == field
+        ),
+        "unexpected error: {err}"
+    );
+    let display = err.to_string();
+    let debug = format!("{err:?}");
+    for text in [display.as_str(), debug.as_str()] {
+        assert!(text.contains(field), "field missing from: {text}");
+        // Redaction: no readable part of the rejected path may appear.
+        assert!(!text.contains("bad"), "leaked path in: {text}");
+        assert!(!text.contains("SENTINEL"), "leaked path in: {text}");
+        #[cfg(windows)]
+        {
+            assert!(
+                !text.contains('\u{FFFD}'),
+                "leaked lossy path text in: {text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn server_config_text_rejects_non_utf8_key_path() {
+    let paths = ProvisionPaths {
+        dir: PathBuf::from("dir"),
+        config: PathBuf::from("dir/server.ktav"),
+        key: unrepresentable_key_path(),
+        allowlist: Some(PathBuf::from("dir/allowed.txt")),
+    };
+    let err = server_config_text(&paths).unwrap_err();
+    assert_unrepresentable(&err, "key_file");
+}
+
+#[test]
+fn server_config_text_rejects_control_char_key_path() {
+    let paths = ProvisionPaths {
+        dir: PathBuf::from("dir"),
+        config: PathBuf::from("dir/server.ktav"),
+        key: PathBuf::from("bad\nSENTINEL"),
+        allowlist: Some(PathBuf::from("dir/allowed.txt")),
+    };
+    let err = server_config_text(&paths).unwrap_err();
+    assert_unrepresentable(&err, "key_file");
+    let display = err.to_string();
+    assert!(!display.contains('\n'));
+    assert!(!format!("{err:?}").contains('\n'));
+}
+
+#[test]
+fn client_config_text_rejects_unrepresentable_key_path() {
+    let paths = ProvisionPaths {
+        dir: PathBuf::from("dir"),
+        config: PathBuf::from("dir/client.ktav"),
+        key: unrepresentable_key_path(),
+        allowlist: None,
+    };
+    let err = client_config_text(&paths, None, None).unwrap_err();
+    assert_unrepresentable(&err, "key_file");
+}
+
+#[test]
+fn server_config_text_requires_allowlist_path() {
+    let paths = ProvisionPaths {
+        dir: PathBuf::from("dir"),
+        config: PathBuf::from("dir/server.ktav"),
+        key: PathBuf::from("dir/shaar.key"),
+        allowlist: None,
+    };
+    let err = server_config_text(&paths).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            crate::config::ConfigError::Validation {
+                field: "allowlist_path",
+                kind: crate::config::ValidationKind::MissingRequired
+            }
+        ),
+        "unexpected error: {err}"
+    );
+    let display = err.to_string();
+    let debug = format!("{err:?}");
+    assert!(display.contains("allowlist_path"));
+    assert!(debug.contains("allowlist_path"));
+    assert!(!display.contains("shaar.key"));
+    assert!(!debug.contains("shaar.key"));
+}
+
+#[test]
+fn config_text_accepts_empty_and_relative_paths() {
+    // Both are Ok today by `path_as_config_value`'s rules; no rejection is
+    // invented here.
+    let paths = ProvisionPaths {
+        dir: PathBuf::from("dir"),
+        config: PathBuf::from("dir/server.ktav"),
+        key: PathBuf::from(""),
+        allowlist: Some(PathBuf::from("relative/allowed.txt")),
+    };
+    let text = server_config_text(&paths).expect("empty and relative paths accepted");
+    assert!(text.contains("key_file:: \n"));
+    assert!(text.contains("allowlist_path:: relative/allowed.txt"));
+    let client_paths = ProvisionPaths {
+        allowlist: None,
+        key: PathBuf::from(""),
+        ..paths
+    };
+    assert!(client_config_text(&client_paths, None, None).is_ok());
+}
+
+#[tokio::test]
+async fn provision_with_bad_base_path_creates_nothing() {
+    let dir = FixtureDir::new();
+    // A control character in the base path is rejected on the directory path first,
+    // as before, and before any filesystem side effect.
+    let base = dir.0.join("bad\nbase");
+    let err = provision(Role::Server, &base, None, None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, ProvisionError::PathControlChars),
+        "unexpected error: {err}"
+    );
+    // Neither Display nor Debug may leak the (newline-containing) path.
+    let display = err.to_string();
+    let debug = format!("{err:?}");
+    assert!(!display.contains("bad"), "display leaks path: {display}");
+    assert!(!debug.contains("bad"), "debug leaks path: {debug}");
+    assert!(!display.contains('\n'), "display has newline: {display:?}");
+    assert!(!debug.contains('\n'), "debug has newline: {debug:?}");
+    assert!(!role_dir(&base, Role::Server).exists());
+    assert!(!dir.0.join("server").join("shaar.key").exists());
+    assert!(!dir.0.join("server").join("server.ktav").exists());
+    // The temp fixture parent itself must stay empty: no child of any name.
+    assert!(
+        std::fs::read_dir(&dir.0).unwrap().next().is_none(),
+        "fixture parent dir unexpectedly non-empty"
+    );
 }

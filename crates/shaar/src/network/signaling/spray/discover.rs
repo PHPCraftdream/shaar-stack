@@ -4,10 +4,11 @@
 //! the same field the votes of the product are made of), so one `ping` from the spray socket to a
 //! configured bootstrap host is enough. At most [`MAX_PINGS`] datagrams of [`PING_LEN`] bytes go
 //! out, in [`DISCOVER_WINDOW`] at most, to the hosts the operator configured for the DHT; it is
-//! not a probe of ports and not a probe of the peer.
+//! not a probe of ports and not a probe of the peer. Each composed identity carries its own
+//! immutable `KnownNodes` set.
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::sync::OnceLock;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::net::UdpSocket;
@@ -129,33 +130,34 @@ pub(crate) fn read_endpoint(bytes: &[u8], tx: [u8; TX_LEN]) -> Option<SocketAddr
     .then_some(endpoint)
 }
 
-/// The DHT hosts the operator configured, as the DHT owner of this process was started with them.
-/// A process runs one DHT owner, so the first call wins; at most [`MAX_PINGS`] are kept.
-static NODES: OnceLock<Vec<SocketAddrV4>> = OnceLock::new();
+/// The DHT hosts known to this process. Each composed identity has its own immutable set; callers
+/// retain the Arc produced by `remember_nodes` rather than looking up process-global state.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct KnownNodes(Arc<Vec<SocketAddrV4>>);
 
-/// Remembers the configured DHT hosts for [`known_nodes`].
-pub(crate) fn remember_nodes(nodes: &[SocketAddrV4]) {
-    let _ = NODES.set(nodes.iter().take(MAX_PINGS).copied().collect());
+/// Remembers the configured DHT hosts of one DHT owner; at most [`MAX_PINGS`] are kept.
+pub(crate) fn remember_nodes(nodes: &[SocketAddrV4]) -> KnownNodes {
+    KnownNodes(Arc::new(nodes.iter().take(MAX_PINGS).copied().collect()))
 }
 
-/// The configured DHT hosts of this process; empty before a DHT owner started.
-pub(crate) fn known_nodes() -> Vec<SocketAddrV4> {
-    NODES.get().cloned().unwrap_or_default()
+impl KnownNodes {
+    fn get(&self) -> &[SocketAddrV4] {
+        &self.0
+    }
 }
 
-/// A fresh spray socket and the external endpoint it has, learned from the DHT hosts this process
+/// A fresh spray socket and the external endpoint it has, learned from the DHT hosts this owner
 /// was configured with (leaf BDAY-1b-4b: the easy side of either role). One operator line says what
 /// the pings cost. `None` when no host is known, the socket cannot be bound or no host answers.
-pub(crate) async fn open_socket() -> Option<(UdpSocket, SocketAddrV4)> {
-    let nodes = known_nodes();
-    if nodes.is_empty() {
+pub(crate) async fn open_socket(nodes: &KnownNodes) -> Option<(UdpSocket, SocketAddrV4)> {
+    if nodes.get().is_empty() {
         return None;
     }
     let mut socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await.ok()?;
     let counters = Counters::new();
     let found = discover(
         &mut socket,
-        &nodes,
+        nodes.get(),
         &mut Rng::from_os(),
         &counters,
         Instant::now() + DISCOVER_WINDOW,
@@ -301,6 +303,30 @@ mod tests {
 
     fn later() -> Instant {
         Instant::now() + Duration::from_secs(20)
+    }
+
+    #[test]
+    fn known_nodes_are_instance_scoped_and_truncated_to_max_pings() {
+        let left = [
+            PUBLIC_NODE,
+            OTHER_NODE,
+            SEEN,
+            SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 6881),
+        ];
+        let right = [
+            SEEN,
+            PUBLIC_NODE,
+            OTHER_NODE,
+            SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 10), 6881),
+        ];
+        let left_nodes = remember_nodes(&left);
+        let right_nodes = remember_nodes(&right);
+
+        assert_eq!(left_nodes.get(), &left[..MAX_PINGS]);
+        assert_eq!(right_nodes.get(), &right[..MAX_PINGS]);
+        assert_ne!(left_nodes.get(), right_nodes.get());
+        assert_eq!(left_nodes.get().len(), MAX_PINGS);
+        assert_eq!(right_nodes.get().len(), MAX_PINGS);
     }
 
     #[test]

@@ -11,6 +11,27 @@ use crate::startup::StartupError;
 use crate::startup::StreamHandler;
 use crate::startup::role::server::ServerParts;
 
+/// Boxed joined-close continuation; cancellation drops only the poll.
+pub(in crate::startup::role) type ServerCloseContinuation =
+    dyn std::future::Future<Output = Result<(), StartupError>>;
+
+/// Bounded reservation attempts: the carrier caps one record at three
+/// attempts (`attempts >= 3` answers `capacity()`); slack covers cancellations.
+pub(in crate::startup::role) const RELAY_RESERVE_ATTEMPTS: usize = 6;
+/// Bounded retry pause; backend teardown and jitter may outlast it, so a
+/// retry can still report capacity without starting a reservation. The role
+/// cannot inspect backend deadlines; cancelled waiters resume the stored op.
+pub(in crate::startup::role) fn reserve_pause(attempts: usize) -> std::time::Duration {
+    std::time::Duration::from_secs(1u64 << (attempts.saturating_sub(1).min(3)))
+}
+
+/// One stored in-flight reservation operation. The carrier receives the
+/// reserve command at this future's first poll; cancelling the start waiter
+/// parks it (receiver alive) in `ServerParts` instead of dropping it, so a
+/// resumed waiter polls the SAME operation.
+pub(in crate::startup::role) type ReserveOperation =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), crate::network::NetworkError>>>>;
+
 impl Drop for ServerParts {
     fn drop(&mut self) {
         // Sync abort-only: no await is possible in `Drop`; the responder

@@ -158,7 +158,9 @@ impl Votes {
     }
 }
 
-/// The process-wide record that the installed trace feeds.
+/// This is the single process's local Mainline/NAT observation, not key ownership or admission.
+/// Server identities on this host share an egress/NAT, but each RuntimeOwner still runs independent
+/// DHT operations; the atomic vote pair is a host observation.
 pub(crate) static VOTES: Votes = Votes::new();
 
 /// Turns the library's debug events into operator lines; everything else stays disabled.

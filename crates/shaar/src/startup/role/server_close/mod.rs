@@ -9,7 +9,10 @@ mod spray;
 #[cfg(test)]
 mod spray_tests;
 
-pub(super) use close::{close_parts, reap_session, spawn_session};
+pub(super) use close::{
+    RELAY_RESERVE_ATTEMPTS, ReserveOperation, ServerCloseContinuation, close_parts, reap_session,
+    reserve_pause, spawn_session,
+};
 #[cfg(test)]
 pub(crate) use punch::set_punch_candidates_for_tests;
 pub(super) use punch::spawn_responders;

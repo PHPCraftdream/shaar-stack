@@ -30,7 +30,7 @@ pub(super) trait Ground: Send + 'static {
     /// A spray socket.
     type Port: Send + 'static;
 
-    /// The role this device plays now; `None` while its own walks have not shown it.
+    /// The role this device plays now; `None` while host observation has not classified it.
     fn role(&self) -> Option<Role>;
 
     /// A fresh spray socket and the external endpoint it has; `None` when that cannot be learned.
@@ -43,7 +43,7 @@ pub(super) trait Ground: Send + 'static {
         port: Self::Port,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 
-    /// The public IPv4 address of this device, from its DHT votes (leaf BDAY-1b-4b).
+    /// The public IPv4 address of this device, from the host's DHT observation (leaf BDAY-1b-4b).
     fn public_ip(&self) -> Option<Ipv4Addr>;
 
     /// The hard side of an agreement with `peer`, to its end; a hit is dialed back to the peer.
@@ -54,12 +54,14 @@ pub(super) trait Ground: Send + 'static {
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 }
 
-/// The real world: the role from the DHT votes, the endpoint from the DHT hosts the process was
-/// configured with, the trial over a UDP socket, one operator line per step. With a sink, a hit is
-/// handed over into a session for the accept loop (leaf BDAY-2c-2); without one it ends at the line.
+/// The real world uses the process-global host observation for role classification and this Server
+/// identity's configured bootstrap hosts for spray endpoint discovery. With a sink, a hit is handed
+/// over into a session for the accept loop (leaf BDAY-2c-2); without one it ends at the line.
 pub(super) struct Real {
     pub(super) sink: Option<HitSink>,
     pub(super) resources: SharedResources,
+    /// Configured bootstrap hosts for this Server identity's spray endpoint discovery.
+    pub(super) nodes: spray::KnownNodes,
 }
 
 impl Ground for Real {
@@ -70,7 +72,7 @@ impl Ground for Real {
     }
 
     async fn open(&mut self) -> Option<(UdpSocket, SocketAddrV4)> {
-        spray::open_socket().await
+        spray::open_socket(&self.nodes).await
     }
 
     fn run(

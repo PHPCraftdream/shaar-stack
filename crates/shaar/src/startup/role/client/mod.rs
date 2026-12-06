@@ -360,6 +360,14 @@ impl ClientRole {
         };
         // Direct-address hint, never required; no candidates means the first dial resolves the service key.
         let candidates: Vec<SocketAddr> = self.config.server_address().into_iter().collect();
+        let nodes = self
+            .config
+            .network()
+            .and_then(|network| network.mainline())
+            .map_or_else(
+                || crate::network::signaling::spray::remember_nodes(&[]),
+                |mainline| crate::network::signaling::spray::remember_nodes(mainline.bootstrap()),
+            );
         // The fallback dialer clones the payload Arc before the parts take ownership; `StandbyOwner::new` failure seeds `InvalidPolicy`.
         let mut owner: Option<Box<dyn ErasedClientOwner>> = None;
         let mut native_arc: Option<Arc<SignaledEndpoint>> = None;
@@ -393,6 +401,7 @@ impl ClientRole {
                 relay,
                 resolve_note,
                 punch,
+                nodes,
                 #[cfg(test)]
                 self.events.clone(),
             )
