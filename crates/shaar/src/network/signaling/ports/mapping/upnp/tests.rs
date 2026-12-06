@@ -1,5 +1,6 @@
 //! Tests of the UPnP client against a fake gateway on the loopback.
 
+use super::super::{Gateway, Keeper, Protocol, State, Timing};
 use super::{
     fake::{self, Fake, Script},
     *,
@@ -15,7 +16,9 @@ const IP2: &str = "urn:schemas-upnp-org:service:WANIPConnection:2";
 const PPP: &str = "urn:schemas-upnp-org:service:WANPPPConnection:1";
 
 async fn map_ports(gateway: &Fake) -> Result<(Igd, Option<IpAddr>), MapError> {
-    map(gateway.ssdp, LOCAL, (INTERNAL, INTERNAL), LIFETIME, BUDGET).await
+    map(gateway.ssdp, LOCAL, (INTERNAL, INTERNAL), LIFETIME, BUDGET)
+        .await
+        .map(|(igd, external, _)| (igd, external))
 }
 
 fn with_description(services: &[(&str, &str)]) -> Script {
@@ -44,9 +47,16 @@ fn answering(action: &'static str, reply: fn() -> (u16, String)) -> Script {
 async fn a_gateway_is_found_described_and_asked_for_the_mapping() {
     let gateway = fake::start(Script::standard()).await;
     let ports = (INTERNAL, 51_000);
-    let (igd, external) = map(gateway.ssdp, LOCAL, ports, LIFETIME, BUDGET)
+    let before = Instant::now();
+    let (igd, external, lease_deadline) = map(gateway.ssdp, LOCAL, ports, LIFETIME, BUDGET)
         .await
         .unwrap();
+    let after = Instant::now();
+    assert!(
+        lease_deadline.is_some_and(|deadline| {
+            deadline >= before + LIFETIME && deadline <= after + LIFETIME
+        })
+    );
     assert_eq!((igd.path.as_str(), igd.service), ("/ctl/IPConn", IP1));
     assert_eq!(external, Some(IpAddr::V4(fake::EXTERNAL)));
     assert_eq!(gateway.searches(), 1);
@@ -141,8 +151,8 @@ async fn a_description_without_a_mapping_service_is_unsupported() {
     assert!(gateway.posts().is_empty());
 }
 
-#[tokio::test]
-async fn a_gateway_that_grants_only_permanent_leases_is_asked_again_without_a_lease() {
+#[tokio::test(start_paused = true)]
+async fn a_gateway_that_grants_only_permanent_leases_stays_mapped_past_the_requested_lifetime() {
     let standard = Script::standard();
     let script = Script {
         soap: Box::new(|name, body| match name {
@@ -164,6 +174,53 @@ async fn a_gateway_that_grants_only_permanent_leases_is_asked_again_without_a_le
             .body
             .contains("<NewLeaseDuration>0</NewLeaseDuration>")
     );
+
+    let keeper = Keeper::start(
+        Gateway {
+            address: gateway.ssdp,
+            upnp: gateway.ssdp,
+            local: LOCAL,
+        },
+        INTERNAL,
+        Timing {
+            lifetime: Duration::from_secs(1),
+            request_budget: Duration::from_millis(500),
+            min_renew: Duration::from_secs(3),
+            retry: Duration::from_millis(100),
+            silent_retry: Duration::from_millis(100),
+        },
+    );
+    let mut state = keeper.watch();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        state.wait_for(
+            |now| matches!(now, State::Mapped(mapping) if mapping.protocol == Protocol::Upnp),
+        ),
+    )
+    .await
+    .expect("permanent mapping granted in time")
+    .expect("keeper alive");
+    assert!(matches!(
+        keeper.state(),
+        State::Mapped(mapping) if mapping.details.lease_deadline.is_none()
+    ));
+    tokio::time::advance(Duration::from_millis(1200)).await;
+    assert!(matches!(
+        keeper.state(),
+        State::Mapped(mapping) if mapping.protocol == Protocol::Upnp
+    ));
+    let posts = gateway.posts();
+    assert!(
+        posts[3]
+            .body
+            .contains("<NewLeaseDuration>1</NewLeaseDuration>")
+    );
+    assert!(
+        posts[4]
+            .body
+            .contains("<NewLeaseDuration>0</NewLeaseDuration>")
+    );
+    keeper.stop().await;
 }
 
 #[tokio::test]

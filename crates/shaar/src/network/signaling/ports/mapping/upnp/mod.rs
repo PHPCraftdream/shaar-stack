@@ -208,12 +208,12 @@ pub(super) async fn map(
     ports: (u16, u16),
     lifetime: Duration,
     budget: Duration,
-) -> Result<(Igd, Option<IpAddr>), MapError> {
+) -> Result<(Igd, Option<IpAddr>, Option<Instant>), MapError> {
     let deadline = Instant::now() + budget;
     let igd = discover(ssdp, deadline).await?;
-    add(&igd, local, ports, lifetime, deadline).await?;
+    let lease_deadline = add(&igd, local, ports, lifetime, deadline).await?;
     let external = external_address(&igd, Instant::now() + EXTERNAL_BUDGET).await;
-    Ok((igd, external))
+    Ok((igd, external, lease_deadline))
 }
 
 /// Asks again for a mapping that [`map`] made: the same request, which the gateway reads as a
@@ -224,7 +224,7 @@ pub(super) async fn renew(
     ports: (u16, u16),
     lifetime: Duration,
     budget: Duration,
-) -> Result<(), MapError> {
+) -> Result<Option<Instant>, MapError> {
     add(igd, local, ports, lifetime, Instant::now() + budget).await
 }
 
@@ -258,7 +258,7 @@ async fn add(
     (internal, external): (u16, u16),
     lifetime: Duration,
     deadline: Instant,
-) -> Result<(), MapError> {
+) -> Result<Option<Instant>, MapError> {
     let seconds = u32::try_from(lifetime.as_secs()).unwrap_or(u32::MAX);
     let mut lease = seconds;
     loop {
@@ -266,7 +266,9 @@ async fn add(
             "<NewRemoteHost></NewRemoteHost><NewExternalPort>{external}</NewExternalPort><NewProtocol>UDP</NewProtocol><NewInternalPort>{internal}</NewInternalPort><NewInternalClient>{local}</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>{MAPPING_NAME}</NewPortMappingDescription><NewLeaseDuration>{lease}</NewLeaseDuration>"
         );
         match soap(igd, "AddPortMapping", &arguments, deadline).await {
-            Ok(_) => return Ok(()),
+            Ok(_) => {
+                return Ok((lease != 0).then(|| Instant::now() + Duration::from_secs(lease.into())));
+            }
             Err(MapError::Refused(ONLY_PERMANENT_LEASES)) if lease != 0 => lease = 0,
             Err(error) => return Err(error),
         }

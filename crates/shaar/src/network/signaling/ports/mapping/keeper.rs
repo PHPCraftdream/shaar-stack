@@ -8,7 +8,7 @@ use std::{future::Future, net::SocketAddr, time::Duration};
 use tokio::{
     sync::{oneshot, watch},
     task::JoinHandle,
-    time::sleep,
+    time::{sleep, sleep_until},
 };
 
 use super::{Gateway, MapError, Mapping, Protocol, home_gateway, map_any, release, renew};
@@ -191,6 +191,32 @@ impl Drop for Keeper {
     }
 }
 
+/// Waits until the renewal pace is due, leaving `Mapped` at the original grant's deadline even
+/// when that deadline comes first. Returns false when the keeper is stopped.
+async fn wait_for_renewal(
+    deadline: Option<tokio::time::Instant>,
+    pace: Duration,
+    stopped: &mut oneshot::Receiver<()>,
+    state: &watch::Sender<State>,
+) -> bool {
+    let now = tokio::time::Instant::now();
+    let due = now + pace;
+    if let Some(deadline) = deadline.filter(|deadline| *deadline <= due) {
+        tokio::select! {
+            biased;
+            _ = &mut *stopped => return false,
+            () = sleep_until(deadline) => {}
+        }
+        state.send_replace(State::Pending);
+    }
+    tokio::select! {
+        biased;
+        _ = &mut *stopped => return false,
+        () = sleep_until(due) => {}
+    }
+    true
+}
+
 /// The task of a keeper; `lookup` names the home router (a parameter so that a test can move the
 /// router between two lookups).
 async fn keep<F, Fut>(
@@ -207,7 +233,7 @@ async fn keep<F, Fut>(
     let mut held: Option<Mapping> = None;
     let mut known: Option<Gateway> = None;
     let mut reported: Option<Outcome> = None;
-    loop {
+    'keeping: loop {
         // A home router is looked up until one is named; the mapping starts after that.
         let gateway = if let Some(found) = known {
             found
@@ -233,34 +259,62 @@ async fn keep<F, Fut>(
             known = Some(found);
             found
         };
-        let attempt = async {
-            match &held {
-                None => map_any(gateway, port, timing.lifetime, timing.request_budget).await,
-                Some(mapping) => {
-                    renew(
-                        gateway.address,
-                        gateway.local,
-                        mapping,
-                        timing.lifetime,
-                        timing.request_budget,
-                    )
-                    .await
-                }
+        let result = if let Some(mapping) = held.as_ref() {
+            let request = renew(
+                gateway.address,
+                gateway.local,
+                mapping,
+                timing.lifetime,
+                timing.request_budget,
+            );
+            tokio::pin!(request);
+            let deadline = mapping.details.lease_deadline;
+            match deadline {
+                Some(deadline) => tokio::select! {
+                    biased;
+                    _ = &mut stopped => break 'keeping,
+                    () = sleep_until(deadline) => {
+                        state.send_replace(State::Pending);
+                        tokio::select! {
+                            biased;
+                            _ = &mut stopped => break 'keeping,
+                            result = &mut request => result,
+                        }
+                    }
+                    result = &mut request => result,
+                },
+                None => tokio::select! {
+                    biased;
+                    _ = &mut stopped => break 'keeping,
+                    result = &mut request => result,
+                },
+            }
+        } else {
+            tokio::select! {
+                biased;
+                _ = &mut stopped => break,
+                result = map_any(gateway, port, timing.lifetime, timing.request_budget) => result,
             }
         };
-        let result = tokio::select! {
-            biased;
-            _ = &mut stopped => break,
-            result = attempt => result,
-        };
         announce(&mut reported, &result);
-        let (mut wait, lease) = match result {
+        let wait = match result {
             Ok(mapping) => {
                 let wait = (mapping.lifetime / 2).max(timing.min_renew);
-                let lease = mapping.lifetime;
-                state.send_replace(State::Mapped(mapping.clone()));
+                let live = match mapping.details.lease_deadline {
+                    None => true,
+                    Some(deadline) => tokio::time::Instant::now() < deadline,
+                };
+                if live {
+                    state.send_replace(State::Mapped(mapping.clone()));
+                } else {
+                    state.send_replace(State::Pending);
+                }
+                let deadline = mapping.details.lease_deadline;
                 held = Some(mapping);
-                (wait, Some(lease))
+                if !wait_for_renewal(deadline, wait, &mut stopped, &state).await {
+                    break 'keeping;
+                }
+                continue;
             }
             Err(error) => {
                 held = None;
@@ -272,28 +326,16 @@ async fn keep<F, Fut>(
                     known = None;
                 }
                 state.send_replace(State::Unavailable(error));
-                let wait = if matches!(
+                if matches!(
                     error,
                     MapError::Silent | MapError::Unsupported | MapError::NoGateway
                 ) {
                     timing.silent_retry
                 } else {
                     timing.retry
-                };
-                (wait, None)
+                }
             }
         };
-        // The rate limit of renewals may outlast a short lease: the state leaves `Mapped` when
-        // the lease ends, and the renewal still waits for its own time.
-        if let Some(lease) = lease.filter(|lease| *lease < wait) {
-            tokio::select! {
-                biased;
-                _ = &mut stopped => break,
-                () = sleep(lease) => {}
-            }
-            state.send_replace(State::Pending);
-            wait -= lease;
-        }
         tokio::select! {
             biased;
             _ = &mut stopped => break,
@@ -306,156 +348,5 @@ async fn keep<F, Fut>(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::super::tests::{INTERNAL, LOCAL, fake, pcp_answer};
-    use super::*;
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    };
-
-    /// Seconds are the unit of a lease on the wire, so the leases are one or two seconds long.
-    const FAST: Timing = Timing {
-        lifetime: Duration::from_secs(2),
-        request_budget: Duration::from_millis(300),
-        min_renew: Duration::from_millis(50),
-        retry: Duration::from_millis(100),
-        silent_retry: Duration::from_millis(100),
-    };
-
-    fn gateway(address: SocketAddr) -> Gateway {
-        Gateway {
-            address,
-            upnp: SocketAddr::new(LOCAL, 9),
-            local: LOCAL,
-        }
-    }
-
-    fn grant(request: &[u8], external_port: u16, seconds: u32) -> Vec<u8> {
-        let mut answer = pcp_answer(request, 0, external_port);
-        answer[4..8].copy_from_slice(&seconds.to_be_bytes());
-        answer
-    }
-
-    async fn reaches(state: &mut watch::Receiver<State>, external_port: u16) {
-        tokio::time::timeout(
-            Duration::from_secs(8),
-            state.wait_for(
-                |now| matches!(now, State::Mapped(mapping) if mapping.external_port == external_port),
-            ),
-        )
-        .await
-        .expect("mapped in time")
-        .expect("keeper alive");
-    }
-
-    #[tokio::test]
-    async fn a_silent_home_gateway_is_looked_up_again() {
-        let first_answers = Arc::new(AtomicBool::new(true));
-        let answering = Arc::clone(&first_answers);
-        let first = fake(move |_, request| {
-            if answering.load(Ordering::SeqCst) {
-                vec![grant(request, 51_111, 2)]
-            } else {
-                Vec::new()
-            }
-        })
-        .await;
-        let second = fake(|_, request| vec![grant(request, 52_222, 2)]).await;
-        let (first_gateway, second_gateway) = (gateway(first.address), gateway(second.address));
-        let lookups = Arc::new(AtomicUsize::new(0));
-        let counted = Arc::clone(&lookups);
-        let (sender, mut state) = watch::channel(State::Pending);
-        let (stop, stopped) = oneshot::channel();
-        let task = tokio::spawn(keep(
-            Source::Home,
-            INTERNAL,
-            FAST,
-            sender,
-            stopped,
-            move || {
-                let found = if counted.fetch_add(1, Ordering::SeqCst) == 0 {
-                    first_gateway
-                } else {
-                    second_gateway
-                };
-                async move { Some(found) }
-            },
-        ));
-        reaches(&mut state, 51_111).await;
-        first_answers.store(false, Ordering::SeqCst);
-        reaches(&mut state, 52_222).await;
-        assert_eq!(lookups.load(Ordering::SeqCst), 2, "one lookup per router");
-        let _ = stop.send(());
-        task.await.expect("keeper task joins");
-    }
-
-    #[tokio::test]
-    async fn a_named_gateway_is_never_looked_up() {
-        let answers = Arc::new(AtomicBool::new(true));
-        let answering = Arc::clone(&answers);
-        let named = fake(move |_, request| {
-            if answering.load(Ordering::SeqCst) {
-                vec![grant(request, INTERNAL, 2)]
-            } else {
-                Vec::new()
-            }
-        })
-        .await;
-        let lookups = Arc::new(AtomicUsize::new(0));
-        let counted = Arc::clone(&lookups);
-        let (sender, mut state) = watch::channel(State::Pending);
-        let (stop, stopped) = oneshot::channel();
-        let task = tokio::spawn(keep(
-            Source::Fixed(gateway(named.address)),
-            INTERNAL,
-            FAST,
-            sender,
-            stopped,
-            move || {
-                counted.fetch_add(1, Ordering::SeqCst);
-                async { None }
-            },
-        ));
-        reaches(&mut state, INTERNAL).await;
-        answers.store(false, Ordering::SeqCst);
-        tokio::time::timeout(
-            Duration::from_secs(8),
-            state.wait_for(|now| matches!(now, State::Unavailable(_))),
-        )
-        .await
-        .expect("the silence is noticed")
-        .expect("keeper alive");
-        assert_eq!(lookups.load(Ordering::SeqCst), 0);
-        let _ = stop.send(());
-        task.await.expect("keeper task joins");
-    }
-
-    #[tokio::test]
-    async fn a_lease_shorter_than_the_renewal_pace_leaves_mapped_when_it_ends() {
-        let gateway_fake = fake(|_, request| vec![grant(request, INTERNAL, 1)]).await;
-        let pace = Timing {
-            min_renew: Duration::from_millis(4000),
-            ..FAST
-        };
-        let keeper = Keeper::start(gateway(gateway_fake.address), INTERNAL, pace);
-        let mut state = keeper.watch();
-        reaches(&mut state, INTERNAL).await;
-        // The lease ends after one second and the renewal is due at four: three seconds of margin.
-        tokio::time::timeout(
-            Duration::from_secs(3),
-            state.wait_for(|now| *now == State::Pending),
-        )
-        .await
-        .expect("the state leaves Mapped when the lease ends")
-        .expect("keeper alive");
-        assert_eq!(
-            gateway_fake.requests().len(),
-            1,
-            "the renewal keeps its pace"
-        );
-        reaches(&mut state, INTERNAL).await;
-        assert!(gateway_fake.requests().len() >= 2, "the lease was renewed");
-        keeper.stop().await;
-    }
-}
+#[path = "tests/keeper.rs"]
+mod tests;

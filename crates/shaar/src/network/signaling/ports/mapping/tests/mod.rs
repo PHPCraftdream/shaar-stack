@@ -552,8 +552,11 @@ fn granted(protocol: Protocol, lifetime: Duration) -> Result<Mapping, MapError> 
         external_port: 51_234,
         external_ip: Some(IpAddr::V4(EXTERNAL_IP)),
         lifetime,
-        nonce: fresh_nonce(),
-        igd: None,
+        details: MappingDetails {
+            lease_deadline: Some(tokio::time::Instant::now() + lifetime),
+            nonce: fresh_nonce(),
+            igd: None,
+        },
     })
 }
 
