@@ -13,14 +13,62 @@ use tokio::time::timeout;
 use super::identity;
 use crate::config::{Fallback, PublishAddress};
 use crate::network::{NetworkError, ServiceStream};
-use crate::startup::StartupError;
 use crate::startup::facade::{
     AllowList, Client, Network, NetworkSpec, PeerKey, RunningClient, RunningServer, SdkError,
     Server,
 };
+use crate::startup::{StartupError, YggStartFailure};
 use shaar_ygg::{YggConfig, YggError, YggTransport};
 
 const WAIT: Duration = Duration::from_secs(20);
+
+/// The facade source chain over Network, Forward and Startup transports
+/// must disclose no upstream transport error text: the chain renders only
+/// fixed redacted messages and the underlying sentinel never survives.
+#[test]
+fn transport_sdk_errors_render_fixed_text_and_disclose_no_upstream_sentinel() {
+    use std::error::Error;
+    use std::io;
+    const SENTINEL: &str = "sentinel-secret-c0ffee";
+    let errors = [
+        SdkError::Network(NetworkError::signaling(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            SENTINEL,
+        ))),
+        SdkError::Forward(crate::network::ForwardError::Io(io::ErrorKind::Other)),
+        SdkError::Startup(StartupError::from_ygg(YggError::Io(SENTINEL.to_string()))),
+    ];
+    for error in &errors {
+        let mut chain = vec![error.to_string()];
+        let mut current = error.source();
+        while let Some(source) = current {
+            chain.push(source.to_string());
+            current = source.source();
+        }
+        let mut rendered = chain.join(" | ");
+        // The Debug contract must be as redacted as Display.
+        rendered.push_str(" | ");
+        rendered.push_str(&format!("{error:?}"));
+        assert!(
+            !rendered.contains(SENTINEL),
+            "leaked upstream text: {rendered}"
+        );
+    }
+    assert_eq!(
+        errors[0].to_string(),
+        "network: signaling carrier initialization failed"
+    );
+    assert_eq!(errors[1].to_string(), "stream: forwarding I/O failed");
+    assert_eq!(
+        errors[2].to_string(),
+        "startup: Yggdrasil start failed: core I/O error (details withheld)"
+    );
+    for error in &errors {
+        // The facade error wraps one owned error, which has no source of its own.
+        let inner = error.source().expect("the facade wraps the owned error");
+        assert!(inner.source().is_none(), "unexpected source in {error:?}");
+    }
+}
 
 fn loopback() -> SocketAddr {
     "127.0.0.1:0".parse().unwrap()
@@ -291,7 +339,9 @@ async fn two_composed_servers_keep_keys_allowlists_and_lifetimes_independent() {
     assert!(
         matches!(
             duplicate_error,
-            Err(SdkError::Startup(StartupError::Ygg(YggError::KeyInUse)))
+            Err(SdkError::Startup(StartupError::Ygg(
+                YggStartFailure::KeyInUse
+            )))
         ),
         "expected a clean Ygg KeyInUse failure, got {duplicate_error:?}"
     );

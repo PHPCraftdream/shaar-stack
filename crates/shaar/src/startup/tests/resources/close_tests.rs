@@ -9,8 +9,8 @@ use shaar_ygg::{YggConfig, YggError, YggTransport};
 use crate::native_discovery::runtime::owner::LoopbackPeer;
 use crate::network::Limits;
 use crate::startup::SharedResourcesStart;
-use crate::startup::StartupError;
 use crate::startup::resources::{SharedResources, StageControls};
+use crate::startup::{StartupError, YggStartFailure};
 
 use super::{
     BUDGET, identity, parse_server_config, probe_claim_free, reserve_tcp_port, reserve_udp_port,
@@ -547,7 +547,7 @@ async fn cancelled_shutdown_owner_records_closed_and_wait_reports_closed() {
         .await
         .expect("wait resolves within the budget")
         .expect_err("stale Admitted status must not be reported after close");
-    assert_eq!(wait_error, StartupError::Ygg(YggError::Closed));
+    assert_eq!(wait_error, StartupError::Ygg(YggStartFailure::Closed));
 
     // The explicit shutdown joins and reports the clean terminal result.
     tokio::time::timeout(BUDGET, start.shutdown())

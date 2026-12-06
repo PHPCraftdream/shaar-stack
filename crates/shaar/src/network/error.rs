@@ -1,7 +1,125 @@
-use std::{error::Error, fmt};
+use std::{error::Error, fmt, io};
+
+/// Sha'ar-owned, backend-independent classification of a transport failure.
+/// It is mapped at the boundary from the underlying transport reports; no
+/// transport error value is ever retained or exposed. Unknown causes fall
+/// back to [`FailureKind::Other`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FailureKind {
+    /// The peer refused the connection.
+    Refused,
+    /// The operation exceeded its deadline.
+    TimedOut,
+    /// No usable route or address was available.
+    Unreachable,
+    /// The connection, the endpoint or the stream was closed.
+    Closed,
+    /// The request was rejected before any transport was established.
+    Rejected,
+    /// The local address or port is already in use.
+    AddressInUse,
+    /// A local operation was not permitted.
+    PermissionDenied,
+    /// An input or a negotiated protocol was invalid.
+    Protocol,
+    /// Any other failure; the underlying cause is withheld.
+    Other,
+}
+
+impl From<io::ErrorKind> for FailureKind {
+    fn from(kind: io::ErrorKind) -> Self {
+        match kind {
+            io::ErrorKind::ConnectionRefused => Self::Refused,
+            io::ErrorKind::TimedOut => Self::TimedOut,
+            io::ErrorKind::NotConnected
+            | io::ErrorKind::AddrNotAvailable
+            | io::ErrorKind::NetworkUnreachable => Self::Unreachable,
+            io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::UnexpectedEof => Self::Closed,
+            io::ErrorKind::AddrInUse => Self::AddressInUse,
+            io::ErrorKind::PermissionDenied => Self::PermissionDenied,
+            io::ErrorKind::InvalidInput
+            | io::ErrorKind::InvalidData
+            | io::ErrorKind::Unsupported => Self::Protocol,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// Classifies a QUIC-level connection close by the reported kind only.
+fn connection_kind(reason: &iroh::endpoint::ConnectionError) -> FailureKind {
+    use iroh::endpoint::ConnectionError;
+    match reason {
+        ConnectionError::TimedOut => FailureKind::TimedOut,
+        ConnectionError::LocallyClosed | ConnectionError::ApplicationClosed(_) => {
+            FailureKind::Closed
+        }
+        _ => FailureKind::Other,
+    }
+}
+
+/// Classifies a handshake-stage failure; unlisted shapes stay unclassified.
+fn connecting_kind(error: &iroh::endpoint::ConnectingError) -> FailureKind {
+    match error {
+        iroh::endpoint::ConnectingError::ConnectionError { source, .. } => connection_kind(source),
+        _ => FailureKind::Other,
+    }
+}
+
+/// Classifies a connect failure by the reported cause only; unlisted shapes
+/// (including unknown future transport reports) stay unclassified.
+fn connect_kind(error: &iroh::endpoint::ConnectError) -> FailureKind {
+    use iroh::endpoint::{ConnectError, ConnectWithOptsError};
+    match error {
+        ConnectError::Connection { source, .. } => connection_kind(source),
+        ConnectError::Connecting { source, .. } => connecting_kind(source),
+        ConnectError::Connect {
+            source: ConnectWithOptsError::NoAddress { .. },
+            ..
+        } => FailureKind::Unreachable,
+        ConnectError::Connect {
+            source: ConnectWithOptsError::LocallyRejected { .. },
+            ..
+        } => FailureKind::Rejected,
+        ConnectError::Connect {
+            source: ConnectWithOptsError::EndpointClosed { .. },
+            ..
+        } => FailureKind::Closed,
+        ConnectError::Connect {
+            source: ConnectWithOptsError::InvalidAlpn { .. },
+            ..
+        } => FailureKind::Protocol,
+        _ => FailureKind::Other,
+    }
+}
+
+impl FailureKind {
+    /// Classifies an iroh bind failure by walking its reported source chain:
+    /// only a standard I/O cause is interpreted by kind, everything else
+    /// stays [`FailureKind::Other`].
+    pub(crate) fn from_bind(error: &iroh::endpoint::BindError) -> Self {
+        let mut source = error.source();
+        while let Some(error) = source {
+            if let Some(io) = error.downcast_ref::<io::Error>() {
+                return Self::from(io.kind());
+            }
+            source = error.source();
+        }
+        Self::Other
+    }
+
+    /// The kind reported by a handshaking failure.
+    pub(crate) fn from_connecting(error: &iroh::endpoint::ConnectingError) -> Self {
+        connecting_kind(error)
+    }
+}
 
 /// Admission and transport failures; remote reason strings are never parsed as types.
-#[derive(Debug)]
+/// Foreign transport failures are carried only as the Sha'ar-owned [`FailureKind`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetworkError {
     InvalidLimits,
     AllowlistTooLarge,
@@ -12,12 +130,12 @@ pub enum NetworkError {
     AccessDenied,
     PeerMismatch,
     Protocol,
-    Bind(Box<iroh::endpoint::BindError>),
-    Connect(Box<iroh::endpoint::ConnectError>),
-    Handshake(Box<iroh::endpoint::ConnectingError>),
-    Signaling(std::io::Error),
-    SignalingOperation(std::io::Error),
-    NativePath(std::io::Error),
+    Bind { kind: FailureKind },
+    Connect { kind: FailureKind },
+    Handshake { kind: FailureKind },
+    Signaling { kind: FailureKind },
+    SignalingOperation { kind: FailureKind },
+    NativePath { kind: FailureKind },
 }
 
 impl NetworkError {
@@ -60,7 +178,9 @@ impl NetworkError {
         ) {
             return Self::Deadline;
         }
-        Self::Connect(Box::new(error))
+        Self::Connect {
+            kind: connect_kind(&error),
+        }
     }
 
     pub(super) fn from_handshake(error: iroh::endpoint::ConnectingError) -> Self {
@@ -73,7 +193,30 @@ impl NetworkError {
         ) {
             Self::Deadline
         } else {
-            Self::Handshake(Box::new(error))
+            Self::Handshake {
+                kind: connecting_kind(&error),
+            }
+        }
+    }
+
+    /// Maps a signaling-carrier failure; only the kind is retained.
+    pub(crate) fn signaling(error: io::Error) -> Self {
+        Self::Signaling {
+            kind: FailureKind::from(error.kind()),
+        }
+    }
+
+    /// Maps a signaling-operation failure; only the kind is retained.
+    pub(crate) fn signaling_operation(error: io::Error) -> Self {
+        Self::SignalingOperation {
+            kind: FailureKind::from(error.kind()),
+        }
+    }
+
+    /// Maps a native-path failure; only the kind is retained.
+    pub(crate) fn native_path(error: io::Error) -> Self {
+        Self::NativePath {
+            kind: FailureKind::from(error.kind()),
         }
     }
 }
@@ -90,12 +233,12 @@ impl fmt::Display for NetworkError {
             Self::AccessDenied => "peer is not allowed",
             Self::PeerMismatch => "authenticated peer does not match the pinned key",
             Self::Protocol => "unexpected application protocol",
-            Self::Bind(_) => "native endpoint bind failed",
-            Self::Connect(_) => "native peer connection failed",
-            Self::Handshake(_) => "peer handshake failed",
-            Self::Signaling(_) => "signaling carrier initialization failed",
-            Self::SignalingOperation(_) => "signaling operation failed",
-            Self::NativePath(_) => "native QUIC path establishment failed",
+            Self::Bind { .. } => "native endpoint bind failed",
+            Self::Connect { .. } => "native peer connection failed",
+            Self::Handshake { .. } => "peer handshake failed",
+            Self::Signaling { .. } => "signaling carrier initialization failed",
+            Self::SignalingOperation { .. } => "signaling operation failed",
+            Self::NativePath { .. } => "native QUIC path establishment failed",
         };
         f.write_str(message)
     }
@@ -110,21 +253,17 @@ impl NetworkError {
 
 impl Error for NetworkError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Bind(source) => Some(source.as_ref()),
-            Self::Connect(source) => Some(source.as_ref()),
-            Self::Handshake(source) => Some(source.as_ref()),
-            Self::Signaling(source)
-            | Self::SignalingOperation(source)
-            | Self::NativePath(source) => Some(source),
-            _ => None,
-        }
+        // Every variant renders fixed text only; no underlying transport
+        // error is retained, so there is never a source to expose.
+        None
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::NetworkError;
+    use std::error::Error as _;
+
+    use super::{FailureKind, NetworkError, connect_kind, connecting_kind, connection_kind};
 
     #[test]
     fn the_rejected_line_names_the_fixed_reason_of_each_kind() {
@@ -143,6 +282,218 @@ mod tests {
                 error.rejected_line(),
                 format!("shaar: rejected/failed session: {reason}")
             );
+        }
+    }
+
+    const SENTINEL: &str = "sentinel-secret-7f3a";
+
+    #[test]
+    fn the_io_kind_mapping_covers_the_reported_table_and_falls_back_to_other() {
+        use std::io::ErrorKind as K;
+        let cases = [
+            (K::ConnectionRefused, FailureKind::Refused),
+            (K::TimedOut, FailureKind::TimedOut),
+            (K::NotConnected, FailureKind::Unreachable),
+            (K::AddrNotAvailable, FailureKind::Unreachable),
+            (K::ConnectionReset, FailureKind::Closed),
+            (K::BrokenPipe, FailureKind::Closed),
+            (K::UnexpectedEof, FailureKind::Closed),
+            (K::AddrInUse, FailureKind::AddressInUse),
+            (K::PermissionDenied, FailureKind::PermissionDenied),
+            (K::InvalidInput, FailureKind::Protocol),
+            (K::InvalidData, FailureKind::Protocol),
+            (K::Unsupported, FailureKind::Protocol),
+            (K::WouldBlock, FailureKind::Other),
+            (K::Other, FailureKind::Other),
+            (K::StorageFull, FailureKind::Other),
+        ];
+        for (io_kind, expected) in cases {
+            assert_eq!(FailureKind::from(io_kind), expected, "io kind {io_kind:?}");
+        }
+    }
+
+    #[test]
+    fn every_variant_renders_fixed_text_without_any_source_or_upstream_details() {
+        let cases = [
+            (
+                NetworkError::Bind {
+                    kind: FailureKind::AddressInUse,
+                },
+                "native endpoint bind failed",
+            ),
+            (
+                NetworkError::Connect {
+                    kind: FailureKind::TimedOut,
+                },
+                "native peer connection failed",
+            ),
+            (
+                NetworkError::Handshake {
+                    kind: FailureKind::Closed,
+                },
+                "peer handshake failed",
+            ),
+            (
+                NetworkError::Signaling {
+                    kind: FailureKind::Other,
+                },
+                "signaling carrier initialization failed",
+            ),
+            (
+                NetworkError::SignalingOperation {
+                    kind: FailureKind::Protocol,
+                },
+                "signaling operation failed",
+            ),
+            (
+                NetworkError::NativePath {
+                    kind: FailureKind::Unreachable,
+                },
+                "native QUIC path establishment failed",
+            ),
+        ];
+        for (error, message) in cases {
+            assert_eq!(error.to_string(), message);
+            assert!(error.source().is_none());
+            let rendered = format!("{error:?}");
+            assert!(!rendered.contains(SENTINEL));
+        }
+    }
+
+    #[test]
+    fn a_sentinel_io_error_is_reduced_to_its_kind_only() {
+        let error = NetworkError::signaling(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            SENTINEL,
+        ));
+        assert_eq!(
+            error,
+            NetworkError::Signaling {
+                kind: FailureKind::Refused
+            }
+        );
+        assert_eq!(error.to_string(), "signaling carrier initialization failed");
+        assert!(error.source().is_none());
+        let rendered = format!("{error} {error:?}");
+        assert!(!rendered.contains(SENTINEL));
+    }
+
+    #[test]
+    fn a_sentinel_io_error_is_reduced_to_its_kind_by_signaling_operation() {
+        let error = NetworkError::signaling_operation(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            SENTINEL,
+        ));
+        assert_eq!(
+            error,
+            NetworkError::SignalingOperation {
+                kind: FailureKind::PermissionDenied
+            }
+        );
+        assert_eq!(error.to_string(), "signaling operation failed");
+        assert!(error.source().is_none());
+        let rendered = format!("{error} {error:?}");
+        assert!(!rendered.contains(SENTINEL));
+    }
+
+    #[test]
+    fn a_sentinel_io_error_is_reduced_to_its_kind_by_native_path() {
+        let error = NetworkError::native_path(std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            SENTINEL,
+        ));
+        assert_eq!(
+            error,
+            NetworkError::NativePath {
+                kind: FailureKind::Unreachable
+            }
+        );
+        assert_eq!(error.to_string(), "native QUIC path establishment failed");
+        assert!(error.source().is_none());
+        let rendered = format!("{error} {error:?}");
+        assert!(!rendered.contains(SENTINEL));
+    }
+
+    #[test]
+    fn the_connection_close_mapping_covers_representatives_and_falls_back_to_other() {
+        use iroh::endpoint::{ApplicationClose, ConnectionError, VarInt};
+        let closed = ConnectionError::ApplicationClosed(ApplicationClose {
+            error_code: VarInt::from_u32(7),
+            reason: SENTINEL.into(),
+        });
+        let cases = [
+            (ConnectionError::TimedOut, FailureKind::TimedOut),
+            (closed, FailureKind::Closed),
+            (ConnectionError::LocallyClosed, FailureKind::Closed),
+            (ConnectionError::Reset, FailureKind::Other),
+            (ConnectionError::CidsExhausted, FailureKind::Other),
+        ];
+        for (reason, expected) in &cases {
+            assert_eq!(connection_kind(reason), *expected, "reason {reason:?}");
+        }
+    }
+
+    #[test]
+    fn the_handshake_mapping_covers_a_representative_and_falls_back_to_other() {
+        use iroh::endpoint::{ConnectingError, ConnectionError};
+        let representative = ConnectingError::from(ConnectionError::TimedOut);
+        assert_eq!(connecting_kind(&representative), FailureKind::TimedOut);
+        assert_eq!(
+            FailureKind::from_connecting(&representative),
+            FailureKind::TimedOut
+        );
+        // An unlisted close reason stays unclassified, never guessed.
+        assert_eq!(
+            connecting_kind(&ConnectingError::from(ConnectionError::Reset)),
+            FailureKind::Other
+        );
+    }
+
+    #[test]
+    fn a_foreign_application_close_reason_never_reaches_the_handshake_error() {
+        use iroh::endpoint::{ApplicationClose, ConnectingError, ConnectionError, VarInt};
+        let reason = ConnectionError::ApplicationClosed(ApplicationClose {
+            error_code: VarInt::from_u32(9),
+            reason: SENTINEL.into(),
+        });
+        let error = NetworkError::from_handshake(ConnectingError::from(reason));
+        assert_eq!(
+            error,
+            NetworkError::Handshake {
+                kind: FailureKind::Closed
+            }
+        );
+        assert_eq!(error.to_string(), "peer handshake failed");
+        assert!(error.source().is_none());
+        let rendered = format!("{error} {error:?}");
+        assert!(!rendered.contains(SENTINEL), "close reason leaked");
+    }
+
+    #[test]
+    fn the_connect_mapping_covers_representatives_and_falls_back_to_other() {
+        use iroh::endpoint::{ConnectError, ConnectingError, ConnectionError};
+        // Only values that carry a cause can be built outside iroh; its unit
+        // shapes (no address, rejected, closed endpoint, bad ALPN) cannot.
+        let cases = [
+            (
+                ConnectError::from(ConnectionError::TimedOut),
+                FailureKind::TimedOut,
+            ),
+            (
+                ConnectError::from(ConnectionError::LocallyClosed),
+                FailureKind::Closed,
+            ),
+            (
+                ConnectError::from(ConnectingError::from(ConnectionError::TimedOut)),
+                FailureKind::TimedOut,
+            ),
+            (
+                ConnectError::from(ConnectionError::Reset),
+                FailureKind::Other,
+            ),
+        ];
+        for (error, expected) in &cases {
+            assert_eq!(connect_kind(error), *expected, "error {error:?}");
         }
     }
 }

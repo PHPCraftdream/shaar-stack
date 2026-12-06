@@ -21,7 +21,7 @@ pub(crate) use admission::hit::handover::{
     Direction as HitDirection, Handover, HitSink, RESUME_WINDOW, ResumeReport, keep_resume,
     may_resume, resume_window,
 };
-pub use error::NetworkError;
+pub use error::{FailureKind, NetworkError};
 pub use forwarding::{ForwardError, ForwardStats, ServeReport, ServiceStream, observe};
 pub use session::Session;
 pub use signaling::ports;

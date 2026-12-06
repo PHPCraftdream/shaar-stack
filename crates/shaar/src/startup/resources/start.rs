@@ -304,13 +304,13 @@ impl SharedResourcesStart {
                     });
                 }
                 Status::Failed(error) => return Err(error.clone()),
-                Status::Closed => return Err(StartupError::Ygg(YggError::Closed)),
+                Status::Closed => return Err(StartupError::from_ygg(YggError::Closed)),
                 Status::Pending => {}
             }
             status
                 .changed()
                 .await
-                .map_err(|_| StartupError::Ygg(YggError::Closed))?;
+                .map_err(|_| StartupError::from_ygg(YggError::Closed))?;
         }
     }
 
@@ -531,7 +531,12 @@ async fn run_startup(
     let transport = match admitted.take_transport() {
         Some(transport) => transport,
         None => {
-            return finish_fatal(shared, StartupError::Ygg(YggError::Closed), owner_requests).await;
+            return finish_fatal(
+                shared,
+                StartupError::from_ygg(YggError::Closed),
+                owner_requests,
+            )
+            .await;
         }
     };
     let answer_to = app_peers.iter().map(|key| *key.as_bytes());

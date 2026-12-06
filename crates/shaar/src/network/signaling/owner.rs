@@ -26,7 +26,7 @@ impl Owned {
             None => bind_signaling(identity, address, peers),
         }?;
         let (factory, pump) = SignalingTransport::attach(handle.clone(), incoming)
-            .map_err(NetworkError::Signaling)?;
+            .map_err(NetworkError::signaling)?;
         let (stop, stopped) = oneshot::channel();
         // One retained coordinator owns both child futures and observes both results.
         let task = tokio::spawn(run(carrier, pump, stopped));
@@ -42,13 +42,10 @@ impl Owned {
     pub(super) async fn ready(&self) -> Result<SocketAddr, NetworkError> {
         tokio::time::timeout(Duration::from_secs(10), self.handle.local_addr())
             .await
-            .map_err(|_| {
-                NetworkError::Signaling(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "signaling startup deadline",
-                ))
+            .map_err(|_| NetworkError::Signaling {
+                kind: crate::network::FailureKind::TimedOut,
             })?
-            .map_err(NetworkError::Signaling)
+            .map_err(NetworkError::signaling)
     }
 
     /// cancel-safe: NO — only successful completion proves joined destruction.
@@ -61,9 +58,9 @@ impl Owned {
             .as_mut()
             .expect("sole signaling owner retains its task")
             .await
-            .map_err(|error| NetworkError::SignalingOperation(io::Error::other(error)));
+            .map_err(|error| NetworkError::signaling_operation(io::Error::other(error)));
         drop(self.task.take());
-        result?.map_err(NetworkError::SignalingOperation)
+        result?.map_err(NetworkError::signaling_operation)
     }
 }
 

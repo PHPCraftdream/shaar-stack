@@ -4,7 +4,7 @@ pub(super) mod relay_fixture;
 mod release;
 
 use super::*;
-use crate::network::{ALPN, Session};
+use crate::network::{ALPN, FailureKind, Session};
 use futures::StreamExt;
 use iroh::{
     EndpointAddr, TransportAddr,
@@ -423,14 +423,44 @@ async fn startup_rejects_excess_input_and_failed_native_bind_joins_the_signaling
     tokio::time::timeout(Duration::from_secs(15), async {
         let identity = Identity::generate();
         let peer = public(&Identity::generate());
-        let error = SignaledEndpoint::bind(&identity, loopback(), "127.0.0.1:20052".parse().unwrap(), &[peer; 17], Limits::default()).await.unwrap_err();
-        assert!(matches!(error, NetworkError::Signaling(ref error) if error.kind() == std::io::ErrorKind::WouldBlock));
+        let error = SignaledEndpoint::bind(
+            &identity,
+            loopback(),
+            "127.0.0.1:20052".parse().unwrap(),
+            &[peer; 17],
+            Limits::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            NetworkError::Signaling {
+                kind: FailureKind::Rejected
+            }
+        ));
+        assert_eq!(error.to_string(), "signaling carrier initialization failed");
+
         let _not_started = TcpListener::bind("127.0.0.1:20052").await.unwrap();
         let busy = UdpSocket::bind(loopback()).await.unwrap();
-        let error = SignaledEndpoint::bind(&identity, busy.local_addr().unwrap(), "127.0.0.1:20051".parse().unwrap(), &[], Limits::default()).await.unwrap_err();
-        assert!(matches!(error, NetworkError::Bind(_)));
+        let error = SignaledEndpoint::bind(
+            &identity,
+            busy.local_addr().unwrap(),
+            "127.0.0.1:20051".parse().unwrap(),
+            &[],
+            Limits::default(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error,
+            NetworkError::Bind {
+                kind: FailureKind::AddressInUse
+            }
+        );
         let _joined_rebind = TcpListener::bind("127.0.0.1:20051").await.unwrap();
-    }).await.expect("failed startup joined signaling cleanup deadline");
+    })
+    .await
+    .expect("failed startup joined signaling cleanup deadline");
 }
 
 #[tokio::test(flavor = "current_thread")]
