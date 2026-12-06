@@ -164,6 +164,11 @@ impl Session {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_connection_observer(&self) -> Connection {
+        self.connection.clone()
+    }
+
     /// Observes connection closure, not protocol drain.
     /// cancel-safe: yes — dropping the observer does not close or consume the session.
     pub async fn closed(&self) -> NetworkError {

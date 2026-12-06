@@ -1,5 +1,4 @@
-//! The composed production server role: a retained, cancellation-safe phase
-//! machine.
+//! The composed production server role: a retained, cancellation-safe phase machine.
 //!
 //! One shared bounded admission pool covers native/signaling and Yggdrasil
 //! payload paths (the server contract: `start_shared(.., true)`). Sessions
@@ -54,7 +53,7 @@ use crate::startup::preflight::preflight_server;
 use crate::startup::preflight::resolve::resolve_network;
 use crate::startup::resources::{SharedResources, SharedResourcesStart};
 #[cfg(test)]
-use crate::startup::role::{RoleEvent, RoleEventLog, emit, emit_payload_acquired};
+use crate::startup::role::{RoleEvent, RoleEventLog, emit};
 use crate::startup::role::{RoleOptions, StreamHandler, server_close};
 
 #[cfg(test)]
@@ -103,8 +102,7 @@ pub(super) struct ServerParts {
     /// close (abort + join) and abort-only on degraded drop. Present only for
     /// relay-less compositions that retained a Yggdrasil bridge.
     pub(super) punch_task: Option<tokio::task::JoinHandle<()>>,
-    /// The sessions of birthday-trial hits (leaf BDAY-2c-2), read by the accept loop; the sender
-    /// side lives in the responder, which aborts with the role.
+    /// Birthday-trial hit sessions (leaf BDAY-2c-2); the responder holds the sender side.
     pub(super) hits: Option<tokio::sync::mpsc::Receiver<Session>>,
     /// Set once every sender is gone, which disables the hit arm of the accept loop.
     pub(super) hits_down: bool,
@@ -534,8 +532,6 @@ async fn drive_loop(
     }
     #[cfg(test)]
     super::emit_server_admission(parts);
-    #[cfg(test)]
-    emit_payload_acquired(parts.events.as_ref(), parts.payload.is_some());
     loop {
         // Reap finished sessions without blocking on the accept arms.
         while let Some(joined) = parts.sessions.try_join_next() {
@@ -681,7 +677,11 @@ async fn drive_loop(
                         handler,
                     );
                 }
-                None => parts.hits_down = true,
+                None => {
+                    #[cfg(test)]
+                    parts.note_hit_receiver_closed_for_tests().await;
+                    parts.hits_down = true;
+                }
             },
             driven = async {
                 pump.as_mut()

@@ -118,6 +118,10 @@ pub(crate) enum RoleEvent {
     },
     /// The client role switched its active route to native at this instant.
     NativeRouteActive(tokio::time::Instant),
+    BirthdayResolve,
+    BirthdayDirect,
+    BirthdayPunch,
+    BirthdayHitReceiverClosed,
     /// The leased path actually handed to a newly spawned TCP forward worker.
     ForwardStarted(PathKind),
 }
@@ -274,6 +278,11 @@ fn emit_payload_acquired(events: Option<&RoleEventLog>, acquired: bool) {
     emit(events, RoleEvent::YggPayloadAcquired(acquired));
 }
 
+#[cfg(test)]
+pub(crate) fn emit_hit_receiver_closed(events: Option<&RoleEventLog>) {
+    emit(events, RoleEvent::BirthdayHitReceiverClosed);
+}
+
 /// The boxed joined-close continuation of the retained client role.
 pub(super) type ClientCloseContinuation =
     dyn std::future::Future<Output = Result<(), StartupError>>;
@@ -374,6 +383,7 @@ fn emit_server_admission(parts: &server::ServerParts) {
             RoleEvent::NativeBound(endpoint.local_addr()),
         );
     }
+    emit_payload_acquired(parts.events.as_ref(), parts.payload.is_some());
 }
 
 /// The router mapping a value of [`ROUTER_MAPPING_ENV`] asks for; no value means the home router.
