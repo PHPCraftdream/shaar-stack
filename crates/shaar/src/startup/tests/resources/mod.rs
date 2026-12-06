@@ -294,7 +294,7 @@ async fn the_startup_settings_carry_the_in_memory_address_key() {
         SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 0),
         &[SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 9)],
         "127.0.0.1:0".parse().expect("signaling bind"),
-        &[],
+        &["tcp://127.0.0.1:9".to_owned()],
         None,
     ));
     let mut plan = plan_for(&text_config, &identity, &[]);
