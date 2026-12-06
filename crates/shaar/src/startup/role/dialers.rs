@@ -37,6 +37,9 @@ pub(crate) use super::client::route_link::{ErasedClientOwner, RouteLink};
 mod dial_order_tests;
 
 #[cfg(test)]
+#[path = "client/spray_tests/birthday_handover_tests.rs"]
+mod birthday_handover_tests;
+#[cfg(test)]
 #[path = "../tests/lease_tests.rs"]
 mod lease_tests;
 #[cfg(test)]
@@ -361,6 +364,10 @@ impl Dialer for NativeDialer {
         let started = std::time::Instant::now();
         // A failed cold lookup only means "no direct candidates": fall through
         // to key-directed relay negotiation instead of aborting the attempt.
+        #[cfg(test)]
+        if let Some(events) = &self.events {
+            events.record(super::RoleEvent::BirthdayResolve);
+        }
         let observation = match self.resolve_candidates(deadline).await {
             Ok(observation) => observation,
             Err(_) => {
@@ -379,6 +386,10 @@ impl Dialer for NativeDialer {
             .filter(|a| candidate_is_local(**a))
             .count();
         let direct_started = std::time::Instant::now();
+        #[cfg(test)]
+        if let Some(events) = &self.events {
+            events.record(super::RoleEvent::BirthdayDirect);
+        }
         // Test-only: the closure records each candidate connect start in the event log.
         #[cfg(test)]
         let events = self.events.clone();
@@ -422,6 +433,10 @@ impl Dialer for NativeDialer {
         // remaining attempt deadline; every failure falls through to the
         // unchanged typed end of the attempt, so the fallback budget is intact.
         if let Some(channel) = self.punch.as_mut() {
+            #[cfg(test)]
+            if let Some(events) = &self.events {
+                events.record(super::RoleEvent::BirthdayPunch);
+            }
             self.punch_epoch = self.punch_epoch.wrapping_add(1);
             let reflexive = self.resources.punch_address();
             let candidates = punch::local_candidates(self.endpoint.local_addr(), reflexive);

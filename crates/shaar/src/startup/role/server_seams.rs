@@ -4,6 +4,14 @@
 
 use super::*;
 
+#[cfg(test)]
+impl ServerParts {
+    pub(super) async fn note_hit_receiver_closed_for_tests(&mut self) {
+        crate::startup::role::emit_hit_receiver_closed(self.events.as_ref());
+        tokio::task::yield_now().await;
+    }
+}
+
 impl ServerRole {
     /// Builds the real seamed start with shared admission and optional gates.
     /// Attaches the test observer, leaves the role in `Starting`, and returns
@@ -60,6 +68,36 @@ impl ServerRole {
         role.events = Some(events);
         role.phase = ServerPhase::Starting(start);
         Ok(role)
+    }
+
+    /// Installs a controlled hit receiver on a live role and suppresses its responder.
+    #[cfg(test)]
+    pub(crate) fn install_hit_receiver_for_tests(
+        &mut self,
+        receiver: tokio::sync::mpsc::Receiver<crate::network::Session>,
+    ) -> Result<(), ()> {
+        match &mut self.phase {
+            ServerPhase::Admitted(parts) | ServerPhase::Live(parts) => {
+                parts.hits = Some(receiver);
+                parts.hits_down = false;
+                parts.punch_task = Some(tokio::spawn(std::future::pending::<()>()));
+                Ok(())
+            }
+            _ => Err(()),
+        }
+    }
+
+    /// Drops the hit receiver on a live role, exercising the disabled-arm path.
+    #[cfg(test)]
+    pub(crate) fn remove_hit_receiver_for_tests(&mut self) -> Result<(), ()> {
+        match &mut self.phase {
+            ServerPhase::Admitted(parts) | ServerPhase::Live(parts) => {
+                parts.hits = None;
+                parts.punch_task = Some(tokio::spawn(std::future::pending::<()>()));
+                Ok(())
+            }
+            _ => Err(()),
+        }
     }
 
     /// Test-only constructor attaching the event observer; otherwise identical
