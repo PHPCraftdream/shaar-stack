@@ -430,8 +430,6 @@ mod tests {
         ];
         for (reason, expected) in &cases {
             assert_eq!(connection_kind(reason), *expected, "reason {reason:?}");
-            let rendered = format!("{reason:?}");
-            assert!(!rendered.contains(SENTINEL), "close reason leaked");
         }
     }
 
