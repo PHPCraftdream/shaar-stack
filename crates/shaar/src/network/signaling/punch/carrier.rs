@@ -16,10 +16,8 @@ use tokio::{
     time::{Instant, timeout},
 };
 
-use super::{
-    PunchLink, PunchMessage, SendError, client_attempt, encode, local_candidates, scan_ring,
-    scan_then_connect,
-};
+use super::scan::{ScanEpoch, scan_then_connect};
+use super::{PunchLink, PunchMessage, SendError, client_attempt, encode, local_candidates};
 use crate::network::{NetworkError, Session, SignaledEndpoint, signaling::peer_id};
 
 /// Queued inbound messages per allowlisted peer; a full queue drops the message because the
@@ -157,6 +155,8 @@ pub(crate) fn route(
 /// keeps the rest; a punched session is a direct Native one, any failure falls through to the
 /// unchanged negotiation.
 /// cancel-safe: NO — admitted circuit and handshake work may finish after waiter cancellation.
+// The scan epoch is per identity and joins the seven values the attempt already needed.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn connect_via_punched(
     endpoint: &Arc<SignaledEndpoint>,
     link: Option<&mut CarrierPunch>,
@@ -165,6 +165,7 @@ pub(crate) async fn connect_via_punched(
     epoch: u32,
     reflexive: Option<IpAddr>,
     deadline: Instant,
+    scan_epoch: ScanEpoch,
 ) -> Result<Session, NetworkError> {
     let Some(link) = link else {
         return endpoint.connect_via(peer, relay).await;
@@ -178,11 +179,12 @@ pub(crate) async fn connect_via_punched(
         link,
         move |address| {
             let endpoint = Arc::clone(&dialer);
+            let scan_epoch = scan_epoch.clone();
             async move {
                 scan_then_connect(
                     address,
                     peer.as_bytes(),
-                    scan_ring(epoch),
+                    scan_epoch.ring(epoch),
                     |probe_addresses| {
                         let probes = endpoint.probe_handle();
                         async move { probes.probe_any(peer, probe_addresses).await }

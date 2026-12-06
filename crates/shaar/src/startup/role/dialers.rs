@@ -24,7 +24,8 @@ use crate::network::observe::{
     ResolveObservation, RoutePath, client_direct, client_lookup, client_native_lost, client_route,
     duration_ms, elapsed_ms, emit, native_resume_line,
 };
-use crate::network::signaling::{RelayOperations, punch};
+use crate::network::signaling::punch::ScanEpoch;
+use crate::network::signaling::{RelayOperations, punch, spray};
 use crate::network::{Session, SignaledEndpoint, YggEndpoint};
 use crate::path::{DialError, Dialer};
 use crate::startup::resources::SharedResources;
@@ -84,13 +85,11 @@ fn resolve_budget(now: Instant, deadline: Instant, punch_present: bool) -> Insta
     deadline.min(now + ceiling)
 }
 
-/// Direct-then-relay native dialer over the transferred signaling endpoint.
-/// The relay phase exists only when a relay is configured (L0).
-/// The client role keeps the endpoint behind an [`Arc`] because dialing only
-/// uses `&self` methods; the role never accepts native sessions, so no
-/// exclusive access is required and no interior mutability is introduced.
-/// The punch phase exists only when the channel is present, which the role
-/// creates only for the relay-less composition.
+/// Direct-then-relay native dialer over the transferred signaling endpoint. The relay phase exists
+/// only when a relay is configured (L0); punch scan epochs are owned by this NativeDialer instance.
+/// The Client role keeps the endpoint behind an [`Arc`] because dialing uses `&self` methods, and
+/// never accepts native sessions. The punch phase exists only when the channel is present, which
+/// the role creates only for the relay-less composition.
 pub(crate) struct NativeDialer {
     endpoint: Arc<SignaledEndpoint>,
     peer: PublicKey,
@@ -115,6 +114,7 @@ pub(crate) struct NativeDialer {
     carrier_punch: Option<punch::CarrierPunch>,
     /// Wrapping epoch distinguishing successive punch attempts.
     punch_epoch: u32,
+    scan_epoch: ScanEpoch,
     /// The birthday trial offered after the honest punch rounds failed (leaf BDAY-1b).
     spray: super::client::spray::SprayDial<super::client::spray::Real>,
     lease: Option<RelayLease>,
@@ -127,7 +127,7 @@ pub(crate) struct NativeDialer {
 }
 
 impl NativeDialer {
-    // The test build adds the event log; the production signature stays at seven.
+    // The test build adds the event log; the production signature stays at eight.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         endpoint: Arc<SignaledEndpoint>,
@@ -137,10 +137,12 @@ impl NativeDialer {
         relay: Option<(RelayAddr, RelayOperations)>,
         note: tokio::sync::watch::Sender<Option<ResolveObservation>>,
         punch: Option<punch::PunchChannel>,
+        nodes: spray::KnownNodes,
         #[cfg(test)] events: Option<super::RoleEventLog>,
     ) -> Self {
         let hint_count = candidates.len();
         let spray = super::client::spray::SprayDial::new(super::client::spray::Real {
+            nodes,
             resources: resources.clone(),
             sink: None,
         });
@@ -157,6 +159,7 @@ impl NativeDialer {
             punch,
             carrier_punch: None,
             punch_epoch: 0,
+            scan_epoch: punch::ScanEpoch::new(),
             spray,
             lease: None,
             note,
@@ -454,15 +457,17 @@ impl Dialer for NativeDialer {
             let candidates = punch::local_candidates(self.endpoint.local_addr(), reflexive);
             let endpoint = Arc::clone(&self.endpoint);
             let epoch = self.punch_epoch;
+            let scanner = self.scan_epoch.clone();
             let (punched, reason) = punch::client_attempt_reasoned(
                 channel,
                 move |address| {
                     let endpoint = Arc::clone(&endpoint);
+                    let scanner = scanner.clone();
                     async move {
                         punch::scan_then_connect(
                             address,
                             peer.as_bytes(),
-                            punch::scan_ring(epoch),
+                            scanner.ring(epoch),
                             |probe_addresses| {
                                 let probes = endpoint.probe_handle();
                                 async move { probes.probe_any(peer, probe_addresses).await }
@@ -519,6 +524,7 @@ impl Dialer for NativeDialer {
             self.punch_epoch,
             self.resources.punch_address(),
             deadline,
+            self.scan_epoch.clone(),
         );
         match timeout_at(deadline, dial).await {
             Ok(Ok(session)) => {

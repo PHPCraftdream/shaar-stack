@@ -1,0 +1,358 @@
+//! The composed shape end to end: two independent Servers over one loopback Ygg
+//! transit, with keys, allowlists and lifetimes kept fully separate.
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, UdpSocket};
+use tokio::time::timeout;
+
+use super::identity;
+use crate::config::{Fallback, PublishAddress};
+use crate::network::{NetworkError, ServiceStream};
+use crate::startup::StartupError;
+use crate::startup::facade::{
+    AllowList, Client, Network, NetworkSpec, PeerKey, RunningClient, RunningServer, SdkError,
+    Server,
+};
+use shaar_ygg::{YggConfig, YggError, YggTransport};
+
+const WAIT: Duration = Duration::from_secs(20);
+
+fn loopback() -> SocketAddr {
+    "127.0.0.1:0".parse().unwrap()
+}
+
+fn key(seed: u8) -> PeerKey {
+    PeerKey::of(&identity(seed))
+}
+
+async fn client_of(seed: u8, server: &RunningServer) -> Result<RunningClient, SdkError> {
+    let address = server
+        .local_addr()
+        .expect("a started Server has an address");
+    let address = if address.ip().is_unspecified() {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), address.port())
+    } else {
+        address
+    };
+    Client::builder(identity(seed), server.address())
+        .server_address(address)
+        .build()
+        .expect("client builds")
+        .start()
+        .await
+}
+
+/// One request/response on a fresh stream: write and finish while reading to the end,
+/// so a reply larger than the flow-control window cannot deadlock the exchange.
+async fn exchange(client: &RunningClient, request: &[u8]) -> Vec<u8> {
+    let stream = timeout(WAIT, client.connect())
+        .await
+        .expect("stream opens in time")
+        .expect("stream opens");
+    let (mut read, mut write) = tokio::io::split(stream);
+    let writing = async {
+        write.write_all(request).await.unwrap();
+        write.shutdown().await.unwrap();
+    };
+    let reading = async {
+        let mut reply = Vec::new();
+        read.read_to_end(&mut reply).await.unwrap();
+        reply
+    };
+    let ((), reply) = timeout(WAIT, async { tokio::join!(writing, reading) })
+        .await
+        .expect("exchange in time");
+    reply
+}
+
+// Reserved seeds for this acceptance case; none is used elsewhere in this file.
+// Seed discipline: every byte here is globally unique across the whole unit
+// test binary (process-wide Ygg key claims are excluded by seed). Unique
+// cohorts in this file: 0xF8/0xFB-0xFE, 0x9A-0x9E, 0xEE, 0xEF, 0xF0, 0xB7, 0xB8.
+const COMPOSED_SERVER_A: u8 = 0xF8;
+const COMPOSED_CLIENT_A: u8 = 0xFB;
+const COMPOSED_SERVER_B: u8 = 0xFC;
+const COMPOSED_CLIENT_B: u8 = 0xFD;
+const COMPOSED_TRANSIT: u8 = 0xFE;
+// Distinct seeds for the opposite shutdown-order regression case.
+const REVERSE_SERVER_A: u8 = 0x9A;
+const REVERSE_CLIENT_A: u8 = 0x9B;
+const REVERSE_SERVER_B: u8 = 0x9C;
+const REVERSE_CLIENT_B: u8 = 0x9D;
+const REVERSE_TRANSIT: u8 = 0x9E;
+
+async fn local_transit_listener(seed: u8) -> (YggTransport, u16) {
+    for _ in 0..50 {
+        let reservation = TcpListener::bind(loopback()).await.unwrap();
+        let port = reservation.local_addr().unwrap().port();
+        drop(reservation);
+        let config = YggConfig {
+            seed: [seed; 32],
+            listen: vec![format!("tcp://127.0.0.1:{port}")],
+            peers: Vec::new(),
+            allowed_public_keys: Vec::new(),
+            group_password: None,
+        };
+        match YggTransport::start(config).await {
+            Ok(transit) => return (transit, port),
+            Err(YggError::Start { .. }) => {}
+            Err(error) => panic!("loopback Ygg listener failed: {error}"),
+        }
+    }
+    panic!("could not bind the loopback Ygg listener");
+}
+
+fn composed_server(
+    server_seed: u8,
+    client_seed: u8,
+    reply: &'static [u8],
+    calls: Arc<AtomicUsize>,
+    bootstrap: SocketAddrV4,
+    transit_port: u16,
+) -> Server {
+    Server::builder(identity(server_seed))
+        .allow(AllowList::new([key(client_seed)]).unwrap())
+        .handler(move |_peer, mut stream: ServiceStream| {
+            let calls = Arc::clone(&calls);
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let mut request = Vec::new();
+                if !matches!(
+                    timeout(WAIT, stream.read_to_end(&mut request)).await,
+                    Ok(Ok(_))
+                ) {
+                    return;
+                }
+                if !matches!(timeout(WAIT, stream.write_all(reply)).await, Ok(Ok(()))) {
+                    return;
+                }
+                let _ = timeout(WAIT, stream.shutdown()).await;
+            }
+        })
+        .network(Network::Custom(NetworkSpec {
+            bootstrap: vec![bootstrap.to_string()],
+            ygg_peers: vec![format!("tcp://127.0.0.1:{transit_port}")],
+            relay: None,
+        }))
+        .fallback(Fallback::Signal)
+        .publish_address(PublishAddress::Off)
+        .build()
+        .unwrap()
+}
+
+async fn crossed_client_is_refused(
+    client_seed: u8,
+    server: &RunningServer,
+    handler_calls: &AtomicUsize,
+    expected_calls: usize,
+) {
+    let client = match timeout(WAIT, client_of(client_seed, server))
+        .await
+        .expect("crossed client start resolves")
+    {
+        Err(SdkError::Network(error)) => {
+            assert!(matches!(error, NetworkError::AccessDenied), "{error}");
+            assert_eq!(handler_calls.load(Ordering::SeqCst), expected_calls);
+            return;
+        }
+        Err(error) => panic!("crossed client failed for an unexpected reason: {error}"),
+        Ok(client) => client,
+    };
+
+    match timeout(WAIT, client.connect())
+        .await
+        .expect("crossed stream attempt resolves")
+    {
+        Err(SdkError::Network(NetworkError::AccessDenied))
+        | Err(SdkError::Forward(crate::network::ForwardError::AccessDenied)) => {}
+        Err(error) => panic!("crossed stream failed for an unexpected reason: {error}"),
+        Ok(mut stream) => {
+            let exchange = async {
+                stream.write_all(b"crossed").await?;
+                stream.shutdown().await?;
+                let mut reply = Vec::new();
+                stream.read_to_end(&mut reply).await?;
+                Ok::<_, std::io::Error>(reply)
+            };
+            let result = timeout(WAIT, exchange)
+                .await
+                .expect("crossed stream I/O completes");
+            assert!(result.is_err(), "a crossed stream must be refused");
+        }
+    }
+    assert_eq!(handler_calls.load(Ordering::SeqCst), expected_calls);
+    client.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn two_composed_servers_keep_keys_allowlists_and_lifetimes_independent() {
+    let bootstrap = UdpSocket::bind(loopback()).await.unwrap();
+    let SocketAddr::V4(bootstrap_address) = bootstrap.local_addr().unwrap() else {
+        unreachable!("the bootstrap fixture is IPv4 loopback");
+    };
+    let (transit, transit_port) = local_transit_listener(COMPOSED_TRANSIT).await;
+
+    let calls_a = Arc::new(AtomicUsize::new(0));
+    let calls_b = Arc::new(AtomicUsize::new(0));
+    let server_a = timeout(
+        WAIT,
+        composed_server(
+            COMPOSED_SERVER_A,
+            COMPOSED_CLIENT_A,
+            b"reply from composed A",
+            Arc::clone(&calls_a),
+            bootstrap_address,
+            transit_port,
+        )
+        .start(),
+    )
+    .await
+    .expect("composed Server A starts in time")
+    .unwrap();
+    let client_a = client_of(COMPOSED_CLIENT_A, &server_a).await.unwrap();
+    assert_eq!(
+        exchange(&client_a, b"request A").await,
+        b"reply from composed A"
+    );
+    assert_eq!(calls_a.load(Ordering::SeqCst), 1);
+
+    let server_b = timeout(
+        WAIT,
+        composed_server(
+            COMPOSED_SERVER_B,
+            COMPOSED_CLIENT_B,
+            b"reply from composed B",
+            Arc::clone(&calls_b),
+            bootstrap_address,
+            transit_port,
+        )
+        .start(),
+    )
+    .await
+    .expect("composed Server B starts in time")
+    .unwrap();
+    let client_b = client_of(COMPOSED_CLIENT_B, &server_b).await.unwrap();
+    assert_eq!(
+        exchange(&client_b, b"request B").await,
+        b"reply from composed B"
+    );
+    assert_eq!(calls_b.load(Ordering::SeqCst), 1);
+
+    crossed_client_is_refused(COMPOSED_CLIENT_B, &server_a, &calls_a, 1).await;
+    crossed_client_is_refused(COMPOSED_CLIENT_A, &server_b, &calls_b, 1).await;
+    assert_eq!(calls_a.load(Ordering::SeqCst), 1);
+    assert_eq!(calls_b.load(Ordering::SeqCst), 1);
+
+    client_a.shutdown().await.unwrap();
+    server_a.shutdown().await.unwrap();
+    assert_eq!(
+        exchange(&client_b, b"B after A closes").await,
+        b"reply from composed B"
+    );
+    assert_eq!(calls_b.load(Ordering::SeqCst), 2);
+
+    let duplicate_error = timeout(
+        WAIT,
+        composed_server(
+            COMPOSED_SERVER_B,
+            COMPOSED_CLIENT_B,
+            b"duplicate must not serve",
+            Arc::clone(&calls_b),
+            bootstrap_address,
+            transit_port,
+        )
+        .start(),
+    )
+    .await
+    .expect("same-key start failure resolves");
+    assert!(
+        matches!(
+            duplicate_error,
+            Err(SdkError::Startup(StartupError::Ygg(YggError::KeyInUse)))
+        ),
+        "expected a clean Ygg KeyInUse failure, got {duplicate_error:?}"
+    );
+    assert_eq!(
+        exchange(&client_b, b"B after duplicate start").await,
+        b"reply from composed B"
+    );
+    assert_eq!(calls_b.load(Ordering::SeqCst), 3);
+
+    client_b.shutdown().await.unwrap();
+    server_b.shutdown().await.unwrap();
+    transit.close().await.unwrap();
+    drop(bootstrap);
+}
+
+#[tokio::test]
+async fn two_composed_servers_keep_the_second_alive_when_the_first_shuts_down() {
+    let bootstrap = UdpSocket::bind(loopback()).await.unwrap();
+    let SocketAddr::V4(bootstrap_address) = bootstrap.local_addr().unwrap() else {
+        unreachable!("the bootstrap fixture is IPv4 loopback");
+    };
+    let (transit, transit_port) = local_transit_listener(REVERSE_TRANSIT).await;
+
+    let calls_b = Arc::new(AtomicUsize::new(0));
+    let server_b = timeout(
+        WAIT,
+        composed_server(
+            REVERSE_SERVER_B,
+            REVERSE_CLIENT_B,
+            b"reverse-order reply from B",
+            Arc::clone(&calls_b),
+            bootstrap_address,
+            transit_port,
+        )
+        .start(),
+    )
+    .await
+    .expect("composed Server B starts in time")
+    .unwrap();
+    let client_b = client_of(REVERSE_CLIENT_B, &server_b).await.unwrap();
+    assert_eq!(
+        exchange(&client_b, b"B before A starts").await,
+        b"reverse-order reply from B"
+    );
+    assert_eq!(calls_b.load(Ordering::SeqCst), 1);
+
+    let calls_a = Arc::new(AtomicUsize::new(0));
+    let server_a = timeout(
+        WAIT,
+        composed_server(
+            REVERSE_SERVER_A,
+            REVERSE_CLIENT_A,
+            b"reverse-order reply from A",
+            Arc::clone(&calls_a),
+            bootstrap_address,
+            transit_port,
+        )
+        .start(),
+    )
+    .await
+    .expect("composed Server A starts in time")
+    .unwrap();
+    let client_a = client_of(REVERSE_CLIENT_A, &server_a).await.unwrap();
+    assert_eq!(
+        exchange(&client_a, b"A before B shutdown").await,
+        b"reverse-order reply from A"
+    );
+    assert_eq!(calls_a.load(Ordering::SeqCst), 1);
+
+    client_b.shutdown().await.unwrap();
+    server_b.shutdown().await.unwrap();
+    assert_eq!(
+        exchange(&client_a, b"A after B shutdown").await,
+        b"reverse-order reply from A"
+    );
+    assert_eq!(calls_a.load(Ordering::SeqCst), 2);
+
+    client_a.shutdown().await.unwrap();
+    server_a.shutdown().await.unwrap();
+    transit.close().await.unwrap();
+    drop(bootstrap);
+}

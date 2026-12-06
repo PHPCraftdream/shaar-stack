@@ -37,6 +37,9 @@ use shaar_p2p::RelayAddr;
 use shaar_ygg::YggPump;
 use tokio::task::JoinSet;
 
+use super::server_close::{
+    RELAY_RESERVE_ATTEMPTS, ReserveOperation, ServerCloseContinuation, reserve_pause,
+};
 use crate::config::ServerConfig;
 use crate::identity::Identity;
 use crate::network::observe;
@@ -58,30 +61,13 @@ use crate::startup::role::{RoleOptions, StreamHandler, server_close};
 #[path = "server_seams.rs"]
 mod test_seams;
 
-/// Bounded reservation attempts: the carrier caps one record at three
-/// attempts (`attempts >= 3` answers `capacity()`); slack covers cancellations.
-const RELAY_RESERVE_ATTEMPTS: usize = 6;
-/// Bounded retry pause; backend teardown and jitter may outlast it, so a
-/// retry can still report capacity without starting a reservation. The role
-/// cannot inspect backend deadlines; cancelled waiters resume the stored op.
-fn reserve_pause(attempts: usize) -> std::time::Duration {
-    std::time::Duration::from_secs(1u64 << (attempts.saturating_sub(1).min(3)))
-}
-
-/// Boxed joined-close continuation; cancellation drops only the poll.
-type ServerCloseContinuation = dyn std::future::Future<Output = Result<(), StartupError>>;
-
-/// One stored in-flight reservation operation. The carrier receives the
-/// reserve command at this future's first poll; cancelling the start waiter
-/// parks it (receiver alive) in `ServerParts` instead of dropping it, so a
-/// resumed waiter polls the SAME operation.
-type ReserveOperation =
-    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), crate::network::NetworkError>>>>;
-
 /// Everything the live role owns, kept together so cancellation strands nothing.
 pub(super) struct ServerParts {
     pub(super) start: SharedResourcesStart,
     pub(super) resources: SharedResources,
+    /// This Server identity's bootstrap hosts, carried to its spray responder independently of the
+    /// process-global Mainline/NAT vote observation.
+    pub(super) nodes: crate::network::signaling::spray::KnownNodes,
     /// Owned native endpoint; `accept` needs `&mut`, so exclusive.
     pub(super) endpoint: Option<SignaledEndpoint>,
     /// Owned Yggdrasil payload pair (endpoint, pump).
@@ -130,15 +116,17 @@ pub(super) struct ServerParts {
 }
 
 impl ServerParts {
-    fn new(
+    pub(super) fn new(
         start: SharedResourcesStart,
         resources: SharedResources,
         relay_addr: Option<RelayAddr>,
+        nodes: crate::network::signaling::spray::KnownNodes,
         #[cfg(test)] events: Option<RoleEventLog>,
     ) -> Self {
         Self {
             start,
             resources,
+            nodes,
             endpoint: None,
             payload: None,
             relay_ops: None,
@@ -295,10 +283,23 @@ impl ServerRole {
                     let payload = resources.take_ygg_payload();
                     // Live-role transfer: `None` fails truthfully.
                     let transferred = resources.take_native_live();
+                    let nodes = self
+                        .config
+                        .network()
+                        .and_then(|network| network.mainline())
+                        .map_or_else(
+                            || crate::network::signaling::spray::remember_nodes(&[]),
+                            |mainline| {
+                                crate::network::signaling::spray::remember_nodes(
+                                    mainline.bootstrap(),
+                                )
+                            },
+                        );
                     let mut parts = ServerParts::new(
                         start,
                         resources,
                         relay_addr,
+                        nodes,
                         #[cfg(test)]
                         self.events.clone(),
                     );

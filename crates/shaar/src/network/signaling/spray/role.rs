@@ -1,6 +1,6 @@
-//! Which side of the trial a device plays, told from what its own DHT walks measured (leaf
-//! BDAY-1b). Nothing is asked of the owner or of an outside source: the votes are the ones every
-//! installation collects, and an unclear picture means no trial.
+//! Which side of the trial a device plays, told from the process-wide Mainline/NAT observation.
+//! Each queried Mainline operation remains independent; this shared signal describes the host's egress.
+//! This is neither key ownership nor admission.
 
 use super::Role;
 use crate::network::observe::{MIN_VOTES, VOTES};
@@ -20,9 +20,8 @@ pub(crate) fn classify(voted: u32, ports: u32) -> Option<Role> {
     (u64::from(ports) * 2 >= u64::from(voted)).then_some(Role::Hard)
 }
 
-/// The role of this device now, from the latest finished query that collected enough votes;
-/// `None` before one has finished, or when the process does not feed the record (the embedding
-/// application keeps its own tracing subscriber).
+/// The role of this device now, from the process-global Mainline/NAT observation; `None` before a
+/// qualifying query has finished. This reports host egress characteristics, not key ownership.
 pub(crate) fn local_role() -> Option<Role> {
     VOTES
         .latest()
