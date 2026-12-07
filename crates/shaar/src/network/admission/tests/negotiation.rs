@@ -4,7 +4,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use iroh_base::PublicKey;
@@ -499,12 +499,26 @@ async fn native_loss_is_observed_while_the_same_signaling_connection_stays_alive
         assert!(control.connection.paths().iter().any(|path| path.is_ip()), "Native positive requires an open IP path");
         let allowed = gate.counts();
         assert!(allowed[0] > 0 && allowed[1] > 0);
+        // Worst lateness of a 50 ms timer since the block: a stall of this runtime longer than the
+        // path idle time kills the signaling path too, and the failure line tells it apart.
+        let timer_lag = Arc::new(AtomicU64::new(0));
+        let meter: JoinHandle<()> = tokio::spawn({
+            let timer_lag = Arc::clone(&timer_lag);
+            async move {
+                loop {
+                    let started = Instant::now();
+                    sleep(Duration::from_millis(50)).await;
+                    let late = started.elapsed().saturating_sub(Duration::from_millis(50));
+                    timer_lag.fetch_max(u64::try_from(late.as_millis()).unwrap_or(u64::MAX), Ordering::Relaxed);
+                }
+            }
+        });
         let blocked_at = Instant::now();
         gate.set_blocked(true);
         let loss = timeout(Duration::from_secs(9), control.native_lost()).await;
         if loss.is_err() {
-            eprintln!("P10 control loss timeout elapsed={:?} endpoint_ip_gate=true close={:?} custom_pings_before={before} after={} paths={:?} counts={:?}",
-                blocked_at.elapsed(), control.connection.close_reason(), custom_pings(&control), describe(), gate.counts());
+            eprintln!("P10 control loss timeout elapsed={:?} endpoint_ip_gate=true close={:?} custom_pings_before={before} after={} paths={:?} counts={:?} timer_lag_ms={}",
+                blocked_at.elapsed(), control.connection.close_reason(), custom_pings(&control), describe(), gate.counts(), timer_lag.load(Ordering::Relaxed));
         }
         loss.expect("actual native-path loss is observable without connection closure");
         assert!(blocked_at.elapsed() <= Duration::from_secs(9));
@@ -513,21 +527,38 @@ async fn native_loss_is_observed_while_the_same_signaling_connection_stays_alive
         assert!(control.connection.paths().iter().all(|path| !path.is_ip()));
         // Loss is observed 2-4 s after the block while the signaling keepalive fires every
         // NATIVE_PATH_KEEPALIVE, so allow the next PING instead of sampling at the loss instant.
+        let mut timeline: Vec<String> = Vec::new();
+        let mut last = (usize::MAX, usize::MAX, u64::MAX, false);
         let fresh = timeout(super::NATIVE_PATH_KEEPALIVE * 3, async {
             while custom_pings(&control) <= before {
+                let now = (
+                    control.connection.paths().iter().count(),
+                    accepted.connection.paths().iter().count(),
+                    custom_pings(&control),
+                    accepted.connection.close_reason().is_some(),
+                );
+                if now != last && timeline.len() < 32 {
+                    timeline.push(format!(
+                        "{}ms paths={}/{} pings={} accepted_closed={}",
+                        blocked_at.elapsed().as_millis(), now.0, now.1, now.2, now.3
+                    ));
+                    last = now;
+                }
                 sleep(Duration::from_millis(25)).await;
             }
         })
         .await;
         assert!(
             fresh.is_ok(),
-            "no fresh signaling control while Native was blocked: before={before} after={} elapsed={:?} paths={:?} close={:?}/{:?}",
+            "no fresh signaling control while Native was blocked: before={before} after={} elapsed={:?} paths={:?} close={:?}/{:?} timer_lag_ms={} timeline={timeline:?}",
             custom_pings(&control),
             blocked_at.elapsed(),
             describe(),
             control.connection.close_reason(),
-            accepted.connection.close_reason()
+            accepted.connection.close_reason(),
+            timer_lag.load(Ordering::Relaxed)
         );
+        meter.abort();
         // Re-entry after loss must immediately observe the current state.
         timeout(Duration::from_secs(1), control.native_lost())
             .await
