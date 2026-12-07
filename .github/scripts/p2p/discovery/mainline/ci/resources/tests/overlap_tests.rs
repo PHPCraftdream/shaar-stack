@@ -241,17 +241,17 @@ fn walk_receipt_and_detail_order_at_bound() {
     let lines = capture(|| {
         let mut walk = WalkLog::new(8, 9, 10);
         for sent in 0..1 {
-            walk.sent(sent, 1000 + u64::from(sent), 2000 + u64::from(sent));
+            walk.sent(sent, 1000 + u64::from(sent), 2000 + u64::from(sent), 0);
         }
         walk.reply(0, Outcome::Answered, Class::NoValue, 3000);
         for sent in 1..96 {
-            walk.sent(sent, 1000 + u64::from(sent), 2000 + u64::from(sent));
+            walk.sent(sent, 1000 + u64::from(sent), 2000 + u64::from(sent), 0);
         }
         walk.reply(2, Outcome::Expired, Class::Other, 3002);
         walk.reply(2, Outcome::Dropped, Class::None, 3003);
         walk.reply(500, Outcome::Dropped, Class::None, 3004);
-        walk.sent(0, 99, 99);
-        walk.sent(96, 99, 99);
+        walk.sent(0, 99, 99, 0);
+        walk.sent(96, 99, 99, 0);
         walk.finish_using(7, Status::Done, 4, true, &on(), &counters);
     });
     assert_eq!(lines.len(), 193);
@@ -326,7 +326,7 @@ fn process_cap_refusal_updates_footer_counters() {
         }
         let mut refused_walk = WalkLog::new(17, 17, 1);
         for sent in 0..97 {
-            refused_walk.sent(sent, u64::from(sent), u64::from(sent));
+            refused_walk.sent(sent, u64::from(sent), u64::from(sent), 0);
         }
         refused_walk.finish_using(0, Status::Done, 0, false, &on(), &counters);
         for index in 0..16 {
@@ -376,7 +376,7 @@ fn overlap_events_redact_endpoints_and_type_fields() {
     let secret_key = key(secret);
     let mut walk = WalkLog::new(1, 2, target_tag(&secret_key, &target));
     let addr = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 29), port);
-    walk.sent(7, peer_tag(&secret_key, &target, addr), 10);
+    walk.sent(7, peer_tag(&secret_key, &target, addr), 10, 0);
     walk.reply(7, Outcome::Answered, Class::ReadOnly, 11);
     let counters = ProcessCounters::default();
     let lines = capture(|| {

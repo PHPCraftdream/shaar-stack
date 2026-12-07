@@ -157,6 +157,8 @@ struct Pending {
     operation: u64,
     target: [u8; 20],
     salt: Option<Box<[u8]>>,
+    /// The admission round of the batch the request was queued in, counted from 0.
+    round: u8,
 }
 
 /// A GET request that was answered and waits for the class of its reply.
@@ -204,13 +206,14 @@ impl WalkTracker {
         }
     }
 
-    /// A GET request was queued under `tid` for `operation`.
+    /// A GET request was queued under `tid` for `operation` in the admitted batch `round`.
     pub(crate) fn admit(
         &mut self,
         tid: u32,
         operation: u64,
         target: [u8; 20],
         salt: Option<Box<[u8]>>,
+        round: u8,
     ) {
         if self.pending.len() >= PENDING_GETS || self.pending.contains_key(&tid) {
             add(&self.counters.suppressed, 1);
@@ -220,6 +223,7 @@ impl WalkTracker {
             operation,
             target,
             salt,
+            round,
         };
         self.pending.insert(tid, pending);
     }
@@ -234,6 +238,7 @@ impl WalkTracker {
             return;
         };
         let (operation, target) = (pending.operation, pending.target);
+        let round = pending.round;
         if !self.walks.contains_key(&operation) {
             if self.walks.len() >= ACTIVE_WALKS {
                 add(&self.counters.suppressed, 1);
@@ -248,7 +253,7 @@ impl WalkTracker {
             return;
         };
         match u32::try_from(index) {
-            Ok(sent) => walk.log.sent(sent, peer_tag(key, &target, to), now_ms()),
+            Ok(sent) => walk.log.sent(sent, peer_tag(key, &target, to), now_ms(), round),
             Err(_) => walk.log.suppress(1),
         }
     }
