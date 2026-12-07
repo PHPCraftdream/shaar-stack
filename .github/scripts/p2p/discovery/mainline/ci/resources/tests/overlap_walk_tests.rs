@@ -5,6 +5,11 @@
 //! key and private counters so no case depends on the process-wide state.
 
 use super::*;
+use crate::MutableItem;
+use crate::common::{
+    ErrorSpecific, FindNodeResponseArguments, GetMutableResponseArguments, Id, Message,
+    MessageType, NoMoreRecentValueResponseArguments, NoValuesResponseArguments, ResponseSpecific,
+};
 
 const KEY: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
 const TARGET: [u8; 20] = [0xac; 20];
@@ -54,7 +59,7 @@ fn a_walk_prints_its_departures_replies_and_receipt() {
     let (first, second) = (endpoint(1, 6881), endpoint(2, 6882));
     let events = capture(|| {
         for tid in 1..=3 {
-            walks.admit(tid, 7, TARGET);
+            walks.admit(tid, 7, TARGET, None);
         }
         walks.sent(1, first, 0);
         walks.sent(2, second, 1);
@@ -104,7 +109,7 @@ fn a_walk_prints_its_departures_replies_and_receipt() {
 fn a_departure_without_a_release_is_reported_open() {
     let (mut walks, _) = tracker();
     let events = capture(|| {
-        walks.admit(1, 3, TARGET);
+        walks.admit(1, 3, TARGET, None);
         walks.sent(1, endpoint(1, 6881), 0);
         walks.finish(3, Status::Cancelled, false, 0);
     });
@@ -120,7 +125,7 @@ fn a_departure_without_a_release_is_reported_open() {
 fn requests_that_never_left_print_nothing() {
     let (mut walks, _) = tracker();
     let events = capture(|| {
-        walks.admit(1, 3, TARGET);
+        walks.admit(1, 3, TARGET, None);
         walks.released(1, None, Outcome::Dropped);
         walks.finish(3, Status::Done, true, 0);
         walks.finish(99, Status::Done, true, 0);
@@ -134,10 +139,10 @@ fn requests_that_never_left_print_nothing() {
 fn a_departure_after_the_walk_ended_begins_a_new_walk() {
     let (mut walks, _) = tracker();
     let events = capture(|| {
-        walks.admit(1, 3, TARGET);
+        walks.admit(1, 3, TARGET, None);
         walks.sent(1, endpoint(1, 6881), 0);
         walks.finish(3, Status::Done, true, 1);
-        walks.admit(2, 3, TARGET);
+        walks.admit(2, 3, TARGET, None);
         walks.sent(2, endpoint(2, 6881), 1);
         walks.finish(3, Status::Done, true, 1);
     });
@@ -154,7 +159,7 @@ fn a_departure_after_the_walk_ended_begins_a_new_walk() {
 fn a_reply_after_the_walk_ended_prints_nothing() {
     let (mut walks, _) = tracker();
     let events = capture(|| {
-        walks.admit(1, 3, TARGET);
+        walks.admit(1, 3, TARGET, None);
         walks.sent(1, endpoint(1, 6881), 0);
         walks.finish(3, Status::Cancelled, false, 0);
         walks.released(1, Some(0), Outcome::Dropped);
@@ -168,10 +173,10 @@ fn finishing_all_walks_ends_each_with_the_given_status_and_clears_the_tables() {
     let (mut walks, _) = tracker();
     let events = capture(|| {
         for (tid, operation) in [(1, 3), (2, 4)] {
-            walks.admit(tid, operation, TARGET);
+            walks.admit(tid, operation, TARGET, None);
             walks.sent(tid, endpoint(1, 6881), u64::from(tid));
         }
-        walks.admit(3, 5, TARGET);
+        walks.admit(3, 5, TARGET, None);
         walks.finish_all(Status::Failed);
     });
     let ends: Vec<&Captured> = events
@@ -188,8 +193,8 @@ fn finishing_all_walks_ends_each_with_the_given_status_and_clears_the_tables() {
 #[test]
 fn a_repeated_transaction_id_is_counted_as_suppressed() {
     let (mut walks, counters) = tracker();
-    walks.admit(1, 3, TARGET);
-    walks.admit(1, 3, TARGET);
+    walks.admit(1, 3, TARGET, None);
+    walks.admit(1, 3, TARGET, None);
     assert_eq!(walks.pending_gets(), 1);
     assert_eq!(suppressed(counters), 1);
 }
@@ -198,7 +203,7 @@ fn a_repeated_transaction_id_is_counted_as_suppressed() {
 fn pending_gets_are_bounded() {
     let (mut walks, counters) = tracker();
     for tid in 0..130 {
-        walks.admit(tid, 3, TARGET);
+        walks.admit(tid, 3, TARGET, None);
     }
     assert_eq!(walks.pending_gets(), 128);
     assert_eq!(suppressed(counters), 2);
@@ -209,7 +214,7 @@ fn active_walks_and_process_batches_are_bounded() {
     let (mut walks, counters) = tracker();
     let events = capture(|| {
         for operation in 0..17_u32 {
-            walks.admit(operation, u64::from(operation), TARGET);
+            walks.admit(operation, u64::from(operation), TARGET, None);
             walks.sent(operation, endpoint(1, 6881), u64::from(operation));
         }
         assert_eq!(walks.open_walks(), 16);
@@ -229,7 +234,7 @@ fn walk_batches_beyond_the_process_cap_are_suppressed() {
     let (mut walks, counters) = tracker();
     let events = capture(|| {
         for operation in 0..18_u32 {
-            walks.admit(operation, u64::from(operation), TARGET);
+            walks.admit(operation, u64::from(operation), TARGET, None);
             walks.sent(operation, endpoint(1, 6881), u64::from(operation));
             walks.finish(u64::from(operation), Status::Done, true, 0);
         }
@@ -240,7 +245,7 @@ fn walk_batches_beyond_the_process_cap_are_suppressed() {
         .count();
     assert_eq!(ends, 16, "{events:?}");
     assert_eq!(counters.walks.load(Ordering::Relaxed), 16);
-    assert!(suppressed(counters) >= 2);
+    assert_eq!(suppressed(counters), 2);
 }
 
 #[test]
@@ -282,18 +287,21 @@ fn an_ack_without_an_open_publication_is_ignored() {
 }
 
 #[test]
-fn publications_are_bounded_and_unique_per_target() {
+fn overlapping_publications_of_one_target_are_not_attributed_and_the_table_is_bounded() {
     let counters = counters();
     let mode = mode();
     let mut table = hooks::Table::new();
     hooks::begin_in(&mut table, TARGET, 1, 1, mode, counters);
     hooks::begin_in(&mut table, TARGET, 2, 2, mode, counters);
-    assert_eq!(table.len(), 1);
-    assert_eq!(suppressed(counters), 1);
+    assert!(table.is_empty());
+    assert_eq!(suppressed(counters), 2);
+    hooks::ack_in(&mut table, &TARGET, endpoint(1, 6881), mode, 10);
+    assert!(table.is_empty());
     for value in 0..20_u8 {
         hooks::begin_in(&mut table, [value; 20], 3, 3, mode, counters);
     }
     assert_eq!(table.len(), 16);
+    assert_eq!(suppressed(counters), 6);
 }
 
 #[test]
@@ -323,7 +331,7 @@ fn the_same_endpoint_has_the_same_peer_tag_in_a_publication_and_a_walk() {
     let published = capture(|| log.finish_using(Status::Done, mode, counters));
     let (mut walks, _) = tracker();
     let queried = capture(|| {
-        walks.admit(1, 3, TARGET);
+        walks.admit(1, 3, TARGET, None);
         walks.sent(1, to, 0);
         walks.finish(3, Status::Done, true, 0);
     });
@@ -334,5 +342,232 @@ fn the_same_endpoint_has_the_same_peer_tag_in_a_publication_and_a_walk() {
     assert_eq!(
         number(&published[0], "target_tag"),
         number(&queried[0], "target_tag")
+    );
+}
+
+fn message(message_type: MessageType) -> Message {
+    Message {
+        transaction_id: 1,
+        version: None,
+        requester_ip: None,
+        message_type,
+        read_only: false,
+    }
+}
+
+fn responder() -> Id {
+    Id::from([5_u8; 20])
+}
+
+fn no_values() -> MessageType {
+    MessageType::Response(ResponseSpecific::NoValues(NoValuesResponseArguments {
+        responder_id: responder(),
+        token: Box::new([]),
+        nodes: None,
+    }))
+}
+
+/// A verifying mutable reply and the target it answers.
+fn mutable_reply(salt: Option<&[u8]>) -> (MessageType, [u8; 20]) {
+    let signer = ed25519_dalek::SigningKey::from_bytes(&[7_u8; 32]);
+    let item = MutableItem::new(&signer, b"record", 3, salt);
+    let reply = GetMutableResponseArguments {
+        responder_id: responder(),
+        token: Box::new([]),
+        nodes: None,
+        v: item.value().into(),
+        k: *item.key(),
+        seq: item.seq(),
+        sig: *item.signature(),
+    };
+    (
+        MessageType::Response(ResponseSpecific::GetMutable(reply)),
+        *item.target().as_bytes(),
+    )
+}
+
+fn class_of(message: &Message, target: &[u8; 20], salt: Option<&[u8]>) -> &'static str {
+    hooks::reply_class(message, target, salt).as_str()
+}
+
+#[test]
+fn reply_classes_follow_what_the_walk_would_read() {
+    let (valid, target) = mutable_reply(None);
+    let valid = message(valid);
+    assert_eq!(class_of(&valid, &target, None), "mutable-accepted");
+    assert_eq!(class_of(&valid, &[0x22; 20], None), "mutable-rejected");
+    assert_eq!(class_of(&valid, &target, Some(b"salt")), "mutable-rejected");
+    let (salted, salted_target) = mutable_reply(Some(b"salt"));
+    let salted = message(salted);
+    assert_eq!(
+        class_of(&salted, &salted_target, Some(b"salt")),
+        "mutable-accepted"
+    );
+    assert_eq!(class_of(&salted, &salted_target, None), "mutable-rejected");
+    assert_eq!(class_of(&message(no_values()), &TARGET, None), "no-value");
+    let newer = NoMoreRecentValueResponseArguments {
+        responder_id: responder(),
+        token: Box::new([]),
+        nodes: None,
+        seq: 4,
+    };
+    let newer = message(MessageType::Response(ResponseSpecific::NoMoreRecentValue(
+        newer,
+    )));
+    assert_eq!(class_of(&newer, &TARGET, None), "sequence-only");
+    let error = ErrorSpecific {
+        code: 201,
+        description: "generic".into(),
+    };
+    let error = message(MessageType::Error(error));
+    assert_eq!(class_of(&error, &TARGET, None), "protocol-error");
+    let nodes = FindNodeResponseArguments {
+        responder_id: responder(),
+        nodes: Box::new([]),
+    };
+    let nodes = message(MessageType::Response(ResponseSpecific::FindNode(nodes)));
+    assert_eq!(class_of(&nodes, &TARGET, None), "other");
+    let mut read_only = message(no_values());
+    read_only.read_only = true;
+    assert_eq!(class_of(&read_only, &TARGET, None), "read-only");
+}
+
+#[test]
+fn a_flipped_signature_or_value_makes_the_mutable_reply_rejected() {
+    let (valid, target) = mutable_reply(None);
+    let MessageType::Response(ResponseSpecific::GetMutable(reply)) = valid else {
+        panic!("a mutable reply");
+    };
+    let mut bad_signature = reply.clone();
+    bad_signature.sig[0] ^= 1;
+    let mut bad_value = reply.clone();
+    bad_value.v = Box::from(&b"other"[..]);
+    for tampered in [bad_signature, bad_value] {
+        let tampered = message(MessageType::Response(ResponseSpecific::GetMutable(
+            tampered,
+        )));
+        assert_eq!(class_of(&tampered, &target, None), "mutable-rejected");
+    }
+    let intact = message(MessageType::Response(ResponseSpecific::GetMutable(reply)));
+    assert_eq!(class_of(&intact, &target, None), "mutable-accepted");
+}
+
+#[test]
+fn an_answered_reply_gets_its_class_on_the_departure_it_answered() {
+    let (mut walks, _) = tracker();
+    let events = capture(|| {
+        walks.admit(1, 7, TARGET, None);
+        walks.admit(2, 7, TARGET, None);
+        walks.sent(1, endpoint(1, 6881), 0);
+        walks.sent(2, endpoint(2, 6881), 1);
+        walks.released(1, Some(0), Outcome::Answered);
+        walks.released(2, Some(1), Outcome::Answered);
+        let mut second = message(no_values());
+        second.transaction_id = 2;
+        walks.classify(&second);
+        walks.finish(7, Status::Done, true, 0);
+    });
+    let replies: Vec<&Captured> = events
+        .iter()
+        .filter(|event| event.message == "Overlap get-reply")
+        .collect();
+    assert_eq!(replies.len(), 2, "{events:?}");
+    assert_eq!(text(replies[0], "class"), "none");
+    assert_eq!(text(replies[1], "class"), "no-value");
+    assert_eq!(number(replies[1], "sent"), 1);
+}
+
+#[test]
+fn a_salted_walk_checks_the_mutable_reply_against_its_salt() {
+    let (mut walks, _) = tracker();
+    let (reply, target) = mutable_reply(Some(b"salt"));
+    let events = capture(|| {
+        walks.admit(1, 7, target, Some(Box::from(&b"salt"[..])));
+        walks.sent(1, endpoint(1, 6881), 0);
+        walks.released(1, Some(0), Outcome::Answered);
+        walks.classify(&message(reply));
+        walks.finish(7, Status::Done, true, 1);
+    });
+    assert_eq!(text(&events[1], "class"), "mutable-accepted");
+}
+
+#[test]
+fn only_an_answered_request_waits_for_a_class() {
+    let (mut walks, _) = tracker();
+    let events = capture(|| {
+        walks.admit(1, 7, TARGET, None);
+        walks.sent(1, endpoint(1, 6881), 0);
+        walks.released(1, Some(0), Outcome::Expired);
+        assert_eq!(walks.answered_gets(), 0);
+        walks.classify(&message(no_values()));
+        walks.admit(2, 7, TARGET, None);
+        walks.sent(2, endpoint(2, 6881), 1);
+        walks.released(2, Some(1), Outcome::Answered);
+        assert_eq!(walks.answered_gets(), 1);
+        let mut other = message(no_values());
+        other.transaction_id = 99;
+        walks.classify(&other);
+        assert_eq!(walks.answered_gets(), 1);
+        let mut second = message(no_values());
+        second.transaction_id = 2;
+        walks.classify(&second);
+        assert_eq!(walks.answered_gets(), 0);
+        walks.classify(&second);
+        walks.finish(7, Status::Done, true, 0);
+    });
+    let classes: Vec<String> = events
+        .iter()
+        .filter(|event| event.message == "Overlap get-reply")
+        .map(|event| text(event, "class"))
+        .collect();
+    assert_eq!(classes, ["none", "no-value"]);
+}
+
+#[test]
+fn an_unclassified_answer_is_dropped_when_its_walk_ends_and_the_table_is_bounded() {
+    let (mut walks, counters) = tracker();
+    walks.admit(1, 7, TARGET, None);
+    walks.sent(1, endpoint(1, 6881), 0);
+    walks.released(1, Some(0), Outcome::Answered);
+    assert_eq!(walks.answered_gets(), 1);
+    walks.finish(7, Status::Done, true, 0);
+    assert_eq!(walks.answered_gets(), 0);
+    for tid in 0..130_u32 {
+        walks.admit(tid, 8, TARGET, None);
+        walks.sent(tid, endpoint(1, 6881), u64::from(tid));
+        walks.released(tid, Some(u64::from(tid)), Outcome::Answered);
+    }
+    assert_eq!(walks.answered_gets(), 128);
+    assert_eq!(suppressed(counters), 2);
+    walks.finish_all(Status::Cancelled);
+    assert_eq!(walks.answered_gets(), 0);
+}
+
+#[test]
+fn a_class_goes_only_to_the_terminal_reply_of_the_named_departure() {
+    let counters = counters();
+    let mode = mode();
+    let mut log = WalkLog::new(1, 2, 3);
+    log.sent(0, 10, 1);
+    log.sent(1, 11, 2);
+    log.sent(2, 12, 3);
+    log.reply(0, Outcome::Answered, Class::None, 4);
+    log.reply(1, Outcome::Answered, Class::None, 5);
+    log.classify(1, Class::ReadOnly);
+    log.classify(2, Class::NoValue);
+    log.classify(9, Class::NoValue);
+    let events = capture(|| log.finish_using(0, Status::Done, 0, true, mode, counters));
+    let classes: Vec<(u64, String)> = events
+        .iter()
+        .filter(|event| event.message == "Overlap get-reply")
+        .map(|event| (number(event, "sent"), text(event, "class")))
+        .collect();
+    assert_eq!(
+        classes,
+        [
+            (0, "none".to_owned()),
+            (1, "read-only".to_owned()),
+            (2, "none".to_owned()),
+        ]
     );
 }

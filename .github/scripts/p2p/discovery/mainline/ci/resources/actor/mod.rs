@@ -322,6 +322,9 @@ impl Actor {
             &message.message_type,
             crate::common::MessageType::Response(_) | crate::common::MessageType::Error(_)
         );
+        if has_response {
+            self.socket.classify_owned_reply(&message);
+        }
         self.process_message(message, from);
         if has_response {
             self.owned_note_response(transaction_id);

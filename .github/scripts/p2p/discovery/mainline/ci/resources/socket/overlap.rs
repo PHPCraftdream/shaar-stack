@@ -248,6 +248,24 @@ impl WalkLog {
             _ => self.suppressed = self.suppressed.saturating_add(1),
         }
     }
+    /// Sets the content class of the reply that answered departure `sent`.
+    pub(crate) fn classify(&mut self, sent: u32, new_class: Class) {
+        let Some(found) = self.departures.iter().position(|entry| entry.sent == sent) else {
+            return;
+        };
+        for event in &mut self.order {
+            if let WalkEvent::Reply {
+                index,
+                class,
+                terminal: true,
+                ..
+            } = event
+                && *index == found
+            {
+                *class = new_class;
+            }
+        }
+    }
     /// Counts events dropped by the caller's own bounds.
     pub(crate) fn suppress(&mut self, amount: u32) {
         self.suppressed = self.suppressed.saturating_add(amount);
@@ -450,7 +468,9 @@ fn emit_footer_using(mode: &State, counters: &ProcessCounters) {
 
 #[path = "overlap_hooks.rs"]
 mod hooks;
-pub(crate) use hooks::{WalkTracker, overlap_put_ack, overlap_put_begin, overlap_put_end};
+pub(crate) use hooks::{
+    WalkTracker, overlap_enabled, overlap_put_ack, overlap_put_begin, overlap_put_end,
+};
 
 #[cfg(test)]
 #[path = "overlap_tests.rs"]

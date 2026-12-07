@@ -190,6 +190,9 @@ impl Actor {
     /// Ends the overlap-diagnostic logs of every walk and publication this actor still owns.
     pub(crate) fn overlap_finish_all(&mut self, status: crate::resource::Status) {
         self.socket.finish_all_owned_walks(status);
+        if !crate::resource::overlap_enabled() {
+            return;
+        }
         if let Some(owner) = self.owned_resources.as_ref() {
             for target in owner.active_puts.keys() {
                 crate::resource::overlap_put_end(target.as_bytes(), status);
