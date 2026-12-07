@@ -440,6 +440,23 @@ pub(super) async fn arm_client_on_peer(
     options: RoleOptions,
     budget: Duration,
 ) -> (oneshot::Sender<()>, RoleFuture, RoleEventLog, SocketAddr) {
+    let (stop, client, log, listener) =
+        arm_client_on_peer_with_openings(config, identity, bootstrap_peer, options, budget, None)
+            .await;
+    (stop, client, log, listener)
+}
+
+/// [`arm_client_on_peer`] with the optional composed tracked-open ingress
+/// receiver: `Some` installs it in the role loop so `connect_with_path`
+/// style probes work through the channel sender the caller holds.
+pub(super) async fn arm_client_on_peer_with_openings(
+    config: &'static ClientConfig,
+    identity: &'static Identity,
+    bootstrap_peer: &mut LoopbackPeer,
+    options: RoleOptions,
+    budget: Duration,
+    openings: Option<tokio::sync::mpsc::Receiver<crate::startup::OpenReply>>,
+) -> (oneshot::Sender<()>, RoleFuture, RoleEventLog, SocketAddr) {
     let log = RoleEventLog::new();
     let mut role = ClientRole::with_events(
         config.clone(),
@@ -481,7 +498,7 @@ pub(super) async fn arm_client_on_peer(
             let mut shutdown = std::pin::pin!(async move {
                 let _ = stop_rx.await;
             });
-            let outcome = role.run(&mut shutdown).await;
+            let outcome = role.run_with_openings(openings, &mut shutdown).await;
             let close = role.shutdown().await;
             outcome.and(close)
         });
@@ -580,7 +597,7 @@ where
 /// stream's forward worker and the server-side session only move while
 /// their owning role futures are polled.
 pub(super) async fn echo_on_held_stream<S, C>(
-    stream: &mut TcpStream,
+    stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
     pattern: &[u8],
     server: &mut S,
     client: &mut C,

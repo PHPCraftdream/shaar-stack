@@ -5,13 +5,20 @@ use std::net::SocketAddr;
 use std::path::Path;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
+use tokio::time::timeout;
 
+use super::direct::WAIT;
 use super::{FixtureDir, identity};
 use crate::config::{ConfigError, Fallback, PublishAddress, ValidationKind};
 use crate::identity::{AddressKey, Identity};
+use crate::network::ServiceStream;
+use crate::path::PathKind;
+use crate::startup::OpenReply;
 use crate::startup::facade::{
-    AllowList, Client, Network, NetworkSpec, PeerKey, SdkError, Server, Service,
+    AllowList, Client, Network, NetworkSpec, PeerKey, SdkError, Server, Service, StreamPath,
+    tracked_open,
 };
 
 fn key(seed: u8) -> PeerKey {
@@ -451,4 +458,150 @@ fn builder_debug_output_leaks_no_key_material() {
         !rendered.contains(text.as_str()),
         "built client debug holds the text"
     );
+}
+
+/// A fake tracked-open stream whose peer greets with `greeting` and closes;
+/// distinct greetings make a swapped stream visible.
+async fn greeting_stream(greeting: &'static [u8]) -> ServiceStream {
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .expect("loopback listener binds");
+    let address = listener.local_addr().expect("listener address");
+    let (client, accepted) = tokio::join!(TcpStream::connect(address), listener.accept());
+    let (mut peer, _) = accepted.expect("greeting peer accepts");
+    tokio::spawn(async move {
+        let _ = peer.write_all(greeting).await;
+        let _ = peer.shutdown().await;
+    });
+    ServiceStream::from_tcp(client.expect("greeting stream connects"))
+}
+
+/// One tracked caller: opens through `open_tx`, reads its stream to the end and
+/// returns the reported path with the greeting it received.
+fn spawn_tracked_caller(
+    open_tx: &mpsc::Sender<OpenReply>,
+) -> tokio::task::JoinHandle<Result<(StreamPath, Vec<u8>), String>> {
+    let open_tx = open_tx.clone();
+    tokio::spawn(async move {
+        let (mut stream, path) = tracked_open(&open_tx)
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        let mut greeting = Vec::new();
+        stream
+            .read_to_end(&mut greeting)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok((path, greeting))
+    })
+}
+
+/// One tracked caller that only reports how its open ended.
+fn spawn_tracked_waiter(open_tx: &mpsc::Sender<OpenReply>) -> tokio::task::JoinHandle<String> {
+    let open_tx = open_tx.clone();
+    tokio::spawn(async move {
+        match tracked_open(&open_tx).await {
+            Ok(_) => "opened".to_owned(),
+            Err(error) => format!("{error:?}"),
+        }
+    })
+}
+
+#[tokio::test]
+async fn tracked_open_replies_stay_with_their_callers() {
+    timeout(WAIT, async {
+        let (open_tx, mut open_rx) = mpsc::channel::<OpenReply>(8);
+        // Enqueue barriers: each request is taken from the channel before the
+        // next caller starts, so the request order is A then B.
+        let caller_a = spawn_tracked_caller(&open_tx);
+        let request_a = open_rx.recv().await.expect("request A is queued");
+        let caller_b = spawn_tracked_caller(&open_tx);
+        let request_b = open_rx.recv().await.expect("request B is queued");
+        // Complete B before A, with distinguishable paths and byte streams.
+        let reply_b = Ok((
+            greeting_stream(b"greeting for B").await,
+            PathKind::Yggdrasil,
+        ));
+        assert!(request_b.send(reply_b).is_ok(), "reply B is delivered");
+        let (path_b, greeting_b) = caller_b
+            .await
+            .expect("caller B joins")
+            .expect("caller B opens");
+        assert_eq!(path_b, StreamPath::YggdrasilStandby);
+        assert_eq!(greeting_b, b"greeting for B");
+        assert!(!caller_a.is_finished(), "A still waits for its own reply");
+        let reply_a = Ok((greeting_stream(b"greeting for A").await, PathKind::Native));
+        assert!(request_a.send(reply_a).is_ok(), "reply A is delivered");
+        let (path_a, greeting_a) = caller_a
+            .await
+            .expect("caller A joins")
+            .expect("caller A opens");
+        assert_eq!(path_a, StreamPath::Native);
+        assert_eq!(greeting_a, b"greeting for A");
+
+        // A caller cancelled before its reply: joining the aborted task proves
+        // its future is gone, so its sender sees the vanished receiver.
+        let cancelled = spawn_tracked_caller(&open_tx);
+        let cancelled_request = open_rx
+            .recv()
+            .await
+            .expect("the cancelled request is queued");
+        cancelled.abort();
+        let joined = cancelled.await.expect_err("the aborted caller ends");
+        assert!(joined.is_cancelled(), "{joined:?}");
+        assert!(
+            cancelled_request.is_closed(),
+            "a cancelled caller must not keep a live reply channel"
+        );
+        // A later caller still gets exactly its own answer.
+        let survivor = spawn_tracked_caller(&open_tx);
+        let survivor_request = open_rx
+            .recv()
+            .await
+            .expect("the survivor's request is queued");
+        let reply = Ok((
+            greeting_stream(b"greeting for the survivor").await,
+            PathKind::Native,
+        ));
+        assert!(survivor_request.send(reply).is_ok(), "survivor is answered");
+        let (path, greeting) = survivor
+            .await
+            .expect("the survivor joins")
+            .expect("the survivor opens");
+        assert_eq!(path, StreamPath::Native);
+        assert_eq!(greeting, b"greeting for the survivor");
+    })
+    .await
+    .expect("no reply stealing and no hang");
+}
+
+#[tokio::test]
+async fn tracked_open_ends_when_the_role_drops_pending_replies() {
+    timeout(WAIT, async {
+        let (open_tx, mut open_rx) = mpsc::channel::<OpenReply>(8);
+        let idle_capacity = open_tx.capacity();
+        // Waiter A: its request is taken by the role and never answered.
+        let waiter_a = spawn_tracked_waiter(&open_tx);
+        let taken = open_rx.recv().await.expect("request A is queued");
+        // Waiter B: its request stays queued; wait until it is in the channel.
+        let waiter_b = spawn_tracked_waiter(&open_tx);
+        while open_tx.capacity() == idle_capacity {
+            tokio::task::yield_now().await;
+        }
+        // Dropping the receiver drops the queued request: B ends, A still waits.
+        drop(open_rx);
+        assert_eq!(waiter_b.await.expect("waiter B joins"), "Closed");
+        assert!(!waiter_a.is_finished(), "A waits for the taken request");
+        // Dropping the taken, unanswered request ends A.
+        drop(taken);
+        assert_eq!(waiter_a.await.expect("waiter A joins"), "Closed");
+        // With the receiver gone a new caller cannot enqueue at all.
+        assert_eq!(
+            spawn_tracked_waiter(&open_tx)
+                .await
+                .expect("waiter C joins"),
+            "Closed"
+        );
+    })
+    .await
+    .expect("every waiter ends in time");
 }

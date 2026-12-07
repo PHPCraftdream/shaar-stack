@@ -18,15 +18,17 @@ use crate::identity::{Identity, PeerKey};
 use crate::native_discovery::runtime::owner::LoopbackPeer;
 use crate::network::{Allowlist, Limits, RelayFixture};
 use crate::path::{NativeObservation, PathKind, PolicyConfig};
+use crate::startup::StartupError;
+use crate::startup::facade::StreamPath;
 use crate::startup::role::{
     RoleEvent, RoleOptions, serve_client_with_events, serve_server_with_events,
 };
 
 use super::fixtures::{
-    RoleFuture, admit_and_capture, arm_client_on_peer, bootstrap_v4, client_role_config,
-    dead_relay_address, echo_on_held_stream, echo_target, forward_and_echo, hold_echoing_stream,
-    identity, pin_role, probe_claim_free, pub_key_hex, role_logs, server_role_config,
-    shutdown_roles, silent_udp, start_listener, tuned_policy, wait_role_event,
+    RoleFuture, admit_and_capture, arm_client_on_peer_with_openings, bootstrap_v4,
+    client_role_config, dead_relay_address, echo_on_held_stream, echo_target, forward_and_echo,
+    hold_echoing_stream, identity, pin_role, probe_claim_free, pub_key_hex, role_logs,
+    server_role_config, shutdown_roles, silent_udp, start_listener, tuned_policy, wait_role_event,
 };
 
 // Unique seeds (see the fixtures.rs discipline comment): standby case uses
@@ -79,6 +81,31 @@ fn task32_case_bound() -> Duration {
     let role = super::fixtures::ROLE_BUDGET;
     let claim = Duration::from_secs(10);
     task32_policy_bound() + role + role + role + role + role + role + role + claim + claim + claim
+}
+
+/// Opens one tracked SDK stream through the production composed opener
+/// (`tracked_open`, the composed branch of `connect_with_path`) while driving
+/// both pinned roles and the barrier future `until`.
+async fn tracked<S, C, W>(
+    opener: &tokio::sync::mpsc::Sender<crate::startup::OpenReply>,
+    until: W,
+    server: &mut S,
+    client: &mut C,
+    who: &'static str,
+) -> (crate::network::ServiceStream, StreamPath)
+where
+    S: std::future::Future<Output = Result<(), StartupError>> + Unpin,
+    C: std::future::Future<Output = Result<(), StartupError>> + Unpin,
+    W: std::future::Future + Unpin,
+{
+    let request = crate::startup::facade::tracked_open(opener);
+    tokio::pin!(request);
+    tokio::select! {
+        result = &mut *server => panic!("{who}: server ended during the open: {result:?}"),
+        result = &mut *client => panic!("{who}: client ended during the open: {result:?}"),
+        _ = until => panic!("{who}: barrier future ended during the open"),
+        opened = &mut request => opened.unwrap_or_else(|e| panic!("{who} open failed: {e:?}")),
+    }
 }
 
 // Regressions caught: a native-attempt failure that fails the whole
@@ -366,8 +393,11 @@ async fn idle_policy_progress_restores_native_without_disturbing_active_streams(
         ).await;
 
         eprintln!("Task32 phase: server admitted and signed initial PUT captured");
+        // Tracked-open channel (capacity 8, the production bound); the sender
+        // drives the tracked probes below.
+        let (open_tx, open_rx) = tokio::sync::mpsc::channel::<crate::startup::OpenReply>(8);
         let (client_stop, mut client, client_log, listener_address) = {
-            let arming = arm_client_on_peer(
+            let arming = arm_client_on_peer_with_openings(
                 client_config,
                 client_identity,
                 &mut client_peer,
@@ -376,6 +406,7 @@ async fn idle_policy_progress_restores_native_without_disturbing_active_streams(
                     ..RoleOptions::default()
                 },
                 super::fixtures::ROLE_BUDGET,
+                Some(open_rx),
             );
             tokio::select! {
                 armed = arming => armed,
@@ -412,6 +443,13 @@ async fn idle_policy_progress_restores_native_without_disturbing_active_streams(
         )
         .await;
         assert_eq!(echo.count(), 1);
+        // Tracked probe A: the live Ygg lease, reported as `ygg-standby`.
+        eprintln!("Task32 phase: opening tracked Ygg probe A through the composed opener");
+        let never = std::future::pending::<()>();
+        let probe = tracked(&open_tx, never, &mut server, &mut client, "tracked Ygg A").await;
+        let (mut tracked_ygg, ygg_path) = probe;
+        assert_eq!((ygg_path, ygg_path.as_str()), (StreamPath::YggdrasilStandby, "ygg-standby"));
+        echo_on_held_stream(&mut tracked_ygg, b"tracked-A1", &mut server, &mut client, "A1").await;
         eprintln!("Task32 phase: held Ygg stream echoed; awaiting real ordinary exhaustion");
         let exhausted_pred = |event: &RoleEvent| matches!(
             event,
@@ -563,7 +601,12 @@ async fn idle_policy_progress_restores_native_without_disturbing_active_streams(
         );
         assert!(route_at > exhaustion_at, "native selection follows real exhaustion");
 
-        eprintln!("Task32 phase: native route active after {held_ms} ms; checking both TCP streams");
+        eprintln!("Task32 phase: native route active after {held_ms} ms; tracked probe B and stream checks");
+        // Tracked probe B opens only after the native route is active.
+        let probe_b = tracked(&open_tx, &mut record, &mut server, &mut client, "tracked B").await;
+        let (mut tracked_native, native_path) = probe_b;
+        assert_eq!(native_path, StreamPath::Native);
+        assert_eq!(native_path.to_string(), "native");
         let forwarding = async {
             forward_and_echo(
                 listener_address,
@@ -581,12 +624,15 @@ async fn idle_policy_progress_restores_native_without_disturbing_active_streams(
                 "Task32 original Ygg stream after switch",
             )
             .await;
+            echo_on_held_stream(&mut tracked_native, b"tracked-B", &mut server, &mut client, "B").await;
+            echo_on_held_stream(&mut tracked_ygg, b"tracked-A2", &mut server, &mut client, "A2").await;
+            assert_eq!(ygg_path, StreamPath::YggdrasilStandby, "probe A keeps its path");
         };
         tokio::select! {
             () = forwarding => {},
             _ = &mut record => panic!("signed record responder ended during final stream checks"),
         }
-        assert_eq!(echo.count(), 2, "old Ygg and new native streams each reached target");
+        assert_eq!(echo.count(), 4, "raw and tracked probes each reached the target");
         let forwarded_paths: Vec<_> = client_log
             .snapshot()
             .into_iter()
@@ -624,6 +670,8 @@ async fn idle_policy_progress_restores_native_without_disturbing_active_streams(
         eprintln!("Task32 phase: both role wrappers joined");
         drop(record);
         drop(held_ygg);
+        drop(tracked_ygg);
+        drop(tracked_native);
         echo.close().await;
         tokio::time::timeout(super::fixtures::ROLE_BUDGET, transit.close())
             .await
