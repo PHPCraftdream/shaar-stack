@@ -141,6 +141,16 @@ impl Identity {
         store::text::encode(&seed)
     }
 
+    /// Decodes the portable text form of a key in memory, without touching
+    /// the filesystem. Wrong characters, length, version or checksum are
+    /// refused; the decoded seed is zeroized on drop.
+    pub fn from_text(text: &str) -> Result<Self, IdentityError> {
+        let seed = store::text::decode(text)?;
+        Ok(Self {
+            secret: iroh_base::SecretKey::from_bytes(&seed),
+        })
+    }
+
     /// Creates a NEW key file at `path` from the text form of a key; never overwrites an
     /// existing file. A text that is not a key, or whose checksum does not match, is refused
     /// before the file is touched.

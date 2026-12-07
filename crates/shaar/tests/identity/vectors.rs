@@ -10,7 +10,7 @@
 
 use crate::common::{self, TempDir};
 
-use shaar::identity::Identity;
+use shaar::identity::{Identity, IdentityError, PeerKey};
 
 /// 1. RFC 8032 TEST1.
 #[tokio::test]
@@ -89,4 +89,81 @@ async fn load_or_create_fresh_path_creates_once_and_second_call_loads() {
     let id2 = Identity::load_or_create(&path).await.expect("load");
     assert_eq!(id2.public_key_bytes(), id.public_key_bytes());
     assert_eq!(std::fs::read(&path).expect("reread"), before);
+}
+
+/// In-memory import: the exported text of the RFC 8032 TEST1 seed decodes
+/// back to the expected public key and PeerKey, checked independently of
+/// `common::TEST1_PUB`'s use in `from_seed`. No filesystem is involved.
+#[test]
+fn from_text_imports_exported_text_in_memory() {
+    let id = Identity::from_seed(common::TEST1_SEED);
+    let text = id.export_text().expect("export");
+    let imported = Identity::from_text(&text).expect("import");
+
+    assert_eq!(imported.public_key_bytes(), common::TEST1_PUB);
+    assert_eq!(
+        PeerKey::of(&imported),
+        PeerKey::from_bytes(common::TEST1_PUB).expect("peer key")
+    );
+    assert_eq!(imported.peer_id_bytes(), id.peer_id_bytes());
+}
+
+/// Round-trip: export → from_text → export reproduces the same text, and
+/// the imported key matches the original.
+#[test]
+fn from_text_round_trip_preserves_the_key() {
+    let id = Identity::from_seed(common::TEST1_SEED);
+    let text = id.export_text().expect("export");
+    let imported = Identity::from_text(&text).expect("import");
+    assert_eq!(imported.public_key_bytes(), id.public_key_bytes());
+    assert_eq!(
+        *imported.export_text().expect("re-export"),
+        *text,
+        "text form is stable"
+    );
+}
+
+/// Malformed text is a typed `InvalidKeyText` that does not echo the input.
+#[test]
+fn from_text_refuses_malformed_text_without_echo() {
+    let cases = [
+        "0OIl",
+        &bs58::encode(vec![1_u8; 20]).into_string(),
+        "",
+        &"z".repeat(65),
+    ];
+    for text in cases {
+        let error = Identity::from_text(text).expect_err("must be refused");
+        assert!(
+            matches!(error, IdentityError::InvalidKeyText),
+            "unexpected variant for {text:?}"
+        );
+        // The empty text has no distinctive substring; skip the echo check.
+        if !text.is_empty() {
+            let distinctive = &text[..8.min(text.len())];
+            assert!(!error.to_string().contains(distinctive));
+            assert!(!format!("{error:?}").contains(distinctive));
+        }
+    }
+}
+
+/// A tampered checksum byte yields the typed `KeyChecksum` error, with no
+/// echo of the input text in `Display` or `Debug`. The checksum value is
+/// never computed here: the exported text's payload is decoded and one
+/// checksum byte is flipped with bs58 only.
+#[test]
+fn from_text_refuses_a_wrong_checksum_without_echo() {
+    let id = Identity::from_seed(common::TEST1_SEED);
+    let text = id.export_text().expect("export");
+    let mut payload = vec![0_u8; 37];
+    let length = bs58::decode(&*text).onto(&mut payload[..]).expect("decode");
+    assert_eq!(length, 37);
+    payload[36] ^= 0x40;
+    let broken = bs58::encode(payload).into_string();
+
+    let error = Identity::from_text(&broken).expect_err("checksum must be refused");
+    assert!(matches!(error, IdentityError::KeyChecksum));
+    let distinctive = &broken[..8];
+    assert!(!error.to_string().contains(distinctive));
+    assert!(!format!("{error:?}").contains(distinctive));
 }
