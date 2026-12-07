@@ -220,6 +220,9 @@ def tests(targets):
 def self_test():
     global ROOT
     original = ROOT
+    alone = sorted(POLICY.ISOLATED_CASES)
+    if list(planned_batches(["a::one", *alone, "b::two"])) != [(["a::one", "b::two"], False)] + [([name], True) for name in alone]:
+        raise ValueError("isolated cases must run alone after the ordinary batches")
     directory = original / "target/ci-selected/self-test"
     fixture = directory / "workspace"
     source = fixture / "crates/shaar-p2p/src/lib.rs"
