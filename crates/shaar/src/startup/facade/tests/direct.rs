@@ -418,13 +418,13 @@ async fn a_dropped_wait_future_can_be_resumed_after_request_stop() {
     client.request_stop();
     client.request_stop();
     assert!(
-        matches!(timeout(WAIT, client.wait()).await.expect("ends"), Ok(())),
+        timeout(WAIT, client.wait()).await.expect("ends").is_ok(),
         "the resumed Client wait reports the real outcome"
     );
     server.request_stop();
     server.request_stop();
     assert!(
-        matches!(timeout(WAIT, server.wait()).await.expect("ends"), Ok(())),
+        timeout(WAIT, server.wait()).await.expect("ends").is_ok(),
         "the resumed Server wait reports the real outcome"
     );
 }

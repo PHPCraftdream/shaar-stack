@@ -7,6 +7,7 @@ import io
 from pathlib import Path
 import sys
 import tempfile
+import tomllib
 import unittest
 from unittest import mock
 
@@ -19,6 +20,10 @@ POLICY_PATH = ROOT / ".github/ci/policy.py"
 POLICY_SPEC = importlib.util.spec_from_file_location("sdk_consumer_policy", POLICY_PATH)
 POLICY = importlib.util.module_from_spec(POLICY_SPEC)
 POLICY_SPEC.loader.exec_module(POLICY)
+RENDER_PATH = ROOT / ".github/actions/prepare-sources/sdk-consumer/render_consumer_manifest.py"
+RENDER_SPEC = importlib.util.spec_from_file_location("sdk_consumer_render", RENDER_PATH)
+RENDER = importlib.util.module_from_spec(RENDER_SPEC)
+RENDER_SPEC.loader.exec_module(RENDER)
 
 ROOT_NAME = "shaar-sdk-consumer"
 REGISTRY_PACKAGE = {
@@ -83,10 +88,135 @@ class LockComparisonTests(unittest.TestCase):
             self.assertIn("SDK consumer lock check failed", stderr.getvalue())
 
 
+class ConsumerManifestRenderingTests(unittest.TestCase):
+    """The helper that renders the detached consumer manifest from the root."""
+
+    def _write_product_manifest(self, product: Path) -> Path:
+        manifest = product / "Cargo.toml"
+        manifest.write_text(
+            "[workspace]\n"
+            "[patch.crates-io]\n"
+            'dep-a = { path = "target/prepared/dep-a" }\n'
+            'dep-b = { path = "target/prepared/dep b" }\n',
+            encoding="utf-8",
+        )
+        return manifest
+
+    def test_renders_all_patches_relative_into_directory_with_space(self):
+        with tempfile.TemporaryDirectory() as directory:
+            product = Path(directory, "product")
+            prepared = product / "target" / "prepared"
+            (prepared / "dep-a").mkdir(parents=True)
+            (prepared / "dep b").mkdir(parents=True)
+            manifest = self._write_product_manifest(product)
+            out_dir = Path(directory, "consumer dir")
+            out_dir.mkdir()
+            out = out_dir / "Cargo.toml"
+            rendered = RENDER.render_manifest(manifest, out)
+            self.assertEqual(out.read_text(encoding="utf-8"), rendered)
+            self.assertNotIn("\\", rendered)
+            document = tomllib.loads(rendered)
+            patches = document["patch"]["crates-io"]
+            self.assertEqual(patches["dep-a"]["path"], "../product/target/prepared/dep-a")
+            self.assertEqual(patches["dep-b"]["path"], "../product/target/prepared/dep b")
+            for path in (patches["dep-a"]["path"], patches["dep-b"]["path"]):
+                self.assertTrue((out_dir / path).is_dir())
+            self.assertEqual(document["workspace"]["resolver"], "3")
+            self.assertEqual(document["package"]["name"], "shaar-sdk-consumer")
+            self.assertEqual(document["package"]["edition"], "2024")
+            self.assertEqual(document["dependencies"]["tokio"]["version"], "=1.54.1")
+            self.assertEqual(
+                document["dependencies"]["tokio"]["features"],
+                ["io-util", "macros", "rt-multi-thread"],
+            )
+            shaar_path = document["dependencies"]["shaar"]["path"]
+            self.assertTrue(shaar_path.endswith("crates/shaar"))
+
+    def test_missing_prepared_target_fails_with_named_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            product = Path(directory, "product")
+            (product / "target" / "prepared" / "dep-a").mkdir(parents=True)
+            manifest = self._write_product_manifest(product)
+            out = Path(directory, "consumer dir", "Cargo.toml")
+            with self.assertRaisesRegex(
+                RENDER.ConsumerManifestError, "target/prepared/dep b.*prepared first"
+            ):
+                RENDER.render_manifest(manifest, out)
+            self.assertFalse(out.exists())
+
+    def test_missing_patch_table_names_the_diagnostic(self):
+        with tempfile.TemporaryDirectory() as directory:
+            product = Path(directory, "product")
+            product.mkdir()
+            manifest = product / "Cargo.toml"
+            manifest.write_text("[workspace]\n", encoding="utf-8")
+            out = Path(directory, "consumer dir", "Cargo.toml")
+            with self.assertRaisesRegex(
+                RENDER.ConsumerManifestError, r"\[patch\.crates-io\].*prepared first"
+            ):
+                RENDER.render_manifest(manifest, out)
+            self.assertFalse(out.exists())
+
+    def _reject(self, text: str, pattern: str) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            product = Path(directory, "product")
+            (product / "target" / "prepared" / "dep-a").mkdir(parents=True)
+            manifest = product / "Cargo.toml"
+            manifest.write_text(text, encoding="utf-8")
+            out = Path(directory, "consumer dir", "Cargo.toml")
+            with self.assertRaisesRegex(RENDER.ConsumerManifestError, pattern):
+                RENDER.render_manifest(manifest, out)
+            self.assertFalse(out.exists())
+
+    def test_an_empty_patch_table_is_rejected(self):
+        self._reject("[patch.crates-io]\n", r"non-empty.*prepared first")
+
+    def test_an_entry_the_helper_cannot_carry_over_is_rejected(self):
+        self._reject(
+            '[patch.crates-io]\ndep-a = { path = "target/prepared/dep-a", package = "other" }\n',
+            "dep-a.*cannot carry over: package",
+        )
+        self._reject('[patch.crates-io]\ndep-a = { git = "https://example.invalid/dep" }\n', "no path")
+
+    def test_another_patch_source_is_rejected(self):
+        self._reject(
+            '[patch.crates-io]\ndep-a = { path = "target/prepared/dep-a" }\n'
+            '[patch."https://example.invalid/index"]\ndep-z = { path = "target/prepared/dep-a" }\n',
+            "patch sources.*https://example.invalid/index",
+        )
+
+    def test_a_directory_name_outside_the_basic_plane_stays_valid_toml(self):
+        with tempfile.TemporaryDirectory() as directory:
+            product = Path(directory, "product \U0001f600")
+            (product / "target" / "prepared" / "dep-a").mkdir(parents=True)
+            manifest = product / "Cargo.toml"
+            manifest.write_text(
+                '[patch.crates-io]\ndep-a = { path = "target/prepared/dep-a" }\n', encoding="utf-8"
+            )
+            out = Path(directory, "consumer \U0001f600 dir", "Cargo.toml")
+            RENDER.render_manifest(manifest, out)
+            document = tomllib.loads(out.read_text(encoding="utf-8"))
+            path = document["patch"]["crates-io"]["dep-a"]["path"]
+            self.assertTrue(path.startswith("../product \U0001f600/"))
+            self.assertTrue((out.parent / path).is_dir())
+
+    def test_cli_reports_failure_and_nonzero_status(self):
+        with tempfile.TemporaryDirectory() as directory:
+            product = Path(directory, "product")
+            product.mkdir()
+            manifest = product / "Cargo.toml"
+            manifest.write_text("[workspace]\n", encoding="utf-8")
+            out = Path(directory, "consumer dir", "Cargo.toml")
+            with mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                status = RENDER.main([str(manifest), str(out)])
+            self.assertEqual(status, 1)
+            self.assertIn("rendering failed", stderr.getvalue())
+
+
 class SdkSelectionTests(unittest.TestCase):
     def test_fixture_sources_select_the_sdk_consumer_lane(self):
         fixture = ".github/actions/prepare-sources/sdk-consumer/"
-        for name in ("Cargo.toml", "src/main.rs", "run.sh", "lock_check.py"):
+        for name in ("run.sh", "src/main.rs", "lock_check.py", "render_consumer_manifest.py"):
             with self.subTest(name=name):
                 selected = POLICY.select([fixture + name])
                 self.assertTrue(selected["selection"]["sdk"])

@@ -23,9 +23,9 @@ const WORKER_THREADS: usize = 2;
 pub(super) struct Running<R> {
     stop: Option<oneshot::Sender<()>>,
     done: Option<oneshot::Receiver<Result<(), SdkError>>>,
-    thread: Option<JoinHandle<()>>,
-    /// Completes when the helper thread has joined the role thread; started
-    /// once and kept until it completes, so cancelling `wait` cannot lose it.
+    /// Completes when the helper thread has joined the role thread. The helper
+    /// starts with the role, so a refused thread fails `start` and never a
+    /// later joined `wait`; the receiver is kept until it completes.
     joining: Option<oneshot::Receiver<()>>,
     /// The role outcome once received; held until a `wait` call has seen the
     /// role thread end and returned it exactly once.
@@ -36,17 +36,18 @@ pub(super) struct Running<R> {
 /// Joins `thread` on a plain helper thread: a join on the caller's runtime
 /// could be cancelled with that runtime, a plain thread always finishes it.
 /// The receiver resolves once the role thread has ended.
-fn join_in_background(thread: JoinHandle<()>) -> oneshot::Receiver<()> {
+/// A refused helper thread is an error: the role thread is then asked to stop
+/// by the dropped stop sender and stays detached.
+fn join_in_background(thread: JoinHandle<()>) -> Result<oneshot::Receiver<()>, SdkError> {
     let (done, joined) = oneshot::channel();
-    // If even this thread cannot start, the closure is dropped, `joined`
-    // resolves at once and the role thread stays detached.
-    let _ = std::thread::Builder::new()
+    std::thread::Builder::new()
         .name("shaar-role-join".to_owned())
         .spawn(move || {
             let _ = thread.join();
             let _ = done.send(());
-        });
-    joined
+        })
+        .map_err(SdkError::Io)?;
+    Ok(joined)
 }
 
 impl<R> Running<R> {
@@ -93,14 +94,14 @@ impl<R> Running<R> {
         if !self.receive_outcome().await {
             return Err(SdkError::Closed);
         }
-        if self.joining.is_none()
-            && let Some(thread) = self.thread.take()
-        {
-            self.joining = Some(join_in_background(thread));
-        }
         if let Some(joined) = self.joining.as_mut() {
-            let _ = joined.await;
+            let acknowledged = joined.await;
             self.joining = None;
+            if acknowledged.is_err() {
+                // The helper ended without reporting the join: it is not proven.
+                self.outcome = None;
+                return Err(SdkError::Closed);
+            }
         }
         self.outcome.take().unwrap_or(Err(SdkError::Closed))
     }
@@ -186,8 +187,7 @@ where
         Ok(Ok(ready)) => Ok(Running {
             stop: Some(stop_tx),
             done: Some(done_rx),
-            thread: Some(thread),
-            joining: None,
+            joining: Some(join_in_background(thread)?),
             outcome: None,
             ready,
         }),
@@ -271,7 +271,7 @@ mod tests {
     #[tokio::test]
     async fn a_wait_cancelled_during_the_join_resumes_with_the_outcome() {
         let (gate_open, gate) = std::sync::mpsc::channel::<()>();
-        let (started, running_blocking) = oneshot::channel::<()>();
+        let (started, blocking_started) = oneshot::channel::<()>();
         let thread_ended = Arc::new(AtomicBool::new(false));
         let end_flag = thread_ended.clone();
         let mut running = spawn(
@@ -286,14 +286,20 @@ mod tests {
                     let _ = started.send(());
                     let _ = gate.recv();
                 });
+                // The gate holds the thread only once the job has started.
+                blocking_started.await.expect("the blocking job runs");
                 ready.announce(Ok(()));
                 Err(SdkError::Setup("distinctive role outcome"))
             },
         )
         .await
         .expect("the role starts");
-        running_blocking.await.expect("the blocking job runs");
-        assert!(running.receive_outcome().await, "the outcome is received");
+        assert!(
+            tokio::time::timeout(WAIT, running.receive_outcome())
+                .await
+                .expect("the role reports before its runtime is torn down"),
+            "the outcome is received"
+        );
         assert!(running.outcome.is_some(), "the outcome is retained");
         // The role thread is held by the gate, so this wait is parked on the join.
         assert!(poll_wait_once_and_drop(&mut running).is_pending());
@@ -306,8 +312,16 @@ mod tests {
             !thread_ended.load(Ordering::SeqCst),
             "the role thread is alive"
         );
+        // The resumed wait is parked on the join too, before the gate opens.
+        let mut resumed = Box::pin(running.wait());
+        assert!(
+            resumed
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
         gate_open.send(()).expect("the gate opens");
-        let outcome = tokio::time::timeout(WAIT, running.wait())
+        let outcome = tokio::time::timeout(WAIT, resumed)
             .await
             .expect("the resumed wait finishes");
         assert!(

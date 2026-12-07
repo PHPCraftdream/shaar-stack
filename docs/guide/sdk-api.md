@@ -1,43 +1,16 @@
 # Public SDK API (`shaar` crate)
 
-The crate is `publish = false` and lives in this workspace. Add it as a path dependency of a crate in the same workspace (or with the same pinned lock). Items below are the `pub` surface of `crates/shaar/src/lib.rs`; signatures are taken from the source. The two binaries are the reference callers: `crates/shaar-server/src/main.rs`, `crates/shaar-client/src/main.rs`, and the public-API integration tests `crates/shaar/tests/sdk_network.rs`.
+The crate is `publish = false` and lives in this workspace. Add it as a path dependency of a crate in the same workspace; a detached consumer workspace additionally needs the product root's patch entries and the prepared source trees (see the recipe below). Items below are the `pub` surface of `crates/shaar/src/lib.rs`; signatures are taken from the source. The two binaries are the reference callers: `crates/shaar-server/src/main.rs`, `crates/shaar-client/src/main.rs`, and the public-API integration tests `crates/shaar/tests/sdk_network.rs`.
 
 ## Detached Direct consumer checkout
 
-This recipe assumes the product checkout is at `../shaar-stack`, with its prepared `target/` trees, and an independent consumer application is at `../shaar-sdk-consumer`. The consumer has its own workspace and lockfile; it is not a member of the product workspace. In `../shaar-sdk-consumer/Cargo.toml`:
+This recipe assumes the product checkout is at `../shaar-stack`, with its source trees prepared under `target/` (CI does it with the prepare-sources action; on a machine that holds the pinned archives, `.github/actions/prepare-sources/local_prepare.py` runs the same prepare-only recipes offline), and an independent consumer application is at `../shaar-sdk-consumer`. The consumer has its own workspace and lockfile; it is not a member of the product workspace. The consumer manifest is not hand-written: the product root `Cargo.toml` owns the `[patch.crates-io]` table that redirects crates-io dependencies to the prepared source trees under `target/`, and the consumer workspace must carry the same patch entries rebased to its own location, plus a `shaar` path dependency on the product's `crates/shaar` and the pinned `tokio` declaration. Generate it by running, from the product checkout root:
 
-```toml
-[workspace]
-resolver = "3"
-
-[package]
-name = "shaar-sdk-consumer"
-version = "0.1.0"
-edition = "2024"
-publish = false
-
-[dependencies]
-shaar = { path = "../shaar-stack/crates/shaar" }
-tokio = { version = "=1.54.1", features = ["io-util", "macros", "rt-multi-thread"] }
-
-[patch.crates-io]
-hickory-resolver = { path = "../shaar-stack/target/p2p/resolver/hickory-resolver-0.26.3" }
-libp2p-dns = { path = "../shaar-stack/target/p2p/dns/libp2p-dns-0.45.0" }
-libp2p-kad = { path = "../shaar-stack/target/p2p/kad/libp2p-kad-0.49.0" }
-simple-dns = { path = "../shaar-stack/target/p2p/simple-dns/simple-dns-0.12.0" }
-libp2p-relay = { path = "../shaar-stack/target/p2p/relay/libp2p-relay-0.22.0" }
-n0-mainline = { path = "../shaar-stack/target/native-graph/n0-mainline-0.7.0" }
-n0-future = { path = "../shaar-stack/target/native-graph/n0-future-0.3.2" }
-serde_bencode = { path = "../shaar-stack/target/native-graph/serde_bencode-0.2.4" }
-iroh-dns = { path = "../shaar-stack/target/native-graph/iroh-dns-1.3.0" }
-multibase = { path = "../shaar-stack/target/native-graph/multibase-0.9.3" }
-libp2p-swarm = { path = "../shaar-stack/target/p2p/swarm/libp2p-swarm-0.48.0" }
-noq-proto = { path = "../shaar-stack/target/backend/noq-proto/noq-proto-1.3.0" }
-iroh = { path = "../shaar-stack/target/backend/iroh/iroh-1.3.0" }
-noq = { path = "../shaar-stack/target/backend/noq/noq-1.3.0" }
+```sh
+python -I .github/actions/prepare-sources/sdk-consumer/render_consumer_manifest.py Cargo.toml ../shaar-sdk-consumer/Cargo.toml
 ```
 
-Use a binary root beginning with `#![forbid(unsafe_code)]`. To demonstrate the bounded public API path, copy `../shaar-stack/.github/actions/prepare-sources/sdk-consumer/src/main.rs` to `src/main.rs`. It starts an in-process handler Server and a Client explicitly configured for `Network::Direct`, exchanges and compares 300,000 exact binary bytes, reports a nonzero mismatch error, then shuts down Client before Server. With the product sources prepared, from the consumer application directory generate and verify its lock without hand-writing it:
+The helper reads the product root manifest and writes the consumer `Cargo.toml` with every `[patch.crates-io]` entry rebased to a forward-slash path. It fails with a nonzero status, and writes nothing, when the table is missing or empty, when an entry or another patch source carries more than a plain `path` (the helper cannot copy it faithfully), or when a patch target is absent: the message names the missing path and says that the product sources must be prepared first. It never falls back to the crates.io registry. CI runs this recipe on every change of the fixture, in a consumer directory whose name contains a space and which is not the checked-in fixture directory. Use a binary root beginning with `#![forbid(unsafe_code)]`. To demonstrate the bounded public API path, copy `../shaar-stack/.github/actions/prepare-sources/sdk-consumer/src/main.rs` to `src/main.rs`. It starts an in-process handler Server and a Client explicitly configured for `Network::Direct`, exchanges and compares 300,000 exact binary bytes, reports a nonzero mismatch error, then shuts down Client before Server. With the product sources prepared, from the consumer application directory generate and verify its lock without hand-writing it:
 
 ```sh
 cp ../shaar-stack/Cargo.lock Cargo.lock
