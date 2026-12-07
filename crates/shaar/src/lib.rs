@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::print_stderr))]
 //! Identity, startup configuration and bounded native endpoints for Sha'ar Stack.
 
 // The guide example is compiled as part of the crate and names it `shaar`, as a user would.
@@ -13,7 +14,7 @@ pub mod startup;
 
 pub use network::ServiceStream;
 pub use startup::facade::{
-    AllowAction, AllowList, AllowListError, Client, ClientBuilder, Handler, KeyError, Network,
-    NetworkSpec, PeerKey, RunningClient, RunningServer, SdkError, Server, ServerBuilder, Service,
-    allowlist_command,
+    AllowAction, AllowList, AllowListError, Client, ClientBuilder, Handler, KeyError, LogSink,
+    Network, NetworkSpec, PeerKey, RunningClient, RunningServer, SdkError, Server, ServerBuilder,
+    Service, allowlist_command,
 };

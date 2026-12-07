@@ -78,7 +78,7 @@ impl Ground for Real {
             let (_keep, cancel) = watch::channel(false);
             let done =
                 spray::run_easy_agreed(&mut port, &agreement, &mut Rng::from_os(), cancel).await;
-            eprintln!("{}", done.line(Role::Easy));
+            crate::network::observe::emit(done.line(Role::Easy));
             // The endpoint heard is the hard side's; the spray socket is the one it heard us on, and
             // this side accepts the handshake that the hard side dials.
             if let (Some(sink), Some(peer)) = (sink, done.found) {
@@ -100,7 +100,7 @@ impl Ground for Real {
             // The sender stays alive for the whole run: dropping it would cancel the trial.
             let (_keep, cancel) = watch::channel(false);
             let done = spray::run_hard_agreed(&mut UdpOpener, &agreement, cancel).await;
-            eprintln!("{}", done.line(Role::Hard));
+            crate::network::observe::emit(done.line(Role::Hard));
             // The socket that heard the easy side holds the mapping that the hit created.
             if let (Some((sink, key)), Some(hit)) = (sink, done.found) {
                 sink.deliver(hit.port, hit.peer, HitDirection::Dial(key))
@@ -332,7 +332,7 @@ impl<G: Ground> SprayDial<G> {
         } else {
             "no-answer"
         };
-        eprintln!("{}", offer_line(outcome, left, began.elapsed(), Some(role)));
+        crate::network::observe::emit(offer_line(outcome, left, began.elapsed(), Some(role)));
         let Some(agreement) = agreement else {
             self.silent += 1;
             if self.silent < MAX_SILENT {
@@ -358,7 +358,7 @@ impl<G: Ground> SprayDial<G> {
     /// Prints the line of a skipped Offer unless its reason was already printed.
     fn skip(&mut self, reason: &'static str, left: Duration) {
         if let Some(line) = self.note_skip(reason, left) {
-            eprintln!("{line}");
+            crate::network::observe::emit(line);
         }
     }
 }

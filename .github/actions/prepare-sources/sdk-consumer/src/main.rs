@@ -2,6 +2,7 @@
 
 use std::error::Error;
 use std::io;
+use std::sync::{Arc, Mutex};
 
 use shaar::identity::Identity;
 use shaar::{AllowList, Client, Network, PeerKey, Server, ServiceStream};
@@ -14,15 +15,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let server_key = PeerKey::of(&server_identity);
     let client_key = PeerKey::of(&client_identity);
 
+    let server_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    let server_capture = server_lines.clone();
     let server = Server::builder(server_identity)
         .allow(AllowList::new([client_key])?)
         .bind("127.0.0.1:0".parse()?)
         .network(Network::Direct)
+        .log_sink(move |line: &str| server_capture.lock().unwrap().push(line.to_owned()))
         .handler(move |peer: PeerKey, mut stream: ServiceStream| async move {
             if peer != client_key {
-                eprintln!(
-                    "SDK_CONSUMER_PEER_MISMATCH: handler saw unexpected peer; refusing echo"
-                );
+                eprintln!("SDK_CONSUMER_PEER_MISMATCH: handler saw unexpected peer; refusing echo");
                 let _ = stream.shutdown().await;
                 return;
             }
@@ -37,12 +39,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .start()
         .await?;
 
+    let client_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    let client_capture = client_lines.clone();
     let client = match async {
         Client::builder(client_identity, server_key)
             .server_address(server.local_addr().ok_or_else(|| {
                 io::Error::other("started direct Server did not expose its loopback address")
             })?)
             .network(Network::Direct)
+            .log_sink(move |line: &str| client_capture.lock().unwrap().push(line.to_owned()))
             .build()?
             .start()
             .await
@@ -90,5 +95,19 @@ async fn main() -> Result<(), Box<dyn Error>> {
     exchange?;
     client_shutdown?;
     server_shutdown?;
+    assert!(
+        server_lines
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.starts_with("shaar: serve ended"))
+    );
+    assert!(
+        !client_lines
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.starts_with("shaar: serve ended"))
+    );
     Ok(())
 }

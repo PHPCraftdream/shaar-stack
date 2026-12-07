@@ -139,7 +139,7 @@ pub(super) async fn run_parts(
                     // Local accept hiccups never kill the client; the retry is
                     // paced so a persistent failure cannot spin the loop.
                     Err(_) => {
-                        eprintln!("shaar: local accept failed");
+                        crate::network::observe::emit_str("shaar: local accept failed");
                         tokio::select! {
                             biased;
                             () = &mut *shutdown => break,
@@ -182,7 +182,7 @@ pub(super) async fn run_parts(
             }, if pump.is_some() && !parts.pump_finished => {
                 parts.pump_finished = true;
                 if driven.is_err() {
-                    eprintln!("shaar: ygg pump stopped");
+                    crate::network::observe::emit_str("shaar: ygg pump stopped");
                 }
             },
         }

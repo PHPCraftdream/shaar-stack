@@ -198,7 +198,7 @@ where
         }
         let probed = addresses.len();
         let found = answering_address(addresses, slice, &probe).await.is_some();
-        eprintln!("{}", scan_line("server", ring, probed, found));
+        crate::network::observe::emit(scan_line("server", ring, probed, found));
         found
     };
     let (listed, walked) = tokio::join!(listed, walked);
@@ -231,7 +231,7 @@ where
     addresses.insert(0, centre);
     let probed = addresses.len();
     let found = answering_address(addresses, SCAN_SLICE, &probe).await;
-    eprintln!("{}", scan_line("client", ring, probed, found.is_some()));
+    crate::network::observe::emit(scan_line("client", ring, probed, found.is_some()));
     match found {
         Some(address) => connect(address).await,
         None => Err(NetworkError::Deadline),
