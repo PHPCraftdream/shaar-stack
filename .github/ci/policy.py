@@ -178,6 +178,11 @@ IDENTITY_PROCESS_INPUTS = frozenset(
     ))
 # Bin targets whose tests only compile with manifest required-features enabled.
 REQUIRED_FEATURES = {("shaar-server", "bin", "shaar"): ("unified",)}
+# Cases whose real-time windows lie near the 4 s path idle and the 5 s connection idle of the product. Each runs
+# in its own test process after the ordinary batches, so a loaded runner cannot starve its transport (FLAKE-NEG-W2).
+ISOLATED_CASES = frozenset({
+    "network::admission::negotiation_tests::native_loss_is_observed_while_the_same_signaling_connection_stays_alive",
+})
 
 
 def target(package, filters=("",), kind=None, name=None, features=None):

@@ -299,7 +299,9 @@ impl Server {
     }
 
     /// Replaces the service, for example to serve a configuration file's
-    /// Server with a handler.
+    /// Server with a handler. A fixed-target replacement is validated with
+    /// the configuration's rules (`target`, loopback, non-zero port) when
+    /// the Server starts; an invalid target fails that start or run.
     pub fn with_service(mut self, service: Service) -> Self {
         self.service = service;
         self
@@ -396,6 +398,13 @@ impl Server {
             address_key,
             log_sink: _,
         } = self;
+        // A fixed-target replacement must reach the configuration: the
+        // composed role serves `config.target()`, not the facade's service
+        // value. This validates through the config rules before any
+        // networking, so an invalid target fails the fallible start/run.
+        if let Service::Target(target) = &service {
+            config.set_target(*target).map_err(SdkError::Config)?;
+        }
         if config.network().is_some() {
             composed(
                 &mut config,

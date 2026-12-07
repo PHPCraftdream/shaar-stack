@@ -151,6 +151,7 @@ same owner-only rules as the identity key file.
 | `Identity::create_new(path).await -> Result<Identity, IdentityError>` | Creates the key file exclusively; never overwrites. |
 | `Identity::load(path).await` | Loads an existing file; malformed, inaccessible or insecure-permission files are errors. |
 | `Identity::load_or_create(path).await` | Loads, or creates only if the file did not exist when opened; under a race the loser gets an error, not a second identity. |
+| `Identity::export_text()`, `Identity::from_text(&str)` | The portable text form of the identity (base58 with a checksum) and its in-memory import: no file, no runtime. Wrong characters, length, version or checksum are typed errors (`InvalidKeyText`, `KeyChecksum`) that never echo the text. The format is shared with `AddressKey`, so an identity text also decodes as an address key and the other way round: keep the two secrets apart. The text is the secret itself. |
 | `public_key_bytes() -> [u8; 32]` | Ed25519 public key. |
 | `peer_id_bytes() -> [u8; 38]` | libp2p PeerId bytes. |
 | `ygg_address() -> Ipv6Addr` | Key-derived Yggdrasil address (one-way). |

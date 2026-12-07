@@ -11,9 +11,10 @@ use tokio::net::TcpListener;
 use tokio::time::timeout;
 
 use super::identity;
+use crate::config::{ConfigError, ValidationKind};
 use crate::network::ServiceStream;
 use crate::startup::facade::{
-    AllowList, Client, PeerKey, RunningClient, RunningServer, SdkError, Server,
+    AllowList, Client, PeerKey, RunningClient, RunningServer, SdkError, Server, Service,
 };
 
 pub(super) const WAIT: Duration = Duration::from_secs(20);
@@ -81,6 +82,31 @@ pub(super) async fn echo_target() -> (SocketAddr, Arc<AtomicUsize>) {
             tokio::spawn(async move {
                 let _ = tokio::io::copy(&mut read, &mut write).await;
                 let _ = write.shutdown().await;
+            });
+        }
+    });
+    (address, accepted)
+}
+
+/// A TCP service that answers every request with one fixed reply and counts
+/// accepted connections; distinct replies distinguish two targets.
+pub(super) async fn reply_target(reply: &'static [u8]) -> (SocketAddr, Arc<AtomicUsize>) {
+    let listener = timeout(WAIT, TcpListener::bind(loopback()))
+        .await
+        .expect("listener binds in time")
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&accepted);
+    tokio::spawn(async move {
+        while let Ok(Ok((stream, _))) = timeout(WAIT, listener.accept()).await {
+            count.fetch_add(1, Ordering::SeqCst);
+            let (mut read, mut write) = stream.into_split();
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                let _ = timeout(WAIT, read.read_to_end(&mut request)).await;
+                let _ = timeout(WAIT, write.write_all(reply)).await;
+                let _ = timeout(WAIT, write.shutdown()).await;
             });
         }
     });
@@ -203,6 +229,110 @@ async fn a_key_outside_the_allowlist_reaches_neither_the_handler_nor_the_target(
     assert_eq!(accepted.load(Ordering::SeqCst), 1);
     handled.shutdown().await.unwrap();
     forwarded.shutdown().await.unwrap();
+}
+
+/// Asserts that a start failure is the config validation error for `target`.
+fn assert_target_validation(error: SdkError, kind: ValidationKind) {
+    match error {
+        SdkError::Config(ConfigError::Validation { field, kind: got }) => {
+            assert_eq!(field, "target");
+            assert_eq!(got, kind);
+        }
+        other => panic!("expected a target validation error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_target_replacement_serves_only_the_new_target() {
+    let (original, original_accepted) = reply_target(b"reply from target A").await;
+    let (replacement, replacement_accepted) = reply_target(b"reply from target B").await;
+    let server = timeout(
+        WAIT,
+        server_builder()
+            .forward_to(original)
+            .build()
+            .unwrap()
+            .with_service(Service::Target(replacement))
+            .start(),
+    )
+    .await
+    .expect("replacement Server starts in time")
+    .unwrap();
+    let client = timeout(WAIT, client_of(2, &server))
+        .await
+        .expect("client starts in time")
+        .unwrap();
+    assert_eq!(exchange(&client, b"request").await, b"reply from target B");
+    assert_eq!(replacement_accepted.load(Ordering::SeqCst), 1);
+    assert_eq!(original_accepted.load(Ordering::SeqCst), 0);
+    timeout(WAIT, client.shutdown())
+        .await
+        .expect("client shuts down in time")
+        .unwrap();
+    timeout(WAIT, server.shutdown())
+        .await
+        .expect("server shuts down in time")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_invalid_target_replacement_fails_the_start_with_the_config_rules() {
+    let (original, _) = reply_target(b"reply from target A").await;
+    let cases = [
+        ("192.0.2.1:80".parse().unwrap(), ValidationKind::NotLoopback),
+        (loopback(), ValidationKind::InvalidPort),
+    ];
+    for (target, kind) in cases {
+        let error = timeout(
+            WAIT,
+            server_builder()
+                .forward_to(original)
+                .build()
+                .unwrap()
+                .with_service(Service::Target(target))
+                .start(),
+        )
+        .await
+        .expect("an invalid replacement start resolves in time")
+        .expect_err("an invalid replacement target must fail the start");
+        assert_target_validation(error, kind);
+    }
+}
+
+#[tokio::test]
+async fn a_handler_replacement_still_serves_admitted_clients() {
+    let (target, accepted) = reply_target(b"reply from target A").await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let server = timeout(
+        WAIT,
+        server_builder()
+            .forward_to(target)
+            .build()
+            .unwrap()
+            .with_service(Service::Handler(Arc::new(pong_handler(Arc::clone(&calls)))))
+            .start(),
+    )
+    .await
+    .expect("handler replacement Server starts in time")
+    .unwrap();
+    let client = timeout(WAIT, client_of(2, &server))
+        .await
+        .expect("client starts in time")
+        .unwrap();
+    assert_eq!(
+        exchange(&client, b"ping").await,
+        format!("pong:ping:{}", key(2)).into_bytes()
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(accepted.load(Ordering::SeqCst), 0);
+    timeout(WAIT, client.shutdown())
+        .await
+        .expect("client shuts down in time")
+        .unwrap();
+    timeout(WAIT, server.shutdown())
+        .await
+        .expect("server shuts down in time")
+        .unwrap();
 }
 
 #[tokio::test]

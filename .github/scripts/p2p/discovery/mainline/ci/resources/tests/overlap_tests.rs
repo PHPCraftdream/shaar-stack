@@ -441,9 +441,10 @@ fn overlap_events_redact_endpoints_and_type_fields() {
                         assert!(!form.contains(ip));
                         assert!(!form.contains(&ip_number.to_string()));
                         assert!(!form.contains(&ip_hex));
-                        assert!(!form.contains(&port.to_string()));
-                        assert!(!form.contains(&port_hex));
                     }
+                    // A clock value may contain the digits of a port: compare exactly.
+                    assert_ne!(*number, u64::from(port));
+                    assert_ne!(*number, u64::from(ip_number));
                 }
                 Value::Bool(_) => {}
                 Value::Text(text) => {

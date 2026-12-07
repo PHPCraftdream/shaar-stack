@@ -135,6 +135,16 @@ def selected_cases(listing, ignored_listing, filters):
     return chosen, sorted(name for name in ignored if any(selector in name for selector in filters))
 
 
+def planned_batches(names):
+    """Ordinary batches first, then every isolated case alone; each item is (names, runs_alone)."""
+    ordinary = [name for name in names if name not in POLICY.ISOLATED_CASES]
+    isolated = [name for name in names if name in POLICY.ISOLATED_CASES]
+    for batch in batches(ordinary):
+        yield batch, False
+    for name in isolated:
+        yield [name], True
+
+
 def batches(names, limit=12000):
     batch, length = [], 0
     for name in names:
@@ -183,8 +193,9 @@ def tests(targets):
             raise ValueError("ignored test listing failed")
         cases, skipped = selected_cases(listing, ignored, spec["filters"])
         executed = []
-        for batch_index, batch in enumerate(batches(cases)):
-            output, status = capture(arguments + ["--", "--exact", "--color", "never", *batch],
+        for batch_index, (batch, alone) in enumerate(planned_batches(cases)):
+            threads = ["--test-threads=1"] if alone else []
+            output, status = capture(arguments + ["--", "--exact", "--color", "never", *threads, *batch],
                                      directory / f"{index}-run-{batch_index}.log")
             if status:
                 receipt.append({**spec, "status": "failed", "exit_code": status,
@@ -209,6 +220,9 @@ def tests(targets):
 def self_test():
     global ROOT
     original = ROOT
+    alone = sorted(POLICY.ISOLATED_CASES)
+    if list(planned_batches(["a::one", *alone, "b::two"])) != [(["a::one", "b::two"], False)] + [([name], True) for name in alone]:
+        raise ValueError("isolated cases must run alone after the ordinary batches")
     directory = original / "target/ci-selected/self-test"
     fixture = directory / "workspace"
     source = fixture / "crates/shaar-p2p/src/lib.rs"

@@ -249,8 +249,15 @@ impl super::KrpcSocket {
             return Err(ResourceError::Encode);
         }
 
-        let get_target = match &request.request_type {
-            crate::common::RequestTypeSpecific::GetValue(args) => Some(*args.target.as_bytes()),
+        let get_trace = match &request.request_type {
+            crate::common::RequestTypeSpecific::GetValue(args)
+                if self
+                    .owned
+                    .as_ref()
+                    .is_some_and(|owned| owned.resources.wants_get_trace()) =>
+            {
+                Some((*args.target.as_bytes(), args.salt.clone()))
+            }
             _ => None,
         };
         let message = self.request_message(tid, request);
@@ -317,9 +324,9 @@ impl super::KrpcSocket {
                 tid: Some(tid),
                 deadline,
             });
-        if let Some(target) = get_target {
+        if let Some((target, salt)) = get_trace {
             let owned = self.owned.as_mut().expect("admitted owner");
-            owned.resources.trace_get(tid, operation, target);
+            owned.resources.trace_get(tid, operation, target, salt);
         }
         Ok(tid)
     }
