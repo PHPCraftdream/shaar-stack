@@ -393,15 +393,15 @@ impl LoopbackPeer {
             };
             self.reply(source, reply).await;
             if let (b"get", Some(actual)) = (method.as_slice(), target) {
-                if actual == record_target {
-                    if let Some(signal) = record_empty.take() {
-                        let _ = signal.send(());
-                    }
+                if actual == record_target
+                    && let Some(signal) = record_empty.take()
+                {
+                    let _ = signal.send(());
                 }
-                if actual == synthetic_target {
-                    if let Some(signal) = synthetic_served.take() {
-                        let _ = signal.send(());
-                    }
+                if actual == synthetic_target
+                    && let Some(signal) = synthetic_served.take()
+                {
+                    let _ = signal.send(());
                 }
             }
         }
