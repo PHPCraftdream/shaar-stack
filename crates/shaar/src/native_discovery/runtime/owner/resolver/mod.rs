@@ -18,7 +18,7 @@ use crate::native_discovery::policy::{
     ClockSample as PolicyClock, CompletedQuery, PolicyOwner, PreparedQuery, QuerySource,
     RecordError, RecordObservation,
 };
-use crate::network::observe::PortMapping;
+use crate::network::observe::{self, PortMapping};
 
 /// Owner-wide delivery budget: at most this many results (network or
 /// cached) can be held by callers at once.
@@ -339,12 +339,14 @@ impl Window {
             (None, Some(_)) => ("skipped", "none"),
             (None, None) => ("skipped", "failed"),
         };
-        eprintln!(
-            "{}",
-            probe_line(outcome, &self.lookup, info, start.elapsed().as_millis())
-        );
+        observe::emit(probe_line(
+            outcome,
+            &self.lookup,
+            info,
+            start.elapsed().as_millis(),
+        ));
         if let Some(line) = self.mapping.line() {
-            eprintln!("{line}");
+            observe::emit_str(line);
         }
     }
 }
@@ -536,7 +538,7 @@ pub(super) async fn reflexive_loop(
                 if value != sent {
                     sender.send_replace(value);
                     sent = value;
-                    eprintln!("{}", window_line("exposed", start.elapsed().as_millis()));
+                    observe::emit(window_line("exposed", start.elapsed().as_millis()));
                 }
             }
             if sent.is_some() || tokio::time::Instant::now() >= deadline {
@@ -572,7 +574,7 @@ pub(super) async fn reflexive_loop(
                 if value != sent {
                     sender.send_replace(value);
                     sent = value;
-                    eprintln!("{}", window_line("exposed", start.elapsed().as_millis()));
+                    observe::emit(window_line("exposed", start.elapsed().as_millis()));
                 }
             }
         }

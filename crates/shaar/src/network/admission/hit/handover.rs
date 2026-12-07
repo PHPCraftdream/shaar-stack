@@ -214,7 +214,7 @@ impl HitSink {
             }
             Err(error) => Err(failure_token(&error)),
         };
-        eprintln!("{}", outcome_line(outcome, started.elapsed(), counts, dir));
+        crate::network::observe::emit(outcome_line(outcome, started.elapsed(), counts, dir));
         outcome.is_ok()
     }
 }

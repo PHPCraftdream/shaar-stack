@@ -87,7 +87,7 @@ pub(super) fn outcome_line(
 
 fn announce(reported: &mut Option<Outcome>, result: &Result<Mapping, MapError>) {
     if let Some(line) = outcome_line(*reported, result) {
-        eprintln!("{line}");
+        crate::network::observe::emit(line);
     }
     *reported = Some(Outcome::of(result));
 }

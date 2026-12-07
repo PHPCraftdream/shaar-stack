@@ -3,6 +3,75 @@
 
 use shaar_p2p::HitSilence;
 
+use std::{cell::RefCell, fmt, sync::Arc};
+
+/// Receives one synchronous telemetry line from an SDK instance.
+///
+/// For each sink-installed SDK thread, calls occur once per line and in production order on that
+/// thread; different SDK threads may call concurrently. A successful joined shutdown/wait releases
+/// the sink and makes further callbacks impossible. Dropping a running handle only requests
+/// best-effort shutdown, so callbacks may continue until its role thread ends. Keep callbacks quick,
+/// nonblocking, and nonpanicking; do not call back into the same instance.
+pub trait LogSink: Send + Sync + 'static {
+    fn line(&self, line: &str);
+}
+
+impl<F> LogSink for F
+where
+    F: Fn(&str) + Send + Sync + 'static,
+{
+    fn line(&self, line: &str) {
+        self(line);
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct SinkHandle(Arc<dyn LogSink>);
+
+impl SinkHandle {
+    pub(crate) fn new(sink: impl LogSink) -> Self {
+        Self(Arc::new(sink))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shared(sink: Arc<dyn LogSink>) -> Self {
+        Self(sink)
+    }
+}
+
+impl fmt::Debug for SinkHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("LogSink(..)")
+    }
+}
+
+thread_local! {
+    static CURRENT_SINK: RefCell<Option<SinkHandle>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn install_sink(sink: Option<SinkHandle>) {
+    CURRENT_SINK.with(|slot| *slot.borrow_mut() = sink);
+}
+
+pub(crate) fn current_sink() -> Option<SinkHandle> {
+    CURRENT_SINK.with(|slot| slot.borrow().clone())
+}
+
+pub fn emit(line: String) {
+    emit_str(&line);
+}
+
+/// The single stderr fallback of the crate: no sink is installed on this thread.
+#[allow(clippy::print_stderr)]
+pub(crate) fn emit_str(line: &str) {
+    let sink = current_sink();
+    if let Some(sink) = sink {
+        sink.0.line(line);
+    } else {
+        eprintln!("{line}");
+    }
+}
+
 /// The client's line when one record lookup has finished. `outcome` is `found`, `not-found` or
 /// `failed:<token>`; `record` counts the addresses the record held; `late` says that the route
 /// decision had already stopped waiting for this lookup.

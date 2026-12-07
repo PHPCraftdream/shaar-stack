@@ -15,6 +15,7 @@ use super::text::{Network, Text};
 use super::{AllowList, PeerKey, SdkError};
 use crate::config::{Fallback, PublishAddress, ServerConfig, ServerOverrides, load_server};
 use crate::identity::{AddressKey, Identity};
+use crate::network::observe::{LogSink, SinkHandle};
 use crate::network::{
     Endpoint, ForwardError, Limits, NetworkError, ServeReport, ServiceStream, Session,
 };
@@ -83,6 +84,7 @@ pub struct ServerBuilder {
     address_key_file: Option<PathBuf>,
     address_key: Option<AddressKey>,
     bind: Option<SocketAddr>,
+    log_sink: Option<SinkHandle>,
 }
 
 impl ServerBuilder {
@@ -97,6 +99,7 @@ impl ServerBuilder {
             address_key_file: None,
             address_key: None,
             bind: None,
+            log_sink: None,
         }
     }
 
@@ -160,6 +163,17 @@ impl ServerBuilder {
         self
     }
 
+    /// Sets or replaces the synchronous per-instance [`LogSink`] for this
+    /// Server's SDK threads. With a sink configured, [`Server::run`] uses the
+    /// dedicated role thread; without one, it retains caller-runtime behavior.
+    /// Callbacks follow the trait's per-thread order and lifecycle contract.
+    /// Successful joined shutdown releases it; dropping while running is
+    /// best-effort and may allow calls until exit.
+    pub fn log_sink(mut self, sink: impl LogSink) -> Self {
+        self.log_sink = Some(SinkHandle::new(sink));
+        self
+    }
+
     /// Validates everything and builds the Server; nothing is bound or contacted yet.
     pub fn build(self) -> Result<Server, SdkError> {
         if self.address_key.is_some() && self.address_key_file.is_some() {
@@ -216,6 +230,7 @@ impl ServerBuilder {
             allow: self.allow,
             service,
             address_key: self.address_key,
+            log_sink: self.log_sink,
         })
     }
 }
@@ -228,6 +243,7 @@ pub struct Server {
     allow: AllowList,
     service: Service,
     address_key: Option<AddressKey>,
+    log_sink: Option<SinkHandle>,
 }
 
 impl Server {
@@ -278,6 +294,7 @@ impl Server {
             allow,
             service,
             address_key: None,
+            log_sink: None,
         }
     }
 
@@ -285,6 +302,16 @@ impl Server {
     /// Server with a handler.
     pub fn with_service(mut self, service: Service) -> Self {
         self.service = service;
+        self
+    }
+
+    /// Sets or replaces the synchronous per-instance [`LogSink`] for this
+    /// configured Server and its SDK threads. With a sink configured,
+    /// [`Server::run`] uses the dedicated role thread; without one, it retains
+    /// caller-runtime behavior. Successful joined shutdown releases it; dropping
+    /// while running is best-effort and may allow calls until exit.
+    pub fn with_log_sink(mut self, sink: impl LogSink) -> Self {
+        self.log_sink = Some(SinkHandle::new(sink));
         self
     }
 
@@ -305,13 +332,26 @@ impl Server {
         self.address_key.as_ref()
     }
 
-    /// Serves on the caller's runtime until `shutdown` completes or a terminal
-    /// error occurs, then shuts down in order. The future is not `Send`; use
-    /// [`Server::start`] to serve from a spawned task.
+    /// Serves on the caller's runtime when no sink is configured. With a sink,
+    /// serves on the same dedicated role thread as [`Server::start`], selecting
+    /// between this future and role completion, then joins shutdown on request.
+    /// The shutdown future is not required to be `Send`. A sink callback must
+    /// not call back into the same Server.
     /// cancel-safe: NO — dropping it leaves the shutdown to a best-effort drop.
     pub async fn run(self, shutdown: impl Future<Output = ()>) -> Result<(), SdkError> {
-        let mut shutdown = std::pin::pin!(shutdown);
-        self.drive(&mut shutdown, |_| {}).await
+        if self.log_sink.is_none() {
+            let mut shutdown = std::pin::pin!(shutdown);
+            return self.drive(&mut shutdown, |_| {}).await;
+        }
+        let mut running = self.start().await?;
+        let role_result = tokio::select! {
+            result = running.running.wait() => Some(result),
+            () = shutdown => None,
+        };
+        match role_result {
+            Some(result) => result,
+            None => running.running.shutdown().await,
+        }
     }
 
     /// Serves on a thread of its own and returns once the Server is up; the
@@ -321,6 +361,7 @@ impl Server {
         let address = self.address();
         let running = runtime::spawn(
             "shaar-server",
+            self.log_sink.clone(),
             move |stop, mut ready: Ready<Option<SocketAddr>>| async move {
                 let mut stop = std::pin::pin!(stop.wait());
                 let outcome = self
@@ -352,6 +393,7 @@ impl Server {
             allow,
             service,
             address_key,
+            log_sink: _,
         } = self;
         if config.network().is_some() {
             composed(

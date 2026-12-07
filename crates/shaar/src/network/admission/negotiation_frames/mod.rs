@@ -138,8 +138,8 @@ pub(super) async fn require_native_delivery(
         a.checkpoint(sender);
         b.checkpoint(receiver);
         if a.native_tx && b.native_rx {
-            eprintln!(
-                "APP attribution: native STREAM tx/rx observed; custom STREAM/DATAGRAM tx/rx zero"
+            crate::network::observe::emit_str(
+                "APP attribution: native STREAM tx/rx observed; custom STREAM/DATAGRAM tx/rx zero",
             );
             return;
         }

@@ -21,6 +21,7 @@ use std::{
     time::Duration,
 };
 
+use crate::network::observe;
 use iroh_base::PublicKey;
 use tokio::time::{Instant, timeout_at};
 
@@ -596,7 +597,7 @@ pub(crate) fn ports_line(role: &str, own: &[SocketAddr], peer: &[SocketAddr]) ->
 }
 
 pub(crate) fn trace_ports(role: &str, own: &[SocketAddr], peer: &[SocketAddr]) {
-    eprintln!("{}", ports_line(role, own, peer));
+    observe::emit(ports_line(role, own, peer));
 }
 
 /// The Server's trace of one received Offer: how many candidates it offered and
@@ -606,14 +607,16 @@ pub(crate) fn offer_line(offered: usize, answer: &str) -> String {
 }
 
 pub(crate) fn trace_offer(offered: usize, answer: &str) {
-    eprintln!("{}", offer_line(offered, answer));
+    observe::emit(offer_line(offered, answer));
 }
 
 fn trace_attempt(role: &'static str, candidates: usize, reason: EndReason, started: Instant) {
-    eprintln!(
-        "{}",
-        trace_line(role, candidates, reason, started.elapsed().as_millis())
-    );
+    observe::emit(trace_line(
+        role,
+        candidates,
+        reason,
+        started.elapsed().as_millis(),
+    ));
 }
 
 #[cfg(test)]

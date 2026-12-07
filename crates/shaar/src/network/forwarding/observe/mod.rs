@@ -238,10 +238,10 @@ pub fn session_line(product: Product, path: RoutePath, outcome: SessionOutcome) 
     }
 }
 
-/// Emits one operator line on stderr.
-pub fn emit(line: String) {
-    eprintln!("{line}");
-}
+#[cfg(test)]
+pub(crate) use trace::current_sink;
+pub use trace::{LogSink, emit};
+pub(crate) use trace::{SinkHandle, emit_str, install_sink};
 
 /// Saturating elapsed milliseconds since `started`.
 pub fn elapsed_ms(started: std::time::Instant) -> u64 {

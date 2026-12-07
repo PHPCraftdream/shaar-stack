@@ -5,6 +5,7 @@ mod composed;
 mod direct;
 mod guide;
 mod peers;
+mod sink;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};

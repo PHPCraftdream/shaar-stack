@@ -16,6 +16,7 @@ use tokio::time::{Instant, timeout_at};
 
 use super::run::Datagrams;
 use super::{Counters, Rng};
+use crate::network::observe;
 use crate::network::signaling::punch::peer_claimed_probe_allowed;
 
 /// Most pings one discovery sends.
@@ -164,13 +165,13 @@ pub(crate) async fn open_socket(nodes: &KnownNodes) -> Option<(UdpSocket, Socket
     )
     .await;
     let report = counters.report();
-    eprintln!(
+    observe::emit(format!(
         "shaar: spray discover pings={} sent_bytes={} recv_bytes={} found={}",
         report.sent_datagrams,
         report.sent_bytes,
         report.recv_bytes,
         if found.is_some() { "yes" } else { "no" }
-    );
+    ));
     Some((socket, found?))
 }
 

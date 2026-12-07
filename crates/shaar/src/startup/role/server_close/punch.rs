@@ -15,6 +15,7 @@ use tokio::sync::mpsc;
 
 use super::spray::{Ground, Real, Spray};
 use crate::identity::{Identity, PeerKey};
+use crate::network::observe;
 use crate::network::signaling::punch::{
     self, Kind, OfferBatch, PunchChannel, PunchLink, PunchMessage, SendError,
 };
@@ -133,7 +134,7 @@ fn spawn_responder(
             }
         }
         if failed > 0 {
-            eprintln!("shaar: punch registration unavailable");
+            observe::emit_str("shaar: punch registration unavailable");
         }
         drive_links(channels, provider, probes, sink, resources, nodes).await;
     });

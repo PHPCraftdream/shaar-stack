@@ -60,6 +60,7 @@ let server = Server::builder(server_identity)
     .allow(AllowList::new([client_key])?)
     .bind("127.0.0.1:0".parse().unwrap())
     .handler(|peer: PeerKey, mut stream: ServiceStream| async move { /* serve one stream */ })
+    .log_sink(|line: &str| eprintln!("telemetry: {line}"))
     .build()?
     .start()
     .await?;
@@ -75,12 +76,12 @@ let mut stream = client.connect().await?;      // AsyncRead + AsyncWrite
 |---|---|
 | `PeerKey` | A public Ed25519 key: the address of a Server, the name of a Client. Text form 64 hex digits (parsing accepts either case and the key type's other text forms); `of(&Identity)`, `from_bytes`, `as_bytes`, `peer_id()` (libp2p text), `ygg_ip()`, `summary_lines()`. Ordered and hashable. |
 | `AllowList` | Distinct client keys, sorted. `new(keys)`, `parse(text)`, `read(path).await` use the allowlist file format and its bounds (256 entries counted before deduplication, 16,896 bytes) with the messages of the binary; `text_with` and `text_without` edit allowlist text keeping comments. |
-| `Server::builder(identity)` | `allow`, `forward_to(loopback target)` or `handler(..)` (one is required), `network(Network)`, `fallback`, `publish_address`, `address_key_file`, `address_key` (in-memory; see below), `bind` (direct shape only). `build()` renders ktav text and parses it with the rules of a file, so a builder value and a file value are validated identically and errors are the file's `ConfigError`s. |
-| `Server::from_config_file(path)` | Loads the identity from `key_file`, the clients from `allowlist_path` and the TCP service from `target`. `with_service(Service)` replaces the service. |
-| `Server::run(shutdown)` | Serves on the caller's runtime; the future is not `Send` (the roles are not). |
+| `Server::builder(identity)` | `allow`, `forward_to(loopback target)` or `handler(..)` (one is required), `network(Network)`, `fallback`, `publish_address`, `address_key_file`, `address_key` (in-memory; see below), `bind` (direct shape only), and `log_sink(impl LogSink)` to set/replace the synchronous instance sink. |
+| `Server::from_config_file(path)` / `Server::from_config(config, identity, allow)` | Loads or accepts a validated configuration; file form loads identity, clients and TCP target. `with_service(Service)` replaces the service; `with_log_sink(impl LogSink)` sets/replaces runtime telemetry. |
+| `Server::run(shutdown)` | Without a sink, serves on the caller's runtime. With `log_sink`/`with_log_sink`, serves on the dedicated thread used by `start`, selects caller shutdown against role completion, and joins shutdown on request; dropping the run future is not clean shutdown. |
 | `Server::start()` | Runs the Server on a thread of its own (a small runtime; the role future is driven there) and returns a `Send` `RunningServer` once it is up: `address()`, `local_addr()` (the native socket; a wildcard IP means all interfaces), `shutdown().await`, `wait().await`. |
 | `Handler` | `Fn(PeerKey, ServiceStream) -> impl Future<Output = ()>`; called once per admitted stream with the authenticated client key; at most 16 per client session; a panic ends that stream only. |
-| `Client::builder(identity, server)` | `server_address` (required for `Network::Direct`), `network`, `fallback`, `listen`, `address_key_file`, `address_key` (in-memory; see below). `Client::from_config_file(path)`. |
+| `Client::builder(identity, server)` | `server_address` (required for `Network::Direct`), `network`, `fallback`, `listen`, `address_key_file`, `address_key` (in-memory; see below), and `log_sink(impl LogSink)`; `build()` validates like a config file. `Client::from_config_file(path)` / `from_config(config, identity)` and `with_log_sink(impl LogSink)` are also available. |
 | `Client::start()` / `RunningClient` | `connect().await -> ServiceStream`; `local_addr()` (the loopback listener, when there is one: always in the composed shape, in the direct shape only when `listen` was set); `shutdown`, `wait`. The direct shape opens a QUIC stream on the session; the composed shape connects to the role's loopback listener, which forwards over the active path. |
 | `Network` | `Direct` (one QUIC socket, no discovery), `Public` (the defaults `init` writes) or `Custom(NetworkSpec { bootstrap, ygg_peers, relay })`. |
 | `ServiceStream` | One bidirectional byte stream. `shutdown()` finishes the sending side and keeps written bytes deliverable; dropping a stream that was not shut down resets it. |
@@ -89,6 +90,10 @@ let mut stream = client.connect().await?;      // AsyncRead + AsyncWrite
 Network defaults: bootstrap entries of `network.mainline.bootstrap` may be `host:port`; the composed roles resolve the names once at start (5 s deadline, first usable IPv4 of each), and `StartupError::BootstrapUnresolved` names the field when nothing is usable.
 
 Wire behaviour is unchanged (`shaar/tcp/1`); `Session::open_stream` and `Session::serve_streams` are the network-layer calls behind the facade.
+
+## Per-instance telemetry sink
+
+`LogSink` is a public `Send + Sync + 'static` callback trait (`fn line(&self, line: &str)`), blanket-implemented for compatible closures. Set or replace it using `ServerBuilder::log_sink`, `ClientBuilder::log_sink`, `Server::with_log_sink`, or `Client::with_log_sink`. For each line, callback is synchronous and once-only on the SDK thread producing it, preserving per-thread order; separate SDK threads may call concurrently. Callbacks should be quick, nonblocking, nonpanicking, and must not call back into the same instance. Runtime telemetry in scope is routed to the sink instead of stderr; without one, existing stderr output and ordering are retained. CLI/main-thread observations, NAT diagnostics and the lines printed by the two Ygg crates are excluded; DHT tracing remains global. Successful joined `shutdown()` or `wait()` releases the sink and no callback occurs afterwards. Dropping a running handle requests best-effort shutdown; callbacks can continue until its role thread ends. `Server::run` keeps caller-runtime semantics without a sink; with a sink it runs on the dedicated role thread, selects caller shutdown against role completion, and joins on shutdown request.
 
 ## Encrypted address publication with an in-memory key
 
