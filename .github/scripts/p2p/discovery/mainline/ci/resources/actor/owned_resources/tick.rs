@@ -304,9 +304,6 @@ impl Actor {
                 }
             }
         }
-        // A park created above is serviced in this same tick, so a ready table or
-        // drained other work releases it at once instead of one tick later.
-        self.service_owned_reseed_parks(tokio::time::Instant::now());
         let now = tokio::time::Instant::now();
         let mut retry_deadline = false;
         let mut retry_errors: Vec<(Id, PutError)> = Vec::new();
