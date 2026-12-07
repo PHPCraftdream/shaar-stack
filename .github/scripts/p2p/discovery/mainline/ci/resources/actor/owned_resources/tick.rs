@@ -187,6 +187,20 @@ impl Actor {
             // maintenance, failures, all-timeout (never network-completed) walks and
             // non-empty or cap-exhausted results never park; the park rides the
             // existing tick/wake only.
+            #[cfg(test)]
+            eprintln!(
+                "RESEED-DIAG target={:?} pending_put={} terminal_put_failure={} own_id={} eligible={} net_completed={} net_error={} rounds={} cap={} owner_error={:?}",
+                target,
+                pending_put,
+                terminal_put_failure.is_some(),
+                target == *self.core.routing_table.id(),
+                query.owned_reseed_eligible(),
+                query.owned_network_completed(),
+                query.owned_had_network_error(),
+                self.socket.owned_get_rounds(operation),
+                query.owned_effective_round_cap(&self.socket),
+                query.owner_error(),
+            );
             if !pending_put
                 && terminal_put_failure.is_none()
                 && target != *self.core.routing_table.id()
