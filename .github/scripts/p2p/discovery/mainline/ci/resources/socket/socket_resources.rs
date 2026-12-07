@@ -192,7 +192,8 @@ impl SocketResources {
         self.walks.is_some() || crate::resource::overlap_enabled()
     }
 
-    /// A GET request was queued; the overlap diagnostic follows it when it is on.
+    /// A GET request was queued; the overlap diagnostic follows it when it is on. The stored
+    /// round count of the operation is 1-based, so the first admitted batch is round 0.
     pub(crate) fn trace_get(
         &mut self,
         tid: u32,
@@ -200,11 +201,12 @@ impl SocketResources {
         target: [u8; 20],
         salt: Option<Box<[u8]>>,
     ) {
+        let round = self.owned_get_rounds(operation).saturating_sub(1);
         if self.walks.is_none() {
             self.walks = crate::resource::WalkTracker::enabled().map(Box::new);
         }
         if let Some(walks) = self.walks.as_mut() {
-            walks.admit(tid, operation.value(), target, salt);
+            walks.admit(tid, operation.value(), target, salt, round);
         }
     }
 
