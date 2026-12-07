@@ -607,7 +607,7 @@ class RootDeclarationTests(TempCase):
             errors = self.check(tmp, lib=lib)
             self.assertEqual(len(errors), 1)
             self.assertIn("origin path differs", errors[0])
-            self.assertIn("identity::ServiceStream", errors[0])
+            self.assertIn("declared identity", errors[0])
         exports, modules, errors = cs.parse_root_declarations(self.lib_rs())
         self.assertEqual(errors, [])
         self.assertEqual(modules, set(self.MODULES))

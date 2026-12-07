@@ -368,7 +368,7 @@ def parse_root_declarations(
             continue
         if (line.startswith("extern crate") or line.startswith("mod ")
                 or line.startswith("use ")):
-            if re.search(r"pub", line):
+            if re.search(r"\bpub\b", line):
                 errors.append(f"{ROOT_LIB}: pub inside a skipped declaration {line!r}")
                 break
             hidden = False  # intervening item: any pending attribute is spent

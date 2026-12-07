@@ -389,19 +389,32 @@ mod tests {
                 .expect("link open");
             assert_eq!(epoch_of(first), 2);
 
-            // Flood without reading: at most one queue of messages is kept, nothing blocks.
+            // Flood without reading: nothing blocks and at most one queue of messages is kept.
             for epoch in 10..10 + 3 * PEER_QUEUE as u32 {
                 let _ = from_a.send(&offer(epoch), budget).await;
             }
+            // Sends return before delivery: let the flood settle with the queue full and
+            // unread, so the drain below cannot refill it from messages still in flight.
+            let mut stable = 0;
+            timeout(Duration::from_secs(10), async {
+                while stable < 5 {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    stable = if link.inbound.len() == PEER_QUEUE {
+                        stable + 1
+                    } else {
+                        0
+                    };
+                }
+            })
+            .await
+            .expect("the flood fills the queue and settles");
             let mut kept = 0;
-            while timeout(Duration::from_millis(500), link.recv_raw())
-                .await
-                .is_ok_and(|raw| raw.is_some())
-            {
+            while link.inbound.try_recv().is_ok() {
                 kept += 1;
             }
-            assert!(
-                (1..=PEER_QUEUE).contains(&kept),
+            assert_eq!(
+                kept,
+                PEER_QUEUE,
                 "kept {kept} of {} flooded messages",
                 3 * PEER_QUEUE
             );
