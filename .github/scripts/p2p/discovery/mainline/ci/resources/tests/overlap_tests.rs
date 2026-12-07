@@ -15,7 +15,7 @@ enum Value {
     Text(String),
     Other,
 }
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct Captured {
     message: String,
     fields: Vec<(String, Value)>,
