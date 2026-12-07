@@ -30,7 +30,9 @@ pub use crate::network::observe::LogSink;
 #[cfg(test)]
 pub(crate) use client::tracked_open;
 pub use client::{Client, ClientBuilder, RunningClient};
-pub use peers::{AllowAction, AllowList, AllowListError, allowlist_command};
+pub use peers::{AllowList, AllowListError};
+#[doc(hidden)]
+pub use peers::{AllowAction, allowlist_command};
 pub use server::{Handler, RunningServer, Server, ServerBuilder, Service};
 pub use text::{Network, NetworkSpec};
 

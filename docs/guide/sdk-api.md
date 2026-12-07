@@ -1,6 +1,35 @@
 # Public SDK API (`shaar` crate)
 
-The crate is `publish = false` and lives in this workspace. Add it as a path dependency of a crate in the same workspace; a detached consumer workspace additionally needs the product root's patch entries and the prepared source trees (see the recipe below). Items below are the `pub` surface of `crates/shaar/src/lib.rs`; signatures are taken from the source. The two binaries are the reference callers: `crates/shaar-server/src/main.rs`, `crates/shaar-client/src/main.rs`, and the public-API integration tests `crates/shaar/tests/sdk_network.rs`.
+The crate is `publish = false` and lives in this workspace. Add it as a path dependency of a crate in the same workspace; a detached consumer workspace additionally needs the product root's patch entries and the prepared source trees (see the recipe below). The supported embedding surface is the facade described in "The facade (crate root)" plus the lower layers documented in the sections below (`shaar::identity` with `provision`, `shaar::config`, `shaar::network` and `shaar::startup`); signatures are taken from the source. The `pub` names listed in the deliberate allowlist below are exactly the public root declarations of `crates/shaar/src/lib.rs` (four public modules and 21 root re-exports); the structural checker compares the two on every CI run. `AllowAction` and `allowlist_command` are public only for the workspace products and are `#[doc(hidden)]`. The CLI commands, diagnostic formatters and NAT/port-measurement helpers remain public for the workspace products; they are not part of the supported embedding surface. Exceptions from the facade, still supported: `LogSink` is a supported facade alias, and signature companions such as `StreamHandler` and `YggStartFailure` are supported because they occur in the public signatures of the composed roles. The two binaries are the reference callers: `crates/shaar-server/src/main.rs`, `crates/shaar-client/src/main.rs`, and the public-API integration tests `crates/shaar/tests/sdk_network.rs`.
+
+```text
+shaar-root-declarations
+module config
+module identity
+module network
+module startup
+export network::ServiceStream
+export startup::facade::AllowAction hidden
+export startup::facade::AllowList
+export startup::facade::AllowListError
+export startup::facade::Client
+export startup::facade::ClientBuilder
+export startup::facade::Handler
+export startup::facade::KeyError
+export startup::facade::LogSink
+export startup::facade::Network
+export startup::facade::NetworkSpec
+export startup::facade::OpenedStream
+export startup::facade::PeerKey
+export startup::facade::RunningClient
+export startup::facade::RunningServer
+export startup::facade::SdkError
+export startup::facade::Server
+export startup::facade::ServerBuilder
+export startup::facade::Service
+export startup::facade::StreamPath
+export startup::facade::allowlist_command hidden
+```
 
 ## Detached Direct consumer checkout
 
@@ -26,7 +55,7 @@ Cancellation: unless an item says otherwise, **dropping a future is not a clean 
 
 ## The facade (crate root)
 
-Start here. The facade wraps the composed roles and the direct endpoint in typed builders and `Send` handles; everything below it stays available. The example [`sdk-example.rs`](sdk-example.rs) is included in the crate's test build (`#[cfg(test)]` only — it is not part of the shipped library) and run verbatim by `startup::facade::tests::guide`.
+Start here. The facade wraps the composed roles and the direct endpoint in typed builders and `Send` handles; everything below it stays available. The supported facade items are the ones in the table below — `PeerKey` and `KeyError`, `AllowList` and `AllowListError`, `Server` and `Service`, `Client` with their builders and running handles, `Handler`, `Network` and `NetworkSpec`, `ServiceStream`, `OpenedStream` and `StreamPath` — plus `LogSink` (its own section below) and `SdkError`. The example [`sdk-example.rs`](sdk-example.rs) is included in the crate's test build (`#[cfg(test)]` only — it is not part of the shipped library) and run verbatim by `startup::facade::tests::guide`.
 
 ```rust
 let server = Server::builder(server_identity)
@@ -161,6 +190,8 @@ The binaries wire this into their zero-configuration first runs; the stdout cont
 
 ## `shaar::network` (direct native layer)
 
+This layer is a supported lower-layer choice for embedding without the facade. Its items below are the supported surface; other public paths of the crate (the CLI commands, diagnostic formatters and NAT/port-measurement helpers) are not part of the supported embedding surface.
+
 - `ALPN = b"shaar/tcp/1"`.
 - `Limits::new(sessions: usize)`: 1 to 32, else `NetworkError::InvalidLimits`; `Limits::default()` is 32. The slots are shared by outbound handshakes and returned sessions. The same limit is the per-endpoint cap for concurrently driven inbound handshakes before authentication; parked handshakes hold no slots.
 - `Allowlist::new(&[PeerKey])`: at most 256 input entries (`AllowlistTooLarge`), sorted and deduplicated; `Allowlist::default()` is empty and denies everyone.
@@ -178,6 +209,8 @@ The binaries wire this into their zero-configuration first runs; the stdout cont
 Wire protocol `shaar/tcp/1`: the client writes request byte 1, the server answers one status byte (0 target connected, 1 target unavailable, 2 invalid request), unknown values fail closed, setup is bounded by 10 s. Status 0 means admitted: with a handler service the server opens no TCP connection at all, so "target connected" describes the TCP-target shape only. Application and worker stream limits are 16; the QUIC transport advertises 18 bidirectional-stream credits (16 plus margin), so a freed stream can trail its credit briefly. No unidirectional streams, no datagrams, 256 KiB per-stream and 1 MiB per-connection receive windows. TCP half-close is propagated per direction.
 
 ## `shaar::startup` (composed roles)
+
+This layer is a supported lower-layer choice for embedding the composed roles directly; the signature companions `StreamHandler` and `YggStartFailure` are supported because they occur in the public signatures here.
 
 `ServerRole::new(ServerConfig, &Identity, Allowlist, Limits, RoleOptions)` and `ClientRole::new(ClientConfig, &Identity, Limits, RoleOptions)` validate options only and perform no I/O. Then, on either role:
 
