@@ -228,7 +228,7 @@ fn admit_mode(
             None,
         );
     } else {
-        actor.owned_admission_until(
+        actor.owned_admission_until_hinted(
             target,
             sender,
             tokio::time::Instant::now() + deadline,
@@ -611,7 +611,7 @@ async fn eight_concurrent_operations_load_the_per_operation_and_socket_caps() {
         let MessageType::Request(crate::common::RequestSpecific {
             request_type: crate::common::RequestTypeSpecific::GetValue(arguments),
             ..
-        }) = &request else { panic!("bootstrap receives a GetValue"); };
+        }) = &request.message_type else { panic!("bootstrap receives a GetValue"); };
         let index = targets.iter().position(|candidate| candidate == &arguments.target)
             .expect("a known operation asks the bootstrap");
         let nodes: Vec<Node> = holder_addresses[index * WIDTH..(index + 1) * WIDTH]
