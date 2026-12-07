@@ -66,6 +66,8 @@ impl Actor {
         operation: OperationId,
         error: ResourceError,
     ) {
+        self.socket
+            .finish_owned_walk(operation, crate::resource::Status::Failed, false, 0);
         self.socket.cancel_owned_operation(operation);
 
         let targets = self
@@ -164,6 +166,10 @@ impl Actor {
                 .as_mut()
                 .and_then(|owner| owner.active_puts.remove(&target))
             {
+                crate::resource::overlap_put_end(
+                    target.as_bytes(),
+                    crate::resource::Status::Failed,
+                );
                 self.core.iterative_queries.remove(&target);
                 self.core.put_queries.remove(&target);
                 if let Some(owner) = self.owned_resources.as_mut() {
@@ -181,7 +187,20 @@ impl Actor {
         }
     }
 
+    /// Ends the overlap-diagnostic logs of every walk and publication this actor still owns.
+    pub(crate) fn overlap_finish_all(&mut self, status: crate::resource::Status) {
+        self.socket.finish_all_owned_walks(status);
+        if let Some(owner) = self.owned_resources.as_ref() {
+            for target in owner.active_puts.keys() {
+                crate::resource::overlap_put_end(target.as_bytes(), status);
+            }
+        }
+    }
+
     pub(crate) fn owned_fail(&mut self, error: ResourceError) {
+        if self.owned_resources.is_some() {
+            self.overlap_finish_all(crate::resource::Status::Failed);
+        }
         let Some(owner) = self.owned_resources.as_mut() else {
             return;
         };
@@ -257,6 +276,10 @@ impl Actor {
                 }
                 owner.publication_observer.note_cleanup_entered(target);
             } else if let Some(active) = owner.active_puts.remove(&target) {
+                crate::resource::overlap_put_end(
+                    target.as_bytes(),
+                    crate::resource::Status::Failed,
+                );
                 owner.operations.remove(&target);
                 self.socket.retire_owned_put_deadline(target);
                 let _ = active

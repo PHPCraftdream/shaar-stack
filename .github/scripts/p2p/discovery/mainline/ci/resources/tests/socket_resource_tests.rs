@@ -12,6 +12,9 @@ use crate::common::{
 use crate::resource::{OperationId, ResourceError};
 use tokio::sync::oneshot;
 
+#[path = "overlap_socket_tests.rs"]
+mod overlap_socket;
+
 fn capture() -> (UdpSocket, SocketAddrV4) {
     let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("loopback capture");
     let address = match socket.local_addr().expect("capture address") {

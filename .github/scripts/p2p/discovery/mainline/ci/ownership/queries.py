@@ -6,6 +6,12 @@ from __future__ import annotations
 
 def edits() -> dict[str, list[tuple[str, str]]]:
     return {
+        "src/core/handle_response.rs": [
+            (
+                "                    // Mark storage at that node as a success.\n                    query.success();\n",
+                "                    // Mark storage at that node as a success.\n                    query.success();\n                    crate::resource::overlap_put_ack(query.target.as_bytes(), from);\n",
+            ),
+        ],
         "src/common/mutable.rs": [
             ("    // === Getters ===\n", "    pub(crate) fn into_owned_put(self) -> Result<Self, MutableError> {\n        let Self { target, key, value, seq, signature, salt } = self;\n        Self::from_dht_message(target, &key, value, seq, &signature, salt)\n    }\n\n    // === Getters ===\n"),
         ],

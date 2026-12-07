@@ -46,6 +46,12 @@ STORE_OWNER = "src/store_owner.rs"
 VISITED_STORE = "src/visited_store.rs"
 SOCKET_RESOURCE_TESTS = "src/actor/socket/resource_tests.rs"
 PUBLICATION_OBSERVER = "src/publication_observer.rs"
+OVERLAP = "src/overlap.rs"
+OVERLAP_SOURCE = OVERLAP
+OVERLAP_TESTS = "src/overlap_tests.rs"
+OVERLAP_HOOKS = "src/overlap_hooks.rs"
+OVERLAP_WALK_TESTS = "src/overlap_walk_tests.rs"
+OVERLAP_SOCKET_TESTS = "src/actor/socket/overlap_socket_tests.rs"
 STORE_TESTS = "src/store_resource_tests.rs"
 OWNED_ACTOR = "src/actor/owned_resources.rs"
 OWNED_COMPLETION = "src/owned_completion.rs"
@@ -108,11 +114,11 @@ def recipe() -> dict[str, str]:
         "ci/bencode/prepare.py", "ci/bencode/edits.py", "ci/resources/edits.py",
         "ci/resources/store_edits.py", "ci/ownership/actor.py", "ci/ownership/queries.py",
         "ci/ownership/completion.py", "ci/ownership/get_trace.rs", "ci/resources/resource.rs", "ci/resources/stores/store_owner.rs",
-        "ci/resources/socket/socket_resources.rs", "ci/resources/socket/socket_owned.rs", "ci/resources/socket/publication_observer.rs", "ci/resources/stores/visited_store.rs",
+        "ci/resources/socket/socket_resources.rs", "ci/resources/socket/socket_owned.rs", "ci/resources/socket/publication_observer.rs", "ci/resources/socket/overlap.rs", "ci/resources/socket/overlap_hooks.rs", "ci/resources/stores/visited_store.rs",
         "ci/resources/actor/mod.rs", "ci/resources/actor/owned_resources/admission.rs",
         "ci/resources/actor/owned_resources/maintenance.rs", "ci/resources/actor/owned_resources/tick.rs",
         "ci/resources/actor/owned_resources/failure.rs", "ci/resources/actor/owned_resources/queries.rs", "ci/resources/actor/owned_resources/put.rs", "ci/resources/tests/socket_resource_tests.rs",
-        "ci/resources/tests/store_resource_tests.rs", "ci/resources/tests/lifecycle/mod.rs",
+        "ci/resources/tests/store_resource_tests.rs", "ci/resources/tests/overlap_tests.rs", "ci/resources/tests/overlap_walk_tests.rs", "ci/resources/tests/overlap_socket_tests.rs", "ci/resources/tests/lifecycle/mod.rs",
         "ci/ownership/tests/actor_resource_tests.rs", "ci/ownership/tests/actor_admission_tests.rs",
         "ci/ownership/tests/actor_put_tests.rs", "ci/ownership/query_resource_tests.rs", "ci/ownership/tests/get_early_tests.rs", "ci/ownership/completion.rs",
         "ci/resources/tests/lifecycle/lifecycle_tests/put_start_tests.rs",
@@ -235,6 +241,11 @@ def generated_sources() -> dict[str, bytes]:
         STORE_OWNER: (HERE / "ci/resources/stores/store_owner.rs").read_bytes(),
         SOCKET_OWNED: (HERE / "ci/resources/socket/socket_owned.rs").read_bytes(),
         PUBLICATION_OBSERVER: (HERE / "ci/resources/socket/publication_observer.rs").read_bytes(),
+        OVERLAP: (HERE / "ci/resources/socket/overlap.rs").read_bytes(),
+        OVERLAP_HOOKS: (HERE / "ci/resources/socket/overlap_hooks.rs").read_bytes(),
+        OVERLAP_TESTS: (HERE / "ci/resources/tests/overlap_tests.rs").read_bytes(),
+        OVERLAP_WALK_TESTS: (HERE / "ci/resources/tests/overlap_walk_tests.rs").read_bytes(),
+        OVERLAP_SOCKET_TESTS: (HERE / "ci/resources/tests/overlap_socket_tests.rs").read_bytes(),
         VISITED_STORE: (HERE / "ci/resources/stores/visited_store.rs").read_bytes(),
         SOCKET_RESOURCE_TESTS: (HERE / "ci/resources/tests/socket_resource_tests.rs").read_bytes(),
         STORE_TESTS: (HERE / "ci/resources/tests/store_resource_tests.rs").read_bytes(),
