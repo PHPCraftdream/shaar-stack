@@ -67,8 +67,8 @@ fn all_seven_events_print_the_exact_grammar() {
         );
         tracing::debug!(
             target: TARGET,
-            at_ms = 1_u64, op = 2_u64, walk = 3_u64, sent = 4_u64, target_tag = 0_u64,
-            peer_tag = 0xa1b_u64,
+            at_ms = 1_u64, op = 2_u64, walk = 3_u64, round = 0_u64, sent = 4_u64,
+            target_tag = 0_u64, peer_tag = 0xa1b_u64,
             "Overlap get-sent"
         );
         tracing::debug!(
@@ -101,7 +101,7 @@ fn all_seven_events_print_the_exact_grammar() {
         lines,
         [
             "shaar: dht overlap-put-ack t=42 at_ms=1 op=2 publication=3 target_tag=0000000000000a1b peer_tag=0000000000000a1b",
-            "shaar: dht overlap-get-sent t=42 at_ms=1 op=2 walk=3 sent=4 target_tag=0000000000000000 peer_tag=0000000000000a1b",
+            "shaar: dht overlap-get-sent t=42 at_ms=1 op=2 walk=3 round=0 sent=4 target_tag=0000000000000000 peer_tag=0000000000000a1b",
             "shaar: dht overlap-get-reply t=42 at_ms=1 op=2 walk=3 sent=4 target_tag=ffffffffffffffff peer_tag=0000000000000a1b outcome=answered class=no-value",
             "shaar: dht overlap-walk-end t=42 at_ms=1 begin_ms=2 op=3 walk=4 target_tag=0000000000000005 status=done items=6 completed=true sends=7 replies=8 suppressed=9",
             "shaar: dht overlap-pub-end t=42 at_ms=1 op=2 publication=3 target_tag=0000000000000004 status=failed acks=5 suppressed=6",
@@ -109,6 +109,43 @@ fn all_seven_events_print_the_exact_grammar() {
             "shaar: dht overlap-disabled t=42 reason=invalid-key",
         ]
     );
+}
+
+#[test]
+fn a_legacy_get_sent_without_a_round_prints_without_the_field() {
+    let lines = direct(|| {
+        tracing::debug!(
+            target: TARGET,
+            at_ms = 1_u64, op = 2_u64, walk = 3_u64, sent = 4_u64, target_tag = 5_u64,
+            peer_tag = 6_u64,
+            "Overlap get-sent"
+        );
+    });
+    assert_eq!(
+        lines,
+        [
+            "shaar: dht overlap-get-sent t=42 at_ms=1 op=2 walk=3 sent=4 target_tag=0000000000000005 peer_tag=0000000000000006"
+        ]
+    );
+}
+
+#[test]
+fn a_wrong_typed_or_duplicated_round_prints_nothing() {
+    let lines = direct(|| {
+        tracing::debug!(
+            target: TARGET,
+            at_ms = 1_u64, op = 2_u64, walk = 3_u64, round = "0", sent = 4_u64,
+            target_tag = 5_u64, peer_tag = 6_u64,
+            "Overlap get-sent"
+        );
+        tracing::debug!(
+            target: TARGET,
+            at_ms = 1_u64, op = 2_u64, walk = 3_u64, round = 0_u64, round = 1_u64,
+            sent = 4_u64, target_tag = 5_u64, peer_tag = 6_u64,
+            "Overlap get-sent"
+        );
+    });
+    assert!(lines.is_empty(), "{lines:?}");
 }
 
 #[test]

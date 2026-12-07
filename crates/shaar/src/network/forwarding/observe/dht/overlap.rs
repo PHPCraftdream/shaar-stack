@@ -40,6 +40,7 @@ enum Name {
     TargetTag,
     PeerTag,
     Walk,
+    Round,
     Sent,
     Outcome,
     Class,
@@ -56,7 +57,7 @@ enum Name {
     Reason,
 }
 
-const NAME_COUNT: usize = 20;
+const NAME_COUNT: usize = 21;
 
 impl Name {
     fn parse(name: &str) -> Option<Self> {
@@ -67,6 +68,7 @@ impl Name {
             "target_tag" => Self::TargetTag,
             "peer_tag" => Self::PeerTag,
             "walk" => Self::Walk,
+            "round" => Self::Round,
             "sent" => Self::Sent,
             "outcome" => Self::Outcome,
             "class" => Self::Class,
@@ -93,6 +95,7 @@ impl Name {
             Self::TargetTag => "target_tag",
             Self::PeerTag => "peer_tag",
             Self::Walk => "walk",
+            Self::Round => "round",
             Self::Sent => "sent",
             Self::Outcome => "outcome",
             Self::Class => "class",
@@ -170,7 +173,15 @@ impl Label {
 
         match self {
             Self::PutAck => &[N::AtMs, N::Op, N::Publication, N::TargetTag, N::PeerTag],
-            Self::GetSent => &[N::AtMs, N::Op, N::Walk, N::Sent, N::TargetTag, N::PeerTag],
+            Self::GetSent => &[
+                N::AtMs,
+                N::Op,
+                N::Walk,
+                N::Round,
+                N::Sent,
+                N::TargetTag,
+                N::PeerTag,
+            ],
             Self::GetReply => &[
                 N::AtMs,
                 N::Op,
@@ -332,6 +343,10 @@ pub(super) fn line_of_event(event: &Event<'_>, since_ms: u64) -> Option<String> 
     let mut line = String::with_capacity(320);
     write!(line, "shaar: dht overlap-{} t={since_ms}", label.slug()).ok()?;
     for name in label.fields() {
+        // `round` is new: a legacy `get-sent` event without it still prints, minus the field.
+        if *name == Name::Round && visitor.seen & name.bit() == 0 {
+            continue;
+        }
         write!(line, " {}=", name.as_str()).ok()?;
         let written = match (name.kind(), visitor.once(*name)?) {
             (Kind::Number, Value::Number(number)) => write!(line, "{number}"),
@@ -380,6 +395,7 @@ mod tests {
             Name::TargetTag,
             Name::PeerTag,
             Name::Walk,
+            Name::Round,
             Name::Sent,
             Name::Outcome,
             Name::Class,

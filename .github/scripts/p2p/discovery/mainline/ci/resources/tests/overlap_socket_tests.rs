@@ -66,14 +66,21 @@ fn error_reply(transaction_id: u32) -> crate::common::Message {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Debug)]
 struct Seen {
     message: String,
     outcome: Option<String>,
     class: Option<String>,
+    round: Option<u64>,
 }
 
 impl Visit for Seen {
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        if field.name() == "round" {
+            self.round = Some(value);
+        }
+    }
+
     fn record_str(&mut self, field: &Field, value: &str) {
         if field.name() == "outcome" {
             self.outcome = Some(value.to_owned());
@@ -177,6 +184,33 @@ async fn a_cancelled_queued_get_request_leaves_no_trace() {
     assert_eq!(counts(&socket), Some((2, 0)), "both requests are queued");
     socket.cancel_owned_operation(operation);
     assert_eq!(counts(&socket), Some((0, 0)));
+}
+
+#[test]
+fn trace_get_follows_the_round_admitted_for_the_operation() {
+    let mut resources = super::super::resources::SocketResources::default();
+    resources.install_walk_tracker(WalkTracker::for_test());
+    let operation = resources.allocate_operation().unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    resources.register_owned_deadline(operation, deadline).unwrap();
+    let to = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 6881);
+    let events = seen(|| {
+        assert_eq!(resources.admit_owned_get_round(operation), Ok(1));
+        resources.admit_rpc(1, operation, to).unwrap();
+        resources.trace_get(1, operation, [9; 20], None);
+        assert!(resources.rpc_sent(1));
+        assert_eq!(resources.admit_owned_get_round(operation), Ok(2));
+        resources.admit_rpc(2, operation, to).unwrap();
+        resources.trace_get(2, operation, [9; 20], None);
+        assert!(resources.rpc_sent(2));
+        resources.finish_owned_walk(operation, Status::Done, true, 0);
+    });
+    let rounds: Vec<u64> = events
+        .iter()
+        .filter(|event| event.message == "Overlap get-sent")
+        .filter_map(|event| event.round)
+        .collect();
+    assert_eq!(rounds, [0, 1], "{events:?}");
 }
 
 #[test]

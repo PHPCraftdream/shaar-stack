@@ -184,6 +184,8 @@ struct Departure {
     peer_tag: u64,
     at_ms: u64,
     terminal: bool,
+    /// The admission round of the batch the request belonged to, counted from 0.
+    round: u8,
 }
 #[derive(Clone, Copy)]
 enum WalkEvent {
@@ -204,6 +206,8 @@ pub(crate) struct WalkLog {
     departures: Vec<Departure>,
     order: Vec<WalkEvent>,
     suppressed: u32,
+    /// The operation-wide round of the first departure: rounds print relative to it.
+    round_base: Option<u8>,
 }
 impl WalkLog {
     pub(crate) fn new(op: u64, walk: u64, target_tag: u64) -> Self {
@@ -214,9 +218,10 @@ impl WalkLog {
             departures: Vec::with_capacity(WALK_EVENTS),
             order: Vec::with_capacity(WALK_EVENTS * 2),
             suppressed: 0,
+            round_base: None,
         }
     }
-    pub(crate) fn sent(&mut self, sent: u32, peer_tag: u64, at_ms: u64) {
+    pub(crate) fn sent(&mut self, sent: u32, peer_tag: u64, at_ms: u64, round: u8) {
         if self.departures.iter().any(|entry| entry.sent == sent)
             || self.departures.len() == WALK_EVENTS
         {
@@ -224,11 +229,14 @@ impl WalkLog {
             return;
         }
         let index = self.departures.len();
+        // A walk recreated on a retained operation starts again at round 0.
+        let round = round.saturating_sub(*self.round_base.get_or_insert(round));
         self.departures.push(Departure {
             sent,
             peer_tag,
             at_ms,
             terminal: false,
+            round,
         });
         self.order.push(WalkEvent::Sent(index));
     }
@@ -308,6 +316,7 @@ impl WalkLog {
                         at_ms = departure.at_ms,
                         op = self.op,
                         walk = self.walk,
+                        round = u64::from(departure.round),
                         sent = departure.sent,
                         target_tag = self.target_tag,
                         peer_tag = departure.peer_tag,

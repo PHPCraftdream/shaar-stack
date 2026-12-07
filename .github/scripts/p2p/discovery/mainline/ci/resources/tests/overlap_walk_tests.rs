@@ -59,7 +59,7 @@ fn a_walk_prints_its_departures_replies_and_receipt() {
     let (first, second) = (endpoint(1, 6881), endpoint(2, 6882));
     let events = capture(|| {
         for tid in 1..=3 {
-            walks.admit(tid, 7, TARGET, None);
+            walks.admit(tid, 7, TARGET, None, 0);
         }
         walks.sent(1, first, 0);
         walks.sent(2, second, 1);
@@ -106,10 +106,54 @@ fn a_walk_prints_its_departures_replies_and_receipt() {
 }
 
 #[test]
+fn get_sent_lines_carry_the_admission_round_of_their_batch() {
+    let (mut walks, _) = tracker();
+    let events = capture(|| {
+        walks.admit(1, 7, TARGET, None, 0);
+        walks.sent(1, endpoint(1, 6881), 0);
+        walks.admit(2, 7, TARGET, None, 1);
+        walks.sent(2, endpoint(2, 6881), 1);
+        walks.finish(7, Status::Done, true, 0);
+    });
+    let sent: Vec<&Captured> = events
+        .iter()
+        .filter(|event| event.message == "Overlap get-sent")
+        .collect();
+    assert_eq!(sent.len(), 2, "{events:?}");
+    assert_eq!(number(sent[0], "round"), 0);
+    assert_eq!(number(sent[1], "round"), 1);
+    let end = events.last().expect("walk end");
+    assert_eq!(text(end, "status"), "done");
+    assert!(end.fields.iter().all(|(name, _)| name != "round"));
+}
+
+#[test]
+fn a_walk_recreated_on_a_retained_operation_counts_its_rounds_from_zero() {
+    let (mut walks, _) = tracker();
+    let events = capture(|| {
+        walks.admit(1, 7, TARGET, None, 0);
+        walks.sent(1, endpoint(1, 6881), 0);
+        walks.finish(7, Status::Done, true, 0);
+        // The same operation admits a new walk: its operation-wide rounds go on.
+        walks.admit(2, 7, TARGET, None, 2);
+        walks.sent(2, endpoint(2, 6881), 1);
+        walks.admit(3, 7, TARGET, None, 3);
+        walks.sent(3, endpoint(3, 6881), 2);
+        walks.finish(7, Status::Done, true, 0);
+    });
+    let rounds: Vec<u64> = events
+        .iter()
+        .filter(|event| event.message == "Overlap get-sent")
+        .map(|event| number(event, "round"))
+        .collect();
+    assert_eq!(rounds, [0, 0, 1], "{events:?}");
+}
+
+#[test]
 fn a_departure_without_a_release_is_reported_open() {
     let (mut walks, _) = tracker();
     let events = capture(|| {
-        walks.admit(1, 3, TARGET, None);
+        walks.admit(1, 3, TARGET, None, 0);
         walks.sent(1, endpoint(1, 6881), 0);
         walks.finish(3, Status::Cancelled, false, 0);
     });
@@ -125,7 +169,7 @@ fn a_departure_without_a_release_is_reported_open() {
 fn requests_that_never_left_print_nothing() {
     let (mut walks, _) = tracker();
     let events = capture(|| {
-        walks.admit(1, 3, TARGET, None);
+        walks.admit(1, 3, TARGET, None, 0);
         walks.released(1, None, Outcome::Dropped);
         walks.finish(3, Status::Done, true, 0);
         walks.finish(99, Status::Done, true, 0);
@@ -139,10 +183,10 @@ fn requests_that_never_left_print_nothing() {
 fn a_departure_after_the_walk_ended_begins_a_new_walk() {
     let (mut walks, _) = tracker();
     let events = capture(|| {
-        walks.admit(1, 3, TARGET, None);
+        walks.admit(1, 3, TARGET, None, 0);
         walks.sent(1, endpoint(1, 6881), 0);
         walks.finish(3, Status::Done, true, 1);
-        walks.admit(2, 3, TARGET, None);
+        walks.admit(2, 3, TARGET, None, 0);
         walks.sent(2, endpoint(2, 6881), 1);
         walks.finish(3, Status::Done, true, 1);
     });
@@ -159,7 +203,7 @@ fn a_departure_after_the_walk_ended_begins_a_new_walk() {
 fn a_reply_after_the_walk_ended_prints_nothing() {
     let (mut walks, _) = tracker();
     let events = capture(|| {
-        walks.admit(1, 3, TARGET, None);
+        walks.admit(1, 3, TARGET, None, 0);
         walks.sent(1, endpoint(1, 6881), 0);
         walks.finish(3, Status::Cancelled, false, 0);
         walks.released(1, Some(0), Outcome::Dropped);
@@ -173,10 +217,10 @@ fn finishing_all_walks_ends_each_with_the_given_status_and_clears_the_tables() {
     let (mut walks, _) = tracker();
     let events = capture(|| {
         for (tid, operation) in [(1, 3), (2, 4)] {
-            walks.admit(tid, operation, TARGET, None);
+            walks.admit(tid, operation, TARGET, None, 0);
             walks.sent(tid, endpoint(1, 6881), u64::from(tid));
         }
-        walks.admit(3, 5, TARGET, None);
+        walks.admit(3, 5, TARGET, None, 0);
         walks.finish_all(Status::Failed);
     });
     let ends: Vec<&Captured> = events
@@ -193,8 +237,8 @@ fn finishing_all_walks_ends_each_with_the_given_status_and_clears_the_tables() {
 #[test]
 fn a_repeated_transaction_id_is_counted_as_suppressed() {
     let (mut walks, counters) = tracker();
-    walks.admit(1, 3, TARGET, None);
-    walks.admit(1, 3, TARGET, None);
+    walks.admit(1, 3, TARGET, None, 0);
+    walks.admit(1, 3, TARGET, None, 0);
     assert_eq!(walks.pending_gets(), 1);
     assert_eq!(suppressed(counters), 1);
 }
@@ -203,7 +247,7 @@ fn a_repeated_transaction_id_is_counted_as_suppressed() {
 fn pending_gets_are_bounded() {
     let (mut walks, counters) = tracker();
     for tid in 0..130 {
-        walks.admit(tid, 3, TARGET, None);
+        walks.admit(tid, 3, TARGET, None, 0);
     }
     assert_eq!(walks.pending_gets(), 128);
     assert_eq!(suppressed(counters), 2);
@@ -214,7 +258,7 @@ fn active_walks_and_process_batches_are_bounded() {
     let (mut walks, counters) = tracker();
     let events = capture(|| {
         for operation in 0..17_u32 {
-            walks.admit(operation, u64::from(operation), TARGET, None);
+            walks.admit(operation, u64::from(operation), TARGET, None, 0);
             walks.sent(operation, endpoint(1, 6881), u64::from(operation));
         }
         assert_eq!(walks.open_walks(), 16);
@@ -234,7 +278,7 @@ fn walk_batches_beyond_the_process_cap_are_suppressed() {
     let (mut walks, counters) = tracker();
     let events = capture(|| {
         for operation in 0..18_u32 {
-            walks.admit(operation, u64::from(operation), TARGET, None);
+            walks.admit(operation, u64::from(operation), TARGET, None, 0);
             walks.sent(operation, endpoint(1, 6881), u64::from(operation));
             walks.finish(u64::from(operation), Status::Done, true, 0);
         }
@@ -331,7 +375,7 @@ fn the_same_endpoint_has_the_same_peer_tag_in_a_publication_and_a_walk() {
     let published = capture(|| log.finish_using(Status::Done, mode, counters));
     let (mut walks, _) = tracker();
     let queried = capture(|| {
-        walks.admit(1, 3, TARGET, None);
+        walks.admit(1, 3, TARGET, None, 0);
         walks.sent(1, to, 0);
         walks.finish(3, Status::Done, true, 0);
     });
@@ -456,8 +500,8 @@ fn a_flipped_signature_or_value_makes_the_mutable_reply_rejected() {
 fn an_answered_reply_gets_its_class_on_the_departure_it_answered() {
     let (mut walks, _) = tracker();
     let events = capture(|| {
-        walks.admit(1, 7, TARGET, None);
-        walks.admit(2, 7, TARGET, None);
+        walks.admit(1, 7, TARGET, None, 0);
+        walks.admit(2, 7, TARGET, None, 0);
         walks.sent(1, endpoint(1, 6881), 0);
         walks.sent(2, endpoint(2, 6881), 1);
         walks.released(1, Some(0), Outcome::Answered);
@@ -482,7 +526,7 @@ fn a_salted_walk_checks_the_mutable_reply_against_its_salt() {
     let (mut walks, _) = tracker();
     let (reply, target) = mutable_reply(Some(b"salt"));
     let events = capture(|| {
-        walks.admit(1, 7, target, Some(Box::from(&b"salt"[..])));
+        walks.admit(1, 7, target, Some(Box::from(&b"salt"[..])), 0);
         walks.sent(1, endpoint(1, 6881), 0);
         walks.released(1, Some(0), Outcome::Answered);
         walks.classify(&message(reply));
@@ -495,12 +539,12 @@ fn a_salted_walk_checks_the_mutable_reply_against_its_salt() {
 fn only_an_answered_request_waits_for_a_class() {
     let (mut walks, _) = tracker();
     let events = capture(|| {
-        walks.admit(1, 7, TARGET, None);
+        walks.admit(1, 7, TARGET, None, 0);
         walks.sent(1, endpoint(1, 6881), 0);
         walks.released(1, Some(0), Outcome::Expired);
         assert_eq!(walks.answered_gets(), 0);
         walks.classify(&message(no_values()));
-        walks.admit(2, 7, TARGET, None);
+        walks.admit(2, 7, TARGET, None, 0);
         walks.sent(2, endpoint(2, 6881), 1);
         walks.released(2, Some(1), Outcome::Answered);
         assert_eq!(walks.answered_gets(), 1);
@@ -526,14 +570,14 @@ fn only_an_answered_request_waits_for_a_class() {
 #[test]
 fn an_unclassified_answer_is_dropped_when_its_walk_ends_and_the_table_is_bounded() {
     let (mut walks, counters) = tracker();
-    walks.admit(1, 7, TARGET, None);
+    walks.admit(1, 7, TARGET, None, 0);
     walks.sent(1, endpoint(1, 6881), 0);
     walks.released(1, Some(0), Outcome::Answered);
     assert_eq!(walks.answered_gets(), 1);
     walks.finish(7, Status::Done, true, 0);
     assert_eq!(walks.answered_gets(), 0);
     for tid in 0..130_u32 {
-        walks.admit(tid, 8, TARGET, None);
+        walks.admit(tid, 8, TARGET, None, 0);
         walks.sent(tid, endpoint(1, 6881), u64::from(tid));
         walks.released(tid, Some(u64::from(tid)), Outcome::Answered);
     }
@@ -548,9 +592,9 @@ fn a_class_goes_only_to_the_terminal_reply_of_the_named_departure() {
     let counters = counters();
     let mode = mode();
     let mut log = WalkLog::new(1, 2, 3);
-    log.sent(0, 10, 1);
-    log.sent(1, 11, 2);
-    log.sent(2, 12, 3);
+    log.sent(0, 10, 1, 0);
+    log.sent(1, 11, 2, 0);
+    log.sent(2, 12, 3, 0);
     log.reply(0, Outcome::Answered, Class::None, 4);
     log.reply(1, Outcome::Answered, Class::None, 5);
     log.classify(1, Class::ReadOnly);
