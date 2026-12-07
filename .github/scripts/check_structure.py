@@ -9,6 +9,15 @@ Rules (CLAUDE.md):
    #![forbid(unsafe_code)] as its FIRST physical line, except explicitly
    listed native FFI library roots, which require #![deny(unsafe_code)].
 
+4. Root declarations of `crates/shaar/src/lib.rs` (public `mod` declarations
+   and `pub use` re-exports: name, origin path, `#[doc(hidden)]` status) must
+   equal the deliberate allowlist in the fenced `shaar-root-declarations`
+   block of docs/guide/sdk-api.md. The parser is deliberately narrow and
+   fails closed on any other root `pub` form (globs, renames, nested braces).
+   The check runs when the lib and guide are tracked; synthetic test trees
+   without either are not affected, and exactly one tracked input fails
+   closed (the missing tracked input is reported as an error).
+
 Code extensions (subject to the line limit):
     .rs, .go, .py, .sh, .bash, .ps1, .toml, .yml, .yaml
 Boundary decisions:
@@ -60,6 +69,7 @@ invalid JSON, unexpected schema or empty workspace are violations.
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 from collections import defaultdict
@@ -77,6 +87,14 @@ CODE_EXTS = frozenset(
     (b".rs", b".go", b".py", b".sh", b".bash", b".ps1", b".toml", b".yml", b".yaml")
 )
 DOC_EXTS = frozenset((b".md",))
+SHAAR_LIB = b"crates/shaar/src/lib.rs"
+ROOT_LIB = "crates/shaar/src/lib.rs"
+SDK_GUIDE = b"docs/guide/sdk-api.md"
+ROOT_GUIDE = "docs/guide/sdk-api.md"
+ALLOWLIST_MARKER = "shaar-root-declarations"
+HIDDEN = "hidden"
+NAME = r"[A-Za-z_]\w*"
+PATH = NAME + r"(?:::" + NAME + r")*"
 
 
 def parse_ls_files(raw: bytes) -> list[bytes]:
@@ -323,6 +341,212 @@ def check_unsafe_policy(root: Path, targets: list[tuple[bytes, str]]) -> list[st
     return errors
 
 
+def parse_root_declarations(
+    source: str,
+) -> tuple[set[tuple[str, str, bool]], set[str], list[str]]:
+    """Narrow parser for the shaar lib.rs root declarations.
+
+    Recognizes only: `pub mod NAME;`, `pub use PATH::NAME;` and multiline
+    `pub use PATH::{NAME, NAME, ...};` (plain identifiers only), each
+    optionally preceded by `#[doc(hidden)]`. Blank lines, comments, inner
+    attributes, `extern crate`, private `mod`/`use` lines are skipped; any
+    other line, any other `pub` form (glob, rename, nested braces) and any
+    duplicate name is a fail-closed error.
+    """
+    exports: set[tuple[str, str, bool]] = set()
+    modules: set[str] = set()
+    errors: list[str] = []
+    hidden = False
+    lines = source.splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i].strip()
+        i += 1
+        if not line or line.startswith("//") or line.startswith("#!["):
+            # Whitespace and comments carry no items; a pending outer
+            # `#[doc(hidden)]` attribute stays attached to the next item.
+            continue
+        if (line.startswith("extern crate") or line.startswith("mod ")
+                or line.startswith("use ")):
+            if re.search(r"\bpub\b", line):
+                errors.append(f"{ROOT_LIB}: pub inside a skipped declaration {line!r}")
+                break
+            hidden = False  # intervening item: any pending attribute is spent
+            continue
+        if line == "#[doc(hidden)]":
+            hidden = True
+            continue
+        if re.match(r"pub\s", line) is None:
+            errors.append(f"{ROOT_LIB}: unrecognized root line {line!r}")
+            break
+        while not line.endswith(";") and i < len(lines):
+            line += " " + lines[i].strip()
+            i += 1
+        if not line.endswith(";"):
+            errors.append(f"{ROOT_LIB}: unterminated root declaration {line!r}")
+            break
+        body = line[:-1].strip()
+        decl = re.fullmatch(r"pub\s+(mod|use)\s+(.+)", body)
+        if decl is None:
+            errors.append(f"{ROOT_LIB}: unrecognized root `pub` form {line!r}")
+            break
+        kind, rest = decl.groups()
+        if kind == "mod":
+            if re.fullmatch(NAME, rest) is None:
+                errors.append(f"{ROOT_LIB}: unrecognized root module {line!r}")
+                break
+            if rest in modules:
+                errors.append(f"{ROOT_LIB}: duplicate root module {rest}")
+                break
+            modules.add(rest)
+        else:
+            grouped = re.fullmatch(r"(" + PATH + r")::\{(.+)\}", rest)
+            single = re.fullmatch(r"(" + PATH + r")::(" + NAME + r")", rest)
+            if grouped is not None:
+                origin, names = grouped.groups()
+                parts = names.split(",")
+                if parts and parts[-1].strip() == "":
+                    parts.pop()  # allow one trailing comma, as in the real file
+                for raw in parts:
+                    name = raw.strip()
+                    if re.fullmatch(NAME, name) is None:
+                        errors.append(
+                            f"{ROOT_LIB}: unrecognized export name {name!r} "
+                            f"in {line!r}"
+                        )
+                        break
+                    if any(key[0] == name for key in exports):
+                        errors.append(f"{ROOT_LIB}: duplicate root export {name}")
+                        break
+                    exports.add((name, origin, hidden))
+                else:
+                    hidden = False
+                    continue
+                break
+            if single is not None:
+                origin, name = single.groups()
+                if any(key[0] == name for key in exports):
+                    errors.append(f"{ROOT_LIB}: duplicate root export {name}")
+                    break
+                exports.add((name, origin, hidden))
+            else:
+                errors.append(
+                    f"{ROOT_LIB}: unsupported root `pub use` form {line!r} "
+                    "(glob, rename or nested braces are fail-closed)"
+                )
+                break
+        hidden = False
+    return exports, modules, errors
+
+
+def parse_guide_allowlist(
+    source: str,
+) -> tuple[set[tuple[str, str, bool]], set[str], list[str]]:
+    """Parse the fenced `shaar-root-declarations` block of the guide.
+
+    Entries: `module NAME` and `export ORIGIN::NAME[ hidden]`. Exactly one
+    block, opened by a fence line before the marker and closed by one after;
+    an unrecognized, duplicate or unterminated block is a fail-closed error.
+    """
+    exports: set[tuple[str, str, bool]] = set()
+    modules: set[str] = set()
+    errors: list[str] = []
+    lines = source.splitlines()
+    markers = [i for i, text in enumerate(lines) if text.strip() == ALLOWLIST_MARKER]
+    if len(markers) != 1:
+        errors.append(
+            f"{ROOT_GUIDE}: expected exactly one {ALLOWLIST_MARKER} block, "
+            f"found {len(markers)}"
+        )
+        return exports, modules, errors
+    start = markers[0]
+    if start == 0 or not lines[start - 1].strip().startswith("```"):
+        errors.append(
+            f"{ROOT_GUIDE}: {ALLOWLIST_MARKER} must be the first line of a "
+            "fenced code block"
+        )
+        return exports, modules, errors
+    end = next((j for j in range(start + 1, len(lines))
+                if lines[j].strip() == "```"), None)
+    if end is None:
+        errors.append(f"{ROOT_GUIDE}: {ALLOWLIST_MARKER} block is not terminated")
+        return exports, modules, errors
+    for raw in lines[start + 1:end]:
+        text = raw.strip()
+        if not text:
+            continue
+        entry = re.fullmatch(r"(module|export)\s+(.+)", text)
+        if entry is None:
+            errors.append(f"{ROOT_GUIDE}: unrecognized allowlist entry {text!r}")
+            break
+        kind, rest = entry.groups()
+        if kind == "module":
+            if re.fullmatch(NAME, rest) is None:
+                errors.append(f"{ROOT_GUIDE}: unrecognized module entry {text!r}")
+                break
+            if rest in modules:
+                errors.append(f"{ROOT_GUIDE}: duplicate allowlist module {rest}")
+                break
+            modules.add(rest)
+        else:
+            item = re.fullmatch(r"(" + PATH + r")::(" + NAME + r")(?:\s+(" + HIDDEN + r"))?", rest)
+            if item is None:
+                errors.append(f"{ROOT_GUIDE}: unrecognized export entry {text!r}")
+                break
+            origin, name, hidden_flag = item.groups()
+            if any(key[0] == name for key in exports):
+                errors.append(f"{ROOT_GUIDE}: duplicate allowlist export {name}")
+                break
+            exports.add((name, origin, hidden_flag is not None))
+    return exports, modules, errors
+
+
+def check_root_declarations(root: Path) -> list[str]:
+    """lib.rs root declarations must equal the guide allowlist exactly."""
+    try:
+        with _open_checked(root, root / ROOT_LIB) as fh:
+            lib_text = fh.read().decode("utf-8")
+        with _open_checked(root, root / ROOT_GUIDE) as fh:
+            guide_text = fh.read().decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return [f"failed to read root-declaration inputs: {exc}"]
+    exports, modules, parse_errors = parse_root_declarations(lib_text)
+    expected_exports, expected_modules, guide_errors = parse_guide_allowlist(guide_text)
+    errors = parse_errors + guide_errors
+    if errors:
+        return errors
+    actual = {name: (origin, hidden_flag) for name, origin, hidden_flag in exports}
+    documented = {name: (origin, hidden_flag)
+                  for name, origin, hidden_flag in expected_exports}
+    for name in sorted(set(documented) - set(actual)):
+        errors.append(
+            f"{ROOT_LIB}: documented root export missing from lib.rs: "
+            f"{documented[name][0]}::{name}"
+        )
+    for name in sorted(set(actual) - set(documented)):
+        errors.append(
+            f"{ROOT_LIB}: extra root export not in the guide allowlist: "
+            f"{actual[name][0]}::{name}"
+        )
+    for name in sorted(set(actual) & set(documented)):
+        if actual[name][0] != documented[name][0]:
+            errors.append(
+                f"{ROOT_LIB}: origin path differs for {name}: declared "
+                f"{actual[name][0]}, documented {documented[name][0]}"
+            )
+        if actual[name][1] != documented[name][1]:
+            errors.append(
+                f"{ROOT_LIB}: doc(hidden) status differs for "
+                f"{actual[name][0]}::{name}: declared hidden={actual[name][1]}, "
+                f"documented hidden={documented[name][1]}"
+            )
+    for name in sorted(expected_modules - modules):
+        errors.append(f"{ROOT_LIB}: documented root module missing from lib.rs: {name}")
+    for name in sorted(modules - expected_modules):
+        errors.append(f"{ROOT_LIB}: extra root module not in the guide allowlist: {name}")
+    return errors
+
+
 def main(runner=run_git_ls_files, metadata=run_cargo_metadata, root: Path | None = None) -> int:
     """Entry point: git tracked paths, then checks; metadata after preflight."""
     root = Path.cwd() if root is None else root
@@ -357,6 +581,15 @@ def main(runner=run_git_ls_files, metadata=run_cargo_metadata, root: Path | None
     targets, meta_errors = parse_metadata(meta.stdout, root, set(paths))
     errors += meta_errors
     errors += check_unsafe_policy(root, targets)
+    tracked = set(paths)
+    if SHAAR_LIB in tracked and SDK_GUIDE in tracked:
+        errors += check_root_declarations(root)
+    elif SHAAR_LIB in tracked or SDK_GUIDE in tracked:
+        # Fail closed: the guard must not be silently skipped when one of
+        # its tracked inputs was deleted while the other remains.
+        missing = SDK_GUIDE if SHAAR_LIB in tracked else SHAAR_LIB
+        errors.append("root guard input missing from tracked paths: "
+                      + missing.decode("utf-8", "replace"))
     if errors:
         for err in errors:
             print(f"VIOLATION: {err}", file=sys.stderr)
