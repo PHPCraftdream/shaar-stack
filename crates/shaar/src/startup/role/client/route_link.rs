@@ -3,10 +3,8 @@
 
 use std::sync::Arc;
 
-use tokio::net::TcpStream;
-
 use crate::native_discovery::runtime::owner::RuntimeError;
-use crate::network::{ForwardError, ForwardStats, Session};
+use crate::network::{ForwardError, ForwardStats, LocalForward, Session};
 use crate::path::{DialError, Dialer, PathKind, Route, StandbyError, StandbyOwner};
 
 /// `RuntimeError` redaction: any failure maps to the bare dial failure; no
@@ -25,7 +23,7 @@ impl From<RuntimeError> for DialError {
 pub(crate) trait RouteLink: Send + Sync + 'static {
     fn forward(
         &self,
-        stream: TcpStream,
+        input: LocalForward,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<ForwardStats, ForwardError>> + Send + '_>,
     >;
@@ -34,11 +32,11 @@ pub(crate) trait RouteLink: Send + Sync + 'static {
 impl RouteLink for Session {
     fn forward(
         &self,
-        stream: TcpStream,
+        input: LocalForward,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<ForwardStats, ForwardError>> + Send + '_>,
     > {
-        Box::pin(self.forward(stream))
+        Box::pin(self.forward_input(input))
     }
 }
 
@@ -47,10 +45,14 @@ impl RouteLink for Session {
 impl RouteLink for () {
     fn forward(
         &self,
-        _stream: TcpStream,
+        input: LocalForward,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<ForwardStats, ForwardError>> + Send + '_>,
     > {
+        // A tracked request must always receive its classified failure.
+        if let LocalForward::Tracked { reply, .. } = input {
+            let _ = reply.send(Err(ForwardError::PathUnavailable));
+        }
         Box::pin(std::future::ready(Err(ForwardError::PathUnavailable)))
     }
 }

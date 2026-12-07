@@ -26,6 +26,71 @@ impl AcceptBackoff {
     }
 }
 
+/// One admitted ingress event: an accepted local TCP connection or one
+/// tracked SDK open request (`None` = the tracked receiver closed).
+enum Ingress {
+    Tcp(std::io::Result<(TcpStream, SocketAddr)>),
+    Tracked(Option<OpenReply>),
+}
+
+/// Waits for the next ingress event. When both sources are enabled the
+/// default (fair) select chooses between ready sources; a closed tracked
+/// receiver disables only that source. Both primitives are cancel-safe.
+async fn next_ingress(
+    listener: &mut TcpListener,
+    openings: &mut Option<tokio::sync::mpsc::Receiver<OpenReply>>,
+) -> Ingress {
+    match openings.as_mut() {
+        Some(openings) => {
+            tokio::select! {
+                accepted = listener.accept() => Ingress::Tcp(accepted),
+                request = openings.recv() => Ingress::Tracked(request),
+            }
+        }
+        None => Ingress::Tcp(listener.accept().await),
+    }
+}
+
+/// The live lease and the worker set: borrowed field by field, because the
+/// owned pump keeps `parts.payload` borrowed across the whole loop.
+type Lease = Option<(PathKind, Arc<dyn RouteLink>)>;
+type Workers = JoinSet<(PathKind, Result<ForwardStats, ForwardError>)>;
+
+/// Admits one TCP stream under the live lease and the worker cap.
+fn spawn_tcp_forward(lease: &Lease, workers: &mut Workers, stream: TcpStream) {
+    if let Some((kind, link)) = lease.as_ref() {
+        let link = Arc::clone(link);
+        let kind = *kind;
+        workers.spawn(async move {
+            let result = link.forward(LocalForward::Tcp(stream)).await;
+            (kind, result)
+        });
+    }
+}
+
+/// Admits one tracked SDK open request: the captured lease is re-checked,
+/// already-cancelled callers are skipped, and a missing lease answers
+/// `PathUnavailable` — never a remembered kind. No `ForwardStarted` is
+/// emitted: only raw TCP probes count as forward starts.
+fn spawn_tracked_forward(lease: &Lease, workers: &mut Workers, reply: OpenReply) {
+    if reply.is_closed() {
+        return;
+    }
+    match lease.as_ref() {
+        Some((kind, link)) => {
+            let link = Arc::clone(link);
+            let kind = *kind;
+            workers.spawn(async move {
+                let result = link.forward(LocalForward::Tracked { kind, reply }).await;
+                (kind, result)
+            });
+        }
+        None => {
+            let _ = reply.send(Err(ForwardError::PathUnavailable));
+        }
+    }
+}
+
 /// The live role loop over retained parts (biased select, same arm order and emission points as
 /// before). Once the outcome is set, `run` returns that error immediately; `Ok` closes nothing.
 /// cancel-safe: YES — parts retain all owners; cancelling drops borrowed waiters only.
@@ -120,32 +185,39 @@ pub(super) async fn run_parts(
                     return Err(error);
                 }
             },
-            accepted = parts.listener.as_mut().expect("listener is bound").accept(),
+            ingress = next_ingress(
+                parts.listener.as_mut().expect("listener is bound"),
+                &mut parts.openings,
+            ),
                 if parts.lease.is_some() && parts.workers.len() < MAX_FORWARDS => {
-                match accepted {
-                    Ok((stream, _)) => {
-                        accept_backoff.succeeded();
-                        if let Some((kind, link)) = parts.lease.as_ref() {
-                            let link = Arc::clone(link);
-                            let kind = *kind;
-                            parts.workers.spawn(async move {
-                                let result = link.forward(stream).await;
-                                (kind, result)
-                            });
+                match ingress {
+                    Ingress::Tcp(accepted) => match accepted {
+                        Ok((stream, _)) => {
+                            accept_backoff.succeeded();
+                            spawn_tcp_forward(&parts.lease, &mut parts.workers, stream);
                             #[cfg(test)]
-                            emit(parts.events.as_ref(), RoleEvent::ForwardStarted(kind));
+                            if let Some((kind, _)) = parts.lease.as_ref() {
+                                emit(parts.events.as_ref(), RoleEvent::ForwardStarted(*kind));
+                            }
                         }
-                    }
-                    // Local accept hiccups never kill the client; the retry is
-                    // paced so a persistent failure cannot spin the loop.
-                    Err(_) => {
-                        crate::network::observe::emit_str("shaar: local accept failed");
-                        tokio::select! {
-                            biased;
-                            () = &mut *shutdown => break,
-                            () = tokio::time::sleep(accept_backoff.failed()) => {}
+                        // Local accept hiccups never kill the client; the retry is
+                        // paced so a persistent failure cannot spin the loop.
+                        Err(_) => {
+                            crate::network::observe::emit_str("shaar: local accept failed");
+                            tokio::select! {
+                                biased;
+                                () = &mut *shutdown => break,
+                                () = tokio::time::sleep(accept_backoff.failed()) => {}
+                            }
                         }
-                    }
+                    },
+                    Ingress::Tracked(request) => match request {
+                        Some(reply) => {
+                            spawn_tracked_forward(&parts.lease, &mut parts.workers, reply);
+                        }
+                        // A closed tracked receiver disables only that ingress.
+                        None => parts.openings = None,
+                    },
                 }
             }
             result = parts.workers.join_next(), if !parts.workers.is_empty() => {

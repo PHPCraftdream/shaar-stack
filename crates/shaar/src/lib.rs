@@ -15,6 +15,6 @@ pub mod startup;
 pub use network::ServiceStream;
 pub use startup::facade::{
     AllowAction, AllowList, AllowListError, Client, ClientBuilder, Handler, KeyError, LogSink,
-    Network, NetworkSpec, PeerKey, RunningClient, RunningServer, SdkError, Server, ServerBuilder,
-    Service, allowlist_command,
+    Network, NetworkSpec, OpenedStream, PeerKey, RunningClient, RunningServer, SdkError, Server,
+    ServerBuilder, Service, StreamPath, allowlist_command,
 };

@@ -22,6 +22,7 @@ pub(crate) use admission::hit::handover::{
     may_resume, resume_window,
 };
 pub use error::{FailureKind, NetworkError};
+pub(crate) use forwarding::LocalForward;
 pub use forwarding::{ForwardError, ForwardStats, ServeReport, ServiceStream, observe};
 pub use session::Session;
 pub(crate) use signaling::SignaledEndpoint;

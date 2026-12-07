@@ -39,14 +39,16 @@ use std::sync::Arc;
 use iroh_base::PublicKey;
 use shaar_p2p::RelayAddr;
 use shaar_ygg::YggPump;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
 
 use crate::config::{ClientConfig, Fallback};
 use crate::identity::{AddressKey, Identity, PeerKey};
 use crate::network::observe;
 use crate::network::signaling::punch;
-use crate::network::{ForwardError, ForwardStats, Limits, SignaledEndpoint, YggEndpoint};
+use crate::network::{
+    ForwardError, ForwardStats, Limits, LocalForward, ServiceStream, SignaledEndpoint, YggEndpoint,
+};
 use crate::path::{Mode, PathKind, StandbyError, StandbyOwner};
 use crate::startup::StartupError;
 use crate::startup::preflight::preflight_client;
@@ -74,6 +76,11 @@ mod test_seams;
 /// Bound on concurrent local forward workers, mirroring the current binary.
 const MAX_FORWARDS: usize = 16;
 
+/// Reply channel of one tracked SDK open request: the worker answers
+/// `(stream, captured path)` or the same classified forwarding error.
+pub(crate) type OpenReply =
+    tokio::sync::oneshot::Sender<Result<(ServiceStream, PathKind), ForwardError>>;
+
 /// Retained live-role state used by both the `Live` phase and the close continuation.
 struct ClientParts {
     start: SharedResourcesStart,
@@ -88,6 +95,8 @@ struct ClientParts {
     listener: Option<TcpListener>,
     lease: Option<(PathKind, Arc<dyn RouteLink>)>,
     workers: JoinSet<(PathKind, Result<ForwardStats, ForwardError>)>,
+    /// Tracked SDK open ingress (`connect_with_path`); `None` when absent or closed.
+    openings: Option<tokio::sync::mpsc::Receiver<OpenReply>>,
     /// Cached pump outcome: polling a finished pump would spin, so this
     /// disables the pump arm after its first completion.
     pump_finished: bool,
@@ -457,6 +466,7 @@ impl ClientRole {
             listener: None,
             lease: None,
             workers: JoinSet::new(),
+            openings: None,
             pump_finished: false,
             outcome: seed,
             joined: false,
@@ -479,6 +489,15 @@ impl ClientRole {
     /// state lives in the retained parts.
     pub async fn run(
         &mut self,
+        shutdown: &mut std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
+    ) -> Result<(), StartupError> {
+        self.run_with_openings(None, shutdown).await
+    }
+
+    /// [`ClientRole::run`] with the optional tracked-open ingress; `None` preserves plain behavior.
+    pub(crate) async fn run_with_openings(
+        &mut self,
+        openings: Option<tokio::sync::mpsc::Receiver<OpenReply>>,
         shutdown: &mut std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
     ) -> Result<(), StartupError> {
         match std::mem::replace(&mut self.phase, ClientPhase::Done(Ok(()))) {
@@ -506,6 +525,10 @@ impl ClientRole {
         let ClientPhase::Live(parts) = &mut self.phase else {
             unreachable!("phase restored to Live above")
         };
+        // Resumable runs: install an incoming receiver once; plain `run` never discards it.
+        if parts.openings.is_none() {
+            parts.openings = openings;
+        }
         run_parts(parts, listen, &self.listening, shutdown).await
     }
 
@@ -572,6 +595,8 @@ impl ClientRole {
 /// Owns forward drain, owner close, restore and canonical ordered resource close.
 /// Never closes a live endpoint itself.
 async fn close_parts(mut parts: ClientParts) -> Result<(), StartupError> {
+    // Tracked-open ingress and its queued replies end before the ordered close.
+    parts.openings.take();
     let mut first_error = parts.outcome.take();
     // Abort+join workers; every worker emits its line, the first fatal error
     // is kept; cancelled joins are self-induced shutdown.
