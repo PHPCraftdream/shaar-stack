@@ -287,14 +287,16 @@ fn an_ack_without_an_open_publication_is_ignored() {
 }
 
 #[test]
-fn publications_are_bounded_and_unique_per_target() {
+fn overlapping_publications_of_one_target_are_not_attributed_and_the_table_is_bounded() {
     let counters = counters();
     let mode = mode();
     let mut table = hooks::Table::new();
     hooks::begin_in(&mut table, TARGET, 1, 1, mode, counters);
     hooks::begin_in(&mut table, TARGET, 2, 2, mode, counters);
-    assert_eq!(table.len(), 1);
-    assert_eq!(suppressed(counters), 1);
+    assert!(table.is_empty());
+    assert_eq!(suppressed(counters), 2);
+    hooks::ack_in(&mut table, &TARGET, endpoint(1, 6881), mode, 10);
+    assert!(table.is_empty());
     for value in 0..20_u8 {
         hooks::begin_in(&mut table, [value; 20], 3, 3, mode, counters);
     }

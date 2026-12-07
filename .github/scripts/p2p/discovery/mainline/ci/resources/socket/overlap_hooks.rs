@@ -53,7 +53,13 @@ pub(super) fn begin_in(
     let State::On(key) = mode else {
         return;
     };
-    if table.len() >= OPEN_PUBLICATIONS || table.contains_key(&target) {
+    if table.remove(&target).is_some() {
+        // Two publications of one target overlap: neither is attributed, so the acknowledgements
+        // of one actor are never read as the other's.
+        add(&counters.suppressed, 2);
+        return;
+    }
+    if table.len() >= OPEN_PUBLICATIONS {
         add(&counters.suppressed, 1);
         return;
     }

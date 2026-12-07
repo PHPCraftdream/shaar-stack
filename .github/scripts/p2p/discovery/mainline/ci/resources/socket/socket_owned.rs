@@ -251,7 +251,10 @@ impl super::KrpcSocket {
 
         let get_trace = match &request.request_type {
             crate::common::RequestTypeSpecific::GetValue(args)
-                if crate::resource::overlap_enabled() =>
+                if self
+                    .owned
+                    .as_ref()
+                    .is_some_and(|owned| owned.resources.wants_get_trace()) =>
             {
                 Some((*args.target.as_bytes(), args.salt.clone()))
             }

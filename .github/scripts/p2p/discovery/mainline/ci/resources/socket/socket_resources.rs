@@ -186,6 +186,12 @@ impl SocketResources {
         self.deadlines.remove(&operation);
     }
 
+    /// Whether a queued GET request should be handed to `trace_get`: a tracker exists, or the
+    /// diagnostic is on and the first one creates it.
+    pub(crate) fn wants_get_trace(&self) -> bool {
+        self.walks.is_some() || crate::resource::overlap_enabled()
+    }
+
     /// A GET request was queued; the overlap diagnostic follows it when it is on.
     pub(crate) fn trace_get(
         &mut self,
