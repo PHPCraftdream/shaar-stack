@@ -8,6 +8,8 @@ use shaar_ygg::{YggConfig, YggError, YggTransport};
 use tokio::net::UdpSocket;
 
 mod denial;
+#[path = "../../../../../../.github/actions/prepare-sources/sdk-consumer/support/dht.rs"]
+mod dht;
 #[allow(dead_code)] // Unit-fixture controls are not all used by the real-process cases.
 #[path = "../../../../src/native_discovery/runtime/tests/fixture/wire.rs"]
 mod mainline_fixture;
@@ -20,6 +22,8 @@ mod payload;
 mod relay_fixture;
 #[cfg(target_os = "linux")]
 mod resources;
+#[path = "../../../../../../.github/actions/prepare-sources/sdk-consumer/support/driver.rs"]
+mod sdk_consumer;
 
 // Role is inherited from the parent module (Client / Server with prefix support).
 
@@ -75,7 +79,7 @@ async fn run(case: Case) -> Result<(), String> {
     let relay = timeout(IO_TIMEOUT, relay_fixture::RelayFixture::start())
         .await
         .map_err(|_| "owned relay startup deadline".to_owned())?;
-    let (transit, uri) = match timeout(Duration::from_secs(30), start_transit()).await {
+    let (transit, uri) = match timeout(Duration::from_secs(30), start_transit([0x94; 32])).await {
         Ok(Ok(value)) => value,
         result => {
             relay.close().await;
@@ -140,7 +144,7 @@ async fn run(case: Case) -> Result<(), String> {
 }
 
 /// cancel-safe: NO — a timed-out whole fixture cannot claim joined transport startup.
-async fn start_transit() -> Result<(YggTransport, String), String> {
+async fn start_transit(seed: [u8; 32]) -> Result<(YggTransport, String), String> {
     for _ in 0..4 {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -152,7 +156,7 @@ async fn start_transit() -> Result<(YggTransport, String), String> {
         drop(listener);
         let uri = format!("tcp://127.0.0.1:{port}");
         let config = YggConfig {
-            seed: [0x94; 32],
+            seed,
             listen: vec![uri.clone()],
             peers: Vec::new(),
             allowed_public_keys: Vec::new(),

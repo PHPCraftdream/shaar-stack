@@ -14,7 +14,7 @@ use super::identity;
 use crate::config::{ConfigError, ValidationKind};
 use crate::network::ServiceStream;
 use crate::startup::facade::{
-    AllowList, Client, PeerKey, RunningClient, RunningServer, SdkError, Server, Service,
+    AllowList, Client, PeerKey, RunningClient, RunningServer, SdkError, Server, Service, StreamPath,
 };
 
 pub(super) const WAIT: Duration = Duration::from_secs(20);
@@ -172,6 +172,59 @@ async fn a_handler_answers_an_admitted_client_with_the_authenticated_key() {
     assert_eq!(calls.load(Ordering::SeqCst), 4);
     client.shutdown().await.unwrap();
     server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn connect_with_path_direct_reports_native_after_service_ready() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let server = timeout(
+        WAIT,
+        server_builder()
+            .handler(pong_handler(Arc::clone(&calls)))
+            .build()
+            .unwrap()
+            .start(),
+    )
+    .await
+    .expect("server starts in time")
+    .unwrap();
+    let client = timeout(WAIT, client_of(2, &server))
+        .await
+        .expect("client starts in time")
+        .unwrap();
+    // The ordinary direct exchange keeps working on the same Client.
+    let plain = timeout(WAIT, exchange(&client, b"plain"))
+        .await
+        .expect("plain exchange in time");
+    assert_eq!(plain, format!("pong:plain:{}", key(2)).into_bytes());
+    let opened = timeout(WAIT, client.connect_with_path())
+        .await
+        .expect("tracked open answers in time")
+        .expect("tracked open succeeds");
+    assert_eq!(opened.path(), StreamPath::Native);
+    assert_eq!(opened.path().as_str(), "native");
+    assert_eq!(opened.path().to_string(), "native");
+    // The returned stream serves exact bytes after its write half is shut down.
+    let (mut read, mut write) = tokio::io::split(opened.into_stream());
+    let exchange = async {
+        write.write_all(b"pathed").await.unwrap();
+        write.shutdown().await.unwrap();
+        let mut reply = Vec::new();
+        read.read_to_end(&mut reply).await.unwrap();
+        reply
+    };
+    let reply = timeout(WAIT, exchange).await.expect("exchange in time");
+    assert_eq!(reply, format!("pong:pathed:{}", key(2)).into_bytes());
+    // One handler call per stream: the plain exchange and the tracked open.
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    timeout(WAIT, client.shutdown())
+        .await
+        .expect("client closes in time")
+        .expect("joined client cleanup");
+    timeout(WAIT, server.shutdown())
+        .await
+        .expect("server closes in time")
+        .expect("joined server cleanup");
 }
 
 #[tokio::test]
@@ -376,6 +429,57 @@ async fn a_panicking_handler_ends_its_stream_only() {
     );
     client.shutdown().await.unwrap();
     server.shutdown().await.unwrap();
+}
+
+/// A `wait` future that was polled while the role ran and then dropped (the
+/// wait branch of `tokio::select!` is polled first, the ready branch wins)
+/// does not lose the outcome: after `request_stop`, a later `wait` returns it.
+#[tokio::test]
+async fn a_dropped_wait_future_can_be_resumed_after_request_stop() {
+    let (target, _) = echo_target().await;
+    let server = server_builder()
+        .forward_to(target)
+        .build()
+        .unwrap()
+        .start()
+        .await
+        .unwrap();
+    let client = client_of(2, &server).await.unwrap();
+    assert_eq!(exchange(&client, b"up").await, b"up");
+    // Poll a `wait` while the role runs, then drop it: the roles keep running.
+    let mut server = server;
+    let mut client = client;
+    let dropped_client = tokio::select! {
+        biased;
+        outcome = client.wait() => {
+            panic!("the running Client must not end yet: {outcome:?}");
+        }
+        () = std::future::ready(()) => true,
+    };
+    assert!(dropped_client, "the Client wait future is dropped");
+    let dropped_server = tokio::select! {
+        biased;
+        outcome = server.wait() => {
+            panic!("the running Server must not end yet: {outcome:?}");
+        }
+        () = std::future::ready(()) => true,
+    };
+    assert!(dropped_server, "the Server wait future is dropped");
+    // The dropped waits cancel nothing: both roles are still fully usable.
+    assert_eq!(exchange(&client, b"alive").await, b"alive");
+    // A cancelled wait resumes: request_stop twice, wait returns Ok each time.
+    client.request_stop();
+    client.request_stop();
+    assert!(
+        timeout(WAIT, client.wait()).await.expect("ends").is_ok(),
+        "the resumed Client wait reports the real outcome"
+    );
+    server.request_stop();
+    server.request_stop();
+    assert!(
+        timeout(WAIT, server.wait()).await.expect("ends").is_ok(),
+        "the resumed Server wait reports the real outcome"
+    );
 }
 
 #[tokio::test]

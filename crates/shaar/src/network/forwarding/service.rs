@@ -39,6 +39,9 @@ enum Inner {
     Quic(Stream),
     /// Loopback hop of the client facade (`shaar::Client::connect`).
     Tcp(TcpStream),
+    /// Bounded local half of a tracked SDK open: the worker pumps the other
+    /// half into the QUIC stream (`Session::forward_input`).
+    Duplex(tokio::io::DuplexStream),
 }
 
 impl ServiceStream {
@@ -51,6 +54,12 @@ impl ServiceStream {
     pub(crate) fn from_tcp(stream: TcpStream) -> Self {
         Self {
             inner: Inner::Tcp(stream),
+        }
+    }
+
+    pub(super) fn from_duplex(stream: tokio::io::DuplexStream) -> Self {
+        Self {
+            inner: Inner::Duplex(stream),
         }
     }
 }
@@ -70,6 +79,7 @@ impl AsyncRead for ServiceStream {
         match &mut self.inner {
             Inner::Quic(stream) => AsyncRead::poll_read(Pin::new(&mut stream.recv), cx, buf),
             Inner::Tcp(stream) => AsyncRead::poll_read(Pin::new(stream), cx, buf),
+            Inner::Duplex(stream) => AsyncRead::poll_read(Pin::new(stream), cx, buf),
         }
     }
 }
@@ -83,6 +93,7 @@ impl AsyncWrite for ServiceStream {
         match &mut self.inner {
             Inner::Quic(stream) => AsyncWrite::poll_write(Pin::new(&mut stream.send), cx, buf),
             Inner::Tcp(stream) => AsyncWrite::poll_write(Pin::new(stream), cx, buf),
+            Inner::Duplex(stream) => AsyncWrite::poll_write(Pin::new(stream), cx, buf),
         }
     }
 
@@ -90,6 +101,7 @@ impl AsyncWrite for ServiceStream {
         match &mut self.inner {
             Inner::Quic(stream) => AsyncWrite::poll_flush(Pin::new(&mut stream.send), cx),
             Inner::Tcp(stream) => AsyncWrite::poll_flush(Pin::new(stream), cx),
+            Inner::Duplex(stream) => AsyncWrite::poll_flush(Pin::new(stream), cx),
         }
     }
 
@@ -104,6 +116,7 @@ impl AsyncWrite for ServiceStream {
                 result
             }
             Inner::Tcp(stream) => AsyncWrite::poll_shutdown(Pin::new(stream), cx),
+            Inner::Duplex(stream) => AsyncWrite::poll_shutdown(Pin::new(stream), cx),
         }
     }
 }

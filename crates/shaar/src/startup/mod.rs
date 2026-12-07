@@ -21,6 +21,7 @@ pub(crate) use preflight::{preflight_client, preflight_server};
 pub(crate) use resources::SharedResourcesStart;
 #[cfg(test)]
 pub(crate) use resources::YggPhase;
+pub(crate) use role::OpenReply;
 pub use role::{ClientRole, RoleOptions, ServerRole, StreamHandler};
 #[cfg(test)]
 pub(crate) use ygg_start::{RetainedYggStart, SameIdentityYgg, start_ygg_same_identity};

@@ -3,10 +3,12 @@ use std::{error::Error, fmt, future::Future, io, net::SocketAddr};
 use iroh::endpoint::{Connection, RecvStream, SendStream, VarInt};
 use tokio::{
     net::TcpStream,
+    sync::oneshot,
     task::{JoinError, JoinSet},
 };
 
 use super::{STREAM_LIMIT, Session};
+use crate::path::PathKind;
 
 pub mod observe;
 mod protocol;
@@ -15,6 +17,17 @@ mod service;
 
 pub use pump::ForwardStats;
 pub use service::ServiceStream;
+
+/// One forwarding input of a serve worker: an accepted local TCP stream, or a
+/// tracked SDK open whose caller waits for `(stream, path)` on a fresh
+/// oneshot once `protocol::open` succeeds.
+pub(crate) enum LocalForward {
+    Tcp(TcpStream),
+    Tracked {
+        kind: PathKind,
+        reply: oneshot::Sender<Result<(ServiceStream, PathKind), ForwardError>>,
+    },
+}
 
 #[cfg(test)]
 mod lifecycle_tests;
@@ -161,15 +174,79 @@ impl Session {
     /// At most 16 calls are admitted; no SDK task or waiting admission queue is created.
     /// cancel-safe: NO — cancellation drops TCP and resets this QUIC stream only.
     pub async fn forward(&self, tcp: TcpStream) -> Result<ForwardStats, ForwardError> {
-        let _permit = self
-            .streams
-            .try_acquire()
-            .map_err(|_| ForwardError::Capacity)?;
-        let result = async {
-            let stream = protocol::open(&self.connection).await?;
-            pump::pump(stream, tcp).await
+        self.forward_input(LocalForward::Tcp(tcp)).await
+    }
+
+    /// Shared worker body for both forwarding inputs. The stream permit is
+    /// taken here; setup, reply and pumping keep it, the worker and the
+    /// cloned link until copying ends. cancel-safe: NO — like `forward`.
+    pub(crate) async fn forward_input(
+        &self,
+        input: LocalForward,
+    ) -> Result<ForwardStats, ForwardError> {
+        match input {
+            LocalForward::Tcp(tcp) => {
+                let _permit = self
+                    .streams
+                    .try_acquire()
+                    .map_err(|_| ForwardError::Capacity)?;
+                let result = async {
+                    let stream = protocol::open(&self.connection).await?;
+                    pump::pump(stream, tcp).await
+                }
+                .await;
+                self.classified(result)
+            }
+            LocalForward::Tracked { kind, mut reply } => {
+                // A failed permit is classified for the caller, never `Closed`.
+                let _permit = match self.streams.try_acquire() {
+                    Ok(permit) => permit,
+                    Err(_) => return self.failed_tracked(reply, ForwardError::Capacity),
+                };
+                // Caller disappearance during setup is selected against
+                // `open`; the vanished caller's guarded stream is dropped.
+                let opened = tokio::select! {
+                    biased;
+                    opened = protocol::open(&self.connection) => opened,
+                    () = std::future::poll_fn(|cx| reply.poll_closed(cx)) => {
+                        // An abandoned request is not a path failure.
+                        return Ok(ForwardStats { to_peer: 0, from_peer: 0 });
+                    }
+                };
+                let stream = match opened {
+                    Ok(stream) => stream,
+                    // Every classified setup failure (including the
+                    // close-reason mapping) reaches the caller unchanged.
+                    Err(error) => {
+                        let error = self.classified(Err(error)).unwrap_err();
+                        return self.failed_tracked(reply, error);
+                    }
+                };
+                let (app, worker_half) = tokio::io::duplex(8192);
+                if reply
+                    .send(Ok((ServiceStream::from_duplex(app), kind)))
+                    .is_err()
+                {
+                    // Losing this race drops both duplex halves and the
+                    // guarded QUIC stream; nothing is pumped or retried, and
+                    // the abandoned request is not a path failure.
+                    return Ok(ForwardStats {
+                        to_peer: 0,
+                        from_peer: 0,
+                    });
+                }
+                let (read, write) = tokio::io::split(worker_half);
+                self.classified(pump::copy_halves(stream, read, write).await)
+            }
         }
-        .await;
+    }
+
+    /// The single close-reason classification of one worker result; the TCP
+    /// path and the tracked path share it unchanged.
+    fn classified(
+        &self,
+        result: Result<ForwardStats, ForwardError>,
+    ) -> Result<ForwardStats, ForwardError> {
         result.map_err(|error| match self.connection.close_reason() {
             // Denied and clean-close classification flows through the shared
             // mapping; without a close reason the original error stays.
@@ -184,6 +261,17 @@ impl Session {
                 error
             }
         })
+    }
+
+    /// Delivers one classified failure to the tracked caller through the
+    /// oneshot and returns the same error as the worker result.
+    fn failed_tracked(
+        &self,
+        reply: oneshot::Sender<Result<(ServiceStream, PathKind), ForwardError>>,
+        error: ForwardError,
+    ) -> Result<ForwardStats, ForwardError> {
+        let _ = reply.send(Err(error));
+        Err(error)
     }
 
     /// Serves only this validated fixed loopback target, never a peer-supplied address.
