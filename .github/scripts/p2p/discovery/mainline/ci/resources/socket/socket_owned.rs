@@ -249,6 +249,10 @@ impl super::KrpcSocket {
             return Err(ResourceError::Encode);
         }
 
+        let get_target = match &request.request_type {
+            crate::common::RequestTypeSpecific::GetValue(args) => Some(*args.target.as_bytes()),
+            _ => None,
+        };
         let message = self.request_message(tid, request);
         let bytes = match message.to_bytes() {
             Ok(bytes) => bytes,
@@ -313,6 +317,10 @@ impl super::KrpcSocket {
                 tid: Some(tid),
                 deadline,
             });
+        if let Some(target) = get_target {
+            let owned = self.owned.as_mut().expect("admitted owner");
+            owned.resources.trace_get(tid, operation, target);
+        }
         Ok(tid)
     }
 

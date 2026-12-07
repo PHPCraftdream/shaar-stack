@@ -121,6 +121,12 @@ impl Actor {
             return;
         };
         let operation = active.operation;
+        let status = if result.is_ok() {
+            crate::resource::Status::Done
+        } else {
+            crate::resource::Status::Failed
+        };
+        crate::resource::overlap_put_end(target.as_bytes(), status);
         let owner = self.owned_resources.as_mut().expect("active PUT owner exists");
         self.socket.retire_owned_put_deadline(target);
         let has_get = self.core.iterative_queries.contains_key(&target)
@@ -282,6 +288,7 @@ impl Actor {
                 .expect("owner checked")
                 .active_puts
                 .insert(put.target, active);
+            crate::resource::overlap_put_begin(put.target.as_bytes(), operation.value());
             let _ = put
                 .reply
                 .send(Ok(crate::resource::ChargedPutReceiver::new(
@@ -366,6 +373,10 @@ impl Actor {
                 .map(|put| put.transaction_ids().to_vec())
                 .unwrap_or_default();
             self.socket.cancel_owned_transactions(&tids);
+            crate::resource::overlap_put_end(
+                target.as_bytes(),
+                crate::resource::Status::Cancelled,
+            );
             let owner = self.owned_resources.as_mut().expect("owner checked");
             let shared_get = owner
                 .completions

@@ -174,6 +174,12 @@ impl Actor {
                 .collect::<Vec<_>>()
                 .into();
             let network_completed = query.owned_network_completed();
+            self.socket.finish_owned_walk(
+                operation,
+                crate::resource::Status::Done,
+                network_completed,
+                items.len(),
+            );
             // The owned tick returns before the public path's `cleanup_done_queries`, the only
             // writer of `core.public_address`; apply the BEP 42 votes of this finished query
             // here, before the completion is delivered, so `info()` observes them.

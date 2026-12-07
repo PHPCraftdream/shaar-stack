@@ -54,6 +54,10 @@ def run(archive: Path, destination: Path, receipt: dict | None = None) -> tuple[
         observer = observer_path.read_text(encoding="utf-8")
         if not observer:
             raise AssertionError("generated publication observer is empty")
+        overlap_path = root / prepare.OVERLAP_SOURCE
+        overlap = overlap_path.read_text(encoding="utf-8")
+        if not overlap:
+            raise AssertionError("generated overlap module is empty")
         actor = (root / "src/actor.rs").read_text(encoding="utf-8")
         if actor.count("actor.process_owned_publication_message(message, from);") != 1:
             raise AssertionError("owned actor publication dispatch mismatch")
@@ -164,6 +168,20 @@ def run(archive: Path, destination: Path, receipt: dict | None = None) -> tuple[
     def missing_observer_file(root, receipt):
         (root / prepare.PUBLICATION_OBSERVER).unlink()
 
+    def missing_overlap_module(root, receipt):
+        changed(root, prepare.RESOURCE_MODULE, '// the reply classes are wired by slice A2b\n#[allow(dead_code)]\n#[path = "overlap.rs"]\nmod overlap;\n', "")
+
+    def missing_overlap_file(root, receipt):
+        (root / prepare.OVERLAP_SOURCE).unlink()
+
+    def coordinated_overlap_tamper(root, receipt):
+        path = root / prepare.OVERLAP_SOURCE
+        path.write_bytes(path.read_bytes() + b"\ncoordinated mutation\n")
+        data = json.loads(receipt.read_text(encoding="utf-8"))
+        data["prepared_files"][prepare.OVERLAP_SOURCE] = hashlib.sha256(path.read_bytes()).hexdigest()
+        data["changed_files"] = sorted(set(data["changed_files"]) | {prepare.OVERLAP_SOURCE})
+        receipt.write_text(json.dumps(data) + "\n", encoding="utf-8")
+
     def missing_root_export(root, receipt):
         changed(root, "src/lib.rs", "OwnedPutAdmission,", "")
 
@@ -227,6 +245,9 @@ def run(archive: Path, destination: Path, receipt: dict | None = None) -> tuple[
         "reverted-response-predicate": lambda: rejected("reverted-response-predicate", reverted_response_predicate),
         "reverted-error-predicate": lambda: rejected("reverted-error-predicate", reverted_error_predicate),
         "coordinated-observer-tamper": lambda: rejected("coordinated-observer-tamper", coordinated_observer_tamper),
+        "missing-overlap-module": lambda: rejected("missing-overlap-module", missing_overlap_module),
+        "missing-overlap-file": lambda: rejected("missing-overlap-file", missing_overlap_file),
+        "coordinated-overlap-tamper": lambda: rejected("coordinated-overlap-tamper", coordinated_overlap_tamper),
         "wrong-archive": wrong_archive,
         "missing-unique-anchor": missing_unique_anchor,
     }
