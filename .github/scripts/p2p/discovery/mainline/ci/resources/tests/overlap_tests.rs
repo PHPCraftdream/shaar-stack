@@ -18,7 +18,7 @@ enum Value {
     Text(String),
     Other,
 }
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct Captured {
     message: String,
     fields: Vec<(String, Value)>,
@@ -282,7 +282,7 @@ fn walk_receipt_and_detail_order_at_bound() {
             };
             assert!(sent < reply_counts.len());
             reply_counts[sent] += 1;
-            if sent >= 2 {
+            if sent != 0 && sent != 2 {
                 assert_eq!(field(event, "outcome"), &Value::Text("open".into()));
                 assert_eq!(field(event, "class"), &Value::Text("none".into()));
             }
