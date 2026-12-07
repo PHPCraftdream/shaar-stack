@@ -35,12 +35,29 @@ impl Actor {
         }
     }
 
+    // A DHT `Error` reply disqualifies parking for this walk: the public completion
+    // still reports `network_completed` as before, but the reseed park predicate must
+    // treat any error transaction as a walk that did not run clean.
+    pub(crate) fn owned_note_error(&mut self, transaction_id: u32) {
+        for query in self.core.iterative_queries.values_mut() {
+            if query.inflight(transaction_id) {
+                query.owned_note_network_error();
+                break;
+            }
+        }
+    }
+
     pub(crate) fn maintain_owned_admissions_at(&mut self, now: tokio::time::Instant) {
+        // The scans below are read-only on the owner: the retirement work they find is
+        // collected first, so no whole-owner method call (for example
+        // `retire_reseed_marker`) runs while a closure still borrows one of the
+        // owner's maps.
+        let mut retire: Vec<(Id, Option<OperationId>)> = Vec::new();
         if let Some(owner) = self.owned_resources.as_mut() {
             owner
                 .maintenance_nodes
                 .retain(|(_, tid, _, _)| self.socket.inflight(tid));
-            owner.completions.retain(|target, waiters| {
+            for (target, waiters) in owner.completions.iter_mut() {
                 OwnedActor::prune_waiters(waiters, now);
                 if waiters.is_empty()
                     && !self.core.put_queries.contains_key(target)
@@ -48,17 +65,28 @@ impl Actor {
                     && *target != *self.core.routing_table.id()
                     && !self.get_senders.contains_key(target)
                 {
-                    if let Some(operation) = owner.operations.remove(target) {
-                        self.socket.cancel_owned_operation(operation);
-                        owner.response_operations.remove(&operation);
-                    }
-                    self.core.iterative_queries.remove(target);
-                    owner.publication_observer.note_query_retired(*target);
-                    false
-                } else {
-                    true
+                    retire.push((*target, owner.operations.get(target).copied()));
                 }
-            });
+            }
+            // A park whose waiters are all gone follows the ordinary retirement above.
+            owner
+                .reseed_parks
+                .retain(|target, _| owner.completions.contains_key(target));
+        }
+        for (target, operation) in retire {
+            let Some(owner) = self.owned_resources.as_mut() else {
+                continue;
+            };
+            if let Some(operation) = operation {
+                owner.operations.remove(&target);
+                owner.retire_reseed_marker(operation);
+                owner.response_operations.remove(&operation);
+                self.socket.cancel_owned_operation(operation);
+            }
+            self.core.iterative_queries.remove(&target);
+            owner.reseed_parks.remove(&target);
+            owner.publication_observer.note_query_retired(target);
+            owner.completions.remove(&target);
         }
         let admissions = self
             .owned_resources
@@ -136,10 +164,12 @@ impl Actor {
                 }
                 if !held_put {
                     owner.operations.remove(&target);
+                    owner.reseed_parks.remove(&target);
                     self.socket.retire_owned_put_deadline(target);
                 }
             }
             owner.response_operations.remove(&operation);
+            owner.retire_reseed_marker(operation);
             if owner.maintenance == Some(operation) {
                 owner.maintenance = None;
             }
@@ -183,6 +213,7 @@ impl Actor {
                     .values()
                     .filter_map(|query| query.owned_next_round()),
             )
+            .chain(owner.reseed_parks.values().map(|park| park.deadline))
             .chain(
                 self.core
                     .put_queries

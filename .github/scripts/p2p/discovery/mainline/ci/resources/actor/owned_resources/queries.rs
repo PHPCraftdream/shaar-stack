@@ -20,7 +20,7 @@ impl Actor {
         extra_nodes: Option<&[SocketAddrV4]>,
         deadline: tokio::time::Instant,
     ) -> Result<Vec<crate::core::Response>, ResourceError> {
-        self.owned_get_until_hinted(request, extra_nodes, deadline, None)
+        self.owned_get_until_hinted(request, extra_nodes, deadline, None, false)
     }
 
     pub(crate) fn owned_get_until_hinted(
@@ -29,6 +29,7 @@ impl Actor {
         extra_nodes: Option<&[SocketAddrV4]>,
         deadline: tokio::time::Instant,
         hint: Option<crate::resource::FreshnessHint>,
+        reseed_eligible: bool,
     ) -> Result<Vec<crate::core::Response>, ResourceError> {
         if tokio::time::Instant::now() >= deadline {
             return Err(ResourceError::DeadlineExceeded);
@@ -80,6 +81,13 @@ impl Actor {
         let mut query = IterativeQuery::new(requester, target, request);
         query.enable_owned(operation, budget);
         query.set_fresh_hint(hint);
+        // Reseed eligibility is bound once, at walk creation, from the explicit
+        // admission mode; a joining waiter never changes it. Only a walk whose initial
+        // regular shortlist is smaller than one RPC round may re-seed (once).
+        let initial_shortlist = self.core.routing_table.nodes().count();
+        query.set_owned_reseed_eligible(
+            reseed_eligible && initial_shortlist < super::reseed::RESEED_TABLE_THRESHOLD,
+        );
         match query.request.request_type {
             RequestTypeSpecific::FindNode(_) => {
                 for node in self
@@ -118,6 +126,10 @@ impl Actor {
                 .expect("owned actor initialized")
                 .operations
                 .remove(&target);
+            self.owned_resources
+                .as_mut()
+                .expect("owned actor initialized")
+                .retire_reseed_marker(operation);
             return Err(error);
         }
         let bootstrap_needed =
@@ -164,6 +176,10 @@ impl Actor {
                 .expect("owned actor initialized")
                 .operations
                 .remove(&target);
+            self.owned_resources
+                .as_mut()
+                .expect("owned actor initialized")
+                .retire_reseed_marker(operation);
             return Err(error);
         }
         self.core.iterative_queries.insert(target, query);
@@ -189,6 +205,8 @@ impl Actor {
             return Err(PutQueryError::Resource(ResourceError::DeadlineExceeded).into());
         }
         let target = *request.target();
+        // A PUT joining the target releases a parked re-seed walk at once.
+        self.release_owned_reseed(&target);
         if self
             .owned_resources
             .as_ref()
@@ -211,6 +229,7 @@ impl Actor {
                 self.core.iterative_queries.remove(&target);
                 let owner = self.owned_resources.as_mut().expect("owned actor initialized");
                 owner.operations.remove(&target);
+                owner.retire_reseed_marker(operation);
                 owner.response_operations.remove(&operation);
                 self.socket.retire_owned_deadline(operation);
             }
@@ -245,6 +264,7 @@ impl Actor {
             Err(error) => {
                 if !has_active_get {
                     owner.operations.remove(&target);
+                    owner.retire_reseed_marker(operation);
                     self.socket.retire_owned_deadline(operation);
                 }
                 self.socket.retire_owned_put_deadline(target);
@@ -265,6 +285,7 @@ impl Actor {
                     .as_mut()
                     .expect("owned actor initialized");
                 owner.operations.remove(&target);
+                owner.retire_reseed_marker(operation);
                 owner.response_operations.remove(&operation);
                 self.socket.retire_owned_deadline(operation);
             }

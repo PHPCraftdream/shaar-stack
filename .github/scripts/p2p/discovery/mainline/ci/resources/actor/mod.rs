@@ -24,6 +24,8 @@ mod failure;
 mod maintenance;
 #[path = "owned_resources/queries.rs"]
 mod queries;
+#[path = "owned_resources/reseed.rs"]
+mod reseed;
 #[path = "owned_resources/put.rs"]
 mod put;
 #[path = "owned_resources/tick.rs"]
@@ -43,6 +45,7 @@ struct PendingAdmission {
     deadline: tokio::time::Instant,
     request_lease: Arc<RequestLease>,
     fresh_hint: Option<crate::resource::FreshnessHint>,
+    reseed: bool,
 }
 #[derive(Debug)]
 pub(super) struct PendingPut {
@@ -76,6 +79,14 @@ struct OwnedWaiter {
     request_lease: Option<Arc<RequestLease>>,
 }
 
+/// One parked conditional re-seed: the walk stays in place and only its park bound is
+/// tracked here; the single offer is spent once, at release.
+#[derive(Debug)]
+pub(super) struct ParkedReseed {
+    pub(super) operation: OperationId,
+    pub(super) deadline: tokio::time::Instant,
+}
+
 #[derive(Debug)]
 pub(crate) struct OwnedActor {
     pub(crate) budget: Arc<StoreBudget>,
@@ -99,6 +110,10 @@ pub(crate) struct OwnedActor {
     admissions: VecDeque<PendingAdmission>,
     put_admissions: VecDeque<PendingPut>,
     active_puts: HashMap<Id, ActivePut>,
+    /// Parks of walks admitted into the explicit re-seed mode; at most one per target.
+    reseed_parks: HashMap<Id, ParkedReseed>,
+    /// Operations that already used their single re-seed offer.
+    reseed_used: HashSet<OperationId>,
     request_budget: Arc<RequestBudget>,
     publication_observer: crate::resource::Observer,
 }
@@ -122,6 +137,7 @@ impl OwnedActor {
         Arc::clone(&self.request_budget)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn enqueue_admission(
         &mut self,
         target: Id,
@@ -129,6 +145,7 @@ impl OwnedActor {
         deadline: tokio::time::Instant,
         request_lease: Arc<RequestLease>,
         fresh_hint: Option<crate::resource::FreshnessHint>,
+        reseed: bool,
     ) {
         if self.pending.len() + self.admissions.len() + self.put_admissions.len() >= 16 {
             let _ = sender.send(RequestReply::Error(ResourceError::OperationLimit));
@@ -139,6 +156,7 @@ impl OwnedActor {
                 deadline,
                 request_lease,
                 fresh_hint,
+                reseed,
             });
         }
     }
@@ -188,8 +206,25 @@ impl OwnedActor {
             admissions: VecDeque::new(),
             put_admissions: VecDeque::new(),
             active_puts: HashMap::new(),
+            reseed_parks: HashMap::new(),
+            reseed_used: HashSet::new(),
             request_budget,
             publication_observer,
+        }
+    }
+
+    /// Drops the once-per-operation re-seed marker once no ordinary walk, maintenance
+    /// walk or active PUT still runs `operation`. A marker of an operation prolonged by
+    /// an active or shared PUT is kept while that operation stays live.
+    fn retire_reseed_marker(&mut self, operation: OperationId) {
+        let live = self.operations.values().any(|candidate| *candidate == operation)
+            || self.maintenance == Some(operation)
+            || self
+                .active_puts
+                .values()
+                .any(|active| active.operation == operation);
+        if !live {
+            self.reseed_used.remove(&operation);
         }
     }
 
@@ -318,6 +353,7 @@ impl Actor {
         from: SocketAddrV4,
     ) {
         let transaction_id = message.transaction_id;
+        let is_error = matches!(&message.message_type, crate::common::MessageType::Error(_));
         let has_response = matches!(
             &message.message_type,
             crate::common::MessageType::Response(_) | crate::common::MessageType::Error(_)
@@ -328,6 +364,9 @@ impl Actor {
         self.process_message(message, from);
         if has_response {
             self.owned_note_response(transaction_id);
+            if is_error {
+                self.owned_note_error(transaction_id);
+            }
             if let Some(owner) = self.owned_resources.as_ref() {
                 let _ = owner.publication_observer.processed(transaction_id);
             }

@@ -23,6 +23,33 @@ impl Actor {
         request_lease: Arc<RequestLease>,
         hint: Option<crate::resource::FreshnessHint>,
     ) {
+        self.owned_admission_mode(target, sender, deadline, request_lease, hint, false);
+    }
+
+    /// Explicit re-seed admission mode: this resolve opts in, once and at admission, to
+    /// the conditional re-seed of a normally finished empty walk. The mode is never
+    /// inferred from the freshness predicate carried beside it.
+    pub(crate) fn owned_admission_until_reseeded(
+        &mut self,
+        target: Id,
+        sender: tokio::sync::oneshot::Sender<RequestReply>,
+        deadline: tokio::time::Instant,
+        request_lease: Arc<RequestLease>,
+        hint: Option<crate::resource::FreshnessHint>,
+    ) {
+        self.owned_admission_mode(target, sender, deadline, request_lease, hint, true);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn owned_admission_mode(
+        &mut self,
+        target: Id,
+        sender: tokio::sync::oneshot::Sender<RequestReply>,
+        deadline: tokio::time::Instant,
+        request_lease: Arc<RequestLease>,
+        hint: Option<crate::resource::FreshnessHint>,
+        reseed: bool,
+    ) {
         if let Some(error) = self.owned_error() {
             let _ = sender.send(RequestReply::Error(error));
             return;
@@ -37,6 +64,7 @@ impl Actor {
             deadline,
             request_lease,
             fresh_hint: hint,
+            reseed,
         });
     }
 
@@ -55,6 +83,7 @@ impl Actor {
             deadline,
             request_lease,
             fresh_hint,
+            reseed,
         } = request;
         if sender.is_closed() {
             return;
@@ -82,7 +111,7 @@ impl Actor {
             self.owned_resources
                 .as_mut()
                 .expect("owned actor initialized")
-                .enqueue_admission(target, sender, deadline, request_lease, fresh_hint.clone());
+                .enqueue_admission(target, sender, deadline, request_lease, fresh_hint.clone(), reseed);
             return;
         }
         for waiters in self
@@ -104,7 +133,7 @@ impl Actor {
             self.owned_resources
                 .as_mut()
                 .expect("owned actor initialized")
-                .enqueue_admission(target, sender, deadline, request_lease, fresh_hint.clone());
+                .enqueue_admission(target, sender, deadline, request_lease, fresh_hint.clone(), reseed);
             return;
         };
         let request = GetRequestSpecific::GetValue(crate::common::GetValueRequestArguments {
@@ -112,13 +141,13 @@ impl Actor {
             seq: None,
             salt: None,
         });
-        match self.owned_get_until_hinted(request, None, deadline, fresh_hint.clone()) {
+        match self.owned_get_until_hinted(request, None, deadline, fresh_hint.clone(), reseed) {
             Err(ResourceError::OperationLimit) => {
                 drop(lease);
                 self.owned_resources
                     .as_mut()
                     .expect("owned actor initialized")
-                    .enqueue_admission(target, sender, deadline, request_lease, fresh_hint.clone());
+                    .enqueue_admission(target, sender, deadline, request_lease, fresh_hint.clone(), reseed);
             }
             Err(error) => {
                 let _ = sender.send(RequestReply::Error(error));
@@ -200,7 +229,7 @@ impl Actor {
             seq: None,
             salt: None,
         });
-        match self.owned_get_until_hinted(request, None, deadline, None) {
+        match self.owned_get_until_hinted(request, None, deadline, None, false) {
             Ok(_) => self
                 .owned_resources
                 .as_mut()

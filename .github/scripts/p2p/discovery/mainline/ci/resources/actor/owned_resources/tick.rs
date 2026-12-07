@@ -17,14 +17,25 @@ impl Actor {
             self.maintain_owned_puts_at(tokio::time::Instant::now());
             return;
         }
+        // Parked waiters are pruned (and parks without waiters dropped) BEFORE the
+        // re-seed service runs, so a released park never resurrects a dead waiter.
         self.maintain_owned_admissions_at(tokio::time::Instant::now());
+        self.service_owned_reseed_parks(tokio::time::Instant::now());
         self.maintain_owned_puts_at(tokio::time::Instant::now());
         self.periodic_node_maintaenance();
         if let Some(error) = self.owned_failure() {
             self.owned_fail(error);
             return;
         }
-        for query in self.core.iterative_queries.values_mut() {
+        for (id, query) in self.core.iterative_queries.iter_mut() {
+            // A parked re-seed holds its candidates until its single offer.
+            if self
+                .owned_resources
+                .as_ref()
+                .is_some_and(|owner| owner.reseed_parks.contains_key(id))
+            {
+                continue;
+            }
             query.visit_closest(&mut self.socket);
         }
         self.retire_owned_operation_errors();
@@ -46,6 +57,10 @@ impl Actor {
             .filter_map(|(id, query)| query.is_done(&self.socket).then_some(*id))
             .collect();
         for target in done {
+            if self.owned_resources.as_ref().is_some_and(|owner| owner.reseed_parks.contains_key(&target)) {
+                // The parked walk skips the ordinary completion until its release.
+                continue;
+            }
             if self.get_senders.contains_key(&target) {
                 self.owned_fail(ResourceError::NotOwnedProfile);
                 return;
@@ -164,6 +179,59 @@ impl Actor {
                     return;
                 }
             }
+            // Conditional re-seed (explicit admission mode only): a normally finished,
+            // error-free walk with zero stored items, no request in flight (`is_done`
+            // already means none of its transaction ids is in flight) and rounds left
+            // parks once, bounded by min(original deadline, entry + 10 s), so the grown
+            // ordinary routing table can be offered to the same shortlist. PUT walks,
+            // maintenance, failures, all-timeout (never network-completed) walks and
+            // non-empty or cap-exhausted results never park; the park rides the
+            // existing tick/wake only.
+            if !pending_put
+                && terminal_put_failure.is_none()
+                && target != *self.core.routing_table.id()
+                && query.owned_reseed_eligible()
+            {
+                let stored_empty = !query
+                    .responses()
+                    .iter()
+                    .any(|response| matches!(response, crate::core::Response::Mutable(_)));
+                let now = tokio::time::Instant::now();
+                let original = self.socket.owned_deadline(operation).unwrap_or(now);
+                // The 10 s window starts at the walk's lookup entry (query creation),
+                // not at this park decision, so handling completion late cannot extend it.
+                let park_deadline =
+                    original.min(query.owned_entry() + std::time::Duration::from_secs(10));
+                let rounds_left = usize::from(self.socket.owned_get_rounds(operation))
+                    < usize::from(query.owned_effective_round_cap(&self.socket));
+                if stored_empty
+                    && query.owned_network_completed()
+                    && !query.owned_had_network_error()
+                    && rounds_left
+                    && park_deadline > now
+                    && query.owner_error().is_none()
+                {
+                    let owner = self
+                        .owned_resources
+                        .as_mut()
+                        .expect("owned actor initialized");
+                    if !owner.reseed_used.contains(&operation) {
+                        owner.reseed_used.insert(operation);
+                        owner.reseed_parks.insert(
+                            target,
+                            ParkedReseed {
+                                operation,
+                                deadline: park_deadline,
+                            },
+                        );
+                        // The query was removed above; keep it installed so
+                        // `service_owned_reseed_parks` (and the cutoff) can still
+                        // find the parked walk.
+                        self.core.iterative_queries.insert(target, query);
+                        continue;
+                    }
+                }
+            }
             let items: Arc<[crate::MutableItem]> = query
                 .take_owned_responses()
                 .into_iter()
@@ -212,6 +280,7 @@ impl Actor {
                     && !owner.active_puts.contains_key(&target)
                 {
                     owner.operations.remove(&target);
+                    owner.retire_reseed_marker(operation);
                     if owner.maintenance != Some(operation) {
                         self.socket.retire_owned_deadline(operation);
                     } else {
@@ -235,6 +304,9 @@ impl Actor {
                 }
             }
         }
+        // A park created above is serviced in this same tick, so a ready table or
+        // drained other work releases it at once instead of one tick later.
+        self.service_owned_reseed_parks(tokio::time::Instant::now());
         let now = tokio::time::Instant::now();
         let mut retry_deadline = false;
         let mut retry_errors: Vec<(Id, PutError)> = Vec::new();
@@ -270,6 +342,7 @@ impl Actor {
                 if let Some(owner) = self.owned_resources.as_mut() {
                     if let Some(operation) = owner.operations.remove(&target) {
                         owner.response_operations.remove(&operation);
+                        owner.retire_reseed_marker(operation);
                         self.socket.retire_owned_deadline(operation);
                     }
                 }
@@ -320,6 +393,7 @@ impl Actor {
                 if let Some(owner) = self.owned_resources.as_mut() {
                     if let Some(operation) = owner.operations.remove(&target) {
                         owner.response_operations.remove(&operation);
+                        owner.retire_reseed_marker(operation);
                         self.socket.retire_owned_deadline(operation);
                     }
                 }

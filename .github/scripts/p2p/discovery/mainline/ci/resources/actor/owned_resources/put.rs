@@ -91,6 +91,7 @@ impl Actor {
             let _ = cleanup.send(());
             return;
         }
+        self.release_owned_reseed(&target);
         self.owned_resources
             .as_mut()
             .expect("owned actor initialized")
@@ -133,6 +134,7 @@ impl Actor {
             || owner.completions.get(&target).is_some_and(|waiters| !waiters.is_empty());
         if !has_get && owner.maintenance != Some(operation) {
             owner.operations.remove(&target);
+            owner.retire_reseed_marker(operation);
             owner.response_operations.remove(&operation);
             self.socket.cancel_owned_operation(operation);
         }
@@ -263,6 +265,7 @@ impl Actor {
                 if !has_iterative_query && !has_put_query && !is_maintenance && !has_shared_get {
                     self.socket.cancel_owned_operation(operation);
                     owner.operations.remove(&put.target);
+                    owner.retire_reseed_marker(operation);
                     owner.response_operations.remove(&operation);
                     self.socket.retire_owned_deadline(operation);
                     self.socket.retire_owned_put_deadline(put.target);
@@ -386,6 +389,7 @@ impl Actor {
                 self.core.iterative_queries.remove(&target);
                 self.socket.cancel_owned_operation(active.operation);
                 owner.operations.remove(&target);
+                owner.retire_reseed_marker(active.operation);
                 owner.response_operations.remove(&active.operation);
                 self.socket.retire_owned_deadline(active.operation);
             }

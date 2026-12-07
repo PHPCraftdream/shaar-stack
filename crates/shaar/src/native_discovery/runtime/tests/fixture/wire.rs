@@ -47,11 +47,7 @@ fn encode(value: &Value) -> Vec<u8> {
     packet
 }
 
-// This cfg(test)-only fixture is shared by native runtime and startup role
-// regressions. `report_observed` (OFF by default) stamps every reply with the
-// BEP 42 `ip` vote of the observed requester; no current caller chains it.
-// `capture_get` is crate-visible for startup resolver observation;
-// `reply_get` is available to the denial case to answer its captured GET.
+// cfg(test)-only fixture shared by native runtime and startup role regressions; `capture_get`/`reply_get` are crate-visible for startup observation and the denial case.
 pub(crate) struct LoopbackPeer {
     socket: UdpSocket,
     pub(crate) address: SocketAddr,
@@ -169,17 +165,14 @@ impl LoopbackPeer {
         }
     }
 
-    /// Explicit fixture option, OFF by default: every KRPC reply then carries the BEP 42 `ip`
-    /// field with the observed requester endpoint, exactly like a real Mainline node. No
-    /// current caller chains it, so accepted case responses stay byte-for-byte unchanged.
+    /// Opt-in: every KRPC reply then carries the BEP 42 `ip` vote of the observed requester, like a real Mainline node; no current caller chains it.
     #[allow(dead_code)] // Opt-in for the future vote cases; current cases keep the default.
     pub(crate) fn report_observed(mut self, enabled: bool) -> Self {
         self.report_observed = enabled;
         self
     }
 
-    /// One owned KRPC reply: the option stamps the requester vote before the unchanged
-    /// encoder; the write keeps the same bound/expect semantics as the direct sends.
+    /// One owned KRPC reply: the option stamps the BEP 42 requester vote before the unchanged encoder, with the same bound/expect semantics as the direct sends.
     async fn reply(&self, source: SocketAddr, mut reply: Value) {
         if self.report_observed
             && let Some(vote) = observed_vote(source)
@@ -244,10 +237,7 @@ impl LoopbackPeer {
             .await;
     }
 
-    /// Sends a well-formed GET response (`r={id, token}`) plus the top-level
-    /// BEP 42 `ip` field as 6 bytes (IPv4 octets + BE port, fixed 6881) when
-    /// `vote` is `Some` — exactly the shape the pinned parser reads
-    /// (`bytes_to_sockaddr`, messages.rs:807-818).
+    /// GET response with top-level BEP 42 `ip` field (6 bytes, port 6881) when `vote` is `Some`.
     #[allow(dead_code)] // Used by the owner seam tests; the composed #[path] inclusion does not call it.
     pub(crate) async fn reply_get_vote(
         &self,
@@ -306,6 +296,164 @@ impl LoopbackPeer {
         }
     }
 
+    /// 26-byte compact node info (BEP 5 `nodes`): 20-byte id + IPv4 + port.
+    fn compact_node(id: [u8; 20], address: &SocketAddr) -> Vec<u8> {
+        let SocketAddr::V4(v4) = address else {
+            panic!("IPv4 referral peer");
+        };
+        let mut node = Vec::with_capacity(26);
+        node.extend_from_slice(&id);
+        node.extend_from_slice(&v4.ip().octets());
+        node.extend_from_slice(&v4.port().to_be_bytes());
+        node
+    }
+
+    /// GET response carrying `r={id, token, nodes}` — the referral shape.
+    fn referral_reply(id: [u8; 20], node: &[u8], transaction: &[u8]) -> Value {
+        let fields = vec![
+            (b"id".as_slice(), Value::Bytes(id.to_vec())),
+            (b"token".as_slice(), Value::Bytes(TOKEN.to_vec())),
+            (b"nodes".as_slice(), Value::Bytes(node.to_vec())),
+        ];
+        dict([
+            (b"r".as_slice(), dict(fields)),
+            (b"t".as_slice(), Value::Bytes(transaction.to_vec())),
+            (b"y".as_slice(), Value::Bytes(b"r".to_vec())),
+        ])
+    }
+
+    /// Receives and parses one KRPC query (source, transaction, method, GET target).
+    async fn recv_query(
+        &mut self,
+        context: &'static str,
+    ) -> (SocketAddr, Vec<u8>, Vec<u8>, Option<n0_mainline::Id>) {
+        let mut packet = [0; MAX_PACKET];
+        let (length, source) = self.socket.recv_from(&mut packet).await.expect(context);
+        let parsed: Value = serde_bencode::from_bytes(&packet[..length]).expect("bounded KRPC");
+        assert_eq!(bytes_field(&parsed, b"y"), Some(b"q".as_slice()));
+        let transaction = bytes_field(&parsed, b"t").expect("transaction id").to_vec();
+        let method = bytes_field(&parsed, b"q").expect("KRPC method").to_vec();
+        let target = field(&parsed, b"a")
+            .and_then(|a| bytes_field(a, b"target"))
+            .and_then(|bytes| <[u8; 20]>::try_from(bytes).ok())
+            .map(n0_mainline::Id::from);
+        (source, transaction, method, target)
+    }
+
+    /// Prompt reply for the non-GET KRPC methods; `None` = unexpected method.
+    fn other_reply(method: &[u8], transaction: &[u8]) -> Option<Value> {
+        let kind = match method {
+            b"find_node" => ReplyKind::FindNode,
+            b"ping" => ReplyKind::Ping,
+            b"put" => ReplyKind::PutAcknowledgement,
+            _ => return None,
+        };
+        Some(response(transaction, kind))
+    }
+
+    /// GET response carrying the signed record under `id` — valid-record shape.
+    fn record_reply(id: [u8; 20], item: &n0_mainline::MutableItem, transaction: &[u8]) -> Value {
+        let fields = vec![
+            (b"id".as_slice(), Value::Bytes(id.to_vec())),
+            (b"token".as_slice(), Value::Bytes(TOKEN.to_vec())),
+            (b"k".as_slice(), Value::Bytes(item.key().to_vec())),
+            (b"sig".as_slice(), Value::Bytes(item.signature().to_vec())),
+            (b"seq".as_slice(), Value::Int(item.seq())),
+            (b"v".as_slice(), Value::Bytes(item.value().to_vec())),
+        ];
+        dict([
+            (b"r".as_slice(), dict(fields)),
+            (b"t".as_slice(), Value::Bytes(transaction.to_vec())),
+            (b"y".as_slice(), Value::Bytes(b"r".to_vec())),
+        ])
+    }
+
+    /// Parked-walk re-seed case: `nodes` referrals go only to the query's private shortlist;
+    /// ONLY the responder `(id, source)` of an expected response enters the shared routing table.
+    /// Target/method-aware single receive loop; EVERY datagram answered immediately.
+    pub(crate) async fn serve_target_aware_bootstrap(
+        &mut self,
+        record_target: n0_mainline::Id,
+        synthetic_target: n0_mainline::Id,
+        referral: SocketAddr,
+        record_empty: tokio::sync::oneshot::Sender<()>,
+        synthetic_served: tokio::sync::oneshot::Sender<()>,
+    ) {
+        let node = Self::compact_node([0x42; 20], &referral);
+        // Each one-shot signal fires once; `take` moves the sender out exactly once.
+        let (mut record_empty, mut synthetic_served) = (Some(record_empty), Some(synthetic_served));
+        loop {
+            let (source, transaction, method, target) = self.recv_query("bootstrap receive").await;
+            let reply = match (method.as_slice(), target) {
+                (b"get", Some(actual)) if actual == synthetic_target => {
+                    Self::referral_reply([0x42; 20], &node, &transaction)
+                }
+                (b"get", _) => response(&transaction, ReplyKind::Get),
+                _ => Self::other_reply(&method, &transaction).expect("bootstrap KRPC method"),
+            };
+            self.reply(source, reply).await;
+            if let (b"get", Some(actual)) = (method.as_slice(), target) {
+                if actual == record_target {
+                    if let Some(signal) = record_empty.take() {
+                        let _ = signal.send(());
+                    }
+                }
+                if actual == synthetic_target {
+                    if let Some(signal) = synthetic_served.take() {
+                        let _ = signal.send(());
+                    }
+                }
+            }
+        }
+    }
+
+    /// With `referral` set it is peer B: a `synthetic_target` GET gets `nodes -> C`; B's
+    /// response enters the ordinary shared routing table, C stays in the private shortlist.
+    /// With `referral` `None` it is peer C: synthetic GETs answered empty; `record_target`
+    /// GETs get the valid signed record. `gate_entered` fires once B has actually RECEIVED
+    /// the first trigger GET; `hold_synthetic` then deterministically gates only that
+    /// FIRST synthetic GET reply (a task-scheduling gate, no timed sleep). All other RPC
+    /// replies are prompt — no 60s watcher; every other datagram is answered immediately.
+    pub(crate) async fn serve_referral_holder(
+        &mut self,
+        item: &n0_mainline::MutableItem,
+        synthetic_target: n0_mainline::Id,
+        referral: Option<SocketAddr>,
+        node_id: [u8; 20],
+        mut gate_entered: Option<tokio::sync::oneshot::Sender<()>>,
+        mut hold_synthetic: Option<tokio::sync::oneshot::Receiver<()>>,
+    ) {
+        let record_target = n0_mainline::MutableItem::target_from_key(item.key(), None);
+        let c_node = referral.map(|peer| Self::compact_node([0x43; 20], &peer));
+        loop {
+            let (source, transaction, method, target) =
+                self.recv_query("referral holder receive").await;
+            let reply = match (method.as_slice(), target) {
+                (b"get", Some(actual)) if actual == synthetic_target => {
+                    // Deterministic gate (see `hold_synthetic`): only the FIRST trigger GET
+                    // signals receipt, then waits. The signal proves the request reached B
+                    // and B is holding its reply behind the gate.
+                    if let Some(entered) = gate_entered.take() {
+                        let _ = entered.send(());
+                    }
+                    if let Some(gate) = hold_synthetic.take() {
+                        let _ = gate.await;
+                    }
+                    match &c_node {
+                        Some(node) => Self::referral_reply([0x42; 20], node, &transaction),
+                        None => response(&transaction, ReplyKind::Get),
+                    }
+                }
+                (b"get", Some(actual)) if actual == record_target => {
+                    Self::record_reply(node_id, item, &transaction)
+                }
+                (b"get", _) => response(&transaction, ReplyKind::Get),
+                _ => Self::other_reply(&method, &transaction).expect("referred holder method"),
+            };
+            self.reply(source, reply).await;
+        }
+    }
+
     pub(crate) async fn serve_until_put(&mut self) -> CapturedPut {
         let captured = self.serve_puts(1).await;
         self.acknowledge_next().await;
@@ -341,10 +489,7 @@ impl LoopbackPeer {
         }
     }
 
-    /// Reads whatever is queued until the socket has been quiet for `quiet`: lookups are
-    /// answered as usual, PUTs are dropped unanswered and not retained. A capture that follows sees
-    /// only a PUT sent after this call, that is a PUT in flight now and not an attempt that died
-    /// while nobody was reading.
+    /// Reads queued datagrams until quiet for `quiet`: lookups answered as usual, PUTs dropped unanswered and not retained, so a following capture sees only a PUT sent after this call.
     pub(crate) async fn discard_queued(&mut self, quiet: std::time::Duration) {
         loop {
             let mut packet = [0; MAX_PACKET];
@@ -526,9 +671,7 @@ enum ReplyKind {
     PutAcknowledgement,
 }
 
-/// BEP 42 observed-address vote: the requester endpoint in the 6-byte compact IPv4 form the
-/// pinned n0-mainline parser accepts (four address octets, big-endian port). An IPv6 source
-/// omits the field; the pinned parser rejects the 18-byte form.
+/// BEP 42 observed-address vote: the requester endpoint in the 6-byte compact IPv4 form the pinned parser accepts (four address octets, big-endian port); an IPv6 source omits the field and the 18-byte form is rejected.
 fn observed_vote(source: SocketAddr) -> Option<Value> {
     let SocketAddr::V4(observed) = source else {
         return None;

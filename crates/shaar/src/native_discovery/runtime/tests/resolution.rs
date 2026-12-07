@@ -292,20 +292,57 @@ async fn real_empty_get_is_a_cache_miss_and_signed_invalid_profile_cannot_poison
     use crate::native_discovery::runtime::publisher::SignedSnapshot;
     use iroh_dns::endpoint_info::{EndpointData, EndpointInfo};
 
-    let (mut peer, mut owner, _) = setup().await;
+    let (mut peer, mut owner, _clock) = setup().await;
     let valid = record(0x79, WALL);
     let key = iroh_base::EndpointId::from_bytes(valid.key()).expect("key");
+    // The original 10 s caller deadline: the parked walk releases through the
+    // drained-other-work condition as soon as its empty batch is processed, so the
+    // entry + 10 s park cutoff is only a MAXIMUM and the CacheMiss is returned well
+    // inside the original deadline — no product timeout needs widening.
     let mut request = Box::pin(owner.resolve_until(key, Instant::now() + Duration::from_secs(10)));
-    let empty_peer = async {
-        let target = MutableItem::target_from_key(valid.key(), None);
+    let (served_tx, served_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut served_tx = Some(served_tx);
+    async fn empty_server(
+        peer: &mut LoopbackPeer,
+        key: &[u8; 32],
+        served: &mut Option<tokio::sync::oneshot::Sender<()>>,
+    ) {
+        let target = MutableItem::target_from_key(key, None);
         loop {
             let (source, transaction) = peer.capture_get(target).await;
             peer.reply_empty_get(source, &transaction).await;
+            if let Some(sender) = served.take() {
+                let _ = sender.send(());
+            }
         }
-    };
+    }
+    // Every GET is answered immediately with the empty token-only reply, so the empty
+    // batch itself drives the walk to its normal empty completion (nothing is withheld).
+    // The product resolve opts into the parked conditional re-seed
+    // (`resolve_mutable_until_reseeded` in `network_lookup`), so the empty batch PARKS
+    // the walk instead of ending it. The park releases IMMEDIATELY because no other
+    // non-parked iterative query is running on this actor: the other-work set is
+    // already drained, so the entry + 10 s cutoff is only a MAXIMUM that applies while
+    // other work remains. The released walk returns its ORIGINAL empty result,
+    // which the product maps to a policy CacheMiss before the original deadline
+    // (`prepare_query`: an empty network batch is a miss; only a completion after
+    // the original deadline substitutes `DeadlineExceeded`).
+    tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::select! {
+            first_empty = served_rx => first_empty.expect("first empty batch served"),
+            result = &mut request => panic!(
+                "walk must serve its first empty batch first: {result:?}"
+            ),
+            _ = empty_server(&mut peer, valid.key(), &mut served_tx) => {
+                unreachable!("serve until completion")
+            }
+        }
+    })
+    .await
+    .expect("bounded first empty walk");
     let empty = tokio::select! {
         result = &mut request => result,
-        _ = empty_peer => unreachable!("serve until completion"),
+        _ = empty_server(&mut peer, valid.key(), &mut served_tx) => unreachable!("serve until completion"),
     };
     assert!(matches!(
         empty,
@@ -431,6 +468,230 @@ async fn the_route_line_observation_reports_found_from_a_real_resolve() {
         "shaar-client: route path=native candidates=record:1,hint:0 resolve=found elapsed_ms=7"
     );
     drop(resolved);
+    owner
+        .close()
+        .await
+        .expect("actual publisher and socket joins");
+}
+
+/// The conditional re-seed of a PARKED record walk, triggered by a distinct query
+/// on the SAME owned actor — a topology the test owns end to end.
+///
+/// Deterministic product topology (`Core::handle_response`): a `nodes` referral is
+/// added ONLY to the answering query's private candidate shortlist; ONLY the
+/// actual responder `Node::new(id, from)` of an expected response enters the
+/// shared routing table. So peer B must itself ANSWER a request to grow the
+/// ordinary table — hence the record walk must query B, not merely see a referral.
+///
+/// Ordering is dictated by `Actor::tick_owned`: it calls
+/// `service_owned_reseed_parks` immediately after waiter pruning at the START of
+/// EVERY tick, and `reseed.rs` releases a park as soon as `!other_working` — no
+/// OTHER non-parked iterative query is unfinished. A lone parked record walk
+/// therefore releases on the very next tick, so another working query MUST already
+/// exist on the actor when the empty record reply is processed. The sequence below
+/// starts the trigger query FIRST and keeps a request of it genuinely in flight
+/// (peer B holds its reply behind a deterministic gate) across the park moment.
+///
+/// Sequence (Tokio time starts paused; NO packet is ever delayed except peer B's
+/// single gated trigger reply, whose hold lasts only as long as task scheduling
+/// needs to deliver and process the bootstrap's empty record reply — far below any
+/// RPC timeout, so nothing expires):
+/// 1. The trigger query starts FIRST via `resolve_mutable` on the same handle
+///    (i.e. `resolve_mutable_until`, NO re-seed opt-in — it must be ordinary
+///    non-parked other work). The bootstrap promptly answers its synthetic-target
+///    GET with the `nodes` referral to distinct peer B (private shortlist only)
+///    and `synthetic_served` fires AFTER that send. The actor then walks the
+///    referral and sends its GET to B; B HOLDS that reply behind the gate.
+/// 2. The record resolve (`owner.resolve_until`, admitted through
+///    `resolve_mutable_until_reseeded` in `network_lookup`) starts SECOND. The
+///    bootstrap answers its record-target GET with the prompt empty token-only
+///    reply and `record_empty` fires AFTER that send. When the actor processes
+///    that empty batch, the trigger query is unfinished (a request to B is in
+///    flight), so `!other_working` is false and the walk PARKS once, bounded by
+///    min(original deadline, entry + 10 s). The signal alone does not prove the
+///    park; the proof is that the resolve has NOT completed here and still
+///    completes later — with B's record — after the park's release path.
+/// 3. With time still paused (the only periodic wake is the 1 s owned maintenance
+///    tick on the controlled clock), the empty reply is given scheduling room
+///    with `yield_now`s and the record waiter is polled: it must still be
+///    PENDING — the park held because the trigger was working.
+/// 4. The gate opens and B promptly answers the trigger GET with `r={id, token,
+///    nodes -> C}` and NO item — THIS expected response inserts B `(id, source)`
+///    into the SHARED ordinary routing table. C promptly answers the second hop
+///    empty and the trigger query drains.
+/// 5. With the trigger drained, `service_owned_reseed_parks` releases the parked
+///    walk (the trigger no longer counts as other working; the table is below the
+///    16-node release threshold and the cutoff has not passed). The release offer
+///    adds B — newly learned, unvisited for the record target; the bootstrap is
+///    already visited — and B promptly answers with the valid signed record. The
+///    ORIGINAL record waiter resolves to exactly `127.0.0.1:9001`.
+#[tokio::test(start_paused = true)]
+async fn parked_empty_walk_reseeds_from_a_separate_same_actor_query() {
+    let (mut peer, mut owner, _clock) = setup().await;
+    let item = record(0x7d, WALL);
+    let key = iroh_base::EndpointId::from_bytes(item.key()).expect("key");
+    let target = MutableItem::target_from_key(item.key(), None);
+    let synthetic_key = endpoint_key(&Identity::from_seed([0x7e; 32])).expect("synthetic key");
+    let synthetic_target = MutableItem::target_from_key(synthetic_key.as_bytes(), None);
+    // The handle is captured BEFORE `owner` is borrowed by the pinned resolve.
+    let handle = owner.dht_handle().expect("actual actor handle");
+    let mut holder_b = LoopbackPeer::bind().await;
+    let mut holder_c = LoopbackPeer::bind().await;
+    let (b_address, c_address) = (holder_b.address, holder_c.address);
+    let (record_empty_tx, record_empty_rx) = tokio::sync::oneshot::channel::<()>();
+    let (synthetic_served_tx, synthetic_served_rx) = tokio::sync::oneshot::channel::<()>();
+    // The deterministic gate: peer B holds ONLY its first synthetic-target reply
+    // until this fires. No timed sleep anywhere — the hold is bounded by task
+    // scheduling of the record query's round trip, not by wall or virtual time.
+    // `gate_entered_rx` proves B actually RECEIVED that trigger GET and is holding
+    // its reply BEFORE the gate is opened.
+    let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+    let (gate_entered_tx, gate_entered_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let item_c = item.clone();
+    let server_c = tokio::spawn(async move {
+        // Peer C: answers the trigger query's GET promptly empty so it drains,
+        // and record-target GETs with the valid signed record.
+        holder_c
+            .serve_referral_holder(&item_c, synthetic_target, None, [0x43; 20], None, None)
+            .await;
+    });
+    let item_b = item.clone();
+    let server_b = tokio::spawn(async move {
+        // Peer B: its gated synthetic-target response carries the referral to C
+        // AND is what inserts B's (id, source) into the shared routing table; it
+        // also serves the record to the re-seeded walk.
+        holder_b
+            .serve_referral_holder(
+                &item_b,
+                synthetic_target,
+                Some(c_address),
+                [0x42; 20],
+                Some(gate_entered_tx),
+                Some(gate_rx),
+            )
+            .await;
+    });
+    let fixture = tokio::spawn(async move {
+        peer.serve_target_aware_bootstrap(
+            target,
+            synthetic_target,
+            b_address,
+            record_empty_tx,
+            synthetic_served_tx,
+        )
+        .await;
+    });
+
+    // THE TRIGGER QUERY starts FIRST, so a working iterative query exists on the
+    // actor before the record walk's empty batch can park (and be instantly
+    // released through the all-other-work-drained branch). The bootstrap promptly
+    // returns the referral to peer B and `synthetic_served` fires after that send;
+    // the actor then sends its GET to B, which peer B holds behind the gate.
+    let mut trigger = Box::pin(tokio::time::timeout(
+        Duration::from_secs(30),
+        handle.resolve_mutable(synthetic_target),
+    ));
+    tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::select! {
+            served = synthetic_served_rx => {
+                served.expect("trigger query's bootstrap GET answered with the referral")
+            }
+            result = &mut trigger => panic!(
+                "trigger query must not complete before the record walk starts: {result:?}"
+            ),
+        }
+    })
+    .await
+    .expect("bounded synthetic referral");
+
+    // WALK 1 starts SECOND: its record-target GET is answered empty and promptly
+    // (`record_empty` fires only after that send). At that moment the trigger
+    // query has a request in flight to peer B (gated), so the actor's
+    // `service_owned_reseed_parks` cannot release the park via `!other_working`.
+    let mut request = Box::pin(owner.resolve_until(key, Instant::now() + Duration::from_secs(30)));
+    tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::select! {
+            record_empty = record_empty_rx => {
+                record_empty.expect("walk 1 empty batch served")
+            }
+            result = &mut request => panic!(
+                "walk must park after its first empty batch, not resolve: {result:?}"
+            ),
+        }
+    })
+    .await
+    .expect("bounded first empty reply");
+
+    // Prove peer B actually RECEIVED the trigger GET and is still holding its reply
+    // behind the gate before any further actor processing is given room: B only sends
+    // this signal after the first synthetic-target GET arrived (before awaiting the
+    // gate), so once it fires the trigger query has a genuinely in-flight, withheld
+    // request — the exact `other working` state that must keep the park held.
+    tokio::time::timeout(Duration::from_secs(15), gate_entered_rx)
+        .await
+        .expect("bounded trigger GET delivery")
+        .expect("peer B received the trigger GET and holds its reply");
+
+    // Time stays paused, so the parked walk cannot be woken by the periodic
+    // maintenance tick. Give the actor's event loop scheduling room to process
+    // the empty reply (and insert the park), then assert the original waiter is
+    // STILL PENDING — it did not complete as a CacheMiss through an immediate
+    // all-work-drained release.
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    let still_pending = std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(matches!(
+            std::future::Future::poll(std::pin::Pin::new(&mut request), cx),
+            std::task::Poll::Pending,
+        ))
+    })
+    .await;
+    assert!(
+        still_pending,
+        "the parked record walk must not complete while the trigger query is gated"
+    );
+    tokio::time::resume();
+
+    // Open the gate: peer B answers the trigger GET immediately with the referral
+    // to peer C and NO item — this expected response inserts B into the ordinary
+    // shared routing table; C's prompt empty reply drains the query.
+    let _ = gate_tx.send(());
+    let completion = trigger
+        .await
+        .expect("bounded trigger query")
+        .expect("trigger query completion");
+    assert!(
+        completion.network_completed(),
+        "the trigger query walked the network"
+    );
+    assert!(
+        completion.items().is_empty(),
+        "the synthetic key deliberately holds no record"
+    );
+
+    // With B now in the ordinary routing table and the trigger query drained,
+    // the parked record walk releases at the next park-service tick, offers the
+    // current table (the bootstrap is already visited; B is newly learned and
+    // unvisited for the record target), and B promptly answers with the valid
+    // signed record; the ORIGINAL waiter receives it.
+    let result = tokio::time::timeout(Duration::from_secs(15), request)
+        .await
+        .expect("bounded re-seeded walk")
+        .expect("the referred holder's record delivered to the original waiter");
+    assert_eq!(
+        result.addresses(),
+        &["127.0.0.1:9001".parse::<SocketAddr>().expect("address")]
+    );
+    drop(result);
+
+    fixture.abort();
+    let _ = fixture.await;
+    server_b.abort();
+    let _ = server_b.await;
+    server_c.abort();
+    let _ = server_c.await;
     owner
         .close()
         .await
