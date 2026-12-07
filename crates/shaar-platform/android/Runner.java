@@ -45,7 +45,9 @@ import java.util.regex.Pattern;
 
 /**
  * Test harness: starts one named command inside the app sandbox.
- * Extras: name (log label) and argv (whitespace-separated words).
+ * Extras: name (log label) and argv (whitespace-separated words); the optional extra
+ * overlap_key (exactly 64 lowercase hex characters) reaches the child as SHAAR_DHT_OVERLAP_KEY,
+ * the switch of the DHT overlap diagnostic of test runs.
  * Output goes to files/NAME.log, the exit code to files/NAME.exit.
  * Only the shaar executables of the native library directory can be started
  * ("@LIB@/libshaar_*.so"); "@FILES@" expands to the app files directory;
@@ -404,6 +406,10 @@ public final class Runner extends Activity {
                 .redirectOutput(new File(files, name + ".log"));
         builder.environment().put("HOME", files.getPath());
         builder.environment().put("TMPDIR", files.getPath());
+        String overlapKey = intent.getStringExtra("overlap_key");
+        if (overlapKey != null && overlapKey.matches("[0-9a-f]{64}")) {
+            builder.environment().put("SHAAR_DHT_OVERLAP_KEY", overlapKey);
+        }
         watch(files, name);
         new Thread(() -> {
             String code;
