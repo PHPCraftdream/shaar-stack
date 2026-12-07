@@ -222,6 +222,22 @@ class RunnerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             list(RUN.batches(["x" * 51], limit=50))
 
+    def test_isolated_cases_run_alone_after_the_ordinary_batches(self):
+        alone = sorted(RUN.POLICY.ISOLATED_CASES)[0]
+        names = ["a::one", alone, "b::two"]
+        self.assertEqual(list(RUN.planned_batches(names)), [(["a::one", "b::two"], False), ([alone], True)])
+        self.assertEqual(list(RUN.planned_batches(["a::one"])), [(["a::one"], False)])
+        self.assertEqual(list(RUN.planned_batches([alone])), [([alone], True)])
+        self.assertEqual(list(RUN.planned_batches([])), [])
+
+    def test_every_isolated_case_names_a_real_test_function(self):
+        root = Path(__file__).resolve().parents[2]
+        for name in RUN.POLICY.ISOLATED_CASES:
+            module, function = name.rsplit("::", 1)
+            self.assertTrue(module.startswith("network::admission::"), name)
+            source = (root / "crates/shaar/src/network/admission/tests/negotiation.rs").read_text(encoding="utf-8")
+            self.assertIn("async fn " + function + "()", source)
+
     def test_only_fixed_package_target_and_filter_arguments_are_accepted(self):
         valid = RUN.POLICY.target("shaar-p2p", ("carrier::driver::protocols::",))
         RUN.validate([valid])
