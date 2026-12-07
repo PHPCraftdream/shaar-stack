@@ -1,0 +1,407 @@
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use super::identity;
+use crate::ServiceStream;
+use crate::network::observe::{self, LogSink, SinkHandle};
+use crate::startup::facade::runtime;
+use crate::startup::facade::{AllowList, Client, Network, PeerKey, Server};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::oneshot;
+use tokio::time::timeout;
+
+const WAIT: Duration = Duration::from_secs(20);
+
+type Lines = Arc<Mutex<Vec<String>>>;
+fn capture(lines: &Lines) -> impl Fn(&str) + Send + Sync + 'static {
+    let lines = Arc::clone(lines);
+    move |line: &str| lines.lock().unwrap().push(line.to_owned())
+}
+fn snapshot(lines: &Lines) -> Vec<String> {
+    lines.lock().unwrap().clone()
+}
+fn count(lines: &[String], marker: &str) -> usize {
+    lines.iter().filter(|line| *line == marker).count()
+}
+
+#[tokio::test]
+async fn t1_thread_local_sinks_are_isolated_and_no_sink_falls_back() {
+    let first = Arc::new(Mutex::new(Vec::new()));
+    let second = Arc::new(Mutex::new(Vec::new()));
+    let a = first.clone();
+    let b = second.clone();
+    let thread_a = std::thread::spawn(move || {
+        observe::install_sink(Some(SinkHandle::new(capture(&a))));
+        observe::emit_str("a1");
+        observe::emit_str("a2");
+        observe::install_sink(None);
+    });
+    let thread_b = std::thread::spawn(move || {
+        observe::install_sink(Some(SinkHandle::new(capture(&b))));
+        observe::emit_str("b1");
+        observe::emit_str("b2");
+        observe::install_sink(None);
+    });
+    let no_sink = std::thread::spawn(|| {
+        observe::install_sink(None);
+        observe::emit_str("no-sink-marker");
+    });
+    timeout(
+        WAIT,
+        tokio::task::spawn_blocking(move || {
+            thread_a.join().unwrap();
+            thread_b.join().unwrap();
+            no_sink.join().unwrap();
+        }),
+    )
+    .await
+    .expect("test threads join")
+    .unwrap();
+    assert_eq!(snapshot(&first), ["a1", "a2"]);
+    assert_eq!(snapshot(&second), ["b1", "b2"]);
+    assert!(observe::current_sink().is_none());
+}
+
+#[test]
+fn t2_reentrant_callback_and_panicking_callback_remain_usable() {
+    let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    let nested_lines = lines.clone();
+    let recurse = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let nested_once = recurse.clone();
+    let sink = SinkHandle::new(move |line: &str| {
+        nested_lines.lock().unwrap().push(line.to_owned());
+        if line == "outer" && nested_once.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            observe::emit_str("nested");
+        }
+        if line == "panic-once" && nested_once.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            panic!("intentional sink panic");
+        }
+    });
+    observe::install_sink(Some(sink));
+    observe::emit_str("outer");
+    assert_eq!(snapshot(&lines), ["outer", "nested"]);
+    // Install a separate callback for the deliberate panic case.
+    let panics = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let record = lines.clone();
+    let panic_state = panics.clone();
+    let call_state = calls.clone();
+    let same_sink = SinkHandle::new(move |line: &str| {
+        call_state.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        record.lock().unwrap().push(line.to_owned());
+        if line == "panic-once"
+            && panic_state.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0
+        {
+            panic!("intentional sink panic");
+        }
+    });
+    observe::install_sink(Some(same_sink));
+    assert!(std::panic::catch_unwind(|| observe::emit_str("panic-once")).is_err());
+    observe::emit_str("after-panic");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(snapshot(&lines).last().unwrap(), "after-panic");
+    observe::install_sink(None);
+}
+
+#[test]
+fn sink_handle_debug_is_redacted() {
+    assert_eq!(
+        format!("{:?}", SinkHandle::new(|_: &str| {})),
+        "LogSink(..)"
+    );
+}
+
+#[tokio::test]
+async fn t3_concurrent_roles_propagate_sink_to_role_task_and_blocking_task() {
+    async fn worker(name: &'static str, lines: Lines) {
+        let mut running = timeout(
+            WAIT,
+            runtime::spawn(
+                name,
+                Some(SinkHandle::new(capture(&lines))),
+                move |stop, mut ready| async move {
+                    observe::emit_str(&format!("{name}:role"));
+                    let task = tokio::spawn(async move {
+                        observe::emit_str(&format!("{name}:task"));
+                    });
+                    timeout(WAIT, task)
+                        .await
+                        .expect("spawned task finishes")
+                        .unwrap();
+                    let blocking = tokio::task::spawn_blocking(move || {
+                        observe::emit_str(&format!("{name}:blocking"))
+                    });
+                    timeout(WAIT, blocking)
+                        .await
+                        .expect("blocking task finishes")
+                        .unwrap();
+                    ready.announce(Ok(()));
+                    timeout(WAIT, stop.wait())
+                        .await
+                        .expect("role stop signal arrives");
+                    Ok(())
+                },
+            ),
+        )
+        .await
+        .expect("role starts")
+        .unwrap();
+        timeout(WAIT, running.shutdown())
+            .await
+            .expect("role shutdown joins")
+            .unwrap();
+    }
+    let left = Arc::new(Mutex::new(Vec::new()));
+    let right = Arc::new(Mutex::new(Vec::new()));
+    timeout(WAIT, async {
+        tokio::join!(worker("left", left.clone()), worker("right", right.clone()))
+    })
+    .await
+    .expect("both role workers complete");
+    let a = snapshot(&left);
+    let b = snapshot(&right);
+    assert_eq!(a, ["left:role", "left:task", "left:blocking"]);
+    assert_eq!(b, ["right:role", "right:task", "right:blocking"]);
+    for marker in ["left:role", "left:task", "left:blocking"] {
+        assert_eq!(count(&a, marker), 1);
+        assert!(!b.contains(&marker.to_owned()));
+    }
+    for marker in ["right:role", "right:task", "right:blocking"] {
+        assert_eq!(count(&b, marker), 1);
+        assert!(!a.contains(&marker.to_owned()));
+    }
+}
+
+struct CountSink(Arc<std::sync::atomic::AtomicUsize>);
+impl LogSink for CountSink {
+    fn line(&self, _: &str) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn t4_joined_shutdown_releases_trait_object_and_disables_callbacks() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let trait_arc: Arc<dyn LogSink> = Arc::new(CountSink(calls.clone()));
+    let handle = SinkHandle::shared(trait_arc.clone());
+    let mut running = timeout(
+        WAIT,
+        runtime::spawn(
+            "sink-release",
+            Some(handle.clone()),
+            move |stop, mut ready| async move {
+                observe::emit_str("before shutdown");
+                ready.announce(Ok(()));
+                timeout(WAIT, stop.wait())
+                    .await
+                    .expect("role stop signal arrives");
+                Ok(())
+            },
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    timeout(WAIT, running.shutdown()).await.unwrap().unwrap();
+    drop(handle);
+    assert_eq!(
+        Arc::strong_count(&trait_arc),
+        1,
+        "only the test's trait-object Arc remains"
+    );
+    let before = calls.load(std::sync::atomic::Ordering::SeqCst);
+    observe::install_sink(None);
+    observe::emit_str("after shutdown");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), before);
+}
+
+#[tokio::test]
+async fn t5_direct_loopback_exchange_keeps_server_and_client_sinks_separate() {
+    use super::direct::{WAIT as DIRECT_WAIT, exchange, server_builder};
+    let server_lines = Arc::new(Mutex::new(Vec::new()));
+    let client_lines = Arc::new(Mutex::new(Vec::new()));
+    let (target, _) = timeout(DIRECT_WAIT, super::direct::echo_target())
+        .await
+        .expect("echo target starts");
+    let server = timeout(
+        DIRECT_WAIT,
+        server_builder()
+            .forward_to(target)
+            .log_sink(capture(&server_lines))
+            .build()
+            .unwrap()
+            .start(),
+    )
+    .await
+    .expect("server starts")
+    .unwrap();
+    let client = timeout(
+        DIRECT_WAIT,
+        Client::builder(identity(2), server.address())
+            .server_address(server.local_addr().unwrap())
+            .network(Network::Direct)
+            .log_sink(capture(&client_lines))
+            .build()
+            .unwrap()
+            .start(),
+    )
+    .await
+    .expect("client starts")
+    .unwrap();
+    let payload: Vec<u8> = (0..=255u8).cycle().take(30_000).collect();
+    assert_eq!(
+        timeout(DIRECT_WAIT, exchange(&client, &payload))
+            .await
+            .expect("exchange in time"),
+        payload
+    );
+    timeout(WAIT, client.shutdown()).await.unwrap().unwrap();
+    timeout(WAIT, server.shutdown()).await.unwrap().unwrap();
+    let server_out = snapshot(&server_lines);
+    let client_out = snapshot(&client_lines);
+    assert!(
+        server_out
+            .iter()
+            .any(|line| line.starts_with("shaar: serve ended")),
+        "{server_out:?}"
+    );
+    assert!(
+        !client_out
+            .iter()
+            .any(|line| line.starts_with("shaar: serve ended"))
+    );
+    for line in &server_out {
+        assert!(
+            line.starts_with("shaar-server: ") || line.starts_with("shaar: "),
+            "unexpected server line prefix: {line}"
+        );
+        assert!(!client_out.contains(line), "cross-delivery: {line}");
+    }
+    for line in &client_out {
+        assert!(
+            line.starts_with("shaar-client: ") || line.starts_with("shaar: "),
+            "unexpected client line prefix: {line}"
+        );
+        assert!(!server_out.contains(line), "cross-delivery: {line}");
+    }
+}
+
+#[tokio::test]
+async fn t6_run_with_sink_uses_role_thread_and_resolves_on_shutdown() {
+    let reservation = timeout(
+        WAIT,
+        tokio::net::TcpListener::bind(super::direct::loopback()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let address = reservation.local_addr().unwrap();
+    drop(reservation);
+    let server_lines = Arc::new(Mutex::new(Vec::new()));
+    let server = super::direct::server_builder()
+        .bind(address)
+        .log_sink(capture(&server_lines))
+        .handler(move |_: PeerKey, mut stream: ServiceStream| async move {
+            observe::emit_str("t6-handler-marker");
+            let mut bytes = Vec::new();
+            let _ = timeout(WAIT, stream.read_to_end(&mut bytes)).await;
+            let _ = timeout(WAIT, async {
+                stream.write_all(&bytes).await?;
+                stream.shutdown().await
+            })
+            .await;
+        })
+        .build()
+        .unwrap();
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let run = server.run(async move {
+        let _ = stop_rx.await;
+    });
+    let server_key = super::direct::key(1);
+    let client_flow = async move {
+        let (client, mut stream) = loop {
+            match Client::builder(identity(2), server_key)
+                .server_address(address)
+                .network(Network::Direct)
+                .build()
+                .unwrap()
+                .start()
+                .await
+            {
+                Ok(client) => match client.connect().await {
+                    Ok(stream) => break (client, stream),
+                    Err(_) => client.shutdown().await.unwrap(),
+                },
+                Err(_) => tokio::task::yield_now().await,
+            }
+        };
+        stream.write_all(b"connected").await.unwrap();
+        stream.shutdown().await.unwrap();
+        let mut reply = Vec::new();
+        stream.read_to_end(&mut reply).await.unwrap();
+        assert_eq!(reply, b"connected");
+        client.shutdown().await.unwrap();
+        let _ = stop_tx.send(());
+    };
+    let (run_result, ()) = timeout(WAIT, async { tokio::join!(run, client_flow) })
+        .await
+        .expect("combined Server::run and client flow complete");
+    run_result.unwrap();
+    assert!(
+        snapshot(&server_lines)
+            .iter()
+            .any(|line| line == "t6-handler-marker")
+    );
+}
+
+#[tokio::test]
+async fn t7_from_config_instances_and_both_builders_accept_sinks() {
+    let server_identity = identity(1);
+    let client_identity = identity(2);
+    let server_lines = Arc::new(Mutex::new(Vec::new()));
+    let client_lines = Arc::new(Mutex::new(Vec::new()));
+    let (target, _) = timeout(WAIT, super::direct::echo_target())
+        .await
+        .expect("echo target starts");
+    let configured_server = super::direct::server_builder()
+        .forward_to(target)
+        .log_sink(capture(&server_lines))
+        .build()
+        .unwrap();
+    let server_config = configured_server.config().clone();
+    let allow = AllowList::new([super::direct::key(2)]).unwrap();
+    let server = Server::from_config(server_config, server_identity, allow)
+        .with_log_sink(capture(&server_lines))
+        .start();
+    let server = timeout(WAIT, server).await.unwrap().unwrap();
+    let client_seed = identity(2);
+    let configured_client = Client::builder(client_identity, server.address())
+        .server_address(server.local_addr().unwrap())
+        .network(Network::Direct)
+        .log_sink(capture(&client_lines))
+        .build()
+        .unwrap();
+    let client = Client::from_config(configured_client.config().clone(), client_seed)
+        .with_log_sink(capture(&client_lines))
+        .start();
+    let client = timeout(WAIT, client).await.unwrap().unwrap();
+    let bytes = timeout(
+        WAIT,
+        super::direct::exchange(&client, b"t7-config-instance"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bytes, b"t7-config-instance");
+    timeout(WAIT, client.shutdown()).await.unwrap().unwrap();
+    timeout(WAIT, server.shutdown()).await.unwrap().unwrap();
+    assert!(
+        snapshot(&server_lines)
+            .iter()
+            .any(|line| line.starts_with("shaar: serve ended"))
+    );
+    assert!(
+        !snapshot(&client_lines)
+            .iter()
+            .any(|line| line.starts_with("shaar: serve ended"))
+    );
+}

@@ -15,6 +15,7 @@ use super::text::{Network, Text};
 use super::{PeerKey, SdkError};
 use crate::config::{ClientConfig, ClientOverrides, Fallback, load_client};
 use crate::identity::{AddressKey, Identity};
+use crate::network::observe::{LogSink, SinkHandle};
 use crate::network::{
     Allowlist, Endpoint, ForwardError, Limits, NetworkError, ServiceStream, Session,
 };
@@ -40,6 +41,7 @@ pub struct ClientBuilder {
     listen: Option<SocketAddr>,
     address_key_file: Option<PathBuf>,
     address_key: Option<AddressKey>,
+    log_sink: Option<SinkHandle>,
 }
 
 impl ClientBuilder {
@@ -53,6 +55,7 @@ impl ClientBuilder {
             listen: None,
             address_key_file: None,
             address_key: None,
+            log_sink: None,
         }
     }
 
@@ -97,6 +100,16 @@ impl ClientBuilder {
         self
     }
 
+    /// Sets or replaces the synchronous per-instance [`LogSink`] for this
+    /// Client's runtime SDK threads; a new sink replaces any prior sink.
+    /// Callbacks follow the trait's per-thread order and lifecycle contract.
+    /// Successful joined shutdown releases it; dropping while running is
+    /// best-effort and may allow calls until exit.
+    pub fn log_sink(mut self, sink: impl LogSink) -> Self {
+        self.log_sink = Some(SinkHandle::new(sink));
+        self
+    }
+
     /// Validates everything and builds the Client; nothing is bound or contacted yet.
     pub fn build(self) -> Result<Client, SdkError> {
         if self.address_key.is_some() && self.address_key_file.is_some() {
@@ -136,6 +149,7 @@ impl ClientBuilder {
             identity: self.identity,
             listener: self.listen.is_some(),
             address_key: self.address_key,
+            log_sink: self.log_sink,
         })
     }
 }
@@ -148,6 +162,7 @@ pub struct Client {
     /// Whether the direct shape also listens for local TCP connections.
     listener: bool,
     address_key: Option<AddressKey>,
+    log_sink: Option<SinkHandle>,
 }
 
 impl Client {
@@ -189,7 +204,17 @@ impl Client {
             identity,
             listener: true,
             address_key: None,
+            log_sink: None,
         }
+    }
+
+    /// Sets or replaces the synchronous per-instance [`LogSink`] for this
+    /// configured Client's runtime SDK threads; a new sink replaces any prior
+    /// sink. Successful joined shutdown releases it; dropping while running is
+    /// best-effort and may allow calls until exit.
+    pub fn with_log_sink(mut self, sink: impl LogSink) -> Self {
+        self.log_sink = Some(SinkHandle::new(sink));
+        self
     }
 
     /// The Server this Client reaches.
@@ -214,6 +239,7 @@ impl Client {
         let server = self.server();
         let running = runtime::spawn(
             "shaar-client",
+            self.log_sink.clone(),
             move |stop, mut ready: Ready<Up>| async move {
                 let mut stop = std::pin::pin!(stop.wait());
                 let outcome = self.drive(&mut stop, &mut ready).await;
@@ -242,6 +268,7 @@ impl Client {
             identity,
             listener,
             address_key,
+            log_sink: _,
         } = self;
         if config.network().is_some() {
             composed(

@@ -288,10 +288,10 @@ impl Dialer for NativeDialer {
             }
             // How long the session waited for this attempt (leaf BDAY-4a): a number, nothing else.
             if let Some(age) = session.established_age() {
-                eprintln!(
+                crate::network::observe::emit(format!(
                     "shaar: spray handover adopted waited_ms={}",
                     age.as_millis()
-                );
+                ));
             }
             emit(client_route(
                 RoutePath::Native,

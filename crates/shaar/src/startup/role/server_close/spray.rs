@@ -18,11 +18,14 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
-use crate::network::signaling::punch::{EXCHANGE_BUDGET, PunchLink};
 use crate::network::signaling::spray::{
     self, Agreement, Cooldown, DEFAULT_SOCKETS, Kind, Rng, Role, Side, UdpOpener,
 };
 use crate::network::{HitDirection, HitSink};
+use crate::network::{
+    observe,
+    signaling::punch::{EXCHANGE_BUDGET, PunchLink},
+};
 use crate::startup::resources::SharedResources;
 
 /// What the responder needs from the world, so the cases can stand in for it.
@@ -86,7 +89,7 @@ impl Ground for Real {
             let (_keep, cancel) = watch::channel(false);
             let done =
                 spray::run_easy_agreed(&mut port, &agreement, &mut Rng::from_os(), cancel).await;
-            eprintln!("{}", done.line(Role::Easy));
+            observe::emit(done.line(Role::Easy));
             // The endpoint heard is the hard side's, and the spray socket is the one it heard us on.
             if let (Some(sink), Some(peer)) = (sink, done.found) {
                 sink.deliver(port, peer, HitDirection::Accept).await;
@@ -111,7 +114,7 @@ impl Ground for Real {
             // The task is aborted to cancel; the sender stays alive for the whole run.
             let (_keep, cancel) = watch::channel(false);
             let done = spray::run_hard_agreed(&mut UdpOpener, &agreement, cancel).await;
-            eprintln!("{}", done.line(Role::Hard));
+            observe::emit(done.line(Role::Hard));
             // The socket that heard the easy side holds the mapping that the hit created; this
             // side dials the peer over it.
             if let (Some(sink), Some(hit), Ok(key)) =
@@ -168,7 +171,7 @@ impl<G: Ground> Spray<G> {
     fn say(&mut self, line: String) {
         #[cfg(test)]
         self.said.push(line.clone());
-        eprintln!("{line}");
+        observe::emit(line);
     }
 
     /// Trials running now.

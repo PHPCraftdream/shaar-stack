@@ -16,18 +16,18 @@ use crate::startup::facade::{
     AllowList, Client, PeerKey, RunningClient, RunningServer, SdkError, Server,
 };
 
-const WAIT: Duration = Duration::from_secs(20);
+pub(super) const WAIT: Duration = Duration::from_secs(20);
 
-fn loopback() -> SocketAddr {
+pub(super) fn loopback() -> SocketAddr {
     "127.0.0.1:0".parse().unwrap()
 }
 
-fn key(seed: u8) -> PeerKey {
+pub(super) fn key(seed: u8) -> PeerKey {
     PeerKey::of(&identity(seed))
 }
 
 /// Server seed 1 admits client seed 2 only.
-fn server_builder() -> crate::startup::facade::ServerBuilder {
+pub(super) fn server_builder() -> crate::startup::facade::ServerBuilder {
     Server::builder(identity(1))
         .allow(AllowList::new([key(2)]).unwrap())
         .bind(loopback())
@@ -47,7 +47,7 @@ async fn client_of(seed: u8, server: &RunningServer) -> Result<RunningClient, Sd
 
 /// One request/response on a fresh stream: write and finish while reading to the end,
 /// so a reply larger than the flow-control window cannot deadlock the exchange.
-async fn exchange(client: &RunningClient, request: &[u8]) -> Vec<u8> {
+pub(super) async fn exchange(client: &RunningClient, request: &[u8]) -> Vec<u8> {
     let stream = timeout(WAIT, client.connect())
         .await
         .expect("stream opens in time")
@@ -69,7 +69,7 @@ async fn exchange(client: &RunningClient, request: &[u8]) -> Vec<u8> {
 }
 
 /// A TCP echo service; the counter records accepted connections.
-async fn echo_target() -> (SocketAddr, Arc<AtomicUsize>) {
+pub(super) async fn echo_target() -> (SocketAddr, Arc<AtomicUsize>) {
     let listener = TcpListener::bind(loopback()).await.unwrap();
     let address = listener.local_addr().unwrap();
     let accepted = Arc::new(AtomicUsize::new(0));

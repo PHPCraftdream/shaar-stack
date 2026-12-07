@@ -263,7 +263,7 @@ impl YggEndpoint {
                         self.pending.push(handshake);
                         #[cfg(test)]
                         self.note_pending_change();
-                        eprintln!("shaar: ygg accept parked");
+                        crate::network::observe::emit_str("shaar: ygg accept parked");
                     }
                     None => return Err(NetworkError::Closed),
                 },
@@ -300,7 +300,7 @@ impl YggEndpoint {
         // session was built, so a failed session build is never reported as
         // a completed accept.
         let session = super::Endpoint::session(connection, admission)?;
-        eprintln!("shaar: ygg accept completed");
+        crate::network::observe::emit_str("shaar: ygg accept completed");
         Ok(session)
     }
 

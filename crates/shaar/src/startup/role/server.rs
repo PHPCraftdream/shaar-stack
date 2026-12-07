@@ -610,7 +610,7 @@ async fn drive_loop(
                 Err(NetworkError::AccessDenied) => {
                     #[cfg(test)]
                     emit(parts.events.as_ref(), RoleEvent::AdmissionDenied(PathKind::Native));
-                    eprintln!("shaar: rejected/failed session");
+                    observe::emit_str("shaar: rejected/failed session");
                 }
                 Err(NetworkError::Capacity) => {
                     #[cfg(test)]
@@ -618,10 +618,10 @@ async fn drive_loop(
                         parts.events.as_ref(),
                         RoleEvent::AdmissionCapacity(PathKind::Native),
                     );
-                    eprintln!("shaar: rejected/failed session");
+                    observe::emit_str("shaar: rejected/failed session");
                 }
                 // Single rejected/failed admission attempt; the loop serves on.
-                Err(error) => eprintln!("{}", error.rejected_line()),
+                Err(error) => observe::emit(error.rejected_line()),
             },
             accepted = async {
                 ygg_endpoint
@@ -650,9 +650,9 @@ async fn drive_loop(
                         parts.events.as_ref(),
                         RoleEvent::AdmissionCapacity(PathKind::Yggdrasil),
                     );
-                    eprintln!("shaar: rejected/failed session");
+                    observe::emit_str("shaar: rejected/failed session");
                 }
-                Err(error) => eprintln!("{}", error.rejected_line()),
+                Err(error) => observe::emit(error.rejected_line()),
             },
             // A session that a birthday-trial hit made (leaf BDAY-2c-2): direct, so Native, and
             // counted by the same session cap as any other.

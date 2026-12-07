@@ -13,6 +13,7 @@ use std::thread::JoinHandle;
 use tokio::sync::oneshot;
 
 use super::SdkError;
+use crate::network::observe::{SinkHandle, install_sink};
 
 /// Worker threads of the role runtime: the role future is driven on its own
 /// thread; these run the spawned stream workers and timers.
@@ -75,7 +76,11 @@ type Boot<R> = Result<R, SdkError>;
 /// `ready` callback and returns the role future, which must call `ready` once
 /// the role is up; it ends when the role is shut down.
 /// cancel-safe: YES — until the role has announced itself nothing outlives the future.
-pub(super) async fn spawn<R, B, F>(name: &str, build: B) -> Result<Running<R>, SdkError>
+pub(super) async fn spawn<R, B, F>(
+    name: &str,
+    sink: Option<SinkHandle>,
+    build: B,
+) -> Result<Running<R>, SdkError>
 where
     R: Send + 'static,
     B: FnOnce(Stop, Ready<R>) -> F + Send + 'static,
@@ -84,11 +89,15 @@ where
     let (stop_tx, stop_rx) = oneshot::channel();
     let (boot_tx, boot_rx) = oneshot::channel::<Boot<R>>();
     let (done_tx, done_rx) = oneshot::channel();
+    let thread_sink = sink.clone();
     let thread = std::thread::Builder::new()
         .name(name.to_owned())
         .spawn(move || {
+            install_sink(thread_sink.clone());
+            let worker_sink = sink.clone();
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(WORKER_THREADS)
+                .on_thread_start(move || install_sink(worker_sink.clone()))
                 .enable_all()
                 .build();
             let outcome = match runtime {
