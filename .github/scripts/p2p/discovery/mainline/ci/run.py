@@ -31,6 +31,7 @@ PREFIXES = (
     "actor::socket::resource_tests::", "actor::socket::owned_socket::pacer_tests::",
     "actor::hostile_resource_tests::",
     "resource::publication_observer::tests::",
+    "resource::overlap::tests::",
 )
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 

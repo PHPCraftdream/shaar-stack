@@ -6,6 +6,10 @@
 mod completion;
 #[path = "publication_observer.rs"]
 mod publication_observer;
+// wired by slice A2
+#[allow(dead_code)]
+#[path = "overlap.rs"]
+mod overlap;
 #[path = "store_owner.rs"]
 mod store_owner;
 #[cfg(test)]
