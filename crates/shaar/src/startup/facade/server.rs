@@ -14,7 +14,7 @@ use super::runtime::{self, Ready, Running};
 use super::text::{Network, Text};
 use super::{AllowList, PeerKey, SdkError};
 use crate::config::{Fallback, PublishAddress, ServerConfig, ServerOverrides, load_server};
-use crate::identity::Identity;
+use crate::identity::{AddressKey, Identity};
 use crate::network::{
     Endpoint, ForwardError, Limits, NetworkError, ServeReport, ServiceStream, Session,
 };
@@ -81,6 +81,7 @@ pub struct ServerBuilder {
     fallback: Fallback,
     publish_address: PublishAddress,
     address_key_file: Option<PathBuf>,
+    address_key: Option<AddressKey>,
     bind: Option<SocketAddr>,
 }
 
@@ -94,6 +95,7 @@ impl ServerBuilder {
             fallback: Fallback::default(),
             publish_address: PublishAddress::default(),
             address_key_file: None,
+            address_key: None,
             bind: None,
         }
     }
@@ -132,7 +134,7 @@ impl ServerBuilder {
     }
 
     /// Whether the DHT record carries the NAT-observed public address; `Encrypted`
-    /// needs [`ServerBuilder::address_key_file`].
+    /// needs [`ServerBuilder::address_key`] or [`ServerBuilder::address_key_file`].
     pub fn publish_address(mut self, publish: PublishAddress) -> Self {
         self.publish_address = publish;
         self
@@ -144,6 +146,14 @@ impl ServerBuilder {
         self
     }
 
+    /// The key that seals an encrypted address record, held in memory; the
+    /// configuration then carries no key file path. Mutually exclusive with
+    /// [`ServerBuilder::address_key_file`].
+    pub fn address_key(mut self, key: AddressKey) -> Self {
+        self.address_key = Some(key);
+        self
+    }
+
     /// Listen address of the direct shape (default `0.0.0.0:0`); refused in the composed shape.
     pub fn bind(mut self, bind: SocketAddr) -> Self {
         self.bind = Some(bind);
@@ -152,6 +162,11 @@ impl ServerBuilder {
 
     /// Validates everything and builds the Server; nothing is bound or contacted yet.
     pub fn build(self) -> Result<Server, SdkError> {
+        if self.address_key.is_some() && self.address_key_file.is_some() {
+            return Err(SdkError::Setup(
+                "address_key and address_key_file cannot both be set",
+            ));
+        }
         let service = self
             .service
             .ok_or(SdkError::Setup("a Server needs forward_to or handler"))?;
@@ -172,11 +187,17 @@ impl ServerBuilder {
                 Fallback::Signal => "signal",
             },
         )?;
+        let encrypted_in_memory = self.publish_address == PublishAddress::Encrypted
+            && self.address_key.is_some()
+            && self.address_key_file.is_none();
         text.value(
             "publish_address",
             match self.publish_address {
                 PublishAddress::Off => "off",
                 PublishAddress::Plain => "plain",
+                // An in-memory key validates as `plain` (identical rule set) and is
+                // marked encrypted afterwards, so no key file path is invented.
+                PublishAddress::Encrypted if encrypted_in_memory => "plain",
                 PublishAddress::Encrypted => "encrypted",
             },
         )?;
@@ -184,13 +205,17 @@ impl ServerBuilder {
             text.path("address_key_file", path)?;
         }
         text.network(&self.network)?;
-        let config = ServerConfig::from_text(text.finish(), &ServerOverrides::default())
+        let mut config = ServerConfig::from_text(text.finish(), &ServerOverrides::default())
             .map_err(SdkError::Config)?;
+        if encrypted_in_memory {
+            config.set_in_memory_address_publish();
+        }
         Ok(Server {
             config,
             identity: self.identity,
             allow: self.allow,
             service,
+            address_key: self.address_key,
         })
     }
 }
@@ -202,6 +227,7 @@ pub struct Server {
     identity: Identity,
     allow: AllowList,
     service: Service,
+    address_key: Option<AddressKey>,
 }
 
 impl Server {
@@ -251,6 +277,7 @@ impl Server {
             identity,
             allow,
             service,
+            address_key: None,
         }
     }
 
@@ -269,6 +296,13 @@ impl Server {
     /// The validated configuration.
     pub fn config(&self) -> &ServerConfig {
         &self.config
+    }
+
+    /// The in-memory key that seals an encrypted address record, when the
+    /// builder was given one instead of a key file.
+    #[cfg(test)]
+    pub(crate) fn address_key(&self) -> Option<&AddressKey> {
+        self.address_key.as_ref()
     }
 
     /// Serves on the caller's runtime until `shutdown` completes or a terminal
@@ -317,9 +351,19 @@ impl Server {
             identity,
             allow,
             service,
+            address_key,
         } = self;
         if config.network().is_some() {
-            composed(&mut config, &identity, &allow, service, shutdown, ready).await
+            composed(
+                &mut config,
+                &identity,
+                &allow,
+                service,
+                address_key.as_ref(),
+                shutdown,
+                ready,
+            )
+            .await
         } else {
             direct(&config, &identity, &allow, service, shutdown, ready).await
         }
@@ -332,6 +376,7 @@ async fn composed(
     identity: &Identity,
     allow: &AllowList,
     service: Service,
+    address_key: Option<&AddressKey>,
     shutdown: &mut Pin<&mut impl Future<Output = ()>>,
     ready: impl FnOnce(Option<SocketAddr>),
 ) -> Result<(), SdkError> {
@@ -344,6 +389,9 @@ async fn composed(
         RoleOptions::default(),
     )
     .map_err(SdkError::Startup)?;
+    if let Some(key) = address_key {
+        role = role.with_address_key(key.duplicate());
+    }
     if let Service::Handler(handler) = service {
         role = role.with_handler(stream_handler(handler));
     }

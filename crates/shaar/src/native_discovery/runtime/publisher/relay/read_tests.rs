@@ -431,7 +431,7 @@ async fn a_relay_record_is_delivered_while_the_dht_is_silent() {
 #[tokio::test]
 async fn a_sealed_relay_record_opens_with_the_address_key_and_is_a_miss_without_it() {
     let secret = AddressKey::from_bytes([3; 32]);
-    let (key, packet) = body_with(0x61, WALL, Some(secret.clone()));
+    let (key, packet) = body_with(0x61, WALL, Some(secret.duplicate()));
     let relay = FakeGet::start(Serve::Body(packet)).await;
     let mut keyed = start_rig(&[relay.url()], TIMING, Some(secret)).await;
     let result = keyed.owner.resolve_until(key, deadline(10_000)).await;

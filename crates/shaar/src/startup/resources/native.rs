@@ -2,15 +2,61 @@
 
 #![forbid(unsafe_code)]
 
-use std::{net::SocketAddr, sync::Arc};
+use std::{net::SocketAddr, path::Path, path::PathBuf, sync::Arc};
 
 use iroh_base::PublicKey;
 use tokio::sync::Semaphore;
 
 use crate::{
     identity::Identity,
+    identity::address_key::AddressKey,
     network::{Limits, NetworkError, SignaledEndpoint},
 };
+
+/// Where the composed startup takes the address key from: the facade
+/// builder's in-memory key, or the configured key file (the same owner-only
+/// load the binary uses). `Memory` takes precedence, matching the facade
+/// builder's either/or validation. `Debug` is fully redacted: no key, no path.
+pub(crate) enum AddressKeySource {
+    None,
+    Memory(AddressKey),
+    File(PathBuf),
+}
+
+impl std::fmt::Debug for AddressKeySource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AddressKeySource(..)")
+    }
+}
+
+impl AddressKeySource {
+    /// Combines the configured key file and the builder's in-memory key;
+    /// the in-memory key wins when both are somehow present.
+    pub(crate) fn from_parts(file: Option<&Path>, memory: Option<&AddressKey>) -> Self {
+        match (memory, file) {
+            (Some(key), _) => Self::Memory(key.duplicate()),
+            (None, Some(path)) => Self::File(path.to_path_buf()),
+            (None, None) => Self::None,
+        }
+    }
+}
+
+/// Resolves the source to a key before anything binds, so a bad key fails the
+/// start cleanly. Errors carry no path and no key material.
+/// cancel-safe: NO — an already-running OS read continues after cancellation.
+pub(crate) async fn load_address_key(source: AddressKeySource) -> Result<Option<AddressKey>, ()> {
+    match source {
+        AddressKeySource::None => Ok(None),
+        AddressKeySource::Memory(key) => Ok(Some(key)),
+        AddressKeySource::File(path) => {
+            tokio::task::spawn_blocking(move || AddressKey::load_blocking(&path))
+                .await
+                .map_err(|_| ())?
+                .map(Some)
+                .map_err(|_| ())
+        }
+    }
+}
 
 /// cancel-safe: NO — the retained startup owner must join construction cleanup.
 pub(super) async fn bind(

@@ -1,35 +1,21 @@
 //! The composed production server role: a retained, cancellation-safe phase machine.
 //!
-//! One shared bounded admission pool covers native/signaling and Yggdrasil
-//! payload paths (the server contract: `start_shared(.., true)`). Sessions
-//! on either path are served against the fixed loopback target with
-//! watch-driven stop and a bounded, joined session set.
+//! One shared bounded admission pool covers native/signaling and Yggdrasil payload paths
+//! (`start_shared(.., true)`); sessions on either path run against the fixed loopback target
+//! with watch-driven stop and a bounded, joined session set.
 //!
-//! Destination-relay reservation lifecycle: after the live transfer of the
-//! native endpoint, the server reserves the configured pinned relay address
-//! with a bounded retry, storing any in-flight reserve on the role so a
-//! cancelled waiter parks it (the carrier record stays `Pending`) and a
-//! resumed waiter polls the SAME operation. The reservation is what makes
-//! key-directed negotiation through the relay reachable for connecting
-//! clients; it is released during the role's joined close while signaling is
-//! still alive, and reconciled carrier-side by the endpoint close otherwise.
-//! This reservation lifecycle applies ONLY when a relay is configured: the
-//! relay-optional composition (leaf L0) skips the reservation entirely and
-//! goes live directly.
+//! Relay reservation (only when a relay is configured; leaf L0 skips it): after the live
+//! transfer of the native endpoint the server reserves the pinned relay address with a
+//! bounded retry. An in-flight reserve is stored on the role, so a cancelled waiter parks it
+//! and a resumed waiter polls the SAME operation. The reservation is released during the
+//! joined close while signaling is still alive.
 //!
-//! Cancellation contract: waiter cancellation of [`ServerRole::start`],
-//! [`ServerRole::run`] or [`ServerRole::shutdown`] never drops an owner —
-//! ownership is retained across cancellation by keeping every owner inside
-//! the phase. The native accept arm and the Yggdrasil accept arm are both
-//! cancel-safe per their SDK contracts (`network/admission/mod.rs` and
-//! `network/admission/ygg/mod.rs`): a losing select arm parks the polled
-//! attempt in its endpoint's pending set and the next loop iteration
-//! completes the SAME handshake, so no handshake is abandoned; a failed
-//! parked handshake is returned as its own error. Dropping the whole role
-//! restores the owned owners into the retained composition synchronously;
-//! the composition owner task's ordered close (watcher stop + withdraw +
-//! Mainline close, payload before bridge, native endpoint close last) then
-//! closes them and drops still-parked handshakes.
+//! Cancellation contract: waiter cancellation of `start`, `run` or `shutdown` never drops an
+//! owner, because every owner stays inside the phase. Both accept arms are cancel-safe: a
+//! losing select arm parks the polled attempt in its endpoint's pending set and the next
+//! iteration completes the SAME handshake. Dropping the role restores the owned owners into
+//! the retained composition, whose owner task closes them in order (watcher stop, withdraw,
+//! Mainline close, payload before bridge, native endpoint last).
 
 use iroh_base::PublicKey;
 use shaar_p2p::RelayAddr;
@@ -40,17 +26,15 @@ use super::server_close::{
     RELAY_RESERVE_ATTEMPTS, ReserveOperation, ServerCloseContinuation, reserve_pause,
 };
 use crate::config::ServerConfig;
-use crate::identity::Identity;
-use crate::network::observe;
-use crate::network::signaling::RelayOperations;
+use crate::identity::{AddressKey, Identity};
 use crate::network::{
     Allowlist, ForwardError, Limits, NetworkError, ServeReport, Session, SignaledEndpoint,
     YggEndpoint,
 };
+use crate::network::{observe, signaling::RelayOperations};
 use crate::path::PathKind;
 use crate::startup::StartupError;
-use crate::startup::preflight::preflight_server;
-use crate::startup::preflight::resolve::resolve_network;
+use crate::startup::preflight::{preflight_server, resolve::resolve_network};
 use crate::startup::resources::{SharedResources, SharedResourcesStart};
 #[cfg(test)]
 use crate::startup::role::{RoleEvent, RoleEventLog, emit};
@@ -59,6 +43,12 @@ use crate::startup::role::{RoleOptions, StreamHandler, server_close};
 #[cfg(test)]
 #[path = "server_seams.rs"]
 mod test_seams;
+
+/// Watch sender/receiver pair that stops the accept loop's session arms.
+type StopWatch = (
+    tokio::sync::watch::Sender<bool>,
+    tokio::sync::watch::Receiver<bool>,
+);
 
 /// Everything the live role owns, kept together so cancellation strands nothing.
 pub(super) struct ServerParts {
@@ -77,10 +67,7 @@ pub(super) struct ServerParts {
     pub(super) relay_addr: Option<RelayAddr>,
     /// The destination reservation was established at startup.
     pub(super) reserved: bool,
-    pub(super) stop: Option<(
-        tokio::sync::watch::Sender<bool>,
-        tokio::sync::watch::Receiver<bool>,
-    )>,
+    pub(super) stop: Option<StopWatch>,
     pub(super) sessions: JoinSet<(PathKind, Result<ServeReport, ForwardError>)>,
     /// Set once `YggPump::run` returned its cached outcome; disables the pump.
     pub(super) pump_finished: bool,
@@ -170,6 +157,8 @@ pub struct ServerRole {
     options: RoleOptions,
     /// Serves admitted streams in-process instead of the configured TCP target.
     handler: Option<StreamHandler>,
+    /// The facade builder's in-memory address key, if any.
+    address_key: Option<AddressKey>,
     #[cfg(test)]
     events: Option<RoleEventLog>,
     phase: ServerPhase,
@@ -193,6 +182,7 @@ impl ServerRole {
             limits,
             options,
             handler: None,
+            address_key: None,
             #[cfg(test)]
             events: None,
             phase: ServerPhase::New,
@@ -202,6 +192,12 @@ impl ServerRole {
     /// Serves admitted streams with `handler` instead of the configured TCP target.
     pub fn with_handler(mut self, handler: StreamHandler) -> Self {
         self.handler = Some(handler);
+        self
+    }
+
+    /// Installs the facade builder's in-memory address key for encrypted publication.
+    pub(crate) fn with_address_key(mut self, key: AddressKey) -> Self {
+        self.address_key = Some(key);
         self
     }
 
@@ -246,7 +242,8 @@ impl ServerRole {
                         self.config.set_network(network);
                     }
                     let keys: Vec<PublicKey> = self.allowlist.keys().collect();
-                    let plan = preflight_server(&self.config, &self.identity, &keys)?;
+                    let mut plan = preflight_server(&self.config, &self.identity, &keys)?;
+                    plan.install_in_memory_address_key(self.address_key.as_ref());
                     // The server contract: ONE shared bounded admission pool.
                     let start = SharedResourcesStart::start_shared(
                         &self.identity,

@@ -11,6 +11,7 @@ use iroh_dns::endpoint_info::{EndpointData, EndpointInfo, UserData};
 use std::net::{Ipv4Addr, SocketAddr};
 
 const SIGNED_AT_US: u64 = 1_700_000_000_000_000;
+const BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
 
 fn key(byte: u8) -> AddressKey {
     AddressKey::from_bytes([byte; 32])
@@ -148,4 +149,83 @@ fn a_plain_record_still_decodes_when_a_key_is_configured() {
     let bytes = signed(vec![ip(addresses()[0])]);
     let decoded = decode_record_with(&bytes, id(server()), Some(&key(1))).expect("plain record");
     assert_eq!(decoded.addresses(), &addresses()[..1]);
+}
+
+/// The startup address-key source resolves to keys that open sealed records:
+/// the in-memory builder key, the file-loaded key and an imported text key
+/// all open; a source without a key preserves `DecodeError::Sealed`. No
+/// facade composition publication seam exists in-crate, so this confirms
+/// settings handoff at the owner-settings level plus the in-crate record
+/// seam — not a started facade server publication.
+#[tokio::test]
+async fn the_startup_address_key_source_yields_keys_that_open_sealed_records() {
+    use crate::startup::resources::native::{AddressKeySource, load_address_key};
+
+    let bytes = sealed_record(&key(1), SIGNED_AT_US, SIGNED_AT_US);
+    let source = AddressKeySource::from_parts(None, Some(&key(1)));
+    let held = tokio::time::timeout(BUDGET, load_address_key(source))
+        .await
+        .expect("resolution within the budget")
+        .expect("memory source loads");
+    let held = held.expect("a key is handed to the owner settings");
+    let decoded = decode_record_with(&bytes, id(server()), Some(&held)).expect("opened");
+    assert_eq!(decoded.addresses(), addresses().as_slice());
+
+    let imported = AddressKey::import_text(held.export_text().unwrap().as_str()).unwrap();
+    let decoded = decode_record_with(&bytes, id(server()), Some(&imported)).expect("opened");
+    assert_eq!(decoded.addresses(), addresses().as_slice());
+
+    let directory = std::env::temp_dir().join(format!(
+        "shaar-startup-address-key-{}-{}",
+        std::process::id(),
+        iroh_base::SecretKey::generate().public()
+    ));
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("address.key");
+    tokio::time::timeout(BUDGET, key(1).store_new(&path))
+        .await
+        .expect("store_new within the budget")
+        .unwrap();
+    let source = AddressKeySource::from_parts(Some(&path), None);
+    let loaded = tokio::time::timeout(BUDGET, load_address_key(source))
+        .await
+        .expect("resolution within the budget")
+        .expect("file source loads");
+    let decoded =
+        decode_record_with(&bytes, id(server()), loaded.as_ref()).expect("opened from file");
+    assert_eq!(decoded.addresses(), addresses().as_slice());
+    std::fs::remove_dir_all(&directory).unwrap();
+
+    let source = AddressKeySource::from_parts(None, None);
+    let none = tokio::time::timeout(BUDGET, load_address_key(source))
+        .await
+        .expect("resolution within the budget")
+        .expect("empty source");
+    assert!(none.is_none());
+    assert_eq!(
+        decode_record_with(&bytes, id(server()), None),
+        Err(DecodeError::Sealed)
+    );
+}
+
+#[test]
+fn the_startup_address_key_source_debug_leaks_nothing() {
+    use crate::startup::resources::native::AddressKeySource;
+
+    let secret = key(0xB7);
+    let text = secret.export_text().unwrap();
+    let hex = "b7".repeat(32);
+    let with_key = AddressKeySource::from_parts(None, Some(&secret));
+    let rendered = format!("{:?}", with_key);
+    assert_eq!(rendered, "AddressKeySource(..)");
+    assert!(!rendered.contains(&hex));
+    assert!(!rendered.contains(text.as_str()));
+    let with_file = AddressKeySource::from_parts(Some(std::path::Path::new("/keys/a.key")), None);
+    let rendered = format!("{:?}", with_file);
+    assert_eq!(rendered, "AddressKeySource(..)");
+    assert!(!rendered.contains("/keys/a.key"), "{rendered}");
+    assert_eq!(
+        format!("{:?}", AddressKeySource::None),
+        "AddressKeySource(..)"
+    );
 }

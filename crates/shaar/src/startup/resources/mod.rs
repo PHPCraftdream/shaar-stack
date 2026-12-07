@@ -24,7 +24,7 @@ use super::ygg_start::RetainedYggStart;
 
 mod close;
 mod maintain;
-mod native;
+pub(crate) mod native;
 mod start;
 #[cfg(test)]
 mod test_access;

@@ -75,12 +75,12 @@ let mut stream = client.connect().await?;      // AsyncRead + AsyncWrite
 |---|---|
 | `PeerKey` | A public Ed25519 key: the address of a Server, the name of a Client. Text form 64 hex digits (parsing accepts either case and the key type's other text forms); `of(&Identity)`, `from_bytes`, `as_bytes`, `peer_id()` (libp2p text), `ygg_ip()`, `summary_lines()`. Ordered and hashable. |
 | `AllowList` | Distinct client keys, sorted. `new(keys)`, `parse(text)`, `read(path).await` use the allowlist file format and its bounds (256 entries counted before deduplication, 16,896 bytes) with the messages of the binary; `text_with` and `text_without` edit allowlist text keeping comments. |
-| `Server::builder(identity)` | `allow`, `forward_to(loopback target)` or `handler(..)` (one is required), `network(Network)`, `fallback`, `publish_address`, `address_key_file`, `bind` (direct shape only). `build()` renders ktav text and parses it with the rules of a file, so a builder value and a file value are validated identically and errors are the file's `ConfigError`s. |
+| `Server::builder(identity)` | `allow`, `forward_to(loopback target)` or `handler(..)` (one is required), `network(Network)`, `fallback`, `publish_address`, `address_key_file`, `address_key` (in-memory; see below), `bind` (direct shape only). `build()` renders ktav text and parses it with the rules of a file, so a builder value and a file value are validated identically and errors are the file's `ConfigError`s. |
 | `Server::from_config_file(path)` | Loads the identity from `key_file`, the clients from `allowlist_path` and the TCP service from `target`. `with_service(Service)` replaces the service. |
 | `Server::run(shutdown)` | Serves on the caller's runtime; the future is not `Send` (the roles are not). |
 | `Server::start()` | Runs the Server on a thread of its own (a small runtime; the role future is driven there) and returns a `Send` `RunningServer` once it is up: `address()`, `local_addr()` (the native socket; a wildcard IP means all interfaces), `shutdown().await`, `wait().await`. |
 | `Handler` | `Fn(PeerKey, ServiceStream) -> impl Future<Output = ()>`; called once per admitted stream with the authenticated client key; at most 16 per client session; a panic ends that stream only. |
-| `Client::builder(identity, server)` | `server_address` (required for `Network::Direct`), `network`, `fallback`, `listen`, `address_key_file`. `Client::from_config_file(path)`. |
+| `Client::builder(identity, server)` | `server_address` (required for `Network::Direct`), `network`, `fallback`, `listen`, `address_key_file`, `address_key` (in-memory; see below). `Client::from_config_file(path)`. |
 | `Client::start()` / `RunningClient` | `connect().await -> ServiceStream`; `local_addr()` (the loopback listener, when there is one: always in the composed shape, in the direct shape only when `listen` was set); `shutdown`, `wait`. The direct shape opens a QUIC stream on the session; the composed shape connects to the role's loopback listener, which forwards over the active path. |
 | `Network` | `Direct` (one QUIC socket, no discovery), `Public` (the defaults `init` writes) or `Custom(NetworkSpec { bootstrap, ygg_peers, relay })`. |
 | `ServiceStream` | One bidirectional byte stream. `shutdown()` finishes the sending side and keeps written bytes deliverable; dropping a stream that was not shut down resets it. |
@@ -89,6 +89,53 @@ let mut stream = client.connect().await?;      // AsyncRead + AsyncWrite
 Network defaults: bootstrap entries of `network.mainline.bootstrap` may be `host:port`; the composed roles resolve the names once at start (5 s deadline, first usable IPv4 of each), and `StartupError::BootstrapUnresolved` names the field when nothing is usable.
 
 Wire behaviour is unchanged (`shaar/tcp/1`); `Session::open_stream` and `Session::serve_streams` are the network-layer calls behind the facade.
+
+## Encrypted address publication with an in-memory key
+
+`publish_address(Encrypted)` normally needs an `address_key_file`; both builders
+also accept the key directly with `address_key(AddressKey)`. The two are mutually
+exclusive (`build` refuses the combination with a fixed `SdkError::Setup` text
+that names both options). An in-memory key never appears in the generated ktav
+text, the config text or any filesystem path — the built `Server` config reports
+`publish_address: Encrypted` with `address_key_file: None`.
+
+The key is a 32-byte secret (`shaar::identity::AddressKey`) with redacted `Debug`,
+no `Clone` and zeroizing storage; the Server seals its published address record
+with it and the Client opens the record with the same key. Generate it once on
+the Server, store it or export it as text, and hand the text to Clients.
+
+```rust
+use shaar::identity::AddressKey;
+
+// Server side, first run: create a fresh key file (never overwrites).
+let key = AddressKey::generate();
+key.store_new("address.key").await?;
+
+// Later runs: load the same file and give it to the builder in memory.
+// The composed (network) shape is what publishes and resolves the sealed
+// address record; the key stays in memory and is never written into the
+// configuration or any generated ktav text.
+let key = AddressKey::load("address.key").await?;
+let server = Server::builder(identity)
+    .network(Network::Public)
+    .forward_to("127.0.0.1:9000".parse().unwrap())
+    .publish_address(PublishAddress::Encrypted)
+    .address_key(key)
+    .build()?;
+
+// Client side: carry the exported text from the Server operator to each
+// Client; the Client opens the Server's sealed address record with it.
+let text = AddressKey::load("address.key").await?.export_text()?;
+let key = AddressKey::import_text(text.as_str())?;
+let client = Client::builder(client_identity, server.address())
+    .network(Network::Public)
+    .address_key(key)
+    .build()?;
+```
+
+`export_text` returns a zeroizing buffer; it is the secret itself, so store it
+where the identity key would be stored. A key file, when one is used, keeps the
+same owner-only rules as the identity key file.
 
 ## `shaar::identity`
 

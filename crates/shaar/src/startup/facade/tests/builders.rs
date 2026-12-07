@@ -9,7 +9,7 @@ use tokio::net::TcpListener;
 
 use super::{FixtureDir, identity};
 use crate::config::{ConfigError, Fallback, PublishAddress, ValidationKind};
-use crate::identity::Identity;
+use crate::identity::{AddressKey, Identity};
 use crate::startup::facade::{
     AllowList, Client, Network, NetworkSpec, PeerKey, SdkError, Server, Service,
 };
@@ -340,4 +340,115 @@ async fn an_encrypted_key_opens_through_the_password_variant_of_from_config_file
         .await
         .unwrap();
     assert_eq!(server.address(), PeerKey::of(&server_identity));
+}
+
+#[test]
+fn an_address_key_and_a_key_file_cannot_both_be_set() {
+    let secret = AddressKey::from_bytes([0x41; 32]);
+    let server = Server::builder(identity(1))
+        .forward_to(target())
+        .publish_address(PublishAddress::Encrypted)
+        .address_key(secret.duplicate())
+        .address_key_file("address.key")
+        .build()
+        .unwrap_err();
+    assert!(matches!(server, SdkError::Setup(_)), "{server}");
+    assert_eq!(
+        server.to_string(),
+        "address_key and address_key_file cannot both be set"
+    );
+    let client = Client::builder(identity(2), key(1))
+        .server_address("198.51.100.8:49152".parse().unwrap())
+        .address_key(secret.duplicate())
+        .address_key_file("address.key")
+        .build()
+        .unwrap_err();
+    assert!(matches!(client, SdkError::Setup(_)), "{client}");
+    assert_eq!(
+        client.to_string(),
+        "address_key and address_key_file cannot both be set"
+    );
+}
+
+#[test]
+fn encrypted_publication_accepts_an_in_memory_key_without_a_file() {
+    let server = Server::builder(identity(1))
+        .forward_to(target())
+        .publish_address(PublishAddress::Encrypted)
+        .address_key(AddressKey::from_bytes([0x41; 32]))
+        .build()
+        .unwrap();
+    assert_eq!(server.config().publish_address(), PublishAddress::Encrypted);
+    assert!(server.config().address_key_file().is_none());
+    assert!(server.address_key().is_some());
+}
+
+#[test]
+fn encrypted_publication_without_any_key_stays_the_existing_error() {
+    assert_eq!(
+        config_error(
+            Server::builder(identity(1))
+                .forward_to(target())
+                .publish_address(PublishAddress::Encrypted)
+                .build()
+        ),
+        ("address_key_file", ValidationKind::MissingRequired)
+    );
+}
+
+#[test]
+fn builder_debug_output_leaks_no_key_material() {
+    let bytes = [0xA1; 32];
+    let secret = AddressKey::from_bytes(bytes);
+    let text = secret.export_text().unwrap();
+    let hex = bytes
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let server = format!(
+        "{:?}",
+        Server::builder(identity(1)).address_key(secret.duplicate())
+    );
+    assert!(!server.contains(&hex), "server debug holds the raw bytes");
+    assert!(
+        !server.contains(text.as_str()),
+        "server debug holds the text"
+    );
+    let client = format!(
+        "{:?}",
+        Client::builder(identity(2), key(1)).address_key(secret.duplicate())
+    );
+    assert!(!client.contains(&hex), "client debug holds the raw bytes");
+    assert!(
+        !client.contains(text.as_str()),
+        "client debug holds the text"
+    );
+    let built_server = Server::builder(identity(1))
+        .forward_to(target())
+        .address_key(secret.duplicate())
+        .build()
+        .unwrap();
+    let rendered = format!("{built_server:?}");
+    assert!(
+        !rendered.contains(&hex),
+        "built server debug holds the bytes"
+    );
+    assert!(
+        !rendered.contains(text.as_str()),
+        "built server debug holds the text"
+    );
+    let built_client = Client::builder(identity(2), key(1))
+        .server_address("198.51.100.8:49152".parse().unwrap())
+        .address_key(secret.duplicate())
+        .build()
+        .unwrap();
+    let rendered = format!("{built_client:?}");
+    assert!(
+        !rendered.contains(&hex),
+        "built client debug holds the bytes"
+    );
+    assert!(
+        !rendered.contains(text.as_str()),
+        "built client debug holds the text"
+    );
 }

@@ -107,8 +107,8 @@ impl ServerConfig {
         self.publish_address
     }
 
-    /// Key file that seals the published address; present exactly when `publish_address` is
-    /// `encrypted`.
+    /// Key file that seals the published address; absent exactly when the key is
+    /// held in memory (the facade builder's `address_key`) or publication is not `encrypted`.
     pub fn address_key_file(&self) -> Option<&Path> {
         self.address_key_file.as_deref()
     }
@@ -123,6 +123,16 @@ impl ServerConfig {
     /// bootstrap host names); never called with unvalidated settings.
     pub(crate) fn set_network(&mut self, network: NetworkSettings) {
         self.network = Some(network);
+    }
+
+    /// Marks `publish_address: encrypted` as served by an in-memory key instead
+    /// of a file; the config keeps `address_key_file: None`, so no filesystem
+    /// path is invented. Crate-private: only the facade builder calls it, on a
+    /// config that validated as `plain` with no address key file (identical
+    /// validation state) while holding the key.
+    pub(crate) fn set_in_memory_address_publish(&mut self) {
+        debug_assert!(self.address_key_file.is_none());
+        self.publish_address = PublishAddress::Encrypted;
     }
 
     /// Merge file values (already deserialized from `text`) with
