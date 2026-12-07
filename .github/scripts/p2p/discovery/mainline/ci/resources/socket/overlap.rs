@@ -248,6 +248,10 @@ impl WalkLog {
             _ => self.suppressed = self.suppressed.saturating_add(1),
         }
     }
+    /// Counts events dropped by the caller's own bounds.
+    pub(crate) fn suppress(&mut self, amount: u32) {
+        self.suppressed = self.suppressed.saturating_add(amount);
+    }
     pub(crate) fn finish(self, begin_ms: u64, status: Status, items: usize, completed: bool) {
         self.finish_using(begin_ms, status, items, completed, state(), &COUNTERS);
     }
@@ -443,6 +447,10 @@ fn emit_footer_using(mode: &State, counters: &ProcessCounters) {
         );
     }
 }
+
+#[path = "overlap_hooks.rs"]
+mod hooks;
+pub(crate) use hooks::{WalkTracker, overlap_put_ack, overlap_put_begin, overlap_put_end};
 
 #[cfg(test)]
 #[path = "overlap_tests.rs"]

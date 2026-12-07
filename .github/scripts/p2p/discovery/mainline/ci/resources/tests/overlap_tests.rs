@@ -8,6 +8,9 @@ use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
 use tracing::{Event, Metadata, Subscriber};
 
+#[path = "overlap_walk_tests.rs"]
+mod walk;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum Value {
     U64(u64),

@@ -169,7 +169,7 @@ def run(archive: Path, destination: Path, receipt: dict | None = None) -> tuple[
         (root / prepare.PUBLICATION_OBSERVER).unlink()
 
     def missing_overlap_module(root, receipt):
-        changed(root, prepare.RESOURCE_MODULE, '// wired by slice A2\n#[allow(dead_code)]\n#[path = "overlap.rs"]\nmod overlap;\n', "")
+        changed(root, prepare.RESOURCE_MODULE, '// the reply classes are wired by slice A2b\n#[allow(dead_code)]\n#[path = "overlap.rs"]\nmod overlap;\n', "")
 
     def missing_overlap_file(root, receipt):
         (root / prepare.OVERLAP_SOURCE).unlink()

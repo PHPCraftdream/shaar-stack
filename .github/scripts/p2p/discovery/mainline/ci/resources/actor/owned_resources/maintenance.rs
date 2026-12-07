@@ -97,6 +97,8 @@ impl Actor {
                 .iter()
                 .filter_map(|(target, existing)| (*existing == operation).then_some(*target))
                 .collect();
+            self.socket
+                .finish_owned_walk(operation, crate::resource::Status::Failed, false, 0);
             self.socket.cancel_owned_operation(operation);
             let owner = self.owned_resources.as_mut().expect("checked actor owner");
             for target in targets {
@@ -113,6 +115,10 @@ impl Actor {
                         .get_or_insert(ResourceError::DeadlineExceeded);
                     owner.publication_observer.note_cleanup_entered(target);
                 } else if let Some(active) = owner.active_puts.remove(&target) {
+                    crate::resource::overlap_put_end(
+                        target.as_bytes(),
+                        crate::resource::Status::Failed,
+                    );
                     completed_puts.push(active);
                 }
                 if let Some(senders) = self.put_senders.remove(&target) {
