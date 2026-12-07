@@ -215,6 +215,50 @@ async fn t4_joined_shutdown_releases_trait_object_and_disables_callbacks() {
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), before);
 }
 
+/// A `wait` dropped while the role runs, resumed after `request_stop`, still
+/// ends with the joined release of the sink.
+#[tokio::test]
+async fn t4b_a_resumed_wait_releases_the_sink_after_a_cancelled_one() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let trait_arc: Arc<dyn LogSink> = Arc::new(CountSink(calls.clone()));
+    let handle = SinkHandle::shared(trait_arc.clone());
+    let mut running = timeout(
+        WAIT,
+        runtime::spawn(
+            "sink-resume",
+            Some(handle.clone()),
+            move |stop, mut ready| async move {
+                ready.announce(Ok(()));
+                timeout(WAIT, stop.wait())
+                    .await
+                    .expect("role stop signal arrives");
+                Ok(())
+            },
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    // The wait branch is polled first, finds the role running and is dropped
+    // when the ready branch wins.
+    let cancelled = tokio::select! {
+        biased;
+        outcome = running.wait() => {
+            panic!("the running role must not end yet: {outcome:?}");
+        }
+        () = std::future::ready(()) => true,
+    };
+    assert!(cancelled);
+    running.request_stop();
+    timeout(WAIT, running.wait()).await.unwrap().unwrap();
+    drop(handle);
+    assert_eq!(
+        Arc::strong_count(&trait_arc),
+        1,
+        "only the test's trait-object Arc remains"
+    );
+}
+
 #[tokio::test]
 async fn t5_direct_loopback_exchange_keeps_server_and_client_sinks_separate() {
     use super::direct::{WAIT as DIRECT_WAIT, exchange, server_builder};

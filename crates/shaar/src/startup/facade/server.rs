@@ -356,7 +356,8 @@ impl Server {
 
     /// Serves on a thread of its own and returns once the Server is up; the
     /// handle is `Send`.
-    /// cancel-safe: YES — until the Server is up nothing outlives the future.
+    /// cancel-safe: NO — startup cancellation does not guarantee the role
+    /// thread has ended: it is asked to stop but may outlive this future.
     pub async fn start(self) -> Result<RunningServer, SdkError> {
         let address = self.address();
         let running = runtime::spawn(
@@ -577,12 +578,29 @@ impl RunningServer {
     }
 
     /// Stops the Server and waits for its ordered shutdown.
-    /// cancel-safe: YES — the stop is requested once; a later call only waits.
+    ///
+    /// Because this consumes `self`, a cancelled `shutdown` future loses the
+    /// handle: the stop signal is sent, but a dropped future cannot resume the
+    /// joined wait. To keep the handle, prefer [`RunningServer::request_stop`]
+    /// followed by [`RunningServer::wait`], which survive cancellation.
+    /// cancel-safe: NO — consuming cancellation cannot resume the wait.
     pub async fn shutdown(mut self) -> Result<(), SdkError> {
         self.running.shutdown().await
     }
 
-    /// Resolves when the Server ends on its own, with its outcome.
+    /// Asks the Server to stop without waiting. Synchronous and idempotent:
+    /// only the first call sends the stop signal; later calls do nothing.
+    /// Combine with [`RunningServer::wait`] to observe the outcome.
+    /// cancel-safe: not applicable — this never awaits.
+    pub fn request_stop(&mut self) {
+        self.running.request_stop();
+    }
+
+    /// Resolves when the Server ends on its own, with its outcome, exactly
+    /// once; a call after the outcome was returned yields
+    /// [`SdkError::Closed`]. The role thread is joined before the outcome is
+    /// returned, and both the outcome and the join are retained across
+    /// cancellation, so a cancelled wait can be resumed.
     /// cancel-safe: YES — the outcome is kept until it is received.
     pub async fn wait(&mut self) -> Result<(), SdkError> {
         self.running.wait().await
