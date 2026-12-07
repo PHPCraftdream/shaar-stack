@@ -127,7 +127,7 @@ class ConsumerManifestRenderingTests(unittest.TestCase):
             self.assertEqual(document["dependencies"]["tokio"]["version"], "=1.54.1")
             self.assertEqual(
                 document["dependencies"]["tokio"]["features"],
-                ["io-util", "macros", "rt-multi-thread"],
+                ["io-util", "io-std", "macros", "rt-multi-thread", "time"],
             )
             shaar_path = document["dependencies"]["shaar"]["path"]
             self.assertTrue(shaar_path.endswith("crates/shaar"))
@@ -216,7 +216,10 @@ class ConsumerManifestRenderingTests(unittest.TestCase):
 class SdkSelectionTests(unittest.TestCase):
     def test_fixture_sources_select_the_sdk_consumer_lane(self):
         fixture = ".github/actions/prepare-sources/sdk-consumer/"
-        for name in ("run.sh", "src/main.rs", "lock_check.py", "render_consumer_manifest.py"):
+        for name in (
+            "run.sh", "src/main.rs", "lock_check.py", "render_consumer_manifest.py",
+            "examples/composed.rs", "support/driver.rs", "support/dht.rs",
+        ):
             with self.subTest(name=name):
                 selected = POLICY.select([fixture + name])
                 self.assertTrue(selected["selection"]["sdk"])
@@ -234,6 +237,18 @@ class SdkSelectionTests(unittest.TestCase):
                 selected = POLICY.select([path])
                 self.assertTrue(selected["selection"]["sdk"])
                 self.assertFalse(selected["selection"]["full"])
+
+    def test_shared_wire_and_composed_driver_also_select_sdk(self):
+        for path in (
+            "crates/shaar/src/native_discovery/runtime/tests/fixture/wire.rs",
+            "crates/shaar/tests/identity/process_smoke/composed/mod.rs",
+        ):
+            with self.subTest(path=path):
+                selected = POLICY.select([path])
+                self.assertTrue(selected["selection"]["sdk"])
+                self.assertFalse(selected["selection"]["full"])
+                self.assertTrue(selected["selection"]["prepare"])
+                self.assertTrue(selected["targets"])
 
     def test_the_workspace_manifest_with_the_patch_table_selects_sdk(self):
         selected = POLICY.select(["Cargo.toml"])

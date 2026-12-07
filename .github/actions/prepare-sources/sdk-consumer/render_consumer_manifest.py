@@ -20,7 +20,9 @@ PACKAGE_NAME = "shaar-sdk-consumer"
 SHAAR_PATH_IN_ROOT = "crates/shaar"
 PATCH_SECTION = "patch"  # top-level table name in the parsed document
 PATCH_SOURCE = "crates-io"  # nested sub-table name under "patch"
-TOKIO_FEATURES = ["io-util", "macros", "rt-multi-thread"]
+# `io-std` reads the parent fixture's GO command; `time` bounds application
+# deadlines; the rest serve the runtime, piped I/O and the exchange.
+TOKIO_FEATURES = ["io-util", "io-std", "macros", "rt-multi-thread", "time"]
 PREPARE_HINT = "product sources must be prepared first"
 
 

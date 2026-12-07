@@ -321,7 +321,14 @@ def select(paths, *, full=False):
                             break
         if not owned:
             raise ValueError("No test impact rule for " + path + "; add its owner mapping (no automatic full fallback)")
-        if path.startswith(("crates/shaar/src/startup/facade/", "docs/guide/sdk-example")):
+        # The detached composed SDK case: its exact shared wire source and the
+        # product-side driver's module wiring are SDK-case inputs too.
+        if path.startswith((
+            "crates/shaar/src/startup/facade/",
+            "docs/guide/sdk-example",
+            "crates/shaar/src/native_discovery/runtime/tests/fixture/wire.rs",
+            "crates/shaar/tests/identity/process_smoke/composed/mod.rs",
+        )):
             flags["sdk"] = True
         if path.startswith("crates/shaar/src/identity/store"):
             flags["identity_probe"] = True
