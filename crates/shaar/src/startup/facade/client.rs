@@ -12,6 +12,7 @@ use tokio::task::JoinSet;
 
 use super::runtime::{self, Ready, Running};
 use super::text::{Network, Text};
+use super::{OpenedStream, StreamPath};
 use super::{PeerKey, SdkError};
 use crate::config::{ClientConfig, ClientOverrides, Fallback, load_client};
 use crate::identity::{AddressKey, Identity};
@@ -19,7 +20,7 @@ use crate::network::observe::{LogSink, SinkHandle};
 use crate::network::{
     Allowlist, Endpoint, ForwardError, Limits, NetworkError, ServiceStream, Session,
 };
-use crate::startup::{ClientRole, RoleOptions};
+use crate::startup::{ClientRole, OpenReply, RoleOptions};
 
 /// Most local TCP connections forwarded at once (the same bound as the binary).
 const MAX_FORWARDS: usize = 16;
@@ -293,6 +294,9 @@ struct Up {
     listen: Option<SocketAddr>,
     /// Direct shape: requests to the role thread, which owns the session.
     opener: Option<mpsc::Sender<Open>>,
+    /// Composed shape: tracked open requests to the role loop
+    /// (`connect_with_path`); absent in the direct shape.
+    composed_opener: Option<mpsc::Sender<OpenReply>>,
 }
 
 struct Open {
@@ -319,6 +323,9 @@ async fn composed(
     if let Some(key) = address_key {
         role = role.with_address_key(key.duplicate());
     }
+    // Tracked-open ingress of the composed shape only; the role answers each
+    // request with the stream and the path of its successful open.
+    let (composed_tx, composed_rx) = mpsc::channel::<OpenReply>(OPEN_QUEUE);
     let started = tokio::select! {
         biased;
         () = shutdown.as_mut() => None,
@@ -327,15 +334,21 @@ async fn composed(
     let mut primary = match started {
         Some(Ok(())) => {
             let mut listening = std::pin::pin!(role.listening());
+            let mut run = std::pin::pin!(role.run_with_openings(Some(composed_rx), shutdown));
             let mut announced = false;
-            let mut run = std::pin::pin!(role.run(shutdown));
+            // Moved into the ready announcement once; the loop re-enters the arm.
+            let mut composed_tx = Some(composed_tx);
             loop {
                 tokio::select! {
                     result = &mut run => break result.err(),
                     address = &mut listening, if !announced => {
                         announced = true;
                         if let Some(address) = address {
-                            ready.announce(Ok(Up { listen: Some(address), opener: None }));
+                            ready.announce(Ok(Up {
+                                listen: Some(address),
+                                opener: None,
+                                composed_opener: composed_tx.take(),
+                            }));
                         }
                     }
                 }
@@ -423,6 +436,7 @@ async fn direct(
     ready.announce(Ok(Up {
         listen: listener.as_ref().and_then(|l| l.local_addr().ok()),
         opener: Some(open_tx),
+        composed_opener: None,
     }));
     let mut workers: JoinSet<()> = JoinSet::new();
     let outcome = loop {
@@ -474,6 +488,32 @@ impl RunningClient {
     /// when the Client listens.
     pub fn local_addr(&self) -> Option<SocketAddr> {
         self.running.ready.listen
+    }
+
+    /// Opens one stream to the Server's service and reports which payload
+    /// path opened it.
+    ///
+    /// Unlike the ordinary composed [`RunningClient::connect`], this resolves
+    /// only after the Server acknowledges the stream setup: the returned
+    /// [`OpenedStream`] carries the path of this stream's lease
+    /// ([`StreamPath::Native`] for the direct shape). An error carries neither
+    /// a stream nor a path. The composed stream behaves like a TCP hop:
+    /// dropping it without `shutdown` ends it like a closed connection, and a
+    /// Server reset after partial data reads as end-of-file, so frame messages
+    /// when truncation matters.
+    /// cancel-safe: NO — cancellation abandons the caller's result; the Server
+    /// may still observe the open.
+    pub async fn connect_with_path(&self) -> Result<OpenedStream, SdkError> {
+        let up = &self.running.ready;
+        if let Some(opener) = &up.composed_opener {
+            let (stream, path) = tracked_open(opener).await?;
+            return Ok(OpenedStream { stream, path });
+        }
+        let stream = self.connect().await?;
+        Ok(OpenedStream {
+            stream,
+            path: StreamPath::Native,
+        })
     }
 
     /// Opens one stream to the Server's service.
@@ -529,4 +569,19 @@ impl RunningClient {
     pub async fn wait(&mut self) -> Result<(), SdkError> {
         self.running.wait().await
     }
+}
+
+/// One tracked open request through the composed opener: the composed branch
+/// of [`RunningClient::connect_with_path`]. A closed channel is `Closed`; a
+/// delivered forwarding error keeps its classification.
+pub(crate) async fn tracked_open(
+    opener: &mpsc::Sender<OpenReply>,
+) -> Result<(ServiceStream, StreamPath), SdkError> {
+    let (reply, answer) = oneshot::channel();
+    opener.send(reply).await.map_err(|_| SdkError::Closed)?;
+    let (stream, kind) = answer
+        .await
+        .map_err(|_| SdkError::Closed)?
+        .map_err(SdkError::Forward)?;
+    Ok((stream, StreamPath::from_kind(kind)))
 }

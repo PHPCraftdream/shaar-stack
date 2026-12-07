@@ -27,6 +27,8 @@ use std::fmt;
 
 pub use crate::identity::{KeyError, PeerKey};
 pub use crate::network::observe::LogSink;
+#[cfg(test)]
+pub(crate) use client::tracked_open;
 pub use client::{Client, ClientBuilder, RunningClient};
 pub use peers::{AllowAction, AllowList, AllowListError, allowlist_command};
 pub use server::{Handler, RunningServer, Server, ServerBuilder, Service};
@@ -34,8 +36,71 @@ pub use text::{Network, NetworkSpec};
 
 use crate::config::ConfigError;
 use crate::identity::IdentityError;
-use crate::network::{ForwardError, NetworkError};
+use crate::network::{ForwardError, NetworkError, ServiceStream};
+use crate::path::PathKind;
 use crate::startup::StartupError;
+
+/// Which payload path opened one stream, reported by
+/// [`RunningClient::connect_with_path`]. More paths may be added in future
+/// versions: match with a wildcard arm.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamPath {
+    /// The direct native QUIC path.
+    Native,
+    /// The key-derived Yggdrasil standby path.
+    YggdrasilStandby,
+}
+
+impl StreamPath {
+    /// The established operator text of the path.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::YggdrasilStandby => "ygg-standby",
+        }
+    }
+
+    const fn from_kind(kind: PathKind) -> Self {
+        match kind {
+            PathKind::Native => Self::Native,
+            PathKind::Yggdrasil => Self::YggdrasilStandby,
+        }
+    }
+}
+
+impl fmt::Display for StreamPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// One stream opened by [`RunningClient::connect_with_path`] together with
+/// the payload path selected for it. The path is the lease used for the
+/// successful open; a later route switch never changes it.
+#[non_exhaustive]
+#[derive(Debug)]
+pub struct OpenedStream {
+    stream: ServiceStream,
+    path: StreamPath,
+}
+
+impl OpenedStream {
+    /// The payload path this stream was opened on.
+    pub const fn path(&self) -> StreamPath {
+        self.path
+    }
+
+    /// The byte stream, for I/O.
+    pub fn stream_mut(&mut self) -> &mut ServiceStream {
+        &mut self.stream
+    }
+
+    /// Takes the byte stream.
+    pub fn into_stream(self) -> ServiceStream {
+        self.stream
+    }
+}
 
 /// Everything the facade can fail with. Messages name stages and fields and never
 /// carry key material or peer text.

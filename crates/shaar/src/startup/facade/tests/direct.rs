@@ -14,7 +14,7 @@ use super::identity;
 use crate::config::{ConfigError, ValidationKind};
 use crate::network::ServiceStream;
 use crate::startup::facade::{
-    AllowList, Client, PeerKey, RunningClient, RunningServer, SdkError, Server, Service,
+    AllowList, Client, PeerKey, RunningClient, RunningServer, SdkError, Server, Service, StreamPath,
 };
 
 pub(super) const WAIT: Duration = Duration::from_secs(20);
@@ -172,6 +172,59 @@ async fn a_handler_answers_an_admitted_client_with_the_authenticated_key() {
     assert_eq!(calls.load(Ordering::SeqCst), 4);
     client.shutdown().await.unwrap();
     server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn connect_with_path_direct_reports_native_after_service_ready() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let server = timeout(
+        WAIT,
+        server_builder()
+            .handler(pong_handler(Arc::clone(&calls)))
+            .build()
+            .unwrap()
+            .start(),
+    )
+    .await
+    .expect("server starts in time")
+    .unwrap();
+    let client = timeout(WAIT, client_of(2, &server))
+        .await
+        .expect("client starts in time")
+        .unwrap();
+    // The ordinary direct exchange keeps working on the same Client.
+    let plain = timeout(WAIT, exchange(&client, b"plain"))
+        .await
+        .expect("plain exchange in time");
+    assert_eq!(plain, format!("pong:plain:{}", key(2)).into_bytes());
+    let opened = timeout(WAIT, client.connect_with_path())
+        .await
+        .expect("tracked open answers in time")
+        .expect("tracked open succeeds");
+    assert_eq!(opened.path(), StreamPath::Native);
+    assert_eq!(opened.path().as_str(), "native");
+    assert_eq!(opened.path().to_string(), "native");
+    // The returned stream serves exact bytes after its write half is shut down.
+    let (mut read, mut write) = tokio::io::split(opened.into_stream());
+    let exchange = async {
+        write.write_all(b"pathed").await.unwrap();
+        write.shutdown().await.unwrap();
+        let mut reply = Vec::new();
+        read.read_to_end(&mut reply).await.unwrap();
+        reply
+    };
+    let reply = timeout(WAIT, exchange).await.expect("exchange in time");
+    assert_eq!(reply, format!("pong:pathed:{}", key(2)).into_bytes());
+    // One handler call per stream: the plain exchange and the tracked open.
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    timeout(WAIT, client.shutdown())
+        .await
+        .expect("client closes in time")
+        .expect("joined client cleanup");
+    timeout(WAIT, server.shutdown())
+        .await
+        .expect("server closes in time")
+        .expect("joined server cleanup");
 }
 
 #[tokio::test]

@@ -16,6 +16,7 @@ use crate::path::{ConfigError, Dialer, PolicyConfig, StandbyOwner};
 #[cfg(test)]
 use crate::path::{NativeObservation, PathKind};
 use crate::startup::StartupError;
+pub(crate) use client::OpenReply;
 use dialers::ErasedClientOwner;
 use dialers::RouteLink;
 
