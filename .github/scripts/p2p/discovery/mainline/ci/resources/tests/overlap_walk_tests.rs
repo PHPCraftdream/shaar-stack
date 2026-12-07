@@ -245,7 +245,7 @@ fn walk_batches_beyond_the_process_cap_are_suppressed() {
         .count();
     assert_eq!(ends, 16, "{events:?}");
     assert_eq!(counters.walks.load(Ordering::Relaxed), 16);
-    assert!(suppressed(counters) >= 2);
+    assert_eq!(suppressed(counters), 2);
 }
 
 #[test]
@@ -301,6 +301,7 @@ fn overlapping_publications_of_one_target_are_not_attributed_and_the_table_is_bo
         hooks::begin_in(&mut table, [value; 20], 3, 3, mode, counters);
     }
     assert_eq!(table.len(), 16);
+    assert_eq!(suppressed(counters), 6);
 }
 
 #[test]
@@ -429,6 +430,26 @@ fn reply_classes_follow_what_the_walk_would_read() {
     let mut read_only = message(no_values());
     read_only.read_only = true;
     assert_eq!(class_of(&read_only, &TARGET, None), "read-only");
+}
+
+#[test]
+fn a_flipped_signature_or_value_makes_the_mutable_reply_rejected() {
+    let (valid, target) = mutable_reply(None);
+    let MessageType::Response(ResponseSpecific::GetMutable(reply)) = valid else {
+        panic!("a mutable reply");
+    };
+    let mut bad_signature = reply.clone();
+    bad_signature.sig[0] ^= 1;
+    let mut bad_value = reply.clone();
+    bad_value.v = Box::from(&b"other"[..]);
+    for tampered in [bad_signature, bad_value] {
+        let tampered = message(MessageType::Response(ResponseSpecific::GetMutable(
+            tampered,
+        )));
+        assert_eq!(class_of(&tampered, &target, None), "mutable-rejected");
+    }
+    let intact = message(MessageType::Response(ResponseSpecific::GetMutable(reply)));
+    assert_eq!(class_of(&intact, &target, None), "mutable-accepted");
 }
 
 #[test]
