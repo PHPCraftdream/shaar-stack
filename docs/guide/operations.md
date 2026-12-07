@@ -261,6 +261,24 @@ shaar: spray offer-in outcome=<answered|dropped:<role-unknown|role-hard|cooldown
 
 Consumers: the public smoke harness (`.github/probes/public-smoke/`) reads these lines from the product stderr and fails a run whose observed path contradicts its expectation. Absence of the lines (older binaries) keeps the previous inferred wording.
 
+## Overlap diagnostic (test runs only)
+
+The DHT overlap diagnostic compares endpoint observations without printing endpoints. It is enabled per process, only when that process receives `SHAAR_DHT_OVERLAP_KEY` in its environment: exactly 64 lowercase hexadecimal characters encoding fresh random bytes generated for one run. To compare a Server log with a Client log, give both processes the same value; a different value in each makes the tags unrelated. It is not a CLI option or configuration setting. If absent, it is silent and off; a malformed value emits only `shaar: dht overlap-disabled t=<MS> reason=invalid-key`.
+
+The keyed tags are fixed-width, 16-digit lowercase hexadecimal fingerprints. Within one run, equal tags mean the same target and endpoint; they are not invertible without the run key, and tags from different runs are unrelated.
+
+```text
+shaar: dht overlap-put-ack t=<MS> at_ms=<N> op=<N> publication=<N> target_tag=<TAG> peer_tag=<TAG>
+shaar: dht overlap-get-sent t=<MS> at_ms=<N> op=<N> walk=<N> sent=<N> target_tag=<TAG> peer_tag=<TAG>
+shaar: dht overlap-get-reply t=<MS> at_ms=<N> op=<N> walk=<N> sent=<N> target_tag=<TAG> peer_tag=<TAG> outcome=<answered|expired|dropped|open> class=<no-value|sequence-only|read-only|protocol-error|mutable-accepted|mutable-rejected|other|none>
+shaar: dht overlap-walk-end t=<MS> at_ms=<N> begin_ms=<N> op=<N> walk=<N> target_tag=<TAG> status=<done|failed|cancelled> items=<N> completed=<true|false> sends=<N> replies=<N> suppressed=<N>
+shaar: dht overlap-pub-end t=<MS> at_ms=<N> op=<N> publication=<N> target_tag=<TAG> status=<done|failed|cancelled> acks=<N> suppressed=<N>
+shaar: dht overlap-end t=<MS> walks=<N> pubs=<N> suppressed=<N>
+shaar: dht overlap-disabled t=<MS> reason=invalid-key
+```
+
+Bounds are 96 `get-sent` and 96 `get-reply` lines per walk, 16 `put-ack` lines per publication, and, per process, 16 walk batches and 16 publication batches. `suppressed` counts events omitted because applicable per-walk or per-publication sampling bounds were reached, or because the process batch limit was reached. The same peer tag joins a put acknowledgement with get observations in this run. The events come from the patched DHT library (slices A1 and A2 of leaf DHT-OVERLAP-LOG-1); this section describes the product side only. The lines otherwise contain counts and keyed tags only: no raw address, port, node ID, target, token, value, or secret.
+
 ## What the DHT record discloses
 
 The server publishes one signed record under its own key in the Mainline DHT (**Source**, `crates/shaar/src/native_discovery`, `startup/resources/maintain.rs`). It contains only IP socket addresses reported by the native QUIC endpoint: at most 4 entries, port nonzero, not wildcard/multicast/broadcast, not in the Yggdrasil range, IPv6 only if it has no scope id and is not link-local; IPv4-mapped IPv6 is stored as IPv4. If the endpoint reports more than 4 addresses the snapshot is replaced by an empty one. Relay, libp2p and Yggdrasil addresses are rejected by the record profile and are never published. The record does not contain the allowlist, the target or any config value. Signed age is limited to 300 s, DNS TTL is 30 s, and the record is withdrawn during a normal shutdown.
