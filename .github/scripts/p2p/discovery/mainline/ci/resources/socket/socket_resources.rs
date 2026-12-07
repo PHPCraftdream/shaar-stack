@@ -80,6 +80,8 @@ pub(crate) struct SocketResources {
     per_operation: HashMap<OperationId, usize>,
     deadlines: HashMap<OperationId, (tokio::time::Instant, u8)>,
     put_deadlines: HashMap<crate::Id, tokio::time::Instant>,
+    /// GET requests of owned walks for the overlap diagnostic; `None` unless it is on.
+    walks: Option<Box<crate::resource::WalkTracker>>,
     next_operation: u64,
     datagrams: usize,
     bytes: usize,
@@ -180,7 +182,50 @@ impl SocketResources {
     }
 
     pub(crate) fn retire_owned_deadline(&mut self, operation: OperationId) {
+        self.finish_owned_walk(operation, crate::resource::Status::Cancelled, false, 0);
         self.deadlines.remove(&operation);
+    }
+
+    /// A GET request was queued; the overlap diagnostic follows it when it is on.
+    pub(crate) fn trace_get(&mut self, tid: u32, operation: OperationId, target: [u8; 20]) {
+        if self.walks.is_none() {
+            self.walks = crate::resource::WalkTracker::enabled().map(Box::new);
+        }
+        if let Some(walks) = self.walks.as_mut() {
+            walks.admit(tid, operation.value(), target);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_walk_tracker(&mut self, tracker: crate::resource::WalkTracker) {
+        self.walks = Some(Box::new(tracker));
+    }
+
+    /// `(pending GETs, open walks)` of the tracker; `None` while no tracker exists.
+    #[cfg(test)]
+    pub(crate) fn walk_counts(&self) -> Option<(usize, usize)> {
+        self.walks
+            .as_ref()
+            .map(|walks| (walks.pending_gets(), walks.open_walks()))
+    }
+
+    /// Ends the diagnostic walk of `operation`, if one is active.
+    pub(crate) fn finish_owned_walk(
+        &mut self,
+        operation: OperationId,
+        status: crate::resource::Status,
+        completed: bool,
+        items: usize,
+    ) {
+        if let Some(walks) = self.walks.as_mut() {
+            walks.finish(operation.value(), status, completed, items);
+        }
+    }
+
+    pub(crate) fn finish_all_walks(&mut self, status: crate::resource::Status) {
+        if let Some(walks) = self.walks.as_mut() {
+            walks.finish_all(status);
+        }
     }
 
     pub(crate) fn allocate_operation(&mut self) -> Result<OperationId, ResourceError> {
@@ -227,7 +272,11 @@ impl SocketResources {
         owner.queued = false;
         owner.sent_at = Some(Instant::now());
         owner.sent_index = Some(self.departures);
+        let (to, index) = (owner.to, self.departures);
         self.departures += 1;
+        if let Some(walks) = self.walks.as_mut() {
+            walks.sent(tid, to, index);
+        }
         true
     }
 
@@ -263,6 +312,14 @@ impl SocketResources {
             debug!(sent = ?sent, kind = ?outcome, "Owned pace outcome");
             #[cfg(test)]
             self.outcome_log.push(format!("sent={sent} kind={outcome}"));
+        }
+        if let Some(walks) = self.walks.as_mut() {
+            let outcome = match outcome {
+                OUTCOME_ANSWERED => crate::resource::Outcome::Answered,
+                OUTCOME_EXPIRED => crate::resource::Outcome::Expired,
+                _ => crate::resource::Outcome::Dropped,
+            };
+            walks.released(tid, owner.sent_index, outcome);
         }
         if let Some(count) = self.per_operation.get_mut(&owner.operation) {
             *count -= 1;
@@ -363,5 +420,28 @@ impl SocketResources {
     #[cfg(test)]
     pub(crate) fn outbox_len(&self) -> usize {
         self.datagrams
+    }
+}
+
+impl super::KrpcSocket {
+    /// Ends the diagnostic walk of `operation` after its requests were released.
+    pub(crate) fn finish_owned_walk(
+        &mut self,
+        operation: OperationId,
+        status: crate::resource::Status,
+        completed: bool,
+        items: usize,
+    ) {
+        if let Some(owned) = self.owned.as_mut() {
+            owned
+                .resources
+                .finish_owned_walk(operation, status, completed, items);
+        }
+    }
+
+    pub(crate) fn finish_all_owned_walks(&mut self, status: crate::resource::Status) {
+        if let Some(owned) = self.owned.as_mut() {
+            owned.resources.finish_all_walks(status);
+        }
     }
 }

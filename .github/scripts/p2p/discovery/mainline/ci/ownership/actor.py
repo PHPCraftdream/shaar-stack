@@ -78,7 +78,7 @@ def edits() -> dict[str, list[tuple[str, str]]]:
             ),
             (
                 "        actor.tick();\n    }\n    #[cfg(test)]\n    if let Some((entered, release)) = actor.owned_cleanup_gate.take() {",
-                "        actor.tick();\n        if actor.owned_error().is_some() { break; }\n    }\n    #[cfg(test)]\n    if let Some((entered, release)) = actor.owned_cleanup_gate.take() {",
+                "        actor.tick();\n        if actor.owned_error().is_some() { break; }\n    }\n    actor.overlap_finish_all(crate::resource::Status::Cancelled);\n    crate::resource::emit_footer();\n    #[cfg(test)]\n    if let Some((entered, release)) = actor.owned_cleanup_gate.take() {",
             ),
         ],
     }
