@@ -57,12 +57,16 @@ fn with_deadline(socket: &mut KrpcSocket) -> OperationId {
 struct Seen {
     message: String,
     outcome: Option<String>,
+    class: Option<String>,
 }
 
 impl Visit for Seen {
     fn record_str(&mut self, field: &Field, value: &str) {
         if field.name() == "outcome" {
             self.outcome = Some(value.to_owned());
+        }
+        if field.name() == "class" {
+            self.class = Some(value.to_owned());
         }
     }
 
@@ -170,7 +174,7 @@ fn answer_expiry_and_cancellation_become_the_three_outcomes() {
     let events = seen(|| {
         for tid in 1..=3 {
             resources.admit_rpc(tid, operation, to).unwrap();
-            resources.trace_get(tid, operation, [9; 20]);
+            resources.trace_get(tid, operation, [9; 20], None);
             assert!(resources.rpc_sent(tid));
         }
         assert!(resources.complete_rpc(1, to));
@@ -189,4 +193,40 @@ fn answer_expiry_and_cancellation_become_the_three_outcomes() {
         .filter(|event| event.message == "Overlap walk-end")
         .count();
     assert_eq!(ends, 1);
+}
+
+#[test]
+fn the_class_of_an_answer_reaches_the_departure_through_the_socket_resources() {
+    let mut resources = super::super::resources::SocketResources::default();
+    resources.install_walk_tracker(WalkTracker::for_test());
+    let operation = resources.allocate_operation().unwrap();
+    let to = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 6881);
+    let answer = crate::common::Message {
+        transaction_id: 1,
+        version: None,
+        requester_ip: None,
+        message_type: crate::common::MessageType::Error(ErrorSpecific {
+            code: 201,
+            description: "generic".into(),
+        }),
+        read_only: false,
+    };
+    let events = seen(|| {
+        for tid in 1..=2 {
+            resources.admit_rpc(tid, operation, to).unwrap();
+            resources.trace_get(tid, operation, [9; 20], None);
+            assert!(resources.rpc_sent(tid));
+        }
+        assert!(resources.complete_rpc(1, to));
+        resources.classify_reply(&answer);
+        assert!(resources.expire_rpc(2));
+        resources.classify_reply(&answer);
+        resources.finish_owned_walk(operation, Status::Done, true, 0);
+    });
+    let classes: Vec<&str> = events
+        .iter()
+        .filter(|event| event.message == "Overlap get-reply")
+        .filter_map(|event| event.class.as_deref())
+        .collect();
+    assert_eq!(classes, ["protocol-error", "none"]);
 }

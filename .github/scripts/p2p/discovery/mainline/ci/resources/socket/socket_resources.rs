@@ -187,12 +187,25 @@ impl SocketResources {
     }
 
     /// A GET request was queued; the overlap diagnostic follows it when it is on.
-    pub(crate) fn trace_get(&mut self, tid: u32, operation: OperationId, target: [u8; 20]) {
+    pub(crate) fn trace_get(
+        &mut self,
+        tid: u32,
+        operation: OperationId,
+        target: [u8; 20],
+        salt: Option<Box<[u8]>>,
+    ) {
         if self.walks.is_none() {
             self.walks = crate::resource::WalkTracker::enabled().map(Box::new);
         }
         if let Some(walks) = self.walks.as_mut() {
-            walks.admit(tid, operation.value(), target);
+            walks.admit(tid, operation.value(), target, salt);
+        }
+    }
+
+    /// The class of the reply to a GET request that the socket just released as answered.
+    pub(crate) fn classify_reply(&mut self, message: &crate::common::Message) {
+        if let Some(walks) = self.walks.as_mut() {
+            walks.classify(message);
         }
     }
 
@@ -442,6 +455,13 @@ impl super::KrpcSocket {
     pub(crate) fn finish_all_owned_walks(&mut self, status: crate::resource::Status) {
         if let Some(owned) = self.owned.as_mut() {
             owned.resources.finish_all_walks(status);
+        }
+    }
+
+    /// Puts the class of an incoming reply on the diagnostic departure it answered.
+    pub(crate) fn classify_owned_reply(&mut self, message: &crate::common::Message) {
+        if let Some(owned) = self.owned.as_mut() {
+            owned.resources.classify_reply(message);
         }
     }
 }

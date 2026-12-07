@@ -6,12 +6,13 @@
 mod completion;
 #[path = "publication_observer.rs"]
 mod publication_observer;
-// the reply classes are wired by slice A2b
+// the pure helpers of slice A1 include paths that only its cases reach
 #[allow(dead_code)]
 #[path = "overlap.rs"]
 mod overlap;
 pub(crate) use overlap::{
-    Outcome, Status, WalkTracker, emit_footer, overlap_put_ack, overlap_put_begin, overlap_put_end,
+    Outcome, Status, WalkTracker, emit_footer, overlap_enabled, overlap_put_ack, overlap_put_begin,
+    overlap_put_end,
 };
 #[path = "store_owner.rs"]
 mod store_owner;
