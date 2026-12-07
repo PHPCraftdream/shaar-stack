@@ -1,4 +1,5 @@
 use super::*;
+use crate::identity::PeerKey;
 use crate::network::{Allowlist, Endpoint, Limits};
 use shaar_p2p::Datagram;
 use std::{error::Error, time::Duration};
@@ -96,7 +97,7 @@ async fn real_noise_carriers_and_native_endpoints_use_the_same_sdk_identities() 
         let native_a = Endpoint::bind(
             &a,
             loopback(),
-            Allowlist::new(&[pb]).unwrap(),
+            Allowlist::new(&[PeerKey::from_iroh(pb)]).unwrap(),
             Limits::default(),
         )
         .await
@@ -104,7 +105,7 @@ async fn real_noise_carriers_and_native_endpoints_use_the_same_sdk_identities() 
         let native_b = Endpoint::bind(
             &b,
             loopback(),
-            Allowlist::new(&[pa]).unwrap(),
+            Allowlist::new(&[PeerKey::from_iroh(pa)]).unwrap(),
             Limits::default(),
         )
         .await
@@ -113,8 +114,8 @@ async fn real_noise_carriers_and_native_endpoints_use_the_same_sdk_identities() 
         let (b_owner, bh, mut b_in) = bind_signaling(&b, loopback(), &[pa, wrong_public]).unwrap();
         let (wrong_owner, wrong_handle, _wrong_in) =
             bind_signaling(&wrong_client, loopback(), &[unknown]).unwrap();
-        assert_eq!(peer_id(&native_a.id()).unwrap(), ah.peer_id());
-        assert_eq!(peer_id(&native_b.id()).unwrap(), bh.peer_id());
+        assert_eq!(peer_id(&native_a.id().to_iroh()).unwrap(), ah.peer_id());
+        assert_eq!(peer_id(&native_b.id().to_iroh()).unwrap(), bh.peer_id());
         let mut tasks = JoinSet::new();
         let mut stops = Vec::with_capacity(3);
         for owner in [a_owner, b_owner, wrong_owner] {
@@ -166,4 +167,46 @@ async fn real_noise_carriers_and_native_endpoints_use_the_same_sdk_identities() 
     })
     .await
     .expect("same SDK identity native/Noise proof deadline");
+}
+
+/// Moved from the former `tests/identity/vectors.rs` integration test, which relied on the
+/// once-public low-level signaling constructors. The constructors are crate-private now
+/// (SDK-ERRORS-1b step 1), so the three-identity P04 reference assertions live in-crate:
+/// for each RFC 8032 §7.1 reference identity, the signaling carrier's peer id must carry
+/// the wire prefix `00 24 08 01 12 20` followed by the identity's public key.
+#[tokio::test(flavor = "current_thread")]
+async fn signaling_carrier_uses_all_three_p04_reference_identities() {
+    // RFC 8032 section 7.1 test vectors (public data, not secrets).
+    const VECTORS: [(&str, &str); 3] = [
+        (
+            "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+            "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+        ),
+        (
+            "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+            "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+        ),
+        (
+            "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7",
+            "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025",
+        ),
+    ];
+    fn hex32(text: &str) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        for (slot, pair) in out.iter_mut().zip(text.as_bytes().chunks(2)) {
+            let digits = std::str::from_utf8(pair).expect("ascii hex");
+            *slot = u8::from_str_radix(digits, 16).expect("hex digit pair");
+        }
+        out
+    }
+    for (seed, public) in VECTORS {
+        let (seed, public) = (hex32(seed), hex32(public));
+        let identity = Identity::from_seed(seed);
+        let (owner, handle, _incoming) =
+            bind_signaling(&identity, "127.0.0.1:0".parse().unwrap(), &[]).unwrap();
+        let bytes = handle.peer_id().to_bytes();
+        assert_eq!(&bytes[..6], &[0x00, 0x24, 0x08, 0x01, 0x12, 0x20]);
+        assert_eq!(&bytes[6..], &public);
+        owner.run(async {}).await.unwrap();
+    }
 }

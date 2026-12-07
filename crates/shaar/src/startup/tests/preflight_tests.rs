@@ -9,6 +9,7 @@ use libp2p_identity::PeerId;
 
 use crate::config::{ClientConfig, ClientOverrides, ServerConfig, ServerOverrides};
 use crate::identity::Identity;
+use crate::identity::PeerKey;
 use crate::startup::{MAX_STARTUP_APP_PEERS, StartupError, preflight_client, preflight_server};
 
 /// Fixed distinct test identities (test fixtures only, never production).
@@ -82,8 +83,8 @@ fn client_config_with(relay_text: &str, service_hex: &str) -> ClientConfig {
         .expect("valid composed client config")
 }
 
-fn app_peer(identity: &Identity) -> PublicKey {
-    identity.transport_key().public()
+fn app_peer(identity: &Identity) -> PeerKey {
+    PeerKey::from_bytes(identity.public_key_bytes()).expect("fixture peer key")
 }
 
 fn assert_redacted(error: &StartupError, forbidden: &[String]) {
@@ -174,7 +175,7 @@ fn raw_app_peer_bound_counts_duplicates_and_distinct_entries() {
     preflight_server(&config, &identity, &duplicated)
         .expect("16 raw entries (all duplicates) pass");
     // At the bound with DISTINCT entries.
-    let distinct: Vec<PublicKey> = (0x60u8..0x70u8)
+    let distinct: Vec<PeerKey> = (0x60u8..0x70u8)
         .map(|byte| app_peer(&peer_identity([byte; 32])))
         .collect();
     assert_eq!(distinct.len(), MAX_STARTUP_APP_PEERS);
@@ -277,7 +278,8 @@ fn configured_service_key_as_application_peer_is_accepted() {
     // endpoint admission allowlists exactly this peer on the client.
     let config = client_config(&peer_id_text(&relay_identity()));
     let identity = local_identity();
-    let peers = [service_public_key()];
+    let peers =
+        [PeerKey::from_bytes(*service_public_key().as_bytes()).expect("fixture service peer")];
     let plan = preflight_client(&config, &identity, &peers)
         .expect("service key is accepted as an application peer");
     assert_eq!(plan.app_peers().len(), 1);

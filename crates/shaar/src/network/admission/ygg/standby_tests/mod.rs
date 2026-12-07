@@ -29,6 +29,7 @@ use tokio::time::{Instant, timeout_at};
 use super::fallback::YggFallback;
 use super::tests::{config, dialer, identity, listener};
 use crate::identity::Identity;
+use crate::identity::PeerKey;
 use crate::network::{Endpoint, ForwardStats, Session};
 use crate::path::{DialError, Dialer, PolicyConfig};
 
@@ -78,10 +79,13 @@ impl Dialer for NativeDial {
     async fn dial(&mut self, deadline: Instant) -> Result<Session, DialError> {
         self.dials.fetch_add(1, Ordering::SeqCst);
         let endpoint = self.endpoint.as_ref().ok_or(DialError)?;
-        let session = timeout_at(deadline, endpoint.connect(self.peer, self.native))
-            .await
-            .map_err(|_| DialError)?
-            .map_err(|_| DialError)?;
+        let session = timeout_at(
+            deadline,
+            endpoint.connect(PeerKey::from_iroh(self.peer), self.native),
+        )
+        .await
+        .map_err(|_| DialError)?
+        .map_err(|_| DialError)?;
         // Recorded before the link is handed over, so the owner's NativeUp
         // observation can never precede this instant. No await follows the lock.
         self.dial_ok
@@ -259,8 +263,8 @@ pub(super) async fn native_released(addrs: &[SocketAddr]) {
 }
 
 /// One identity must be the native, the Yggdrasil and the transport key.
-pub(super) fn assert_same_identity(identity: &Identity, native: &PublicKey, ygg: &PublicKey) {
-    let expected = identity.transport_key().public();
+pub(super) fn assert_same_identity(identity: &Identity, native: &PeerKey, ygg: &PeerKey) {
+    let expected = PeerKey::from_iroh(identity.transport_key().public());
     assert_eq!(native, &expected);
     assert_eq!(ygg, &expected);
 }

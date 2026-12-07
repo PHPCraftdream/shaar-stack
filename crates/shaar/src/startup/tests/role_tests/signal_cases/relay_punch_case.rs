@@ -14,6 +14,7 @@ use std::time::Duration;
 use iroh_base::PublicKey;
 use tokio::sync::oneshot;
 
+use crate::identity::PeerKey;
 use crate::network::signaling::punch::carrier_punched_for_tests;
 use crate::network::{Allowlist, Limits, RelayFixture};
 use crate::path::PathKind;
@@ -79,7 +80,7 @@ async fn a_pinned_relay_composition_punches_a_direct_session_over_the_carrier() 
         let mut server_role = ServerRole::with_events(
             server_config,
             &server_identity,
-            Allowlist::new(&[client_key]).expect("fixture allowlist"),
+            Allowlist::new(&[PeerKey::from_iroh(client_key)]).expect("fixture allowlist"),
             Limits::new(4).expect("fixture limits"),
             tuned_policy(),
             server_log.clone(),

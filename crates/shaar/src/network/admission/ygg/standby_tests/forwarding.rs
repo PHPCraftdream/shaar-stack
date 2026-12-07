@@ -26,7 +26,7 @@ use super::{
     assert_same_identity, counted, forward_exact, identity, native_only, native_released, tcp_pair,
     test_config, ygg_pair, ygg_released,
 };
-use crate::identity::Identity;
+use crate::identity::{Identity, PeerKey};
 use crate::network::{Allowlist, ForwardError, ForwardStats, Limits, STREAM_LIMIT, Session};
 use crate::path::{Mode, PathKind, PolicyConfig, Route, StandbyError, StandbyOwner};
 
@@ -56,7 +56,7 @@ async fn client(
     config: PolicyConfig,
 ) -> Client {
     let server_key = server_id.transport_key().public();
-    let allowlist = || Allowlist::new(&[server_key]).expect("allowlist");
+    let allowlist = || Allowlist::new(&[PeerKey::from_iroh(server_key)]).expect("allowlist");
     let limits = || Limits::new(SLOTS).expect("limits");
     let native = Endpoint::bind(
         client_id,
@@ -77,7 +77,11 @@ async fn client(
     let fallback_dials = Arc::new(AtomicUsize::new(0));
     let native_dial_ok = Arc::new(Mutex::new(Vec::new()));
     let (fallback, probe) = counted(fallback, server_key, Arc::clone(&fallback_dials));
-    assert_same_identity(client_id, &native_id, &probe.endpoint_id);
+    assert_same_identity(
+        client_id,
+        &native_id,
+        &PeerKey::from_iroh(probe.endpoint_id),
+    );
     let dial = NativeDial::new(
         native,
         server_key,
@@ -108,7 +112,7 @@ async fn ygg_server(
     let (endpoint, pump) = YggEndpoint::bind(
         server_id,
         bridge,
-        Allowlist::new(&[client_key]).expect("allowlist"),
+        Allowlist::new(&[PeerKey::from_iroh(client_key)]).expect("allowlist"),
         Limits::new(SLOTS).expect("limits"),
     )
     .await
@@ -526,7 +530,7 @@ async fn partial_proxy_loss_preserves_an_independently_reachable_native_address(
         let client = Endpoint::bind(
             &client_id,
             "127.0.0.1:0".parse().expect("loopback"),
-            Allowlist::new(&[server_key]).expect("owned peer"),
+            Allowlist::new(&[PeerKey::from_iroh(server_key)]).expect("owned peer"),
             Limits::new(SLOTS).expect("limits"),
         )
         .await
@@ -534,12 +538,12 @@ async fn partial_proxy_loss_preserves_an_independently_reachable_native_address(
         let client_address = client.local_addr();
         let proxy = super::super::NativeGate::start(address).await;
         let initial = client
-            .connect(server_key, proxy.address)
+            .connect(PeerKey::from_iroh(server_key), proxy.address)
             .await
             .expect("proxied Native authenticates");
         forward_exact(&initial, b"proxied-native").await;
         let direct = client
-            .connect(server_key, address)
+            .connect(PeerKey::from_iroh(server_key), address)
             .await
             .expect("second Native connection authenticates before disruption");
         // An address hint alone is not a validated alternate path.

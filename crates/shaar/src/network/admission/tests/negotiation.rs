@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use iroh_base::PublicKey;
+
+use crate::identity::PeerKey;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::oneshot;
@@ -75,7 +77,7 @@ impl Negotiation for NativeDial {
         .await
         .map_err(|_| DialError)?
         .map_err(|_| DialError)?;
-        assert_eq!(control.peer_id(), self.peer);
+        assert_eq!(control.peer_id(), PeerKey::from_iroh(self.peer));
         self.completed.fetch_add(1, Ordering::SeqCst);
         control.close();
         Ok(())
@@ -216,7 +218,7 @@ async fn recovery(valid_hint: bool) {
         let (recovered, accepted) = tokio::join!(owner.maintain(), async {
             if valid_hint {
                 let control = server.accept().await.expect("control negotiation accepted");
-                assert_eq!(control.peer_id(), client_id);
+                assert_eq!(control.peer_id(), PeerKey::from_iroh(client_id));
                 assert!(matches!(control.closed().await, NetworkError::Closed));
                 drop(control);
             }
@@ -227,9 +229,9 @@ async fn recovery(valid_hint: bool) {
         assert_eq!(owner.active(), Some(PathKind::Native));
         assert_eq!(
             owner.payload().expect("native payload").peer_id(),
-            server_id
+            PeerKey::from_iroh(server_id)
         );
-        assert_eq!(accepted.peer_id(), client_id);
+        assert_eq!(accepted.peer_id(), PeerKey::from_iroh(client_id));
         assert_eq!(negotiations.load(Ordering::SeqCst), 1);
         assert_eq!(completed.load(Ordering::SeqCst), usize::from(valid_hint));
         exchange(
@@ -362,8 +364,8 @@ async fn signaling_paths_carry_zero_application_frames_during_native_promotion()
         );
         let control = control.expect("authenticated control");
         let accepted = accepted.expect("authenticated inbound control");
-        assert_eq!(control.peer_id(), server.id());
-        assert_eq!(accepted.peer_id(), client.id());
+        assert_eq!(control.peer_id(), PeerKey::from_iroh(server.id()));
+        assert_eq!(accepted.peer_id(), PeerKey::from_iroh(client.id()));
         let mut client_frames = Frames::new(&control);
         let mut server_frames = Frames::new(&accepted);
         application_frames_stay_native(&control, &accepted, &mut client_frames, &mut server_frames)

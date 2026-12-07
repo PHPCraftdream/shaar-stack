@@ -16,7 +16,7 @@ use iroh_base::PublicKey;
 use tokio::sync::oneshot;
 
 use crate::config::{ClientConfig, ServerConfig};
-use crate::identity::Identity;
+use crate::identity::{Identity, PeerKey};
 use crate::native_discovery::runtime::owner::LoopbackPeer;
 use crate::network::{Allowlist, Limits, RelayFixture};
 use crate::path::PathKind;
@@ -95,7 +95,7 @@ async fn key_only_client_resolves_the_signed_publication_and_forwards_a_byte() {
         let mut server = pin_role(serve_server_with_events(
             server_config,
             server_identity,
-            Allowlist::new(&[client_key]).expect("fixture allowlist"),
+            Allowlist::new(&[PeerKey::from_iroh(client_key)]).expect("fixture allowlist"),
             Limits::new(4).expect("fixture limits"),
             tuned_policy(),
             async move {
@@ -287,7 +287,7 @@ async fn pinned_relay_negotiation_carries_native_payload_with_zero_relay_payload
         let mut server = pin_role(serve_server_with_events(
             server_config,
             server_identity,
-            Allowlist::new(&[client_key]).expect("fixture allowlist"),
+            Allowlist::new(&[PeerKey::from_iroh(client_key)]).expect("fixture allowlist"),
             Limits::new(4).expect("fixture limits"),
             tuned_policy(),
             async move {

@@ -9,7 +9,7 @@ use iroh_base::PublicKey;
 use shaar_p2p::SignalingTransport;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::identity::Identity;
+use crate::identity::{Identity, PeerKey};
 use crate::network::ports;
 
 use super::{
@@ -393,8 +393,8 @@ impl Endpoint {
         })
     }
 
-    pub fn id(&self) -> PublicKey {
-        self.inner.id()
+    pub fn id(&self) -> PeerKey {
+        PeerKey::from_iroh(self.inner.id())
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -432,7 +432,7 @@ impl Endpoint {
     /// slot and drops its connection handles; protocol metadata may remain until drain.
     pub async fn connect(
         &self,
-        peer: PublicKey,
+        peer: PeerKey,
         address: SocketAddr,
     ) -> Result<Session, NetworkError> {
         if !policy::dial_address(address) {
@@ -444,7 +444,7 @@ impl Endpoint {
     /// cancel-safe: NO — a cancelled handshake is abandoned, not replayed.
     pub(in crate::network) async fn connect_custom(
         &self,
-        peer: PublicKey,
+        peer: PeerKey,
         address: iroh_base::CustomAddr,
     ) -> Result<Session, NetworkError> {
         self.connect_route(peer, TransportAddr::Custom(address))
@@ -454,9 +454,10 @@ impl Endpoint {
     /// cancel-safe: NO — a completed handshake may retain bounded metadata until drain.
     async fn connect_route(
         &self,
-        peer: PublicKey,
+        peer: PeerKey,
         address: TransportAddr,
     ) -> Result<Session, NetworkError> {
+        let peer = peer.to_iroh();
         let source = match &address {
             TransportAddr::Ip(address) => IncomingAddr::Ip(*address),
             TransportAddr::Custom(address) => IncomingAddr::Custom(address.clone()),
@@ -570,7 +571,10 @@ impl Endpoint {
                 return Err(NetworkError::from_handshake(error));
             }
         };
-        if !self.allowlist.contains(&connection.remote_id()) {
+        if !self
+            .allowlist
+            .contains(&PeerKey::from_iroh(connection.remote_id()))
+        {
             connection.close(VarInt::from_u32(ACCESS_DENIED), b"");
             return Err(NetworkError::AccessDenied);
         }

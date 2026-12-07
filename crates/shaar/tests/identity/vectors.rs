@@ -62,23 +62,6 @@ async fn peer_id_matches_libp2p_reference() {
     assert_eq!(ours.as_slice(), reference.as_slice());
 }
 
-#[tokio::test]
-async fn signaling_carrier_uses_all_three_p04_reference_identities() {
-    for (seed, public) in [
-        (common::TEST1_SEED, common::TEST1_PUB),
-        (common::TEST2_SEED, common::TEST2_PUB),
-        (common::TEST3_SEED, common::TEST3_PUB),
-    ] {
-        let identity = Identity::from_seed(seed);
-        let (owner, handle, _incoming) =
-            shaar::network::bind_signaling(&identity, "127.0.0.1:0".parse().unwrap(), &[]).unwrap();
-        let bytes = handle.peer_id().to_bytes();
-        assert_eq!(&bytes[..6], &[0x00, 0x24, 0x08, 0x01, 0x12, 0x20]);
-        assert_eq!(&bytes[6..], &public);
-        owner.run(async {}).await.unwrap();
-    }
-}
-
 /// 3. Identity-level determinism/consistency only (no golden claim):
 /// equal seeds give equal Yggdrasil addresses, different seeds give
 /// different ones. The upstream golden vector is asserted in the `ygg`

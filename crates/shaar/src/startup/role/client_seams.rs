@@ -1,6 +1,6 @@
 use super::{ClientPhase, ClientRole};
 use crate::config::ClientConfig;
-use crate::identity::Identity;
+use crate::identity::{Identity, PeerKey};
 use crate::network::Limits;
 use crate::startup::StartupError;
 use crate::startup::preflight::preflight_client;
@@ -20,7 +20,7 @@ impl ClientRole {
         options.validate()?;
         let key = PublicKey::from_bytes(config.server_key_bytes())
             .map_err(|_| StartupError::InvalidPolicy)?;
-        let keys = [key];
+        let keys = [PeerKey::from_iroh(key)];
         let plan = preflight_client(&config, identity, &keys)?;
         let start = SharedResourcesStart::start_ipv6_only_for_tests(identity, &plan, limits, false);
         let mut role = Self::with_events(config, identity, limits, options, events)?;
@@ -59,7 +59,7 @@ impl ClientRole {
         options.validate()?;
         let service_key = PublicKey::from_bytes(config.server_key_bytes())
             .map_err(|_| StartupError::InvalidPolicy)?;
-        let service_keys = [service_key];
+        let service_keys = [PeerKey::from_iroh(service_key)];
         let plan = preflight_client(&config, identity, &service_keys)?;
         let (start, controls) = SharedResourcesStart::start_shared_seamed_for_tests(
             identity,

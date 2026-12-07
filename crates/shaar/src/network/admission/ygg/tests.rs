@@ -145,13 +145,13 @@ async fn real_ygg_sessions_authenticate_exchange_and_release_owned_path() {
         let (mut client, mut client_pump) = YggEndpoint::bind(
             &client_identity,
             &client_bridge,
-            Allowlist::new(&[server_identity.transport_key().public()]).unwrap(),
+            Allowlist::new(&[PeerKey::from_iroh(server_identity.transport_key().public())]).unwrap(),
             Limits::new(2).unwrap(),
         ).await.unwrap();
         let (mut server, mut server_pump) = YggEndpoint::bind(
             &server_identity,
             &server_bridge,
-            Allowlist::new(&[client_identity.transport_key().public()]).unwrap(),
+            Allowlist::new(&[PeerKey::from_iroh(client_identity.transport_key().public())]).unwrap(),
             Limits::new(2).unwrap(),
         ).await.unwrap();
         assert!(client.inner.bound_sockets().is_empty());
@@ -163,8 +163,8 @@ async fn real_ygg_sessions_authenticate_exchange_and_release_owned_path() {
         };
         let connected = connected.unwrap();
         let accepted = accepted.unwrap();
-        assert_eq!(connected.peer_id(), server.id());
-        assert_eq!(accepted.peer_id(), client.id());
+        assert_eq!(connected.peer_id(), PeerKey::from_iroh(server.id()));
+        assert_eq!(accepted.peer_id(), PeerKey::from_iroh(client.id()));
         let client_address = client.peer_address(&server.id()).unwrap();
         let server_address = server.peer_address(&client.id()).unwrap();
         let mut client_frames = Frames::new(&connected, client_address);
@@ -235,8 +235,8 @@ async fn allowed_tls_key_on_another_ygg_identity_never_gets_session() {
             &server_identity,
             &server_bridge,
             Allowlist::new(&[
-                carrier_identity.transport_key().public(),
-                tls_identity.transport_key().public(),
+                PeerKey::from_iroh(carrier_identity.transport_key().public()),
+                PeerKey::from_iroh(tls_identity.transport_key().public()),
             ]).unwrap(),
             Limits::new(1).unwrap(),
         ).await.unwrap();
@@ -310,7 +310,13 @@ async fn identity_mismatch_capacity_and_outbound_allowlist_are_rejected() {
         YggEndpoint::bind(
             &sdk_identity,
             &bridge,
-            Allowlist::new(&keys).unwrap(),
+            Allowlist::new(
+                &keys
+                    .iter()
+                    .map(|key| PeerKey::from_iroh(*key))
+                    .collect::<Vec<_>>()
+            )
+            .unwrap(),
             Limits::default()
         )
         .await,
@@ -319,7 +325,7 @@ async fn identity_mismatch_capacity_and_outbound_allowlist_are_rejected() {
     let (mut endpoint, mut pump) = YggEndpoint::bind(
         &sdk_identity,
         &bridge,
-        Allowlist::new(&[key(0xA8)]).unwrap(),
+        Allowlist::new(&[PeerKey::from_iroh(key(0xA8))]).unwrap(),
         Limits::new(1).unwrap(),
     )
     .await
@@ -342,7 +348,7 @@ async fn source_attestation_requires_live_exact_carrier_address() {
     let (mut endpoint, mut pump) = YggEndpoint::bind(
         &server_identity,
         &bridge,
-        Allowlist::new(&[peer]).unwrap(),
+        Allowlist::new(&[PeerKey::from_iroh(peer)]).unwrap(),
         Limits::new(1).unwrap(),
     )
     .await
@@ -372,7 +378,8 @@ async fn inbound_tls_peer_not_in_allowlist_never_gets_session() {
         let (mut server, mut server_pump) = YggEndpoint::bind(
             &server_identity,
             &server_bridge,
-            Allowlist::new(&[client_identity.transport_key().public()]).unwrap(),
+            Allowlist::new(&[PeerKey::from_iroh(client_identity.transport_key().public())])
+                .unwrap(),
             Limits::new(1).unwrap(),
         )
         .await
@@ -381,7 +388,8 @@ async fn inbound_tls_peer_not_in_allowlist_never_gets_session() {
         let (mut client, mut client_pump) = YggEndpoint::bind(
             &client_identity,
             &client_bridge,
-            Allowlist::new(&[server_identity.transport_key().public()]).unwrap(),
+            Allowlist::new(&[PeerKey::from_iroh(server_identity.transport_key().public())])
+                .unwrap(),
             Limits::new(1).unwrap(),
         )
         .await

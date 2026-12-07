@@ -2,14 +2,19 @@ use std::{fmt, net::SocketAddr};
 
 use iroh_base::PublicKey;
 use shaar_p2p::{RelayAddr, RelayLease};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::Semaphore;
+#[cfg(test)]
+use tokio::sync::watch;
 
 use crate::{
     identity::Identity,
     network::{Allowlist, Endpoint, Limits, NetworkError, Session},
 };
 
-use super::{DiscoveredRelay, DiscoveryConfig, check_peers, owner::Owned, peer_id};
+#[cfg(test)]
+use super::DiscoveredRelay;
+use super::{DiscoveryConfig, check_peers, owner::Owned, peer_id};
+use crate::identity::PeerKey;
 
 #[cfg(test)]
 #[path = "tests/discovery_tests.rs"]
@@ -26,7 +31,7 @@ pub(crate) use tests::relay_fixture::RelayFixture;
 
 /// Native QUIC endpoint with one retained signaling coordinator and shared identity.
 /// Explicit close joins both backends. Drop/cancel is abort-only.
-pub struct SignaledEndpoint {
+pub(crate) struct SignaledEndpoint {
     endpoint: Endpoint,
     signaling: Owned,
     signaling_address: SocketAddr,
@@ -69,6 +74,7 @@ impl RelayOperations {
 }
 
 enum NativeBind {
+    #[cfg(test)]
     Single(SocketAddr),
     Composed,
 }
@@ -76,7 +82,8 @@ enum NativeBind {
 impl SignaledEndpoint {
     /// Binds native UDP plus signaling TCP and retains their joined owner.
     /// cancel-safe: NO — cancellation does not prove joined destruction.
-    pub async fn bind(
+    #[cfg(test)]
+    pub(crate) async fn bind(
         identity: &Identity,
         native: SocketAddr,
         signaling: SocketAddr,
@@ -146,7 +153,8 @@ impl SignaledEndpoint {
 
     /// Starts with validated in-memory discovery settings.
     /// cancel-safe: NO — cancellation does not prove joined destruction.
-    pub async fn bind_with_discovery(
+    #[cfg(test)]
+    pub(crate) async fn bind_with_discovery(
         identity: &Identity,
         native: SocketAddr,
         signaling: SocketAddr,
@@ -177,12 +185,14 @@ impl SignaledEndpoint {
         slots: Option<std::sync::Arc<Semaphore>>,
     ) -> Result<Self, NetworkError> {
         let (native, dual_stack) = match native {
+            #[cfg(test)]
             NativeBind::Single(address) => (address, false),
             NativeBind::Composed => (SocketAddr::from(([0, 0, 0, 0], 0)), true),
         };
         Endpoint::validate_bind(native)?;
         check_peers(peers)?;
-        let allowlist = Allowlist::new(peers)?;
+        let allow_peers: Vec<PeerKey> = peers.iter().map(|key| PeerKey::from_iroh(*key)).collect();
+        let allowlist = Allowlist::new(&allow_peers)?;
         let owner = Owned::start(identity, signaling, peers, discovery)?;
         let signaling_address = match owner.ready().await {
             Ok(address) => address,
@@ -216,7 +226,8 @@ impl SignaledEndpoint {
         })
     }
 
-    pub async fn discover_relays(&self) -> Result<Vec<DiscoveredRelay>, NetworkError> {
+    #[cfg(test)]
+    pub(crate) async fn discover_relays(&self) -> Result<Vec<DiscoveredRelay>, NetworkError> {
         self.signaling
             .handle
             .discover_relays()
@@ -224,19 +235,9 @@ impl SignaledEndpoint {
             .map_err(NetworkError::signaling_operation)
     }
 
-    pub async fn reserve_discovered_relay(
-        &self,
-        candidate: DiscoveredRelay,
-    ) -> Result<RelayLease, NetworkError> {
-        self.signaling
-            .handle
-            .reserve_discovered_relay(candidate)
-            .await
-            .map_err(NetworkError::signaling_operation)
-    }
-
-    pub fn id(&self) -> PublicKey {
-        self.endpoint.id()
+    #[cfg(test)]
+    pub(crate) fn id(&self) -> PublicKey {
+        self.endpoint.id().to_iroh()
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -264,17 +265,20 @@ impl SignaledEndpoint {
         self.signaling_address
     }
 
-    pub async fn connect(
+    pub(crate) async fn connect(
         &self,
         peer: PublicKey,
         native: SocketAddr,
     ) -> Result<Session, NetworkError> {
-        self.endpoint.connect(peer, native).await
+        self.endpoint
+            .connect(PeerKey::from_iroh(peer), native)
+            .await
     }
 
     /// Negotiates through direct signaling; payload remains native QUIC.
     /// cancel-safe: NO — handshakes may complete after waiter cancellation.
-    pub async fn connect_signaling(
+    #[cfg(test)]
+    pub(crate) async fn connect_signaling(
         &self,
         peer: PublicKey,
         address: SocketAddr,
@@ -290,12 +294,14 @@ impl SignaledEndpoint {
             .factory
             .peer_address(remote)
             .map_err(NetworkError::signaling_operation)?;
-        self.endpoint.connect_custom(peer, address).await
+        self.endpoint
+            .connect_custom(PeerKey::from_iroh(peer), address)
+            .await
     }
 
     /// Negotiates via the pinned relay without enabling circuit payload fallback.
     /// cancel-safe: NO — admitted circuit work may continue after cancellation.
-    pub async fn connect_via(
+    pub(crate) async fn connect_via(
         &self,
         peer: PublicKey,
         relay: RelayAddr,
@@ -329,7 +335,9 @@ impl SignaledEndpoint {
             .factory
             .peer_address(remote)
             .map_err(NetworkError::signaling_operation)?;
-        self.endpoint.connect_custom(peer, address).await
+        self.endpoint
+            .connect_custom(PeerKey::from_iroh(peer), address)
+            .await
     }
 
     /// Brings up the carrier link over direct signaling, without a QUIC session on it.
@@ -354,7 +362,8 @@ impl SignaledEndpoint {
     }
 
     /// cancel-safe: NO — admitted reservation is reconciled by the carrier.
-    pub async fn reserve_relay(&self, relay: RelayAddr) -> Result<RelayLease, NetworkError> {
+    #[cfg(test)]
+    pub(crate) async fn reserve_relay(&self, relay: RelayAddr) -> Result<RelayLease, NetworkError> {
         self.signaling
             .handle
             .reserve(relay)
@@ -362,17 +371,9 @@ impl SignaledEndpoint {
             .map_err(NetworkError::signaling_operation)
     }
 
-    pub fn relay_leases(&self) -> watch::Receiver<Vec<RelayLease>> {
+    #[cfg(test)]
+    pub(crate) fn relay_leases(&self) -> watch::Receiver<Vec<RelayLease>> {
         self.signaling.handle.relay_leases()
-    }
-
-    /// cancel-safe: NO — cancellation does not undo an admitted release.
-    pub async fn release_relay(&self, relay: RelayAddr) -> Result<(), NetworkError> {
-        self.signaling
-            .handle
-            .release_relay(relay.peer_id())
-            .await
-            .map_err(NetworkError::signaling_operation)
     }
 
     /// cancel-safe: YES — inherits the native admission contract: in-flight

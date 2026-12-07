@@ -1,6 +1,6 @@
 use std::{net::IpAddr, sync::Arc, time::Duration};
 
-use crate::identity::Identity;
+use crate::identity::{Identity, PeerKey};
 use iroh::endpoint::{NetReportConfig, PortmapperConfig, QuicTransportConfig, VarInt, presets};
 use iroh::{EndpointAddr, TransportAddr, endpoint::IncomingAddr};
 use iroh_base::{CustomAddr, PublicKey};
@@ -71,7 +71,7 @@ impl YggEndpoint {
         if bridge.public_key() != local_key {
             return Err(NetworkError::PeerMismatch);
         }
-        let peer_keys: Vec<PublicKey> = allowlist.keys().collect();
+        let peer_keys: Vec<PeerKey> = allowlist.keys().collect();
         if peer_keys.len() > shaar_ygg::MAX_DATAGRAM_PEERS {
             return Err(NetworkError::Capacity);
         }
@@ -129,7 +129,7 @@ impl YggEndpoint {
 
     /// cancel-safe: NO — connection attempts may be completed remotely after cancellation.
     pub(crate) async fn connect(&self, peer: PublicKey) -> Result<Session, NetworkError> {
-        if !self.allowlist.contains(&peer) {
+        if !self.allowlist.contains(&PeerKey::from_iroh(peer)) {
             return Err(NetworkError::AccessDenied);
         }
         let address = self.peer_address(&peer)?;
@@ -281,7 +281,7 @@ impl YggEndpoint {
             }
         };
         let peer = connection.remote_id();
-        if !self.allowlist.contains(&peer) {
+        if !self.allowlist.contains(&PeerKey::from_iroh(peer)) {
             connection.close(VarInt::from_u32(ACCESS_DENIED), b"");
             return Err(NetworkError::AccessDenied);
         }

@@ -13,7 +13,6 @@ use iroh::{
     EndpointAddr, TransportAddr,
     endpoint::{IncomingAddr, VarInt},
 };
-use iroh_base::PublicKey;
 use shaar_p2p::{
     HitCounts, HitHandle, HitSilence, HitTransport, Reject, hit_custom_addr, hit_endpoint,
 };
@@ -23,7 +22,7 @@ use tokio::{
 };
 
 use super::ygg::custom_only_builder;
-use crate::identity::Identity;
+use crate::identity::{Identity, PeerKey};
 use crate::network::{
     ALPN, Allowlist, FailureKind, Limits, NetworkError, Session, session::ACCESS_DENIED,
 };
@@ -87,8 +86,8 @@ impl HitEndpoint {
         })
     }
 
-    pub(crate) fn id(&self) -> PublicKey {
-        self.inner.id()
+    pub(crate) fn id(&self) -> PeerKey {
+        PeerKey::from_iroh(self.inner.id())
     }
 
     /// The datagrams that passed through the hit socket so far, in each direction.
@@ -157,10 +156,11 @@ impl HitEndpoint {
 
     /// Dials the hit peer, which must hold `peer` as its key.
     /// cancel-safe: NO — a connection attempt may be completed remotely after cancellation.
-    pub(crate) async fn connect(&self, peer: PublicKey) -> Result<Session, NetworkError> {
+    pub(crate) async fn connect(&self, peer: PeerKey) -> Result<Session, NetworkError> {
         if !self.allowlist.contains(&peer) {
             return Err(NetworkError::AccessDenied);
         }
+        let peer = peer.to_iroh();
         let endpoint = self.peer.ok_or(NetworkError::InvalidAddress)?;
         let admission = self.admit()?;
         let remote =
@@ -203,7 +203,10 @@ impl HitEndpoint {
             .map_err(|error| NetworkError::Handshake {
                 kind: FailureKind::from_connecting(&error),
             })?;
-        if !self.allowlist.contains(&connection.remote_id()) {
+        if !self
+            .allowlist
+            .contains(&PeerKey::from_iroh(connection.remote_id()))
+        {
             connection.close(VarInt::from_u32(ACCESS_DENIED), b"");
             return Err(NetworkError::AccessDenied);
         }

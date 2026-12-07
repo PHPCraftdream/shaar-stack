@@ -16,13 +16,13 @@ use std::{
 };
 
 use futures::FutureExt;
-use iroh_base::PublicKey;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::TcpStream,
 };
 
 use super::{ForwardError, ForwardStats, ServeReport, protocol, pump::Stream};
+use crate::identity::PeerKey;
 use crate::network::Session;
 
 /// One bidirectional byte stream to the service.
@@ -144,7 +144,7 @@ impl Session {
         stop: impl Future<Output = ()>,
     ) -> Result<ServeReport, ForwardError>
     where
-        H: Fn(PublicKey, ServiceStream) -> F + Send + Sync + 'static,
+        H: Fn(PeerKey, ServiceStream) -> F + Send + Sync + 'static,
         F: Future<Output = ()> + Send + 'static,
     {
         let peer = self.peer_id();

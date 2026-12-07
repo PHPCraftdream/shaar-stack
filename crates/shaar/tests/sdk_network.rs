@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! P06 public API acceptance; no raw backend handles or mocked target oracle.
 
-use iroh_base::PublicKey;
+use shaar::identity::PeerKey;
 use shaar::{
     identity::{Identity, IdentityError},
     network::{Allowlist, Endpoint, ForwardError, ForwardStats, Limits, NetworkError, Session},
@@ -22,12 +22,12 @@ mod keygen;
 fn identity(seed: u8) -> Identity {
     Identity::from_seed([seed; 32])
 }
-fn key(seed: u8) -> PublicKey {
-    PublicKey::from_bytes(&identity(seed).public_key_bytes()).unwrap()
+fn key(seed: u8) -> PeerKey {
+    PeerKey::from_bytes(identity(seed).public_key_bytes()).unwrap()
 }
 
 /// cancel-safe: NO — terminal fixture setup, not a retry loop.
-async fn endpoint(seed: u8, allowed: &[PublicKey]) -> Endpoint {
+async fn endpoint(seed: u8, allowed: &[PeerKey]) -> Endpoint {
     Endpoint::bind(
         &identity(seed),
         "127.0.0.1:0".parse().unwrap(),

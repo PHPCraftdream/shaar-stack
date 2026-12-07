@@ -6,7 +6,7 @@ use std::{
     process::ExitCode,
 };
 
-use iroh_base::PublicKey;
+use shaar::identity::PeerKey;
 use shaar::{
     config::{ConfigError, Fallback, ServerOverrides, ValidationKind, load_server},
     identity::{
@@ -145,7 +145,7 @@ enum FirstRunState {
     Ready {
         config: Box<shaar::config::ServerConfig>,
         identity: Box<Identity>,
-        keys: Vec<PublicKey>,
+        keys: Vec<PeerKey>,
         block: Vec<String>,
     },
     MissingTarget {
@@ -264,7 +264,7 @@ async fn run_first_run_in(
 async fn run_configured(
     config: shaar::config::ServerConfig,
     identity: Identity,
-    keys: Vec<PublicKey>,
+    keys: Vec<PeerKey>,
     announce: Option<&[String]>,
     program: &'static str,
 ) -> Result<(), String> {

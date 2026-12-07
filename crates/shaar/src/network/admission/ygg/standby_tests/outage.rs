@@ -19,6 +19,7 @@ use super::{
     NativeDial, NativeServer, Target, YggServer, assert_same_identity, counted, forward_exact,
     native_released, test_config, ygg_pair, ygg_released,
 };
+use crate::identity::PeerKey;
 use crate::network::{Allowlist, Endpoint, Limits};
 use crate::path::{Mode, PathKind, PolicyConfig, Route, StandbyError, StandbyOwner};
 
@@ -56,7 +57,7 @@ async fn exhausted_native_budget_keeps_ygg_usable_then_total_outage_is_unavailab
         let (server_endpoint, server_pump) = YggEndpoint::bind(
             &server_id,
             &server_bridge,
-            Allowlist::new(&[key(client_seed)]).expect("allowlist"),
+            Allowlist::new(&[PeerKey::from_iroh(key(client_seed))]).expect("allowlist"),
             Limits::new(SESSIONS).expect("limits"),
         )
         .await
@@ -66,7 +67,7 @@ async fn exhausted_native_budget_keeps_ygg_usable_then_total_outage_is_unavailab
         let native_endpoint = Endpoint::bind(
             &client_id,
             "127.0.0.1:0".parse().expect("bind address"),
-            Allowlist::new(&[key(server_seed)]).expect("allowlist"),
+            Allowlist::new(&[PeerKey::from_iroh(key(server_seed))]).expect("allowlist"),
             Limits::new(SESSIONS).expect("limits"),
         )
         .await
@@ -76,7 +77,7 @@ async fn exhausted_native_budget_keeps_ygg_usable_then_total_outage_is_unavailab
         let (client_endpoint, client_pump) = YggEndpoint::bind(
             &client_id,
             &client_bridge,
-            Allowlist::new(&[key(server_seed)]).expect("allowlist"),
+            Allowlist::new(&[PeerKey::from_iroh(key(server_seed))]).expect("allowlist"),
             Limits::new(SESSIONS).expect("limits"),
         )
         .await
@@ -86,7 +87,7 @@ async fn exhausted_native_budget_keeps_ygg_usable_then_total_outage_is_unavailab
         let native_dials = Arc::new(AtomicUsize::new(0));
         let ygg_dials = Arc::new(AtomicUsize::new(0));
         let (fallback, probe) = counted(fallback, key(server_seed), Arc::clone(&ygg_dials));
-        assert_same_identity(&client_id, &native_id, &probe.endpoint_id);
+        assert_same_identity(&client_id, &native_id, &PeerKey::from_iroh(probe.endpoint_id));
         let dialer = NativeDial::new(
             native_endpoint,
             key(server_seed),

@@ -43,7 +43,7 @@ use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 
 use crate::config::{ClientConfig, Fallback};
-use crate::identity::{AddressKey, Identity};
+use crate::identity::{AddressKey, Identity, PeerKey};
 use crate::network::observe;
 use crate::network::signaling::punch;
 use crate::network::{ForwardError, ForwardStats, Limits, SignaledEndpoint, YggEndpoint};
@@ -270,8 +270,8 @@ impl ClientRole {
             let start = {
                 let service_key = PublicKey::from_bytes(self.config.server_key_bytes())
                     .map_err(|_| StartupError::InvalidPolicy)?;
-                let service_keys = [service_key];
-                let mut plan = preflight_client(&self.config, &self.identity, &service_keys)?;
+                let service_keys_peer = [PeerKey::from_iroh(service_key)];
+                let mut plan = preflight_client(&self.config, &self.identity, &service_keys_peer)?;
                 plan.install_in_memory_address_key(self.address_key.as_ref());
                 SharedResourcesStart::start_shared(&self.identity, &plan, self.limits, false)
             };
@@ -325,7 +325,7 @@ impl ClientRole {
             .network()
             .and_then(|network| network.signaling())
             .and_then(|signaling| signaling.relay())
-            .and_then(|(peer_id, address)| RelayAddr::new(*peer_id, *address).ok());
+            .and_then(|(peer_id, address)| RelayAddr::new(peer_id.as_peer_id(), *address).ok());
         // Punch channel (leaf L4): only the relay-less composition
         // coordinates punches, and only over a retained Yggdrasil bridge.
         // Opening is a bounded local registration; failure disables the

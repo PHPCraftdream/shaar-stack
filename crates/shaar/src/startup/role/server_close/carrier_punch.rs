@@ -23,7 +23,7 @@ pub(in crate::startup::role) fn spawn_carrier_responder(
     };
     let peers: Vec<([u8; 32], PeerId)> = allowlist
         .keys()
-        .filter_map(|key| Some((*key.as_bytes(), peer_id(&key).ok()?)))
+        .filter_map(|key| Some((*key.as_bytes(), peer_id(&key.to_iroh()).ok()?)))
         .collect();
     // Empty allowlist: no authenticated peer can ever offer.
     if peers.is_empty() {

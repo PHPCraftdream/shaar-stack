@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use super::*;
+use crate::identity::PeerKey;
 
 #[cfg(test)]
 impl ServerParts {
@@ -32,7 +33,7 @@ impl ServerRole {
         pause_after_bridge: bool,
     ) -> Result<(Self, crate::startup::resources::StageControls), StartupError> {
         options.validate()?;
-        let keys: Vec<PublicKey> = allowlist.keys().collect();
+        let keys: Vec<PeerKey> = allowlist.keys().collect();
         let plan = preflight_server(&config, identity, &keys)?;
         let (start, controls) = SharedResourcesStart::start_shared_seamed_for_tests(
             identity,
@@ -61,7 +62,7 @@ impl ServerRole {
         events: RoleEventLog,
     ) -> Result<Self, StartupError> {
         options.validate()?;
-        let keys: Vec<PublicKey> = allowlist.keys().collect();
+        let keys: Vec<PeerKey> = allowlist.keys().collect();
         let plan = preflight_server(&config, identity, &keys)?;
         let start = SharedResourcesStart::start_ipv6_only_for_tests(identity, &plan, limits, true);
         let mut role = Self::new(config, identity, allowlist, limits, options)?;

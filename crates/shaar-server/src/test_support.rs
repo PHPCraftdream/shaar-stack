@@ -1,8 +1,8 @@
-use iroh_base::PublicKey;
+use shaar::identity::PeerKey;
 use std::path::Path;
 use tokio::io::AsyncReadExt;
 
-pub async fn read_allowlist(path: &Path) -> Result<Vec<PublicKey>, String> {
+pub async fn read_allowlist(path: &Path) -> Result<Vec<PeerKey>, String> {
     const MAX_ALLOWLIST_BYTES: usize = 256 * 66;
     let file = tokio::fs::File::open(path)
         .await
@@ -29,7 +29,7 @@ pub async fn read_allowlist(path: &Path) -> Result<Vec<PublicKey>, String> {
         let bytes = decode_hex(value)
             .ok_or_else(|| format!("invalid allowlist key on line {}", line_number + 1))?;
         keys.push(
-            PublicKey::from_bytes(&bytes)
+            PeerKey::from_bytes(bytes)
                 .map_err(|_| format!("invalid allowlist key on line {}", line_number + 1))?,
         );
     }
@@ -55,7 +55,7 @@ fn decode_hex(text: &str) -> Option<[u8; 32]> {
 
 /// Composed startup admits at most `max` distinct keys (the signaling and
 /// Yggdrasil peer set); fails before any network I/O naming the field.
-pub fn check_composed_limit(keys: &[PublicKey], max: usize) -> Result<(), String> {
+pub fn check_composed_limit(keys: &[PeerKey], max: usize) -> Result<(), String> {
     let mut distinct = keys.to_vec();
     distinct.sort_unstable();
     distinct.dedup();

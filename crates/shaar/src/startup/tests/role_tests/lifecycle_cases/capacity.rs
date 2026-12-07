@@ -7,7 +7,7 @@ use iroh_base::PublicKey;
 use tokio::sync::oneshot;
 
 use crate::config::{ClientConfig, ServerConfig};
-use crate::identity::Identity;
+use crate::identity::{Identity, PeerKey};
 use crate::native_discovery::runtime::owner::LoopbackPeer;
 use crate::network::{Allowlist, Limits, RelayFixture};
 use crate::path::PathKind;
@@ -75,8 +75,12 @@ async fn cross_path_capacity_refuses_while_one_shared_slot_is_held() {
         let mut server: RoleFuture = pin_role(serve_server_with_events(
             server_config,
             server_identity,
-            Allowlist::new(&[key(identity_a), key(identity_b), key(identity_c)])
-                .expect("fixture allowlist"),
+            Allowlist::new(&[
+                PeerKey::from_iroh(key(identity_a)),
+                PeerKey::from_iroh(key(identity_b)),
+                PeerKey::from_iroh(key(identity_c)),
+            ])
+            .expect("fixture allowlist"),
             Limits::new(1).expect("single-slot fixture limits"),
             tuned_policy(),
             async move {

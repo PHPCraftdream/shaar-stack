@@ -14,6 +14,7 @@ use tokio::task::JoinHandle;
 
 use super::options::NativeDiscoveryOptions;
 use super::{RuntimeError, RuntimeOwner, endpoint_key};
+use crate::identity::PeerKey;
 use crate::network::{Allowlist, Endpoint, Limits, NetworkError, Session};
 
 const ENDPOINT_CLOSE_BOUND: Duration = Duration::from_secs(5);
@@ -34,7 +35,7 @@ pub(in crate::native_discovery) enum NativeEndpointError {
 }
 
 pub(in crate::native_discovery) struct NativeDiscoveredEndpoint {
-    id: PublicKey,
+    id: PeerKey,
     address: SocketAddr,
     endpoint: Option<Endpoint>,
     // The SDK endpoint closes by value; its close task stays owned here so a
@@ -113,7 +114,7 @@ impl NativeDiscoveredEndpoint {
         })
     }
 
-    pub(in crate::native_discovery) fn id(&self) -> PublicKey {
+    pub(in crate::native_discovery) fn id(&self) -> PeerKey {
         self.id
     }
 
@@ -178,7 +179,12 @@ impl NativeDiscoveredEndpoint {
                 return Err(NativeEndpointError::Deadline);
             }
             let attempt = deadline.min(now + ATTEMPT_BOUND);
-            match tokio::time::timeout_at(attempt, endpoint.connect(expected, *address)).await {
+            match tokio::time::timeout_at(
+                attempt,
+                endpoint.connect(PeerKey::from_iroh(expected), *address),
+            )
+            .await
+            {
                 Ok(Ok(session)) => {
                     if tokio::time::Instant::now() >= deadline {
                         session.close();

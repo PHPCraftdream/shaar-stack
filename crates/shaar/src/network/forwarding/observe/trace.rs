@@ -27,7 +27,7 @@ pub fn client_direct(listed: usize, local: usize, connected: bool, elapsed_ms: u
 /// from the peer. The silence of a hit session (leaves SILENCE-1 and SILENCE-2: the longest gap
 /// between two datagrams, the time since the last one and the datagrams of another source) is
 /// named by `silence`; every field reads `-` for a session that no hit made.
-pub fn client_native_lost(
+pub(crate) fn client_native_lost(
     age_ms: Option<u64>,
     reason: &str,
     silence: Option<HitSilence>,
@@ -84,7 +84,7 @@ pub fn server_publication_queued(changed: bool) -> String {
 
 /// The word for why a QUIC connection ended, for the operator trace: never an address, a key, an
 /// error code or text. A variant that is not named reads `other`.
-pub fn close_cause(reason: &iroh::endpoint::ConnectionError) -> &'static str {
+pub(crate) fn close_cause(reason: &iroh::endpoint::ConnectionError) -> &'static str {
     use iroh::endpoint::ConnectionError;
     match reason {
         ConnectionError::ApplicationClosed(_) => "peer-application",
@@ -109,7 +109,7 @@ pub fn forward_lost_line(cause: &str) -> String {
 /// The line of a served connection that ended (leaf SERVE-CAUSE-1): the cause token and, for a
 /// session that a hit made, how long its path was silent and how many datagrams of another source
 /// it dropped (leaves SILENCE-1 and SILENCE-2), nothing else.
-pub fn serve_ended_line(cause: &str, silence: Option<HitSilence>) -> String {
+pub(crate) fn serve_ended_line(cause: &str, silence: Option<HitSilence>) -> String {
     format!(
         "shaar: serve ended cause={cause} {}",
         silence_fields(silence)

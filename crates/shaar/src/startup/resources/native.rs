@@ -9,6 +9,7 @@ use tokio::sync::Semaphore;
 
 use crate::{
     identity::Identity,
+    identity::PeerKey,
     identity::address_key::AddressKey,
     network::{Limits, NetworkError, SignaledEndpoint},
 };
@@ -62,11 +63,14 @@ pub(crate) async fn load_address_key(source: AddressKeySource) -> Result<Option<
 pub(super) async fn bind(
     identity: &Identity,
     signaling: SocketAddr,
-    peers: &[PublicKey],
+    peers: &[PeerKey],
     limits: Limits,
     slots: Option<Arc<Semaphore>>,
     #[cfg(test)] native: Option<SocketAddr>,
 ) -> Result<SignaledEndpoint, NetworkError> {
+    // The signaling admission keeps its backend key type; conversion at the edge.
+    let peers: Vec<PublicKey> = peers.iter().map(|key| key.to_iroh()).collect();
+    let peers = &peers;
     #[cfg(test)]
     if let Some(native) = native {
         return SignaledEndpoint::bind_native_for_tests(

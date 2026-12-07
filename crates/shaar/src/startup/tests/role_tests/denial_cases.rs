@@ -13,6 +13,7 @@ use std::time::Duration;
 use iroh_base::PublicKey;
 
 use crate::config::{ClientConfig, ServerConfig};
+use crate::identity::PeerKey;
 use crate::native_discovery::runtime::owner::LoopbackPeer;
 use crate::network::{Allowlist, Limits, RelayFixture};
 use crate::path::PathKind;
@@ -74,7 +75,7 @@ async fn disallowed_key_causes_zero_target_connections_and_allowed_key_succeeds(
         let mut server_role = ServerRole::with_events(
             server_config,
             &server_identity,
-            Allowlist::new(&[allowed_key]).expect("allow only the positive-control key"),
+            Allowlist::new(&[PeerKey::from_iroh(allowed_key)]).expect("allow only the positive-control key"),
             Limits::new(4).expect("fixture limits"),
             tuned_policy(),
             server_log.clone(),

@@ -9,6 +9,7 @@ use super::super::options::{
 };
 use super::super::tests::fixture::LoopbackPeer;
 use super::{bind, free_port, identity, loopback_v4, options, peer_v4};
+use crate::identity::PeerKey;
 use crate::network::{Allowlist, Limits, NetworkError};
 use iroh_base::TransportAddr;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -103,7 +104,10 @@ async fn endpoint_publishes_only_the_callers_snapshot_and_closes_retryably() {
         endpoint.local_addr(),
         SocketAddr::from(loopback_v4(native_port))
     );
-    assert_eq!(endpoint.id(), endpoint_key(&identity()).expect("key"));
+    assert_eq!(
+        endpoint.id(),
+        PeerKey::from_iroh(endpoint_key(&identity()).expect("key"))
+    );
 
     assert!(
         tokio::time::timeout(Duration::from_millis(300), peer.capture_put())

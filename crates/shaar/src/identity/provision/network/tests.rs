@@ -9,6 +9,7 @@ use iroh_base::PublicKey;
 
 use super::super::*;
 use crate::config::{ClientConfig, ClientOverrides, ServerConfig, ServerOverrides};
+use crate::identity::PeerKey;
 use crate::startup::preflight::{preflight_client, preflight_server};
 
 // RFC 8032 section 7.1 test-vector 1 public key.
@@ -100,7 +101,12 @@ async fn a_public_client_file_finds_the_server_by_key_alone() {
     assert!(config.server_address().is_none(), "key only");
     assert!(config.network().is_some());
     let server = PublicKey::from_bytes(config.server_key_bytes()).unwrap();
-    preflight_client(&config, &provisioned.identity, &[server]).unwrap();
+    preflight_client(
+        &config,
+        &provisioned.identity,
+        &[PeerKey::from_iroh(server)],
+    )
+    .unwrap();
 }
 
 #[tokio::test]

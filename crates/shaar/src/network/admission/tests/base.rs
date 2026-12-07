@@ -4,16 +4,18 @@ use super::*;
 use std::{error::Error, net::IpAddr};
 use tokio::net::UdpSocket;
 
+use crate::identity::PeerKey;
+
 fn identity(seed: u8) -> Identity {
     Identity::from_seed([seed; 32])
 }
 
-fn key(seed: u8) -> PublicKey {
-    PublicKey::from_bytes(&identity(seed).public_key_bytes()).expect("public fixture key")
+fn key(seed: u8) -> PeerKey {
+    PeerKey::from_bytes(identity(seed).public_key_bytes()).expect("public fixture key")
 }
 
 /// cancel-safe: NO — terminal test deadline, not a startup retry mechanism.
-async fn bind(seed: u8, allowed: &[PublicKey], sessions: usize) -> Endpoint {
+async fn bind(seed: u8, allowed: &[PeerKey], sessions: usize) -> Endpoint {
     Endpoint::bind(
         &identity(seed),
         "127.0.0.1:0".parse().unwrap(),
@@ -410,7 +412,8 @@ async fn an_unoffered_alpn_cannot_produce_an_sdk_session() {
             .bind()
             .await
             .unwrap();
-        let remote = EndpointAddr::from_parts(key(67), [TransportAddr::Ip(server.local_addr())]);
+        let remote =
+            EndpointAddr::from_parts(key(67).to_iroh(), [TransportAddr::Ip(server.local_addr())]);
         let (accepted, connected) =
             tokio::join!(server.accept(), raw.connect(remote, b"not-shaar"));
         assert!(accepted.is_err());

@@ -8,7 +8,7 @@ use iroh_base::PublicKey;
 use tokio::sync::oneshot;
 
 use crate::config::{ClientConfig, ServerConfig};
-use crate::identity::Identity;
+use crate::identity::{Identity, PeerKey};
 use crate::native_discovery::runtime::owner::LoopbackPeer;
 use crate::network::{Allowlist, Limits, RelayFixture};
 use crate::path::PathKind;
@@ -90,7 +90,7 @@ async fn retained_roles_cancel_and_resume_borrowed_waiters() {
         let (mut server_role, controls) = ServerRole::with_events_seamed_for_tests(
             server_config.clone(),
             server_identity,
-            Allowlist::new(&[client_key]).expect("fixture allowlist"),
+            Allowlist::new(&[PeerKey::from_iroh(client_key)]).expect("fixture allowlist"),
             Limits::new(4).expect("fixture limits"),
             tuned_policy(),
             server_log.clone(),
@@ -481,7 +481,7 @@ async fn shutdown_server_while_starting<S>(
     let (mut role, controls) = ServerRole::with_events_seamed_for_tests(
         config.clone(),
         identity,
-        Allowlist::new(&[allowed_client]).expect("rollback server allowlist"),
+        Allowlist::new(&[PeerKey::from_iroh(allowed_client)]).expect("rollback server allowlist"),
         Limits::new(4).expect("rollback server limits"),
         tuned_policy(),
         log,

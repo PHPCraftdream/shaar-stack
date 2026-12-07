@@ -4,7 +4,7 @@
 
 use super::super::endpoint_key;
 use super::super::tests::fixture::LoopbackPeer;
-use crate::identity::Identity;
+use crate::identity::{Identity, PeerKey};
 use crate::native_discovery::runtime::owner::wiring_tests::connect::signed_record_at;
 use crate::native_discovery::runtime::owner::wiring_tests::{
     RECORD_WALL_US, bind_controlled, free_port, options, peer_v4,
@@ -86,7 +86,7 @@ async fn cancelled_connect_until_never_dials_late_and_the_cache_stays_uncommitte
     let session = connected.expect("retry connect reaches the real endpoint");
     let accepted = accepted.expect("allowlisted client accepted");
     let client_id = client.id();
-    assert_eq!(session.peer_id(), key_b);
+    assert_eq!(session.peer_id(), PeerKey::from_iroh(key_b));
     assert_eq!(accepted.peer_id(), client_id);
     drop((session, accepted));
     client.close().await.expect("client backends joined");

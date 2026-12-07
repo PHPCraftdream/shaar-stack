@@ -1,10 +1,13 @@
 //! `network.mainline.pkarr_relays` (leaf PKARR-2): the default (none), accepted and rejected
 //! entries, the bound of four, repeated entries, redaction and the resolved copy. Parsing only.
 
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+
+use libp2p_identity::PeerId;
 
 use crate::config::{
-    ClientConfig, ClientOverrides, ConfigError, ServerConfig, ServerOverrides, ValidationKind,
+    ClientConfig, ClientOverrides, ConfigError, RelayPeerId, RelayPeerIdError, ServerConfig,
+    ServerOverrides, ValidationKind,
 };
 use crate::native_discovery::runtime::publisher::relay::{MAX_RELAYS, RelayUrl};
 
@@ -154,4 +157,68 @@ fn the_shared_section_accepts_the_key_in_a_client_file_too() {
         .pkarr_relays()
         .to_vec();
     assert_eq!(relays, [url(PUBKY)]);
+}
+
+// ---------------------------------------------------------------------------
+// `RelayPeerId` contract: parse/Display round trip, redacted parse errors,
+// and the signaling relay accessor returning the configured pair.
+// ---------------------------------------------------------------------------
+
+/// Real upstream base58btc peer-id text, derived via the upstream encoder;
+/// never a hand-written literal. Test-only: the public surface takes the
+/// owned [`RelayPeerId`] type.
+fn relay_peer_id_text() -> String {
+    const RFC8032_PUB_HEX: &str =
+        "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+    let mut key = [0u8; 32];
+    for (index, pair) in key.iter_mut().zip(RFC8032_PUB_HEX.as_bytes().chunks(2)) {
+        let digit = |value: u8| char::from(value).to_digit(16).unwrap();
+        *index = u8::try_from(digit(pair[0]) * 16 + digit(pair[1])).unwrap();
+    }
+    let mut mh = vec![0x00, 0x24, 0x08, 0x01, 0x12, 0x20];
+    mh.extend_from_slice(&key);
+    PeerId::from_bytes(&mh)
+        .expect("valid identity multihash")
+        .to_string()
+}
+
+#[test]
+fn relay_peer_id_display_round_trips_through_parse() {
+    let text = relay_peer_id_text();
+    let parsed: RelayPeerId = text.parse().expect("valid peer id text parses");
+    assert!(format!("{parsed:?}").starts_with("RelayPeerId("));
+    assert_eq!(parsed.to_string(), text);
+    assert_eq!(text.parse::<RelayPeerId>(), Ok(parsed));
+}
+
+#[test]
+fn an_invalid_relay_peer_id_is_rejected_without_echo() {
+    for bad in ["not-a-peerid!!", "", "12D3KooW0OIl"] {
+        let error = bad.parse::<RelayPeerId>().expect_err(bad);
+        assert_eq!(error, RelayPeerIdError);
+        for shown in [error.to_string(), format!("{error:?}")] {
+            assert_eq!(shown, "invalid relay peer id", "{bad} echoed: {shown}");
+        }
+    }
+}
+
+#[test]
+fn signaling_relay_accessor_returns_the_configured_pair() {
+    let relay = relay_peer_id_text();
+    let text = format!(
+        "target: 127.0.0.1:9000\nnetwork: {{\n{}    signaling: {{\n        relay: {}\n        relay_address: 192.0.2.20:7000\n    }}\n    ygg: {{\n        peers: [\n            tcp://127.0.0.1:9001\n        ]\n    }}\n}}\n",
+        mainline(Some(&[PUBKY])),
+        relay
+    );
+    let config = ServerConfig::from_text(&text, &ServerOverrides::default()).unwrap();
+    let signaling = config
+        .network()
+        .expect("network object")
+        .signaling()
+        .expect("signaling section");
+    let (peer, address) = signaling.relay().expect("fixture pins a relay pair");
+    assert_eq!(peer.to_string(), relay);
+    assert_eq!(peer, &relay.parse().expect("fixture peer id parses"));
+    assert_eq!(*address, SocketAddr::from(([192, 0, 2, 20], 7000)));
+    assert!(signaling.relay_peer_id().is_some());
 }

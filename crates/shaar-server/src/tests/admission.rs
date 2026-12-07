@@ -1,14 +1,14 @@
 use std::time::Duration;
 
-use iroh_base::PublicKey;
+use shaar::identity::PeerKey;
 use shaar::{
     identity::Identity,
     network::{Allowlist, Endpoint, ForwardError, Limits, NetworkError},
 };
 use tokio::time::timeout;
 
-fn key(seed: u8) -> PublicKey {
-    PublicKey::from_bytes(&Identity::from_seed([seed; 32]).public_key_bytes()).unwrap()
+fn key(seed: u8) -> PeerKey {
+    PeerKey::from_bytes(Identity::from_seed([seed; 32]).public_key_bytes()).unwrap()
 }
 
 #[tokio::test]

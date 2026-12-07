@@ -19,12 +19,14 @@
 
 pub(crate) mod address_key;
 mod error;
+mod peer_key;
 pub mod provision;
 mod store;
 mod ygg;
 
 pub use address_key::AddressKey;
 pub use error::IdentityError;
+pub use peer_key::{KeyError, PeerKey};
 pub use provision::{
     ConfigAction, ConfigEditError, FileState, NEW_PASSWORD_ENV, NetworkChoice, PASSWORD_ENV,
     PasswordSources, ProvisionError, ProvisionPaths, ProvisionReport, Provisioned, Role,

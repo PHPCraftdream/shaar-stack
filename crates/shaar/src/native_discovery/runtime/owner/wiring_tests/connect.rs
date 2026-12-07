@@ -6,11 +6,11 @@ use super::super::endpoint::NativeEndpointError;
 use super::super::tests::fixture::LoopbackPeer;
 use super::super::{endpoint_key, to_mutable};
 use super::{bind, free_port, options, peer_v4};
-use crate::identity::Identity;
+use crate::identity::{Identity, PeerKey};
 use crate::native_discovery::runtime::clock::ClockSample;
 use crate::native_discovery::runtime::publisher::PublisherState;
 use crate::network::{Allowlist, Endpoint, Limits};
-use iroh_base::{PublicKey, TransportAddr};
+use iroh_base::TransportAddr;
 use n0_mainline::MutableItem;
 use std::net::SocketAddr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -49,7 +49,7 @@ pub(in crate::native_discovery::runtime::owner) fn signed_record_at(
     to_mutable(&signed.expect("signed snapshot")).expect("typed item")
 }
 
-pub(super) async fn server(seed: u8, allowed: PublicKey) -> Endpoint {
+pub(super) async fn server(seed: u8, allowed: PeerKey) -> Endpoint {
     Endpoint::bind(
         &Identity::from_seed([seed; 32]),
         "127.0.0.1:0".parse().expect("loopback address"),
@@ -86,7 +86,7 @@ async fn resolved_address_connects_with_the_expected_key() {
     );
     let connected = connected.expect("exact-key connect through the resolved address");
     let accepted = accepted.expect("allowlisted client accepted");
-    assert_eq!(connected.peer_id(), key_b);
+    assert_eq!(connected.peer_id(), PeerKey::from_iroh(key_b));
     assert_eq!(accepted.peer_id(), client.id());
     drop((connected, accepted));
     client.close().await.expect("client backends joined");

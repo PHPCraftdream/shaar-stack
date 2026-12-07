@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use shaar::{
-    identity::Identity,
+    identity::{Identity, PeerKey},
     network::{Allowlist, Endpoint, ForwardError, Limits, ServeReport},
 };
 use tokio::{sync::watch, task::JoinSet, time::timeout};
@@ -216,7 +216,7 @@ async fn cooperative_shutdown_joins_all_bounded_session_workers() {
             .collect();
         let allowed: Vec<_> = identities
             .iter()
-            .map(|identity| iroh_base::PublicKey::from_bytes(&identity.public_key_bytes()).unwrap())
+            .map(|identity| PeerKey::from_bytes(identity.public_key_bytes()).unwrap())
             .collect();
         let mut server = Endpoint::bind(
             &Identity::from_seed([101; 32]),

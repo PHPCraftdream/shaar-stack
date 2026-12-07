@@ -15,7 +15,6 @@ use std::{
     time::Duration,
 };
 
-use iroh_base::PublicKey;
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::UdpSocket,
@@ -24,6 +23,7 @@ use tokio::{
 
 use super::*;
 use crate::config::ServerOverrides;
+use crate::identity::PeerKey;
 use crate::network::{Handover, HitDirection as Direction, HitSink};
 
 /// Seeds of this file only: 0xE8/0xE9 are unused by any other suite in the crate (0xD8/0xD9
@@ -60,7 +60,12 @@ fn config() -> ServerConfig {
 /// and awaits `release`, so the top-of-loop reap of the drive loop cannot consume the session
 /// task while the loop is still being driven. `done` fires when the handler future has ended,
 /// so the test can stop the session only after the worker finished and is counted as completed.
-fn echo_handler(ready: Arc<Notify>, release: Arc<Notify>, done: Arc<Notify>) -> StreamHandler {
+fn echo_handler(
+    ready: Arc<Notify>,
+    release: Arc<Notify>,
+    done: Arc<Notify>,
+    expected_peer: PeerKey,
+) -> StreamHandler {
     /// Signals the end of the handler future, whichever way it ends.
     struct Done(Arc<Notify>);
     impl Drop for Done {
@@ -69,7 +74,7 @@ fn echo_handler(ready: Arc<Notify>, release: Arc<Notify>, done: Arc<Notify>) -> 
         }
     }
     Arc::new(
-        move |_peer: PublicKey,
+        move |peer: PeerKey,
               mut stream: crate::network::ServiceStream|
               -> Pin<Box<dyn Future<Output = ()> + Send>> {
             let ready = Arc::clone(&ready);
@@ -77,6 +82,10 @@ fn echo_handler(ready: Arc<Notify>, release: Arc<Notify>, done: Arc<Notify>) -> 
             let done = Done(Arc::clone(&done));
             Box::pin(async move {
                 let _done = done;
+                assert_eq!(
+                    peer, expected_peer,
+                    "the served session peer must be the exact client key"
+                );
                 let mut got = vec![0_u8; EXCHANGE.len()];
                 stream.read_exact(&mut got).await.expect("echo read");
                 stream.write_all(&got).await.expect("echo write");
@@ -126,7 +135,7 @@ async fn the_hit_accept_arm_admits_serves_and_joins_a_delivered_hit_session() {
         // The dial-side session stays alive so the peer does not close the hit session while the
         // loop serves it; its identity is the oracle for the far end.
         let opened = opened.expect("the hit handshake completes");
-        assert_eq!(opened.peer_id(), server_key);
+        assert_eq!(opened.peer_id(), PeerKey::from_iroh(server_key));
         // A separate real native endpoint satisfies the other accept arm of the loop.
         let endpoint = SignaledEndpoint::bind(
             &identity,
@@ -144,7 +153,12 @@ async fn the_hit_accept_arm_admits_serves_and_joins_a_delivered_hit_session() {
         let ready = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
         let done = Arc::new(Notify::new());
-        let handler = echo_handler(Arc::clone(&ready), Arc::clone(&release), Arc::clone(&done));
+        let handler = echo_handler(
+            Arc::clone(&ready),
+            Arc::clone(&release),
+            Arc::clone(&done),
+            PeerKey::of(&client_identity),
+        );
         let mut parts = ServerParts::new(
             SharedResources::detached_start_for_tests(),
             SharedResources::detached_for_tests(),

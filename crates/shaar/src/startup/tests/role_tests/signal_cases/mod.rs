@@ -9,7 +9,7 @@ use std::time::Duration;
 use iroh_base::PublicKey;
 use tokio::sync::oneshot;
 
-use crate::identity::Identity;
+use crate::identity::{Identity, PeerKey};
 use crate::native_discovery::runtime::owner::LoopbackPeer;
 use crate::network::{Allowlist, Limits, RelayFixture};
 use crate::path::PathKind;
@@ -90,7 +90,7 @@ async fn signal_mode_negotiates_but_ygg_never_carries_application_payload() {
         let mut server_role = ServerRole::with_events(
             server_config,
             &server_identity,
-            Allowlist::new(&[client_key]).expect("fixture allowlist"),
+            Allowlist::new(&[PeerKey::from_iroh(client_key)]).expect("fixture allowlist"),
             Limits::new(4).expect("fixture limits"),
             tuned_policy(),
             server_log.clone(),
@@ -504,7 +504,7 @@ async fn composed_server_reaches_ready_without_relay_fields() {
         let server_role = ServerRole::with_events(
             server_config,
             &server_identity,
-            Allowlist::new(&[client_key]).expect("fixture allowlist"),
+            Allowlist::new(&[PeerKey::from_iroh(client_key)]).expect("fixture allowlist"),
             Limits::new(4).expect("fixture limits"),
             tuned_policy(),
             server_log.clone(),

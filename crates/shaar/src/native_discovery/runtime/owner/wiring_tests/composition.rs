@@ -10,7 +10,7 @@ use super::super::endpoint_key;
 use super::super::tests::fixture::LoopbackPeer;
 use super::connect::{server, signed_record};
 use super::{bind, free_port, options, peer_v4};
-use crate::identity::Identity;
+use crate::identity::{Identity, PeerKey};
 use crate::network::ForwardStats;
 use crate::network::Session;
 use crate::path::{DialError, Dialer, PathKind, PathOwner, PolicyConfig};
@@ -112,7 +112,7 @@ async fn the_owner_resolves_the_key_dials_exactly_forwards_bytes_and_shuts_down_
         let (stop, stopped) = oneshot::channel::<()>();
         let (mut app, bridge) = tcp_pair().await;
         let session = owner.payload().expect("native payload");
-        assert_eq!(session.peer_id(), key_b);
+        assert_eq!(session.peer_id(), PeerKey::from_iroh(key_b));
         let service = async {
             let (mut tcp, _) = target.accept().await.expect("target accepts");
             let mut bytes = Vec::new();

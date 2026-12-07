@@ -5,6 +5,7 @@ use shaar_ygg::YggPump;
 use tokio::time::{Instant, timeout_at};
 
 use super::YggEndpoint;
+use crate::identity::PeerKey;
 use crate::network::{NetworkError, Session};
 use crate::path::{DialError, Dialer};
 
@@ -43,7 +44,7 @@ impl YggFallback {
         pump: YggPump,
         peer: PublicKey,
     ) -> Result<Self, Box<Rejected>> {
-        if !endpoint.allowlist.contains(&peer) {
+        if !endpoint.allowlist.contains(&PeerKey::from_iroh(peer)) {
             return Err(Box::new(Rejected {
                 error: NetworkError::AccessDenied,
                 endpoint,
@@ -150,7 +151,7 @@ mod tests {
             let (endpoint, pump) = YggEndpoint::bind(
                 &local,
                 &bridge,
-                Allowlist::new(&[allowed]).unwrap(),
+                Allowlist::new(&[PeerKey::from_iroh(allowed)]).unwrap(),
                 Limits::new(1).unwrap(),
             )
             .await

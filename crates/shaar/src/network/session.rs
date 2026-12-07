@@ -2,10 +2,10 @@ use std::fmt;
 
 use futures::Stream;
 use iroh::endpoint::{Connection, ConnectionError, VarInt};
-use iroh_base::PublicKey;
 use tokio::sync::OwnedSemaphorePermit;
 
 use super::NetworkError;
+use crate::identity::PeerKey;
 
 pub(crate) const ACCESS_DENIED: u32 = 1;
 
@@ -28,8 +28,8 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn peer_id(&self) -> PublicKey {
-        self.connection.remote_id()
+    pub fn peer_id(&self) -> PeerKey {
+        PeerKey::from_iroh(self.connection.remote_id())
     }
 
     /// How long ago a hit session was established; `None` for every other session.
