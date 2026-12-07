@@ -401,12 +401,15 @@ not the full Iroh adapter or the common SDK identity bridge.
 
 ## Common SDK identity construction — accepted prerequisite
 
-`shaar::network::bind_signaling` constructs the existing caller-driven carrier from
+`shaar::network::bind_signaling` is a crate-private internal building block, not a
+public consumer constructor: it constructs the existing caller-driven carrier from
 an SDK Identity, one TCP bind address and at most 16 public peer keys before
 deduplication. It returns the owner, submission handle and bounded incoming receiver;
 the caller must drive and await the owner for joined cleanup. This constructor does
 not install an Iroh custom transport or make SDK Endpoint::close own a separate
-carrier. Native QUIC construction and its NativeOnly filter remain unchanged.
+carrier. Sha'ar's composed roles use this building block internally; those composed
+roles are the public construction path for consumers. Native QUIC construction and
+its NativeOnly filter remain unchanged.
 
 The crate-private Identity conversion uses libp2p-identity 0.3.0's reviewed
 ed25519_from_bytes API with a Zeroizing staging buffer. There is no new public
@@ -508,8 +511,11 @@ No opaque custom sender can enforce that policy by inspecting encrypted bytes.
 
 ## Joined SDK owner and source identity — authored, pending CI
 
-`shaar::network::SignaledEndpoint` composes the native SDK endpoint with one retained
-signaling coordinator. Its constructor accepts at most 16 input public peer keys
+`shaar::network::SignaledEndpoint` is a crate-private internal building block, not
+an external consumer constructor: it composes the native SDK endpoint with one
+retained signaling coordinator. Sha'ar's composed roles use this building block
+internally; those composed roles are the public construction path for consumers. Its
+constructor accepts at most 16 input public peer keys
 before deduplication, validates native addressing before startup, waits for signaling
 readiness and awaits signaling cleanup on a failed native bind. The original native
 Endpoint API remains available and unchanged. The new owner's close returns a typed

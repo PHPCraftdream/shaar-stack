@@ -39,7 +39,7 @@ async fn pair(client_seed: u8, server_seed: u8, sessions: usize) -> Fixture {
     let (client, client_pump) = YggEndpoint::bind(
         &client_identity,
         &client_bridge,
-        Allowlist::new(&[server_identity.transport_key().public()]).unwrap(),
+        Allowlist::new(&[PeerKey::from_iroh(server_identity.transport_key().public())]).unwrap(),
         Limits::new(sessions).unwrap(),
     )
     .await
@@ -47,7 +47,7 @@ async fn pair(client_seed: u8, server_seed: u8, sessions: usize) -> Fixture {
     let (server, server_pump) = YggEndpoint::bind(
         &server_identity,
         &server_bridge,
-        Allowlist::new(&[client_key]).unwrap(),
+        Allowlist::new(&[PeerKey::from_iroh(client_key)]).unwrap(),
         Limits::new(sessions).unwrap(),
     )
     .await
@@ -149,8 +149,8 @@ async fn dropped_in_progress_accept_keeps_handshake_for_next_accept() {
         };
         let accepted = accepted.expect("parked handshake completes on the next accept");
         let connected = connected.expect("client connect completes against the parked accept");
-        assert_eq!(accepted.peer_id(), fix.client.id());
-        assert_eq!(connected.peer_id(), fix.server.id());
+        assert_eq!(accepted.peer_id(), PeerKey::from_iroh(fix.client.id()));
+        assert_eq!(connected.peer_id(), PeerKey::from_iroh(fix.server.id()));
         assert_eq!(
             slots.available_permits(),
             1,
@@ -238,7 +238,7 @@ async fn pending_admitted_and_failed_attempts_have_exact_slot_accounting() {
             2,
             "a failed attempt holds no slot"
         );
-        fix.server.allowlist = Allowlist::new(&[fix.client_key]).unwrap();
+        fix.server.allowlist = Allowlist::new(&[PeerKey::from_iroh(fix.client_key)]).unwrap();
 
         // Pending: observable before completion; the pool stays untouched.
         let mut connect = Box::pin(fix.client.connect(server_id));

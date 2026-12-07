@@ -15,6 +15,7 @@ use super::{
 };
 
 const SEED: u8 = 0xD1;
+use crate::identity::PeerKey;
 /// Post-transfer fatal test: composition identity 0xE4, transit 0xE5,
 /// distinct app-peer fixture key 0xE6 (all globally unique in the crate).
 const PAYLOAD_SEED: u8 = 0xE4;
@@ -128,9 +129,9 @@ async fn payload_stage_fault_after_ygg_acquisition_rolls_back_the_bridge_owned_t
     let identity = identity(PAYLOAD_SEED);
     // ONE distinct app peer keeps the payload stage on the REAL path.
     let app_peer = [super::identity(PAYLOAD_PEER_SEED).public_key_bytes()];
-    let app_peers: Vec<iroh_base::PublicKey> = app_peer
+    let app_peers: Vec<PeerKey> = app_peer
         .iter()
-        .map(|key| iroh_base::PublicKey::from_bytes(key).expect("fixture key"))
+        .map(|key| PeerKey::from_bytes(*key).expect("fixture key"))
         .collect();
     let mut start = start_with_payload_fault(&identity, &config, &app_peers);
 

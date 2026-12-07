@@ -9,7 +9,7 @@ use tokio::sync::oneshot;
 use tokio::time::Instant;
 
 use crate::config::{ClientConfig, ServerConfig};
-use crate::identity::Identity;
+use crate::identity::{Identity, PeerKey};
 use crate::native_discovery::runtime::owner::LoopbackPeer;
 use crate::network::{Allowlist, Limits, RelayFixture};
 use crate::path::PathKind;
@@ -96,7 +96,7 @@ async fn known_and_cold_startup_measure_first_target_bytes_without_ready_route_b
         let mut server = pin_role(serve_server_with_events(
             server_config,
             service,
-            Allowlist::new(&[client_key]).expect("campaign allowlist"),
+            Allowlist::new(&[PeerKey::from_iroh(client_key)]).expect("campaign allowlist"),
             Limits::new(4).expect("campaign limits"),
             RoleOptions::default(),
             async move { let _ = server_stop_rx.await; },

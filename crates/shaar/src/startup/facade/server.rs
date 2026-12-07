@@ -416,7 +416,7 @@ async fn composed(
 }
 
 fn stream_handler(handler: Arc<dyn Handler>) -> StreamHandler {
-    Arc::new(move |peer, stream| handler.handle(PeerKey::from_iroh(peer), stream))
+    Arc::new(move |peer, stream| handler.handle(peer, stream))
 }
 
 /// The direct shape: one native socket, no DHT, no fallback.
@@ -508,10 +508,7 @@ fn spawn_session(
             Service::Target(target) => session.serve(target, stop).await,
             Service::Handler(handler) => {
                 session
-                    .serve_streams(
-                        move |peer, stream| handler.handle(PeerKey::from_iroh(peer), stream),
-                        stop,
-                    )
+                    .serve_streams(move |peer, stream| handler.handle(peer, stream), stop)
                     .await
             }
         }

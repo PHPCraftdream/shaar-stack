@@ -15,6 +15,7 @@ use iroh_base::EndpointId;
 use n0_future::StreamExt as _;
 use n0_mainline::MutableItem;
 
+use crate::identity::PeerKey;
 use crate::native_discovery::runtime::owner::LoopbackPeer;
 use crate::native_discovery::runtime::publisher::PublicationStatus;
 use crate::startup::SharedResourcesStart;
@@ -35,7 +36,7 @@ pub(super) async fn new_composition(
     peer: &LoopbackPeer,
     identity_seed: u8,
     transit_seed: u8,
-    app_peers: &[iroh_base::PublicKey],
+    app_peers: &[PeerKey],
 ) -> (
     SharedResourcesStart,
     crate::identity::Identity,
@@ -59,7 +60,7 @@ async fn new_composition_on_transit(
     peer: &LoopbackPeer,
     identity_seed: u8,
     transit_uri: &str,
-    app_peers: &[iroh_base::PublicKey],
+    app_peers: &[PeerKey],
 ) -> (SharedResourcesStart, crate::identity::Identity) {
     let bootstrap = match peer.address {
         SocketAddr::V4(address) => address,
@@ -400,10 +401,8 @@ async fn independent_compositions_resolve_the_actual_service_watcher_record() {
     // counterparties, not an empty allowlist.
     let service_key = endpoint_id(&identity(SCENARIO_THREE_SERVICE));
     let client_key = endpoint_id(&identity(SCENARIO_THREE_CLIENT));
-    let service_public =
-        iroh_base::PublicKey::from_bytes(service_key.as_bytes()).expect("fixture service key");
-    let client_public =
-        iroh_base::PublicKey::from_bytes(client_key.as_bytes()).expect("fixture client key");
+    let service_public = PeerKey::from_bytes(*service_key.as_bytes()).expect("fixture service key");
+    let client_public = PeerKey::from_bytes(*client_key.as_bytes()).expect("fixture client key");
     // ONE real transit core serves BOTH authorized compositions (the
     // ygg_tests shared-listener pattern): each composition dials the same
     // listener, so the control probe below has a configured real path.

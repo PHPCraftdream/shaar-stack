@@ -331,8 +331,7 @@ async fn dial(
 ) -> Result<Session, NetworkError> {
     let mut retry = 0u32;
     loop {
-        match tokio::time::timeout(CONNECT_TIMEOUT, endpoint.connect(key.to_iroh(), address)).await
-        {
+        match tokio::time::timeout(CONNECT_TIMEOUT, endpoint.connect(key, address)).await {
             Ok(Ok(session)) => return Ok(session),
             Ok(Err(error @ (NetworkError::AccessDenied | NetworkError::PeerMismatch))) => {
                 return Err(error);

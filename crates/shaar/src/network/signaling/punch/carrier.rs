@@ -230,7 +230,10 @@ mod tests {
 
     use super::*;
     use crate::network::signaling::punch::{Kind, decode};
-    use crate::{identity::Identity, network::Limits};
+    use crate::{
+        identity::{Identity, PeerKey},
+        network::Limits,
+    };
 
     fn loopback() -> SocketAddr {
         "127.0.0.1:0".parse().unwrap()
@@ -308,8 +311,8 @@ mod tests {
             let (session, accepted) = tokio::join!(dial, server.accept());
             let session = session.expect("the exchange over the carrier yields a session");
             let accepted = accepted.expect("the server accepts the probe");
-            assert_eq!(session.peer_id(), server.id());
-            assert_eq!(accepted.peer_id(), client.id());
+            assert_eq!(session.peer_id(), PeerKey::from_iroh(server.id()));
+            assert_eq!(accepted.peer_id(), PeerKey::from_iroh(client.id()));
             drop((session, accepted));
             client.close().await.unwrap();
             server.close().await.unwrap();

@@ -1,6 +1,6 @@
 use std::net::{IpAddr, SocketAddr};
 
-use iroh_base::PublicKey;
+use crate::identity::PeerKey;
 
 use super::NetworkError;
 
@@ -8,11 +8,11 @@ use super::NetworkError;
 /// Construction costs O(n log n); each authenticated lookup costs O(log n).
 #[derive(Debug, Default)]
 pub struct Allowlist {
-    keys: Box<[PublicKey]>,
+    keys: Box<[PeerKey]>,
 }
 
 impl Allowlist {
-    pub fn new(keys: &[PublicKey]) -> Result<Self, NetworkError> {
+    pub fn new(keys: &[PeerKey]) -> Result<Self, NetworkError> {
         if keys.len() > 256 {
             return Err(NetworkError::AllowlistTooLarge);
         }
@@ -24,13 +24,13 @@ impl Allowlist {
         })
     }
 
-    pub(crate) fn contains(&self, key: &PublicKey) -> bool {
+    pub(crate) fn contains(&self, key: &PeerKey) -> bool {
         self.keys.binary_search(key).is_ok()
     }
 
     /// Crate-visible key iteration for the composed role loops; the
     /// allowlist already ran inside `accept`, so this stays read-only.
-    pub(crate) fn keys(&self) -> impl Iterator<Item = PublicKey> + '_ {
+    pub(crate) fn keys(&self) -> impl Iterator<Item = PeerKey> + '_ {
         self.keys.iter().copied()
     }
 }

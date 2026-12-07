@@ -25,8 +25,9 @@ mod tests;
 
 use std::fmt;
 
+pub use crate::identity::{KeyError, PeerKey};
 pub use client::{Client, ClientBuilder, RunningClient};
-pub use peers::{AllowAction, AllowList, AllowListError, KeyError, PeerKey, allowlist_command};
+pub use peers::{AllowAction, AllowList, AllowListError, allowlist_command};
 pub use server::{Handler, RunningServer, Server, ServerBuilder, Service};
 pub use text::{Network, NetworkSpec};
 

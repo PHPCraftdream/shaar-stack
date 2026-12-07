@@ -6,6 +6,7 @@
 
 use std::net::SocketAddr;
 
+use iroh_base::PublicKey;
 use tokio::net::UdpSocket;
 
 use super::handover::{Direction, Handover, HitSink};
@@ -118,8 +119,8 @@ async fn open_pair() -> Opened {
 async fn two_hits_become_sessions_that_carry_a_stream_while_the_trial_datagrams_keep_coming() {
     tokio::time::timeout(Duration::from_secs(60), async {
         let opened = open_pair().await;
-        assert_eq!(opened.client.peer_id(), key(0xD2));
-        assert_eq!(opened.server.peer_id(), key(0xD1));
+        assert_eq!(opened.client.peer_id(), PeerKey::from_iroh(key(0xD2)));
+        assert_eq!(opened.server.peer_id(), PeerKey::from_iroh(key(0xD1)));
         // A session of a handover knows when it was established, and the age grows.
         let first = opened
             .client
@@ -249,7 +250,7 @@ async fn a_delivered_hit_reaches_the_receiver_and_a_failed_one_delivers_nothing(
         let received = receiver
             .try_recv()
             .expect("the session reached the receiver");
-        assert_eq!(received.peer_id(), key(0xD1));
+        assert_eq!(received.peer_id(), PeerKey::from_iroh(key(0xD1)));
         echo(&dialed, &received).await;
         // A peer that never speaks: nothing is delivered and the receiver stays empty. The wait is
         // the window of the handover, so only the shape of the result is checked here.

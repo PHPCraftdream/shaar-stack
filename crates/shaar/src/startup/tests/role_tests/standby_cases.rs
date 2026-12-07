@@ -14,7 +14,7 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 
 use crate::config::{ClientConfig, ServerConfig};
-use crate::identity::Identity;
+use crate::identity::{Identity, PeerKey};
 use crate::native_discovery::runtime::owner::LoopbackPeer;
 use crate::network::{Allowlist, Limits, RelayFixture};
 use crate::path::{NativeObservation, PathKind, PolicyConfig};
@@ -155,7 +155,7 @@ async fn mainline_outage_leaves_the_alternate_transport_owned_and_standby_carrie
         let mut server: RoleFuture = pin_role(serve_server_with_events(
             server_config,
             server_identity,
-            Allowlist::new(&[client_key]).expect("fixture allowlist"),
+            Allowlist::new(&[PeerKey::from_iroh(client_key)]).expect("fixture allowlist"),
             Limits::new(4).expect("fixture limits"),
             tuned_policy(),
             async move {
@@ -355,7 +355,7 @@ async fn idle_policy_progress_restores_native_without_disturbing_active_streams(
         let mut server: RoleFuture = pin_role(serve_server_with_events(
             server_config,
             server_identity,
-            Allowlist::new(&[client_key]).expect("fixture allowlist"),
+            Allowlist::new(&[PeerKey::from_iroh(client_key)]).expect("fixture allowlist"),
             Limits::new(4).expect("fixture limits"),
             tuned_policy(),
             async move { let _ = server_stop_rx.await; },

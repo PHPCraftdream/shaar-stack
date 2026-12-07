@@ -22,6 +22,7 @@ use super::{
     NativeServer, Target, YggServer, forward_exact, native_released, tcp_pair, ygg_pair,
     ygg_released,
 };
+use crate::identity::PeerKey;
 use crate::network::{Allowlist, Endpoint, ForwardError, Limits, NetworkError, Session};
 
 const SESSIONS: usize = 4;
@@ -87,9 +88,12 @@ async fn native_half() {
         .await
         .expect("forbidden client binds");
     let forbidden_addr = forbidden.local_addr();
-    let connected = timeout(SETTLE, forbidden.connect(key(0xC5), server_addr))
-        .await
-        .expect("forbidden connect settles");
+    let connected = timeout(
+        SETTLE,
+        forbidden.connect(PeerKey::from_iroh(key(0xC5)), server_addr),
+    )
+    .await
+    .expect("forbidden connect settles");
     assert_denied(connected).await;
     assert_eq!(target.accepts.load(Ordering::SeqCst), 0);
     forbidden.close().await;
@@ -98,16 +102,19 @@ async fn native_half() {
     let allowed = Endpoint::bind(
         &allowed_id,
         loopback(),
-        Allowlist::new(&[key(0xC5)]).expect("allowlist"),
+        Allowlist::new(&[PeerKey::from_iroh(key(0xC5))]).expect("allowlist"),
         limits(),
     )
     .await
     .expect("allowed client binds");
     let allowed_addr = allowed.local_addr();
-    let session = timeout(SETTLE, allowed.connect(key(0xC5), server_addr))
-        .await
-        .expect("allowed connect settles")
-        .expect("allowed client connects");
+    let session = timeout(
+        SETTLE,
+        allowed.connect(PeerKey::from_iroh(key(0xC5)), server_addr),
+    )
+    .await
+    .expect("allowed connect settles")
+    .expect("allowed client connects");
     forward_exact(&session, b"native allowed control").await;
     assert_eq!(target.accepts.load(Ordering::SeqCst), 1);
     session.close();
@@ -128,7 +135,7 @@ async fn ygg_forbidden_half() {
     let (mut server_endpoint, server_pump) = YggEndpoint::bind(
         &server_id,
         &server_bridge,
-        Allowlist::new(&[key(0xC7)]).expect("allowlist"),
+        Allowlist::new(&[PeerKey::from_iroh(key(0xC7))]).expect("allowlist"),
         limits(),
     )
     .await
@@ -140,7 +147,7 @@ async fn ygg_forbidden_half() {
     let (mut client, mut client_pump) = YggEndpoint::bind(
         &client_id,
         &client_bridge,
-        Allowlist::new(&[key(0xC5)]).expect("allowlist"),
+        Allowlist::new(&[PeerKey::from_iroh(key(0xC5))]).expect("allowlist"),
         limits(),
     )
     .await
@@ -180,7 +187,7 @@ async fn ygg_allowed_half() {
     let (server_endpoint, server_pump) = YggEndpoint::bind(
         &server_id,
         &server_bridge,
-        Allowlist::new(&[key(0xC6)]).expect("allowlist"),
+        Allowlist::new(&[PeerKey::from_iroh(key(0xC6))]).expect("allowlist"),
         limits(),
     )
     .await
@@ -189,7 +196,7 @@ async fn ygg_allowed_half() {
     let (mut client, mut client_pump) = YggEndpoint::bind(
         &client_id,
         &client_bridge,
-        Allowlist::new(&[key(0xC5)]).expect("allowlist"),
+        Allowlist::new(&[PeerKey::from_iroh(key(0xC5))]).expect("allowlist"),
         limits(),
     )
     .await

@@ -12,6 +12,7 @@ mod relay_tests;
 mod status_tests;
 mod ygg_tests;
 
+use crate::identity::PeerKey;
 use std::net::{SocketAddr, SocketAddrV4, TcpListener, UdpSocket};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
@@ -175,7 +176,7 @@ pub(super) fn parse_server_config(text: &str) -> ServerConfig {
 pub(super) fn start_composition(
     identity: &Identity,
     config: &ServerConfig,
-    app_peers: &[iroh_base::PublicKey],
+    app_peers: &[PeerKey],
 ) -> SharedResourcesStart {
     SharedResourcesStart::start(
         identity,
@@ -189,7 +190,7 @@ pub(super) fn start_composition(
 pub(super) fn start_with_payload_fault(
     identity: &Identity,
     config: &ServerConfig,
-    app_peers: &[iroh_base::PublicKey],
+    app_peers: &[PeerKey],
 ) -> SharedResourcesStart {
     SharedResourcesStart::start_with_payload_fault_for_tests(
         identity,
@@ -202,7 +203,7 @@ pub(super) fn start_with_payload_fault(
 pub(super) fn plan_for<'a>(
     config: &'a ServerConfig,
     identity: &Identity,
-    app_peers: &'a [iroh_base::PublicKey],
+    app_peers: &'a [PeerKey],
 ) -> crate::startup::preflight::ComposedStartupPlan<'a> {
     preflight_server(config, identity, app_peers).expect("fixture plan passes preflight")
 }

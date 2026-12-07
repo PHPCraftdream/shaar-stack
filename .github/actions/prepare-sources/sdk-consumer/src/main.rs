@@ -18,7 +18,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .allow(AllowList::new([client_key])?)
         .bind("127.0.0.1:0".parse()?)
         .network(Network::Direct)
-        .handler(|_peer: PeerKey, mut stream: ServiceStream| async move {
+        .handler(move |peer: PeerKey, mut stream: ServiceStream| async move {
+            if peer != client_key {
+                eprintln!(
+                    "SDK_CONSUMER_PEER_MISMATCH: handler saw unexpected peer; refusing echo"
+                );
+                let _ = stream.shutdown().await;
+                return;
+            }
             let mut request = Vec::new();
             if stream.read_to_end(&mut request).await.is_ok()
                 && stream.write_all(&request).await.is_ok()

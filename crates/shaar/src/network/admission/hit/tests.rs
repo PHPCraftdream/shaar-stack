@@ -14,8 +14,8 @@ fn identity(seed: u8) -> Identity {
     Identity::from_seed([seed; 32])
 }
 
-fn key(seed: u8) -> PublicKey {
-    identity(seed).transport_key().public()
+fn key(seed: u8) -> PeerKey {
+    PeerKey::from_iroh(identity(seed).transport_key().public())
 }
 
 fn never(_: &[u8]) -> bool {
@@ -26,7 +26,7 @@ fn pool(sessions: usize) -> Arc<Semaphore> {
     Arc::new(Semaphore::new(sessions))
 }
 
-async fn bind(seed: u8, allowed: &[PublicKey], slots: Arc<Semaphore>) -> HitEndpoint {
+async fn bind(seed: u8, allowed: &[PeerKey], slots: Arc<Semaphore>) -> HitEndpoint {
     HitEndpoint::bind(
         &identity(seed),
         Allowlist::new(allowed).unwrap(),

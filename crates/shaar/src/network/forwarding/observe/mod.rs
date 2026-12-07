@@ -23,9 +23,10 @@ pub use nat_filter::{
 };
 pub use nat_ports::{ANSWER_WAIT, DEFAULT_SOCKETS, MAX_SOCKETS, nat_ports};
 pub use trace::{
-    PortMapping, client_direct, client_lookup, client_native_lost, close_cause, forward_lost_line,
-    native_resume_line, serve_ended_line, server_publication, server_publication_queued,
+    PortMapping, client_direct, client_lookup, forward_lost_line, native_resume_line,
+    server_publication, server_publication_queued,
 };
+pub(crate) use trace::{client_native_lost, close_cause, serve_ended_line};
 
 /// Which product emits an operator line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

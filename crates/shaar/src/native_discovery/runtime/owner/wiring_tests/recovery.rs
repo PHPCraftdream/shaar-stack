@@ -7,7 +7,7 @@ use super::super::tests::fixture::LoopbackPeer;
 use super::composition::{DiscoveredDial, tcp_pair};
 use super::connect::{server, signed_record_at};
 use super::{RECORD_WALL_US, bind_controlled, free_port, options, peer_v4};
-use crate::identity::Identity;
+use crate::identity::{Identity, PeerKey};
 use crate::network::{ForwardStats, Session};
 use crate::path::{DialError, Dialer, PathKind, PathOwner, PolicyConfig};
 use std::time::Duration;
@@ -178,7 +178,7 @@ async fn actual_peer_closure_recovers_a_new_stream_at_the_same_key_and_address()
         let mut accepted = accepted.expect("new session accepted");
         let session = owner.payload().expect("new native payload");
         assert_eq!(owner.active(), Some(PathKind::Native));
-        assert_eq!(session.peer_id(), key);
+        assert_eq!(session.peer_id(), PeerKey::from_iroh(key));
         assert_eq!(accepted.peer_id(), client_id);
         assert_eq!(server.local_addr(), server_address);
         exchange(session, &mut accepted, b"after recovery: new stream").await;

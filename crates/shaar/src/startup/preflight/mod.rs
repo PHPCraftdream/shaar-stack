@@ -14,7 +14,7 @@ use iroh_base::PublicKey;
 use libp2p_identity::PeerId;
 
 use crate::config::{ClientConfig, Fallback, NetworkSettings, PublishAddress, ServerConfig};
-use crate::identity::{AddressKey, Identity};
+use crate::identity::{AddressKey, Identity, PeerKey};
 
 use super::StartupError;
 
@@ -27,7 +27,7 @@ pub const MAX_STARTUP_APP_PEERS: usize = 16;
 #[derive(Debug)]
 pub(crate) struct ComposedStartupPlan<'a> {
     network: &'a NetworkSettings,
-    app_peers: &'a [PublicKey],
+    app_peers: &'a [PeerKey],
     /// Configured fallback transport selection, captured verbatim from the
     /// role config; decides whether the Yggdrasil payload endpoint is built
     /// (`Standby`) or the bridge stays control-only (`Signal`).
@@ -47,7 +47,7 @@ impl<'a> ComposedStartupPlan<'a> {
     }
 
     /// Raw application peers in input order; duplicates included.
-    pub(crate) fn app_peers(&self) -> &[PublicKey] {
+    pub(crate) fn app_peers(&self) -> &[PeerKey] {
         self.app_peers
     }
 
@@ -82,7 +82,7 @@ impl<'a> ComposedStartupPlan<'a> {
 pub(crate) fn preflight_server<'a>(
     config: &'a ServerConfig,
     identity: &Identity,
-    app_peers: &'a [PublicKey],
+    app_peers: &'a [PeerKey],
 ) -> Result<ComposedStartupPlan<'a>, StartupError> {
     preflight_shared(
         config.network(),
@@ -100,7 +100,7 @@ pub(crate) fn preflight_server<'a>(
 pub(crate) fn preflight_client<'a>(
     config: &'a ClientConfig,
     identity: &Identity,
-    app_peers: &'a [PublicKey],
+    app_peers: &'a [PeerKey],
 ) -> Result<ComposedStartupPlan<'a>, StartupError> {
     // The configured key already passed Ed25519 point decompression at config
     // parse (client.rs FromStr path), so this rebuild cannot fail.
@@ -124,7 +124,7 @@ fn preflight_shared<'a>(
     publish: PublishAddress,
     address_key_file: Option<&'a Path>,
     identity: &Identity,
-    app_peers: &'a [PublicKey],
+    app_peers: &'a [PeerKey],
 ) -> Result<ComposedStartupPlan<'a>, StartupError> {
     let network = network.ok_or(StartupError::NetworkRequired)?;
     // Raw-entry bound before any identity work; duplicates are counted so
@@ -140,7 +140,7 @@ fn preflight_shared<'a>(
         .expect("local identity multihash is a valid PeerId");
     // Relay-optional startup (L0): the relay conflicts are checked only when
     // a relay is pinned; a relay-less composition pins no infrastructure.
-    let relay_peer_id = signaling.relay().map(|(peer_id, _)| *peer_id);
+    let relay_peer_id = signaling.relay_peer_id();
     if let Some(relay_peer_id) = relay_peer_id
         && relay_peer_id == local_peer_id
     {
@@ -161,7 +161,7 @@ fn preflight_shared<'a>(
     // and never pinned infrastructure; the configured service key IS a
     // legitimate application peer.
     for key in app_peers {
-        let peer = peer_id_of(key);
+        let peer = peer_id_of(&key.to_iroh());
         if peer == local_peer_id {
             return Err(StartupError::IdentityConflict {
                 role: "application",

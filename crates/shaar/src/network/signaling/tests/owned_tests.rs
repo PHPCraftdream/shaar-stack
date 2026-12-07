@@ -4,6 +4,7 @@ pub(super) mod relay_fixture;
 mod release;
 
 use super::*;
+use crate::identity::PeerKey;
 use crate::network::{ALPN, FailureKind, Session};
 use futures::StreamExt;
 use iroh::{
@@ -203,8 +204,8 @@ async fn native_app_and_both_joined_backends_close_with_sessions_and_factories_r
             }
         );
         let (control, control_accepted) = (control.unwrap(), control_accepted.unwrap());
-        assert_eq!(control.peer_id(), server.id());
-        assert_eq!(control_accepted.peer_id(), client.id());
+        assert_eq!(control.peer_id(), PeerKey::from_iroh(server.id()));
+        assert_eq!(control_accepted.peer_id(), PeerKey::from_iroh(client.id()));
         trace_paths("control client", &control);
         trace_paths("control server", &control_accepted);
         phase.set("native connection and accept");
@@ -358,7 +359,7 @@ async fn actual_custom_source_must_match_final_tls_key_even_when_both_keys_are_a
                 None
             } else {
                 let accepted = accepted.unwrap();
-                assert_eq!(accepted.peer_id(), public(&a));
+                assert_eq!(accepted.peer_id(), PeerKey::from_iroh(public(&a)));
                 assert_eq!(connected.as_ref().unwrap().remote_id(), public(&b));
                 Some(accepted)
             };
@@ -399,8 +400,8 @@ async fn sdk_negotiates_through_an_owned_relay_and_revokes_leases_on_joined_clos
             server.accept()
         );
         let (connected, accepted) = (connected.unwrap(), accepted.unwrap());
-        assert_eq!(connected.peer_id(), server.id());
-        assert_eq!(accepted.peer_id(), client.id());
+        assert_eq!(connected.peer_id(), PeerKey::from_iroh(server.id()));
+        assert_eq!(accepted.peer_id(), PeerKey::from_iroh(client.id()));
         let (a_closed, b_closed) = tokio::join!(client.close(), server.close());
         a_closed.unwrap();
         b_closed.unwrap();

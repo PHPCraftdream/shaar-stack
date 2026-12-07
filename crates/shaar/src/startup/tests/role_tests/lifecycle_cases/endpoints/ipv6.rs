@@ -8,6 +8,7 @@ use iroh_base::PublicKey;
 use tokio::sync::oneshot;
 
 use crate::{
+    identity::PeerKey,
     native_discovery::runtime::owner::LoopbackPeer,
     network::{Allowlist, Limits, RelayFixture},
     path::PathKind,
@@ -153,7 +154,7 @@ async fn serve_owned_server(
     let mut role = ServerRole::with_events_ipv6_only_for_tests(
         config,
         &identity,
-        Allowlist::new(&[client]).unwrap(),
+        Allowlist::new(&[PeerKey::from_iroh(client)]).unwrap(),
         Limits::new(2).unwrap(),
         tuned_policy(),
         events,

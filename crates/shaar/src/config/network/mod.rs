@@ -12,7 +12,6 @@ use std::fmt;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::str::FromStr;
 
-use libp2p_identity::PeerId;
 use serde::Deserialize;
 use url::Url;
 
@@ -22,6 +21,58 @@ use crate::native_discovery::runtime::publisher::relay::{MAX_RELAYS, RelayUrl};
 
 mod bootstrap;
 pub use bootstrap::BootstrapHost;
+
+/// The libp2p peer identity of the configured signaling relay, as the base58 text of
+/// the configuration. The backend identity type is reachable only inside the crate.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct RelayPeerId(libp2p_identity::PeerId);
+
+impl RelayPeerId {
+    pub(crate) fn as_peer_id(&self) -> libp2p_identity::PeerId {
+        self.0
+    }
+}
+
+impl fmt::Display for RelayPeerId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl fmt::Debug for RelayPeerId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "RelayPeerId({self})")
+    }
+}
+
+/// Why relay peer-id text could not be parsed; a fixed string that never
+/// carries or echoes the rejected input.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct RelayPeerIdError;
+
+impl fmt::Debug for RelayPeerIdError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("invalid relay peer id")
+    }
+}
+
+impl fmt::Display for RelayPeerIdError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("invalid relay peer id")
+    }
+}
+
+impl std::error::Error for RelayPeerIdError {}
+
+impl FromStr for RelayPeerId {
+    type Err = RelayPeerIdError;
+
+    fn from_str(text: &str) -> Result<Self, RelayPeerIdError> {
+        libp2p_identity::PeerId::from_str(text)
+            .map(RelayPeerId)
+            .map_err(|_| RelayPeerIdError)
+    }
+}
 
 /// Matches `native_discovery/runtime/owner/options.rs`: bootstrap
 /// accepts 1..=4 raw entries (counted before deduplication).
@@ -180,7 +231,7 @@ impl MainlineNetwork {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignalingNetwork {
     bind: SocketAddr,
-    relay: Option<(PeerId, SocketAddr)>,
+    relay: Option<(RelayPeerId, SocketAddr)>,
 }
 
 impl SignalingNetwork {
@@ -191,8 +242,14 @@ impl SignalingNetwork {
 
     /// The configured relay pair (public relay peer id, numeric relay
     /// address), when both `network.signaling.relay*` fields are present.
-    pub fn relay(&self) -> Option<&(PeerId, SocketAddr)> {
+    pub fn relay(&self) -> Option<&(RelayPeerId, SocketAddr)> {
         self.relay.as_ref()
+    }
+
+    /// The configured relay as the foreign peer identity, for crate-internal
+    /// dialing and identity comparisons; the public surface stays foreign-free.
+    pub(crate) fn relay_peer_id(&self) -> Option<libp2p_identity::PeerId> {
+        self.relay.as_ref().map(|(peer, _)| peer.as_peer_id())
     }
 }
 
@@ -362,7 +419,7 @@ fn parse_signaling(raw: SignalingFile) -> Result<SignalingNetwork, ConfigError> 
             ));
         }
         (Some(relay_text), Some(address_text)) => {
-            let relay_peer_id = PeerId::from_str(relay_text)
+            let relay_peer_id = RelayPeerId::from_str(relay_text)
                 .map_err(|_| ConfigError::validation(FIELD_RELAY, ValidationKind::InvalidKey))?;
             let relay_address = parse_socket_addr(FIELD_RELAY_ADDRESS, address_text)?;
             require_dial_destination(FIELD_RELAY_ADDRESS, relay_address)?;

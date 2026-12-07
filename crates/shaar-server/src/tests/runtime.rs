@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use iroh_base::PublicKey;
+use shaar::identity::PeerKey;
 use shaar::{
     config::{Fallback, ServerConfig, ServerOverrides},
     identity::Identity,
@@ -15,11 +15,11 @@ use tokio::{
 fn identity(seed: u8) -> Identity {
     Identity::from_seed([seed; 32])
 }
-fn key(seed: u8) -> PublicKey {
-    PublicKey::from_bytes(&identity(seed).public_key_bytes()).unwrap()
+fn key(seed: u8) -> PeerKey {
+    PeerKey::from_bytes(identity(seed).public_key_bytes()).unwrap()
 }
 
-async fn endpoint(seed: u8, allowed: &[PublicKey], capacity: usize) -> Endpoint {
+async fn endpoint(seed: u8, allowed: &[PeerKey], capacity: usize) -> Endpoint {
     Endpoint::bind(
         &identity(seed),
         "127.0.0.1:0".parse().unwrap(),

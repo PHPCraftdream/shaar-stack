@@ -17,7 +17,6 @@
 //! the retained composition, whose owner task closes them in order (watcher stop, withdraw,
 //! Mainline close, payload before bridge, native endpoint last).
 
-use iroh_base::PublicKey;
 use shaar_p2p::RelayAddr;
 use shaar_ygg::YggPump;
 use tokio::task::JoinSet;
@@ -26,7 +25,7 @@ use super::server_close::{
     RELAY_RESERVE_ATTEMPTS, ReserveOperation, ServerCloseContinuation, reserve_pause,
 };
 use crate::config::ServerConfig;
-use crate::identity::{AddressKey, Identity};
+use crate::identity::{AddressKey, Identity, PeerKey};
 use crate::network::{
     Allowlist, ForwardError, Limits, NetworkError, ServeReport, Session, SignaledEndpoint,
     YggEndpoint,
@@ -241,7 +240,7 @@ impl ServerRole {
                     if let Some(network) = resolve_network(self.config.network()).await? {
                         self.config.set_network(network);
                     }
-                    let keys: Vec<PublicKey> = self.allowlist.keys().collect();
+                    let keys: Vec<PeerKey> = self.allowlist.keys().collect();
                     let mut plan = preflight_server(&self.config, &self.identity, &keys)?;
                     plan.install_in_memory_address_key(self.address_key.as_ref());
                     // The server contract: ONE shared bounded admission pool.
@@ -274,7 +273,9 @@ impl ServerRole {
                         .network()
                         .and_then(|network| network.signaling())
                         .and_then(|signaling| signaling.relay())
-                        .and_then(|(peer_id, address)| RelayAddr::new(*peer_id, *address).ok());
+                        .and_then(|(peer_id, address)| {
+                            RelayAddr::new(peer_id.as_peer_id(), *address).ok()
+                        });
                     let payload = resources.take_ygg_payload();
                     // Live-role transfer: `None` fails truthfully.
                     let transferred = resources.take_native_live();

@@ -1,14 +1,16 @@
 mod endpoint;
 mod owner;
 pub mod ports;
-pub use endpoint::SignaledEndpoint;
+pub(crate) use endpoint::SignaledEndpoint;
 
 use std::{io, net::SocketAddr};
 
 use iroh_base::PublicKey;
 use libp2p_identity::{PeerId, PublicKey as SignalingKey, ed25519};
+#[cfg(test)]
+pub(crate) use shaar_p2p::DiscoveredRelay;
+pub(crate) use shaar_p2p::DiscoveryConfig;
 use shaar_p2p::{Carrier, CarrierHandle, Received};
-pub use shaar_p2p::{DiscoveredRelay, DiscoveryConfig};
 use tokio::sync::mpsc;
 
 use crate::identity::Identity;
@@ -19,7 +21,7 @@ use super::{FailureKind, NetworkError};
 /// Accepts at most 16 public-key entries, before deduplication, and requires a Tokio runtime.
 /// No root task is spawned. The caller must drive and await `Carrier::run` for joined cleanup.
 /// This does not install an Iroh custom transport or make Endpoint::close own this carrier.
-pub fn bind_signaling(
+pub(crate) fn bind_signaling(
     identity: &Identity,
     address: SocketAddr,
     peers: &[PublicKey],
@@ -30,7 +32,7 @@ pub fn bind_signaling(
 /// Constructs an owned carrier from validated in-memory discovery inputs and the same identity.
 /// Does not load configuration, query DNS, bootstrap or reserve a relay during construction.
 /// The caller must drive and join `Carrier::run` as for the unconfigured constructor.
-pub fn bind_signaling_with_discovery(
+pub(crate) fn bind_signaling_with_discovery(
     identity: &Identity,
     address: SocketAddr,
     peers: &[PublicKey],

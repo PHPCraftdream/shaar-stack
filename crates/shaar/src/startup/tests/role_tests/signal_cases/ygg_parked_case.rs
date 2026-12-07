@@ -6,7 +6,7 @@ use super::super::fixtures::{
     ROLE_BUDGET, bootstrap_v4, echo_target, identity, probe_claim_free, role_logs,
     server_role_config_without_relay, start_listener, tuned_policy,
 };
-use crate::identity::Identity;
+use crate::identity::{Identity, PeerKey};
 use crate::native_discovery::runtime::owner::LoopbackPeer;
 use crate::network::{Allowlist, Handover, HitDirection, Limits, YggEndpoint};
 use crate::path::PathKind;
@@ -74,7 +74,11 @@ async fn hit_session_is_admitted_while_ygg_handshake_parks_then_the_ygg_dial_ech
         // The server allowlist admits the Ygg client AND the hit dial peer,
         // so the injected, real authenticated hit session comes from an
         // allowlisted peer.
-        let allowlist = Allowlist::new(&[ygg_key, hit_key(HIT_DIAL)]).expect("fixture allowlist");
+        let allowlist = Allowlist::new(&[
+            PeerKey::from_iroh(ygg_key),
+            PeerKey::from_iroh(hit_key(HIT_DIAL)),
+        ])
+        .expect("fixture allowlist");
         let mut role = ServerRole::with_events(
             server_config,
             server_identity,
@@ -118,7 +122,8 @@ async fn hit_session_is_admitted_while_ygg_handshake_parks_then_the_ygg_dial_ech
         .await
         .expect("fixture Ygg client transport");
         let client_bridge = YggBridge::new(client_transport, [server_identity.public_key_bytes()]);
-        let allowlist = Allowlist::new(&[server_transport_key]).expect("fixture allowlist");
+        let allowlist =
+            Allowlist::new(&[PeerKey::from_iroh(server_transport_key)]).expect("fixture allowlist");
         let (mut client, mut client_pump) = YggEndpoint::bind(
             ygg_identity,
             &client_bridge,
@@ -201,7 +206,11 @@ async fn hit_session_is_admitted_while_ygg_handshake_parks_then_the_ygg_dial_ech
             })
             .await
             .expect("the real hit pair opens within the deadline");
-        assert_eq!(hit_session.peer_id(), hit_key(HIT_DIAL), "real hit peer");
+        assert_eq!(
+            hit_session.peer_id(),
+            PeerKey::from_iroh(hit_key(HIT_DIAL)),
+            "real hit peer"
+        );
         assert_eq!(*parked.borrow(), 1, "still parked while the hit opens");
         hits.send(hit_session)
             .await
@@ -254,7 +263,11 @@ async fn hit_session_is_admitted_while_ygg_handshake_parks_then_the_ygg_dial_ech
                 }
             };
             let connected = outcome.expect("the parked Ygg handshake completes on the same dial");
-            assert_eq!(connected.peer_id(), server_transport_key, "Ygg dial peer");
+            assert_eq!(
+                connected.peer_id(),
+                PeerKey::from_iroh(server_transport_key),
+                "Ygg dial peer"
+            );
             // The pinned connect holds a shared borrow of the client
             // endpoint; release it before the mutable client close below.
             drop(connect);

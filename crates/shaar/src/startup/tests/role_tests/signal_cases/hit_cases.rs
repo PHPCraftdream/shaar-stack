@@ -11,7 +11,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::{Semaphore, oneshot};
 
 use crate::config::ServerConfig;
-use crate::identity::Identity;
+use crate::identity::{Identity, PeerKey};
 use crate::network::{Allowlist, Handover, HitDirection, HitSink, Limits};
 use crate::path::{PathKind, PolicyConfig};
 use crate::startup::role::{RoleEvent, RoleEventLog, RoleOptions, ServerRole};
@@ -78,7 +78,7 @@ async fn server(
     let mut role = ServerRole::with_events(
         config,
         &server_identity,
-        Allowlist::new(&[key(&allowed_identity)]).unwrap(),
+        Allowlist::new(&[PeerKey::from_iroh(key(&allowed_identity))]).unwrap(),
         Limits::new(1).unwrap(),
         options(),
         log.clone(),

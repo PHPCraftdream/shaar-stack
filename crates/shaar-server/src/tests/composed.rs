@@ -1,10 +1,10 @@
-use iroh_base::PublicKey;
 use shaar::identity::Identity;
+use shaar::identity::PeerKey;
 
 use crate::test_support::check_composed_limit;
 
-fn key(seed: u8) -> PublicKey {
-    PublicKey::from_bytes(&Identity::from_seed([seed; 32]).public_key_bytes()).unwrap()
+fn key(seed: u8) -> PeerKey {
+    PeerKey::from_bytes(Identity::from_seed([seed; 32]).public_key_bytes()).unwrap()
 }
 
 #[test]

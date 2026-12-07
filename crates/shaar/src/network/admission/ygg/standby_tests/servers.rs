@@ -13,6 +13,7 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use super::super::YggEndpoint;
 use crate::identity::Identity;
+use crate::identity::PeerKey;
 use crate::network::{Allowlist, Endpoint, Limits, NetworkError, ServeReport, Session};
 
 /// What a server task saw by the time it stopped.
@@ -98,7 +99,13 @@ impl NativeServer {
         let mut endpoint = Endpoint::bind(
             identity,
             bind,
-            Allowlist::new(allowed).expect("allowlist"),
+            Allowlist::new(
+                &allowed
+                    .iter()
+                    .map(|key| PeerKey::from_iroh(*key))
+                    .collect::<Vec<_>>(),
+            )
+            .expect("allowlist"),
             Limits::new(4).expect("limits"),
         )
         .await

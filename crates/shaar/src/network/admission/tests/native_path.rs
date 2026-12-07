@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use super::*;
+use crate::identity::PeerKey;
 use crate::network::{
     FailureKind,
     signaling::{SignaledEndpoint, bind_signaling, peer_id},
@@ -61,7 +62,7 @@ impl Fixture {
         let client = Endpoint::bind_custom(
             &a,
             loopback(),
-            Allowlist::new(&[pb]).unwrap(),
+            Allowlist::new(&[PeerKey::from_iroh(pb)]).unwrap(),
             Limits::new(2).unwrap(),
             Some(factory.clone()),
         )
@@ -75,8 +76,10 @@ impl Fixture {
             .await
             .unwrap();
         let address = factory.peer_address(remote).unwrap();
-        let (control, accepted_control) =
-            tokio::join!(client.connect_custom(pb, address), server.accept());
+        let (control, accepted_control) = tokio::join!(
+            client.connect_custom(PeerKey::from_iroh(pb), address),
+            server.accept()
+        );
         let (control, accepted_control) = (control.unwrap(), accepted_control.unwrap());
         assert_eq!(client.slots.available_permits(), 1);
         Self {
@@ -204,7 +207,7 @@ impl Fixture {
         assert!(handle.local_addr().await.is_err());
         assert!(
             factory
-                .peer_address(peer_id(&control.peer_id()).unwrap())
+                .peer_address(peer_id(&control.peer_id().to_iroh()).unwrap())
                 .is_err()
         );
         phase.set("rebind joined native UDP sockets");
@@ -330,13 +333,13 @@ async fn early_handshake(cancel: bool) {
         let fixture = Fixture::start().await;
         // A different identity has no cached signaling route from the old control.
         let target = Identity::generate().transport_key().public();
-        assert_ne!(target, fixture.server.id());
+        assert_ne!(fixture.server.id(), target);
         let blackhole = UdpSocket::bind(loopback()).await.unwrap();
         let mut bytes = [0; 2048];
         let mut attempt = Box::pin(
             fixture
                 .client
-                .connect(target, blackhole.local_addr().unwrap()),
+                .connect(PeerKey::from_iroh(target), blackhole.local_addr().unwrap()),
         );
         tokio::select! {
             result = &mut attempt => panic!("handshake ended before observed Initial: {result:?}"),

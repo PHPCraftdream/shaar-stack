@@ -12,7 +12,7 @@ use tokio::{
 
 use super::*;
 use crate::{
-    identity::Identity,
+    identity::{Identity, PeerKey},
     network::{Allowlist, Endpoint, Limits},
 };
 
@@ -28,7 +28,7 @@ pub(super) async fn sessions() -> (Endpoint, Endpoint, Session, Session) {
     let mut server = Endpoint::bind(
         &identity(71),
         "127.0.0.1:0".parse().unwrap(),
-        Allowlist::new(&[key(72)]).unwrap(),
+        Allowlist::new(&[PeerKey::from_iroh(key(72))]).unwrap(),
         Limits::new(2).unwrap(),
     )
     .await
@@ -42,7 +42,10 @@ pub(super) async fn sessions() -> (Endpoint, Endpoint, Session, Session) {
     .await
     .unwrap();
     let address = server.local_addr();
-    let (accepted, connected) = tokio::join!(server.accept(), client.connect(key(71), address));
+    let (accepted, connected) = tokio::join!(
+        server.accept(),
+        client.connect(PeerKey::from_iroh(key(71)), address)
+    );
     (server, client, accepted.unwrap(), connected.unwrap())
 }
 

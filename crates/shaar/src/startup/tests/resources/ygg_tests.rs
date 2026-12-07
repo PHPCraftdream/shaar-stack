@@ -11,9 +11,9 @@
 use std::net::SocketAddrV4;
 use std::time::Duration;
 
-use iroh_base::PublicKey;
 use shaar_ygg::YggTransport;
 
+use crate::identity::PeerKey;
 use crate::startup::SharedResourcesStart;
 use crate::startup::YggPhase;
 use crate::startup::resources::SharedResources;
@@ -36,7 +36,7 @@ const SEED_BRIDGE_ONLY: u8 = 0xDD;
 async fn compose_start(
     seed: u8,
     transit_uri: &str,
-    app_peers: &[PublicKey],
+    app_peers: &[PeerKey],
     fallback: Option<&str>,
 ) -> (SharedResourcesStart, SharedResources) {
     // A freshly dropped loopback socket is the dead bootstrap endpoint:
@@ -64,8 +64,8 @@ async fn compose_start(
     (start, resources)
 }
 
-fn public_key(seed: u8) -> PublicKey {
-    PublicKey::from_bytes(&identity(seed).public_key_bytes()).expect("fixture key")
+fn public_key(seed: u8) -> PeerKey {
+    PeerKey::from_bytes(identity(seed).public_key_bytes()).expect("fixture key")
 }
 
 async fn shutdown_clean(start: &mut SharedResourcesStart, who: &str) {

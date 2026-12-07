@@ -9,7 +9,7 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use crate::config::{ClientConfig, ClientOverrides};
-use crate::identity::Identity;
+use crate::identity::{Identity, PeerKey};
 use crate::network::signaling::punch::PunchChannel;
 use crate::network::{Handover, HitDirection, HitSink, Limits, Session};
 use crate::path::Dialer;
@@ -77,8 +77,8 @@ async fn resources(
         &ClientOverrides::default(),
     )
     .unwrap();
-    let keys = [peer];
-    let plan = preflight_client(&config, &identity, &keys).unwrap();
+    let keys_peer = [PeerKey::from_iroh(peer)];
+    let plan = preflight_client(&config, &identity, &keys_peer).unwrap();
     let mut start =
         SharedResourcesStart::start_shared(&identity, &plan, Limits::new(2).unwrap(), false);
     let shared = tokio::time::timeout(Duration::from_secs(30), start.wait())
@@ -178,7 +178,7 @@ async fn open_hit_session_is_returned_by_native_dial_without_entering_search() {
         .dial(Instant::now() + Duration::from_secs(10))
         .await
         .unwrap();
-    assert_eq!(returned.peer_id(), peer);
+    assert_eq!(returned.peer_id(), PeerKey::from_iroh(peer));
     assert!(returned.is_open());
     returned
         .native_ready()

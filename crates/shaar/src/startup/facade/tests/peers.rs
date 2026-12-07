@@ -159,7 +159,7 @@ fn the_network_list_carries_every_distinct_key() {
     let list = AllowList::new([key(2), key(1), key(2)]).unwrap();
     assert_eq!(list.len(), 2);
     let network = list.to_network();
-    let again = AllowList::new(network.keys().map(PeerKey::from_iroh)).unwrap();
+    let again = AllowList::new(network.keys()).unwrap();
     assert_eq!(again, list);
 }
 

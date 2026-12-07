@@ -16,6 +16,7 @@ use tokio::{net::UdpSocket, sync::Semaphore};
 
 use super::{HitEndpoint, HitResume};
 use crate::identity::Identity;
+use crate::identity::PeerKey;
 use crate::network::signaling::spray;
 use crate::network::{Allowlist, Limits, NetworkError, Session};
 
@@ -104,7 +105,12 @@ impl Handover {
         window: Duration,
         stop: impl std::future::Future<Output = ()>,
     ) -> (Result<Session, NetworkError>, HitCounts) {
-        let allowlist = match Allowlist::new(&self.allowed) {
+        let allowed: Vec<PeerKey> = self
+            .allowed
+            .iter()
+            .map(|key| PeerKey::from_iroh(*key))
+            .collect();
+        let allowlist = match Allowlist::new(&allowed) {
             Ok(allowlist) => allowlist,
             Err(error) => return (Err(error), HitCounts::default()),
         };
@@ -125,7 +131,9 @@ impl Handover {
         }
         let wait = async {
             match direction {
-                Direction::Dial(key) => tokio::time::timeout(window, endpoint.connect(key)).await,
+                Direction::Dial(key) => {
+                    tokio::time::timeout(window, endpoint.connect(PeerKey::from_iroh(key))).await
+                }
                 Direction::Accept => {
                     endpoint.follow_first_source();
                     tokio::time::timeout(window, endpoint.accept()).await

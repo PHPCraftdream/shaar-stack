@@ -25,7 +25,7 @@ use tokio::{
 };
 
 use super::*;
-use crate::identity::Identity;
+use crate::identity::{Identity, PeerKey};
 use crate::network::{Handover, HitDirection as Direction, HitResume, HitSink};
 use crate::startup::resources::SharedResources;
 use crate::startup::role::{RoleEventLog, RoleTrace};
@@ -153,7 +153,7 @@ async fn mailboxed_session() -> (Session, tokio::sync::mpsc::Receiver<Session>) 
     let accepted = accepted.expect("the accept completes");
     assert_eq!(
         accepted.peer_id(),
-        key(CLIENT),
+        PeerKey::from_iroh(key(CLIENT)),
         "the accept side session's peer is the Client"
     );
     (accepted, receiver)
@@ -252,7 +252,10 @@ async fn a_dial_adopts_the_mailboxed_session_before_any_search_on_the_native_rou
     let (server_side_session, mailbox) = mailboxed_session().await;
     // The accepting side of the hit pair: its peer is the Client, and it stays alive so the hit
     // path stays up while the dial polls the mailbox.
-    assert_eq!(server_side_session.peer_id(), key(CLIENT));
+    assert_eq!(
+        server_side_session.peer_id(),
+        PeerKey::from_iroh(key(CLIENT))
+    );
     dialer.spray = dialer.spray.with_mailbox(mailbox);
     // The attempt has 300 ms of its budget left: a search would certainly end typed with no
     // answer (no candidates, the detached resources, no punch and no relay), so a returned
@@ -265,7 +268,7 @@ async fn a_dial_adopts_the_mailboxed_session_before_any_search_on_the_native_rou
     // The adopted session is the DIAL-side hit session the sink delivered, and its peer is the
     // Server the dialer addresses (the server-side session stays bound above so the hit path
     // stays alive while the dial polls the mailbox).
-    assert_eq!(link.peer_id(), key(SERVER));
+    assert_eq!(link.peer_id(), PeerKey::from_iroh(key(SERVER)));
     assert_eq!(
         trace_count(&log, "resolve-entry"),
         0,
@@ -316,8 +319,8 @@ async fn a_loss_of_the_path_keeps_the_resume_and_a_dial_over_it_reports_ok_once(
     );
     let link = dialed2.expect("the kept socket is the answer of the attempt");
     let server_session = accepted2.expect("the accept side took the resumed handshake");
-    assert_eq!(link.peer_id(), peer);
-    assert_eq!(server_session.peer_id(), key(CLIENT));
+    assert_eq!(link.peer_id(), PeerKey::from_iroh(peer));
+    assert_eq!(server_session.peer_id(), PeerKey::from_iroh(key(CLIENT)));
     // Same socket and same owner: the resumed session kept the mapping and the handover.
     let new_resume = link
         .hit_resume()

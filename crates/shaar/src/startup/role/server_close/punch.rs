@@ -14,7 +14,7 @@ use iroh_base::PublicKey;
 use tokio::sync::mpsc;
 
 use super::spray::{Ground, Real, Spray};
-use crate::identity::Identity;
+use crate::identity::{Identity, PeerKey};
 use crate::network::signaling::punch::{
     self, Kind, OfferBatch, PunchChannel, PunchLink, PunchMessage, SendError,
 };
@@ -76,7 +76,7 @@ pub(in crate::startup::role) fn spawn_responders(
     allowlist: &crate::network::Allowlist,
     limits: Limits,
 ) {
-    let keys: Vec<PublicKey> = allowlist.keys().collect();
+    let keys: Vec<PublicKey> = allowlist.keys().map(PeerKey::to_iroh).collect();
     let pool = std::sync::Arc::new(tokio::sync::Semaphore::new(limits.sessions));
     let (sink, hits) = HitSink::channel(Handover::new(identity, &keys, limits, pool));
     parts.hits = Some(hits);

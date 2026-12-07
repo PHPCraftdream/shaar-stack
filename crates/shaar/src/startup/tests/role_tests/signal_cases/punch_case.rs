@@ -25,6 +25,7 @@ use iroh_base::PublicKey;
 use tokio::sync::oneshot;
 
 use crate::config::{ClientConfig, ClientOverrides};
+use crate::identity::PeerKey;
 use crate::network::{Allowlist, Limits};
 use crate::path::PathKind;
 use crate::startup::role::server_close::set_punch_candidates_for_tests;
@@ -133,7 +134,7 @@ async fn punch_exchange_establishes_the_direct_path_and_ygg_payload_stays_zero()
         let mut server_role = ServerRole::with_events(
             server_config,
             &server_identity,
-            Allowlist::new(&[client_key]).expect("fixture allowlist"),
+            Allowlist::new(&[PeerKey::from_iroh(client_key)]).expect("fixture allowlist"),
             Limits::new(4).expect("fixture limits"),
             tuned_policy(),
             server_log.clone(),

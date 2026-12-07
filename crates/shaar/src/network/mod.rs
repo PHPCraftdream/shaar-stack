@@ -24,11 +24,8 @@ pub(crate) use admission::hit::handover::{
 pub use error::{FailureKind, NetworkError};
 pub use forwarding::{ForwardError, ForwardStats, ServeReport, ServiceStream, observe};
 pub use session::Session;
+pub(crate) use signaling::SignaledEndpoint;
 pub use signaling::ports;
-pub use signaling::{
-    DiscoveredRelay, DiscoveryConfig, SignaledEndpoint, bind_signaling,
-    bind_signaling_with_discovery,
-};
 
 /// Exact protocol identifier; no compatibility with historical draft protocols.
 pub const ALPN: &[u8] = b"shaar/tcp/1";

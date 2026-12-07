@@ -64,7 +64,7 @@ impl RoleOptions {
 /// the authenticated client key and one stream per request.
 pub type StreamHandler = std::sync::Arc<
     dyn Fn(
-            iroh_base::PublicKey,
+            crate::identity::PeerKey,
             crate::network::ServiceStream,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
         + Send

@@ -4,14 +4,13 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use iroh_base::PublicKey;
 use shaar_p2p::RelayAddr;
 use shaar_ygg::{YggBridge, YggError};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::config::{Fallback, PublishAddress};
-use crate::identity::Identity;
+use crate::identity::{Identity, PeerKey};
 use crate::native_discovery::runtime::owner::RuntimeOwner;
 use crate::native_discovery::runtime::publisher::relay::RelayUrl;
 use crate::network::{Allowlist, Limits, SignaledEndpoint, YggEndpoint};
@@ -43,7 +42,7 @@ struct StartupSettings {
     signaling_bind: Option<SocketAddr>,
     mainline: Option<MainlineStart>,
     ygg_peers: Option<Vec<String>>,
-    app_peers: Vec<PublicKey>,
+    app_peers: Vec<PeerKey>,
     mode: Fallback,
     publish: PublishAddress,
     address_key: super::native::AddressKeySource,
@@ -211,7 +210,7 @@ impl SharedResourcesStart {
         let configured_relay = signaling.and_then(|settings| {
             settings
                 .relay()
-                .and_then(|(peer_id, address)| RelayAddr::new(*peer_id, *address).ok())
+                .and_then(|(peer_id, address)| RelayAddr::new(peer_id.as_peer_id(), *address).ok())
         });
         let mainline = network.mainline().map(|settings| MainlineStart {
             bind: settings.bind(),
