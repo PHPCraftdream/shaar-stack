@@ -378,6 +378,57 @@ async fn a_panicking_handler_ends_its_stream_only() {
     server.shutdown().await.unwrap();
 }
 
+/// A `wait` future that was polled while the role ran and then dropped (the
+/// wait branch of `tokio::select!` is polled first, the ready branch wins)
+/// does not lose the outcome: after `request_stop`, a later `wait` returns it.
+#[tokio::test]
+async fn a_dropped_wait_future_can_be_resumed_after_request_stop() {
+    let (target, _) = echo_target().await;
+    let server = server_builder()
+        .forward_to(target)
+        .build()
+        .unwrap()
+        .start()
+        .await
+        .unwrap();
+    let client = client_of(2, &server).await.unwrap();
+    assert_eq!(exchange(&client, b"up").await, b"up");
+    // Poll a `wait` while the role runs, then drop it: the roles keep running.
+    let mut server = server;
+    let mut client = client;
+    let dropped_client = tokio::select! {
+        biased;
+        outcome = client.wait() => {
+            panic!("the running Client must not end yet: {outcome:?}");
+        }
+        () = std::future::ready(()) => true,
+    };
+    assert!(dropped_client, "the Client wait future is dropped");
+    let dropped_server = tokio::select! {
+        biased;
+        outcome = server.wait() => {
+            panic!("the running Server must not end yet: {outcome:?}");
+        }
+        () = std::future::ready(()) => true,
+    };
+    assert!(dropped_server, "the Server wait future is dropped");
+    // The dropped waits cancel nothing: both roles are still fully usable.
+    assert_eq!(exchange(&client, b"alive").await, b"alive");
+    // A cancelled wait resumes: request_stop twice, wait returns Ok each time.
+    client.request_stop();
+    client.request_stop();
+    assert!(
+        timeout(WAIT, client.wait()).await.expect("ends").is_ok(),
+        "the resumed Client wait reports the real outcome"
+    );
+    server.request_stop();
+    server.request_stop();
+    assert!(
+        timeout(WAIT, server.wait()).await.expect("ends").is_ok(),
+        "the resumed Server wait reports the real outcome"
+    );
+}
+
 #[tokio::test]
 async fn shutdown_ends_the_server_and_later_streams_fail() {
     let (target, _) = echo_target().await;

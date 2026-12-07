@@ -1,43 +1,16 @@
 # Public SDK API (`shaar` crate)
 
-The crate is `publish = false` and lives in this workspace. Add it as a path dependency of a crate in the same workspace (or with the same pinned lock). Items below are the `pub` surface of `crates/shaar/src/lib.rs`; signatures are taken from the source. The two binaries are the reference callers: `crates/shaar-server/src/main.rs`, `crates/shaar-client/src/main.rs`, and the public-API integration tests `crates/shaar/tests/sdk_network.rs`.
+The crate is `publish = false` and lives in this workspace. Add it as a path dependency of a crate in the same workspace; a detached consumer workspace additionally needs the product root's patch entries and the prepared source trees (see the recipe below). Items below are the `pub` surface of `crates/shaar/src/lib.rs`; signatures are taken from the source. The two binaries are the reference callers: `crates/shaar-server/src/main.rs`, `crates/shaar-client/src/main.rs`, and the public-API integration tests `crates/shaar/tests/sdk_network.rs`.
 
 ## Detached Direct consumer checkout
 
-This recipe assumes the product checkout is at `../shaar-stack`, with its prepared `target/` trees, and an independent consumer application is at `../shaar-sdk-consumer`. The consumer has its own workspace and lockfile; it is not a member of the product workspace. In `../shaar-sdk-consumer/Cargo.toml`:
+This recipe assumes the product checkout is at `../shaar-stack`, with its source trees prepared under `target/` (CI does it with the prepare-sources action; on a machine that holds the pinned archives, `.github/actions/prepare-sources/local_prepare.py` runs the same prepare-only recipes offline), and an independent consumer application is at `../shaar-sdk-consumer`. The consumer has its own workspace and lockfile; it is not a member of the product workspace. The consumer manifest is not hand-written: the product root `Cargo.toml` owns the `[patch.crates-io]` table that redirects crates-io dependencies to the prepared source trees under `target/`, and the consumer workspace must carry the same patch entries rebased to its own location, plus a `shaar` path dependency on the product's `crates/shaar` and the pinned `tokio` declaration. Generate it by running, from the product checkout root:
 
-```toml
-[workspace]
-resolver = "3"
-
-[package]
-name = "shaar-sdk-consumer"
-version = "0.1.0"
-edition = "2024"
-publish = false
-
-[dependencies]
-shaar = { path = "../shaar-stack/crates/shaar" }
-tokio = { version = "=1.54.1", features = ["io-util", "macros", "rt-multi-thread"] }
-
-[patch.crates-io]
-hickory-resolver = { path = "../shaar-stack/target/p2p/resolver/hickory-resolver-0.26.3" }
-libp2p-dns = { path = "../shaar-stack/target/p2p/dns/libp2p-dns-0.45.0" }
-libp2p-kad = { path = "../shaar-stack/target/p2p/kad/libp2p-kad-0.49.0" }
-simple-dns = { path = "../shaar-stack/target/p2p/simple-dns/simple-dns-0.12.0" }
-libp2p-relay = { path = "../shaar-stack/target/p2p/relay/libp2p-relay-0.22.0" }
-n0-mainline = { path = "../shaar-stack/target/native-graph/n0-mainline-0.7.0" }
-n0-future = { path = "../shaar-stack/target/native-graph/n0-future-0.3.2" }
-serde_bencode = { path = "../shaar-stack/target/native-graph/serde_bencode-0.2.4" }
-iroh-dns = { path = "../shaar-stack/target/native-graph/iroh-dns-1.3.0" }
-multibase = { path = "../shaar-stack/target/native-graph/multibase-0.9.3" }
-libp2p-swarm = { path = "../shaar-stack/target/p2p/swarm/libp2p-swarm-0.48.0" }
-noq-proto = { path = "../shaar-stack/target/backend/noq-proto/noq-proto-1.3.0" }
-iroh = { path = "../shaar-stack/target/backend/iroh/iroh-1.3.0" }
-noq = { path = "../shaar-stack/target/backend/noq/noq-1.3.0" }
+```sh
+python -I .github/actions/prepare-sources/sdk-consumer/render_consumer_manifest.py Cargo.toml ../shaar-sdk-consumer/Cargo.toml
 ```
 
-Use a binary root beginning with `#![forbid(unsafe_code)]`. To demonstrate the bounded public API path, copy `../shaar-stack/.github/actions/prepare-sources/sdk-consumer/src/main.rs` to `src/main.rs`. It starts an in-process handler Server and a Client explicitly configured for `Network::Direct`, exchanges and compares 300,000 exact binary bytes, reports a nonzero mismatch error, then shuts down Client before Server. With the product sources prepared, from the consumer application directory generate and verify its lock without hand-writing it:
+The helper reads the product root manifest and writes the consumer `Cargo.toml` with every `[patch.crates-io]` entry rebased to a forward-slash path. It fails with a nonzero status, and writes nothing, when the table is missing or empty, when an entry or another patch source carries more than a plain `path` (the helper cannot copy it faithfully), or when a patch target is absent: the message names the missing path and says that the product sources must be prepared first. It never falls back to the crates.io registry. CI runs this recipe on every change of the fixture, in a consumer directory whose name contains a space and which is not the checked-in fixture directory. Use a binary root beginning with `#![forbid(unsafe_code)]`. To demonstrate the bounded public API path, copy `../shaar-stack/.github/actions/prepare-sources/sdk-consumer/src/main.rs` to `src/main.rs`. It starts an in-process handler Server and a Client explicitly configured for `Network::Direct`, exchanges and compares 300,000 exact binary bytes, reports a nonzero mismatch error, then shuts down Client before Server. With the product sources prepared, from the consumer application directory generate and verify its lock without hand-writing it:
 
 ```sh
 cp ../shaar-stack/Cargo.lock Cargo.lock
@@ -79,10 +52,10 @@ let mut stream = client.connect().await?;      // AsyncRead + AsyncWrite
 | `Server::builder(identity)` | `allow`, `forward_to(loopback target)` or `handler(..)` (one is required), `network(Network)`, `fallback`, `publish_address`, `address_key_file`, `address_key` (in-memory; see below), `bind` (direct shape only), and `log_sink(impl LogSink)` to set/replace the synchronous instance sink. |
 | `Server::from_config_file(path)` / `Server::from_config(config, identity, allow)` | Loads or accepts a validated configuration; file form loads identity, clients and TCP target. `with_service(Service)` replaces the service; `with_log_sink(impl LogSink)` sets/replaces runtime telemetry. |
 | `Server::run(shutdown)` | Without a sink, serves on the caller's runtime. With `log_sink`/`with_log_sink`, serves on the dedicated thread used by `start`, selects caller shutdown against role completion, and joins shutdown on request; dropping the run future is not clean shutdown. |
-| `Server::start()` | Runs the Server on a thread of its own (a small runtime; the role future is driven there) and returns a `Send` `RunningServer` once it is up: `address()`, `local_addr()` (the native socket; a wildcard IP means all interfaces), `shutdown().await`, `wait().await`. |
+| `Server::start()` | Runs the Server on a thread of its own (a small runtime; the role future is driven there) and returns a `Send` `RunningServer` once it is up: `address()`, `local_addr()` (the native socket; a wildcard IP means all interfaces), `request_stop()`, `shutdown().await`, `wait().await`. `wait()` is cancel-safe to resume: dropping it keeps the outcome and the joined shutdown, and a later `wait()` returns the original outcome exactly once (`Closed` afterwards). `shutdown().await` consumes the handle, so a cancelled `shutdown` cannot resume; prefer `request_stop()` (synchronous, idempotent) followed by `wait()`. |
 | `Handler` | `Fn(PeerKey, ServiceStream) -> impl Future<Output = ()>`; called once per admitted stream with the authenticated client key; at most 16 per client session; a panic ends that stream only. |
 | `Client::builder(identity, server)` | `server_address` (required for `Network::Direct`), `network`, `fallback`, `listen`, `address_key_file`, `address_key` (in-memory; see below), and `log_sink(impl LogSink)`; `build()` validates like a config file. `Client::from_config_file(path)` / `from_config(config, identity)` and `with_log_sink(impl LogSink)` are also available. |
-| `Client::start()` / `RunningClient` | `connect().await -> ServiceStream`; `local_addr()` (the loopback listener, when there is one: always in the composed shape, in the direct shape only when `listen` was set); `shutdown`, `wait`. The direct shape opens a QUIC stream on the session; the composed shape connects to the role's loopback listener, which forwards over the active path. |
+| `Client::start()` / `RunningClient` | `connect().await -> ServiceStream`; `local_addr()` (the loopback listener, when there is one: always in the composed shape, in the direct shape only when `listen` was set); `request_stop`, `shutdown`, `wait`. `wait()` is cancel-safe to resume: the outcome is returned exactly once (`Closed` afterwards), after the role thread is joined. `shutdown().await` consumes the handle, so a cancelled `shutdown` cannot resume; prefer `request_stop()` followed by `wait()`. The direct shape opens a QUIC stream on the session; the composed shape connects to the role's loopback listener, which forwards over the active path. |
 | `Network` | `Direct` (one QUIC socket, no discovery), `Public` (the defaults `init` writes) or `Custom(NetworkSpec { bootstrap, ygg_peers, relay })`. |
 | `ServiceStream` | One bidirectional byte stream. `shutdown()` finishes the sending side and keeps written bytes deliverable; dropping a stream that was not shut down resets it. |
 | `SdkError` | Wraps the config, identity, allowlist, startup, network, stream and local I/O errors (`From` for each) plus `Setup(&str)` for builder misuse and `Closed`. Display names fields and stages only. |
@@ -93,7 +66,7 @@ Wire behaviour is unchanged (`shaar/tcp/1`); `Session::open_stream` and `Session
 
 ## Per-instance telemetry sink
 
-`LogSink` is a public `Send + Sync + 'static` callback trait (`fn line(&self, line: &str)`), blanket-implemented for compatible closures. Set or replace it using `ServerBuilder::log_sink`, `ClientBuilder::log_sink`, `Server::with_log_sink`, or `Client::with_log_sink`. For each line, callback is synchronous and once-only on the SDK thread producing it, preserving per-thread order; separate SDK threads may call concurrently. Callbacks should be quick, nonblocking, nonpanicking, and must not call back into the same instance. Runtime telemetry in scope is routed to the sink instead of stderr; without one, existing stderr output and ordering are retained. CLI/main-thread observations, NAT diagnostics and the lines printed by the two Ygg crates are excluded; DHT tracing remains global. Successful joined `shutdown()` or `wait()` releases the sink and no callback occurs afterwards. Dropping a running handle requests best-effort shutdown; callbacks can continue until its role thread ends. `Server::run` keeps caller-runtime semantics without a sink; with a sink it runs on the dedicated role thread, selects caller shutdown against role completion, and joins on shutdown request.
+`LogSink` is a public `Send + Sync + 'static` callback trait (`fn line(&self, line: &str)`), blanket-implemented for compatible closures. Set or replace it using `ServerBuilder::log_sink`, `ClientBuilder::log_sink`, `Server::with_log_sink`, or `Client::with_log_sink`. For each line, callback is synchronous and once-only on the SDK thread producing it, preserving per-thread order; separate SDK threads may call concurrently. Callbacks should be quick, nonblocking, nonpanicking, and must not call back into the same instance. Runtime telemetry in scope is routed to the sink instead of stderr; without one, existing stderr output and ordering are retained. CLI/main-thread observations, NAT diagnostics and the lines printed by the two Ygg crates are excluded; DHT tracing remains global. Successful joined `shutdown()` or `wait()` releases the sink and no callback occurs afterwards (`request_stop()` followed by a resumed `wait()` joins the same way). Dropping a running handle requests best-effort shutdown; callbacks can continue until its role thread ends. `Server::run` keeps caller-runtime semantics without a sink; with a sink it runs on the dedicated role thread, selects caller shutdown against role completion, and joins on shutdown request.
 
 ## Encrypted address publication with an in-memory key
 
