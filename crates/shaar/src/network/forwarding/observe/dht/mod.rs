@@ -1,7 +1,8 @@
-//! The DHT library's own query counters as operator lines (leaf FIX-3b), so a live run shows
-//! how far a lookup went and how many nodes took a store. Counts only: the library's targets,
-//! addresses and error details are never printed, whatever else its events carry; the one
-//! exception is the name of a payload-free error variant of a failed GET.
+//! DHT library events are rendered as counts-only operator lines; addresses and error details
+//! are never printed, apart from a failed GET's payload-free error variant name. The sole bounded
+//! exception is the test-run-only keyed-tag overlap diagnostic, which is off by default.
+
+mod overlap;
 
 use std::fmt::{Debug, Write as _};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,6 +11,9 @@ use std::time::Instant;
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
 use tracing::{Event, Level, Metadata, Subscriber};
+
+#[cfg(test)]
+mod overlap_tests;
 
 /// The pinned DHT library, by the target its events carry.
 const LIBRARY: &str = "n0_mainline";
@@ -186,6 +190,10 @@ impl<S: Fn(String) + Send + Sync + 'static> Subscriber for DhtTrace<S> {
     fn record_follows_from(&self, _: &Id, _: &Id) {}
 
     fn event(&self, event: &Event<'_>) {
+        if let Some(line) = overlap::line_of_event(event, super::elapsed_ms(self.start)) {
+            (self.sink)(line);
+            return;
+        }
         let Some((label, pick)) = pick_event(event) else {
             return;
         };
