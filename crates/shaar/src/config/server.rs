@@ -76,6 +76,19 @@ pub struct ServerConfig {
     network: Option<NetworkSettings>,
 }
 
+/// Validates a parsed target address with the one shared rule set (loopback
+/// only, non-zero port), for configuration files and replacement targets alike.
+fn validate_target(target: SocketAddr) -> Result<SocketAddr, ConfigError> {
+    require_loopback("target", target)?;
+    if target.port() == 0 {
+        return Err(ConfigError::validation(
+            "target",
+            ValidationKind::InvalidPort,
+        ));
+    }
+    Ok(target)
+}
+
 impl ServerConfig {
     /// Loopback address the forwarded traffic is directed at.
     pub fn target(&self) -> SocketAddr {
@@ -117,6 +130,14 @@ impl ServerConfig {
     /// direct-only contract.
     pub fn network(&self) -> Option<&NetworkSettings> {
         self.network.as_ref()
+    }
+
+    /// Replaces the forward target with one that passed the shared target
+    /// validation. Crate-private: only the facade's service replacement
+    /// calls it, before any networking starts.
+    pub(crate) fn set_target(&mut self, target: SocketAddr) -> Result<(), ConfigError> {
+        self.target = validate_target(target)?;
+        Ok(())
     }
 
     /// Swaps in network settings derived from the validated ones (resolved
@@ -188,14 +209,7 @@ impl ServerConfig {
 
         let target_text = target_raw
             .ok_or_else(|| ConfigError::validation("target", ValidationKind::MissingRequired))?;
-        let target = parse_socket_addr("target", &target_text)?;
-        require_loopback("target", target)?;
-        if target.port() == 0 {
-            return Err(ConfigError::validation(
-                "target",
-                ValidationKind::InvalidPort,
-            ));
-        }
+        let target = validate_target(parse_socket_addr("target", &target_text)?)?;
 
         let bind_text = bind_raw.as_deref().unwrap_or("0.0.0.0:0");
         let bind = parse_socket_addr("bind", bind_text)?;
