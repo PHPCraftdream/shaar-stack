@@ -54,12 +54,6 @@ impl tokio::io::AsyncWrite for PendingWriter {
     }
 }
 
-struct NoopWake;
-
-impl std::task::Wake for NoopWake {
-    fn wake(self: std::sync::Arc<Self>) {}
-}
-
 #[tokio::test(start_paused = true)]
 async fn limited_write_refunds_unwritten_partial_bytes() {
     let limiter = super::rate::Limiter::new(NonZeroU64::new(10).unwrap());
@@ -168,10 +162,10 @@ async fn read_waiter_wakes_immediately_on_refund() {
         std::future::poll_fn(|cx| {
             let poll = std::pin::Pin::new(&mut reader)
                 .poll_read(cx, &mut tokio::io::ReadBuf::new(&mut bytes));
-            if poll.is_pending() {
-                if let Some(tx) = registered_tx.take() {
-                    let _ = tx.send(());
-                }
+            if poll.is_pending()
+                && let Some(tx) = registered_tx.take()
+            {
+                let _ = tx.send(());
             }
             poll
         })
@@ -204,10 +198,10 @@ async fn real_adapter_waits_then_resumes_on_timer() {
         std::future::poll_fn(|cx| {
             let poll = std::pin::Pin::new(&mut reader)
                 .poll_read(cx, &mut tokio::io::ReadBuf::new(&mut byte));
-            if poll.is_pending() {
-                if let Some(tx) = first_poll.take() {
-                    let _ = tx.send(());
-                }
+            if poll.is_pending()
+                && let Some(tx) = first_poll.take()
+            {
+                let _ = tx.send(());
             }
             poll
         })
