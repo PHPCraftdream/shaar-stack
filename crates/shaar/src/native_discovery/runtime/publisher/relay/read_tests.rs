@@ -558,8 +558,19 @@ async fn a_dropped_lookup_ends_its_request_and_the_owner_closes() {
     let key = body(0x61, WALL).0;
     let hung = FakeGet::start(Serve::Hang).await;
     let mut rig = start_rig(&[hung.url()], TIMING, None).await;
-    let lookup = rig.owner.resolve_until(key, deadline(10_000));
-    let _ = tokio::time::timeout(Duration::from_millis(300), lookup).await;
+    {
+        // The lookup lives only inside this scope: the fake's `Serve::Hang` counts a
+        // connection only once the request has arrived and the client then closes it,
+        // so the future must still be polled while we wait for the request to land.
+        let mut lookup = std::pin::pin!(rig.owner.resolve_until(key, deadline(10_000)));
+        tokio::select! {
+            _ = &mut lookup => {
+                panic!("the lookup resolved before the relay saw the request");
+            }
+            () = wait_until(|| hung.count() == 1) => {}
+        }
+        // Leaving the scope here drops the future, which must end its request.
+    }
     wait_until(|| hung.closed.load(Ordering::SeqCst) == 1).await;
     assert_eq!(hung.count(), 1);
     rig.owner.close().await.expect("the owner closes");
