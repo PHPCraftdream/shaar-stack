@@ -134,29 +134,31 @@ impl Identity {
         Ok(Self { secret })
     }
 
-    /// The portable text form of this key: base58 of a version byte, the seed and a checksum,
-    /// for carrying the key to another device. It IS the secret; the buffer is zeroized on drop.
+    /// The portable text form of this key: base58 of a version byte, an identity kind byte,
+    /// the seed and a checksum, for carrying the key to another device. It IS the secret; the
+    /// buffer is zeroized on drop.
     pub fn export_text(&self) -> Result<zeroize::Zeroizing<String>, IdentityError> {
         let seed = zeroize::Zeroizing::new(self.secret.to_bytes());
-        store::text::encode(&seed)
+        store::text::encode(&seed, store::text::KeyKind::Identity)
     }
 
-    /// Decodes the portable text form of a key in memory, without touching
-    /// the filesystem. Wrong characters, length, version or checksum are
-    /// refused; the decoded seed is zeroized on drop.
+    /// Decodes the portable text form of an IDENTITY key in memory, without touching
+    /// the filesystem. Wrong characters, length, version or checksum are refused;
+    /// an address-key text is refused as a `KeyKindMismatch`. The decoded seed is
+    /// zeroized on drop.
     pub fn from_text(text: &str) -> Result<Self, IdentityError> {
-        let seed = store::text::decode(text)?;
+        let seed = store::text::decode(text, store::text::KeyKind::Identity)?;
         Ok(Self {
             secret: iroh_base::SecretKey::from_bytes(&seed),
         })
     }
 
-    /// Creates a NEW key file at `path` from the text form of a key; never overwrites an
-    /// existing file. A text that is not a key, or whose checksum does not match, is refused
-    /// before the file is touched.
+    /// Creates a NEW key file at `path` from the text form of an IDENTITY key; never overwrites
+    /// an existing file. A text that is not a key, or whose checksum does not match, is refused
+    /// before the file is touched; an address-key text is refused as a `KeyKindMismatch`.
     /// cancel-safe: NO — a running worker may finish creation after the waiter is dropped.
     pub async fn import_text(path: impl Into<PathBuf>, text: &str) -> Result<Self, IdentityError> {
-        let seed = store::text::decode(text)?;
+        let seed = store::text::decode(text, store::text::KeyKind::Identity)?;
         let path = path.into();
         let staged = seed.clone();
         tokio::task::spawn_blocking(move || store::create_new_blocking(&path, &staged))

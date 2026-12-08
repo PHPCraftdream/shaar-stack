@@ -24,10 +24,16 @@ pub enum IdentityError {
     /// The existing path is not a regular file (directory, symlink target
     /// of a non-regular type, device, ...).
     NotARegularFile,
-    /// The text form of a key is not one: wrong characters, length or version.
+    /// The text form of a key is not one: wrong characters, length or version
+    /// (this includes every pre-kind format version).
     InvalidKeyText,
     /// The text form of a key does not match its checksum: a typo or a cut-off copy.
     KeyChecksum,
+    /// The text is a valid key text of the OTHER kind: an identity-key text was
+    /// given where an address-key text is expected, or the other way round.
+    /// The two kinds are not interchangeable. No payload: nothing about the
+    /// text, the seed or the checksum is echoed.
+    KeyKindMismatch,
     /// The key file is encrypted and no password was given.
     PasswordRequired,
     /// The encrypted key file did not open: a wrong password or a damaged file, with no hint which.
@@ -52,6 +58,10 @@ impl fmt::Display for IdentityError {
             Self::KeyChecksum => write!(
                 f,
                 "the key text does not match its checksum (a typo or a cut-off copy)"
+            ),
+            Self::KeyKindMismatch => write!(
+                f,
+                "the text is a different kind of key: identity and address-key texts are not interchangeable"
             ),
             Self::PasswordRequired => write!(f, "the key file is encrypted and needs a password"),
             Self::WrongPassword => write!(
