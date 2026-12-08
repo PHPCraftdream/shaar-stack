@@ -208,12 +208,11 @@ impl CarrierHandle {
     pub async fn collect_referrals(&self) -> io::Result<Vec<(PeerId, SocketAddr)>> {
         let (reply, result) = oneshot::channel();
         self.submit(Command::Collect(reply))?;
-        result
-            .await
-            .map_err(|_| closed())?
+        let referrals = result.await.map_err(|_| closed())??;
+        Ok(referrals
             .into_iter()
-            .map(|referral| Ok((referral.peer, referral.endpoint)))
-            .collect()
+            .map(|referral| (referral.peer, referral.endpoint))
+            .collect())
     }
 
     fn submit(&self, command: Command) -> io::Result<()> {

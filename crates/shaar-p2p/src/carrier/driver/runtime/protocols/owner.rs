@@ -145,10 +145,7 @@ impl Core {
             )));
             return;
         };
-        let mut excluded_peers = Vec::new();
-        for peer in discovery.seed_peers() {
-            excluded_peers.push(peer);
-        }
+        let excluded_peers: Vec<PeerId> = discovery.seed_peers().collect();
         let excluded_endpoints = vec![listening];
         let now = Instant::now();
         let deadline = now + DEADLINE;
@@ -282,10 +279,7 @@ impl Core {
             return;
         }
         if operation.reply.as_ref().is_some_and(oneshot_closed)
-            || operation
-                .collection
-                .as_ref()
-                .is_some_and(oneshot_closed)
+            || operation.collection.as_ref().is_some_and(oneshot_closed)
         {
             self.stop_discovery(io::Error::new(
                 io::ErrorKind::Interrupted,

@@ -11,15 +11,26 @@ async fn carrier_discovery_queries_owned_seed_and_authenticates_referred_hop_wit
         seed.swarm.remove_external_address(&multiaddr(seed.address));
         let seed_root = root(seed.peer, seed.address.port());
         let relay_root = root(relay.peer, relay.address.port());
-        seed.swarm.behaviour_mut().kad.add_address(&relay.peer, relay_root);
+        seed.swarm
+            .behaviour_mut()
+            .kad
+            .add_address(&relay.peer, relay_root);
         let (mut source, handle, mut incoming) = carrier(&dns, vec![(seed.peer, seed_root)]);
-        source.core.discovery_witnesses = [Some((seed.peer, seed.address)), Some((relay.peer, relay.address)), None, None];
+        source.core.discovery_witnesses = [
+            Some((seed.peer, seed.address)),
+            Some((relay.peer, relay.address)),
+            None,
+            None,
+        ];
         let (reply, mut result) = oneshot::channel();
         source.core.command(Command::Discover(reply));
         let deadline = source.core.discovery_deadline().unwrap();
         let (overlap, rejected) = oneshot::channel();
         source.core.command(Command::Discover(overlap));
-        assert_eq!(rejected.await.unwrap().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(
+            rejected.await.unwrap().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
         let mut referred_connection = None;
         let candidates = loop {
             source.core.discovery_tick(Instant::now());
@@ -35,29 +46,45 @@ async fn carrier_discovery_queries_owned_seed_and_authenticates_referred_hop_wit
                 },
                 _ = seed.swarm.select_next_some() => {},
                 _ = relay.swarm.select_next_some() => {},
-                _ = tokio::time::sleep_until(deadline) => panic!("owned referral discovery deadline"),
+                _ = tokio::time::sleep_until(deadline) => {
+                    panic!("owned referral discovery deadline")
+                },
             }
         };
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].peer_id(), relay.peer);
-        let connection = referred_connection.expect("candidate was not authenticated over a real connection");
+        let connection =
+            referred_connection.expect("candidate was not authenticated over a real connection");
         let entry = source.core.infrastructure.entries.get(&connection).unwrap();
         assert_eq!(candidates[0].key, entry.key);
-        assert_eq!(entry.deadline, deadline, "REFERRED_DIAL_RESET_OPERATION_DEADLINE");
+        assert_eq!(
+            entry.deadline, deadline,
+            "REFERRED_DIAL_RESET_OPERATION_DEADLINE"
+        );
         assert!(entry.identified);
         assert_eq!(entry.protocols, protocols::DHT | protocols::HOP);
         assert!(handle.links().borrow().is_empty());
         assert!(handle.relay_leases().borrow().is_empty());
         assert!(source.core.relay.routes.is_empty());
-        assert!(matches!(incoming.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        assert!(matches!(
+            incoming.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
         let (reply, denied) = oneshot::channel();
-        source.core.command(Command::Connect(relay.peer, relay.address, reply));
-        assert_eq!(denied.await.unwrap().unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        source
+            .core
+            .command(Command::Connect(relay.peer, relay.address, reply));
+        assert_eq!(
+            denied.await.unwrap().unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
         shutdown(source, &handle).await;
         seed.shutdown().await;
         relay.shutdown().await;
         assert!(dns.shutdown().await > 0);
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -76,7 +103,9 @@ async fn carrier_discovery_waiter_cancellation_wakes_owner_and_closes_live_contr
             tokio::select! {
                 event = source.core.swarm.select_next_some() => {
                     let established = match &event {
-                        SwarmEvent::ConnectionEstablished { connection_id, .. } => Some(*connection_id),
+                        SwarmEvent::ConnectionEstablished { connection_id, .. } => {
+                            Some(*connection_id)
+                        }
                         _ => None,
                     };
                     source.core.event(event).unwrap();
@@ -97,29 +126,58 @@ async fn carrier_discovery_waiter_cancellation_wakes_owner_and_closes_live_contr
                 _ = tokio::time::sleep_until(deadline) => panic!("remote seed connection deadline"),
             }
         }
-        let key = source.core.infrastructure.entries.get(&connection).unwrap().key;
-        let view = source.core.swarm.behaviour().inner.admission.roles_view().unwrap();
+        let key = source
+            .core
+            .infrastructure
+            .entries
+            .get(&connection)
+            .unwrap()
+            .key;
+        let view = source
+            .core
+            .swarm
+            .behaviour()
+            .inner
+            .admission
+            .roles_view()
+            .unwrap();
         drop(result);
         {
-            let driving = source.core.drive(&mut source.executor, std::future::pending());
+            let driving = source
+                .core
+                .drive(&mut source.executor, std::future::pending());
             tokio::pin!(driving);
             loop {
                 tokio::select! {
-                    result = &mut driving => panic!("carrier stopped during discovery cancellation: {result:?}"),
+                    result = &mut driving => {
+                        panic!("carrier stopped during discovery cancellation: {result:?}")
+                    },
                     event = seed.swarm.select_next_some() => {
                         if matches!(event, SwarmEvent::ConnectionClosed { .. }) { break; }
                     },
-                    _ = tokio::time::sleep_until(deadline) => panic!("waiter cancellation close boundary: live_authority={:?}", view.infrastructure_live(key)),
+                    _ = tokio::time::sleep_until(deadline) => panic!(
+                        "waiter cancellation close boundary: live_authority={:?}",
+                        view.infrastructure_live(key)
+                    ),
                 }
             }
         }
         assert!(source.core.discovery_operation.is_none());
-        assert!(source.core.infrastructure.entries.get(&connection).is_none_or(|entry| entry.phase == Phase::Closing));
+        assert!(
+            source
+                .core
+                .infrastructure
+                .entries
+                .get(&connection)
+                .is_none_or(|entry| entry.phase == Phase::Closing)
+        );
         assert!(handle.links().borrow().is_empty());
         shutdown(source, &handle).await;
         seed.shutdown().await;
         assert!(dns.shutdown().await > 0);
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 fn canary_panic(context: &str) -> ! {
@@ -141,18 +199,21 @@ fn guard_collection_dial(event: &SwarmEvent<BehaviourEvent>, seed: PeerId) {
 async fn carrier_discovery_collection_requires_exactly_one_configured_seed() {
     timeout(Duration::from_secs(35), async {
         let dns = Dns::new().await;
-        let mut first = MetadataServer::new().await;
-        let mut second = MetadataServer::new().await;
+        let first = MetadataServer::new().await;
+        let second = MetadataServer::new().await;
         let roots = vec![
-            root(first.peer, first.address.port()),
-            root(second.peer, second.address.port()),
+            (first.peer, root(first.peer, first.address.port())),
+            (second.peer, root(second.peer, second.address.port())),
         ];
-        let (source, handle, _incoming) = carrier(&dns, roots);
+        let (mut source, handle, _incoming) = carrier(&dns, roots);
         let (reply, result) = oneshot::channel();
         source.core.start_collection(reply);
         let error = result.await.unwrap().unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-        assert_eq!(error.to_string(), "collection requires exactly one configured seed");
+        assert_eq!(
+            error.to_string(),
+            "collection requires exactly one configured seed"
+        );
         assert!(source.core.discovery_operation.is_none());
         shutdown(source, &handle).await;
         first.shutdown().await;
@@ -167,9 +228,9 @@ async fn carrier_discovery_collection_requires_exactly_one_configured_seed() {
 async fn carrier_discovery_collection_requires_published_listener_before_starting() {
     timeout(Duration::from_secs(35), async {
         let dns = Dns::new().await;
-        let mut seed = MetadataServer::new().await;
+        let seed = MetadataServer::new().await;
         let seed_root = root(seed.peer, seed.address.port());
-        let (source, handle, _incoming) = carrier(&dns, vec![(seed.peer, seed_root)]);
+        let (mut source, handle, _incoming) = carrier(&dns, vec![(seed.peer, seed_root)]);
         assert!(handle.listening.borrow().is_none(), "offline fixture");
         let (reply, result) = oneshot::channel();
         source.core.start_collection(reply);
@@ -223,21 +284,27 @@ async fn carrier_discovery_collection_records_bounded_typed_referrals_without_di
             // Two valid numeric endpoints for one peer: at most one is retained.
             kad.add_address(&extra.peer, "/ip4/203.0.114.0/tcp/9".parse().unwrap());
             kad.add_address(&forbidden, "/ip6/::1/tcp/9".parse().unwrap());
-            kad.add_address(&forbidden, "/dns4/forbidden.example./tcp/9".parse().unwrap());
             kad.add_address(
                 &forbidden,
-                format!("/ip4/127.0.0.1/tcp/9/p2p/{forbidden}/p2p/{canary}")
+                "/dns4/forbidden.example./tcp/9".parse().unwrap(),
+            );
+            kad.add_address(
+                &forbidden,
+                format!("/ip4/127.0.0.1/tcp/9/p2p/{forbidden}/p2p/{}", canary.peer)
                     .parse()
                     .unwrap(),
             );
             kad.add_address(
                 &forbidden,
-                format!("{extra_pin}/p2p/{canary}").parse().unwrap(),
+                format!("{extra_pin}/p2p/{}", canary.peer).parse().unwrap(),
             );
             kad.add_address(&repeater, multiaddr(seed.address));
             kad.add_address(&impersonator, multiaddr(listening));
             kad.add_address(&seed.peer, multiaddr(seed.address));
-            kad.add_address(&handle.peer_id(), "/ip4/223.255.255.255/tcp/9".parse().unwrap());
+            kad.add_address(
+                &handle.peer_id(),
+                "/ip4/223.255.255.255/tcp/9".parse().unwrap(),
+            );
         }
         let (reply, mut result) = oneshot::channel();
         source.core.start_collection(reply);
@@ -283,10 +350,8 @@ async fn carrier_discovery_collection_records_bounded_typed_referrals_without_di
             "canary's valid public tuple must survive its loopback tuple"
         );
         assert!(
-            collected
-                .iter()
-                .any(|referral| referral.peer == extra.peer
-                    && referral.endpoint.ip() == extra_endpoint.ip()),
+            collected.iter().any(|referral| referral.peer == extra.peer
+                && referral.endpoint.ip() == extra_endpoint.ip()),
             "extra.peer must be retained at 1.1.1.1"
         );
         assert_ne!(collected[0].peer, collected[1].peer, "distinct peers");
@@ -295,11 +360,16 @@ async fn carrier_discovery_collection_records_bounded_typed_referrals_without_di
             "distinct endpoints"
         );
         assert!(
-            collected.iter().all(|referral| !referral.endpoint.ip().is_loopback()),
+            collected
+                .iter()
+                .all(|referral| !referral.endpoint.ip().is_loopback()),
             "public-only collection"
         );
         assert_eq!(
-            collected.iter().filter(|referral| referral.peer == extra.peer).count(),
+            collected
+                .iter()
+                .filter(|referral| referral.peer == extra.peer)
+                .count(),
             1,
             "at most one retained endpoint per peer"
         );
@@ -309,14 +379,13 @@ async fn carrier_discovery_collection_records_bounded_typed_referrals_without_di
         };
         assert!(!collected.contains(&seed_offer), "seed endpoint excluded");
         assert!(source.core.discovery_operation.is_none());
-        assert!(source
-            .core
-            .infrastructure
-            .entries
-            .values()
-            .all(|entry| entry.phase == Phase::Closing));
+        let entries = source.core.infrastructure.entries.values();
+        assert!(entries.all(|entry| entry.phase == Phase::Closing));
         assert!(handle.links().borrow().is_empty());
-        assert!(matches!(incoming.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        assert!(matches!(
+            incoming.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
         shutdown(source, &handle).await;
         seed.shutdown().await;
         canary.shutdown().await;
@@ -408,9 +477,12 @@ async fn carrier_discovery_collection_exact_budget_plus_one_retains_two_of_three
                 "foreign tuple {referral:?}"
             );
         }
-        assert!(collected[0].peer != collected[1].peer, "no duplicate identity");
         assert!(
-            collected[0].endpoint != collected[1].endpoint,
+            collected[0].peer != collected[1].peer,
+            "no duplicate identity"
+        );
+        assert_ne!(
+            collected[0].endpoint, collected[1].endpoint,
             "no duplicate endpoint"
         );
         assert!(source.core.discovery_operation.is_none());
@@ -435,8 +507,7 @@ async fn carrier_discovery_collection_cancellation_closes_seed_without_dialing_r
         seed.swarm.remove_external_address(&multiaddr(seed.address));
         let (mut source, handle, _incoming) = carrier(&dns, vec![(seed.peer, seed_root)]);
         source.core.discovery_witnesses[0] = Some((seed.peer, seed.address));
-        seed
-            .swarm
+        seed.swarm
             .behaviour_mut()
             .kad
             .add_address(&canary.peer, "/ip4/8.8.8.8/tcp/9".parse().unwrap());
@@ -473,7 +544,9 @@ async fn carrier_discovery_collection_cancellation_closes_seed_without_dialing_r
         };
         drop(result);
         {
-            let driving = source.core.drive(&mut source.executor, std::future::pending());
+            let driving = source
+                .core
+                .drive(&mut source.executor, std::future::pending());
             tokio::pin!(driving);
             loop {
                 tokio::select! {
@@ -493,14 +566,8 @@ async fn carrier_discovery_collection_cancellation_closes_seed_without_dialing_r
             }
         }
         assert!(source.core.discovery_operation.is_none());
-        assert!(
-            source
-                .core
-                .infrastructure
-                .entries
-                .get(&connection)
-                .is_none_or(|entry| entry.phase == Phase::Closing)
-        );
+        let entry = source.core.infrastructure.entries.get(&connection);
+        assert!(entry.is_none_or(|entry| entry.phase == Phase::Closing));
         shutdown(source, &handle).await;
         seed.shutdown().await;
         canary.shutdown().await;
@@ -522,7 +589,7 @@ async fn carrier_discovery_collection_repeat_identify_never_starts_a_second_quer
         seed.swarm.remove_external_address(&multiaddr(seed.address));
         let (mut source, handle, _incoming) = carrier(&dns, vec![(seed.peer, seed_root)]);
         source.core.discovery_witnesses[0] = Some((seed.peer, seed.address));
-        let (reply, mut result) = oneshot::channel();
+        let (reply, result) = oneshot::channel();
         source.core.start_collection(reply);
         let deadline = source.core.discovery_deadline().unwrap();
         let target = source
@@ -572,7 +639,9 @@ async fn carrier_discovery_collection_repeat_identify_never_starts_a_second_quer
         // Re-enter the exact Identify path three more times for the same
         // live, identified, DHT-capable control.
         for _ in 0..3 {
-            source.core.discovery_identified_control(seed.peer, connection);
+            source
+                .core
+                .discovery_identified_control(seed.peer, connection);
         }
         assert_eq!(
             source.core.discovery_query_id(),
@@ -586,7 +655,9 @@ async fn carrier_discovery_collection_repeat_identify_never_starts_a_second_quer
         );
         drop(result);
         {
-            let driving = source.core.drive(&mut source.executor, std::future::pending());
+            let driving = source
+                .core
+                .drive(&mut source.executor, std::future::pending());
             tokio::pin!(driving);
             loop {
                 tokio::select! {
@@ -627,8 +698,7 @@ async fn carrier_discovery_collection_public_api_loopback_fixture_reports_zero_c
         let seed_root = root(seed.peer, seed.address.port());
         seed.swarm.remove_external_address(&multiaddr(seed.address));
         let (carrier, handle, _incoming) = carrier(&dns, vec![(seed.peer, seed_root)]);
-        seed
-            .swarm
+        seed.swarm
             .behaviour_mut()
             .kad
             .add_address(&canary.peer, multiaddr(canary.address));
@@ -650,11 +720,11 @@ async fn carrier_discovery_collection_public_api_loopback_fixture_reports_zero_c
         budget
             .charge_find_node()
             .expect("one-shot logical FIND_NODE charge");
-        let collecting = handle.collect_referrals();
-        tokio::pin!(collecting);
-        let collected = tokio::time::timeout(
-            budget.remaining().min(Duration::from_secs(20)),
-            async {
+        let collected = {
+            let collecting_handle = handle.clone();
+            let collecting = collecting_handle.collect_referrals();
+            tokio::pin!(collecting);
+            tokio::time::timeout(budget.remaining().min(Duration::from_secs(20)), async {
                 loop {
                     tokio::select! {
                         collected = &mut collecting => break collected,
@@ -664,14 +734,16 @@ async fn carrier_discovery_collection_public_api_loopback_fixture_reports_zero_c
                         _ = seed.swarm.select_next_some() => {},
                     }
                 }
-            },
-        )
-        .await
-        .expect("collection inside the budget window")
-        .expect("collection succeeded");
+            })
+            .await
+            .expect("collection inside the budget window")
+            .expect("collection succeeded")
+        };
         assert!(collected.len() <= 2, "at most two public tuples");
         assert!(
-            collected.iter().all(|(_, address)| !address.ip().is_loopback()),
+            collected
+                .iter()
+                .all(|(_, address)| !address.ip().is_loopback()),
             "public-only collection"
         );
         assert!(

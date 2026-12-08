@@ -133,6 +133,16 @@ impl State {
             .map(|address| (*peer, address))
     }
 
+    /// Delegates to the retained configuration; seeds stay crate-private.
+    pub(crate) fn seed_peers(&self) -> impl Iterator<Item = PeerId> + '_ {
+        self.config.seed_peers()
+    }
+
+    /// Delegates to the retained configuration; collection allows one seed.
+    pub(crate) fn seed_count(&self) -> usize {
+        self.config.seed_count()
+    }
+
     pub(crate) fn seed_address(&self, peer: PeerId) -> Option<&Multiaddr> {
         self.config
             .seeds
@@ -240,7 +250,10 @@ mod canonical_tests {
         ] {
             let value = value.replace("PLACEHOLDER", &expected.to_string());
             let address = address(&value);
-            assert!(canonical_public_ipv4_tcp(&address, expected).is_some(), "{value}");
+            assert!(
+                canonical_public_ipv4_tcp(&address, expected).is_some(),
+                "{value}"
+            );
         }
         for value in [
             "/ip4/127.0.0.1/tcp/4001",
@@ -262,7 +275,10 @@ mod canonical_tests {
         ] {
             let value = value.replace("PLACEHOLDER", &other.to_string());
             let address = address(&value);
-            assert!(canonical_public_ipv4_tcp(&address, expected).is_none(), "{value}");
+            assert!(
+                canonical_public_ipv4_tcp(&address, expected).is_none(),
+                "{value}"
+            );
         }
     }
 }

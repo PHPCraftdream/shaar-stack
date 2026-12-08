@@ -11,7 +11,6 @@
 //! (charged) and observed (measured) quantities separately.
 
 use std::fmt;
-use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
 /// Absolute Stage A process window.
@@ -287,8 +286,7 @@ impl Budget {
 pub mod wire {
     use super::{WIRE_CEILING, WireFail};
     use hickory_resolver::proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
-    use hickory_resolver::proto::rr::rdata::A;
-    use hickory_resolver::proto::rr::{DNSClass, Name, RData, Record, RecordType};
+    use hickory_resolver::proto::rr::{DNSClass, Name, RData, RecordType};
     use std::net::Ipv4Addr;
 
     /// Encodes exactly one recursive A question, bounded to 512 bytes.
@@ -341,30 +339,24 @@ pub mod wire {
         }
         let mut address = None;
         for record in &message.answers {
-            if record.record_type() != RecordType::A
-                || record.dns_class() != DNSClass::IN
-            {
+            if record.data.record_type() != RecordType::A || record.dns_class != DNSClass::IN {
                 return Err(WireFail::Answer);
             }
-            if record.name() != &expected {
+            if record.name != expected {
                 return Err(WireFail::Answer);
             }
             if address.is_some() {
                 return Err(WireFail::Answer);
             }
-            let RData::A(data) = record.data() else {
+            let RData::A(data) = &record.data else {
                 return Err(WireFail::Answer);
             };
             address = Some(Ipv4Addr::from(data.clone()));
         }
         // Refuse any CNAME in authority/additional sections; no followup is
         // ever performed, so a referral is rejected rather than chased.
-        for record in message
-            .authority
-            .iter()
-            .chain(message.additional.iter())
-        {
-            if record.record_type() == RecordType::CNAME {
+        for record in message.authorities.iter().chain(message.additionals.iter()) {
+            if record.data.record_type() == RecordType::CNAME {
                 return Err(WireFail::Answer);
             }
         }
@@ -374,7 +366,7 @@ pub mod wire {
 
 #[cfg(test)]
 mod tests {
-    use super::{Budget, BudgetFail, TXID, WIRE_CEILING, Instant, WireFail, wire};
+    use super::{Budget, BudgetFail, Instant, TXID, WIRE_CEILING, WireFail, wire};
     use hickory_resolver::proto::op::{Message, MessageType, OpCode};
     use hickory_resolver::proto::rr::rdata::A;
     use hickory_resolver::proto::rr::{Name, RData, Record, RecordType};
@@ -429,10 +421,7 @@ mod tests {
         budget.charge_dial().expect("first dial charge");
         budget.charge_find_node().expect("first query charge");
         assert_eq!(budget.charge_dial(), Err(BudgetFail::DuplicateCharge));
-        assert_eq!(
-            budget.charge_find_node(),
-            Err(BudgetFail::DuplicateCharge)
-        );
+        assert_eq!(budget.charge_find_node(), Err(BudgetFail::DuplicateCharge));
         let receipt = budget.receipt();
         assert!(receipt.dial_charged && receipt.find_node_charged);
         assert_eq!(receipt.admitted_sent_packets, 2);
@@ -480,7 +469,7 @@ mod tests {
             60,
             RData::A(A::new(192, 0, 2, 1)),
         )];
-        referral.authority = vec![Record::from_rdata(
+        referral.authorities = vec![Record::from_rdata(
             Name::from_ascii("referral.example.").expect("name parses"),
             60,
             RData::CNAME(hickory_resolver::proto::rr::rdata::CNAME(wrong)),
@@ -512,8 +501,7 @@ mod tests {
             // Separate fixture budget: the server charges its own deadline
             // immediately before its response send, mirroring the client's
             // pre-send hook without sharing mutable budget state.
-            let fixture_budget =
-                Budget::with_deadline(Instant::now() + Duration::from_secs(5));
+            let fixture_budget = Budget::with_deadline(Instant::now() + Duration::from_secs(5));
             let mut buffer = [0u8; 513];
             let (length, source) = server.recv_from(&mut buffer).await.unwrap();
             let question = Message::from_vec(&buffer[..length]).unwrap();
@@ -552,8 +540,8 @@ mod tests {
         budget
             .charge_recv(received.0)
             .expect("receive admitted before parsing");
-        let address = wire::parse_a_response(&buffer[..received.0], TXID, NAME)
-            .expect("bounded answer");
+        let address =
+            wire::parse_a_response(&buffer[..received.0], TXID, NAME).expect("bounded answer");
         assert_eq!(address, Ipv4Addr::new(192, 0, 2, 1));
         server_task.await.unwrap();
     }

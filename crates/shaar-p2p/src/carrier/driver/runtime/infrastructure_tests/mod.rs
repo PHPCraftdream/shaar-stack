@@ -168,12 +168,20 @@ async fn capture_incoming(
                 event = source.core.swarm.select_next_some() => source.core.event(event).unwrap(),
                 event = server.swarm.select_next_some() => {
                     if matches!(event, SwarmEvent::IncomingConnection { .. }) {
-                        return view.lease(key, crate::discovery::roles::LeaseKind::Pending, Instant::now()).unwrap();
+                        return view
+                            .lease(
+                                key,
+                                crate::discovery::roles::LeaseKind::Pending,
+                                Instant::now(),
+                            )
+                            .unwrap();
                     }
                 }
             }
         }
-    }).await.unwrap()
+    })
+    .await
+    .unwrap()
 }
 
 /// cancel-safe: yes — each selected Swarm event is dispatched synchronously.
@@ -475,7 +483,9 @@ async fn pump_many(source: &mut Carrier, servers: &mut [Server]) {
         event = source.core.swarm.select_next_some() => source.core.event(event).unwrap(),
         _ = poll_fn(|cx| {
             for server in servers.iter_mut() {
-                if let Poll::Ready(Some(event)) = std::pin::Pin::new(&mut server.swarm).poll_next(cx) {
+                if let Poll::Ready(Some(event)) =
+                    std::pin::Pin::new(&mut server.swarm).poll_next(cx)
+                {
                     return Poll::Ready(event);
                 }
             }

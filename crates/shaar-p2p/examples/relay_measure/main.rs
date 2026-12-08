@@ -124,26 +124,38 @@ fn parse_args<I: Iterator<Item = String>>(mut args: I) -> Result<Args, StageFail
             .ok_or(StageFail::Usage("flag without a value"))?;
         match flag.as_str() {
             "--stage" => once(&mut stage, expect_table(&value, "a"))?,
-            "--mode" => once(&mut mode, match value.as_str() {
-                "public" => Ok(true),
-                "loopback" => Ok(false),
-                _ => Err(StageFail::Usage("mode must be public or loopback")),
-            })?,
+            "--mode" => {
+                once(
+                    &mut mode,
+                    match value.as_str() {
+                        "public" => Ok(true),
+                        "loopback" => Ok(false),
+                        _ => Err(StageFail::Usage("mode must be public or loopback")),
+                    },
+                )?;
+            }
             "--resolver" => {
-                once(&mut resolver, SocketAddr::from_str(&value).map_err(|_| {
-                    StageFail::Usage("resolver is not a socket address")
-                })?)?;
+                once(
+                    &mut resolver,
+                    SocketAddr::from_str(&value)
+                        .map_err(|_| StageFail::Usage("resolver is not a socket address"))?,
+                )?;
             }
             "--name" => once(&mut name, expect_table(&value, APPROVED_NAME))?,
             "--seed-peer" => {
-                once(&mut seed_peer, PeerId::from_str(&value).map_err(|_| {
-                    StageFail::Usage("seed peer is not a peer identity")
-                })?)?;
+                once(
+                    &mut seed_peer,
+                    PeerId::from_str(&value)
+                        .map_err(|_| StageFail::Usage("seed peer is not a peer identity"))?,
+                )?;
             }
             "--seed-port" => {
-                once(&mut seed_port, value.parse().map_err(|_| {
-                    StageFail::Usage("seed port is not a port number")
-                })?)?;
+                once(
+                    &mut seed_port,
+                    value
+                        .parse()
+                        .map_err(|_| StageFail::Usage("seed port is not a port number"))?,
+                )?;
                 expect_table(&value, "4001")?;
             }
             "--dns-timeout-secs" => once(&mut timeout, expect_table(&value, "2"))?,
@@ -191,7 +203,9 @@ fn parse_args<I: Iterator<Item = String>>(mut args: I) -> Result<Args, StageFail
             return Err(StageFail::Usage("public seed port differs from the table"));
         }
     } else if resolver.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST) {
-        return Err(StageFail::Usage("loopback resolver must be exactly 127.0.0.1"));
+        return Err(StageFail::Usage(
+            "loopback resolver must be exactly 127.0.0.1",
+        ));
     }
     Ok(Args {
         public,
@@ -298,12 +312,7 @@ fn canonical_referral(peer: PeerId, address: SocketAddr) -> String {
 /// Bounded typed receipt line; only counters, never raw wire or key text.
 /// Referral tuples are printed only between the explicit markers and at most
 /// two typed values.
-fn print_receipt(
-    mode: &str,
-    stop: &str,
-    referrals: &[(PeerId, SocketAddr)],
-    budget: &Budget,
-) {
+fn print_receipt(mode: &str, stop: &str, referrals: &[(PeerId, SocketAddr)], budget: &Budget) {
     println!(
         "stage=a mode={mode} stop={stop} referrals-admitted={}",
         referrals.len()
@@ -336,7 +345,11 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let mode = if args.public { "public" } else { "dns-only-loopback-fixture" };
+    let mode = if args.public {
+        "public"
+    } else {
+        "dns-only-loopback-fixture"
+    };
     let answer = match measure_dns(args.resolver, args.public, &mut budget).await {
         Ok(answer) => answer,
         Err(fail) => return fail_exit(fail, mode, &[], &budget),
@@ -368,9 +381,7 @@ async fn main() -> ExitCode {
     let (carrier, handle, _incoming) =
         match Carrier::bind_with_discovery(key, bind, Vec::new(), config) {
             Ok(bound) => bound,
-            Err(_) => {
-                return fail_exit(StageFail::Io("carrier bind failed"), mode, &[], &budget)
-            }
+            Err(_) => return fail_exit(StageFail::Io("carrier bind failed"), mode, &[], &budget),
         };
     // Explicit oneshot stop signal; the task is awaited on success and on
     // every failure path so no detached worker survives.

@@ -349,15 +349,13 @@ impl View {
         }
         let epoch = current.epoch;
         if current.collecting {
-            let source_endpoint = current
-                .sources
-                .iter()
-                .flatten()
-                .find_map(|key| {
-                    state.infrastructure.iter().flatten().find_map(|row| {
-                        (row.key == *key).then_some(row.authenticated).flatten()
-                    })
-                });
+            let source_endpoint = current.sources.iter().flatten().find_map(|key| {
+                state
+                    .infrastructure
+                    .iter()
+                    .flatten()
+                    .find_map(|row| (row.key == *key).then_some(row.authenticated).flatten())
+            });
             let current = state.query_admission.as_mut().expect("admission present");
             View::record_collection(current, peer, addresses, source_endpoint);
             return false;
@@ -423,7 +421,10 @@ impl View {
             };
             if Some(endpoint) == source_endpoint
                 || current.excluded_endpoints.contains(&endpoint)
-                || current.collected.iter().any(|entry| entry.endpoint == endpoint)
+                || current
+                    .collected
+                    .iter()
+                    .any(|entry| entry.endpoint == endpoint)
             {
                 continue;
             }
