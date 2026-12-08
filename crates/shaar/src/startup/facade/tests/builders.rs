@@ -460,6 +460,66 @@ fn builder_debug_output_leaks_no_key_material() {
     );
 }
 
+#[test]
+fn network_spec_debug_redacts_peer_credentials_but_keeps_counts() {
+    let secret_spec = NetworkSpec {
+        bootstrap: vec!["192.0.2.10:6881".to_owned()],
+        ygg_peers: vec!["tcp://192.0.2.30:1514?password=sentinel-password".to_owned()],
+        relay: Some((
+            "12D3KooWExamplePeerId".to_owned(),
+            "192.0.2.20:4001".parse().unwrap(),
+        )),
+    };
+    let client_builder =
+        Client::builder(identity(2), key(1)).network(Network::Custom(secret_spec.clone()));
+    let server_builder = Server::builder(identity(1))
+        .forward_to(target())
+        .network(Network::Custom(secret_spec.clone()));
+    let cases: [(&str, String); 8] = [
+        ("NetworkSpec {:?}", format!("{:?}", secret_spec.clone())),
+        ("NetworkSpec {:#?}", format!("{:#?}", secret_spec.clone())),
+        (
+            "Network::Custom {:?}",
+            format!("{:?}", Network::Custom(secret_spec.clone())),
+        ),
+        (
+            "Network::Custom {:#?}",
+            format!("{:#?}", Network::Custom(secret_spec.clone())),
+        ),
+        ("ClientBuilder {:?}", format!("{client_builder:?}")),
+        ("ClientBuilder {:#?}", format!("{client_builder:#?}")),
+        ("ServerBuilder {:?}", format!("{server_builder:?}")),
+        ("ServerBuilder {:#?}", format!("{server_builder:#?}")),
+    ];
+    for (label, output) in &cases {
+        assert!(
+            !output.contains("sentinel-password"),
+            "{label} reveals the sentinel password: {output}"
+        );
+        assert!(
+            !output.contains("tcp://192.0.2.30:1514?password=sentinel-password"),
+            "{label} reveals the full peer URI: {output}"
+        );
+        assert!(
+            !output.contains("192.0.2.20:4001"),
+            "{label} reveals the relay address: {output}"
+        );
+        // Useful nonsecret data is still exposed.
+        assert!(
+            output.contains("NetworkSpec"),
+            "{label} lacks the name: {output}"
+        );
+        assert!(output.contains("bootstrap_count"), "{label}: {output}");
+        assert!(output.contains("ygg_peer_count"), "{label}: {output}");
+        assert!(output.contains("relay_present"), "{label}: {output}");
+    }
+    // A spec without a relay still reports its absence, not a placeholder leak.
+    let plain = spec();
+    let output = format!("{plain:?}");
+    assert!(output.contains("ygg_peer_count: 1"), "{output}");
+    assert!(output.contains("relay_present: false"), "{output}");
+}
+
 /// A fake tracked-open stream whose peer greets with `greeting` and closes;
 /// distinct greetings make a swapped stream visible.
 async fn greeting_stream(greeting: &'static [u8]) -> ServiceStream {
