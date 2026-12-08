@@ -205,6 +205,7 @@ impl Core {
     }
 
     /// True exactly once the single FIND_NODE query of the epoch has started.
+    #[cfg(test)]
     pub(in super::super) fn discovery_query_started(&self) -> bool {
         self.discovery_operation
             .as_ref()
@@ -212,6 +213,7 @@ impl Core {
     }
 
     /// The bound FIND_NODE query id, if the query has started.
+    #[cfg(test)]
     pub(in super::super) fn discovery_query_id(&self) -> Option<kad::QueryId> {
         self.discovery_operation
             .as_ref()
@@ -219,6 +221,7 @@ impl Core {
     }
 
     /// The persisted FIND_NODE target for the current operation, if any.
+    #[cfg(test)]
     pub(in super::super) fn discovery_query_target(&self) -> Option<PeerId> {
         self.discovery_operation
             .as_ref()
@@ -227,6 +230,7 @@ impl Core {
 
     /// The collection's pre-generated throwaway target, fixed before any
     /// callback can re-enter; ordinary discovery returns `None` here.
+    #[cfg(test)]
     pub(in super::super) fn discovery_collection_target(&self) -> Option<PeerId> {
         self.discovery_operation
             .as_ref()

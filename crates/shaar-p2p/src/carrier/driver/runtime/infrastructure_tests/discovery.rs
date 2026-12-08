@@ -379,7 +379,7 @@ async fn carrier_discovery_collection_records_bounded_typed_referrals_without_di
         };
         assert!(!collected.contains(&seed_offer), "seed endpoint excluded");
         assert!(source.core.discovery_operation.is_none());
-        let entries = source.core.infrastructure.entries.values();
+        let mut entries = source.core.infrastructure.entries.values();
         assert!(entries.all(|entry| entry.phase == Phase::Closing));
         assert!(handle.links().borrow().is_empty());
         assert!(matches!(
