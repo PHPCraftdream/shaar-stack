@@ -69,7 +69,7 @@ async fn direct_connect_with_path_reports_shared_budget_refusal_and_reopens_afte
             crate::network::ForwardError::LimitReached
         ))
     ));
-    let (mut read, mut write) = tokio::io::split(held);
+    let (mut read, mut write) = tokio::io::split(held.into_stream());
     write.write_all(b"budget request").await.unwrap();
     write.shutdown().await.unwrap();
     release_tx.send(()).expect("handler is waiting");

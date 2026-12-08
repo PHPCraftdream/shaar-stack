@@ -172,6 +172,26 @@ fn composed_server(
     bootstrap: SocketAddrV4,
     transit_port: u16,
 ) -> Server {
+    composed_server_builder(
+        server_seed,
+        client_seed,
+        reply,
+        calls,
+        bootstrap,
+        transit_port,
+    )
+    .build()
+    .unwrap()
+}
+
+fn composed_server_builder(
+    server_seed: u8,
+    client_seed: u8,
+    reply: &'static [u8],
+    calls: Arc<AtomicUsize>,
+    bootstrap: SocketAddrV4,
+    transit_port: u16,
+) -> crate::startup::facade::ServerBuilder {
     Server::builder(identity(server_seed))
         .allow(AllowList::new([key(client_seed)]).unwrap())
         .handler(move |_peer, mut stream: ServiceStream| {
@@ -198,8 +218,6 @@ fn composed_server(
         }))
         .fallback(Fallback::Signal)
         .publish_address(PublishAddress::Off)
-        .build()
-        .unwrap()
 }
 
 async fn crossed_client_is_refused(

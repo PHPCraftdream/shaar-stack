@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use iroh_base::PublicKey;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, UdpSocket};
+use tokio::net::UdpSocket;
 use tokio::sync::{Semaphore, oneshot};
 
 use crate::config::ServerConfig;

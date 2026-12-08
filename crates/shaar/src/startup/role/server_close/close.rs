@@ -29,10 +29,6 @@ type StopWatch = (
 
 /// Everything the live role owns, kept together so cancellation strands nothing.
 pub(in crate::startup::role) struct ServerParts {
-    /// The stream-budget registration of this Server key, when a program budget is on.
-    pub(in crate::startup::role) budget: Option<ServerBudget>,
-    /// Held while the account counts toward the shares; released once the sessions joined.
-    pub(in crate::startup::role) activation: Option<Activation>,
     pub(in crate::startup::role) start: SharedResourcesStart,
     pub(in crate::startup::role) resources: SharedResources,
     /// This Server identity's bootstrap hosts, carried to its spray responder independently of the
@@ -77,6 +73,11 @@ pub(in crate::startup::role) struct ServerParts {
     /// The keeper of the router mapping of the endpoint's port (leaf PORT-1, step 3c); stopped,
     /// which deletes the mapping, by the joined close, and ended by `Drop` otherwise.
     pub(in crate::startup::role) mapping: Option<crate::network::ports::mapping::Keeper>,
+    /// The stream-budget registration of this Server key, when a program budget is on. The two
+    /// budget fields come last, so that a drop releases them after the session set.
+    pub(in crate::startup::role) budget: Option<ServerBudget>,
+    /// Held while the account counts toward the shares; released once the sessions joined.
+    pub(in crate::startup::role) activation: Option<Activation>,
     /// Test seam: the next hit session starts with a synthetic path loss.
     #[cfg(test)]
     pub(in crate::startup::role) force_next_hit_path_loss: bool,

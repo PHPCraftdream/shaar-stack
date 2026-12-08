@@ -25,6 +25,7 @@ mod tests;
 
 use std::fmt;
 use std::num::NonZeroU32;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crate::network::{Activation, Registration, RegistryBudget, RegistryBudgetError, StreamGate};
@@ -52,11 +53,6 @@ impl ProgramTotals {
     pub const fn new(streams: Option<NonZeroU32>) -> Self {
         Self { streams }
     }
-
-    /// The configured program-wide stream cap.
-    pub const fn streams(self) -> Option<NonZeroU32> {
-        self.streams
-    }
 }
 
 /// Fixed, redacted budget setup or activation failure.
@@ -65,6 +61,8 @@ impl ProgramTotals {
 pub enum BudgetError {
     /// Different process totals were requested after installation.
     ConflictingTotals,
+    /// A Server was built before the budget was installed, so it would stay outside it.
+    ServerBuiltBeforeInstall,
     /// A server supplied zero weight.
     ZeroWeight,
     /// Registered weights exceed the representable sum.
@@ -77,6 +75,9 @@ impl fmt::Display for BudgetError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::ConflictingTotals => "program budget totals conflict with installed totals",
+            Self::ServerBuiltBeforeInstall => {
+                "a Server was built before the program budget was installed"
+            }
             Self::ZeroWeight => "budget weight must be nonzero",
             Self::WeightSumOverflow => "budget weight sum overflows",
             Self::Registry => "program budget operation failed",
@@ -104,6 +105,8 @@ pub struct ProgramBudget {
 }
 
 static PROGRAM_BUDGET: OnceLock<Mutex<Option<ProgramBudget>>> = OnceLock::new();
+/// Set when a Server was built while no budget was installed: a later `install` would not reach it.
+static UNBUDGETED_SERVER: AtomicBool = AtomicBool::new(false);
 
 impl ProgramBudget {
     fn installed() -> Option<Self> {
@@ -113,6 +116,15 @@ impl ProgramBudget {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone()
         })
+    }
+
+    /// The installed budget a new Server joins; remembers that a Server was built without one.
+    fn for_new_server() -> Option<Self> {
+        let installed = Self::installed();
+        if installed.is_none() {
+            UNBUDGETED_SERVER.store(true, Ordering::Relaxed);
+        }
+        installed
     }
 
     #[cfg(test)]
@@ -125,7 +137,8 @@ impl ProgramBudget {
         })
     }
 
-    /// Installs the budget once; identical totals share the installed budget.
+    /// Installs the budget once; identical totals share the installed budget. Install before
+    /// the first Server is built: a Server built earlier is outside the budget, so that fails.
     pub fn install(totals: ProgramTotals) -> Result<Self, BudgetError> {
         let mut installed = PROGRAM_BUDGET
             .get_or_init(|| Mutex::new(None))
@@ -137,6 +150,9 @@ impl ProgramBudget {
             } else {
                 Err(BudgetError::ConflictingTotals)
             };
+        }
+        if UNBUDGETED_SERVER.load(Ordering::Relaxed) {
+            return Err(BudgetError::ServerBuiltBeforeInstall);
         }
         let budget =
             RegistryBudget::new(totals.streams.map(NonZeroU32::get)).map_err(BudgetError::from)?;
@@ -169,6 +185,9 @@ impl ServerBudget {
         key: &PeerKey,
         weight: u32,
     ) -> Result<Option<Self>, BudgetError> {
+        if weight == 0 {
+            return Err(BudgetError::ZeroWeight);
+        }
         if budget.total.streams.is_none() {
             return Ok(None);
         }

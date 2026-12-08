@@ -234,7 +234,7 @@ impl ServerBuilder {
         }
         let selected = self
             .budget
-            .or_else(|| ProgramBudget::installed().map(|budget| (budget, 1)));
+            .or_else(|| ProgramBudget::for_new_server().map(|budget| (budget, 1)));
         let server_budget = match selected {
             Some((budget, weight)) => {
                 ServerBudget::register(&budget, &PeerKey::of(&self.identity), weight)
@@ -284,7 +284,7 @@ impl Server {
         let allow = AllowList::read(config.allowlist_path())
             .await
             .map_err(SdkError::AllowList)?;
-        Ok(Self::from_config(config, identity, allow)?)
+        Self::from_config(config, identity, allow)
     }
 
     /// [`Self::from_config_file`] for a key file that `key encrypt` made: `password` opens it.
@@ -301,7 +301,7 @@ impl Server {
         let allow = AllowList::read(config.allowlist_path())
             .await
             .map_err(SdkError::AllowList)?;
-        Ok(Self::from_config(config, identity, allow)?)
+        Self::from_config(config, identity, allow)
     }
 
     /// A Server over an already validated configuration; the service is its
@@ -312,7 +312,7 @@ impl Server {
         allow: AllowList,
     ) -> Result<Self, SdkError> {
         let service = Service::Target(config.target());
-        let budget = ProgramBudget::installed()
+        let budget = ProgramBudget::for_new_server()
             .map(|budget| ServerBudget::register(&budget, &PeerKey::of(&identity), 1))
             .transpose()
             .map_err(SdkError::Budget)?
@@ -326,6 +326,12 @@ impl Server {
             log_sink: None,
             budget,
         })
+    }
+
+    /// Whether this Server draws on a program stream budget.
+    #[cfg(test)]
+    pub(crate) fn has_stream_budget(&self) -> bool {
+        self.budget.is_some()
     }
 
     /// Replaces the service, for example to serve a configuration file's
@@ -463,6 +469,10 @@ impl Server {
 }
 
 /// The composed shape: the shared role owns DHT publication, signaling and fallback.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the composed shape takes the destructured parts of the Server as they are"
+)]
 async fn composed(
     config: &mut ServerConfig,
     identity: &Identity,

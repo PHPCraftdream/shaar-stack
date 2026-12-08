@@ -185,6 +185,7 @@ async fn the_hit_accept_arm_admits_serves_and_joins_a_delivered_hit_session() {
                 Limits::default(),
                 &config,
                 Some(&handler),
+                None,
                 &mut shutdown,
             );
             tokio::pin!(loop_fut);

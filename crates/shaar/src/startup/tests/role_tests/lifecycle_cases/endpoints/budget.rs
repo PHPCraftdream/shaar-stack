@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use tokio::sync::oneshot;
 
-use super::super::super::fixtures::identity;
+use super::super::fixtures::identity;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn isolated_program_budget_tracks_server_lifecycle_weights() {
@@ -138,20 +138,19 @@ async fn isolated_program_budget_tracks_server_lifecycle_weights() {
         client_b.connect_with_path().await,
         Err(SdkError::Forward(ForwardError::LimitReached))
     ));
-    let (failed_controls_tx, _failed_controls) = tokio::sync::mpsc::channel(4);
-    let (failed_done_tx, _failed_done) = tokio::sync::mpsc::channel(4);
-    let failed_a = server(
-        SERVER_A,
-        CLIENT_A,
-        budget.clone(),
-        3,
-        failed_controls_tx,
-        failed_done_tx,
-    )
-    .bind(server_b.local_addr().expect("B address"))
-    .start()
-    .await;
-    assert!(failed_a.is_err(), "A start fails on B's occupied address");
+    let failed_a = Server::builder(identity(SERVER_A))
+        .allow(AllowList::new([crate::identity::PeerKey::of(&identity(CLIENT_A))]).unwrap())
+        .handler(|_peer, _stream: ServiceStream| async {})
+        .bind(server_b.local_addr().expect("B address"))
+        .budget(budget.clone(), 3)
+        .build()
+        .expect("budgeted server builds")
+        .start()
+        .await;
+    assert!(
+        matches!(failed_a, Err(SdkError::Network(_))),
+        "A start fails on B's occupied address"
+    );
     assert!(
         matches!(
             client_b.connect_with_path().await,
@@ -160,7 +159,22 @@ async fn isolated_program_budget_tracks_server_lifecycle_weights() {
         "failed A start leaves B's four-slot quota unchanged"
     );
     release_all(b_holds, &mut b_done).await;
-    let b_temporary = exchange_and_hold(&client_b, b"B-quota-hold-001", &mut b_controls).await;
+    // No ghost share: with A absent B refills its four slots, and the fifth is refused.
+    let mut b_refill = Vec::new();
+    for request in [
+        b"B-refill-0000001",
+        b"B-refill-0000002",
+        b"B-refill-0000003",
+        b"B-refill-0000004",
+    ] {
+        b_refill.push(exchange_and_hold(&client_b, request, &mut b_controls).await);
+    }
+    assert!(matches!(
+        client_b.connect_with_path().await,
+        Err(SdkError::Forward(ForwardError::LimitReached))
+    ));
+    let b_temporary = b_refill.pop().expect("four refilled streams");
+    release_all(b_refill, &mut b_done).await;
 
     let (a_controls_tx, mut a_controls) = tokio::sync::mpsc::channel(4);
     let (a_done_tx, mut a_done) = tokio::sync::mpsc::channel(4);

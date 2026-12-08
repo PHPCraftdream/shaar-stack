@@ -16,7 +16,7 @@ async fn composed_plain_connect_is_local_hop_and_remote_budget_refusal_is_io_clo
     let calls = Arc::new(AtomicUsize::new(0));
     let server = timeout(
         WAIT,
-        composed_server(
+        composed_server_builder(
             0x49,
             0x4A,
             b"unused",
@@ -25,6 +25,8 @@ async fn composed_plain_connect_is_local_hop_and_remote_budget_refusal_is_io_clo
             transit_port,
         )
         .budget(budget, 1)
+        .build()
+        .unwrap()
         .start(),
     )
     .await
@@ -58,15 +60,17 @@ async fn composed_plain_connect_is_local_hop_and_remote_budget_refusal_is_io_clo
         .await
         .expect("plain composed connect completes its local hop")
         .expect("local TCP hop succeeds before remote admission");
-    plain
-        .write_all(b"plain-hop-refused-remotely")
-        .await
-        .unwrap();
+    // The Server may close the hop before this write lands.
+    let _ = plain.write_all(b"plain-hop-refused-remotely").await;
     let mut observed = Vec::new();
     let io_result = timeout(WAIT, plain.read_to_end(&mut observed))
         .await
         .expect("remote refusal closes the local hop");
     assert!(io_result.is_err() || observed.is_empty());
+    assert!(
+        calls.load(Ordering::SeqCst) <= 1,
+        "the refused plain open reached no second handler"
+    );
     assert!(matches!(
         timeout(WAIT, client.connect_with_path())
             .await
@@ -250,6 +254,9 @@ async fn two_composed_servers_keep_the_second_alive_when_the_first_shuts_down() 
     );
     assert_eq!(calls_a.load(Ordering::SeqCst), 2);
 
+    client_a.shutdown().await.unwrap();
+    server_a.shutdown().await.unwrap();
+    transit.close().await.unwrap();
     drop(bootstrap);
 }
 
@@ -274,7 +281,7 @@ async fn weighted_composed_servers_enforce_shared_budget_and_reopen_after_releas
         transit_port: u16,
         ready: mpsc::Sender<oneshot::Sender<()>>,
         done: mpsc::Sender<()>,
-    ) -> Server {
+    ) -> crate::startup::facade::ServerBuilder {
         Server::builder(identity(server_seed))
             .allow(AllowList::new([key(client_seed)]).unwrap())
             .handler(move |_peer, mut stream: ServiceStream| {
@@ -282,7 +289,7 @@ async fn weighted_composed_servers_enforce_shared_budget_and_reopen_after_releas
                 let done = done.clone();
                 async move {
                     let (release, released) = oneshot::channel();
-                    if ready.send(release).is_err() || released.await.is_err() {
+                    if ready.send(release).await.is_err() || released.await.is_err() {
                         return;
                     }
                     let mut request = Vec::new();
@@ -309,8 +316,6 @@ async fn weighted_composed_servers_enforce_shared_budget_and_reopen_after_releas
             }))
             .fallback(Fallback::Signal)
             .publish_address(PublishAddress::Off)
-            .build()
-            .unwrap()
     }
 
     async fn handler_ready(rx: &mut mpsc::Receiver<oneshot::Sender<()>>) -> oneshot::Sender<()> {
@@ -352,6 +357,8 @@ async fn weighted_composed_servers_enforce_shared_budget_and_reopen_after_releas
             done_tx.clone(),
         )
         .budget(budget.clone(), 3)
+        .build()
+        .unwrap()
         .start(),
     )
     .await
@@ -368,6 +375,8 @@ async fn weighted_composed_servers_enforce_shared_budget_and_reopen_after_releas
             done_tx.clone(),
         )
         .budget(budget.clone(), 1)
+        .build()
+        .unwrap()
         .start(),
     )
     .await
@@ -376,30 +385,16 @@ async fn weighted_composed_servers_enforce_shared_budget_and_reopen_after_releas
     let client_a = client_of(CLIENT_A, &server_a).await.unwrap();
     let client_b = client_of(CLIENT_B, &server_b).await.unwrap();
 
-    let mut held_a = Vec::new();
-    for _ in 0..6 {
-        let stream = timeout(WAIT, client_a.connect_with_path())
-            .await
-            .expect("A stream open resolves")
-            .expect("A stream is admitted");
-        let release = handler_ready(&mut ready_a_rx).await;
-        held_a.push((stream, release));
-    }
-    assert!(matches!(
-        timeout(WAIT, client_a.connect_with_path())
-            .await
-            .expect("A seventh open resolves"),
-        Err(SdkError::Forward(ForwardError::LimitReached))
-    ));
-    // A is capped at six even though B has not used any of its two slots.
+    // B alone holds two: its third open is refused by B's own share, since six of the eight are free.
     let mut held_b = Vec::new();
+    let mut releases = Vec::new();
     for _ in 0..2 {
         let stream = timeout(WAIT, client_b.connect_with_path())
             .await
             .expect("B stream open resolves")
             .expect("B stream is admitted");
-        let release = handler_ready(&mut ready_b_rx).await;
-        held_b.push((stream, release));
+        releases.push(handler_ready(&mut ready_b_rx).await);
+        held_b.push(stream);
     }
     assert!(matches!(
         timeout(WAIT, client_b.connect_with_path())
@@ -407,8 +402,24 @@ async fn weighted_composed_servers_enforce_shared_budget_and_reopen_after_releas
             .expect("B third open resolves"),
         Err(SdkError::Forward(ForwardError::LimitReached))
     ));
+    // A takes its six with B holding two; the seventh is refused.
+    let mut held_a = Vec::new();
+    for _ in 0..6 {
+        let stream = timeout(WAIT, client_a.connect_with_path())
+            .await
+            .expect("A stream open resolves")
+            .expect("A stream is admitted");
+        releases.push(handler_ready(&mut ready_a_rx).await);
+        held_a.push(stream);
+    }
+    assert!(matches!(
+        timeout(WAIT, client_a.connect_with_path())
+            .await
+            .expect("A seventh open resolves"),
+        Err(SdkError::Forward(ForwardError::LimitReached))
+    ));
 
-    for (index, (stream, _)) in held_a.iter_mut().enumerate() {
+    for (index, stream) in held_a.iter_mut().enumerate() {
         stream
             .stream_mut()
             .write_all(format!("A-held-{index}").as_bytes())
@@ -416,7 +427,7 @@ async fn weighted_composed_servers_enforce_shared_budget_and_reopen_after_releas
             .unwrap();
         stream.stream_mut().shutdown().await.unwrap();
     }
-    for (index, (stream, _)) in held_b.iter_mut().enumerate() {
+    for (index, stream) in held_b.iter_mut().enumerate() {
         stream
             .stream_mut()
             .write_all(format!("B-held-{index}").as_bytes())
@@ -424,12 +435,12 @@ async fn weighted_composed_servers_enforce_shared_budget_and_reopen_after_releas
             .unwrap();
         stream.stream_mut().shutdown().await.unwrap();
     }
-    for (_, release) in held_a.iter_mut().chain(held_b.iter_mut()) {
+    for release in releases {
         release
             .send(())
             .expect("handler is held at its confirmation gate");
     }
-    for (index, (mut stream, _)) in held_a.into_iter().enumerate() {
+    for (index, mut stream) in held_a.into_iter().enumerate() {
         let mut reply = Vec::new();
         timeout(WAIT, stream.stream_mut().read_to_end(&mut reply))
             .await
@@ -437,7 +448,7 @@ async fn weighted_composed_servers_enforce_shared_budget_and_reopen_after_releas
             .unwrap();
         assert_eq!(reply, format!("reply:A-held-{index}").as_bytes());
     }
-    for (index, (mut stream, _)) in held_b.into_iter().enumerate() {
+    for (index, mut stream) in held_b.into_iter().enumerate() {
         let mut reply = Vec::new();
         timeout(WAIT, stream.stream_mut().read_to_end(&mut reply))
             .await

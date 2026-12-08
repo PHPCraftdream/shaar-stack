@@ -4,6 +4,8 @@
 
 use super::*;
 use crate::identity::PeerKey;
+use crate::network::Session;
+use crate::startup::resources::SharedResources;
 
 #[cfg(test)]
 impl ServerParts {

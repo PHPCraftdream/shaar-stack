@@ -12,7 +12,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, oneshot};
 
 use crate::identity::PeerKey;
-use crate::network::{Allowlist, Handover, HitDirection, Limits};
+use crate::network::{Allowlist, Handover, HitDirection, HitSink, Limits};
 use crate::path::PathKind;
 use crate::startup::facade::{ProgramBudget, ServerBudget};
 use crate::startup::role::{RoleEvent, ServerRole};
@@ -31,9 +31,12 @@ async fn hit_sessions_share_stream_budget_and_reopening_releases_charge() {
         loop {
             let (mut stream, _) = target_listener.accept().await.unwrap();
             target_tx.send(()).await.unwrap();
-            let mut request = Vec::new();
-            stream.read_to_end(&mut request).await.unwrap();
-            target_done_tx.send(()).await.unwrap();
+            let done = target_done_tx.clone();
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                stream.read_to_end(&mut request).await.unwrap();
+                done.send(()).await.unwrap();
+            });
         }
     });
     let (mut server, log, server_identity, client_identity, transit) =
@@ -113,7 +116,7 @@ async fn hit_sessions_share_stream_budget_and_reopening_releases_charge() {
         let second_server = second_server.expect("second hit is queued at the receiver");
         let second_client = second_client.expect("second client hit session");
         sender.send(second_server).await.unwrap();
-        let blocked_result = second_client.open_stream().await;
+        let blocked_result = driven(&mut run, second_client.open_stream()).await;
         assert!(
             matches!(
                 blocked_result,
@@ -131,10 +134,20 @@ async fn hit_sessions_share_stream_budget_and_reopening_releases_charge() {
             Some(()),
             "first target socket closes"
         );
-        let reopened = second_client
-            .open_stream()
-            .await
-            .expect("dropping the first hit stream releases its exact charge");
+        // The target pump ends after the target socket closed: poll until the charge returns.
+        let reopened = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match driven(&mut run, second_client.open_stream()).await {
+                    Err(crate::network::ForwardError::LimitReached) => {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    other => break other,
+                }
+            }
+        })
+        .await
+        .expect("the first stream's teardown returns its charge in time")
+        .expect("reopening after the release is admitted");
         assert_eq!(target_rx.recv().await, Some(()), "reopening reaches target");
         drop(reopened);
         assert_eq!(
@@ -155,12 +168,23 @@ async fn hit_sessions_share_stream_budget_and_reopening_releases_charge() {
             .await
             .expect("run exits after shutdown")
             .expect("run succeeds");
-        drop((held_stream, first_client, transit));
+        drop((first_client, transit));
         second_client
     };
     server.shutdown().await.unwrap();
     drop(second_client);
     target.abort();
+}
+
+/// Awaits `future` while the Server loop keeps running; the loop ending early fails the test.
+async fn driven<T>(
+    run: &mut (impl std::future::Future<Output = Result<(), crate::startup::StartupError>> + Unpin),
+    future: impl std::future::Future<Output = T>,
+) -> T {
+    tokio::select! {
+        result = run => panic!("Server loop ended early: {result:?}"),
+        value = future => value,
+    }
 }
 
 /// Explicit forced initial path loss exercises the real hit loop, resume handshake, and shared gate.
@@ -225,45 +249,42 @@ async fn hit_resume_replacement_forced_path_loss_keeps_budget_charge_until_escap
         server.start().await.unwrap();
 
         let limits = Limits::new(2).unwrap();
-        let server_handover = Handover::new(
+        let server_key = key(&server_identity);
+        let client_key = key(&client_identity);
+        // Both ends deliver through a sink, as in the product: that makes a hit session resumable.
+        let (server_sink, server_rx) = HitSink::channel(Handover::new(
             &server_identity,
-            &[key(&client_identity)],
+            &[client_key],
             limits,
             Arc::new(Semaphore::new(2)),
-        );
-        let client_handover = Handover::new(
+        ));
+        let (client_sink, mut client_rx) = HitSink::channel(Handover::new(
             &client_identity,
-            &[key(&server_identity)],
+            &[server_key],
             limits,
             Arc::new(Semaphore::new(2)),
-        );
-        let (first_client_socket, first_client_address) = socket().await;
-        let (first_server_socket, first_server_address) = socket().await;
-        let (first_server, first_client) = tokio::join!(
-            server_handover.open(
-                first_server_socket,
-                first_client_address,
-                HitDirection::Accept,
-                Duration::from_secs(15)
-            ),
-            client_handover.open(
-                first_client_socket,
-                first_server_address,
-                HitDirection::Dial(key(&server_identity)),
-                Duration::from_secs(15)
+        ));
+        let (client_socket, client_address) = socket().await;
+        let (server_socket, server_address) = socket().await;
+        let (server_delivered, client_delivered) = tokio::join!(
+            server_sink.deliver(server_socket, client_address, HitDirection::Accept),
+            client_sink.deliver(
+                client_socket,
+                server_address,
+                HitDirection::Dial(server_key)
             ),
         );
-        let first_server = first_server.expect("initial accepted hit session");
-        let first_client = first_client.expect("initial dialed hit session");
+        assert!(
+            server_delivered && client_delivered,
+            "both hit sessions are delivered"
+        );
+        let first_client = client_rx.recv().await.expect("the client's hit session");
         let client_resume = first_client
             .hit_resume()
-            .expect("client keeps hit socket for resume");
+            .expect("the client keeps its hit socket for a resume");
         drop(first_client);
-
-        let (hit_tx, hit_rx) = tokio::sync::mpsc::channel(1);
-        server.install_hit_receiver_for_tests(hit_rx).unwrap();
-        hit_tx.send(first_server).await.unwrap();
-        server.force_next_hit_path_loss_for_tests();
+        server.install_hit_receiver_for_tests(server_rx).unwrap();
+        server.force_next_hit_path_loss_for_tests().unwrap();
 
         let (stop, stop_rx) = oneshot::channel();
         let second_client = {
