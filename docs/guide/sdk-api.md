@@ -110,7 +110,10 @@ also accept the key directly with `address_key(AddressKey)`. The two are mutuall
 exclusive (`build` refuses the combination with a fixed `SdkError::Setup` text
 that names both options). An in-memory key never appears in the generated ktav
 text, the config text or any filesystem path — the built `Server` config reports
-`publish_address: Encrypted` with `address_key_file: None`.
+`publish_address: Encrypted` with `address_key_file: None`; a `Server`
+rebuilt with `Server::from_config` on a clone of that config carries no key
+and fails closed on `start` with
+`SdkError::Startup(StartupError::AddressKey)` before binding anything.
 
 The key is a 32-byte secret (`shaar::identity::AddressKey`) with redacted `Debug`,
 no `Clone` and zeroizing storage; the Server seals its published address record
