@@ -124,7 +124,7 @@ impl Inner {
             .sum();
         let leftover = total_value.saturating_sub(distributed);
         // BTreeMap iteration is ascending by key; a stable sort keeps ties ascending.
-        remainder_order.sort_by(|a, b| b.1.cmp(&a.1));
+        remainder_order.sort_by_key(|entry| std::cmp::Reverse(entry.1));
         for (key, _) in remainder_order
             .into_iter()
             .take(usize::try_from(leftover).unwrap_or(usize::MAX))
@@ -139,7 +139,9 @@ impl Inner {
 /// Locks `state`, recovering from poisoning by taking the guarded data: a prior panic in a
 /// critical section must not turn later use or drops into a panic.
 fn lock_inner(state: &Mutex<Inner>) -> std::sync::MutexGuard<'_, Inner> {
-    state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// A cloneable handle to one program-wide stream budget.
@@ -176,11 +178,7 @@ impl Budget {
     /// when the last handle for a key is dropped while that key has no live activation, the
     /// reservation is returned. Registering an existing key requires the same weight; a
     /// conflicting weight is refused without touching the live identity.
-    pub(crate) fn register(
-        &self,
-        key: [u8; 32],
-        weight: u32,
-    ) -> Result<Registration, BudgetError> {
+    pub(crate) fn register(&self, key: [u8; 32], weight: u32) -> Result<Registration, BudgetError> {
         let mut guard = self.lock();
         // A plain reference lets the fields below be borrowed separately.
         let inner = &mut *guard;
@@ -289,12 +287,11 @@ impl Budget {
         if !account.is_active() {
             return Err(BudgetError::NotActive);
         }
-        if let Some(total) = inner.total {
-            if u64::from(account.charges) >= u64::from(account.quota)
-                || inner.total_charges >= u64::from(total.get())
-            {
-                return Err(BudgetError::LimitReached);
-            }
+        if let Some(total) = inner.total
+            && (u64::from(account.charges) >= u64::from(account.quota)
+                || inner.total_charges >= u64::from(total.get()))
+        {
+            return Err(BudgetError::LimitReached);
         }
         account.charges += 1;
         inner.total_charges += 1;
@@ -441,10 +438,10 @@ impl Drop for ChargeGuard {
         let inner = &mut *guard;
         // A retired generation releases only its global charge: the current account is never
         // debited or credited by a guard of a former activation.
-        if let Some(account) = inner.accounts.get_mut(&self.key) {
-            if account.generation == self.generation {
-                account.charges = account.charges.saturating_sub(1);
-            }
+        if let Some(account) = inner.accounts.get_mut(&self.key)
+            && account.generation == self.generation
+        {
+            account.charges = account.charges.saturating_sub(1);
         }
         inner.total_charges = inner.total_charges.saturating_sub(1);
     }

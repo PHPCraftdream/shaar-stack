@@ -41,8 +41,14 @@ fn weighted_shares_conserve_total_independent_of_registration_order() {
         assert_eq!(budget.quota(light), Some(2));
         let heavy_guards = take_all(&budget, heavy, 6);
         let light_guards = take_all(&budget, light, 2);
-        assert!(matches!(budget.try_charge(heavy), Err(BudgetError::LimitReached)));
-        assert!(matches!(budget.try_charge(light), Err(BudgetError::LimitReached)));
+        assert!(matches!(
+            budget.try_charge(heavy),
+            Err(BudgetError::LimitReached)
+        ));
+        assert!(matches!(
+            budget.try_charge(light),
+            Err(BudgetError::LimitReached)
+        ));
         assert_eq!(budget.total_charges(), 8);
         drop(heavy_guards);
         drop(light_guards);
@@ -60,7 +66,10 @@ fn single_key_receives_the_whole_total() {
     let activation = registration.activate().expect("activate");
     assert_eq!(budget.quota(only), Some(8));
     let guards = take_all(&budget, only, 8);
-    assert!(matches!(budget.try_charge(only), Err(BudgetError::LimitReached)));
+    assert!(matches!(
+        budget.try_charge(only),
+        Err(BudgetError::LimitReached)
+    ));
     drop(guards);
     assert!(budget.try_charge(only).is_ok());
     drop(activation);
@@ -86,7 +95,10 @@ fn more_keys_than_slots_leaves_zero_quota_keys_refused() {
     assert_eq!(budget.quota(keys[2]), Some(0));
     let first_guards = take_all(&budget, keys[0], 1);
     let second_guards = take_all(&budget, keys[1], 1);
-    assert!(matches!(budget.try_charge(keys[2]), Err(BudgetError::LimitReached)));
+    assert!(matches!(
+        budget.try_charge(keys[2]),
+        Err(BudgetError::LimitReached)
+    ));
     drop(first_guards);
     drop(second_guards);
     drop(activations);
@@ -147,7 +159,10 @@ fn zero_weight_and_sum_overflow_are_rejected_without_mutation() {
         budget.register(first, u32::MAX),
         Err(BudgetError::ConflictingWeight)
     ));
-    assert!(matches!(budget.try_charge(refused), Err(BudgetError::NotActive)));
+    assert!(matches!(
+        budget.try_charge(refused),
+        Err(BudgetError::NotActive)
+    ));
     assert_eq!(budget.quota(refused), Some(0));
     assert_eq!(budget.charges(first), Some(0));
     // An invalid reweight leaves the state untouched.
@@ -174,7 +189,10 @@ fn duplicate_activations_share_one_account_and_late_guards_release_only_the_glob
     let registration = budget.register(shared, 2).expect("register");
     let first = registration.activate().expect("first activation");
     let guard = budget.try_charge(shared).expect("charge");
-    let second = registration.clone().activate().expect("duplicate activation");
+    let second = registration
+        .clone()
+        .activate()
+        .expect("duplicate activation");
     // A duplicate registration with a conflicting weight must not touch the live identity.
     assert!(matches!(
         budget.register(shared, 3),
@@ -183,7 +201,10 @@ fn duplicate_activations_share_one_account_and_late_guards_release_only_the_glob
     drop(first);
     assert!(budget.try_charge(shared).is_ok());
     drop(second);
-    assert!(matches!(budget.try_charge(shared), Err(BudgetError::NotActive)));
+    assert!(matches!(
+        budget.try_charge(shared),
+        Err(BudgetError::NotActive)
+    ));
     // The last activation dropped: the per-key usage of the old generation is cleared,
     // but its live guard keeps its charge in the program total until the guard drops.
     assert_eq!(budget.charges(shared), Some(0));
@@ -265,21 +286,36 @@ fn reweight_changes_new_admission_only_and_release_restores_it() {
     assert_eq!(budget.quota(heavy), Some(4));
     assert_eq!(budget.quota(light), Some(4));
     assert_eq!(budget.charges(heavy), Some(8));
-    assert!(matches!(budget.try_charge(heavy), Err(BudgetError::LimitReached)));
-    assert!(matches!(budget.try_charge(light), Err(BudgetError::LimitReached)));
+    assert!(matches!(
+        budget.try_charge(heavy),
+        Err(BudgetError::LimitReached)
+    ));
+    assert!(matches!(
+        budget.try_charge(light),
+        Err(BudgetError::LimitReached)
+    ));
     // Reweight toward the light key; the held charges survive untouched.
     budget.reweight(light, 3).expect("reweight");
     assert_eq!(budget.quota(heavy), Some(2));
     assert_eq!(budget.quota(light), Some(6));
     assert_eq!(budget.charges(heavy), Some(8));
-    assert!(matches!(budget.try_charge(light), Err(BudgetError::LimitReached)));
+    assert!(matches!(
+        budget.try_charge(light),
+        Err(BudgetError::LimitReached)
+    ));
     // Releasing every held guard restores admission under the new weights.
     drop(held);
     assert_eq!(budget.total_charges(), 0);
     let heavy_guards = take_all(&budget, heavy, 2);
     let light_guards = take_all(&budget, light, 6);
-    assert!(matches!(budget.try_charge(heavy), Err(BudgetError::LimitReached)));
-    assert!(matches!(budget.try_charge(light), Err(BudgetError::LimitReached)));
+    assert!(matches!(
+        budget.try_charge(heavy),
+        Err(BudgetError::LimitReached)
+    ));
+    assert!(matches!(
+        budget.try_charge(light),
+        Err(BudgetError::LimitReached)
+    ));
     drop(heavy_guards);
     drop(light_guards);
     drop(light_active);
@@ -307,16 +343,11 @@ fn sealed_budget_refuses_a_late_total_change() {
     let budget = capped(8);
     let only = key(15);
     let registration = budget.register(only, 1).expect("register");
-    budget
-        .set_total(Some(16))
-        .expect("total before activation");
+    budget.set_total(Some(16)).expect("total before activation");
     let activation = registration.activate().expect("activate");
     assert_eq!(budget.set_total(None), Err(BudgetError::InvalidTotal));
     assert_eq!(budget.set_total(Some(0)), Err(BudgetError::InvalidTotal));
-    assert_eq!(
-        budget.set_total(Some(4)),
-        Err(BudgetError::InvalidTotal)
-    );
+    assert_eq!(budget.set_total(Some(4)), Err(BudgetError::InvalidTotal));
     assert_eq!(budget.quota(only), Some(16));
     drop(activation);
     drop(registration);
@@ -368,7 +399,9 @@ fn concurrent_charge_drop_and_membership_changes_stay_within_total() {
             start.wait();
             for round in 0..100 {
                 let activation = changer_registration.activate().expect("activate changer");
-                budget.reweight(changer, 1 + (round % 3) as u32).expect("reweight");
+                budget
+                    .reweight(changer, 1 + (round % 3) as u32)
+                    .expect("reweight");
                 drop(budget.try_charge(changer).ok());
                 // Dropping the activation deactivates the changer; guards of its former
                 // generation release only their global charge, never the new generation's
