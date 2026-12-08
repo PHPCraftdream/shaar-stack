@@ -1,0 +1,6 @@
+//! Test entry points of the secure wire/transport leaf: loopback fixtures
+//! only, real time, fresh certificates and ports per test.
+
+mod fixtures;
+mod transport;
+mod wire;
