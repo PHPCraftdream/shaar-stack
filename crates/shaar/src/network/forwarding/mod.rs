@@ -189,18 +189,18 @@ impl Drop for CloseOnExit<'_> {
 /// Setup future of one gated or ungated worker: consumes the stream, performs
 /// the shape-specific setup (target connect or admission ack; the request read
 /// unless the gate already did it) and returns the stream with its artifact.
-pub(super) type SetupFut<S> =
+type SetupFut<S> =
     Pin<Box<dyn Future<Output = Result<(pump::Stream, S), ForwardError>> + Send>>;
 
 /// Long-lived body of one worker after a successful setup (pump or handler).
-pub(super) type RunFut = Pin<Box<dyn Future<Output = WorkerResult> + Send>>;
+type RunFut = Pin<Box<dyn Future<Output = WorkerResult> + Send>>;
 
 /// Builds one worker's setup stage; `read` says the gated worker already read
 /// the request. The factory aliases keep the function signatures simple and
 /// carry the `Send + Sync` bounds `JoinSet::spawn` needs.
-pub(super) type SetupFactory<S> = Arc<dyn Fn(pump::Stream, bool) -> SetupFut<S> + Send + Sync>;
+type SetupFactory<S> = Arc<dyn Fn(pump::Stream, bool) -> SetupFut<S> + Send + Sync>;
 /// Builds one worker's long-lived body after a successful setup.
-pub(super) type RunFactory<S> = Arc<dyn Fn(pump::Stream, S) -> RunFut + Send + Sync>;
+type RunFactory<S> = Arc<dyn Fn(pump::Stream, S) -> RunFut + Send + Sync>;
 
 /// The server-side admission gate of one served session: the Server identity's
 /// budget account plus the local service-slot semaphore. Leaf C wires it into
@@ -511,7 +511,7 @@ impl Session {
     /// all service slots are busy under a gate; that extra worker never becomes
     /// a seventeenth concurrent service worker), joined before returning, `stop`
     /// closes the session. cancel-safe: NO — see [`Session::serve`].
-    pub(super) async fn serve_loop<S: Send + 'static>(
+    async fn serve_loop<S: Send + 'static>(
         &mut self,
         stop: impl Future<Output = ()>,
         gate: Option<&StreamGate>,
