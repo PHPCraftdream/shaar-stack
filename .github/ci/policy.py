@@ -110,6 +110,7 @@ RULES = (
     ("docs/guide/examples/server", ("sdk-config",)),
     ("docs/guide/examples/client", ("sdk-config",)),
     ("crates/shaar/src/network/signaling/", ("sdk-signaling",)),
+    ("crates/shaar/src/network/admission/budget/", ("sdk-admission",)),
     ("crates/shaar/src/network/admission/", ("sdk-admission",)),
     ("crates/shaar/src/network/forwarding/", ("sdk-forwarding",)),
 )
