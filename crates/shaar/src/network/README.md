@@ -2,7 +2,7 @@
 
 `Endpoint` binds one native socket with the Minimal preset, no n0 preset, relay,
 port mapping or external lookup. The caller supplies the exact public peer key
-and native socket address. It offers only `shaar/tcp/1` and never exposes early
+and native socket address. It offers only `shaar/tcp/2` and never exposes early
 data, a raw iroh builder/connection, or a cloneable endpoint. The crate-private
 identity bridge clones the safe SecretKey object, not seed bytes.
 
@@ -78,11 +78,14 @@ This accepts endpoint admission, not the entire P06 stage.
 ## Fixed-target forwarding
 
 `Session::forward(tcp)` owns one local TCP socket and one bidirectional QUIC stream.
-It admits at most 16 calls without queued admission. Under `shaar/tcp/1`, the client
+It admits at most 16 calls without queued admission. Under `shaar/tcp/2`, the client
 writes request byte 1; the server reads it before opening its locally configured,
 validated nonzero loopback target. No peer supplies a host or port. Server status
-0 means target connected, 1 means target unavailable, 2 means invalid request.
-Unknown request/status values fail closed. Setup is bounded by ten seconds. No
+0 means target connected, 1 means target unavailable, 2 means invalid request, and 3
+means the peer's stream-budget limit was reached: status 3 carries no body — the
+server sends the one status byte and then finishes its send direction (FIN) — and
+the client maps it to the typed `ForwardError::LimitReached`. Unknown
+request/status values fail closed. Setup is bounded by ten seconds. No
 TCP application bytes are read by the client pump before a successful status.
 
 `Session::serve(target, stop)` owns at most 16 tasks in a JoinSet and never accepts
@@ -92,6 +95,17 @@ and borrowed TCP halves, not additional per-half Arc allocations. EOF finishes o
 the corresponding write direction; a completed QUIC send also awaits its final ACK
 or peer stop. Stream failure/cancellation resets the affected pair, not the session.
 Typed error mapping inspects actual backend error variants, never peer text.
+The server-side stream gate (`StreamGate`) exists in the forwarding module, but
+**no gate is installed in the product yet**: until a wiring leaf passes a gate
+into the serving path, the served loop runs ungated and every admission is
+unchanged. A gate built over an uncapped budget (`None` total) preserves the
+existing behavior; a finite gate affects only newly admitted service streams,
+never streams already admitted. While all 16 local service slots are busy under
+a gate, the accept loop admits at most one additional bounded setup-only OPEN
+slot; that extra worker never becomes a seventeenth concurrent service worker.
+When all slots are busy the extra worker waits inside its setup deadline and
+re-charges the budget at the actual admission, so local slot backpressure never
+surfaces as a false quota response (status 3) to the peer.
 
 On `stop`, serve closes the session, aborts outstanding workers and awaits every
 terminal result. Per-stream I/O failures are counted and isolated; worker panic is

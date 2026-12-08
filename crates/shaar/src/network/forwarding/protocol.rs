@@ -8,11 +8,14 @@ use tokio::{
 
 use super::{ForwardError, pump::Stream};
 
-const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 const OPEN: u8 = 1;
 const READY: u8 = 0;
 const TARGET_FAILED: u8 = 1;
 const BAD_REQUEST: u8 = 2;
+/// Refusal of a valid OPEN by the peer's stream budget; never sent for a
+/// malformed request (that stays BAD_REQUEST) or a failed target connect.
+pub(super) const LIMIT_REACHED: u8 = 3;
 
 fn frame_error(error: io::Error) -> ForwardError {
     if error.kind() == io::ErrorKind::UnexpectedEof {
@@ -40,6 +43,7 @@ pub(super) async fn open(connection: &Connection) -> Result<Stream, ForwardError
         match status[0] {
             READY => Ok(stream),
             TARGET_FAILED => Err(ForwardError::TargetUnavailable),
+            LIMIT_REACHED => Err(ForwardError::LimitReached),
             _ => Err(ForwardError::Protocol),
         }
     })
@@ -48,8 +52,11 @@ pub(super) async fn open(connection: &Connection) -> Result<Stream, ForwardError
 }
 
 /// Reads the one request byte; anything but OPEN is answered with BAD_REQUEST.
+/// Shared by the ungated setup stages and the gated worker, which must decide
+/// the budget charge only after a valid OPEN so a malformed request keeps
+/// answering `2` at any quota.
 /// cancel-safe: NO — consumed request bytes are not replayed.
-async fn request(stream: &mut Stream) -> Result<(), ForwardError> {
+pub(super) async fn read_request(stream: &mut Stream) -> Result<(), ForwardError> {
     let mut request = [0];
     AsyncReadExt::read_exact(&mut stream.recv, &mut request)
         .await
@@ -68,21 +75,32 @@ pub(super) async fn target(
     target: SocketAddr,
 ) -> Result<TcpStream, ForwardError> {
     tokio::time::timeout(SETUP_TIMEOUT, async {
-        request(stream).await?;
-        let tcp = match TcpStream::connect(target).await {
-            Ok(tcp) => tcp,
-            Err(_) => {
-                reject(stream, TARGET_FAILED).await?;
-                return Err(ForwardError::TargetUnavailable);
-            }
-        };
-        AsyncWriteExt::write_all(&mut stream.send, &[READY])
-            .await
-            .map_err(ForwardError::from_io)?;
-        Ok(tcp)
+        read_request(stream).await?;
+        connect_admitted(stream, target).await
     })
     .await
     .map_err(|_| ForwardError::Deadline)?
+}
+
+/// The connect-and-acknowledge half of [`target`] without the request read:
+/// the gated worker has already read and charged the request under its own
+/// single setup deadline. A refused open never dials; a failed connect after
+/// admission still answers `TARGET_FAILED`.
+pub(super) async fn connect_admitted(
+    stream: &mut Stream,
+    target: SocketAddr,
+) -> Result<TcpStream, ForwardError> {
+    let tcp = match TcpStream::connect(target).await {
+        Ok(tcp) => tcp,
+        Err(_) => {
+            reject(stream, TARGET_FAILED).await?;
+            return Err(ForwardError::TargetUnavailable);
+        }
+    };
+    AsyncWriteExt::write_all(&mut stream.send, &[READY])
+        .await
+        .map_err(ForwardError::from_io)?;
+    Ok(tcp)
 }
 
 /// In-process serving: answers a valid request with READY and opens no TCP
@@ -90,17 +108,23 @@ pub(super) async fn target(
 /// cancel-safe: NO — same as [`target`].
 pub(super) async fn admit(stream: &mut Stream) -> Result<(), ForwardError> {
     tokio::time::timeout(SETUP_TIMEOUT, async {
-        request(stream).await?;
-        AsyncWriteExt::write_all(&mut stream.send, &[READY])
-            .await
-            .map_err(ForwardError::from_io)
+        read_request(stream).await?;
+        send_ready(stream).await
     })
     .await
     .map_err(|_| ForwardError::Deadline)?
 }
 
+/// The acknowledge half of [`admit`] without the request read: the gated
+/// worker has already read and charged the request.
+pub(super) async fn send_ready(stream: &mut Stream) -> Result<(), ForwardError> {
+    AsyncWriteExt::write_all(&mut stream.send, &[READY])
+        .await
+        .map_err(ForwardError::from_io)
+}
+
 /// cancel-safe: NO — a partial status write is terminal, never replayed.
-async fn reject(stream: &mut Stream, status: u8) -> Result<(), ForwardError> {
+pub(super) async fn reject(stream: &mut Stream, status: u8) -> Result<(), ForwardError> {
     AsyncWriteExt::write_all(&mut stream.send, &[status])
         .await
         .map_err(ForwardError::from_io)?;
