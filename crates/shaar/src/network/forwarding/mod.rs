@@ -12,7 +12,7 @@ use std::{
 use iroh::endpoint::{Connection, RecvStream, SendStream, VarInt};
 use tokio::{
     net::TcpStream,
-    sync::{Semaphore, oneshot},
+    sync::{OwnedSemaphorePermit, Semaphore, oneshot},
     task::{JoinError, JoinSet},
 };
 
@@ -234,54 +234,71 @@ impl StreamGate {
     }
 }
 
-/// Charges the gate and takes one local service slot for `stream`, attaching
-/// both to the stream so they live exactly as long as the admitted stream and
-/// release exactly once on every teardown path. A full slot set first releases
-/// the provisional charge and waits inside the caller's setup deadline, then
-/// re-charges at the actual admission: local backpressure must never surface
-/// as a false budget refusal.
+/// Takes one local service slot and charges the gate for `stream`. The charge
+/// is attached to the stream, so it lives exactly as long as the stream (an
+/// escaped handler handle keeps its share) and releases exactly once; the slot
+/// is returned to the worker, which holds it for as long as it runs. A full
+/// slot set refuses early only when the budget has no room (a read-only probe,
+/// never a provisional charge another session could see), otherwise it waits
+/// inside the caller's setup deadline and charges at the real admission: local
+/// backpressure never surfaces as a false budget refusal.
 async fn admit_to_service(
     gate: &StreamGate,
     stream: &mut pump::Stream,
-) -> Result<(), ForwardError> {
-    let mut charge = match gate.charge() {
-        Ok(charge) => Some(charge),
-        Err(_) => {
-            protocol::reject(stream, protocol::LIMIT_REACHED).await?;
-            return Err(ForwardError::LimitReached);
-        }
-    };
+) -> Result<OwnedSemaphorePermit, ForwardError> {
     let permit = match Arc::clone(&gate.slots).try_acquire_owned() {
         Ok(permit) => permit,
         Err(_) => {
-            // All service slots are busy: never hold a charge while waiting,
-            // and re-check the budget at the real admission so local
-            // backpressure never surfaces as a false refusal.
-            drop(charge);
-            let permit = match Arc::clone(&gate.slots).acquire_owned().await {
-                // The slot semaphore is never closed; a close would be a bug.
+            if !gate.budget.has_room(gate.key) {
+                protocol::reject(stream, protocol::LIMIT_REACHED).await?;
+                return Err(ForwardError::LimitReached);
+            }
+            match Arc::clone(&gate.slots).acquire_owned().await {
                 Ok(permit) => permit,
+                // The slot semaphore is never closed; a close would be a bug.
                 Err(_) => return Err(ForwardError::TaskFailure),
-            };
-            charge = match gate.charge() {
-                Ok(charge) => Some(charge),
-                Err(_) => {
-                    protocol::reject(stream, protocol::LIMIT_REACHED).await?;
-                    return Err(ForwardError::LimitReached);
-                }
-            };
-            permit
+            }
         }
     };
-    stream.service_charge = charge;
-    stream.service_slot = Some(permit);
-    Ok(())
+    match gate.charge() {
+        Ok(charge) => {
+            stream.service_charge = Some(charge);
+            Ok(permit)
+        }
+        Err(_) => {
+            drop(permit);
+            protocol::reject(stream, protocol::LIMIT_REACHED).await?;
+            Err(ForwardError::LimitReached)
+        }
+    }
+}
+
+/// Clears the single extra setup-only flag: explicitly once the extra worker is
+/// admitted as a service worker, and on every other end of the worker, panic
+/// included, through `Drop`.
+struct ExtraFlag(Option<Arc<AtomicBool>>);
+
+impl ExtraFlag {
+    fn clear(&mut self) {
+        if let Some(flag) = self.0.take() {
+            flag.store(false, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for ExtraFlag {
+    fn drop(&mut self) {
+        self.clear();
+    }
 }
 
 /// Builds one worker task: read the request, charge and take a slot when
 /// gated, run the shape-specific setup, then the long-lived body. `extra`
 /// marks the single bounded setup-only worker spawned while all service slots
-/// are busy; it clears `extra_busy` on every terminal outcome, panic included.
+/// are busy: it frees the extra flag as soon as it owns a service slot (or on
+/// any other end), so the next excess OPEN is answered too. A gated worker
+/// holds its service slot until its body ends, whether or not the stream
+/// handle outlives the body.
 fn spawn_worker<S: Send + 'static>(
     pair: (SendStream, RecvStream),
     gate: Option<Arc<StreamGate>>,
@@ -291,30 +308,25 @@ fn spawn_worker<S: Send + 'static>(
     run: RunFactory<S>,
 ) -> Pin<Box<dyn Future<Output = WorkerResult> + Send>> {
     Box::pin(async move {
-        struct ClearFlag(Option<Arc<AtomicBool>>);
-        impl Drop for ClearFlag {
-            fn drop(&mut self) {
-                if let Some(flag) = &self.0 {
-                    flag.store(false, Ordering::Relaxed);
-                }
-            }
-        }
-        let _clear = ClearFlag(extra.then(|| Arc::clone(&extra_busy)));
+        let mut extra_flag = ExtraFlag(extra.then(|| Arc::clone(&extra_busy)));
         let mut stream = pump::Stream::new(pair);
-        let (stream, artifact) = match &gate {
+        let (stream, artifact, _slot) = match &gate {
             None => {
                 // Unchanged behavior: the ungated setup stages (request read,
                 // target connect or admission ack) carry the single
                 // ten-second deadline themselves; no second deadline here.
-                setup(stream, false).await?
+                let (stream, artifact) = setup(stream, false).await?;
+                (stream, artifact, None)
             }
             Some(gate) => {
                 // The one ten-second deadline over read, charge, slot wait and
                 // ack; the gated setup halves carry no deadline of their own.
                 tokio::time::timeout(protocol::SETUP_TIMEOUT, async {
                     protocol::read_request(&mut stream).await?;
-                    admit_to_service(gate, &mut stream).await?;
-                    setup(stream, true).await
+                    let slot = admit_to_service(gate, &mut stream).await?;
+                    extra_flag.clear();
+                    let (stream, artifact) = setup(stream, true).await?;
+                    Ok::<_, ForwardError>((stream, artifact, Some(slot)))
                 })
                 .await
                 .map_err(|_| ForwardError::Deadline)??
