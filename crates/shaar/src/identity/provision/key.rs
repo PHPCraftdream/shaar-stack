@@ -70,8 +70,10 @@ pub async fn export_key(
 /// identity, to compare with the other device.
 /// cancel-safe: NO — a running file write may finish after the waiter is dropped.
 pub async fn import_key(key_file: &Path, text: &str) -> Result<Vec<String>, String> {
-    // A text that is not a key must not even create the directory.
-    store::text::decode(text).map_err(|error| format!("import: {error}"))?;
+    // A text that is not an IDENTITY key must not even create the directory; an address-key
+    // text is refused as a `KeyKindMismatch` (the two kinds are not interchangeable).
+    store::text::decode(text, store::text::KeyKind::Identity)
+        .map_err(|error| format!("import: {error}"))?;
     if let Some(parent) = key_file
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -369,6 +371,19 @@ mod tests {
             .await
             .unwrap_err();
         assert!(missing.starts_with("key file: "), "{missing}");
+    }
+
+    #[tokio::test]
+    async fn an_address_key_text_is_refused_as_a_kind_mismatch_without_echo() {
+        let dir = Fixture::new();
+        let text = crate::identity::AddressKey::generate()
+            .export_text()
+            .unwrap();
+        let target = dir.join("never");
+        let error = import_key(&target, &text).await.unwrap_err();
+        assert!(error.contains("different kind of key"), "{error}");
+        assert!(!error.contains(&text[..8]), "{error}");
+        assert!(!target.exists(), "no directory for a refused kind");
     }
 
     #[tokio::test]
