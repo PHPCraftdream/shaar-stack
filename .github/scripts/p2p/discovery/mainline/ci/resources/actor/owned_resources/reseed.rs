@@ -121,3 +121,24 @@ impl Actor {
         self.release_owned_reseed(&target);
     }
 }
+
+/// Test-only: pauses the clock and keeps the runtime busy, so that waiting for a real
+/// UDP datagram can never auto-advance the paused clock past the walk's bounds. A
+/// watchdog advances the clock once after 20 s of real time, so a broken case fails
+/// on its own timeout guards instead of hanging.
+#[cfg(test)]
+pub(crate) fn paused_clock() -> tokio::task::AbortHandle {
+    tokio::time::pause();
+    tokio::spawn(async {
+        let started = std::time::Instant::now();
+        loop {
+            tokio::task::yield_now().await;
+            std::thread::sleep(std::time::Duration::from_micros(200));
+            if started.elapsed() > std::time::Duration::from_secs(20) {
+                tokio::time::advance(std::time::Duration::from_secs(3600)).await;
+                break;
+            }
+        }
+    })
+    .abort_handle()
+}

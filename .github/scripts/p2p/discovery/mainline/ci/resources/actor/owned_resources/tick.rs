@@ -187,20 +187,6 @@ impl Actor {
             // maintenance, failures, all-timeout (never network-completed) walks and
             // non-empty or cap-exhausted results never park; the park rides the
             // existing tick/wake only.
-            #[cfg(test)]
-            eprintln!(
-                "RESEED-DIAG target={:?} pending_put={} terminal_put_failure={} own_id={} eligible={} net_completed={} net_error={} rounds={} cap={} owner_error={:?}",
-                target,
-                pending_put,
-                terminal_put_failure.is_some(),
-                target == *self.core.routing_table.id(),
-                query.owned_reseed_eligible(),
-                query.owned_network_completed(),
-                query.owned_had_network_error(),
-                self.socket.owned_get_rounds(operation),
-                query.owned_effective_round_cap(&self.socket),
-                query.owner_error(),
-            );
             if !pending_put
                 && terminal_put_failure.is_none()
                 && target != *self.core.routing_table.id()
@@ -218,17 +204,6 @@ impl Actor {
                     original.min(query.owned_entry() + std::time::Duration::from_secs(10));
                 let rounds_left = usize::from(self.socket.owned_get_rounds(operation))
                     < usize::from(query.owned_effective_round_cap(&self.socket));
-                #[cfg(test)]
-                eprintln!(
-                    "RESEED-DIAG2 stored_empty={} original_in={:?} entry_age={:?} park_in={:?} rounds_left={} used={} owner_error={:?}",
-                    stored_empty,
-                    self.socket.owned_deadline(operation).map(|deadline| deadline.saturating_duration_since(now)),
-                    now.saturating_duration_since(query.owned_entry()),
-                    park_deadline.checked_duration_since(now),
-                    rounds_left,
-                    self.owned_resources.as_ref().is_some_and(|owner| owner.reseed_used.contains(&operation)),
-                    query.owner_error(),
-                );
                 if stored_empty
                     && query.owned_network_completed()
                     && !query.owned_had_network_error()

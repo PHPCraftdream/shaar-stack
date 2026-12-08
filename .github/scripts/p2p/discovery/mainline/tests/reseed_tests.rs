@@ -83,7 +83,6 @@ async fn wait_request(peer: &tokio::net::UdpSocket) -> Message {
                 return Message::from_bytes(&bytes[..length]).expect("decode actual request");
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                // Real time: loopback delivery is not driven by the (possibly paused) test clock.
                 tokio::task::yield_now().await;
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
@@ -266,7 +265,7 @@ async fn wait_completion(completion: impl Future<Output = ChargedReply>) -> Owne
 
 #[tokio::test]
 async fn parked_empty_batch_reseeds_once_to_the_holder_for_the_same_waiter() {
-    tokio::time::pause();
+    let _clock = super::reseed::paused_clock();
     let (bootstrap, bootstrap_address) = captured_peer();
     let mut actor = actor(bootstrap_address);
     let record = item(b"reseed record");
@@ -395,7 +394,7 @@ async fn immediate_bootstrap_success_is_never_parked() {
 /// With no routing table growth the park returns the original empty result at its bound: min(original deadline, lookup entry + 10 s). The first branch holds the response for 3 s after query creation, so the park is decided at entry + 3 s and must expire 7 s later — not 10 s after the park (old, late-origin behavior). A second parked operation whose ORIGINAL deadline is strictly earlier than entry + 10 s instead expires at that deadline and the waiter receives `ResourceError::DeadlineExceeded` with the park and the operation cleaned up.
 #[tokio::test]
 async fn park_without_growth_returns_the_original_empty_result_at_the_bound() {
-    tokio::time::pause();
+    let _clock = super::reseed::paused_clock();
     let (bootstrap, bootstrap_address) = captured_peer();
     let (_referred, referred_address) = captured_peer();
     let mut actor = actor(bootstrap_address);
@@ -514,7 +513,7 @@ async fn joining_put_releases_the_parked_walk_at_once() {
 
 #[tokio::test]
 async fn full_table_without_unvisited_candidates_stays_parked_until_the_bound() {
-    tokio::time::pause();
+    let _clock = super::reseed::paused_clock();
     let walk_target = target(6);
     let (peers, addresses) = captured_peers(16);
     let mut actor = actor(addresses[0]);
@@ -560,7 +559,7 @@ async fn full_table_without_unvisited_candidates_stays_parked_until_the_bound() 
 
 #[tokio::test]
 async fn cap_exhausted_empty_walk_never_parks_and_stays_at_six_rounds() {
-    tokio::time::pause();
+    let _clock = super::reseed::paused_clock();
     let (peers, addresses) = captured_peers(7);
     let mut actor = actor(addresses[0]);
     let walk_target = target(7);
@@ -594,7 +593,7 @@ async fn cap_exhausted_empty_walk_never_parks_and_stays_at_six_rounds() {
 
 #[tokio::test]
 async fn eight_concurrent_operations_load_the_per_operation_and_socket_caps() {
-    tokio::time::pause();
+    let _clock = super::reseed::paused_clock();
     const OPERATIONS: usize = 8;
     const WIDTH: usize = 16;
     let (bootstrap, bootstrap_address) = captured_peer();
@@ -650,7 +649,7 @@ async fn eight_concurrent_operations_load_the_per_operation_and_socket_caps() {
 
 #[tokio::test]
 async fn error_walk_never_parks() {
-    tokio::time::pause();
+    let _clock = super::reseed::paused_clock();
     let (bootstrap, bootstrap_address) = captured_peer();
     let mut actor = actor(bootstrap_address);
     let charged = admit_reseed(&mut actor, 8);
