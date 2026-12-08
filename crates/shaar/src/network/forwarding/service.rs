@@ -13,17 +13,18 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
-    time::Duration,
 };
 
 use futures::FutureExt;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::TcpStream,
-    time::{Instant, Sleep},
 };
 
-use super::{ForwardError, ForwardStats, ServeReport, protocol, pump::Stream};
+use super::{
+    ForwardError, ForwardStats, ServeReport, protocol,
+    pump::{Stream, Throttle},
+};
 use crate::identity::PeerKey;
 use crate::network::Session;
 
@@ -35,10 +36,9 @@ use crate::network::Session;
 /// down resets it: unsent bytes are discarded and the peer sees a reset.
 pub struct ServiceStream {
     inner: Inner,
-    read_timer: Option<Pin<Box<Sleep>>>,
-    read_timer_armed: bool,
-    write_timer: Option<Pin<Box<Sleep>>>,
-    write_timer_armed: bool,
+    /// Present only for a slowed QUIC stream; both directions draw on one bucket.
+    read_throttle: Option<Throttle>,
+    write_throttle: Option<Throttle>,
 }
 
 enum Inner {
@@ -52,33 +52,28 @@ enum Inner {
 
 impl ServiceStream {
     pub(super) fn from_quic(stream: Stream) -> Self {
-        let has_limiter = stream.limiter.is_some();
+        let read_throttle = stream.limiter.clone().map(Throttle::new);
+        let write_throttle = stream.limiter.clone().map(Throttle::new);
         Self {
             inner: Inner::Quic(stream),
-            read_timer: has_limiter.then(|| Box::pin(tokio::time::sleep(Duration::ZERO))),
-            read_timer_armed: false,
-            write_timer: has_limiter.then(|| Box::pin(tokio::time::sleep(Duration::ZERO))),
-            write_timer_armed: false,
+            read_throttle,
+            write_throttle,
         }
     }
 
     pub(crate) fn from_tcp(stream: TcpStream) -> Self {
         Self {
             inner: Inner::Tcp(stream),
-            read_timer: None,
-            read_timer_armed: false,
-            write_timer: None,
-            write_timer_armed: false,
+            read_throttle: None,
+            write_throttle: None,
         }
     }
 
     pub(super) fn from_duplex(stream: tokio::io::DuplexStream) -> Self {
         Self {
             inner: Inner::Duplex(stream),
-            read_timer: None,
-            read_timer_armed: false,
-            write_timer: None,
-            write_timer_armed: false,
+            read_throttle: None,
+            write_throttle: None,
         }
     }
 }
@@ -86,35 +81,6 @@ impl ServiceStream {
 impl std::fmt::Debug for ServiceStream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ServiceStream").finish_non_exhaustive()
-    }
-}
-
-fn arm_limiter_timer(
-    timer: &mut Option<Pin<Box<Sleep>>>,
-    armed: &mut bool,
-    delay: Duration,
-    cx: &mut Context<'_>,
-) -> Poll<()> {
-    if !*armed {
-        timer
-            .as_mut()
-            .expect("limiter timer allocated")
-            .as_mut()
-            .reset(Instant::now() + delay.max(Duration::from_nanos(1)));
-        *armed = true;
-    }
-    match timer
-        .as_mut()
-        .expect("limiter timer allocated")
-        .as_mut()
-        .poll(cx)
-    {
-        Poll::Pending => Poll::Pending,
-        Poll::Ready(()) => {
-            *armed = false;
-            cx.waker().wake_by_ref();
-            Poll::Pending
-        }
     }
 }
 
@@ -126,51 +92,14 @@ impl AsyncRead for ServiceStream {
     ) -> Poll<io::Result<()>> {
         let Self {
             inner,
-            read_timer,
-            read_timer_armed,
+            read_throttle,
             ..
         } = &mut *self;
         match inner {
-            Inner::Quic(stream) => {
-                if buf.remaining() == 0 {
-                    *read_timer_armed = false;
-                    return AsyncRead::poll_read(Pin::new(&mut stream.recv), cx, buf);
-                }
-                if let Some(limiter) = stream.limiter.clone() {
-                    limiter.register_read(cx.waker());
-                    let now = limiter.now();
-                    let cap = limiter.lock().reserve(now, buf.remaining());
-                    if cap == 0 {
-                        let delay = limiter.lock().delay(now);
-                        return arm_limiter_timer(read_timer, read_timer_armed, delay, cx)
-                            .map(|()| Ok(()));
-                    }
-                    *read_timer_armed = false;
-                    buf.initialize_unfilled_to(cap);
-                    let mut part = buf.take(cap);
-                    let before = part.filled().len();
-                    match AsyncRead::poll_read(Pin::new(&mut stream.recv), cx, &mut part) {
-                        Poll::Ready(Ok(())) => {
-                            let count = part.filled().len() - before;
-                            drop(part);
-                            buf.advance(count);
-                            limiter.refund_read(cap - count);
-                            Poll::Ready(Ok(()))
-                        }
-                        Poll::Pending => {
-                            limiter.refund_read(cap);
-                            Poll::Pending
-                        }
-                        Poll::Ready(Err(error)) => {
-                            limiter.refund_read(cap);
-                            Poll::Ready(Err(error))
-                        }
-                    }
-                } else {
-                    *read_timer_armed = false;
-                    AsyncRead::poll_read(Pin::new(&mut stream.recv), cx, buf)
-                }
-            }
+            Inner::Quic(stream) => match read_throttle {
+                Some(throttle) => throttle.poll_read(&mut stream.recv, cx, buf),
+                None => AsyncRead::poll_read(Pin::new(&mut stream.recv), cx, buf),
+            },
             Inner::Tcp(stream) => AsyncRead::poll_read(Pin::new(stream), cx, buf),
             Inner::Duplex(stream) => AsyncRead::poll_read(Pin::new(stream), cx, buf),
         }
@@ -185,45 +114,14 @@ impl AsyncWrite for ServiceStream {
     ) -> Poll<io::Result<usize>> {
         let Self {
             inner,
-            write_timer,
-            write_timer_armed,
+            write_throttle,
             ..
         } = &mut *self;
         match inner {
-            Inner::Quic(stream) => {
-                if buf.is_empty() {
-                    *write_timer_armed = false;
-                    return AsyncWrite::poll_write(Pin::new(&mut stream.send), cx, buf);
-                }
-                if let Some(limiter) = stream.limiter.clone() {
-                    limiter.register_write(cx.waker());
-                    let now = limiter.now();
-                    let cap = limiter.lock().reserve(now, buf.len());
-                    if cap == 0 {
-                        let delay = limiter.lock().delay(now);
-                        return arm_limiter_timer(write_timer, write_timer_armed, delay, cx)
-                            .map(|()| Ok(0));
-                    }
-                    *write_timer_armed = false;
-                    match AsyncWrite::poll_write(Pin::new(&mut stream.send), cx, &buf[..cap]) {
-                        Poll::Ready(Ok(count)) => {
-                            limiter.refund_write(cap - count);
-                            Poll::Ready(Ok(count))
-                        }
-                        Poll::Pending => {
-                            limiter.refund_write(cap);
-                            Poll::Pending
-                        }
-                        Poll::Ready(Err(error)) => {
-                            limiter.refund_write(cap);
-                            Poll::Ready(Err(error))
-                        }
-                    }
-                } else {
-                    *write_timer_armed = false;
-                    AsyncWrite::poll_write(Pin::new(&mut stream.send), cx, buf)
-                }
-            }
+            Inner::Quic(stream) => match write_throttle {
+                Some(throttle) => throttle.poll_write(&mut stream.send, cx, buf),
+                None => AsyncWrite::poll_write(Pin::new(&mut stream.send), cx, buf),
+            },
             Inner::Tcp(stream) => AsyncWrite::poll_write(Pin::new(stream), cx, buf),
             Inner::Duplex(stream) => AsyncWrite::poll_write(Pin::new(stream), cx, buf),
         }

@@ -63,12 +63,7 @@ impl std::task::Wake for NoopWake {
 #[tokio::test(start_paused = true)]
 async fn limited_write_refunds_unwritten_partial_bytes() {
     let limiter = super::rate::Limiter::new(NonZeroU64::new(10).unwrap());
-    let mut writer = super::LimitedWrite {
-        inner: PartialWriter,
-        limiter: limiter.clone(),
-        timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
-        timer_armed: false,
-    };
+    let mut writer = super::LimitedWrite::new(PartialWriter, limiter.clone());
     let waker = std::task::Waker::from(std::sync::Arc::new(NoopWake));
     let mut cx = std::task::Context::from_waker(&waker);
     let result = std::pin::Pin::new(&mut writer).poll_write(&mut cx, b"123456");
@@ -79,12 +74,7 @@ async fn limited_write_refunds_unwritten_partial_bytes() {
 #[tokio::test(start_paused = true)]
 async fn limited_write_refunds_pending_reservation_before_drop() {
     let limiter = super::rate::Limiter::new(NonZeroU64::new(10).unwrap());
-    let mut writer = super::LimitedWrite {
-        inner: PendingWriter,
-        limiter: limiter.clone(),
-        timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
-        timer_armed: false,
-    };
+    let mut writer = super::LimitedWrite::new(PendingWriter, limiter.clone());
     let waker = std::task::Waker::from(std::sync::Arc::new(NoopWake));
     let mut cx = std::task::Context::from_waker(&waker);
     let result = std::pin::Pin::new(&mut writer).poll_write(&mut cx, b"123456");
@@ -153,12 +143,7 @@ async fn limited_read_accepts_uninitialized_read_buf() {
     let limiter = super::rate::Limiter::new(NonZeroU64::new(4).unwrap());
     let (mut tx, rx) = tokio::io::duplex(4);
     tx.write_all(b"data").await.unwrap();
-    let mut reader = super::LimitedRead {
-        inner: rx,
-        limiter,
-        timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
-        timer_armed: false,
-    };
+    let mut reader = super::LimitedRead::new(rx, limiter);
     let mut storage = [MaybeUninit::uninit(); 4];
     let mut buf = ReadBuf::uninit(&mut storage);
     std::future::poll_fn(|cx| std::pin::Pin::new(&mut reader).poll_read(cx, &mut buf))
@@ -174,19 +159,15 @@ async fn read_waiter_wakes_immediately_on_refund() {
 
     let (mut tx, rx) = tokio::io::duplex(4);
     tx.write_all(b"re").await.unwrap();
-    let reader = super::LimitedRead {
-        inner: rx,
-        limiter: limiter.clone(),
-        timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
-        timer_armed: false,
-    };
+    let reader = super::LimitedRead::new(rx, limiter.clone());
     let (registered_tx, registered_rx) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(async move {
         let mut reader = reader;
         let mut bytes = [0; 4];
         let mut registered_tx = Some(registered_tx);
         std::future::poll_fn(|cx| {
-            let poll = reader.poll_read(cx, &mut tokio::io::ReadBuf::new(&mut bytes));
+            let poll = std::pin::Pin::new(&mut reader)
+                .poll_read(cx, &mut tokio::io::ReadBuf::new(&mut bytes));
             if poll.is_pending() {
                 if let Some(tx) = registered_tx.take() {
                     let _ = tx.send(());
@@ -214,19 +195,15 @@ async fn real_adapter_waits_then_resumes_on_timer() {
     limiter.lock().reserve(Duration::ZERO, 1);
     let (mut tx, rx) = tokio::io::duplex(4);
     tx.write_all(b"z").await.unwrap();
-    let reader = super::LimitedRead {
-        inner: rx,
-        limiter,
-        timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
-        timer_armed: false,
-    };
+    let reader = super::LimitedRead::new(rx, limiter);
     let (pending_tx, pending_rx) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(async move {
         let mut reader = reader;
         let mut byte = [0];
         let mut first_poll = Some(pending_tx);
         std::future::poll_fn(|cx| {
-            let poll = reader.poll_read(cx, &mut tokio::io::ReadBuf::new(&mut byte));
+            let poll = std::pin::Pin::new(&mut reader)
+                .poll_read(cx, &mut tokio::io::ReadBuf::new(&mut byte));
             if poll.is_pending() {
                 if let Some(tx) = first_poll.take() {
                     let _ = tx.send(());

@@ -1,3 +1,4 @@
+mod limited;
 mod rate;
 #[cfg(test)]
 #[path = "rate_tests.rs"]
@@ -17,6 +18,8 @@ use tokio::{
     time::{Instant, Sleep},
 };
 
+pub(super) use limited::Throttle;
+use limited::{LimitedRead, LimitedWrite};
 pub(super) use rate::Limiter;
 
 /// Bytes relative to the local TCP side, excluding the one-byte request/status.
@@ -63,122 +66,6 @@ fn tuned(tcp: TcpStream) -> TcpStream {
     tcp
 }
 
-struct LimitedRead<R> {
-    inner: R,
-    limiter: Limiter,
-    timer: Pin<Box<Sleep>>,
-    timer_armed: bool,
-}
-impl<R: AsyncRead + Unpin> AsyncRead for LimitedRead<R> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        if buf.remaining() == 0 {
-            self.timer_armed = false;
-            return Pin::new(&mut self.inner).poll_read(cx, buf);
-        }
-        self.limiter.register_read(cx.waker());
-        let now = self.limiter.now();
-        let cap = self.limiter.lock().reserve(now, buf.remaining());
-        if cap == 0 {
-            let delay = self.limiter.lock().delay(now).max(Duration::from_nanos(1));
-            if !self.timer_armed {
-                self.timer.as_mut().reset(Instant::now() + delay);
-                self.timer_armed = true;
-            }
-            return match self.timer.as_mut().poll(cx) {
-                Poll::Pending => Poll::Pending,
-                Poll::Ready(()) => {
-                    self.timer_armed = false;
-                    cx.waker().wake_by_ref();
-                    Poll::Pending
-                }
-            };
-        }
-        self.timer_armed = false;
-        buf.initialize_unfilled_to(cap);
-        let mut limited = buf.take(cap);
-        let before = limited.filled().len();
-        match Pin::new(&mut self.inner).poll_read(cx, &mut limited) {
-            Poll::Ready(Ok(())) => {
-                let count = limited.filled().len() - before;
-                drop(limited);
-                buf.advance(count);
-                self.limiter.refund_read(cap - count);
-                Poll::Ready(Ok(()))
-            }
-            Poll::Pending => {
-                self.limiter.refund_read(cap);
-                Poll::Pending
-            }
-            Poll::Ready(Err(error)) => {
-                self.limiter.refund_read(cap);
-                Poll::Ready(Err(error))
-            }
-        }
-    }
-}
-
-struct LimitedWrite<W> {
-    inner: W,
-    limiter: Limiter,
-    timer: Pin<Box<Sleep>>,
-    timer_armed: bool,
-}
-impl<W: AsyncWrite + Unpin> AsyncWrite for LimitedWrite<W> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        if buf.is_empty() {
-            self.timer_armed = false;
-            return Pin::new(&mut self.inner).poll_write(cx, buf);
-        }
-        self.limiter.register_write(cx.waker());
-        let now = self.limiter.now();
-        let cap = self.limiter.lock().reserve(now, buf.len());
-        if cap == 0 {
-            let delay = self.limiter.lock().delay(now).max(Duration::from_nanos(1));
-            if !self.timer_armed {
-                self.timer.as_mut().reset(Instant::now() + delay);
-                self.timer_armed = true;
-            }
-            return match self.timer.as_mut().poll(cx) {
-                Poll::Pending => Poll::Pending,
-                Poll::Ready(()) => {
-                    self.timer_armed = false;
-                    cx.waker().wake_by_ref();
-                    Poll::Pending
-                }
-            };
-        }
-        self.timer_armed = false;
-        match Pin::new(&mut self.inner).poll_write(cx, &buf[..cap]) {
-            Poll::Ready(Ok(count)) => {
-                self.limiter.refund_write(cap - count);
-                Poll::Ready(Ok(count))
-            }
-            Poll::Pending => {
-                self.limiter.refund_write(cap);
-                Poll::Pending
-            }
-            Poll::Ready(Err(error)) => {
-                self.limiter.refund_write(cap);
-                Poll::Ready(Err(error))
-            }
-        }
-    }
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
-    }
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
-    }
-}
-
 /// cancel-safe: NO — terminal cancellation resets both QUIC directions and drops
 /// the owned TCP stream. Partially copied data must never be replayed on this pair.
 pub(super) async fn pump(stream: Stream, tcp: TcpStream) -> Result<ForwardStats, ForwardError> {
@@ -200,12 +87,7 @@ where
     let (send, recv) = (&mut stream.send, &mut stream.recv);
     let up = async {
         let bytes = if let Some(limiter) = limiter.clone() {
-            let mut send = LimitedWrite {
-                inner: &mut *send,
-                limiter,
-                timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
-                timer_armed: false,
-            };
+            let mut send = LimitedWrite::new(&mut *send, limiter);
             let copied = tokio::io::copy(&mut read, &mut send)
                 .await
                 .map_err(ForwardError::from_io)?;
@@ -225,12 +107,7 @@ where
     };
     let down = async {
         let bytes = if let Some(limiter) = limiter {
-            let mut recv = LimitedRead {
-                inner: &mut *recv,
-                limiter,
-                timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
-                timer_armed: false,
-            };
+            let mut recv = LimitedRead::new(&mut *recv, limiter);
             let copied = tokio::io::copy(&mut recv, &mut write)
                 .await
                 .map_err(ForwardError::from_io)?;
