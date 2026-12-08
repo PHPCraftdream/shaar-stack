@@ -99,10 +99,9 @@ and borrowed TCP halves, not additional per-half Arc allocations. EOF finishes o
 the corresponding write direction; a completed QUIC send also awaits its final ACK
 or peer stop. Stream failure/cancellation resets the affected pair, not the session.
 Typed error mapping inspects actual backend error variants, never peer text.
-The server-side stream gate (`StreamGate`) exists in the forwarding module, but
-**no gate is installed in the product yet**: until a wiring leaf passes a gate
-into the serving path, the served loop runs ungated and every admission is
-unchanged. An installed gate, even over an uncapped budget, differs from no gate:
+The server-side stream gate (`StreamGate`) is installed by the startup facade
+when a Server draws on a program stream budget (`ProgramBudget`); without a
+budget the served loop runs ungated and every admission is unchanged. An installed gate, even over an uncapped budget, differs from no gate:
 it takes one of 16 local service slots per admitted stream (held by the worker
 while it runs) and may start the extra setup-only OPEN below. The budget charge
 is held by the stream, so a `ServiceStream` handle kept outside its callback

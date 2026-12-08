@@ -211,15 +211,19 @@ impl<S: Fn(String) + Send + Sync + 'static> Subscriber for DhtTrace<S> {
     fn exit(&self, _: &Id) {}
 }
 
-/// Prints the DHT counters on stderr as `shaar: dht <label> t=<MS> <name>=<N>...`. A no-op when
-/// the process already has a global tracing subscriber: the embedding application keeps its own.
-pub fn install_dht_trace() {
-    let _ = tracing::subscriber::set_global_default(DhtTrace {
+/// Builds the DHT counters trace as a scoped `Dispatch` for the Mainline actor; the SDK passes
+/// it to the library at construction. No global tracing subscriber is installed, so the
+/// embedding host keeps its own subscriber untouched (leaf SDK-TRACING-HOST-1).
+pub(crate) fn dht_trace_dispatch() -> tracing::Dispatch {
+    tracing::Dispatch::new(DhtTrace {
         start: Instant::now(),
         sink: super::emit,
         votes: &VOTES,
-    });
+    })
 }
+
+#[cfg(test)]
+mod scope_tests;
 
 #[cfg(test)]
 mod tests {

@@ -305,10 +305,7 @@ impl Session {
     /// [`Session::serve_streams`] under a stream gate: the authenticated peer
     /// key is charged per admitted stream, and the charge lives as long as the
     /// handler's `ServiceStream` handle — including while it is held outside
-    /// this callback or after its write half was shut down. Leaf C wires this
-    /// into the startup facades; until then only tests construct it.
-    /// Leaf C wires the uncalled items below.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// this callback or after its write half was shut down.
     pub(crate) async fn serve_streams_gated<H, F>(
         &mut self,
         gate: super::StreamGate,

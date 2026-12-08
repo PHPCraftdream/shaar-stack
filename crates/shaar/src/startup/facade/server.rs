@@ -12,7 +12,7 @@ use tokio::task::JoinSet;
 
 use super::runtime::{self, Ready, Running};
 use super::text::{Network, Text};
-use super::{AllowList, PeerKey, SdkError};
+use super::{AllowList, PeerKey, ProgramBudget, SdkError, ServerBudget};
 use crate::config::{Fallback, PublishAddress, ServerConfig, ServerOverrides, load_server};
 use crate::identity::{AddressKey, Identity};
 use crate::network::observe::{LogSink, SinkHandle};
@@ -85,6 +85,7 @@ pub struct ServerBuilder {
     address_key: Option<AddressKey>,
     bind: Option<SocketAddr>,
     log_sink: Option<SinkHandle>,
+    budget: Option<(ProgramBudget, u32)>,
 }
 
 impl ServerBuilder {
@@ -100,6 +101,7 @@ impl ServerBuilder {
             address_key: None,
             bind: None,
             log_sink: None,
+            budget: None,
         }
     }
 
@@ -174,6 +176,12 @@ impl ServerBuilder {
         self
     }
 
+    /// Selects an explicit process budget and this Server's positive share weight.
+    pub fn budget(mut self, handle: ProgramBudget, weight: u32) -> Self {
+        self.budget = Some((handle, weight));
+        self
+    }
+
     /// Validates everything and builds the Server; nothing is bound or contacted yet.
     pub fn build(self) -> Result<Server, SdkError> {
         if self.address_key.is_some() && self.address_key_file.is_some() {
@@ -224,6 +232,16 @@ impl ServerBuilder {
         if encrypted_in_memory {
             config.set_in_memory_address_publish();
         }
+        let selected = self
+            .budget
+            .or_else(|| ProgramBudget::for_new_server().map(|budget| (budget, 1)));
+        let server_budget = match selected {
+            Some((budget, weight)) => {
+                ServerBudget::register(&budget, &PeerKey::of(&self.identity), weight)
+                    .map_err(SdkError::Budget)?
+            }
+            None => None,
+        };
         Ok(Server {
             config,
             identity: self.identity,
@@ -231,6 +249,7 @@ impl ServerBuilder {
             service,
             address_key: self.address_key,
             log_sink: self.log_sink,
+            budget: server_budget,
         })
     }
 }
@@ -244,6 +263,7 @@ pub struct Server {
     service: Service,
     address_key: Option<AddressKey>,
     log_sink: Option<SinkHandle>,
+    budget: Option<ServerBudget>,
 }
 
 impl Server {
@@ -264,7 +284,7 @@ impl Server {
         let allow = AllowList::read(config.allowlist_path())
             .await
             .map_err(SdkError::AllowList)?;
-        Ok(Self::from_config(config, identity, allow))
+        Self::from_config(config, identity, allow)
     }
 
     /// [`Self::from_config_file`] for a key file that `key encrypt` made: `password` opens it.
@@ -281,21 +301,37 @@ impl Server {
         let allow = AllowList::read(config.allowlist_path())
             .await
             .map_err(SdkError::AllowList)?;
-        Ok(Self::from_config(config, identity, allow))
+        Self::from_config(config, identity, allow)
     }
 
     /// A Server over an already validated configuration; the service is its
     /// fixed `target`.
-    pub fn from_config(config: ServerConfig, identity: Identity, allow: AllowList) -> Self {
+    pub fn from_config(
+        config: ServerConfig,
+        identity: Identity,
+        allow: AllowList,
+    ) -> Result<Self, SdkError> {
         let service = Service::Target(config.target());
-        Self {
+        let budget = ProgramBudget::for_new_server()
+            .map(|budget| ServerBudget::register(&budget, &PeerKey::of(&identity), 1))
+            .transpose()
+            .map_err(SdkError::Budget)?
+            .flatten();
+        Ok(Self {
             config,
             identity,
             allow,
             service,
             address_key: None,
             log_sink: None,
-        }
+            budget,
+        })
+    }
+
+    /// Whether this Server draws on a program stream budget.
+    #[cfg(test)]
+    pub(crate) fn has_stream_budget(&self) -> bool {
+        self.budget.is_some()
     }
 
     /// Replaces the service, for example to serve a configuration file's
@@ -397,6 +433,7 @@ impl Server {
             service,
             address_key,
             log_sink: _,
+            budget,
         } = self;
         // Encrypted publication needs a key from the builder or from the configuration's key
         // file; a rebuilt in-memory configuration carries neither. Refuse it before any shape binds.
@@ -420,23 +457,29 @@ impl Server {
                 &allow,
                 service,
                 address_key.as_ref(),
+                budget,
                 shutdown,
                 ready,
             )
             .await
         } else {
-            direct(&config, &identity, &allow, service, shutdown, ready).await
+            direct(&config, &identity, &allow, service, budget, shutdown, ready).await
         }
     }
 }
 
 /// The composed shape: the shared role owns DHT publication, signaling and fallback.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the composed shape takes the destructured parts of the Server as they are"
+)]
 async fn composed(
     config: &mut ServerConfig,
     identity: &Identity,
     allow: &AllowList,
     service: Service,
     address_key: Option<&AddressKey>,
+    budget: Option<ServerBudget>,
     shutdown: &mut Pin<&mut impl Future<Output = ()>>,
     ready: impl FnOnce(Option<SocketAddr>),
 ) -> Result<(), SdkError> {
@@ -449,6 +492,9 @@ async fn composed(
         RoleOptions::default(),
     )
     .map_err(SdkError::Startup)?;
+    if let Some(budget) = budget {
+        role = role.with_stream_budget(budget);
+    }
     if let Some(key) = address_key {
         role = role.with_address_key(key.duplicate());
     }
@@ -485,6 +531,7 @@ async fn direct(
     identity: &Identity,
     allow: &AllowList,
     service: Service,
+    budget: Option<ServerBudget>,
     shutdown: &mut Pin<&mut impl Future<Output = ()>>,
     ready: impl FnOnce(Option<SocketAddr>),
 ) -> Result<(), SdkError> {
@@ -492,8 +539,14 @@ async fn direct(
     let mut endpoint = Endpoint::bind(identity, config.bind(), allow.to_network(), limits)
         .await
         .map_err(SdkError::Network)?;
+    let activation = budget
+        .as_ref()
+        .map(ServerBudget::activate)
+        .transpose()
+        .map_err(SdkError::Budget)?;
     ready(Some(endpoint.local_addr()));
-    let outcome = accept_loop(&mut endpoint, service, shutdown).await;
+    let outcome = accept_loop(&mut endpoint, service, budget.as_ref(), shutdown).await;
+    drop(activation);
     endpoint.close().await;
     outcome
 }
@@ -504,6 +557,7 @@ type SessionResult = Result<ServeReport, ForwardError>;
 async fn accept_loop(
     endpoint: &mut Endpoint,
     service: Service,
+    budget: Option<&ServerBudget>,
     shutdown: &mut Pin<&mut impl Future<Output = ()>>,
 ) -> Result<(), SdkError> {
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
@@ -523,7 +577,7 @@ async fn accept_loop(
                 }
             }
             accepted = endpoint.accept(), if sessions.len() < MAX_SESSIONS => match accepted {
-                Ok(session) => spawn_session(&mut sessions, session, &service, &stop_rx),
+                Ok(session) => spawn_session(&mut sessions, session, &service, budget, &stop_rx),
                 Err(NetworkError::Closed) => break Err(SdkError::Network(NetworkError::Closed)),
                 // A rejected or failed admission never ends the Server.
                 Err(_) => {}
@@ -554,9 +608,11 @@ fn spawn_session(
     sessions: &mut JoinSet<SessionResult>,
     mut session: Session,
     service: &Service,
+    budget: Option<&ServerBudget>,
     stop_rx: &tokio::sync::watch::Receiver<bool>,
 ) {
     let service = service.clone();
+    let gate = budget.map(ServerBudget::gate);
     let mut stop = stop_rx.clone();
     sessions.spawn(async move {
         let stop = async move {
@@ -565,12 +621,26 @@ fn spawn_session(
             }
         };
         match service {
-            Service::Target(target) => session.serve(target, stop).await,
-            Service::Handler(handler) => {
-                session
-                    .serve_streams(move |peer, stream| handler.handle(peer, stream), stop)
-                    .await
-            }
+            Service::Target(target) => match gate {
+                Some(gate) => session.serve_gated(gate, target, stop).await,
+                None => session.serve(target, stop).await,
+            },
+            Service::Handler(handler) => match gate {
+                Some(gate) => {
+                    session
+                        .serve_streams_gated(
+                            gate,
+                            move |peer, stream| handler.handle(peer, stream),
+                            stop,
+                        )
+                        .await
+                }
+                None => {
+                    session
+                        .serve_streams(move |peer, stream| handler.handle(peer, stream), stop)
+                        .await
+                }
+            },
         }
     });
 }

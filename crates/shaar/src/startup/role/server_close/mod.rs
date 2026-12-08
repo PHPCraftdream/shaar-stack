@@ -9,8 +9,10 @@ mod spray;
 #[cfg(test)]
 mod spray_tests;
 
+#[cfg(test)]
+pub(super) use close::spawn_session_forced_path_loss_for_tests;
 pub(super) use close::{
-    RELAY_RESERVE_ATTEMPTS, ReserveOperation, ServerCloseContinuation, close_parts, reap_session,
+    RELAY_RESERVE_ATTEMPTS, ServerCloseContinuation, ServerParts, close_parts, reap_session,
     reserve_pause, spawn_session,
 };
 #[cfg(test)]

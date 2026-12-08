@@ -440,6 +440,7 @@ async fn t7_from_config_instances_and_both_builders_accept_sinks() {
     let server_config = configured_server.config().clone();
     let allow = AllowList::new([super::direct::key(2)]).unwrap();
     let server = Server::from_config(server_config, server_identity, allow)
+        .unwrap()
         .with_log_sink(capture(&server_lines))
         .start();
     let server = timeout(WAIT, server).await.unwrap().unwrap();
