@@ -1,9 +1,13 @@
 //! Query admission shares the role mutex; retained hints contain only bounded scalar data.
 
 use libp2p::{Multiaddr, PeerId, kad::QueryId, multiaddr::Protocol};
+use std::net::SocketAddr;
 use tokio::time::Instant;
 
 use super::super::{AttemptKey, Owner, Role, State, View, denied, full};
+use crate::discovery::{REFERRAL_LIMIT, Referral, canonical_public_ipv4_tcp};
+
+const EXCLUDED_LIMIT: usize = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Epoch {
@@ -18,6 +22,10 @@ pub(in super::super) struct Admission {
     query: Option<QueryId>,
     active: bool,
     sources: [Option<AttemptKey>; super::super::INFRASTRUCTURE_CONNECTIONS],
+    collecting: bool,
+    collected: Vec<Referral>,
+    excluded_peers: Vec<PeerId>,
+    excluded_endpoints: Vec<SocketAddr>,
 }
 
 #[derive(Clone, Copy)]
@@ -128,6 +136,42 @@ impl Owner {
         deadline: Instant,
         now: Instant,
     ) -> std::io::Result<Epoch> {
+        self.begin_epoch(local, deadline, now, false, Vec::new(), Vec::new())
+    }
+
+    /// Collection retains at most two typed referral tuples and never admits one.
+    /// Excluded identities are the seeds; the source's authenticated endpoint and
+    /// the local listener are excluded at record time.
+    pub(crate) fn begin_collection_epoch(
+        &mut self,
+        local: PeerId,
+        excluded_peers: &[PeerId],
+        excluded_endpoints: &[SocketAddr],
+        deadline: Instant,
+        now: Instant,
+    ) -> std::io::Result<Epoch> {
+        if excluded_peers.len() > EXCLUDED_LIMIT || excluded_endpoints.len() > EXCLUDED_LIMIT {
+            return Err(denied());
+        }
+        self.begin_epoch(
+            local,
+            deadline,
+            now,
+            true,
+            excluded_peers.to_vec(),
+            excluded_endpoints.to_vec(),
+        )
+    }
+
+    fn begin_epoch(
+        &mut self,
+        local: PeerId,
+        deadline: Instant,
+        now: Instant,
+        collecting: bool,
+        excluded_peers: Vec<PeerId>,
+        excluded_endpoints: Vec<SocketAddr>,
+    ) -> std::io::Result<Epoch> {
         let mut state = self.view.lock();
         if state.closed || deadline <= now || deadline > now + std::time::Duration::from_secs(10) {
             return Err(denied());
@@ -167,6 +211,10 @@ impl Owner {
             query: None,
             active: true,
             sources: [None; super::super::INFRASTRUCTURE_CONNECTIONS],
+            collecting,
+            collected: Vec::new(),
+            excluded_peers,
+            excluded_endpoints,
         });
         Ok(epoch)
     }
@@ -270,13 +318,6 @@ impl View {
         if addresses.is_empty() || addresses.len() > 4 {
             return false;
         }
-        let mut validated = [None; 4];
-        for (slot, address) in validated.iter_mut().zip(addresses) {
-            let Some(encoded) = Encoded::new(peer, address) else {
-                return false;
-            };
-            *slot = Some(encoded);
-        }
         let now = Instant::now();
         let mut state = self.lock();
         let Some(current) = state.query_admission.as_ref() else {
@@ -307,6 +348,29 @@ impl View {
             return false;
         }
         let epoch = current.epoch;
+        if current.collecting {
+            let source_endpoint = current
+                .sources
+                .iter()
+                .flatten()
+                .find_map(|key| {
+                    state.infrastructure.iter().flatten().find_map(|row| {
+                        (row.key == *key).then_some(row.authenticated).flatten()
+                    })
+                });
+            let current = state.query_admission.as_mut().expect("admission present");
+            View::record_collection(current, peer, addresses, source_endpoint);
+            return false;
+        }
+        // Ordinary discovery keeps all-or-nothing validation: a rejected fifth
+        // address (or any invalid tuple) changes no retained hints.
+        let mut validated = [None; 4];
+        for (slot, address) in validated.iter_mut().zip(addresses) {
+            let Some(encoded) = Encoded::new(peer, address) else {
+                return false;
+            };
+            *slot = Some(encoded);
+        }
         let Some(index) = state
             .contacts
             .iter()
@@ -332,6 +396,41 @@ impl View {
         state.contacts[index] = Some(peer);
         state.query_hints[index] = proposed;
         true
+    }
+
+    /// Records qualifying canonical public IPv4/TCP tuples and always denies the
+    /// referral at the pre-retention predicate: collection never dials or retains a
+    /// referred peer for admission. Identity/endpoint dedup, seed/self exclusions,
+    /// source-endpoint exclusion and one endpoint per identity all apply.
+    fn record_collection(
+        current: &mut Admission,
+        peer: PeerId,
+        addresses: &[Multiaddr],
+        source_endpoint: Option<SocketAddr>,
+    ) {
+        if current.excluded_peers.contains(&peer)
+            || current.local == peer
+            || current.collected.iter().any(|entry| entry.peer == peer)
+        {
+            return;
+        }
+        if current.collected.len() >= REFERRAL_LIMIT {
+            return;
+        }
+        for address in addresses {
+            let Some(endpoint) = canonical_public_ipv4_tcp(address, peer) else {
+                continue;
+            };
+            if Some(endpoint) == source_endpoint
+                || current.excluded_endpoints.contains(&endpoint)
+                || current.collected.iter().any(|entry| entry.endpoint == endpoint)
+            {
+                continue;
+            }
+            current.collected.push(Referral { peer, endpoint });
+            // At most one retained endpoint per peer, even within one referral.
+            return;
+        }
     }
 
     pub(crate) fn discovery_referral_root(
@@ -366,5 +465,15 @@ impl View {
         };
         // The only allocation materializes a selected dial root after unlocking.
         Multiaddr::try_from(encoded.bytes[..usize::from(encoded.length)].to_vec()).ok()
+    }
+
+    /// Typed bounded snapshot of the collection epoch's retained referral tuples.
+    pub(crate) fn discovery_collected(&self, epoch: Epoch) -> Option<Vec<Referral>> {
+        let state = self.lock();
+        state
+            .query_admission
+            .as_ref()
+            .filter(|current| current.epoch == epoch)
+            .map(|current| current.collected.clone())
     }
 }

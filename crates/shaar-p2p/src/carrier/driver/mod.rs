@@ -170,6 +170,13 @@ mod relay_roles_tests;
 #[cfg(test)]
 mod roles_tests;
 
+/// RELAY-1B-A Stage A measurement budget and bounded DNS wire cases; the
+/// example sources are compiled as library tests so the CI policy runner can
+/// select them without building the example binary target.
+#[cfg(test)]
+#[path = "../../../examples/relay_measure/budget.rs"]
+mod relay_measure_budget;
+
 impl Drop for Core {
     fn drop(&mut self) {
         self.commands.close();
@@ -558,6 +565,7 @@ impl Core {
             }
             Command::ReleaseRelay(peer, reply) => self.release_relay(peer, reply),
             Command::ConnectVia(peer, relay, reply) => self.connect_via(peer, relay, reply),
+            Command::Collect(reply) => self.start_collection(reply),
         }
     }
 
