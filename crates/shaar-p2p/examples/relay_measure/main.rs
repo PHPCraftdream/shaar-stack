@@ -38,6 +38,7 @@ const DISCOVERY_WINDOW: Duration = Duration::from_secs(10);
 
 /// Typed fail-closed stage failure; rendered as a fixed ASCII token only.
 #[derive(Debug)]
+#[allow(dead_code)] // the typed detail is for Debug in tests; the receipt prints only the reason token
 enum StageFail {
     Usage(&'static str),
     Budget(BudgetFail),
