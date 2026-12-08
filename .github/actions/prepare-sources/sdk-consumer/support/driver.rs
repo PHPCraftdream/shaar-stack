@@ -44,6 +44,11 @@ const KEYS_PREFIX: &str = "KEYS ";
 const GO: &str = "GO\n";
 const APP_OK: &str = "SDK_CONSUMER_COMPOSED_APP_OK";
 const EXCHANGE_OK: &str = "SDK_CONSUMER_COMPOSED_EXCHANGE_OK";
+/// The exact path line the child must emit once, BEFORE `EXCHANGE_OK`.
+const PATH_LINE: &str = "SDK_CONSUMER_COMPOSED_PATH=native";
+/// Any line starting with this prefix is a path line; only the exact
+/// `PATH_LINE` value is accepted, and only once, before `EXCHANGE_OK`.
+const PATH_LINE_PREFIX: &str = "SDK_CONSUMER_COMPOSED_PATH=";
 const DRIVER_OK: &str = "SDK_CONSUMER_COMPOSED_OK";
 
 #[tokio::test]
@@ -157,12 +162,15 @@ async fn run() -> Result<(), String> {
             Err(format!("{outcome_error}; teardown: {teardown_error}"))
         }
         (Err(outcome_error), Ok(())) => Err(outcome_error),
-        (Ok(()), Err(teardown_error)) => Err(format!(
+        (Ok(_path), Err(teardown_error)) => Err(format!(
             "teardown failed after a successful scenario: {teardown_error}"
         )),
-        (Ok(()), Ok(())) => Ok(()),
+        (Ok(path), Ok(())) => Ok(path),
     };
-    combined?;
+    let path = combined?;
+    // The path is relayed to CI output only after the WHOLE scenario and
+    // teardown have succeeded, and only once, immediately before the receipt.
+    println!("SDK_CONSUMER_COMPOSED_PATH={path}");
     println!("{DRIVER_OK}");
     Ok(())
 }
@@ -188,7 +196,7 @@ async fn scenario(
     client_peer: LoopbackPeer,
     server_loop: &mut Option<JoinHandle<()>>,
     client_loop: &mut Option<JoinHandle<()>>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     // Only spawn failure returns directly: pipe errors after a successful
     // spawn route through the bounded graceful wait, then kill + reap below.
     let mut child = Command::new(executable)
@@ -246,7 +254,7 @@ async fn scenario(
     };
     let diagnostics = tokio::task::spawn(collect_lines(stderr));
     let mut reader = BufReader::new(stdout);
-    let (mut outcome, exited) = drive(
+    let (mut outcome, exited, path) = drive(
         &mut child,
         stdin,
         &mut reader,
@@ -285,16 +293,20 @@ async fn scenario(
             for diagnostic in &diagnostics {
                 eprintln!("detached example stderr: {diagnostic}");
             }
-            Ok(())
+            // The validated path line, relayed only on complete success.
+            path.ok_or_else(|| "scenario succeeded without a validated path line".to_owned())
         }
     }
 }
 
 /// The scenario steps, from KEYS to the marker checks, owned child stdin
 /// included. Exchange/discovery — receiving exactly one flushed `EXCHANGE_OK`
-/// — is bounded by the ONE scenario deadline; the future is never cancelled:
+/// preceded by exactly one flushed `SDK_CONSUMER_COMPOSED_PATH=native` line —
+/// is bounded by the ONE scenario deadline; the future is never cancelled:
 /// it completes and lets the caller reap. Normal exit and `APP_OK` are allowed
-/// through the TEARDOWN deadline. The second result says a normal exit seen.
+/// through the TEARDOWN deadline. The second result says a normal exit seen;
+/// the third is the validated path line (`Some` only when exactly one path
+/// line arrived before the exchange marker).
 #[allow(clippy::too_many_arguments)]
 async fn drive(
     child: &mut Child,
@@ -307,10 +319,11 @@ async fn drive(
     mut client_peer: LoopbackPeer,
     server_loop: &mut Option<JoinHandle<()>>,
     client_loop: &mut Option<JoinHandle<()>>,
-) -> (Result<(), String>, bool) {
+) -> (Result<(), String>, bool, Option<String>) {
     // The parent's command pipe is OWNED here for the whole drive: open across capture/replay/EXCHANGE_OK; closed early after the marker (normal path) or on each error return.
     let mut stdin = stdin;
     let mut exited = false;
+    let mut path: Option<String> = None;
     let outcome = async {
         let keys_line = match timeout_at(deadline, keys_line(reader)).await {
             Ok(result) => result,
@@ -374,10 +387,8 @@ async fn drive(
         }
         // Keep serving the record for Client retries until shutdown; the Client responder task owns its socket.
         arm_loop(client_loop, serve_record(client_peer, record));
-        // The child performs the exact exchange, checks its handler outcome
-        // and client traces, then emits exactly one flushed `EXCHANGE_OK`
-        // marker BEFORE stopping its roles. Receiving that marker by the
-        // scenario deadline is a required parent observation.
+        // The child emits exactly one flushed path line (`native`) then one
+        // flushed `EXCHANGE_OK` marker before stopping its roles.
         let mut exchange_markers = 0_usize;
         loop {
             let line = match timeout_at(deadline, bounded_line(reader)).await {
@@ -391,7 +402,27 @@ async fn drive(
             let Some(line) = line else {
                 return Err("child closed stdout before the EXCHANGE_OK marker".to_owned());
             };
+            // Strict exact match: a whitespace-indented prefixed line is detected and rejected as malformed.
+            let is_path_prefixed = line.starts_with(PATH_LINE_PREFIX)
+                || line.trim_start().starts_with(PATH_LINE_PREFIX);
+            if is_path_prefixed {
+                if line != PATH_LINE {
+                    return Err(
+                        "child emitted a path line with a value other than `native`".to_owned()
+                    );
+                }
+                if path.is_some() {
+                    return Err("child emitted more than one path line".to_owned());
+                }
+                path = Some(line);
+                continue;
+            }
             if line.trim() == EXCHANGE_OK {
+                if path.is_none() {
+                    return Err(
+                        "child emitted EXCHANGE_OK without a preceding path line".to_owned()
+                    );
+                }
                 exchange_markers += 1;
                 if exchange_markers > 1 {
                     return Err("child emitted more than one EXCHANGE_OK marker".to_owned());
@@ -427,6 +458,16 @@ async fn drive(
                 "child emitted {exchange_markers} EXCHANGE_OK markers, expected exactly one"
             ));
         }
+        // Exactly one path line total: none after the marker,
+        if marker_lines.iter().any(|line| {
+            line.starts_with(PATH_LINE_PREFIX) || line.trim_start().starts_with(PATH_LINE_PREFIX)
+        }) {
+            return Err("child emitted a path line after the EXCHANGE_OK marker".to_owned());
+        }
+        // Exactly one path line before the marker, already validated above.
+        if path.as_deref() != Some(PATH_LINE) {
+            return Err("no validated path line before the EXCHANGE_OK marker".to_owned());
+        }
         let markers = marker_lines
             .iter()
             .filter(|line| line.trim() == APP_OK)
@@ -442,7 +483,7 @@ async fn drive(
     // Closed on every path: early on the normal path (after EXCHANGE_OK);
     // error returns close it here. Ownership ends here.
     drop(stdin);
-    (outcome, exited)
+    (outcome, exited, path)
 }
 
 /// Remaining time against one absolute deadline; never negative.
