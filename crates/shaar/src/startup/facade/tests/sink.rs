@@ -23,6 +23,17 @@ fn snapshot(lines: &Lines) -> Vec<String> {
 fn count(lines: &[String], marker: &str) -> usize {
     lines.iter().filter(|line| *line == marker).count()
 }
+/// The serve loop prefers `stop` over a peer close it has not yet seen, so a case that asserts the
+/// "serve ended" line waits for it before it stops the server.
+async fn wait_for_line(lines: &Lines, prefix: &str) {
+    timeout(WAIT, async {
+        while !snapshot(lines).iter().any(|line| line.starts_with(prefix)) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no `{prefix}` line: {:?}", snapshot(lines)));
+}
 
 #[tokio::test]
 async fn t1_thread_local_sinks_are_isolated_and_no_sink_falls_back() {
@@ -300,6 +311,7 @@ async fn t5_direct_loopback_exchange_keeps_server_and_client_sinks_separate() {
         payload
     );
     timeout(WAIT, client.shutdown()).await.unwrap().unwrap();
+    wait_for_line(&server_lines, "shaar: serve ended").await;
     timeout(WAIT, server.shutdown()).await.unwrap().unwrap();
     let server_out = snapshot(&server_lines);
     let client_out = snapshot(&client_lines);
@@ -437,11 +449,14 @@ async fn t7_from_config_instances_and_both_builders_accept_sinks() {
     .unwrap();
     assert_eq!(bytes, b"t7-config-instance");
     timeout(WAIT, client.shutdown()).await.unwrap().unwrap();
+    wait_for_line(&server_lines, "shaar: serve ended").await;
     timeout(WAIT, server.shutdown()).await.unwrap().unwrap();
     assert!(
         snapshot(&server_lines)
             .iter()
-            .any(|line| line.starts_with("shaar: serve ended"))
+            .any(|line| line.starts_with("shaar: serve ended")),
+        "{:?}",
+        snapshot(&server_lines)
     );
     assert!(
         !snapshot(&client_lines)
