@@ -221,6 +221,10 @@ Wire protocol `shaar/tcp/2`: the client writes request byte 1, the server answer
 
 Server-side stream gating: a stream gate (`StreamGate`, the Server identity's budget account plus the local service-slot semaphore) exists in the forwarding module, but **no gate is installed in the product yet** — until a wiring leaf passes a gate into the serving path, every admission behaves as before. Under a gate every admitted stream takes one of 16 local service slots, held by its worker for as long as the worker runs, and one budget charge, held by the stream (a `ServiceStream` handle kept outside its callback keeps the charge until it is dropped, also after the connection has ended: drop handles whose reads or writes fail); a finite budget affects only newly admitted streams, never streams already admitted. While all 16 slots are busy, the accept loop admits at most one additional bounded setup-only OPEN: it reads the request, is refused with status 3 at once if the budget has no room (a read-only probe, never a provisional charge), and otherwise waits inside its setup deadline for a free slot and charges at the actual admission, so a full local slot set never produces a false quota response (status 3). That extra worker never becomes a seventeenth concurrent service worker. On the Client side such a refusal propagates through the facade as `SdkError::Forward(ForwardError::LimitReached)`.
 
+## Optional stream slowdown
+
+Slowdown is an optional policy on a constructed forwarding gate. With no policy, forwarding is unchanged. Configured admissions below the soft share are unpaced; streams admitted from the soft threshold up to (but below) the hard quota receive a shared per-stream aggregate byte-rate limiter; admissions at the hard quota receive status 3. Existing streams are not re-paced. Policy is not yet exposed by the SDK builder or ktav; those wiring leaves are C and D.
+
 ## `shaar::startup` (composed roles)
 
 This layer is a supported lower-layer choice for embedding the composed roles directly; the signature companions `StreamHandler` and `YggStartFailure` are supported because they occur in the public signatures here.

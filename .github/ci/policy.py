@@ -112,6 +112,8 @@ RULES = (
     ("crates/shaar/src/network/signaling/", ("sdk-signaling",)),
     ("crates/shaar/src/network/admission/budget/", ("sdk-admission",)),
     ("crates/shaar/src/network/admission/", ("sdk-admission",)),
+    ("crates/shaar/src/network/forwarding/lifecycle_tests/rate_policy.rs", ("sdk-forwarding",)),
+    ("crates/shaar/src/network/forwarding/pump/rate_tests.rs", ("sdk-forwarding",)),
     ("crates/shaar/src/network/forwarding/", ("sdk-forwarding",)),
 )
 PROOFS = (

@@ -4,6 +4,7 @@ use std::{
     future::Future,
     io,
     net::SocketAddr,
+    num::NonZeroU64,
     pin::Pin,
     sync::Arc,
     sync::atomic::{AtomicBool, Ordering},
@@ -211,17 +212,60 @@ pub(crate) struct StreamGate {
     budget: Budget,
     key: [u8; 32],
     slots: Arc<Semaphore>,
+    slow: Option<SlowPolicy>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SlowPolicy {
+    soft_threshold: u32,
+    bytes_per_second: NonZeroU64,
+}
+
+impl SlowPolicy {
+    fn new(soft_threshold: u32, bytes_per_second: NonZeroU64) -> Self {
+        Self {
+            soft_threshold,
+            bytes_per_second,
+        }
+    }
 }
 
 impl StreamGate {
-    /// Binds `budget` to the authenticated Server key with `STREAM_LIMIT`
-    /// local service slots.
+    /// The optional slow policy applies only to newly admitted streams.
+    /// Finite quotas refuse at the existing hard share; active streams remain unchanged.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(budget: Budget, key: &PeerKey) -> Self {
         Self {
             budget,
             key: *key.as_bytes(),
             slots: Arc::new(Semaphore::new(usize::from(STREAM_LIMIT))),
+            slow: None,
+        }
+    }
+
+    /// Configures the soft threshold and aggregate byte rate; None preserves existing behavior.
+    /// Kept for tests until wiring leaves C/D consume it.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn with_slow_policy(
+        mut self,
+        soft_threshold: u32,
+        bytes_per_second: NonZeroU64,
+    ) -> Self {
+        self.slow = Some(SlowPolicy::new(soft_threshold, bytes_per_second));
+        self
+    }
+
+    /// Selects slow mode from the read-only quota/charge snapshot at admission.
+    /// The returned limiter becomes fixed stream state on a successful charge.
+    fn slow_at_admission(&self) -> Option<pump::Limiter> {
+        let policy = self.slow?;
+        let hard = self.budget.quota(self.key)?;
+        let live = self.budget.charges(self.key)?;
+        let soft = policy.soft_threshold.min(hard);
+        if live >= soft && live < hard {
+            Some(pump::Limiter::new(policy.bytes_per_second))
+        } else {
+            None
         }
     }
 
@@ -260,9 +304,11 @@ async fn admit_to_service(
             }
         }
     };
+    let slow = gate.slow_at_admission();
     match gate.charge() {
         Ok(charge) => {
             stream.service_charge = Some(charge);
+            stream.limiter = slow;
             Ok(permit)
         }
         Err(_) => {

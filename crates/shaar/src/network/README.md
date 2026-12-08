@@ -1,5 +1,9 @@
 # Native SDK admission boundary
 
+## Optional stream slowdown
+
+Slowdown is an optional policy on a constructed forwarding gate. With no policy, forwarding is unchanged. Configured admissions below the soft share are unpaced; streams admitted from the soft threshold up to (but below) the hard quota receive a shared per-stream aggregate byte-rate limiter; admissions at the hard quota receive status 3. Existing streams are not re-paced. Policy is not yet exposed by the SDK builder or ktav; those wiring leaves are C and D.
+
 `Endpoint` binds one native socket with the Minimal preset, no n0 preset, relay,
 port mapping or external lookup. The caller supplies the exact public peer key
 and native socket address. It offers only `shaar/tcp/2` and never exposes early
