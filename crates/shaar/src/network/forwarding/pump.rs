@@ -2,7 +2,6 @@ use iroh::endpoint::{RecvStream, SendStream, VarInt};
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
-    sync::OwnedSemaphorePermit,
 };
 
 use super::ForwardError;
@@ -23,8 +22,6 @@ pub(super) struct Stream {
     /// stream is gone, so an escaped handler handle or a pumping target keeps
     /// occupying its share and releases exactly once on every teardown path.
     pub service_charge: Option<ChargeGuard>,
-    /// One local service-worker slot; dropped together with the charge.
-    pub service_slot: Option<OwnedSemaphorePermit>,
 }
 
 impl Stream {
@@ -34,7 +31,6 @@ impl Stream {
             recv,
             finished: false,
             service_charge: None,
-            service_slot: None,
         }
     }
 }

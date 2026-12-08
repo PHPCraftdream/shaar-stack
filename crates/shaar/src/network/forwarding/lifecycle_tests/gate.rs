@@ -39,6 +39,8 @@ async fn gated_target_serve_refuses_3_and_2_at_quota_then_admits_after_release()
         const PAYLOAD: [u8; 19] = *b"gate-open-payload-A";
         const PAYLOAD_2: [u8; 19] = *b"gate-open-payload-B";
         let (no_dial_send, no_dial) = oneshot::channel();
+        let (refusals_done_send, refusals_done) = oneshot::channel();
+        let (second_read_send, second_read) = oneshot::channel();
         let (stop, stopped) = oneshot::channel();
         // Target side: exactly two connections, with the exact payload bytes;
         // between them, no dial may arrive for the refused/malformed opens.
@@ -47,6 +49,8 @@ async fn gated_target_serve_refuses_3_and_2_at_quota_then_admits_after_release()
             let mut received = [0u8; 19];
             tcp.read_exact(&mut received).await.unwrap();
             assert_eq!(received, PAYLOAD);
+            // Probe only after the driver saw every refusal answered.
+            refusals_done.await.unwrap();
             assert!(
                 tokio::time::timeout(Duration::from_millis(200), target.accept())
                     .await
@@ -59,6 +63,7 @@ async fn gated_target_serve_refuses_3_and_2_at_quota_then_admits_after_release()
             let mut received = [0u8; 19];
             tcp.read_exact(&mut received).await.unwrap();
             assert_eq!(received, PAYLOAD_2);
+            second_read_send.send(()).unwrap();
         };
         // Client side: raw opens with exact request/status bytes.
         let driver = async {
@@ -88,6 +93,7 @@ async fn gated_target_serve_refuses_3_and_2_at_quota_then_admits_after_release()
             assert_eq!(status, [2], "malformed open answers 2 at any quota");
             assert_eq!(malformed_recv.read_to_end(16).await.unwrap().len(), 0);
             drop(malformed);
+            refusals_done_send.send(()).unwrap();
             no_dial.await.unwrap();
             // Release the held charge by ending the admitted stream cleanly.
             send.finish().unwrap();
@@ -104,6 +110,8 @@ async fn gated_target_serve_refuses_3_and_2_at_quota_then_admits_after_release()
             send.write_all(&PAYLOAD_2).await.unwrap();
             send.finish().unwrap();
             drop(recv);
+            // Stopping aborts the pump: wait until the target has the bytes.
+            second_read.await.unwrap();
             stop.send(()).unwrap();
         };
         let (report, (), ()) = tokio::join!(

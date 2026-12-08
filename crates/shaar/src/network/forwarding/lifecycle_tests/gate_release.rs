@@ -11,7 +11,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
-    sync::{mpsc, oneshot},
+    sync::{Semaphore, mpsc, oneshot},
 };
 
 use futures::future::try_join_all;
@@ -88,6 +88,7 @@ async fn quota_two_admits_two_then_three_distinct_endings_release_and_readmit() 
         const D: [u8; 19] = *b"gate-two-payload-D0";
         const E: [u8; 19] = *b"gate-two-payload-E0";
         let (stop, stopped) = oneshot::channel();
+        let (a_read_send, a_read) = oneshot::channel();
         // Exactly five target connections with exact payloads, each ended by
         // the client-driven mode of its phase.
         let target_io = async {
@@ -96,6 +97,7 @@ async fn quota_two_admits_two_then_three_distinct_endings_release_and_readmit() 
             let mut got = [0u8; 19];
             tcp.read_exact(&mut got).await.unwrap();
             assert_eq!(got, A);
+            a_read_send.send(()).unwrap();
             let mut rest = Vec::new();
             let _ = tcp.read_to_end(&mut rest).await;
             // B: payload, clean client half-close, then the target closes.
@@ -136,7 +138,9 @@ async fn quota_two_admits_two_then_three_distinct_endings_release_and_readmit() 
                 connected.open_stream().await,
                 Err(ForwardError::LimitReached)
             ));
-            // Ending 1: a real client reset, long after A's bytes were consumed.
+            // Ending 1: a real client reset, after the target has read A (a reset
+            // discards unread bytes).
+            a_read.await.unwrap();
             send_a.reset(VarInt::from_u32(9)).unwrap();
             let _ = recv_a.stop(VarInt::from_u32(9));
             wait_total(&budget, &key, 1).await;
@@ -243,11 +247,13 @@ async fn target_failure_and_client_reset_release_charges_and_stop_joins() {
         let address = target.local_addr().unwrap();
         const PAYLOAD: [u8; 11] = *b"reset-pyld1";
         let (stop, stopped) = oneshot::channel();
+        let (payload_read_send, payload_read) = oneshot::channel();
         let service = async {
             let (mut tcp, _) = target.accept().await.unwrap();
             let mut got = [0u8; 11];
             tcp.read_exact(&mut got).await.unwrap();
             assert_eq!(got, PAYLOAD);
+            payload_read_send.send(()).unwrap();
             let mut rest = Vec::new();
             let _ = tcp.read_to_end(&mut rest).await;
         };
@@ -255,9 +261,10 @@ async fn target_failure_and_client_reset_release_charges_and_stop_joins() {
             let (mut send, mut recv) = raw_open(&connected2).await;
             assert_eq!(status(&mut recv).await, 0, "slot reused after failure");
             send.write_all(&PAYLOAD).await.unwrap();
-            // Reset during running service: no finish, just drop both halves.
-            drop(send);
-            drop(recv);
+            // Reset during running service, after the target has the payload.
+            payload_read.await.unwrap();
+            send.reset(VarInt::from_u32(9)).unwrap();
+            let _ = recv.stop(VarInt::from_u32(9));
             wait_total(&budget, &key, 0).await;
             stop.send(()).unwrap();
         };
@@ -269,11 +276,8 @@ async fn target_failure_and_client_reset_release_charges_and_stop_joins() {
             service,
         );
         let report = report.expect("joined serve return after the reset");
-        assert_eq!(
-            report.completed + report.failed,
-            1,
-            "the dropped stream ends as exactly one worker outcome"
-        );
+        assert_eq!(report.completed, 0);
+        assert_eq!(report.failed, 1, "the reset stream is a counted failure");
         assert_eq!(report.cancelled, 0);
         assert_eq!(budget.total_charges(), 0);
         assert_eq!(
@@ -303,15 +307,15 @@ async fn handler_panic_then_session_close_end_serving_with_no_charges() {
             panic!("deliberate handler defect");
         };
         let client_side = async {
-            let mut stream = connected
-                .open_stream()
-                .await
-                .expect("admitted before panic");
-            let mut byte = [0];
-            assert!(
-                stream.read(&mut byte).await.is_err(),
-                "the panicking handler resets the admitted stream"
-            );
+            // The handler's reset can overtake READY: either outcome is fine for
+            // the client, the server-side accounting below is the contract.
+            if let Ok(mut stream) = connected.open_stream().await {
+                let mut byte = [0];
+                assert!(
+                    stream.read(&mut byte).await.is_err(),
+                    "the panicking handler resets the admitted stream"
+                );
+            }
             wait_total(&budget, &key, 0).await;
             stop.send(()).unwrap();
         };
@@ -375,53 +379,67 @@ async fn handler_panic_then_session_close_end_serving_with_no_charges() {
     .expect("panic/close deadline");
 }
 
-/// Acceptance (7): budget 32 with all 16 handler streams busy — the
-/// seventeenth valid OPEN receives no status while the local slots are full,
-/// the first release admits it with READY and an exact echo. The handlers
-/// return after handing each `ServiceStream` to the test, so the atomic
-/// handler-call high-water (never above 16) proves at most 16 concurrent
-/// active handler invocations, and the held stream handles prove the slots.
+/// Acceptance (7): budget 32 with all 16 handler workers busy. The seventeenth
+/// valid OPEN receives no status while the 16 worker slots are taken, is
+/// admitted with READY (never refused: the budget has room) once one handler
+/// returns, and reaches its handler with exact bytes. At most 16 handlers run
+/// at once.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_seventeenth_open_waits_for_a_slot_then_admits_with_exact_echo() {
+async fn the_seventeenth_open_waits_for_a_worker_slot_then_admits_with_exact_echo() {
     tokio::time::timeout(Duration::from_secs(40), async {
         let (server, client, mut accepted, connected) = sessions().await;
         let key = *server_key().as_bytes();
         let (budget, _registration, _activation) = gated_budget(32);
         let gate = StreamGate::new(budget.clone(), &server_key());
-        let active = Arc::new(AtomicUsize::new(0));
+        let running = Arc::new(AtomicUsize::new(0));
         let high_water = Arc::new(AtomicUsize::new(0));
-        let (tx, mut rx) = mpsc::channel::<ServiceStream>(16);
-        // Separate observer clones stay available outside the `move` closure.
-        let active_observer = Arc::clone(&active);
+        let release = Arc::new(Semaphore::new(0));
+        let (started_send, mut started) = mpsc::channel::<()>(32);
+        let (bytes_send, mut bytes) = mpsc::channel::<[u8; 13]>(1);
+        let running_observer = Arc::clone(&running);
         let high_water_observer = Arc::clone(&high_water);
-        let handler = move |_peer: PeerKey, stream: ServiceStream| {
-            let tx = tx.clone();
-            let active = Arc::clone(&active);
+        let release_handle = Arc::clone(&release);
+        // Every handler keeps running (and holds its stream) until the test
+        // releases it, or serves one exact 13-byte echo first.
+        let handler = move |_peer: PeerKey, mut stream: ServiceStream| {
+            let running = Arc::clone(&running);
             let high_water = Arc::clone(&high_water);
+            let release = Arc::clone(&release);
+            let started_send = started_send.clone();
+            let bytes_send = bytes_send.clone();
             async move {
-                let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                let now = running.fetch_add(1, Ordering::SeqCst) + 1;
                 high_water.fetch_max(now, Ordering::SeqCst);
-                let _ = tx.send(stream).await;
-                active.fetch_sub(1, Ordering::SeqCst);
+                let _ = started_send.send(()).await;
+                let mut got = [0u8; 13];
+                tokio::select! {
+                    permit = release.acquire() => {
+                        permit.expect("release semaphore open").forget();
+                    }
+                    read = stream.read_exact(&mut got) => {
+                        read.unwrap();
+                        let _ = bytes_send.send(got).await;
+                        stream.write_all(&got).await.unwrap();
+                        stream.shutdown().await.unwrap();
+                        release.acquire().await.expect("release semaphore open").forget();
+                    }
+                }
+                running.fetch_sub(1, Ordering::SeqCst);
             }
         };
         const PAYLOAD: [u8; 13] = *b"slot-wait-byt";
         let (stop, stopped) = oneshot::channel();
         let client_side = async {
-            // Sixteen simultaneous handler streams, all held by the test.
+            // Sixteen simultaneous handler streams, every handler still running.
             let sixteen = try_join_all((0..16).map(|_| connected.open_stream()))
                 .await
                 .expect("sixteen admissions");
-            let mut server_side = Vec::new();
             for _ in 0..16 {
-                server_side.push(rx.recv().await.expect("handler delivery"));
+                started.recv().await.expect("handler started");
             }
-            assert_eq!(budget.total_charges(), 16, "sixteen slots held");
-            assert!(
-                high_water_observer.load(Ordering::SeqCst) <= 16,
-                "handler concurrency never exceeded the slot count"
-            );
-            // The seventeenth valid OPEN: no status while slots are full. A
+            assert_eq!(budget.total_charges(), 16, "sixteen streams charged");
+            assert_eq!(running_observer.load(Ordering::SeqCst), 16);
+            // The seventeenth valid OPEN: no status while the slots are full. A
             // one-byte probe so a late status can never consume echo payload.
             let (mut send17, mut recv17) = raw_open(&connected).await;
             let mut one = [0u8; 1];
@@ -431,31 +449,31 @@ async fn the_seventeenth_open_waits_for_a_slot_then_admits_with_exact_echo() {
                     .is_err(),
                 "a slot-blocked open must not receive any status"
             );
-            // Release one held stream: its charge and slot drop with it.
-            drop(server_side.pop().unwrap());
-            wait_total(&budget, &key, 16).await;
-            // The seventeenth is admitted now, never refused.
+            assert_eq!(
+                running_observer.load(Ordering::SeqCst),
+                16,
+                "no seventeenth handler runs while the slots are full"
+            );
+            // One handler returns: its worker slot admits the seventeenth.
+            release_handle.add_permits(1);
             assert_eq!(
                 status(&mut recv17).await,
                 0,
-                "released slot admits the seventeenth with READY"
+                "a released slot admits the seventeenth with READY"
             );
+            started.recv().await.expect("seventeenth handler started");
             send17.write_all(&PAYLOAD).await.unwrap();
-            let mut stream17 = rx.recv().await.expect("seventeenth handler");
-            let mut got = [0u8; 13];
-            stream17.read_exact(&mut got).await.unwrap();
-            assert_eq!(got, PAYLOAD, "exact bytes reach the handler");
-            stream17.write_all(&got).await.unwrap();
-            stream17.shutdown().await.unwrap();
+            assert_eq!(
+                bytes.recv().await.expect("bytes reach the handler"),
+                PAYLOAD,
+                "exact bytes reach the handler"
+            );
             let mut echo = [0u8; 13];
             recv17.read_exact(&mut echo).await.unwrap();
             assert_eq!(echo, PAYLOAD, "exact echo back to the client");
             // Release everything, then stop exactly once.
-            drop(stream17);
+            release_handle.add_permits(32);
             drop(sixteen);
-            for stream in server_side {
-                drop(stream);
-            }
             wait_total(&budget, &key, 0).await;
             stop.send(()).unwrap();
         };
@@ -466,13 +484,13 @@ async fn the_seventeenth_open_waits_for_a_slot_then_admits_with_exact_echo() {
             client_side
         );
         let report = report.expect("gated handler serving ends on stop");
-        assert_eq!(report.failed + report.cancelled, 0);
+        assert_eq!(report.failed, 0);
+        assert_eq!(report.completed + report.cancelled, 17);
         assert_eq!(budget.total_charges(), 0);
-        assert!(high_water_observer.load(Ordering::SeqCst) <= 16);
         assert_eq!(
-            active_observer.load(Ordering::SeqCst),
-            0,
-            "every handler callback returned"
+            high_water_observer.load(Ordering::SeqCst),
+            16,
+            "never more than sixteen handlers at once"
         );
         tokio::join!(server.close(), client.close());
     })
@@ -524,9 +542,10 @@ async fn stop_aborts_active_gated_worker_and_join_releases_charge() {
             client_side,
             target_io,
         );
-        let report = report.expect("joined serve return after the active stop");
-        assert_eq!(report.cancelled, 1, "the active worker is one cancellation");
-        assert_eq!(report.completed + report.failed, 0);
+        // The client halves drop when the driver returns, so an I/O failure can
+        // win against the abort: the outcome class is not asserted, only the
+        // joined release.
+        report.expect("joined serve return after the active stop");
         assert_eq!(budget.charges(key), Some(0), "charge released");
         assert_eq!(budget.total_charges(), 0);
         tokio::join!(server.close(), client.close());
@@ -589,7 +608,11 @@ async fn handler_quota_two_admits_two_then_typed_refusal_then_release() {
             client_side
         );
         let report = report.expect("handler serving ends on stop");
-        assert_eq!(report.failed + report.cancelled, 0);
+        assert_eq!(
+            (report.failed, report.cancelled),
+            (1, 0),
+            "the refused open is the one failed worker"
+        );
         assert_eq!(budget.total_charges(), 0);
         tokio::join!(server.close(), client.close());
     })

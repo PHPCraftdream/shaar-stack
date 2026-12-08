@@ -98,14 +98,20 @@ Typed error mapping inspects actual backend error variants, never peer text.
 The server-side stream gate (`StreamGate`) exists in the forwarding module, but
 **no gate is installed in the product yet**: until a wiring leaf passes a gate
 into the serving path, the served loop runs ungated and every admission is
-unchanged. A gate built over an uncapped budget (`None` total) preserves the
-existing behavior; a finite gate affects only newly admitted service streams,
-never streams already admitted. While all 16 local service slots are busy under
-a gate, the accept loop admits at most one additional bounded setup-only OPEN
-slot; that extra worker never becomes a seventeenth concurrent service worker.
-When all slots are busy the extra worker waits inside its setup deadline and
-re-charges the budget at the actual admission, so local slot backpressure never
-surfaces as a false quota response (status 3) to the peer.
+unchanged. An installed gate, even over an uncapped budget, differs from no gate:
+it takes one of 16 local service slots per admitted stream (held by the worker
+while it runs) and may start the extra setup-only OPEN below. The budget charge
+is held by the stream, so a `ServiceStream` handle kept outside its callback
+keeps the charge until it is dropped, also after the connection has ended; a
+finite budget affects only newly admitted streams, never streams already
+admitted. While all 16 slots are busy, the accept loop admits at most one
+additional bounded setup-only OPEN: it reads the request, is refused with status
+3 at once when the budget has no room (a read-only probe; a charge is never
+taken just to wait), and otherwise waits inside its setup deadline for a free
+slot and charges at the actual admission, so local slot backpressure never
+surfaces as a false quota response to the peer. That extra worker never becomes
+a seventeenth concurrent service worker, and it frees the extra flag as soon as
+it owns a slot.
 
 On `stop`, serve closes the session, aborts outstanding workers and awaits every
 terminal result. Per-stream I/O failures are counted and isolated; worker panic is
