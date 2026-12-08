@@ -471,3 +471,37 @@ fn a_released_key_may_return_with_another_weight() {
     drop(activation);
     drop(registration);
 }
+
+#[test]
+fn has_room_mirrors_try_charge_and_never_takes_a_charge() {
+    let budget = capped(4);
+    let first = key(30);
+    let second = key(31);
+    assert!(!budget.has_room(first), "an unregistered key has no room");
+    let registration = budget.register(first, 1).expect("register");
+    assert!(!budget.has_room(first), "an inactive key has no room");
+    let other = budget.register(second, 1).expect("register");
+    let activation = registration.activate().expect("activate");
+    let other_activation = other.activate().expect("activate");
+    assert_eq!(budget.quota(first), Some(2));
+    assert!(budget.has_room(first));
+    assert_eq!(budget.total_charges(), 0, "the probe takes no charge");
+    let held = take_all(&budget, first, 2);
+    assert!(!budget.has_room(first), "at the key quota");
+    assert!(matches!(
+        budget.try_charge(first),
+        Err(BudgetError::LimitReached)
+    ));
+    assert!(budget.has_room(second), "the other key keeps its share");
+    drop(held);
+    assert!(budget.has_room(first), "release returns the room");
+    assert_eq!(budget.total_charges(), 0);
+    let uncapped = Budget::new(None).expect("uncapped");
+    let third = key(32);
+    let third_registration = uncapped.register(third, 1).expect("register");
+    assert!(!uncapped.has_room(third), "membership still applies");
+    let third_activation = third_registration.activate().expect("activate");
+    assert!(uncapped.has_room(third), "uncapped mode has room");
+    drop((third_activation, third_registration));
+    drop((other_activation, activation, other, registration));
+}

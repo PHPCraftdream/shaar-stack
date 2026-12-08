@@ -381,7 +381,7 @@ class WorkflowTests(unittest.TestCase):
 class ObservabilityTests(unittest.TestCase):
     ERROR_TOKENS = ("invalid-target", "capacity", "access-denied", "path-unavailable",
                     "target-unavailable", "protocol", "deadline", "stream-reset",
-                    "task-failure", "io", "peer-closed")
+                    "task-failure", "limit-reached", "io", "peer-closed")
 
     def test_route_line_round_trips_all_values(self):
         for path in ("native", "ygg-signal", "ygg-standby"):

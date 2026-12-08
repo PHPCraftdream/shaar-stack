@@ -245,3 +245,89 @@ pub(super) async fn run(key_file: &Path, command: KeyCommand) -> Result<Vec<Stri
         KeyCommand::Public => Err("`key public` has no file operation".to_owned()),
     }
 }
+
+const ROOT_VALUE_FLAGS: [&[u8]; 2] = [b"--password", b"--password-file"];
+
+const KEY_LEVEL_VALUE_FLAGS: [&[u8]; 4] =
+    [b"--password", b"--password-file", b"--config", b"--dir"];
+
+fn value_flag(arg: &std::ffi::OsStr, flag: &[u8]) -> Option<bool> {
+    let bytes = arg.as_encoded_bytes();
+    if bytes == flag {
+        return Some(true);
+    }
+    if bytes.len() > flag.len() && bytes[..flag.len()] == *flag && bytes[flag.len()] == b'=' {
+        return Some(false);
+    }
+    None
+}
+
+// Keep a rejected key-text operand out of clap's rendered error.
+pub(super) fn secret_operand_command<T: AsRef<std::ffi::OsStr>>(
+    args: &[T],
+) -> Option<&'static str> {
+    let mut index = 1;
+    while let Some(arg) = args.get(index) {
+        let arg = arg.as_ref();
+        if arg == std::ffi::OsStr::new("key") {
+            index += 1;
+            while let Some(flag) = args.get(index) {
+                let flag = flag.as_ref();
+                if flag == std::ffi::OsStr::new("import") {
+                    return Some("import");
+                }
+                if flag == std::ffi::OsStr::new("export") {
+                    return Some("export");
+                }
+                index += match KEY_LEVEL_VALUE_FLAGS
+                    .iter()
+                    .find_map(|name| value_flag(flag, name))
+                {
+                    Some(true) => 2,
+                    Some(false) => 1,
+                    None => return None,
+                };
+            }
+            return None;
+        }
+        index += match ROOT_VALUE_FLAGS
+            .iter()
+            .find_map(|name| value_flag(arg, name))
+        {
+            Some(true) => 2,
+            Some(false) => 1,
+            None => return None,
+        };
+    }
+    None
+}
+
+// Keep a rejected key-text operand out of clap's rendered error.
+pub(super) fn redact_operand_error(subcommand: Option<&str>, error: clap::Error) -> clap::Error {
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+    let Some(subcommand) = subcommand else {
+        return error;
+    };
+    let positional = matches!(
+        error.get(ContextKind::InvalidArg),
+        Some(ContextValue::String(value)) if !value.starts_with('-')
+    );
+    if error.kind() != ErrorKind::UnknownArgument || !positional {
+        return error;
+    }
+    let hint = match subcommand {
+        "import" => {
+            concat!(
+                "key import reads the key text from --from FILE or from the standard input; ",
+                "it is never taken from an argument\n"
+            )
+        }
+        _ => {
+            concat!(
+                "key export writes the key text to --out FILE or to the standard output; ",
+                "it is never taken from an argument\n"
+            )
+        }
+    };
+    clap::Error::raw(ErrorKind::UnknownArgument, hint)
+}

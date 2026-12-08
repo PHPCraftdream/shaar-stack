@@ -302,6 +302,21 @@ impl Budget {
         })
     }
 
+    /// Whether `try_charge(key)` would succeed right now, without taking a charge. The answer can
+    /// change before a later charge; it lets a caller refuse early without a provisional charge
+    /// that another session of the same key could see.
+    pub(crate) fn has_room(&self, key: [u8; 32]) -> bool {
+        let inner = self.lock();
+        let Some(account) = inner.accounts.get(&key) else {
+            return false;
+        };
+        account.is_active()
+            && inner.total.is_none_or(|total| {
+                u64::from(account.charges) < u64::from(account.quota)
+                    && inner.total_charges < u64::from(total.get())
+            })
+    }
+
     /// The cached quota of `key`, or `None` when it is not registered.
     pub(crate) fn quota(&self, key: [u8; 32]) -> Option<u32> {
         self.lock().accounts.get(&key).map(|a| a.quota)

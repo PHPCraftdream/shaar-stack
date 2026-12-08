@@ -280,7 +280,7 @@ SERVER_ROUTE_LINE = re.compile(r"^shaar-server: route path=(native|ygg-signal|yg
 SESSION_LINE = re.compile(
     r"^shaar-(server|client): session path=(native|ygg-signal|ygg-standby) result=(ok|error)"
     r"(?: error=(invalid-target|capacity|access-denied|path-unavailable|target-unavailable|"
-    r"protocol|deadline|stream-reset|task-failure|io|peer-closed))? "
+    r"protocol|deadline|stream-reset|task-failure|limit-reached|io|peer-closed))? "
     r"bytes_in=([0-9]{1,20}) bytes_out=([0-9]{1,20})$")
 
 # Native is not blocked: the products try to punch toward the other runner. Payload rides the Yggdrasil

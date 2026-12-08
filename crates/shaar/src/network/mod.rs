@@ -29,7 +29,8 @@ pub(crate) use signaling::SignaledEndpoint;
 pub use signaling::ports;
 
 /// Exact protocol identifier; no compatibility with historical draft protocols.
-pub const ALPN: &[u8] = b"shaar/tcp/1";
+/// `/2` adds the stream-budget refusal status 3 of the forwarding exchange.
+pub const ALPN: &[u8] = b"shaar/tcp/2";
 
 const STREAM_LIMIT: u8 = 16;
 

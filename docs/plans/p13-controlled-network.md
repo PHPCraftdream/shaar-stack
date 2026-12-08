@@ -1,12 +1,7 @@
 # P13 controlled NAT and UDP-blockade execution contract
 
-Status: **executed and accepted for the twelve base product cases and the three cleanup
-controls** — the four original cases in fork workflow_dispatch run 43229756778 on
-`ca6c04a`, all twelve in the extension run 43245366525 on `17b711c`, and again unchanged in
-run 43262321962 on `31fd921` (2026-11-12), phase status `pass`; see
-[Execution record](#execution-record-2026-11-12). The sixteen remaining-row cases ran in
-the six dispatches recorded in [Remaining-row execution record](#remaining-row-execution-record-2026-11-12);
-the last change of the branch head (the fixture punch control) was not dispatched.
+Status: this contract is the binding bound of the privileged namespace dispatches (the decision log of [north star](north-star.md) names it). The twelve base product cases and the three cleanup controls were executed and accepted in the fork on 2026-11-12 (workflow_dispatch runs 43229756778, 43245366525 and 43262321962, phase status `pass`), and the sixteen remaining-row cases ran in six dispatches; the last change of the branch head (the fixture punch control) was not dispatched. The execution records, with their failures, are archived in [the P13 records](history/plan-records/p13.md): [execution record](history/plan-records/p13.md#execution-record-2026-11-12), [extension record](history/plan-records/p13.md#extension-execution-record-2026-11-12) and [remaining-row record](history/plan-records/p13.md#remaining-row-execution-record-2026-11-12). This is not full P13 acceptance: the open and gated rows are listed in the P13 report, `docs/verification/scenarios.md` section 10.
+
 This is not full P13 acceptance: the open and gated rows are listed in the P13 report,
 `docs/verification/scenarios.md` section 10.
 
@@ -139,10 +134,7 @@ Notes on the oracles.
 - **Rule dependencies.** `nft --check` of every generated ruleset (now 53: the 48 case
   tables, two calibration tables, the observation table and the two runtime-block tables)
   stays the first step of the dispatch.
-- **Measured bounds.** Failover to Ygg took 7.0-7.1 s and Native recovery 13.1 s in
-  the three dispatches that ran the standby failover case; signal-mode fail-closed took
-  5.1 s. The 10 s bound is the north-star criterion; one run is not a 95th-percentile
-  claim.
+The measured timings of the extension cases are archived in [the P13 records](history/plan-records/p13.md).
 
 ## Remaining-row cases (recorded 2026-11-12)
 
@@ -209,10 +201,8 @@ Notes on the oracles.
   counts how many arrived early. Dispatch 43743773385 (`119fbe8`) then passed all three cases:
   `hole_in` was 4 on Router B and 0 on Router A in both direct cases, and `peer_recv` was
   positive on both routers.
-- **Punch-group dispatches (NAT toolkit decision of 2026-11-14, cap six).** 1: 43739106115 at
-  `9c7cf7e` fail (the Client offered 0 candidates; product defect in `public_address()`,
-  fixed). 2: 43742025339 at `d1c2b38` fail (fixture input policy, above). 3: 43743773385 at
-  `119fbe8` pass. Three of six used; the relay-configured and symmetric cases are not flipped.
+The interim tally of the remaining-row dispatches is archived in [the P13 records](history/plan-records/p13.md).
+
 - **Counters.** New named counters: `peer_sent` (translated Native UDP leaving a router toward
   the other router), `peer_recv` (the reverse direction, after de-translation), `native_out`
   (any translated non-DHT UDP leaving a router, including attempts toward unroutable
@@ -327,92 +317,11 @@ and one reported reviewed repair before more CI. Verify in fork; upstream receiv
 only the exact reviewed green SHA, then custody transfer and branch/worktree
 cleanup. No skipped or permission-blocked applicable P13 row counts as passed.
 
-## Execution record (2026-11-12)
-
-- **Accepted:** fork workflow_dispatch run 43229756778 on `ca6c04a`, runner image
-  20261101.186.1. All four product cases (`native-signal`, `native-standby`,
-  `blocked-standby`, `blocked-signal`) and the three cleanup controls
-  (`setup-failure`, `live-failure`, `interruption`) passed. Zero leftover
-  namespaces, processes and interfaces; host firewall and `ip_forward` unchanged.
-  Forwarded 160,332 B of the 64 MiB allocation; privileged phase 53.6 s of 20 min.
-  The later `6e730b1` (merged to main as `1844247`; upstream develop CI 43231417573
-  green) changes only the supervisor interrupt wait and was not re-dispatched.
-- **Oracle deviation:** the runner has no conntrack procfs table or CLI (tool
-  preflight run 43118324828). Native NAT admission is therefore established by
-  named nftables counters (`udp_nat`, `native_snat`, `native_drop`) with exact rule
-  identities, not by NAT/conntrack tuples as the mandatory-evidence section
-  requested. No tuple is claimed. Case 3 stays a fallback result, not hole punching.
-- **Amendments recorded on 2026-11-12** (decision log): the dispatch cap is raised
-  to six, and nft syntax is checked inside the dispatch (all 18 generated rulesets
-  in one throwaway owned namespace before any case) because the runner restricts
-  unprivileged user namespaces, so ordinary CI cannot run `nft`.
-- **Earlier failed dispatches (kept as evidence):** 43218411816 on `c265050` — the
-  controller could not find the `cat` tool; 43220370261 on `9225dcc` — nft rejected a
-  chain named `snat` (reserved word); 43227388578 on `0800aa4` — the product cases
-  passed their functional oracles but strict verification demanded an identity for
-  a short-lived APP child that is never sampled. Each was repaired in the following
-  commit; none was retried blindly.
-- **Not covered by this contract or its runs:** IPv6 NAT, other NAT types, direct
-  double-NAT punching, interface or address switch and NAT rebinding, recovery after a
-  total outage, RFC 1918 or device LANs, public and device scenarios. LAN (owned
-  segment), observed no-n0, runtime Native loss and recovery, key denial over Ygg, DHT
-  drop, total outage and relay-denied are covered by the extension (see above). The
-  rest stay open or gated in `docs/verification/scenarios.md`.
-
-## Extension execution record (2026-11-12)
-
-Authority: the north-star decision-log row of 2026-11-12 (extension) and the user's
-grant quoted there. Three of the at most four extension dispatches were used; each ran on
-a SHA whose ordinary fork CI was green and whose in-dispatch `nft --check` of all 53
-rulesets passed first. Evidence is preserved per dispatch under
-`.rush/downloads/p13-rows-dispatchN-<runid>/` in the primary checkout (not committed).
-
-| Dispatch | Run | Source SHA | Result |
-| --- | --- | --- | --- |
-| 1 | 43241277233 | `72db069` | fail: the four original cases and `relay-denied-signal`, `failover-standby`, `denied-blocked-standby`, `outage-standby` passed; `lan-*` failed (Server published an unreachable LAN-side candidate first, Client found no usable path), `failover-signal` and `dht-drop-signal` failed (Client stays alive after the stream fails; DHT-drop hypothesis wrong) |
-| 2 | 43243607361 | `7f89780` | fail: all but `dht-drop-signal` passed (LAN works with one interface per host; signal cases expect a console stop); `dht-drop-signal` still used the fail-closed oracle |
-| 3 | 43245366525 | `17b711c` | **pass**: 15 of 15 invocations (12 product cases, 3 cleanup controls), phase 185.2 s of 20 min, forwarded 582,967 B of the 64 MiB budget (largest router quota use 101,583 B of 2 MiB), zero leftover namespaces, host firewall and `ip_forward` unchanged, 269,150 B of artifacts |
-
-Fixes between dispatches were test-harness only (worker treats a reset local stream as a
-typed transient; LAN host isolation; signal-case expectations; C2 oracle) plus extra
-diagnostics (`lan_sent` counters, neighbor and link dumps on failure). No product code
-changed. A later documentation-only commit does not alter the executed source.
-
-## Remaining-row execution record (2026-11-12)
-
-Authority: the north-star decision-log row of 2026-11-12 (remaining rows) and the user's
-grants quoted there. All six allowed dispatches were used; evidence per dispatch is kept under
-`.rush/downloads/p13-rows2-dispatchN-<runid>/` in the primary checkout (not committed). Every
-dispatch ran `nft --check` of all generated rulesets first (112, later 120).
-
-| Dispatch | Run | Source | Group | Result |
-| --- | --- | --- | --- | --- |
-| 1 | 43255837358 | `1d36cd5` | nat | fail: the two cone cases expected a punch and failed (finding); other six cases and three controls pass; phase 147.8 s, forwarded 301,560 B |
-| 2 | 43257222340 | `1d36cd5` | faults | fail: `ipv6-*` only; `denied-native-signal`, `recover-standby`, `relay-full-*` and the controls pass; phase 176.6 s |
-| 3 | 43258223283 | `6f7c0ce` | nat | pass: 10 cases and 3 controls; phase 221.7 s, forwarded 625,370 B of 48 MiB allocated. The fixture punch control looped without a bound here (about 50,000 datagrams per side in 2 s): a load defect, fixed afterwards |
-| 4 | 43262304898 | `31fd921` | faults | pass: 6 cases and 3 controls; phase 137.9 s, forwarded 172,029 B of 32 MiB allocated |
-| 5 | 43262313789 | `31fd921` | nat | fail: 8 of 10 cases and 3 controls pass; `dnat-cone-signal` and `dnat-cone-relay-signal` failed at the fixture punch control before any product started (fixture, not product) |
-| 6 | 43262321962 | `31fd921` | base | pass: the twelve accepted cases and 3 controls; phase 203.5 s, forwarded 609,232 B of 56 MiB allocated |
-
-Every group left zero leftover namespaces, unchanged host firewall and `ip_forward`, and
-artifacts below 280 KB. Fixes between dispatches were harness-only; no product code changed.
-After dispatch 5 the control became a recorded, non-decisive receipt and its probe table
-gained an input-hook drop of unsolicited UDP to the router's own port (hypothesis: such a
-packet otherwise creates a conntrack entry that takes the peer's preserved port). That change
-is **not dispatched**; one nat-group dispatch is needed to verify it.
+The execution records of 2026-11-12 (the original, the extension and the remaining-row dispatches, with the failed dispatches kept as evidence) are archived in [the P13 records](history/plan-records/p13.md). Three facts bind how they are read: (1) the runner has no conntrack table or tool, so native NAT admission is established by named nftables counters with exact rule identities, not by NAT tuples, no tuple is claimed, and case 3 stays a fallback result, not hole punching; (2) the nft syntax of all generated rulesets is checked inside the dispatch, in one throwaway owned namespace before any case, because the runner restricts unprivileged user namespaces; (3) a failed or skipped applicable row never counts as passed.
 
 ## Reflexive address source and hole punching without a helper server (design)
 
-Status: **partly implemented** (design rewritten 2026-11-14; status updated 2026-11-15).
-Leaves L1, L0, L2 and the L5 fixture part are merged; L4 is in progress; L3, the L5 cases and
-L6 are not started; no namespace dispatch has yet run against the new behavior, so row A5
-stays a negative finding until L6 produces receipts. A second rendezvous channel of R5 (the
-libp2p relay carrier when a relay is configured) is leaf L4b, after L4 (implemented 2026-11-16: the punch messages ride the authenticated carrier link as side-channel datagrams, see the L4b entry below). The
-design text below is kept as written. It answers the A5 finding
-(scenarios.md §10.2, row A5): with a port-preserving cone NAT on each router and Yggdrasil
-denied, neither product direction punches; the signed record lists only the Server's private
-address, the Client spends its whole attempt budget on that silent candidate, and relay-first
-negotiation still produces no direct path. This section changes no product code and no oracle.
+The status of this design as of 2026-11-15 (partly implemented, no dispatch yet against the new behavior) and its source-reading setup are archived in [the P13 records](history/plan-records/p13.md); later states are in the decision log of [north star](north-star.md) and in [v1 focus](v1-focus.md).
 
 **Superseded recommendation.** The earlier revision of this section recommended an owned
 iroh-relay QAD server (its mechanisms M1 and R1) and, as an alternative, an own UDP reflector
@@ -428,159 +337,11 @@ infrastructure**, which adds relay-optional composed startup as an explicit earl
 Still-valid evidence and mechanisms of the earlier revision are kept below (§1; the QUIC
 observed-address mechanism M2 becomes D3; the counter logic in §4 is unchanged).
 
-Claims are labeled: **read** = read in source or in a recorded run receipt; **inferred** =
-derived from that reading, not separately proven; **unknown** = not establishable here.
-
-References: `repo` = this repository. `iroh 1.3.0`, `noq-proto 1.3.0` and `iroh-relay 1.3.0`
-are the pinned upstream sources. `n0-mainline 0.7.0` is the pinned source whose reviewed local
-adapter (`.github/scripts/p2p/discovery/mainline/prepare.py` injecting `owner.rs`) is compiled
-as `target/native-graph/n0-mainline-0.7.0` (workspace `Cargo.toml:26`). All are read from the
-already-prepared local DATA (extracted crates.io bytes kept under the primary checkout's
-`.rush/downloads`; CI preparation applies the reviewed `prepare.py`/`policy.py`/`runtime.py`
-edits on top of exactly these bytes — the `replace()` anchors in those scripts prove the cited
-lines exist in the prepared trees too).
-
-### 1. What the products do today (read)
-
-**Endpoint construction.** `bind_custom_shared` builds the native endpoint with
-`iroh::Endpoint::builder(presets::Minimal)` (repo
-`crates/shaar/src/network/admission/mod.rs:197`), `clear_ip_transports()` plus one explicit
-`bind_addr` (`:200-202`), `PortmapperConfig::Disabled` (`:214`) and
-`NetReportConfig::minimal()` (`:215`). The QUIC transport config (`:184-196`) sets filters,
-windows and stream limits but never enables observed-address reporting. In pinned iroh,
-`presets::Minimal` sets only the TLS crypto provider (`iroh 1.3.0
-src/endpoint/presets.rs:57-79`), and the empty builder defaults to "no address lookup
-services" with `RelayMode::Disabled` (`iroh 1.3.0 src/endpoint.rs:192`).
-
-**Why nothing reflexive is learned.** iroh's net_report client — the only component that
-derives reflexive addresses — skips entirely on an empty relay map (`iroh 1.3.0
-src/socket.rs:794`), and its QAD probes additionally require IP transports
-(`src/socket.rs:1036-1049`). The products configure no iroh relay, so
-`update_direct_addresses` (`src/socket.rs:1801-1877`) can only ever merge `Portmapped`
-entries (disabled), `Local` entries (bound/interface addresses) and `Config` entries
-(explicitly injected). `watch_addr()` (`src/endpoint.rs:1289-1301`) is what the SDK publishes
-from; with no relay it yields only local addresses (repo watcher:
-`crates/shaar/src/network/admission/mod.rs:267-269`). For the A5 Server, bound to one
-specific private address, the record lists exactly that entry.
-
-**Publication.** Startup maintenance feeds the record publisher from the endpoint's address
-watcher: `crates/shaar/src/startup/resources/start.rs:496` →
-`crates/shaar/src/startup/resources/maintain.rs:269`, bounded to 4 `TransportAddr::Ip`
-entries (`crates/shaar/src/startup/resources/mod.rs:39`;
-`crates/shaar/src/native_discovery/address.rs:8,25-41` — `Relay`/`Custom` entries are
-rejected, `:33-36`). The record carries bare socket addresses only; the reflexive/local
-distinction is not serialized
-(`crates/shaar/src/native_discovery/runtime/publisher.rs:168-185`, the `EndpointData` of
-`TransportAddr::Ip` at `:180`).
-
-**Candidate dialing and the ordering defect.** `NativeDialer::dial`
-(`crates/shaar/src/startup/role/dialers.rs:150-201`) resolves the record into at most 4
-candidates (`:27`, `:90-117`; resolve budget 5 s at `:30`) and dials them sequentially, each
-under the full remaining attempt deadline (`:163`). A silently dropped candidate (unroutable
-private address) neither errors nor completes: the timeout arm returns `Err(DialError)` and
-ends the whole attempt (`:179`); `candidates.remove(0)` runs only for typed errors (`:177`),
-and the list survives across policy attempts until observed loss (`:91-93`, `:206-211`), so
-every retry burns on the same silent candidate. One native attempt is 3 s
-(`crates/shaar/src/path/model.rs:83,99`), up to 6 attempts (`:102`), then the Client ends
-with "no usable path remained within the attempt budget"
-(`crates/shaar/src/startup/error.rs:71`) — matching the recorded 32.6 s A5 exit. Relay
-negotiation (`dialers.rs:183-201`) sits after the candidate loop, so direct-first never
-reaches it; relay-first (empty candidate list, DHT dropped) reaches it and did exchange
-signaling (`relay_tcp` about 290-300 per router, scenarios.md §10.2 row A5).
-
-**Rendezvous infrastructure today.** The libp2p carrier runs a relay client, a control
-behavior and a request-response datagram protocol
-(`crates/shaar-p2p/src/carrier/driver/mod.rs:99-103`; datagrams bounded to 1500 B,
-`crates/shaar-p2p/src/packet.rs:7-28`; delivered only on authenticated, allowlisted
-application connections, `driver/mod.rs:592-600`), with identify/kad control that hides
-listen addrs and disables the address cache
-(`crates/shaar-p2p/src/carrier/driver/runtime/protocols/mod.rs:59-66`); no native candidate
-list is exchanged over signaling. `connect_via` mints a per-link synthetic `CustomAddr`
-(`crates/shaar-p2p/src/bridge/mod.rs:74-81`) and the custom transport fabricates `RecvInfo`
-sources from that minted address (`:178`), so a QUIC connection carried over the relay
-observes synthetic addresses, never a NAT mapping. `native_ready` waits for any eligible
-Native IP path on the connection (`crates/shaar/src/network/session.rs:31-47`; `native_ip`
-admits every IPv4 address, `crates/shaar/src/network/admission/policy.rs:60-66`). The
-Yggdrasil bridge pairs allowlisted peers by their 32-byte keys and carries bounded datagrams
-plus a probe (`crates/shaar-ygg/src/bridge/mod.rs:204,264,273`), but the standby owner never
-dials the Ygg side in signal mode (fallback dials 0, Ygg accepts 0 —
-`crates/shaar/src/network/admission/ygg/standby_tests/forwarding.rs:345-395`;
-`crates/shaar/src/startup/role/dialers.rs:268-287`).
-
-**The relay is mandatory today.** The ktav schema requires both `network.signaling.relay`
-and `network.signaling.relay_address`
-(`crates/shaar/src/config/network/mod.rs:276-305`, `MissingRequired` at `:285-297`), the
-Server retries relay reservations at startup and exits with `RelayReserve` when they fail
-(`crates/shaar/src/startup/role/server.rs:420-434`, `:430`), and the Client dialer is
-constructed with a validated relay address taken from the signaling settings
-(`dialers.rs:53-59,124-135`). A zero-configuration first run therefore has no usable
-signaling path when no relay is configured, and the public smoke above failed exactly at the
-reservation step.
-
-**Verdict on the probable cause.** Confirmed as the primary cause: neither endpoint has any
-source of its own reflexive (NAT-mapped) UDP address, so the record cannot carry a dialable
-public candidate and neither side can fire the first datagram toward the other's mapped
-endpoint. The A5 relay-variant counters (`native_out` 7/8 with `peer_recv` 0 on both routers)
-are consistent with both endpoints emitting translated Native UDP toward unusable
-destinations — inferred; the exact targets are unknown (not logged by the harness).
+Design section 1, the read of what the products did before the toolkit (the endpoint construction, why nothing reflexive was learned, publication, candidate dialing and its ordering defect, the rendezvous infrastructure, the then-mandatory relay, and the verdict on the cause), is a baseline of that time and not the present implementation. It is archived in [the P13 records](history/plan-records/p13.md#1-what-the-products-do-today-read).
 
 ### 2. Mechanisms without a helper server
 
-**D1 — Mainline DHT as the reflexive-address source.** The pinned `n0-mainline 0.7.0`
-already implements BEP 42 end to end: every KRPC response can carry the `ip` field, parsed
-into `requester_ip: Option<SocketAddrV4>` (`src/common/messages.rs:25`, parse `:498-499`,
-`bytes_to_sockaddr` `:807-818`, reply serialization `:273-274`); every response to an
-iterative query casts a vote (`src/core/handle_response.rs:70-71` →
-`src/core/iterative_query.rs:152-156`); the most-voted address wins (`best_address`,
-`iterative_query.rs:129-141`); votes are collected from finished GET queries
-(`src/core.rs:180-200`) and overwrite `public_address` after each query (`core.rs:388-389`).
-The value is exposed: upstream `Dht::info()` (`src/dht.rs:172`) → `Info::public_address()`
-(`src/actor/info.rs:35-37,76`), and the reviewed adapter exposes the same through the owned
-API (`OwnedDhtHandle::info()`,
-`.github/scripts/p2p/discovery/mainline/owner.rs:222-233`), which the products already hold
-(`crates/shaar/src/native_discovery/runtime/owner/mod.rs:12,158,406`). So: parse yes, vote
-yes, expose yes — the SDK only has to read it.
-
-**Correction from the L2 CI evidence:** the owned actor profile returns from `actor::tick`
-through `tick_owned` before `cleanup_done_queries`, the only writer of `core.public_address`,
-so the votes of owned GET queries were counted and then dropped and `Info::public_address()`
-stayed `None` (the L2 majority fixture failed on both runners although every GET reached its
-peer). The reviewed owned-actor recipe
-(`.github/scripts/p2p/discovery/mainline/ci/resources/actor/owned_resources/tick.rs`) now
-applies `best_address()` of each finished owned GET query before the completion is delivered;
-no other behavior of the pinned crate changes.
-
-Reliability and caveats: `best_address` is a per-query majority with nondeterministic tie
-breaking (HashMap iteration, `iterative_query.rs:133-139`); the "changed address → confirm by
-pinging" branch is dead in this pinned version (the overwrite at `core.rs:389` precedes the
-comparison at `:391-408`), so `firewalled()` (`actor/info.rs:43-45`, cleared only by the
-self-ping path, `src/core/handle_request.rs:93-118`) must not gate any product decision —
-read. Client-side votes arrive with the normal record resolve (a GET query); on the Server
-side only GET queries vote and publication is a PUT (`core.rs:194-199`), so whether any
-current Server operation yields fresh votes is **unknown** — L2 must add one bounded periodic
-self-lookup (for example resolving the Server's own key) and measure freshness. The observed
-address is the mapping of the **DHT socket**, which `OwnedDht::new` binds separately
-(`owner.rs:469-485`; repo bind at
-`crates/shaar/src/native_discovery/runtime/owner/mod.rs:191`) from the QUIC socket
-(`admission/mod.rs:201-202`) — inferred from the socket topology, consistent with the
-config surface (`bind: <ip>:0`, harness `runtime/configs.py:31-33`). What can safely be
-derived: the **public IP** (a per-router property shared by sibling sockets — inferred); the
-**port never directly** (it is the DHT socket's own port); the QUIC port only under a
-port-preserving mapping (D2).
-
-**D2 — The QUIC socket's external port.** Under port-preserving cone NAT the external port of
-the QUIC socket equals its local port, which the product already knows (`local_addr`,
-`admission/mod.rs:253-255`; `bound_sockets`, `:227-237`). The derived punch candidate is
-therefore `(DHT-voted IP, QUIC local port)` — a guess that is wrong only when the port was
-taken or the mapping is not port-preserving. Fixture flavors (read: `network.py:42` —
-`range` maps to `:41010-41020`, `cone` preserves the source port, `random` is
-`masquerade fully-random`; measured by `flows/natprobe.py:9-14` kept/moved counters and the
-A5/A6 live probes: cone 3/3 kept, random 0/3): `cone` → candidate exact; `range` → an
-11-port candidate set could be probed birthday-style, but a product cannot know a router's
-configured range, so multi-port prediction is **out of scope**; `random` → prediction
-impossible within any bounded budget, punch not attempted, today's behavior preserved (A6
-stays fail closed). Probe bursts are the QUIC Initials themselves: the candidate list is
-bounded (≤4), so the burst is bounded; no extra datagram protocol on the data path.
+D1 (the Mainline DHT as the reflexive-address source) and D2 (the QUIC socket's external port) are archived in [the P13 records](history/plan-records/p13.md#2-mechanisms-without-a-helper-server); D3 stays below.
 
 **D3 — QUIC observed-address frames between the endpoints (kept from M2).** Pinned noq-proto
 implements draft-seemann-quic-address-discovery end to end (`src/address_discovery.rs`;
@@ -591,87 +352,11 @@ punch in band and refresh mappings; over the custom transport the observed sourc
 minted `CustomAddr` (`bridge/mod.rs:178`), so a consumer must filter by transport kind. No
 new infrastructure; a secondary refinement, not the reflexive source.
 
-**Explicitly out.** Owned-relay QAD (M1) and the own UDP reflector (M5): superseded — each is
-a helper server. libp2p identify observed addresses (M3): over a relayed TCP circuit the view
-is not a UDP mapping (kept as before). AutoNAT/DCUtR (M4): absent from `Cargo.lock` and
-TCP-dial-back — not proposed. Portmapper (NAT-PMP/PCP/UPnP): forbidden by the project rules
-and already disabled (`admission/mod.rs:214`). noq's n0 NAT-traversal frames
-(`noq-proto 1.3.0 src/n0_nat_traversal.rs`) are unreferenced in pinned iroh — dead code for
-this composition (read). The compile-witness dependency `iroh-mainline-address-lookup 0.6.1`
-publishes self-declared endpoint data and does not consume `ip` votes
-(`selected-source/iroh-mainline-address-lookup/src/lib.rs:265-356`; used only as a trait
-witness, `.github/probes/native-graph/fixture/witness.rs:9,13,55`) — it stays a witness, not
-a mechanism.
+The owned-relay QAD (M1) and the own UDP reflector (M5) were superseded by the decision of 2026-11-14; their analysis is archived in [the P13 records](history/plan-records/p13.md#2-mechanisms-without-a-helper-server).
 
 ### 3. Recommended design (R1-R5)
 
-**R1 — dial-ordering fix (first leaf).** In
-`crates/shaar/src/startup/role/dialers.rs`: classify candidates (public/reflexive scope
-first, private/local scope last — RFC 1918, CGNAT 100.64/10, loopback, link-local and the
-synthetic fabric prefix count as "local"; inferred heuristic, the record carries no address
-types), bound each candidate's `connect` to `min(remaining deadline, 1 s)` instead of the
-whole attempt deadline (`:163`), drop a timed-out candidate from the list instead of ending
-the attempt (`:179`), and keep typed-error handling (`:174-178`), the total budget, backoff
-and the `Exhausted` exit (`model.rs:83,99,102`; `error.rs:71`) unchanged. With four
-candidates the worst case spends about 4 s inside one attempt, so relay/punch negotiation is
-reached within the same attempt instead of never. P10 interaction: the policy keeps owning
-attempts and fallback; the slice only bounds work inside one attempt, so the first-byte
-criterion (3 s with a known address — a good first candidate still connects immediately; a
-silent first candidate costs its 1 s slice and the second candidate still lands inside 3 s)
-and the 10 s failover criterion are not weakened.
-
-**R2 — relay-optional composed startup (early leaf L0).** Parse the relay pair as optional:
-`SignalingNetwork` carries the relay as `Option<(PeerId, SocketAddr)>` instead of required
-fields (`config/network/mod.rs:128-152,276-305`); absent fields validate cleanly, present
-fields behave byte-identically to today. With no relay: the Server skips reservation entirely
-(`server.rs:420-434` — no attempts, no `RelayReserve`), the Client constructs `NativeDialer`
-without a relay lease (`dialers.rs:124-135` skipped), and negotiation rides the Yggdrasil
-bridge (R5). With a relay configured, nothing changes: the carrier keeps its relay client and
-the signaling-only rule — the relayed carrier QUIC still never carries application data (C8
-evidence stands; the publisher still rejects `Relay` entries, `address.rs:33-36`), so
-optionality does not weaken signaling-only.
-
-**R3 — DHT reflexive-IP exposure (read-only).** Extend the discovery runtime owner to poll
-`OwnedDhtHandle::info()` (adapter `owner.rs:222-233`) and publish the voted public IP through
-a bounded watcher; add one bounded periodic self-lookup so votes stay fresh (the Server has no
-GET query today — D1); no record or wire change. The vote source is untrusted, so the value
-is advisory input to R4/R5, never an address the product treats as authenticated.
-
-**R4 — record-carried reflexive candidate (flagged, default-off).** The publisher may add
-one extra entry `(voted IP, QUIC local port)` to the ≤4 record addresses
-(`publisher.rs:168-185`; validation `address.rs:25-41` unchanged — still bare
-`TransportAddr::Ip`), behind an explicit ktav flag; default-off keeps today's record bytes
-exactly. Purpose: the cold-start path (north-star steps 3-4, 10 s cold criterion) needs a
-dialable public candidate even when no rendezvous channel exists (A5 had Ygg denied), and it
-alone suffices when the Server's NAT admits unsolicited inbound to its mapped endpoint; the
-exchange (R5) covers stricter filtering. The disclosure trade-off (the site's public IP
-becomes resolvable under the key) and the spoofing bound (wrong votes publish a wrong address
-that cannot authenticate) are recorded in §6; the default is an owner decision.
-
-**R5 — punch coordination over an authenticated rendezvous.** Channel: the Yggdrasil bridge
-when Ygg peers are configured (datagrams bounded by the bridge queues,
-`shaar-ygg/src/bridge/mod.rs:264`; peers allowlisted by 32-byte key, `:204`; the probe at
-`:273` pre-measures RTT to size the timing window), else the relay carrier datagrams when a
-relay is configured (≤1500 B, authenticated application connections only,
-`shaar-p2p/src/carrier/driver/mod.rs:592-600`, send at `:417`). Message: one small typed
-datagram `version | punch epoch | ≤4 candidate endpoints | flags`, well under the 1500 B
-budget. Who initiates: only the authenticated dialing side (Client) on dial start and on
-candidate change; the Server answers once with its own candidate set and starts its punch
-burst on sending that reply, the Client on receiving it, so both mappings open within one RTT
-plus a bounded jitter window; the Server never emits datagrams toward a candidate it did not
-learn from an authenticated, allowlisted peer link (no unsolicited poking). Both sides then
-fire a bounded burst of QUIC Initials at each other's candidates (iroh completes whichever
-direction arrives first; a received Initial is answered from its observed source, so a
-mapping-preserving Server needs no pre-knowledge of the Client endpoint — inferred). Timing:
-exchanges ride the existing attempt cadence (≤6 attempts, `model.rs:102`), one exchange per
-direction per attempt; per-candidate slices (R1) bound the punch wait; the whole punch stays
-inside the native attempt, so direct-first priority and the 10 s failover envelope are
-unchanged. Order inside one attempt: record candidates → exchange+punch (bounded) → relay
-negotiation (if configured) → attempt ends; policy retries as today. Modes: in `signal` the
-Ygg bridge carries only these control datagrams (payload stays Native; the bridge already
-proves negotiation without sessions, `forwarding.rs:345-395`); in `standby` the Ygg payload
-fallback is unchanged and policy returns payload to Native after the punch (existing
-`stable_hold` semantics).
+The original recommendations R1 to R5 (dial ordering, relay-optional startup, DHT reflexive-IP exposure, the record-carried candidate and the punch coordination) are archived in [the P13 records](history/plan-records/p13.md#3-recommended-design-r1-r5). The security and resource bounds that follow are limits of the fixture and of that design, not a ban on later approved work.
 
 Security and bounds: peer-claimed endpoints are dial/punch targets only for
 already-authenticated allowlisted peers and are **never published** — the record is fed only
@@ -694,31 +379,7 @@ when the reflexive sources are unavailable.
 
 ### 4. Test plan against the existing namespace harness
 
-Oracles expected to flip once R1-R5 are implemented (each flip is a new hypothesis needing
-its own executed evidence): `dnat-cone-signal`, `dnat-cone-relay-signal`,
-`dnat-cone-standby`, `dnat-cone-relay-standby` (A5) expect a direct path — exact APP, target
-accepts 1, Client exit 0, `peer_sent`/`peer_recv` > 0 on both routers, `ygg_tcp` 0 on the
-Client-side router. The relay variants additionally keep `dht_drop` > 0 and `relay_tcp` > 0,
-proving negotiation came from signaling, not the record; with R2 a new `dnat-cone-norelay-*`
-case proves the punch with **no `network.signaling.*` relay fields at all** (rendezvous over
-Ygg). `dnat-sym-signal`/`dnat-sym-standby` (A6) deliberately do NOT flip — they remain the
-negative control. New negative guards: cone with DHT responses denied on the Client side must
-fail closed again (proves the flip depends on the reflexive source, not harness accident);
-`relay-absent-startup` (standby, no relay config): the Server starts, Ygg carries payload,
-exit 0 — the L0 acceptance; a Server config that still names a relay must produce startup
-behavior and counters identical to today (regression control).
-
-Fixture changes: the owned Mainline fixture (bootstrap at `wan:dht`,
-`runtime/configs.py:31-33`) must include the BEP 42 `ip` field in its KRPC responses and
-report the per-peer observed addresses in its status output, so the oracle can assert what
-each product learned; the in-process responder fixture
-(`crates/shaar/src/native_discovery/runtime/tests/fixture/wire.rs`) is the unit-level seam
-for vote-parsing tests. Touch points (no code written yet): case entries in
-`runtime/phase.py` `GROUPS` (`:56-61`, `--group` at `:296`), roles in `flows/scenarios.py`
-and `processes.py`, budgets in `contract.py`; `flows/` holds 6 items (one new module
-allowed), `runtime/` holds 7 (must not grow). Every new owned source enters the ordinary
-impact map (`.github/ci/policy.py`); the per-group 20-minute phase and 2 MiB/router quotas
-are unchanged.
+The proposed test flips and the implementation worklist of this design are archived in [the P13 records](history/plan-records/p13.md#4-test-plan-against-the-existing-namespace-harness); what the counters prove and what the fixture control does not prove stays below.
 
 How counters prove direct data without relay or Yggdrasil payload: `peer_recv` > 0 on both
 routers is the only counter that grows when translated Native UDP actually reaches the other
@@ -733,78 +394,7 @@ un-dispatched amendment still needs its own dispatch).
 
 ### 5. Leaves, effort, parallelism
 
-Each leaf has authored tests and ordinary CI; no local build/test per project rules.
-Privileged = needs a namespace dispatch grant. The six-dispatch remaining-row budget is fully
-used; the owner authorized up to six further dispatches for this toolkit on 2026-11-14 (see
-the north-star decision log). They were spent as follows (all six are used): four before L4b (see
-scenarios.md §10), the `punch` group with the L4b cases (43867617110, PASS) and the `base`
-group as the regression of the changed relay dial sequence (43870509412, PASS). The `nat`
-controls `dnat-cone-relay-*` and the `faults` group were not re-run. The punch-control
-amendment is still un-dispatched.
-
-- **L1 (first) — dial ordering** (R1). Files: `crates/shaar/src/startup/role/dialers.rs` and
-  its tests. Acceptance: with a record whose first candidate is silent and a second dialable,
-  the dial reaches the second candidate inside one attempt, timed-out candidates are dropped
-  from the list, and the Client exits through the unchanged `Exhausted` path when nothing
-  works. Ordinary CI; effort S. Blocks L0 (same file) — run sequentially.
-- **L0 (early) — relay-optional startup** (R2). Files:
-  `crates/shaar/src/config/network/mod.rs`, `crates/shaar/src/startup/role/server.rs`,
-  `crates/shaar/src/startup/role/dialers.rs`, startup resources wiring, config tests.
-  Acceptance: a composed Server and Client with **no** `network.signaling.relay*` fields
-  start, negotiate over Yggdrasil and complete the standby payload exchange; with the relay
-  fields present, behavior is identical to today (the typed `RelayReserve` failure on a dead
-  relay is preserved). Ordinary CI; effort M.
-- **L2 — DHT reflexive exposure** (R3). Files:
-  `crates/shaar/src/native_discovery/runtime/owner/mod.rs` plus seam/wiring tests (the
-  `owner/` directory holds 7 items — extend existing files, add none). Acceptance: a fixture
-  responder casting `ip` votes yields the majority address through the owner watcher, and one
-  bounded self-lookup keeps it fresh. Ordinary CI; effort S-M. Independent of L1/L0 (disjoint
-  files) — can run in a separate worktree in parallel.
-- **L3 — record-carried reflexive candidate** (R4). Files:
-  `crates/shaar/src/native_discovery/runtime/publisher.rs`,
-  `crates/shaar/src/native_discovery/address.rs`, startup resources wiring, ktav flag tests.
-  Acceptance: with the flag on and votes present, the record gains exactly one extra entry
-  (voted IP, local QUIC port), still bounded to 4; with the flag off the record bytes equal
-  today's. Ordinary CI for units; depends on L2; owner decision gate on the default.
-- **L4 — punch coordination** (R5). Files: `crates/shaar/src/network/signaling/` extensions
-  (7 items — extend, add none or restructure), `crates/shaar-ygg/src/bridge/` extensions
-  (7 items — same constraint), `crates/shaar/src/startup/role/` wiring. Acceptance: two
-  products behind double port-preserving cone NAT with the DHT denied and no relay configured
-  exchange candidates over the Ygg bridge and complete an exact-APP exchange over Native with
-  zero Ygg payload in signal mode. Units in ordinary CI; the namespace proof needs a
-  privileged dispatch. Depends on L0 (no-relay path); independent of L3. Effort L.
-  - Status: implemented 2026-11-15 for ordinary CI — bounded candidate exchange over the Yggdrasil bridge control channel plus simultaneous QUIC probes, covered by wire codec, candidate builder, client state machine, server responder, and one in-process loopback role test proving the exchange and direct-path selection. The privileged double-cone-NAT namespace proof remains a later leaf. The recorded A5/A6 namespace verdicts are unchanged until a new dispatch re-runs them.
-- **L4b — punch coordination over the libp2p relay carrier** (R5, second rendezvous channel;
-  a v1 leaf by the 2026-11-16 owner decision). Files: `crates/shaar-p2p/src/bridge/` (the
-  punch side channel), `crates/shaar/src/network/signaling/punch/carrier.rs`,
-  `crates/shaar/src/startup/role/` wiring and `server_close/carrier_punch.rs`. Acceptance:
-  with a pinned relay the Client and the Server exchange the same Offer/Answer messages over
-  the authenticated carrier link and complete the probes over direct QUIC; the relay carries
-  signaling only, and a failed or unanswered exchange falls through to the unchanged relay
-  negotiation. Depends on L4 (message codec, state machine, responder workers).
-  - Mechanism: a punch message is a carrier datagram with the 8-byte prefix `shaar-pn` beside
-    the QUIC packets of the custom transport. The pump routes prefixed datagrams, after the
-    same authentication guards, into a bounded queue (16, dropped when full) and never to
-    iroh; the peer of a message is the authenticated link's peer. The Client brings the
-    carrier link up, punches for at most half of the remaining attempt, then negotiates as
-    before; the Server routes inbound messages per allowlisted peer (queue of 8) into the
-    existing rate-limited responder workers and probe bursts.
-  - Status: implemented 2026-11-16 for ordinary CI: pump classification test on two real
-    carriers, an exchange over real carrier links ending in a direct session, router and
-    overflow cases, and one in-process role test with a pinned relay whose punch counter
-    proves the direct session came from the punch and not from the negotiation. The relay
-    rows of the namespace matrix (`dnat-cone-relay-*`) are re-evaluated only by the L6
-    dispatches. Dispatch 43867617110 (`b95f1a5`, group `punch`) ran the two `relaypunch` cases against L4b: both PASS (direct path, exact APP, no Ygg TCP, relay signaling seen). The `dnat-cone-relay-*` controls were not re-run. Dispatch 43870509412 (`8be550f`, group `base`) re-ran the relay-involving rows of the base group against the changed relay dial sequence (`dht-drop-signal`, `relay-denied-signal`, `failover-*`): all 12 product cases PASS, failover to Yggdrasil in 7.0 s. `relay-full-*` (the `faults` group) has not been re-run.
-- **L5 — harness**: DHT fixture `ip` votes plus observed-address reporting, the new cases and
-  oracle flips (`flows/scenarios.py`, one new `flows/` module, `processes.py`,
-  `runtime/phase.py`, `contract.py`, impact map). The fixture vote support is independent of
-  product code and can start in parallel; the flipped oracles land only with L3/L4.
-  Privileged dispatch; effort M-L.
-- **L6 — verification dispatch**: operator-run, after a new dispatch grant; produces the
-  receipts that move scenarios.md §10.2 rows A5/A6.
-
-Parallel sets (disjoint file sets): {L2} ∥ {L1 → L0} ∥ {L5 fixture part}. L3 after L2; L4
-after L0; L5 oracle flips and L6 last.
+The leaves L1 to L6, their effort, sequencing and consumed allowances are archived in [the P13 records](history/plan-records/p13.md#5-leaves-effort-parallelism); the caveats of L1 and L6 are there.
 
 ### 6. Honest limits and owner decisions
 
@@ -817,10 +407,8 @@ confirm-by-ping branch is dead (`core.rs:391-408`), tie breaking is nondetermini
 `firewalled()` must not be trusted; a wrong-but-consistent set of respondents can shift the
 voted address, which the design bounds but does not eliminate.
 
-Owner decisions taken: (1) R4 is a Server setting, not unconditional behavior, with an
-optional encrypted mode for holders of the decryption keys (2026-11-15); the engineer's
-default is off, and the encrypted mode starts only after the owner approves its threat
-model; (2) six further privileged dispatches are authorized for this toolkit (2026-11-14).
+The owner decisions of that date (R4 as a setting, the six further dispatches) are archived in [the P13 records](history/plan-records/p13.md). The items below that were open questions then are not decided by this move: they are answered in the decision log of [north star](north-star.md) or remain open.
+
 Owner decisions still open (scope decisions are the owner's): (3) whether the
 periodic self-lookup (L2) and the punch probe bursts fit the efficiency budget (bounded: one
 lookup per refresh window, ≤4 candidates per attempt); (4) the exact ktav field shape for the
@@ -830,11 +418,7 @@ optional; (5) confirm that a punched direct path always outranks standby Yggdras
 
 ### 7. L3b design note: encrypted published address (v4: two options, one key, implemented)
 
-Requested on 2026-11-15, scope confirmed on 2026-11-16: an opt-in mode in which only holders of
-the decryption keys learn the Server's real IP address from the DHT record. This note is the
-first of two steps; the second (code and tests) starts only after the owner approves the threat
-model and the scheme below. Setting: `publish_address = encrypted` (reserved today; `off` stays
-the default and `plain` keeps its present behavior).
+The pre-approval framing of this note (a two-step plan whose code step waited for the owner's approval of the threat model) is archived in [the P13 records](history/plan-records/p13.md).
 
 **Who the mode hides the address from.** A party that knows the Server's public key (or finds it
 in the DHT) and reads its mutable record: a passive DHT observer, a storage node, a crawler
@@ -846,39 +430,7 @@ any peer that connects directly (QUIC reveals it by design); anything from a cli
 holds a decryption right and leaks it. Forged DHT votes (a separate risk of the reflexive
 source) are not addressed here.
 
-**Candidate schemes** (the first proposal, kept as history; the last paragraph of this section, note v3,
-replaces its recommendation and its acceptance list).
-
-- (a) *Sealed envelopes to the allowlisted client keys.* Each publication draws a random content
-  key K and encrypts the address list with an AEAD, binding the record key and sequence number
-  as associated data. K is wrapped once per allowlisted client with an X25519 agreement derived
-  from the client's Ed25519 key (birational map) through an ephemeral key shared by the
-  record. No new secret exists: the model stays "one key per device". Size grows linearly with
-  the allowlist: the record value is capped at 1000 bytes (`MAX_DNS_BYTES`); with the ephemeral
-  key, nonce, a four-byte recipient hint, a 48-byte wrap per recipient and about 90 bytes of
-  ciphertext, roughly a dozen recipients fit. A longer allowlist must fail configuration
-  validation (fail closed), never silently drop recipients.
-- (b) *One shared secret in the configuration.* Compact and independent of the allowlist
-  size, but it adds a second secret outside the one-key model, needs out-of-band distribution
-  and makes revocation a re-keying of every client.
-- (c) *Derivation from the public key alone.* Rejected: the key is public, so nothing is hidden.
-
-**Recommendation.** (a). Rotation is natural (a fresh K per publication); removing a client from
-the allowlist excludes it from the next publication, while records already published stay
-readable by their former holders until they expire. A client without a decryption right gets no
-address from the record and keeps the rendezvous (L4) and Yggdrasil paths, exactly as with `off`.
-
-**Primitives and dependencies.** The lock already contains `chacha20poly1305`, `hkdf`,
-`x25519-dalek`, `curve25519-dalek`, `ed25519-dalek` and `crypto_box`. Using them directly needs a
-dependency edge from the `shaar` package to packages that are already locked (no new package and
-no version change, but `Cargo.lock` records the edge), so it needs the owner's agreement. No
-home-made construction: only these reviewed primitives in their standard compositions.
-
-**Acceptance for the second step (ordinary CI).** An allowlisted client decrypts and gets the
-exact addresses; a key outside the allowlist does not; a flipped ciphertext, a swapped record
-key or sequence number is rejected; the record stays within 1000 bytes at the recipient
-limit and configuration validation rejects an allowlist beyond it with the offending field named;
-`encrypted` leaves `off` the default and changes nothing for `plain`.
+The superseded candidate schemes, the recommendation among them, the primitives and the acceptance of the second step as first proposed are archived in [the P13 records](history/plan-records/p13.md#candidate-schemes); the implemented contract below is the live one.
 
 **Owner direction of 2026-11-16, note v3 and the implemented form (note v4).** The owner approved
 the leaf, the use of the locked primitives and then simplified the surface: there are exactly
@@ -919,15 +471,5 @@ a reviewed patch of the prepared `iroh-dns`, which was not made and is a decisio
 - **Rotation and revocation.** Rotating the key means writing a new file on the Server and giving
   it to the clients; records already published stay readable by their former holders until they
   expire (300 s, the signed-age limit).
-- **Acceptance (ordinary CI), executed: fork run 43914611115 and upstream run 43917519888 on `a2dbe17`, green on both OS.** A holder of the key opens the exact
-  addresses; a wrong key, a flipped value, a different signed timestamp and a missing key are
-  distinguished and none yields an address; the signed record contains neither the address text
-  nor its octets; plain and sealed entries together are rejected; a sealed value with an invalid
-  address is rejected like a plain one; a publisher with a seal publishes no `addr` and re-seals on
-  refresh; `plain` is unchanged and `off` stays the default; the configuration rejects every
-  invalid combination naming the field; an unreadable key file stops the composed start before any
-  bind with a redacted message. The namespace check (two privileged dispatches are authorized)
-  showed that a Client holding the key still reaches a direct path through the cone NATs: dispatch
-  43920291161 on `a2dbe17`, 7 of 7 `punch` cases passed, including `dnat-cone-encrypted-signal` and
-  `-standby` (sealed record stored, `record:1 resolve=found` in the Client route line, direct after 72 ms and 18 ms). The second dispatch granted on 2026-11-16, 43988889055 on `5c83e48`, was the final regression of the `base` group: 12 of 12 product cases and the three controls passed in 175 s with 566,353 forwarded bytes of the 58,720,256 allocated; no authorized dispatch is left.
+The CI and namespace receipts of the implementation of this note are archived in [the P13 records](history/plan-records/p13.md).
 

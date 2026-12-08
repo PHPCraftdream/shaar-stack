@@ -415,9 +415,15 @@ async fn an_unoffered_alpn_cannot_produce_an_sdk_session() {
         let remote =
             EndpointAddr::from_parts(key(67).to_iroh(), [TransportAddr::Ip(server.local_addr())]);
         let (accepted, connected) =
-            tokio::join!(server.accept(), raw.connect(remote, b"not-shaar"));
+            tokio::join!(server.accept(), raw.connect(remote, b"shaar/tcp/1"));
         assert!(accepted.is_err());
-        assert!(connected.is_err());
+        // The server only offers `shaar/tcp/2`: the dial fails while connecting
+        // (the handshake alert reaches the dialer either as a transport error or
+        // as the peer's close, which is the backend's choice, not the contract).
+        assert!(matches!(
+            &connected,
+            Err(iroh::endpoint::ConnectError::Connecting { .. })
+        ));
         assert_eq!(server.slots.available_permits(), 1);
         tokio::join!(server.close(), raw.close());
     })
