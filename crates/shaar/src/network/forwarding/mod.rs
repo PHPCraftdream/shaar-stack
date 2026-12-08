@@ -189,8 +189,7 @@ impl Drop for CloseOnExit<'_> {
 /// Setup future of one gated or ungated worker: consumes the stream, performs
 /// the shape-specific setup (target connect or admission ack; the request read
 /// unless the gate already did it) and returns the stream with its artifact.
-type SetupFut<S> =
-    Pin<Box<dyn Future<Output = Result<(pump::Stream, S), ForwardError>> + Send>>;
+type SetupFut<S> = Pin<Box<dyn Future<Output = Result<(pump::Stream, S), ForwardError>> + Send>>;
 
 /// Long-lived body of one worker after a successful setup (pump or handler).
 type RunFut = Pin<Box<dyn Future<Output = WorkerResult> + Send>>;
