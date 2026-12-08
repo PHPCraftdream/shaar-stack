@@ -4,6 +4,8 @@
 
 use super::*;
 use crate::identity::PeerKey;
+use crate::network::Session;
+use crate::startup::resources::SharedResources;
 
 #[cfg(test)]
 impl ServerParts {
@@ -69,6 +71,19 @@ impl ServerRole {
         role.events = Some(events);
         role.phase = ServerPhase::Starting(start);
         Ok(role)
+    }
+
+    /// The next hit session of a live role starts with a synthetic path loss, so its resume
+    /// handshake runs through the real loop.
+    #[cfg(test)]
+    pub(crate) fn force_next_hit_path_loss_for_tests(&mut self) -> Result<(), ()> {
+        match &mut self.phase {
+            ServerPhase::Admitted(parts) | ServerPhase::Live(parts) => {
+                parts.force_next_hit_path_loss = true;
+                Ok(())
+            }
+            _ => Err(()),
+        }
     }
 
     /// Installs a controlled hit receiver on a live role and suppresses its responder.

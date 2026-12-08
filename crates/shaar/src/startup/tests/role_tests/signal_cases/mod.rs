@@ -21,6 +21,7 @@ use super::fixtures::{
     start_listener, tuned_policy,
 };
 
+mod hit_budget_cases;
 mod hit_cases;
 mod punch_case;
 mod relay_punch_case;
