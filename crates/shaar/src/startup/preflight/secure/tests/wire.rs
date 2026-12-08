@@ -131,6 +131,7 @@ fn answer_within_cname_chain_is_returned() {
     response.extend_from_slice(&90u32.to_be_bytes());
     response.extend_from_slice(&4u16.to_be_bytes());
     response.extend_from_slice(&[1, 2, 3, 4]);
+    response[6..8].copy_from_slice(&2u16.to_be_bytes()); // ANCOUNT: CNAME and A
     let (addresses, min_ttl) = answer(&response, &request).expect("chain answer");
     assert_eq!(addresses, vec![Ipv4Addr::new(1, 2, 3, 4)]);
     assert_eq!(min_ttl, 90);
@@ -157,6 +158,7 @@ fn min_ttl_bounded_by_traversed_cname_ttl() {
     response.extend_from_slice(&90u32.to_be_bytes());
     response.extend_from_slice(&4u16.to_be_bytes());
     response.extend_from_slice(&[1, 2, 3, 4]);
+    response[6..8].copy_from_slice(&2u16.to_be_bytes()); // ANCOUNT: CNAME and A
     let (addresses, min_ttl) = answer(&response, &request).expect("chain answer");
     assert_eq!(addresses, vec![Ipv4Addr::new(1, 2, 3, 4)]);
     assert_eq!(min_ttl, 30);
@@ -228,6 +230,7 @@ fn cname_self_or_loop_target_is_rejected_immediately() {
         response.extend_from_slice(&(owner.len() as u16).to_be_bytes());
         response.extend_from_slice(&owner);
     }
+    response[6..8].copy_from_slice(&2u16.to_be_bytes()); // ANCOUNT: two CNAMEs
     assert_eq!(answer(&response, &request), Err(WireError::Protocol));
 }
 
@@ -249,6 +252,7 @@ fn two_node_cname_cycle_is_rejected_without_addresses() {
         response.extend_from_slice(&(to.len() as u16).to_be_bytes());
         response.extend_from_slice(to);
     }
+    response[6..8].copy_from_slice(&2u16.to_be_bytes()); // ANCOUNT: two CNAMEs
     assert_eq!(answer(&response, &request), Err(WireError::Protocol));
 }
 
@@ -318,7 +322,8 @@ fn total_record_ceiling_spans_all_sections() {
         over_cap.extend_from_slice(&4u16.to_be_bytes());
         over_cap.extend_from_slice(&[9, 9, 9, 9]);
     }
-    assert_eq!(answer(&over_cap, &request), Err(WireError::Protocol));
+    // 65 declared records: refused from the header, before any record is parsed.
+    assert_eq!(answer(&over_cap, &request), Err(WireError::Oversize));
 }
 
 #[test]
@@ -349,7 +354,7 @@ fn short_echoed_question_is_rejected_without_panic() {
     response.extend_from_slice(&0x8180u16.to_be_bytes());
     response.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT
     response.extend_from_slice(&[0, 0, 0, 0, 0, 0]); // other counts zero
-    response.extend_from_slice(&[3, b's', b'h', b'o', b'r', b't', 0]); // short QNAME
+    response.extend_from_slice(&[5, b's', b'h', b'o', b'r', b't', 0]); // short QNAME
     response.extend_from_slice(&[0, 1]); // QTYPE: A
     response.extend_from_slice(&[0, 1]); // QCLASS: IN
     assert_eq!(answer(&response, &request), Err(WireError::Protocol));
