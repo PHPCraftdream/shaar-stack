@@ -18,23 +18,18 @@
 //! Mainline close, payload before bridge, native endpoint last).
 
 use shaar_p2p::RelayAddr;
-use shaar_ygg::YggPump;
-use tokio::task::JoinSet;
 
-use super::server_close::{
-    RELAY_RESERVE_ATTEMPTS, ReserveOperation, ServerCloseContinuation, reserve_pause,
-};
+pub(super) use super::server_close::ServerParts;
+use super::server_close::{RELAY_RESERVE_ATTEMPTS, ServerCloseContinuation, reserve_pause};
 use crate::config::ServerConfig;
 use crate::identity::{AddressKey, Identity, PeerKey};
-use crate::network::{
-    Allowlist, ForwardError, Limits, NetworkError, ServeReport, Session, SignaledEndpoint,
-    YggEndpoint,
-};
-use crate::network::{observe, signaling::RelayOperations};
+use crate::network::observe;
+use crate::network::{Allowlist, Limits, NetworkError, SignaledEndpoint};
 use crate::path::PathKind;
 use crate::startup::StartupError;
+use crate::startup::facade::ServerBudget;
 use crate::startup::preflight::{preflight_server, resolve::resolve_network};
-use crate::startup::resources::{SharedResources, SharedResourcesStart};
+use crate::startup::resources::SharedResourcesStart;
 #[cfg(test)]
 use crate::startup::role::{RoleEvent, RoleEventLog, emit};
 use crate::startup::role::{RoleOptions, StreamHandler, server_close};
@@ -42,98 +37,6 @@ use crate::startup::role::{RoleOptions, StreamHandler, server_close};
 #[cfg(test)]
 #[path = "server_seams.rs"]
 mod test_seams;
-
-/// Watch sender/receiver pair that stops the accept loop's session arms.
-type StopWatch = (
-    tokio::sync::watch::Sender<bool>,
-    tokio::sync::watch::Receiver<bool>,
-);
-
-/// Everything the live role owns, kept together so cancellation strands nothing.
-pub(super) struct ServerParts {
-    pub(super) start: SharedResourcesStart,
-    pub(super) resources: SharedResources,
-    /// This Server identity's bootstrap hosts, carried to its spray responder independently of the
-    /// process-global Mainline/NAT vote observation.
-    pub(super) nodes: crate::network::signaling::spray::KnownNodes,
-    /// Owned native endpoint; `accept` needs `&mut`, so exclusive.
-    pub(super) endpoint: Option<SignaledEndpoint>,
-    /// Owned Yggdrasil payload pair (endpoint, pump).
-    pub(super) payload: Option<(YggEndpoint, YggPump)>,
-    /// Relay operations handle cloned at the live transfer.
-    pub(super) relay_ops: Option<RelayOperations>,
-    /// The configured pinned relay address, if derivation succeeded.
-    pub(super) relay_addr: Option<RelayAddr>,
-    /// The destination reservation was established at startup.
-    pub(super) reserved: bool,
-    pub(super) stop: Option<StopWatch>,
-    pub(super) sessions: JoinSet<(PathKind, Result<ServeReport, ForwardError>)>,
-    /// Set once `YggPump::run` returned its cached outcome; disables the pump.
-    pub(super) pump_finished: bool,
-    /// Set after a Yggdrasil accept `Closed` or pump error; disables that arm.
-    pub(super) ygg_down: bool,
-    /// Cached fatal outcome; the loop breaks and `run` returns it.
-    pub(super) outcome: Option<StartupError>,
-    /// Set by the joined close so `Drop` skips the best-effort restore.
-    pub(super) joined: bool,
-    /// Role-side reserve attempts, retained across cancellation (the carrier
-    /// caps one record at three attempts and forgets failed records).
-    pub(super) reserve_attempts: usize,
-    /// Earliest next reserve retry, on the controller's backoff scale
-    /// (`500ms * 2^attempts + jitter`); retained across cancellation.
-    pub(super) reserve_not_before: Option<tokio::time::Instant>,
-    /// The stored in-flight reserve operation, if started and not yet resolved.
-    pub(super) reserve_op: Option<ReserveOperation>,
-    /// Leaf L4 punch responder task handle; joined with a bounded await on
-    /// close (abort + join) and abort-only on degraded drop. Present only for
-    /// relay-less compositions that retained a Yggdrasil bridge.
-    pub(super) punch_task: Option<tokio::task::JoinHandle<()>>,
-    /// Birthday-trial hit sessions (leaf BDAY-2c-2); the responder holds the sender side.
-    pub(super) hits: Option<tokio::sync::mpsc::Receiver<Session>>,
-    /// Set once every sender is gone, which disables the hit arm of the accept loop.
-    pub(super) hits_down: bool,
-    /// The keeper of the router mapping of the endpoint's port (leaf PORT-1, step 3c); stopped,
-    /// which deletes the mapping, by the joined close, and ended by `Drop` otherwise.
-    pub(super) mapping: Option<crate::network::ports::mapping::Keeper>,
-    #[cfg(test)]
-    pub(super) events: Option<RoleEventLog>,
-}
-
-impl ServerParts {
-    pub(super) fn new(
-        start: SharedResourcesStart,
-        resources: SharedResources,
-        relay_addr: Option<RelayAddr>,
-        nodes: crate::network::signaling::spray::KnownNodes,
-        #[cfg(test)] events: Option<RoleEventLog>,
-    ) -> Self {
-        Self {
-            start,
-            resources,
-            nodes,
-            endpoint: None,
-            payload: None,
-            relay_ops: None,
-            relay_addr,
-            reserved: false,
-            stop: None,
-            sessions: JoinSet::new(),
-            pump_finished: false,
-            ygg_down: false,
-            outcome: None,
-            joined: false,
-            reserve_attempts: 0,
-            reserve_not_before: None,
-            reserve_op: None,
-            punch_task: None,
-            hits: None,
-            hits_down: false,
-            mapping: None,
-            #[cfg(test)]
-            events,
-        }
-    }
-}
 
 /// Retained server phase; owners live in the phase, so cancellation loses nothing.
 enum ServerPhase {
@@ -158,6 +61,8 @@ pub struct ServerRole {
     handler: Option<StreamHandler>,
     /// The facade builder's in-memory address key, if any.
     address_key: Option<AddressKey>,
+    /// The facade's stream-budget registration; moves into the live parts at start.
+    budget: Option<ServerBudget>,
     #[cfg(test)]
     events: Option<RoleEventLog>,
     phase: ServerPhase,
@@ -182,6 +87,7 @@ impl ServerRole {
             options,
             handler: None,
             address_key: None,
+            budget: None,
             #[cfg(test)]
             events: None,
             phase: ServerPhase::New,
@@ -191,6 +97,13 @@ impl ServerRole {
     /// Serves admitted streams with `handler` instead of the configured TCP target.
     pub fn with_handler(mut self, handler: StreamHandler) -> Self {
         self.handler = Some(handler);
+        self
+    }
+
+    /// Serves under the program stream budget: the account is activated at admission and
+    /// released with the role.
+    pub(crate) fn with_stream_budget(mut self, budget: ServerBudget) -> Self {
+        self.budget = Some(budget);
         self
     }
 
@@ -299,6 +212,7 @@ impl ServerRole {
                         #[cfg(test)]
                         self.events.clone(),
                     );
+                    parts.budget = self.budget.take();
                     parts.payload = payload;
                     let outcome = match transferred {
                         Some((endpoint, relay_ops)) => {
@@ -307,7 +221,21 @@ impl ServerRole {
                                 self.options.router_mapping.start(endpoint.local_addr());
                             parts.endpoint = Some(endpoint);
                             parts.relay_ops = Some(relay_ops);
-                            None
+                            // The account counts toward the shares only while its role can serve.
+                            match parts
+                                .budget
+                                .as_ref()
+                                .map(ServerBudget::activate)
+                                .transpose()
+                            {
+                                Ok(activation) => {
+                                    parts.activation = activation;
+                                    None
+                                }
+                                Err(_) => Some(StartupError::Close {
+                                    stage: "stream-budget",
+                                }),
+                            }
                         }
                         // Truthful startup failure, never a silent fallback.
                         None => Some(StartupError::Close {
@@ -454,11 +382,13 @@ impl ServerRole {
         if parts.punch_task.is_none() {
             server_close::spawn_responders(parts, &self.identity, &self.allowlist, self.limits);
         }
+        let budget = parts.budget.clone();
         let outcome = drive_loop(
             parts,
             self.limits,
             &self.config,
             self.handler.as_ref(),
+            budget.as_ref(),
             shutdown,
         )
         .await;
@@ -523,6 +453,7 @@ async fn drive_loop(
     limits: Limits,
     config: &ServerConfig,
     handler: Option<&StreamHandler>,
+    budget: Option<&ServerBudget>,
     shutdown: &mut std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
 ) -> Option<StartupError> {
     if let Some(error) = parts.outcome.clone() {
@@ -598,6 +529,7 @@ async fn drive_loop(
                         config,
                         &parts.stop.as_ref().expect("server holds the stop watch").1,
                         handler,
+                        budget.map(ServerBudget::gate),
                     );
                 }
                 // Endpoint closed: serving cannot continue truthfully.
@@ -641,6 +573,7 @@ async fn drive_loop(
                         config,
                         &parts.stop.as_ref().expect("server holds the stop watch").1,
                         handler,
+                        budget.map(ServerBudget::gate),
                     );
                 }
                 Err(NetworkError::Closed) => parts.ygg_down = true,
@@ -666,13 +599,22 @@ async fn drive_loop(
                     observe::emit(observe::server_route(observe::RoutePath::Native));
                     #[cfg(test)]
                     emit(parts.events.as_ref(), RoleEvent::SessionAdmitted(PathKind::Native));
-                    server_close::spawn_session(
+                    #[cfg(test)]
+                    let spawn = if std::mem::take(&mut parts.force_next_hit_path_loss) {
+                        server_close::spawn_session_forced_path_loss_for_tests
+                    } else {
+                        server_close::spawn_session
+                    };
+                    #[cfg(not(test))]
+                    let spawn = server_close::spawn_session;
+                    spawn(
                         &mut parts.sessions,
                         PathKind::Native,
                         session,
                         config,
                         &parts.stop.as_ref().expect("server holds the stop watch").1,
                         handler,
+                        budget.map(ServerBudget::gate),
                     );
                 }
                 None => {

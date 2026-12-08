@@ -1,0 +1,166 @@
+use super::*;
+
+#[tokio::test]
+async fn a_panicking_handler_ends_its_stream_only() {
+    let first = Arc::new(AtomicBool::new(true));
+    let server = server_builder()
+        .handler(move |_peer: PeerKey, mut stream: ServiceStream| {
+            let first = Arc::clone(&first);
+            async move {
+                assert!(!first.swap(false, Ordering::SeqCst), "first stream panics");
+                let mut request = Vec::new();
+                stream.read_to_end(&mut request).await.unwrap();
+                stream.write_all(&request).await.unwrap();
+                stream.shutdown().await.unwrap();
+            }
+        })
+        .build()
+        .unwrap()
+        .start()
+        .await
+        .unwrap();
+    let mut server = server;
+    let client = client_of(2, &server).await.unwrap();
+    // The handler's panic resets the first stream, possibly before the client has read the
+    // READY status: every step of this attempt may fail, none is asserted.
+    let _ = timeout(WAIT, async {
+        if let Ok(mut stream) = client.connect().await {
+            let _ = stream.write_all(b"x").await;
+            let _ = stream.shutdown().await;
+            let mut sink = Vec::new();
+            let _ = stream.read_to_end(&mut sink).await;
+        }
+    })
+    .await;
+    assert_eq!(exchange(&client, b"alive").await, b"alive");
+    assert!(
+        timeout(Duration::from_millis(300), server.wait())
+            .await
+            .is_err(),
+        "the Server must keep running"
+    );
+    client.shutdown().await.unwrap();
+    server.shutdown().await.unwrap();
+}
+
+/// A `wait` future that was polled while the role ran and then dropped (the
+/// wait branch of `tokio::select!` is polled first, the ready branch wins)
+/// does not lose the outcome: after `request_stop`, a later `wait` returns it.
+#[tokio::test]
+async fn a_dropped_wait_future_can_be_resumed_after_request_stop() {
+    let (target, _) = echo_target().await;
+    let server = server_builder()
+        .forward_to(target)
+        .build()
+        .unwrap()
+        .start()
+        .await
+        .unwrap();
+    let client = client_of(2, &server).await.unwrap();
+    assert_eq!(exchange(&client, b"up").await, b"up");
+    // Poll a `wait` while the role runs, then drop it: the roles keep running.
+    let mut server = server;
+    let mut client = client;
+    let dropped_client = tokio::select! {
+        biased;
+        outcome = client.wait() => {
+            panic!("the running Client must not end yet: {outcome:?}");
+        }
+        () = std::future::ready(()) => true,
+    };
+    assert!(dropped_client, "the Client wait future is dropped");
+    let dropped_server = tokio::select! {
+        biased;
+        outcome = server.wait() => {
+            panic!("the running Server must not end yet: {outcome:?}");
+        }
+        () = std::future::ready(()) => true,
+    };
+    assert!(dropped_server, "the Server wait future is dropped");
+    // The dropped waits cancel nothing: both roles are still fully usable.
+    assert_eq!(exchange(&client, b"alive").await, b"alive");
+    // A cancelled wait resumes: request_stop twice, wait returns Ok each time.
+    client.request_stop();
+    client.request_stop();
+    assert!(
+        timeout(WAIT, client.wait()).await.expect("ends").is_ok(),
+        "the resumed Client wait reports the real outcome"
+    );
+    server.request_stop();
+    server.request_stop();
+    assert!(
+        timeout(WAIT, server.wait()).await.expect("ends").is_ok(),
+        "the resumed Server wait reports the real outcome"
+    );
+}
+
+#[tokio::test]
+async fn shutdown_ends_the_server_and_later_streams_fail() {
+    let (target, _) = echo_target().await;
+    let server = server_builder()
+        .forward_to(target)
+        .build()
+        .unwrap()
+        .start()
+        .await
+        .unwrap();
+    let client = client_of(2, &server).await.unwrap();
+    assert_eq!(exchange(&client, b"up").await, b"up");
+    server.shutdown().await.unwrap();
+    let late = timeout(WAIT, client.connect()).await.expect("answers");
+    assert!(late.is_err(), "a stopped Server serves nothing");
+    // The Client notices the lost session and ends with an error.
+    let mut client = client;
+    let outcome = timeout(WAIT, client.wait()).await.expect("ends");
+    assert!(outcome.is_err());
+}
+
+#[tokio::test]
+async fn run_serves_on_the_callers_runtime_until_the_shutdown_future_completes() {
+    let (target, _) = echo_target().await;
+    let server = server_builder().forward_to(target).build().unwrap();
+    let outcome = timeout(
+        WAIT,
+        server.run(tokio::time::sleep(Duration::from_millis(300))),
+    )
+    .await
+    .expect("ends at the shutdown future");
+    assert!(outcome.is_ok(), "{outcome:?}");
+}
+
+#[tokio::test]
+async fn the_direct_client_can_also_listen_for_local_tcp_connections() {
+    let (target, accepted) = echo_target().await;
+    let server = server_builder()
+        .forward_to(target)
+        .build()
+        .unwrap()
+        .start()
+        .await
+        .unwrap();
+    let client = Client::builder(identity(2), server.address())
+        .server_address(server.local_addr().unwrap())
+        .listen(loopback())
+        .build()
+        .unwrap()
+        .start()
+        .await
+        .unwrap();
+    let listen = client.local_addr().expect("a listener was requested");
+    assert!(listen.ip().is_loopback() && listen.port() != 0);
+    let mut local = timeout(WAIT, tokio::net::TcpStream::connect(listen))
+        .await
+        .expect("connects in time")
+        .unwrap();
+    local.write_all(b"via tcp").await.unwrap();
+    local.shutdown().await.unwrap();
+    let mut reply = Vec::new();
+    timeout(WAIT, local.read_to_end(&mut reply))
+        .await
+        .expect("reply")
+        .unwrap();
+    assert_eq!(reply, b"via tcp");
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    client.shutdown().await.unwrap();
+    server.shutdown().await.unwrap();
+}

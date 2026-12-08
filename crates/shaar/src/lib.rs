@@ -16,7 +16,7 @@ pub use network::ServiceStream;
 #[doc(hidden)]
 pub use startup::facade::{AllowAction, allowlist_command};
 pub use startup::facade::{
-    AllowList, AllowListError, Client, ClientBuilder, Handler, KeyError, LogSink, Network,
-    NetworkSpec, OpenedStream, PeerKey, RunningClient, RunningServer, SdkError, Server,
-    ServerBuilder, Service, StreamPath,
+    AllowList, AllowListError, BudgetError, Client, ClientBuilder, Handler, KeyError, LogSink,
+    Network, NetworkSpec, OpenedStream, PeerKey, ProgramBudget, ProgramTotals, RunningClient,
+    RunningServer, SdkError, Server, ServerBuilder, Service, StreamPath,
 };

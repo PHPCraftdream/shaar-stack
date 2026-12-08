@@ -398,7 +398,8 @@ async fn a_server_rebuilt_from_a_cloned_encrypted_config_fails_closed_before_it_
         .address_key(AddressKey::from_bytes([0x41; 32]))
         .build()
         .unwrap();
-    let rebuilt = Server::from_config(built.config().clone(), identity(1), AllowList::default());
+    let rebuilt =
+        Server::from_config(built.config().clone(), identity(1), AllowList::default()).unwrap();
     let error = rebuilt.run(std::future::ready(())).await.unwrap_err();
     assert!(
         matches!(&error, SdkError::Startup(StartupError::AddressKey)),

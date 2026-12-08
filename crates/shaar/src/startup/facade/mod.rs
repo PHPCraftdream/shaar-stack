@@ -24,6 +24,11 @@ mod text;
 mod tests;
 
 use std::fmt;
+use std::num::NonZeroU32;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use crate::network::{Activation, Registration, RegistryBudget, RegistryBudgetError, StreamGate};
 
 pub use crate::identity::{KeyError, PeerKey};
 pub use crate::network::observe::LogSink;
@@ -35,6 +40,176 @@ pub use peers::{AllowAction, allowlist_command};
 pub use peers::{AllowList, AllowListError};
 pub use server::{Handler, RunningServer, Server, ServerBuilder, Service};
 pub use text::{Network, NetworkSpec};
+
+/// Program-wide concurrent admitted-stream total; `None` disables budgeting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProgramTotals {
+    /// Maximum concurrent service streams, or no cap when absent.
+    pub streams: Option<NonZeroU32>,
+}
+
+impl ProgramTotals {
+    /// Creates the program-wide stream total.
+    pub const fn new(streams: Option<NonZeroU32>) -> Self {
+        Self { streams }
+    }
+}
+
+/// Fixed, redacted budget setup or activation failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BudgetError {
+    /// Different process totals were requested after installation.
+    ConflictingTotals,
+    /// A Server was built before the budget was installed, so it would stay outside it.
+    ServerBuiltBeforeInstall,
+    /// A server supplied zero weight.
+    ZeroWeight,
+    /// Registered weights exceed the representable sum.
+    WeightSumOverflow,
+    /// The registry rejected registration or activation.
+    Registry,
+}
+
+impl fmt::Display for BudgetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::ConflictingTotals => "program budget totals conflict with installed totals",
+            Self::ServerBuiltBeforeInstall => {
+                "a Server was built before the program budget was installed"
+            }
+            Self::ZeroWeight => "budget weight must be nonzero",
+            Self::WeightSumOverflow => "budget weight sum overflows",
+            Self::Registry => "program budget operation failed",
+        })
+    }
+}
+
+impl std::error::Error for BudgetError {}
+
+impl From<RegistryBudgetError> for BudgetError {
+    fn from(error: RegistryBudgetError) -> Self {
+        match error {
+            RegistryBudgetError::ZeroWeight => Self::ZeroWeight,
+            RegistryBudgetError::WeightSumOverflow => Self::WeightSumOverflow,
+            _ => Self::Registry,
+        }
+    }
+}
+
+/// Cloneable handle to the singleton process budget.
+#[derive(Clone, Debug)]
+pub struct ProgramBudget {
+    budget: RegistryBudget,
+    total: ProgramTotals,
+}
+
+static PROGRAM_BUDGET: OnceLock<Mutex<Option<ProgramBudget>>> = OnceLock::new();
+/// Set when a Server was built while no budget was installed: a later `install` would not reach it.
+static UNBUDGETED_SERVER: AtomicBool = AtomicBool::new(false);
+
+impl ProgramBudget {
+    fn installed() -> Option<Self> {
+        PROGRAM_BUDGET.get().and_then(|state| {
+            state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        })
+    }
+
+    /// The installed budget a new Server joins; remembers that a Server was built without one.
+    fn for_new_server() -> Option<Self> {
+        let installed = Self::installed();
+        if installed.is_none() {
+            UNBUDGETED_SERVER.store(true, Ordering::Relaxed);
+        }
+        installed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn isolated(total: Option<NonZeroU32>) -> Result<Self, BudgetError> {
+        let totals = ProgramTotals { streams: total };
+        let budget = RegistryBudget::new(total.map(NonZeroU32::get)).map_err(BudgetError::from)?;
+        Ok(Self {
+            budget,
+            total: totals,
+        })
+    }
+
+    /// Installs the budget once; identical totals share the installed budget. Install before
+    /// the first Server is built: a Server built earlier is outside the budget, so that fails.
+    pub fn install(totals: ProgramTotals) -> Result<Self, BudgetError> {
+        let mut installed = PROGRAM_BUDGET
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = installed.as_ref() {
+            return if existing.total == totals {
+                Ok(existing.clone())
+            } else {
+                Err(BudgetError::ConflictingTotals)
+            };
+        }
+        if UNBUDGETED_SERVER.load(Ordering::Relaxed) {
+            return Err(BudgetError::ServerBuiltBeforeInstall);
+        }
+        let budget =
+            RegistryBudget::new(totals.streams.map(NonZeroU32::get)).map_err(BudgetError::from)?;
+        let handle = Self {
+            budget,
+            total: totals,
+        };
+        *installed = Some(handle.clone());
+        Ok(handle)
+    }
+}
+
+/// Registered process budget binding for one Server identity.
+#[derive(Clone)]
+pub(crate) struct ServerBudget {
+    budget: RegistryBudget,
+    key: PeerKey,
+    registration: Registration,
+}
+
+impl fmt::Debug for ServerBudget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerBudget").finish_non_exhaustive()
+    }
+}
+
+impl ServerBudget {
+    pub(crate) fn register(
+        budget: &ProgramBudget,
+        key: &PeerKey,
+        weight: u32,
+    ) -> Result<Option<Self>, BudgetError> {
+        if weight == 0 {
+            return Err(BudgetError::ZeroWeight);
+        }
+        if budget.total.streams.is_none() {
+            return Ok(None);
+        }
+        let registration = budget
+            .budget
+            .register(*key.as_bytes(), weight)
+            .map_err(BudgetError::from)?;
+        Ok(Some(Self {
+            budget: budget.budget.clone(),
+            key: *key,
+            registration,
+        }))
+    }
+
+    pub(crate) fn gate(&self) -> StreamGate {
+        StreamGate::new(self.budget.clone(), &self.key)
+    }
+
+    pub(crate) fn activate(&self) -> Result<Activation, BudgetError> {
+        self.registration.activate().map_err(BudgetError::from)
+    }
+}
 
 use crate::config::ConfigError;
 use crate::identity::IdentityError;
@@ -118,6 +293,8 @@ pub enum SdkError {
     Startup(StartupError),
     /// A direct endpoint failed.
     Network(NetworkError),
+    /// A program budget could not be installed, registered, or activated.
+    Budget(BudgetError),
     /// Opening or serving a stream failed.
     Forward(ForwardError),
     /// A local socket operation failed.
@@ -155,6 +332,7 @@ impl fmt::Display for SdkError {
             Self::Identity(error) => write!(f, "identity: {error}"),
             Self::AllowList(error) => write!(f, "{error}"),
             Self::Startup(error) => write!(f, "startup: {error}"),
+            Self::Budget(error) => write!(f, "budget: {error}"),
             Self::Network(error) => write!(f, "network: {error}"),
             Self::Forward(error) => write!(f, "stream: {error}"),
             Self::Io(error) => write!(f, "local I/O: {}", error.kind()),
@@ -171,6 +349,7 @@ impl std::error::Error for SdkError {
             Self::Identity(error) => Some(error),
             Self::AllowList(error) => Some(error),
             Self::Startup(error) => Some(error),
+            Self::Budget(error) => Some(error),
             Self::Network(error) => Some(error),
             Self::Forward(error) => Some(error),
             Self::Io(error) => Some(error),

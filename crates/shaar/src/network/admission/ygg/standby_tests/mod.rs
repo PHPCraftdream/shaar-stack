@@ -205,24 +205,38 @@ pub(super) async fn forward_exact(session: &Session, payload: &[u8]) -> ForwardS
     let (app, bridge) = tcp_pair().await;
     let (mut read, mut write) = app.into_split();
     let writing = async {
-        write.write_all(payload).await.expect("app writes");
-        write.shutdown().await.expect("app half-closes");
+        let written = write.write_all(payload).await;
+        let shut = write.shutdown().await;
+        (written, shut)
     };
     let reading = async {
         let mut bytes = Vec::new();
-        read.read_to_end(&mut bytes).await.unwrap_or_else(|error| {
-            panic!(
-                "app reads: {error:?}; connection close={:?}",
-                session.connection.close_reason()
-            )
-        });
-        assert_eq!(bytes.as_slice(), payload);
+        let result = read.read_to_end(&mut bytes).await;
+        (result, bytes)
     };
-    let (stats, (), ()) = tokio::join!(session.forward(bridge), writing, reading);
-    let stats = stats.expect("forwarded");
+    let (stats, (written, shut), (read_result, bytes)) =
+        tokio::join!(session.forward(bridge), writing, reading);
+    // Every leg is reported together, so a failure names the one that broke first.
+    let diagnostics = format!(
+        "forward={stats:?} write={written:?} shutdown={shut:?} read={read_result:?} read_len={} close={:?} paths={:?}",
+        bytes.len(),
+        session.connection.close_reason(),
+        session
+            .connection
+            .paths()
+            .iter()
+            .map(|path| format!("{:?}", path.remote_addr()))
+            .collect::<Vec<_>>(),
+    );
+    let stats = stats.unwrap_or_else(|_| panic!("forward failed: {diagnostics}"));
+    assert!(
+        written.is_ok() && shut.is_ok() && read_result.is_ok(),
+        "local legs failed: {diagnostics}"
+    );
+    assert_eq!(bytes.as_slice(), payload, "echo differs: {diagnostics}");
     let size = u64::try_from(payload.len()).expect("payload length");
-    assert_eq!(stats.to_peer, size);
-    assert_eq!(stats.from_peer, size);
+    assert_eq!(stats.to_peer, size, "{diagnostics}");
+    assert_eq!(stats.from_peer, size, "{diagnostics}");
     stats
 }
 

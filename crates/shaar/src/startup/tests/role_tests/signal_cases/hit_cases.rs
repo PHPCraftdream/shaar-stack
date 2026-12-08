@@ -1,7 +1,9 @@
 //! Fixture seed sets are unique per test because identity claims are process-wide:
-//! e2e 0xA1-0xA3, cap 0xA4-0xA6, absent 0xA7-0xA9, closed 0xAA-0xAC.
+//! e2e 0xA1-0xA3, cap 0xA4-0xA6, absent 0xA7-0xA9, closed 0xAA-0xAC, resume 0xAD-0xAF,
+//! shared budget 0xB1-0xB3.
 
 use std::net::{SocketAddr, SocketAddrV4};
+use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,16 +16,17 @@ use crate::config::ServerConfig;
 use crate::identity::{Identity, PeerKey};
 use crate::network::{Allowlist, Handover, HitDirection, HitSink, Limits};
 use crate::path::{PathKind, PolicyConfig};
+use crate::startup::facade::{ProgramBudget, ServerBudget};
 use crate::startup::role::{RoleEvent, RoleEventLog, RoleOptions, ServerRole};
 
 use super::super::fixtures::{identity, server_role_config_without_relay, start_listener};
 
-const BUDGET: Duration = Duration::from_secs(45);
-fn key(identity: &Identity) -> PublicKey {
+pub(super) const BUDGET: Duration = Duration::from_secs(45);
+pub(super) fn key(identity: &Identity) -> PublicKey {
     PublicKey::from_bytes(&identity.public_key_bytes()).expect("fixture key")
 }
 
-fn options() -> RoleOptions {
+pub(super) fn options() -> RoleOptions {
     RoleOptions {
         policy: PolicyConfig {
             loss_grace: 200,
@@ -37,7 +40,7 @@ fn options() -> RoleOptions {
     }
 }
 
-async fn socket() -> (UdpSocket, SocketAddrV4) {
+pub(super) async fn socket() -> (UdpSocket, SocketAddrV4) {
     let socket = UdpSocket::bind("127.0.0.1:0").await.expect("UDP socket");
     let SocketAddr::V4(address) = socket.local_addr().expect("socket address") else {
         unreachable!("loopback UDP socket is IPv4")
@@ -45,11 +48,13 @@ async fn socket() -> (UdpSocket, SocketAddrV4) {
     (socket, address)
 }
 
-async fn server(
+pub(super) async fn server(
     target: SocketAddr,
     service_seed: u8,
     client_seed: u8,
     transit_seed: u8,
+    budgeted: bool,
+    handler: Option<crate::startup::StreamHandler>,
 ) -> (
     ServerRole,
     RoleEventLog,
@@ -79,11 +84,26 @@ async fn server(
         config,
         &server_identity,
         Allowlist::new(&[PeerKey::from_iroh(key(&allowed_identity))]).unwrap(),
-        Limits::new(1).unwrap(),
+        if budgeted {
+            Limits::new(2).unwrap()
+        } else {
+            Limits::new(1).unwrap()
+        },
         options(),
         log.clone(),
     )
     .unwrap();
+    if let Some(handler) = handler {
+        role = role.with_handler(handler);
+    }
+    if budgeted {
+        let budget = ProgramBudget::isolated(NonZeroU32::new(1)).unwrap();
+        let registration =
+            ServerBudget::register(&budget, &PeerKey::from_iroh(key(&server_identity)), 1)
+                .unwrap()
+                .unwrap();
+        role = role.with_stream_budget(registration);
+    }
     role.start().await.unwrap();
     (role, log, server_identity, allowed_identity, transit)
 }
@@ -102,7 +122,7 @@ async fn hit_receiver_loop_serves_native_session_and_returns_exact_target_answer
             request
         });
         let (mut server, log, server_identity, client_identity, transit) =
-            server(target_address, 0xA1, 0xA2, 0xA3).await;
+            server(target_address, 0xA1, 0xA2, 0xA3, false, None).await;
         let client_key = key(&client_identity);
         let limits = Limits::new(1).unwrap();
         let (sink, hit_rx) = HitSink::channel(Handover::new(
@@ -191,7 +211,7 @@ async fn hit_receiver_never_exceeds_session_cap() {
         }
     });
     let (mut server, log, server_identity, client_identity, transit) =
-        server(target_address, 0xA4, 0xA5, 0xA6).await;
+        server(target_address, 0xA4, 0xA5, 0xA6, false, None).await;
     let limits = Limits::new(1).unwrap();
     let server_key = key(&server_identity);
     let client_key = key(&client_identity);
@@ -317,6 +337,8 @@ async fn ordinary_traffic_with_hit_receiver(closed: bool) {
         if closed { 0xAA } else { 0xA7 },
         if closed { 0xAB } else { 0xA8 },
         if closed { 0xAC } else { 0xA9 },
+        false,
+        None,
     )
     .await;
     let (sender, receiver) = tokio::sync::mpsc::channel(1);

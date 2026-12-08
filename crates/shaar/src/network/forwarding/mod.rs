@@ -202,10 +202,7 @@ type SetupFactory<S> = Arc<dyn Fn(pump::Stream, bool) -> SetupFut<S> + Send + Sy
 type RunFactory<S> = Arc<dyn Fn(pump::Stream, S) -> RunFut + Send + Sync>;
 
 /// The server-side admission gate of one served session: the Server identity's
-/// budget account plus the local service-slot semaphore. Leaf C wires it into
-/// the startup facades; until then only tests construct it.
-/// Leaf C wires the uncalled items below.
-#[cfg_attr(not(test), allow(dead_code))]
+/// budget account plus the local service-slot semaphore.
 #[derive(Clone)]
 pub(crate) struct StreamGate {
     budget: Budget,
@@ -216,7 +213,6 @@ pub(crate) struct StreamGate {
 impl StreamGate {
     /// Binds `budget` to the authenticated Server key with `STREAM_LIMIT`
     /// local service slots.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(budget: Budget, key: &PeerKey) -> Self {
         Self {
             budget,
@@ -228,7 +224,6 @@ impl StreamGate {
     /// Charges one stream against the Server key's account. Every
     /// `BudgetError` (including `NotActive` and `NotRegistered`) is a refusal,
     /// never an admission.
-    #[cfg_attr(not(test), allow(dead_code))]
     fn charge(&self) -> Result<ChargeGuard, BudgetError> {
         self.budget.try_charge(self.key)
     }
@@ -484,10 +479,7 @@ impl Session {
 
     /// Fixed-target serving under a stream gate: the authenticated Server key
     /// is charged per admitted stream and the charge lives as long as the
-    /// stream itself. Leaf C wires this into the startup facades; until then
-    /// only tests construct it.
-    /// Leaf C wires the uncalled items below.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// stream itself.
     pub(crate) async fn serve_gated(
         &mut self,
         gate: StreamGate,

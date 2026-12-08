@@ -1,0 +1,345 @@
+//! The composed shape end to end: two independent Servers over one loopback Ygg
+//! transit, with keys, allowlists and lifetimes kept fully separate.
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, UdpSocket};
+use tokio::time::timeout;
+
+use super::identity;
+use crate::config::{ConfigError, Fallback, PublishAddress, ValidationKind};
+use crate::network::{ForwardError, NetworkError, ServiceStream};
+use crate::startup::facade::{
+    AllowList, Client, Network, NetworkSpec, PeerKey, RunningClient, RunningServer, SdkError,
+    Server, Service, StreamPath,
+};
+use crate::startup::{StartupError, YggStartFailure};
+use shaar_ygg::{YggConfig, YggError, YggTransport};
+
+const WAIT: Duration = Duration::from_secs(20);
+
+/// The facade source chain over Network, Forward and Startup transports
+/// must disclose no upstream transport error text: the chain renders only
+/// fixed redacted messages and the underlying sentinel never survives.
+#[test]
+fn transport_sdk_errors_render_fixed_text_and_disclose_no_upstream_sentinel() {
+    use std::error::Error;
+    use std::io;
+    const SENTINEL: &str = "sentinel-secret-c0ffee";
+    let errors = [
+        SdkError::Network(NetworkError::signaling(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            SENTINEL,
+        ))),
+        SdkError::Forward(crate::network::ForwardError::Io(io::ErrorKind::Other)),
+        SdkError::Startup(StartupError::from_ygg(YggError::Io(SENTINEL.to_string()))),
+    ];
+    for error in &errors {
+        let mut chain = vec![error.to_string()];
+        let mut current = error.source();
+        while let Some(source) = current {
+            chain.push(source.to_string());
+            current = source.source();
+        }
+        let mut rendered = chain.join(" | ");
+        // The Debug contract must be as redacted as Display.
+        rendered.push_str(" | ");
+        rendered.push_str(&format!("{error:?}"));
+        assert!(
+            !rendered.contains(SENTINEL),
+            "leaked upstream text: {rendered}"
+        );
+    }
+    assert_eq!(
+        errors[0].to_string(),
+        "network: signaling carrier initialization failed"
+    );
+    assert_eq!(errors[1].to_string(), "stream: forwarding I/O failed");
+    assert_eq!(
+        errors[2].to_string(),
+        "startup: Yggdrasil start failed: core I/O error (details withheld)"
+    );
+    for error in &errors {
+        // The facade error wraps one owned error, which has no source of its own.
+        let inner = error.source().expect("the facade wraps the owned error");
+        assert!(inner.source().is_none(), "unexpected source in {error:?}");
+    }
+}
+
+fn loopback() -> SocketAddr {
+    "127.0.0.1:0".parse().unwrap()
+}
+
+fn key(seed: u8) -> PeerKey {
+    PeerKey::of(&identity(seed))
+}
+
+async fn client_of(seed: u8, server: &RunningServer) -> Result<RunningClient, SdkError> {
+    let address = server
+        .local_addr()
+        .expect("a started Server has an address");
+    let address = if address.ip().is_unspecified() {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), address.port())
+    } else {
+        address
+    };
+    Client::builder(identity(seed), server.address())
+        .server_address(address)
+        .build()
+        .expect("client builds")
+        .start()
+        .await
+}
+
+/// One request/response on a fresh stream: write and finish while reading to the end,
+/// so a reply larger than the flow-control window cannot deadlock the exchange.
+async fn exchange(client: &RunningClient, request: &[u8]) -> Vec<u8> {
+    let stream = timeout(WAIT, client.connect())
+        .await
+        .expect("stream opens in time")
+        .expect("stream opens");
+    let (mut read, mut write) = tokio::io::split(stream);
+    let writing = async {
+        write.write_all(request).await.unwrap();
+        write.shutdown().await.unwrap();
+    };
+    let reading = async {
+        let mut reply = Vec::new();
+        read.read_to_end(&mut reply).await.unwrap();
+        reply
+    };
+    let ((), reply) = timeout(WAIT, async { tokio::join!(writing, reading) })
+        .await
+        .expect("exchange in time");
+    reply
+}
+
+// Reserved seeds for this acceptance case; none is used elsewhere in this file.
+// Seed discipline: every byte here is globally unique across the whole unit
+// test binary (process-wide Ygg key claims are excluded by seed). Unique
+// cohorts in this file: 0xF8/0xFB-0xFE, 0x9A-0x9E, 0xEE, 0xEF, 0xF0, 0xB7, 0xB8,
+// 0xB9-0xBB.
+const COMPOSED_SERVER_A: u8 = 0xF8;
+const COMPOSED_CLIENT_A: u8 = 0xFB;
+const COMPOSED_SERVER_B: u8 = 0xFC;
+const COMPOSED_CLIENT_B: u8 = 0xFD;
+const COMPOSED_TRANSIT: u8 = 0xFE;
+// Distinct seeds for the opposite shutdown-order regression case.
+const REVERSE_SERVER_A: u8 = 0x9A;
+const REVERSE_CLIENT_A: u8 = 0x9B;
+const REVERSE_SERVER_B: u8 = 0x9C;
+const REVERSE_CLIENT_B: u8 = 0x9D;
+const REVERSE_TRANSIT: u8 = 0x9E;
+// Distinct seeds for the target-replacement acceptance case.
+const REPLACE_SERVER: u8 = 0xB9;
+const REPLACE_CLIENT: u8 = 0xBA;
+const REPLACE_TRANSIT: u8 = 0xBB;
+// Distinct seeds for the tracked-open failure/recovery and channel cases.
+const TRACKED_SERVER: u8 = 0xEE;
+const TRACKED_CLIENT: u8 = 0xEF;
+const TRACKED_TRANSIT: u8 = 0xF0;
+
+async fn local_transit_listener(seed: u8) -> (YggTransport, u16) {
+    for _ in 0..50 {
+        let reservation = TcpListener::bind(loopback()).await.unwrap();
+        let port = reservation.local_addr().unwrap().port();
+        drop(reservation);
+        let config = YggConfig {
+            seed: [seed; 32],
+            listen: vec![format!("tcp://127.0.0.1:{port}")],
+            peers: Vec::new(),
+            allowed_public_keys: Vec::new(),
+            group_password: None,
+        };
+        match YggTransport::start(config).await {
+            Ok(transit) => return (transit, port),
+            Err(YggError::Start { .. }) => {}
+            Err(error) => panic!("loopback Ygg listener failed: {error}"),
+        }
+    }
+    panic!("could not bind the loopback Ygg listener");
+}
+
+fn composed_server(
+    server_seed: u8,
+    client_seed: u8,
+    reply: &'static [u8],
+    calls: Arc<AtomicUsize>,
+    bootstrap: SocketAddrV4,
+    transit_port: u16,
+) -> Server {
+    composed_server_builder(
+        server_seed,
+        client_seed,
+        reply,
+        calls,
+        bootstrap,
+        transit_port,
+    )
+    .build()
+    .unwrap()
+}
+
+fn composed_server_builder(
+    server_seed: u8,
+    client_seed: u8,
+    reply: &'static [u8],
+    calls: Arc<AtomicUsize>,
+    bootstrap: SocketAddrV4,
+    transit_port: u16,
+) -> crate::startup::facade::ServerBuilder {
+    Server::builder(identity(server_seed))
+        .allow(AllowList::new([key(client_seed)]).unwrap())
+        .handler(move |_peer, mut stream: ServiceStream| {
+            let calls = Arc::clone(&calls);
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let mut request = Vec::new();
+                if !matches!(
+                    timeout(WAIT, stream.read_to_end(&mut request)).await,
+                    Ok(Ok(_))
+                ) {
+                    return;
+                }
+                if !matches!(timeout(WAIT, stream.write_all(reply)).await, Ok(Ok(()))) {
+                    return;
+                }
+                let _ = timeout(WAIT, stream.shutdown()).await;
+            }
+        })
+        .network(Network::Custom(NetworkSpec {
+            bootstrap: vec![bootstrap.to_string()],
+            ygg_peers: vec![format!("tcp://127.0.0.1:{transit_port}")],
+            relay: None,
+        }))
+        .fallback(Fallback::Signal)
+        .publish_address(PublishAddress::Off)
+}
+
+async fn crossed_client_is_refused(
+    client_seed: u8,
+    server: &RunningServer,
+    handler_calls: &AtomicUsize,
+    expected_calls: usize,
+) {
+    let client = match timeout(WAIT, client_of(client_seed, server))
+        .await
+        .expect("crossed client start resolves")
+    {
+        Err(error) if is_refusal(&error) => {
+            assert_eq!(handler_calls.load(Ordering::SeqCst), expected_calls);
+            return;
+        }
+        Err(error) => panic!("crossed client failed for an unexpected reason: {error}"),
+        Ok(client) => client,
+    };
+
+    match timeout(WAIT, client.connect())
+        .await
+        .expect("crossed stream attempt resolves")
+    {
+        Err(error) if is_refusal(&error) => {}
+        Err(error) => panic!("crossed stream failed for an unexpected reason: {error}"),
+        Ok(mut stream) => {
+            let exchange = async {
+                stream.write_all(b"crossed").await?;
+                stream.shutdown().await?;
+                let mut reply = Vec::new();
+                stream.read_to_end(&mut reply).await?;
+                Ok::<_, std::io::Error>(reply)
+            };
+            let result = timeout(WAIT, exchange)
+                .await
+                .expect("crossed stream I/O completes");
+            // The Server writes nothing to a client it does not allow: an error or an empty
+            // end of stream both mean refusal; the handler count below is the real oracle.
+            if let Ok(reply) = result {
+                assert!(reply.is_empty(), "a crossed stream got a reply: {reply:?}");
+            }
+        }
+    }
+    assert_eq!(handler_calls.load(Ordering::SeqCst), expected_calls);
+    // A refused client reports its stored denial when it closes.
+    match client.shutdown().await {
+        Ok(()) => {}
+        Err(error) if is_refusal(&error) => {}
+        Err(error) => panic!("crossed client closed with an unexpected error: {error}"),
+    }
+}
+
+/// The ways a refused client reports its refusal: the denial itself, or the end of the role
+/// that the denial caused, whichever the Client observes first.
+fn is_refusal(error: &SdkError) -> bool {
+    matches!(
+        error,
+        SdkError::Network(NetworkError::AccessDenied)
+            | SdkError::Forward(crate::network::ForwardError::AccessDenied)
+            | SdkError::Closed
+    )
+}
+
+/// A TCP service that answers every request with one fixed reply and counts
+/// accepted connections; distinct replies distinguish two targets.
+async fn reply_target(reply: &'static [u8]) -> (SocketAddr, Arc<AtomicUsize>) {
+    let listener = timeout(WAIT, TcpListener::bind(loopback()))
+        .await
+        .expect("listener binds in time")
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&accepted);
+    tokio::spawn(async move {
+        while let Ok(Ok((stream, _))) = timeout(WAIT, listener.accept()).await {
+            count.fetch_add(1, Ordering::SeqCst);
+            let (mut read, mut write) = stream.into_split();
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                let _ = timeout(WAIT, read.read_to_end(&mut request)).await;
+                let _ = timeout(WAIT, write.write_all(reply)).await;
+                let _ = timeout(WAIT, write.shutdown()).await;
+            });
+        }
+    });
+    (address, accepted)
+}
+
+/// A composed fixture that forwards to one fixed TCP target instead of a handler.
+fn composed_forward_server(
+    server_seed: u8,
+    client_seed: u8,
+    target: SocketAddr,
+    bootstrap: SocketAddrV4,
+    transit_port: u16,
+) -> Server {
+    Server::builder(identity(server_seed))
+        .allow(AllowList::new([key(client_seed)]).unwrap())
+        .forward_to(target)
+        .network(Network::Custom(NetworkSpec {
+            bootstrap: vec![bootstrap.to_string()],
+            ygg_peers: vec![format!("tcp://127.0.0.1:{transit_port}")],
+            relay: None,
+        }))
+        .fallback(Fallback::Signal)
+        .publish_address(PublishAddress::Off)
+        .build()
+        .unwrap()
+}
+
+/// Asserts that a start failure is the config validation error for `target`.
+fn assert_target_validation(error: SdkError, kind: ValidationKind) {
+    match error {
+        SdkError::Config(ConfigError::Validation { field, kind: got }) => {
+            assert_eq!(field, "target");
+            assert_eq!(got, kind);
+        }
+        other => panic!("expected a target validation error, got {other:?}"),
+    }
+}
+
+mod instances;
+mod replacement;
+mod tracked_open;

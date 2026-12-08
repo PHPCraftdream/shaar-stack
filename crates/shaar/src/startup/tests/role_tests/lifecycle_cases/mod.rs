@@ -2,6 +2,8 @@
 
 #[path = "endpoints/addresses.rs"]
 mod addresses;
+#[path = "endpoints/budget.rs"]
+mod budget;
 mod cancellation;
 mod capacity;
 mod client_starting;

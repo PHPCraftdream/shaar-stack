@@ -1,15 +1,129 @@
-//! The joined-close continuation and bounded session serving of the server role, split verbatim from server.rs for the 700-line rule — no behavior change.
+//! The live role's owners, the joined-close continuation and bounded session serving of the
+//! server role, split from server.rs for the 700-line rule.
 
+use shaar_p2p::RelayAddr;
+use shaar_ygg::YggPump;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 use crate::config::ServerConfig;
 use crate::network::observe;
-use crate::network::{ForwardError, HitDirection, RESUME_WINDOW, ServeReport, Session, may_resume};
+use crate::network::signaling::RelayOperations;
+use crate::network::{
+    Activation, ForwardError, HitDirection, RESUME_WINDOW, ServeReport, Session, SignaledEndpoint,
+    StreamGate, YggEndpoint, may_resume,
+};
 use crate::path::PathKind;
 use crate::startup::StartupError;
 use crate::startup::StreamHandler;
-use crate::startup::role::server::ServerParts;
+use crate::startup::facade::ServerBudget;
+use crate::startup::resources::{SharedResources, SharedResourcesStart};
+#[cfg(test)]
+use crate::startup::role::RoleEventLog;
+
+/// Watch sender/receiver pair that stops the accept loop's session arms.
+type StopWatch = (
+    tokio::sync::watch::Sender<bool>,
+    tokio::sync::watch::Receiver<bool>,
+);
+
+/// Everything the live role owns, kept together so cancellation strands nothing.
+pub(in crate::startup::role) struct ServerParts {
+    pub(in crate::startup::role) start: SharedResourcesStart,
+    pub(in crate::startup::role) resources: SharedResources,
+    /// This Server identity's bootstrap hosts, carried to its spray responder independently of the
+    /// process-global Mainline/NAT vote observation.
+    pub(in crate::startup::role) nodes: crate::network::signaling::spray::KnownNodes,
+    /// Owned native endpoint; `accept` needs `&mut`, so exclusive.
+    pub(in crate::startup::role) endpoint: Option<SignaledEndpoint>,
+    /// Owned Yggdrasil payload pair (endpoint, pump).
+    pub(in crate::startup::role) payload: Option<(YggEndpoint, YggPump)>,
+    /// Relay operations handle cloned at the live transfer.
+    pub(in crate::startup::role) relay_ops: Option<RelayOperations>,
+    /// The configured pinned relay address, if derivation succeeded.
+    pub(in crate::startup::role) relay_addr: Option<RelayAddr>,
+    /// The destination reservation was established at startup.
+    pub(in crate::startup::role) reserved: bool,
+    pub(in crate::startup::role) stop: Option<StopWatch>,
+    pub(in crate::startup::role) sessions: JoinSet<(PathKind, Result<ServeReport, ForwardError>)>,
+    /// Set once `YggPump::run` returned its cached outcome; disables the pump.
+    pub(in crate::startup::role) pump_finished: bool,
+    /// Set after a Yggdrasil accept `Closed` or pump error; disables that arm.
+    pub(in crate::startup::role) ygg_down: bool,
+    /// Cached fatal outcome; the loop breaks and `run` returns it.
+    pub(in crate::startup::role) outcome: Option<StartupError>,
+    /// Set by the joined close so `Drop` skips the best-effort restore.
+    pub(in crate::startup::role) joined: bool,
+    /// Role-side reserve attempts, retained across cancellation (the carrier
+    /// caps one record at three attempts and forgets failed records).
+    pub(in crate::startup::role) reserve_attempts: usize,
+    /// Earliest next reserve retry, on the controller's backoff scale
+    /// (`500ms * 2^attempts + jitter`); retained across cancellation.
+    pub(in crate::startup::role) reserve_not_before: Option<tokio::time::Instant>,
+    /// The stored in-flight reserve operation, if started and not yet resolved.
+    pub(in crate::startup::role) reserve_op: Option<ReserveOperation>,
+    /// Leaf L4 punch responder task handle; joined with a bounded await on
+    /// close (abort + join) and abort-only on degraded drop. Present only for
+    /// relay-less compositions that retained a Yggdrasil bridge.
+    pub(in crate::startup::role) punch_task: Option<tokio::task::JoinHandle<()>>,
+    /// Birthday-trial hit sessions (leaf BDAY-2c-2); the responder holds the sender side.
+    pub(in crate::startup::role) hits: Option<tokio::sync::mpsc::Receiver<Session>>,
+    /// Set once every sender is gone, which disables the hit arm of the accept loop.
+    pub(in crate::startup::role) hits_down: bool,
+    /// The keeper of the router mapping of the endpoint's port (leaf PORT-1, step 3c); stopped,
+    /// which deletes the mapping, by the joined close, and ended by `Drop` otherwise.
+    pub(in crate::startup::role) mapping: Option<crate::network::ports::mapping::Keeper>,
+    /// The stream-budget registration of this Server key, when a program budget is on. The two
+    /// budget fields come last, so that a drop releases them after the session set.
+    pub(in crate::startup::role) budget: Option<ServerBudget>,
+    /// Held while the account counts toward the shares; released once the sessions joined.
+    pub(in crate::startup::role) activation: Option<Activation>,
+    /// Test seam: the next hit session starts with a synthetic path loss.
+    #[cfg(test)]
+    pub(in crate::startup::role) force_next_hit_path_loss: bool,
+    #[cfg(test)]
+    pub(in crate::startup::role) events: Option<RoleEventLog>,
+}
+
+impl ServerParts {
+    pub(in crate::startup::role) fn new(
+        start: SharedResourcesStart,
+        resources: SharedResources,
+        relay_addr: Option<RelayAddr>,
+        nodes: crate::network::signaling::spray::KnownNodes,
+        #[cfg(test)] events: Option<RoleEventLog>,
+    ) -> Self {
+        Self {
+            budget: None,
+            activation: None,
+            start,
+            resources,
+            nodes,
+            endpoint: None,
+            payload: None,
+            relay_ops: None,
+            relay_addr,
+            reserved: false,
+            stop: None,
+            sessions: JoinSet::new(),
+            pump_finished: false,
+            ygg_down: false,
+            outcome: None,
+            joined: false,
+            reserve_attempts: 0,
+            reserve_not_before: None,
+            reserve_op: None,
+            punch_task: None,
+            hits: None,
+            hits_down: false,
+            mapping: None,
+            #[cfg(test)]
+            force_next_hit_path_loss: false,
+            #[cfg(test)]
+            events,
+        }
+    }
+}
 
 /// Boxed joined-close continuation; cancellation drops only the poll.
 pub(in crate::startup::role) type ServerCloseContinuation =
@@ -110,6 +224,8 @@ pub(in crate::startup::role) async fn close_parts(
             }
         }
     }
+    // Every session has joined: the account stops counting toward the shares.
+    drop(parts.activation.take());
     // Delete the router mapping of the endpoint's port, within the keeper's short bound.
     if let Some(keeper) = parts.mapping.take() {
         keeper.stop().await;
@@ -173,14 +289,52 @@ pub(in crate::startup::role) async fn close_parts(
 }
 
 /// Spawns one accepted session against the fixed loopback target; the gated
-/// `join_next` arm keeps the set within `limits.sessions`.
+/// `join_next` arm keeps the set within `limits.sessions`. A `gate` charges every admitted
+/// stream against the Server key's account of the program budget; the gate is kept across
+/// the resumed sessions of one hit.
 pub(in crate::startup::role) fn spawn_session(
+    sessions: &mut JoinSet<(PathKind, Result<ServeReport, ForwardError>)>,
+    kind: PathKind,
+    session: Session,
+    config: &ServerConfig,
+    stop_rx: &watch::Receiver<bool>,
+    handler: Option<&StreamHandler>,
+    gate: Option<StreamGate>,
+) {
+    spawn_session_inner(
+        sessions, kind, session, config, stop_rx, handler, gate, false,
+    );
+}
+
+/// [`spawn_session`] whose first serve ends as a lost path, so the real resume handshake runs.
+#[cfg(test)]
+pub(in crate::startup::role) fn spawn_session_forced_path_loss_for_tests(
+    sessions: &mut JoinSet<(PathKind, Result<ServeReport, ForwardError>)>,
+    kind: PathKind,
+    session: Session,
+    config: &ServerConfig,
+    stop_rx: &watch::Receiver<bool>,
+    handler: Option<&StreamHandler>,
+    gate: Option<StreamGate>,
+) {
+    spawn_session_inner(
+        sessions, kind, session, config, stop_rx, handler, gate, true,
+    );
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the two public spawners differ only in the test-only forced first path loss"
+)]
+fn spawn_session_inner(
     sessions: &mut JoinSet<(PathKind, Result<ServeReport, ForwardError>)>,
     kind: PathKind,
     mut session: Session,
     config: &ServerConfig,
     stop_rx: &watch::Receiver<bool>,
     handler: Option<&StreamHandler>,
+    gate: Option<StreamGate>,
+    mut forced_path_loss: bool,
 ) {
     let target = config.target();
     let handler = handler.cloned();
@@ -189,16 +343,30 @@ pub(in crate::startup::role) fn spawn_session(
         let mut resume = session.hit_resume();
         let mut resumes = 0_u8;
         loop {
-            let stop = stopped(stop_rx.clone());
-            // `serve` enforces the fixed loopback target and pre-admitted peer; a handler
-            // replaces the target and sees only admitted peers.
-            let result = match handler.clone() {
-                Some(handler) => {
-                    session
-                        .serve_streams(move |peer, stream| handler(peer, stream), stop)
-                        .await
+            let result = if std::mem::take(&mut forced_path_loss) {
+                Err(ForwardError::PathUnavailable)
+            } else {
+                let stop = stopped(stop_rx.clone());
+                // `serve` enforces the fixed loopback target and pre-admitted peer; a handler
+                // replaces the target and sees only admitted peers.
+                match (handler.clone(), gate.clone()) {
+                    (Some(handler), Some(gate)) => {
+                        session
+                            .serve_streams_gated(
+                                gate,
+                                move |peer, stream| handler(peer, stream),
+                                stop,
+                            )
+                            .await
+                    }
+                    (Some(handler), None) => {
+                        session
+                            .serve_streams(move |peer, stream| handler(peer, stream), stop)
+                            .await
+                    }
+                    (None, Some(gate)) => session.serve_gated(gate, target, stop).await,
+                    (None, None) => session.serve(target, stop).await,
                 }
-                None => session.serve(target, stop).await,
             };
             // A hit session that the path lost (leaf RESUME-1) is accepted again over its own
             // socket for a while: the mapping may be alive. Anything else ends the task.
