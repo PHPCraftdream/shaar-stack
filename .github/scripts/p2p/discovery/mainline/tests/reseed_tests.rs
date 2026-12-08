@@ -665,7 +665,7 @@ async fn error_walk_never_parks() {
             description: "fixture error".to_owned(),
         }),
     };
-    actor.process_owned_publication_message(error_reply, bootstrap_address);
+    answer(&bootstrap, &mut actor, error_reply).await;
     actor.tick_owned();
     assert!(!actor.owned_reseed_parked(&target(8)), "an errored walk never parks");
     let completion = wait_completion(charged).await;
