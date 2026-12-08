@@ -70,6 +70,8 @@ impl Server {
 }
 
 const PAIR_ATTEMPTS: usize = 16;
+/// Ports the TCP-first fallback offers before it gives up.
+const TCP_FIRST_PORTS: usize = 4 * PAIR_ATTEMPTS;
 
 /// cancel-safe: yes — each attempt owns both sockets until the complete pair is returned.
 async fn socket_pair<F: Future<Output = io::Result<UdpSocket>>>(
@@ -127,7 +129,8 @@ where
                     // Sequential UDP ports can stay inside a TCP-excluded block for longer than the
                     // retry bound; the TCP allocator skips such blocks, so let it choose the port.
                     if excluded
-                        && let Some(server) = tcp_first(local, &mut bind_tcp, &mut bind_udp).await
+                        && let Some(server) =
+                            tcp_first(local, &mut bind_tcp, &mut bind_udp, &mut diagnostic).await
                     {
                         return Ok(server);
                     }
@@ -152,6 +155,7 @@ async fn tcp_first<FT, FU>(
     local: SocketAddr,
     mut bind_tcp: impl FnMut(SocketAddr) -> FT,
     mut bind_udp: impl FnMut(SocketAddr) -> FU,
+    mut diagnostic: impl FnMut(&str, SocketAddr, &io::Error),
 ) -> Option<Server>
 where
     FT: Future<Output = io::Result<TcpListener>>,
@@ -161,12 +165,15 @@ where
     // taken by another socket). Keep each such listener alive so that the allocator offers
     // another port instead of the same one, and try more ports than a block is wide.
     let mut held = Vec::new();
-    for _ in 0..4 * PAIR_ATTEMPTS {
+    for _ in 0..TCP_FIRST_PORTS {
         let tcp = bind_tcp(local).await.ok()?;
         let address = tcp.local_addr().ok()?;
         match bind_udp(address).await {
             Ok(udp) => return Some(Server { udp, tcp, address }),
-            Err(_) => held.push(tcp),
+            Err(error) => {
+                diagnostic("UDP", address, &error);
+                held.push(tcp);
+            }
         }
     }
     None
@@ -526,8 +533,13 @@ async fn owned_dns_pair_retries_tcp_access_denied_on_udp_selected_ephemeral_port
     )
     .await
     .unwrap();
-    assert!((2..=PAIR_ATTEMPTS).contains(&attempts.get()));
     let diagnostics = diagnostics.into_inner();
+    // The retry reaches the TCP-first fallback, which offers up to `TCP_FIRST_PORTS` ports.
+    assert!(
+        (2..=PAIR_ATTEMPTS + TCP_FIRST_PORTS).contains(&attempts.get()),
+        "TCP_BIND_COUNT attempts={} diagnostics={diagnostics:?}",
+        attempts.get()
+    );
     assert_eq!(diagnostics[0].0, "TCP");
     assert_ne!(diagnostics[0].1.port(), 0);
     assert_eq!(diagnostics[0].2, Some(10013));
