@@ -55,6 +55,8 @@ OVERLAP_SOCKET_TESTS = "src/actor/socket/overlap_socket_tests.rs"
 RESEED_RESOURCE = "src/actor/owned_resources/reseed.rs"
 RESEED_TESTS = "src/actor/reseed_tests.rs"
 RESEED_MODULE = '\n#[cfg(test)]\n#[path = "actor/reseed_tests.rs"]\nmod reseed_tests;\n'
+RESEED_RELEASE_TESTS = "src/actor/reseed_release_tests.rs"
+RESEED_RELEASE_MODULE = '\n#[cfg(test)]\n#[path = "actor/reseed_release_tests.rs"]\nmod reseed_release_tests;\n'
 STORE_TESTS = "src/store_resource_tests.rs"
 OWNED_ACTOR = "src/actor/owned_resources.rs"
 OWNED_COMPLETION = "src/owned_completion.rs"
@@ -136,7 +138,7 @@ def recipe() -> dict[str, str]:
         "ci/ownership/tests/public_put/deadline.rs", "ci/ownership/tests/public_put/retirement.rs",
         "ci/ownership/tests/public_put/held_retirement.rs", "ci/ownership/tests/public_put/fatal_retirement.rs",
         "ci/resources/socket/test_controls.rs", "ci/resources/socket/pacer.rs", "ci/resources/tests/pacer_tests.rs",
-        "ci/resources/actor/owned_resources/reseed.rs", "tests/reseed_tests.rs",
+        "ci/resources/actor/owned_resources/reseed.rs", "tests/reseed_tests.rs", "ci/resources/actor/reseed_release_tests.rs",
         "tests/ingress_tests.rs", "tests/udp_ingress_tests.rs", "tests/owned_api.rs",
     )
     return {name: digest((HERE / name).read_bytes()) for name in names}
@@ -262,6 +264,7 @@ def generated_sources() -> dict[str, bytes]:
         "src/actor/owned_resources/put.rs": (HERE / "ci/resources/actor/owned_resources/put.rs").read_bytes(),
         RESEED_RESOURCE: (HERE / "ci/resources/actor/owned_resources/reseed.rs").read_bytes(),
         RESEED_TESTS: (TESTS / "reseed_tests.rs").read_bytes(),
+        RESEED_RELEASE_TESTS: (HERE / "ci/resources/actor/reseed_release_tests.rs").read_bytes(),
         ACTOR_LIFECYCLE_TESTS: (HERE / "ci/resources/tests/lifecycle/mod.rs").read_bytes(),
         ACTOR_RESOURCE_TESTS: (HERE / "ci/ownership/tests/actor_resource_tests.rs").read_bytes(),
         "src/actor/resource_tests/admission_tests.rs": (HERE / "ci/ownership/tests/actor_admission_tests.rs").read_bytes(),
@@ -308,7 +311,9 @@ def reverse(files: dict[str, bytes], edits: dict[str, list[tuple[str, str]]]) ->
         raise ValueError("prepared hostile actor test module declaration mismatch")
     if text.count(RESEED_MODULE) != 1:
         raise ValueError("prepared reseed actor test module declaration mismatch")
-    restored["src/actor.rs"] = text.replace(actor_declarations, "", 1).replace(HOSTILE_RESOURCE_MODULE, "", 1).replace(RESEED_MODULE, "", 1).encode("utf-8")
+    if text.count(RESEED_RELEASE_MODULE) != 1:
+        raise ValueError("prepared reseed release actor test module declaration mismatch")
+    restored["src/actor.rs"] = text.replace(actor_declarations, "", 1).replace(HOSTILE_RESOURCE_MODULE, "", 1).replace(RESEED_MODULE, "", 1).replace(RESEED_RELEASE_MODULE, "", 1).encode("utf-8")
     query_source = restored.get("src/core/iterative_query.rs")
     if query_source is None:
         raise ValueError("prepared iterative query source missing")
@@ -385,7 +390,7 @@ def transform(files: dict[str, bytes]) -> dict[str, bytes]:
             if generated_name.startswith(existing + "/") or existing.startswith(generated_name + "/"):
                 raise ValueError("generated source path-prefix collision")
     changed.update(generated)
-    for path, suffix in (("src/actor.rs", ACTOR_RESOURCE_MODULES + HOSTILE_RESOURCE_MODULE + RESEED_MODULE), ("src/core/iterative_query.rs", QUERY_RESOURCE_TEST_MODULE)):
+    for path, suffix in (("src/actor.rs", ACTOR_RESOURCE_MODULES + HOSTILE_RESOURCE_MODULE + RESEED_MODULE + RESEED_RELEASE_MODULE), ("src/core/iterative_query.rs", QUERY_RESOURCE_TEST_MODULE)):
         text = changed[path].decode("utf-8")
         if suffix in text:
             raise ValueError(f"generated module declarations already exist: {path}")

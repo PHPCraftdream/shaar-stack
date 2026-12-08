@@ -69,9 +69,14 @@ def run(archive: Path, destination: Path, receipt: dict | None = None) -> tuple[
             raise AssertionError("actor admission mode dispatch missing")
         if "mod reseed_tests;" not in actor_source:
             raise AssertionError("reseed test module declaration missing")
+        if "mod reseed_release_tests;" not in actor_source:
+            raise AssertionError("reseed release test module declaration missing")
         reseed_tests = (root / prepare.RESEED_TESTS).read_text(encoding="utf-8")
         if "Conditional re-seed of a still-open GET" not in reseed_tests:
             raise AssertionError("generated reseed tests module is missing its re-seed coverage")
+        reseed_release_tests = (root / prepare.RESEED_RELEASE_TESTS).read_text(encoding="utf-8")
+        if "release side" not in reseed_release_tests:
+            raise AssertionError("generated reseed release tests module is missing its inline release coverage")
         query_source = (root / "src/core/iterative_query.rs").read_text(encoding="utf-8")
         for identifier in ("owned_table_candidate_eligible", "owned_had_network_error"):
             if identifier not in query_source:
@@ -148,6 +153,10 @@ def run(archive: Path, destination: Path, receipt: dict | None = None) -> tuple[
 
     def altered_reseed_tests(root, receipt):
         path = root / prepare.RESEED_TESTS
+        path.write_bytes(path.read_bytes() + b"\n")
+
+    def altered_reseed_release_tests(root, receipt):
+        path = root / prepare.RESEED_RELEASE_TESTS
         path.write_bytes(path.read_bytes() + b"\n")
 
     def ownership_recipe_drift(root, receipt):
@@ -263,6 +272,7 @@ def run(archive: Path, destination: Path, receipt: dict | None = None) -> tuple[
         "altered-owned-completion": lambda: rejected("altered-owned-completion", altered_owned_completion),
         "altered-reseed-resource": lambda: rejected("altered-reseed-resource", altered_reseed_resource),
         "altered-reseed-tests": lambda: rejected("altered-reseed-tests", altered_reseed_tests),
+        "altered-reseed-release-tests": lambda: rejected("altered-reseed-release-tests", altered_reseed_release_tests),
         "ownership-recipe-drift": lambda: rejected("ownership-recipe-drift", ownership_recipe_drift),
         "coordinated-resource-mutation": lambda: rejected("coordinated-resource-mutation", coordinated_resource_source_mutation),
         "altered-ingress-source": lambda: rejected("altered-ingress-source", altered_ingress_source),

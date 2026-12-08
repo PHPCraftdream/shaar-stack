@@ -54,13 +54,17 @@ impl Actor {
             .core
             .iterative_queries
             .iter()
+            // Parked walks are excluded BEFORE `is_done`, so a walk that stays
+            // parked never emits a repeated "Done" query event per tick.
+            .filter(|(id, _)| {
+                !self
+                    .owned_resources
+                    .as_ref()
+                    .is_some_and(|owner| owner.reseed_parks.contains_key(*id))
+            })
             .filter_map(|(id, query)| query.is_done(&self.socket).then_some(*id))
             .collect();
         for target in done {
-            if self.owned_resources.as_ref().is_some_and(|owner| owner.reseed_parks.contains_key(&target)) {
-                // The parked walk skips the ordinary completion until its release.
-                continue;
-            }
             if self.get_senders.contains_key(&target) {
                 self.owned_fail(ResourceError::NotOwnedProfile);
                 return;
@@ -182,11 +186,15 @@ impl Actor {
             // Conditional re-seed (explicit admission mode only): a normally finished,
             // error-free walk with zero stored items, no request in flight (`is_done`
             // already means none of its transaction ids is in flight) and rounds left
-            // parks once, bounded by min(original deadline, entry + 10 s), so the grown
-            // ordinary routing table can be offered to the same shortlist. PUT walks,
-            // maintenance, failures, all-timeout (never network-completed) walks and
-            // non-empty or cap-exhausted results never park; the park rides the
-            // existing tick/wake only.
+            // either offers the grown ordinary routing table to the same shortlist
+            // inline — once the table reaches the threshold, all other non-parked
+            // iterative work has drained, or the entry + 10 s window has elapsed — or
+            // parks once, bounded by min(original deadline, entry + 10 s), so the
+            // offer can happen at release. PUT walks, maintenance, failures,
+            // all-timeout (never network-completed) walks and non-empty or
+            // cap-exhausted results never park; the park rides the existing
+            // tick/wake only.
+            // Deferred: a joining PUT can extend the operation deadline; that bound issue is a later leaf.
             if !pending_put
                 && terminal_put_failure.is_none()
                 && target != *self.core.routing_table.id()
@@ -197,25 +205,90 @@ impl Actor {
                     .iter()
                     .any(|response| matches!(response, crate::core::Response::Mutable(_)));
                 let now = tokio::time::Instant::now();
+                // Departure from the re-seed path stays strictly before the original
+                // operation deadline.
                 let original = self.socket.owned_deadline(operation).unwrap_or(now);
                 // The 10 s window starts at the walk's lookup entry (query creation),
                 // not at this park decision, so handling completion late cannot extend it.
-                let park_deadline =
-                    original.min(query.owned_entry() + std::time::Duration::from_secs(10));
+                let entry_window = query.owned_entry() + std::time::Duration::from_secs(10);
+                let park_deadline = original.min(entry_window);
                 let rounds_left = usize::from(self.socket.owned_get_rounds(operation))
                     < usize::from(query.owned_effective_round_cap(&self.socket));
+                let deadline_future = self
+                    .socket
+                    .owned_deadline(operation)
+                    .is_some_and(|deadline| now < deadline);
+                let marker_unused = !self
+                    .owned_resources
+                    .as_ref()
+                    .expect("owned actor initialized")
+                    .reseed_used
+                    .contains(&operation);
                 if stored_empty
                     && query.owned_network_completed()
                     && !query.owned_had_network_error()
                     && rounds_left
-                    && park_deadline > now
                     && query.owner_error().is_none()
+                    && deadline_future
+                    && marker_unused
                 {
-                    let owner = self
-                        .owned_resources
-                        .as_mut()
-                        .expect("owned actor initialized");
-                    if !owner.reseed_used.contains(&operation) {
+                    let parked = |id: &Id| {
+                        self.owned_resources
+                            .as_ref()
+                            .expect("owned actor initialized")
+                            .reseed_parks
+                            .contains_key(id)
+                    };
+                    let table_ready = self.core.routing_table.size()
+                        >= super::reseed::RESEED_TABLE_THRESHOLD;
+                    let cutoff = now >= entry_window;
+                    // The `any` scan runs only when neither the table threshold
+                    // nor the window cutoff has already released the walk.
+                    let other_working = !table_ready
+                        && !cutoff
+                        && self.core.iterative_queries.iter().any(|(id, other)| {
+                            !parked(id) && !other.is_done(&self.socket)
+                        });
+                    let ready_now = table_ready || !other_working;
+                    let offer_now = ready_now || cutoff;
+                    if offer_now {
+                        let owner = self
+                            .owned_resources
+                            .as_mut()
+                            .expect("owned actor initialized");
+                        owner.reseed_used.insert(operation);
+                        match self.offer_reseed_table(&mut query, now) {
+                            // Either the offered round was admitted now or its added
+                            // candidates ride a jitter-deferred `owned_next_round`:
+                            // either way the same operation keeps running on the
+                            // reinstalled walk (`is_done` stays false) and a later
+                            // tick admits the round through the existing
+                            // scheduled-round policy. No completion is delivered now.
+                            super::reseed::OfferOutcome::Scheduled
+                            | super::reseed::OfferOutcome::Deferred => {
+                                self.core.iterative_queries.insert(target, query);
+                                continue;
+                            }
+                            // An owner error was raised while adding candidates or
+                            // visiting: reinsert the query (owner error intact)
+                            // and skip completion, so the ordinary tick error
+                            // retirement handles it next tick. Completing here
+                            // could deliver success after an owner error.
+                            super::reseed::OfferOutcome::Failed => {
+                                self.core.iterative_queries.insert(target, query);
+                                continue;
+                            }
+                            // Nothing was offered (no newly eligible table node or
+                            // the original deadline has passed): fall through to
+                            // the ordinary completion below, this same tick.
+                            super::reseed::OfferOutcome::NoOffer => {}
+                        }
+                    } else if park_deadline > now {
+                        let owner = self
+                            .owned_resources
+                            .as_mut()
+                            .expect("owned actor initialized");
+                        // Once per operation: the marker is set at the park, as before.
                         owner.reseed_used.insert(operation);
                         owner.reseed_parks.insert(
                             target,
