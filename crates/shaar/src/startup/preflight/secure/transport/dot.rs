@@ -7,9 +7,9 @@
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::Instant;
 
+use super::super::wire::AnswerSet;
+use super::super::wire::{MAX_QUESTION_BYTES, MAX_RESPONSE_BYTES, parse_answer};
 use super::tls;
-use super::wire::AnswerSet;
-use super::wire::{MAX_QUESTION_BYTES, MAX_RESPONSE_BYTES, parse_answer};
 use super::{ByteCap, Limits, Resolver, WireError, io_error};
 
 /// Perform the whole DoT exchange of one attempt.

@@ -3,13 +3,13 @@
 //! question they receive and count every open socket. Certificates are
 //! generated fresh per server; no port or identity is shared between tests.
 
-use std::net::SocketAddrV4;
+use std::net::{SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rcgen::{BasicConstraints, Certificate, CertificateParams, IsCa, KeyPair, KeyUsagePurpose};
-use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
@@ -21,7 +21,7 @@ pub(super) const TLS_NAME: &str = "resolver.dns-wire-tls.test";
 pub(super) const DOH_PATH: &str = "/dns-query";
 
 /// Behavior knobs of the loopback DoT fixture.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DotMode {
     /// Answer the recorded question with valid A records.
     Answer,
@@ -44,7 +44,7 @@ pub(super) enum DotMode {
 }
 
 /// Behavior knobs of the loopback DoH fixture.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(super) enum DohMode {
     /// Answer with valid A records.
     Answer,
@@ -68,7 +68,7 @@ pub(super) struct FixtureServer {
     /// The CA a well-behaved client trusts; the certificate this server
     /// actually presents chains to it, except under `DotMode::Untrusted`,
     /// where the presented leaf is signed by a different stranger CA.
-    pub(super) ca: Certificate,
+    pub(super) ca: CertificateDer<'static>,
     /// Every DNS question the server received, in order.
     pub(super) questions: Arc<Mutex<Vec<Vec<u8>>>>,
     /// The count of accepted sockets that have not closed yet.
@@ -134,8 +134,18 @@ pub(super) fn generate_leaf(
 }
 
 /// The client-side root store trusting exactly the fixture CA.
-pub(super) fn fixture_roots(ca: &Certificate) -> rustls::RootCertStore {
-    rustls::RootCertStore::from_iter([ca.der().clone()])
+pub(super) fn fixture_roots(ca: &CertificateDer<'static>) -> rustls::RootCertStore {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(ca.clone()).expect("fixture CA is a valid root");
+    roots
+}
+
+/// The IPv4 form of a loopback listener address.
+fn loopback_v4(addr: SocketAddr) -> SocketAddrV4 {
+    match addr {
+        SocketAddr::V4(v4) => v4,
+        SocketAddr::V6(_) => unreachable!("the fixtures bind 127.0.0.1"),
+    }
 }
 
 /// The rustls server config presenting `leaf` with its chain.
@@ -156,7 +166,15 @@ fn server_config(leaf: &Certificate, ca: &Certificate, leaf_key: &KeyPair) -> Tl
 /// Choose the presented identity and the CA a well-behaved client trusts.
 /// Under `DotMode::Untrusted` the presented chain is signed by a stranger CA,
 /// so a client trusting the returned CA must reject it.
-fn dot_identity(mode: DotMode) -> (Certificate, KeyPair, Certificate, KeyPair, Certificate) {
+fn dot_identity(
+    mode: DotMode,
+) -> (
+    Certificate,
+    KeyPair,
+    Certificate,
+    KeyPair,
+    CertificateDer<'static>,
+) {
     let (ca, ca_key) = generate_ca();
     let (leaf, leaf_key) = match mode {
         DotMode::WrongSan => generate_leaf(&ca, &ca_key, "other.host.test", false),
@@ -164,11 +182,12 @@ fn dot_identity(mode: DotMode) -> (Certificate, KeyPair, Certificate, KeyPair, C
         DotMode::Untrusted => {
             let (stranger, stranger_key) = generate_ca();
             let (leaf, leaf_key) = generate_leaf(&stranger, &stranger_key, TLS_NAME, false);
-            return (stranger, stranger_key, leaf, leaf_key, ca);
+            return (stranger, stranger_key, leaf, leaf_key, ca.der().clone());
         }
         _ => generate_leaf(&ca, &ca_key, TLS_NAME, false),
     };
-    (ca, ca_key, leaf, leaf_key, ca)
+    let trusted = ca.der().clone();
+    (ca, ca_key, leaf, leaf_key, trusted)
 }
 
 /// Start the loopback DoT fixture; behavior per `mode`.
@@ -178,10 +197,7 @@ pub(super) async fn start_dot(mode: DotMode) -> FixtureServer {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("loopback bind");
-    let addr = SocketAddrV4::new(
-        listener.local_addr().expect("local addr").ip().to_owned(),
-        listener.local_addr().expect("local addr").port(),
-    );
+    let addr = loopback_v4(listener.local_addr().expect("local addr"));
     let questions = Arc::new(Mutex::new(Vec::new()));
     let opens = Arc::new(AtomicUsize::new(0));
     let sni = Arc::new(Mutex::new(Vec::new()));
@@ -249,7 +265,7 @@ async fn handle_dot(
         Ok(stream) => stream,
         Err(_) => return,
     };
-    if let Some(name) = tls.get_ref().1.sni_hostname() {
+    if let Some(name) = tls.get_ref().1.server_name() {
         sni.lock().expect("fixture lock").push(name.to_owned());
     }
     let question = match read_frame(&mut tls).await {
@@ -342,8 +358,7 @@ pub(super) async fn start_doh(mode: DohMode) -> FixtureServer {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("loopback bind");
-    let local = listener.local_addr().expect("local addr");
-    let addr = SocketAddrV4::new(local.ip().to_owned(), local.port());
+    let addr = loopback_v4(listener.local_addr().expect("local addr"));
     let questions = Arc::new(Mutex::new(Vec::new()));
     let opens = Arc::new(AtomicUsize::new(0));
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -359,7 +374,7 @@ pub(super) async fn start_doh(mode: DohMode) -> FixtureServer {
     ));
     FixtureServer {
         addr,
-        ca,
+        ca: ca.der().clone(),
         questions,
         opens,
         requests,
@@ -407,11 +422,11 @@ async fn handle_doh(
     sni: Arc<Mutex<Vec<String>>>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let tls = acceptor.accept(tcp).await?;
-    if let Some(name) = tls.get_ref().1.sni_hostname() {
+    if let Some(name) = tls.get_ref().1.server_name() {
         sni.lock().expect("fixture lock").push(name.to_owned());
     }
     let mut connection = h2::server::handshake(tls).await?;
-    while let Some((request, mut respond)) = connection.accept().await {
+    while let Some(Ok((request, mut respond))) = connection.accept().await {
         let (request, mut body) = request.into_parts();
         requests
             .lock()

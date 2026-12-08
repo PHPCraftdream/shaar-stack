@@ -167,7 +167,7 @@ pub(super) fn parse_answer(request: &[u8], response: &[u8]) -> Result<AnswerSet,
     if !packet.has_flags(PacketFlag::RESPONSE) {
         return Err(WireError::Protocol);
     }
-    if packet.has_flags(PacketFlag::TRUNCATED) {
+    if packet.has_flags(PacketFlag::TRUNCATION) {
         return Err(WireError::Truncated);
     }
     match packet.rcode() {
@@ -199,7 +199,7 @@ pub(super) fn parse_answer(request: &[u8], response: &[u8]) -> Result<AnswerSet,
     // Resolve the CNAME chain independently of answer-record order: collect
     // the answer-section CNAME links first, then walk them from the asked
     // owner, so a target-A-before-CNAME ordering resolves identically.
-    let requested = &packet.questions[0].name;
+    let requested = &packet.questions[0].qname;
     // ...and their TTLs along the traversed chain.
     let mut links: Vec<(&simple_dns::Name<'_>, &simple_dns::Name<'_>, u32)> = Vec::new();
     for record in &packet.answers {

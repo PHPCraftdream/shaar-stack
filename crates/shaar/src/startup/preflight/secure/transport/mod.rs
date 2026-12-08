@@ -18,7 +18,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::time::Instant;
 
-use super::wire::{AnswerSet, build_question, parse_answer};
+use super::wire::{AnswerSet, build_question};
 
 mod doh;
 mod dot;

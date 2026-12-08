@@ -9,9 +9,9 @@
 use std::collections::VecDeque;
 use tokio::time::Instant;
 
+use super::super::wire::AnswerSet;
+use super::super::wire::{MAX_RESPONSE_BYTES, parse_answer};
 use super::tls;
-use super::wire::AnswerSet;
-use super::wire::{MAX_RESPONSE_BYTES, parse_answer};
 use super::{ByteCap, Limits, Resolver, WireError, io_error};
 
 /// The only acceptable content-type of a DoH exchange.
