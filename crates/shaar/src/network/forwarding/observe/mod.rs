@@ -196,6 +196,7 @@ impl SessionOutcome {
             ForwardError::Deadline => "deadline",
             ForwardError::StreamReset => "stream-reset",
             ForwardError::TaskFailure => "task-failure",
+            ForwardError::LimitReached => "limit-reached",
             ForwardError::Io(_) => "io",
             ForwardError::PeerClosed => "peer-closed",
         }
@@ -466,6 +467,7 @@ mod tests {
             ForwardError::Deadline,
             ForwardError::StreamReset,
             ForwardError::TaskFailure,
+            ForwardError::LimitReached,
             ForwardError::Io(io::ErrorKind::Other),
         ];
         for error in errors {
