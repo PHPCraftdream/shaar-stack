@@ -351,7 +351,7 @@ pub mod wire {
             let RData::A(data) = &record.data else {
                 return Err(WireFail::Answer);
             };
-            address = Some(Ipv4Addr::from(data.clone()));
+            address = Some(Ipv4Addr::from(*data));
         }
         // Refuse any CNAME in authority/additional sections; no followup is
         // ever performed, so a referral is rejected rather than chased.

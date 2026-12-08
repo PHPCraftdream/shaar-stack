@@ -175,6 +175,7 @@ mod roles_tests;
 /// select them without building the example binary target.
 #[cfg(test)]
 #[path = "../../../examples/relay_measure/budget.rs"]
+#[allow(dead_code)] // items used only by the example binary
 mod relay_measure_budget;
 
 impl Drop for Core {

@@ -13,7 +13,7 @@
 
 mod budget;
 
-use budget::{Budget, BudgetFail, DNS_WINDOW, TXID, WireFail, wire};
+use budget::{Budget, BudgetFail, DNS_WINDOW, TXID, WIRE_CEILING, WireFail, wire};
 use libp2p::identity::Keypair;
 use libp2p::{Multiaddr, PeerId, multiaddr::Protocol};
 use shaar_p2p::{Carrier, CarrierHandle, DiscoveryConfig};
@@ -97,7 +97,7 @@ fn expect_table(value: &str, expected: &str) -> Result<(), StageFail> {
 
 /// Strict parser: exact flag set, exact table values, no environment fallback.
 /// Every flag, including each required one, is rejected if it appears twice.
-fn once<T>(slot: &mut Option<T>, value: Result<T, StageFail>) -> Result<T, StageFail> {
+fn once<T: Copy>(slot: &mut Option<T>, value: Result<T, StageFail>) -> Result<T, StageFail> {
     if slot.is_some() {
         return Err(StageFail::Usage("duplicate flag"));
     }
@@ -138,7 +138,7 @@ fn parse_args<I: Iterator<Item = String>>(mut args: I) -> Result<Args, StageFail
                 once(
                     &mut resolver,
                     SocketAddr::from_str(&value)
-                        .map_err(|_| StageFail::Usage("resolver is not a socket address"))?,
+                        .map_err(|_| StageFail::Usage("resolver is not a socket address")),
                 )?;
             }
             "--name" => once(&mut name, expect_table(&value, APPROVED_NAME))?,
@@ -146,15 +146,15 @@ fn parse_args<I: Iterator<Item = String>>(mut args: I) -> Result<Args, StageFail
                 once(
                     &mut seed_peer,
                     PeerId::from_str(&value)
-                        .map_err(|_| StageFail::Usage("seed peer is not a peer identity"))?,
+                        .map_err(|_| StageFail::Usage("seed peer is not a peer identity")),
                 )?;
             }
             "--seed-port" => {
                 once(
                     &mut seed_port,
                     value
-                        .parse()
-                        .map_err(|_| StageFail::Usage("seed port is not a port number"))?,
+                        .parse::<u16>()
+                        .map_err(|_| StageFail::Usage("seed port is not a port number")),
                 )?;
                 expect_table(&value, "4001")?;
             }
@@ -270,7 +270,7 @@ async fn measure_dns(
     if source != resolver {
         return Err(StageFail::Dns(WireFail::Header));
     }
-    if length > wire::WIRE_CEILING {
+    if length > WIRE_CEILING {
         return Err(StageFail::Dns(WireFail::Overflow));
     }
     budget.charge_recv(length)?;
@@ -434,14 +434,14 @@ async fn main() -> ExitCode {
 
 /// Signals stop and awaits the carrier task within the remaining absolute
 /// stage deadline (never reset), on every failure path.
-fn close_carrier(
+fn close_carrier<'a>(
     fail: StageFail,
-    mode: &str,
+    mode: &'a str,
     handle: CarrierHandle,
     stop_tx: tokio::sync::oneshot::Sender<()>,
     mut runner: tokio::task::JoinHandle<std::io::Result<()>>,
-    budget: &mut Budget,
-) -> impl Future<Output = ExitCode> + '_ {
+    budget: &'a mut Budget,
+) -> impl Future<Output = ExitCode> + 'a {
     drop(handle);
     let _ = stop_tx.send(());
     let remaining = budget.remaining();
@@ -485,7 +485,7 @@ async fn run_collection(
 
 fn fail_exit(
     fail: StageFail,
-    mode: &str,
+    mode: &'a str,
     referrals: &[(PeerId, SocketAddr)],
     budget: &Budget,
 ) -> ExitCode {
