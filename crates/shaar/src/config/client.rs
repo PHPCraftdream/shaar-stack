@@ -13,6 +13,44 @@ use super::raw::{
 };
 use super::server::DEFAULT_KEY_FILE;
 
+/// Parse and validate a server endpoint public key string for the given
+/// schema field.
+///
+/// Control characters (which would break the single-line ktav config
+/// values) are rejected as [`ValidationKind::InvalidKey`] before the real
+/// upstream parse (`FromStr` → hex/base32 decode → Ed25519 point
+/// decompression). The rejected value is never echoed back.
+fn parse_server_key(field: &'static str, value: &str) -> Result<iroh_base::PublicKey, ConfigError> {
+    if value.chars().any(char::is_control) {
+        return Err(ConfigError::validation(field, ValidationKind::InvalidKey));
+    }
+    // Turbofish form: `FromStr` stays out of scope by design.
+    value
+        .parse::<iroh_base::PublicKey>()
+        .map_err(|_| ConfigError::validation(field, ValidationKind::InvalidKey))
+}
+
+/// Parse and validate a numeric server destination string for the given
+/// schema field.
+///
+/// Control characters are rejected as [`ValidationKind::InvalidAddress`]
+/// before the real address parse and dial-destination rules; the rejected
+/// value is never echoed back.
+fn parse_server_address(
+    field: &'static str,
+    value: &str,
+) -> Result<std::net::SocketAddr, ConfigError> {
+    if value.chars().any(char::is_control) {
+        return Err(ConfigError::validation(
+            field,
+            ValidationKind::InvalidAddress,
+        ));
+    }
+    let address = parse_socket_addr(field, value)?;
+    require_dial_destination(field, address)?;
+    Ok(address)
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ClientFile {
@@ -117,6 +155,28 @@ impl ClientConfig {
         self.network = Some(network);
     }
 
+    /// Validates optional first-run server pin values with exactly the
+    /// rules [`ClientConfig::from_text`]-style parsing applies, so SDK
+    /// provisioning and config parsing cannot diverge.
+    ///
+    /// `None` stays `None` (both fields remain optional). A rejected value
+    /// yields `ConfigError::Validation { field: "server",
+    /// kind: InvalidKey }` or `ConfigError::Validation { field:
+    /// "server_address", kind: InvalidAddress }`; the value itself is
+    /// never echoed back.
+    pub(crate) fn validate_provision_server_fields(
+        server_key: Option<&str>,
+        server_address: Option<&str>,
+    ) -> Result<(), ConfigError> {
+        if let Some(key) = server_key {
+            parse_server_key("server", key)?;
+        }
+        if let Some(address) = server_address {
+            parse_server_address("server_address", address)?;
+        }
+        Ok(())
+    }
+
     /// Merge file values with legacy and endpoint overrides before validation.
     /// Syntax and schema errors are rejected before merging.
     pub fn from_text(text: &str, over: &ClientOverrides) -> Result<ClientConfig, ConfigError> {
@@ -148,21 +208,14 @@ impl ClientConfig {
 
         let server_text = server_raw
             .ok_or_else(|| ConfigError::validation("server", ValidationKind::MissingRequired))?;
-        // Turbofish form: `FromStr` stays out of scope by design.
-        let key = server_text
-            .parse::<iroh_base::PublicKey>()
-            .map_err(|_| ConfigError::validation("server", ValidationKind::InvalidKey))?;
+        let key = parse_server_key("server", &server_text)?;
 
         let listen_text: &str = listen_raw.as_deref().unwrap_or("127.0.0.1:2222");
         let listen = parse_socket_addr("listen", listen_text)?;
         require_loopback("listen", listen)?;
 
         let server_address = server_address_raw
-            .map(|value| {
-                let address = parse_socket_addr("server_address", &value)?;
-                require_dial_destination("server_address", address)?;
-                Ok(address)
-            })
+            .map(|value| parse_server_address("server_address", &value))
             .transpose()?;
 
         let key_file = key_raw.unwrap_or_else(|| PathBuf::from(DEFAULT_KEY_FILE));
