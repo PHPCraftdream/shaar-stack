@@ -485,7 +485,7 @@ async fn run_collection(
 
 fn fail_exit(
     fail: StageFail,
-    mode: &'a str,
+    mode: &str,
     referrals: &[(PeerId, SocketAddr)],
     budget: &Budget,
 ) -> ExitCode {
