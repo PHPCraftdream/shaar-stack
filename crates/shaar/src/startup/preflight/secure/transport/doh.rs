@@ -89,7 +89,7 @@ async fn bounded_exchange(
 ) -> Result<Vec<u8>, WireError> {
     tokio::pin!(connection);
     let mut connection_open = true;
-    let mut sleep = tokio::time::sleep_until(deadline);
+    let sleep = tokio::time::sleep_until(deadline);
     tokio::pin!(sleep);
     // Phase one: drive the connection until the response headers arrive.
     let response = loop {

@@ -57,6 +57,7 @@ fn question_rejects_bad_names() {
 #[test]
 fn good_answer_returns_only_chain_addresses() {
     let request = question_bytes("peer.example.test");
+    let owner = qname_of(&request);
     let response = fixtures::encode_response(
         QUESTION_ID,
         0x8180,
@@ -79,6 +80,7 @@ fn mixed_public_and_special_answers_return_only_public() {
     // Special-purpose records are ignored, not fatal: a mixed answer still
     // returns its public values with the smallest seen public TTL.
     let request = question_bytes("peer.example.test");
+    let owner = qname_of(&request);
     let response = fixtures::encode_response(
         QUESTION_ID,
         0x8180,
@@ -113,6 +115,7 @@ fn mixed_public_and_special_answers_return_only_public() {
 #[test]
 fn answer_within_cname_chain_is_returned() {
     let request = question_bytes("alias.example.test");
+    let owner = qname_of(&request);
     let mut response = fixtures::encode_response(QUESTION_ID, 0x8180, &request, &[]);
     // One CNAME answer record, then an A record for the chain end.
     let target = qname_of(&question_bytes("target.example.test"));
@@ -139,6 +142,7 @@ fn min_ttl_bounded_by_traversed_cname_ttl() {
     // the terminal A records: a CNAME on the traversed chain with a smaller
     // TTL bounds the set's TTL.
     let request = question_bytes("alias.example.test");
+    let owner = qname_of(&request);
     let mut response = fixtures::encode_response(QUESTION_ID, 0x8180, &request, &[]);
     let target = qname_of(&question_bytes("target.example.test"));
     response.extend_from_slice(&owner);
@@ -161,6 +165,7 @@ fn min_ttl_bounded_by_traversed_cname_ttl() {
 #[test]
 fn wrong_transaction_id_is_rejected() {
     let request = question_bytes("peer.example.test");
+    let owner = qname_of(&request);
     let response = fixtures::encode_response(
         QUESTION_ID.wrapping_add(1),
         0x8180,
@@ -187,6 +192,7 @@ fn wrong_question_echo_is_rejected() {
 #[test]
 fn truncated_response_is_typed() {
     let request = question_bytes("peer.example.test");
+    let owner = qname_of(&request);
     let response = fixtures::encode_response(
         QUESTION_ID,
         0x8380, // QR | RD | TC
@@ -212,6 +218,7 @@ fn cname_self_or_loop_target_is_rejected_immediately() {
     // A CNAME pointing at itself (or at any name already followed) is rejected
     // right away, not after the depth budget runs out.
     let request = question_bytes("loop.example.test");
+    let owner = qname_of(&request);
     let mut response = fixtures::encode_response(QUESTION_ID, 0x8180, &request, &[]);
     for _ in 0..2 {
         response.extend_from_slice(&owner);
@@ -227,6 +234,7 @@ fn cname_self_or_loop_target_is_rejected_immediately() {
 #[test]
 fn two_node_cname_cycle_is_rejected_without_addresses() {
     let request = question_bytes("a.example.test");
+    let owner = qname_of(&request);
     let other = qname_of(&question_bytes("b.example.test"));
     let mut response = fixtures::encode_response(QUESTION_ID, 0x8180, &request, &[]);
     // a -> b -> a: the second CNAME targets a name already in the chain.
@@ -249,6 +257,7 @@ fn additional_section_records_are_ignored_not_returned() {
     // A hostile A record smuggled into the additional section never reaches the
     // caller, while the valid answer address survives untouched.
     let request = question_bytes("peer.example.test");
+    let owner = qname_of(&request);
     let mut response = fixtures::encode_response(
         QUESTION_ID,
         0x8180,
@@ -272,6 +281,7 @@ fn total_record_ceiling_spans_all_sections() {
     // 64 records total is accepted; 65 across answer + additional is a
     // protocol failure even though the additional section is otherwise ignored.
     let request = question_bytes("peer.example.test");
+    let owner = qname_of(&request);
     let answer_record = a_record(&owner, 60, [1, 2, 3, 4]);
     let mut at_cap = fixtures::encode_response(
         QUESTION_ID,
@@ -314,6 +324,7 @@ fn total_record_ceiling_spans_all_sections() {
 #[test]
 fn non_in_answer_class_is_rejected() {
     let request = question_bytes("peer.example.test");
+    let owner = qname_of(&request);
     let mut response = fixtures::encode_response(
         QUESTION_ID,
         0x8180,
@@ -349,6 +360,7 @@ fn target_a_before_cname_resolves_in_any_order() {
     // The CNAME target's A record may appear earlier in wire order than the
     // CNAME itself; the chain must still resolve to that address.
     let request = question_bytes("alias.example.test");
+    let owner = qname_of(&request);
     let target = qname_of(&question_bytes("target.example.test"));
     let mut response = fixtures::encode_response(
         QUESTION_ID,
@@ -373,6 +385,7 @@ fn conflicting_cnames_for_one_owner_are_rejected() {
     // Two CNAME records for the same owner with different targets are a
     // protocol violation, not an arbitrary choice of one target.
     let request = question_bytes("fork.example.test");
+    let owner = qname_of(&request);
     let left = qname_of(&question_bytes("left.example.test"));
     let right = qname_of(&question_bytes("right.example.test"));
     let mut response = fixtures::encode_response(QUESTION_ID, 0x8180, &request, &[]);
@@ -396,6 +409,7 @@ fn a_record_at_redirected_name_is_not_returned() {
     // The A record at the CNAME source is irrelevant once the name is
     // redirected; only the terminal's address may reach the caller.
     let request = question_bytes("alias.example.test");
+    let owner = qname_of(&request);
     let target = qname_of(&question_bytes("target.example.test"));
     let mut response = fixtures::encode_response(
         QUESTION_ID,
@@ -420,6 +434,7 @@ fn a_record_at_redirected_name_is_not_returned() {
 #[test]
 fn oversized_response_is_typed() {
     let request = question_bytes("peer.example.test");
+    let owner = qname_of(&request);
     let mut response = fixtures::encode_response(QUESTION_ID, 0x8180, &request, &[]);
     while response.len() <= 4096 {
         response.extend_from_slice(&owner);
@@ -459,6 +474,7 @@ fn declared_overcount_is_rejected_before_parsing_records() {
 fn wrong_declared_question_count_is_rejected_before_parsing() {
     // Zero or multiple declared questions are refused from the header alone.
     let request = question_bytes("peer.example.test");
+    let owner = qname_of(&request);
     let mut zero = fixtures::encode_response(
         QUESTION_ID,
         0x8180,

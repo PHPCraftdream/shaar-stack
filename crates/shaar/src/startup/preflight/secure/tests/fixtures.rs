@@ -192,7 +192,7 @@ fn dot_identity(
 
 /// Start the loopback DoT fixture; behavior per `mode`.
 pub(super) async fn start_dot(mode: DotMode) -> FixtureServer {
-    let (ca, ca_key, leaf, leaf_key, trusted) = dot_identity(mode);
+    let (ca, _ca_key, leaf, leaf_key, trusted) = dot_identity(mode);
     let acceptor = server_config(&leaf, &ca, &leaf_key);
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -431,7 +431,7 @@ async fn handle_doh(
         requests
             .lock()
             .expect("fixture lock")
-            .push(request.uri().to_string());
+            .push(request.uri.to_string());
         let mut question = Vec::new();
         while let Some(chunk) = body.data().await {
             let chunk = chunk?;
