@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use tokio::sync::oneshot;
 
+use super::Actor;
 use super::reseed_tests::{
     actor, admit_mode, admit_plain, admit_reseed, admit_reseed_target, answer, captured_peer,
     empty_get_response, get_target, item, item_target, pin_round_jitter, quiet,
@@ -21,6 +22,18 @@ use crate::common::{
     ResponseSpecific,
 };
 use crate::resource::ResourceError;
+
+/// Keeps the competing query working whatever the real-time expiry of its request: an
+/// unvisited candidate means the query is never done (the socket's request timeout runs on
+/// the real clock, which a paused Tokio clock does not stop).
+fn keep_busy(actor: &mut Actor, other_target: &Id, address: std::net::SocketAddrV4) {
+    actor
+        .core
+        .iterative_queries
+        .get_mut(other_target)
+        .expect("the competing query is installed")
+        .add_candidate(Node::new(Id::from([0x62; 20]), address));
+}
 
 /// With no other non-parked work and no newly eligible table node, the ready empty
 /// completion offers inline, schedules nothing, and falls through to the ordinary
@@ -196,6 +209,7 @@ async fn empty_finish_with_one_new_node_offers_in_the_same_tick_without_parking(
 async fn another_active_query_parks_the_walk_and_unchanged_service_is_a_no_op() {
     let _clock = super::owned_resources::reseed::paused_clock();
     let (bootstrap, bootstrap_address) = captured_peer();
+    let (_referred, referred_address) = captured_peer();
     let mut actor = actor(bootstrap_address);
     let walk_target = target(13);
     let charged = admit_reseed(&mut actor, 13);
@@ -215,6 +229,7 @@ async fn another_active_query_parks_the_walk_and_unchanged_service_is_a_no_op() 
         empty_get_response(walk_request.expect("walk request").transaction_id),
     )
     .await;
+    keep_busy(&mut actor, &target(31), referred_address);
     pin_round_jitter(&mut actor, &walk_target);
     actor.tick_owned();
     assert!(actor.owned_reseed_parked(&walk_target), "active other work parks the walk");
@@ -324,6 +339,7 @@ async fn elapsed_entry_window_with_future_deadline_offers_inline_without_parking
 async fn repeated_ticks_leave_a_parked_walk_parked_and_unfinished() {
     let _clock = super::owned_resources::reseed::paused_clock();
     let (bootstrap, bootstrap_address) = captured_peer();
+    let (_referred, referred_address) = captured_peer();
     let mut actor = actor(bootstrap_address);
     let walk_target = target(15);
     let charged = admit_reseed(&mut actor, 15);
@@ -343,6 +359,7 @@ async fn repeated_ticks_leave_a_parked_walk_parked_and_unfinished() {
         empty_get_response(walk_request.expect("walk request").transaction_id),
     )
     .await;
+    keep_busy(&mut actor, &target(31), referred_address);
     pin_round_jitter(&mut actor, &walk_target);
     actor.tick_owned();
     assert!(actor.owned_reseed_parked(&walk_target));
@@ -368,6 +385,7 @@ async fn repeated_ticks_leave_a_parked_walk_parked_and_unfinished() {
 #[tokio::test]
 async fn cancelled_waiter_releases_the_park_and_the_operation() {
     let (bootstrap, bootstrap_address) = captured_peer();
+    let (_referred, referred_address) = captured_peer();
     let mut actor = actor(bootstrap_address);
     let walk_target = target(4);
     let charged = admit_reseed(&mut actor, 4);
@@ -386,6 +404,7 @@ async fn cancelled_waiter_releases_the_park_and_the_operation() {
         empty_get_response(walk_request.expect("walk request").transaction_id),
     )
     .await;
+    keep_busy(&mut actor, &target(31), referred_address);
     pin_round_jitter(&mut actor, &walk_target);
     actor.tick_owned();
     assert!(actor.owned_reseed_parked(&walk_target));
@@ -401,6 +420,7 @@ async fn cancelled_waiter_releases_the_park_and_the_operation() {
 #[tokio::test]
 async fn joining_put_releases_the_parked_walk_at_once() {
     let (bootstrap, bootstrap_address) = captured_peer();
+    let (_referred, referred_address) = captured_peer();
     let mut actor = actor(bootstrap_address);
     let put_record = item(b"joined put");
     let other = admit_plain(&mut actor, target(31));
@@ -421,6 +441,7 @@ async fn joining_put_releases_the_parked_walk_at_once() {
         empty_get_response(walk_request.expect("walk request").transaction_id),
     )
     .await;
+    keep_busy(&mut actor, &super::reseed_tests::target(31), referred_address);
     pin_round_jitter(&mut actor, &target);
     actor.tick_owned();
     assert!(actor.owned_reseed_parked(&target));
@@ -444,6 +465,10 @@ async fn joining_put_releases_the_parked_walk_at_once() {
         .try_recv()
         .expect("PUT admitted")
         .expect("PUT admission succeeded");
+    assert!(
+        actor.owned_put_joins_active_walk_for_test(&target),
+        "the PUT joined the active walk"
+    );
     assert!(
         !actor.owned_reseed_parked(&target),
         "the PUT join releases the park at once"

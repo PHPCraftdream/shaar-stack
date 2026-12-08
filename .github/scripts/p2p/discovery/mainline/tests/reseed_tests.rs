@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #![forbid(unsafe_code)]
 
-//! Conditional re-seed of a still-open GET (explicit admission mode only): a normally finished empty batch parks once, the grown ordinary routing table is offered to the same shortlist, and the bound is min(original deadline, entry + 10 s).
+//! Conditional re-seed of a still-open GET (explicit admission mode only): a normally finished empty batch offers the grown ordinary routing table to the same shortlist once, at once or after a park bounded by min(original deadline, walk creation + 10 s).
 
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};

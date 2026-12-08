@@ -4,11 +4,12 @@
 
 //! Conditional re-seed of a still-open GET, for resolves admitted into the explicit
 //! re-seed mode only. A normally finished, error-free walk with zero stored items, no
-//! request in flight and rounds left parks once; while parked, the current ordinary
-//! routing table is offered to the same shortlist once per operation as one more round
-//! of the same operation. The park is bounded by min(original deadline, entry + 10 s)
-//! and rides the existing tick/wake; it never adds rounds beyond the present cap,
-//! sockets or operations.
+//! request in flight and rounds left offers the current ordinary routing table to the
+//! same shortlist once per operation, as one more round of the same operation: at once
+//! when the table is full, no other work is active or the walk-creation + 10 s window
+//! has elapsed, otherwise after a park bounded by min(original deadline, walk creation
+//! + 10 s). It rides the existing tick/wake and never adds rounds beyond the present
+//! cap, sockets or operations.
 
 use super::*;
 

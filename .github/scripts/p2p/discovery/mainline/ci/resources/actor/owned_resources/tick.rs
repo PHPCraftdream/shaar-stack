@@ -64,6 +64,7 @@ impl Actor {
             })
             .filter_map(|(id, query)| query.is_done(&self.socket).then_some(*id))
             .collect();
+        let mut offer_failed = false;
         for target in done {
             if self.get_senders.contains_key(&target) {
                 self.owned_fail(ResourceError::NotOwnedProfile);
@@ -275,6 +276,7 @@ impl Actor {
                             // retirement handles it next tick. Completing here
                             // could deliver success after an owner error.
                             super::reseed::OfferOutcome::Failed => {
+                                offer_failed = true;
                                 self.core.iterative_queries.insert(target, query);
                                 continue;
                             }
@@ -375,6 +377,15 @@ impl Actor {
                         let _ = sender.send(Err(error.clone()));
                     }
                 }
+            }
+        }
+        if offer_failed {
+            // A failed inline offer may already have queued a partial round: retire its
+            // error before the actor flushes, as the parked release does within its tick.
+            self.retire_owned_operation_errors();
+            if let Some(error) = self.owned_failure() {
+                self.owned_fail(error);
+                return;
             }
         }
         let now = tokio::time::Instant::now();
