@@ -11,6 +11,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
+use tracing::instrument::WithSubscriber;
 
 mod get_trace;
 
@@ -36,6 +37,7 @@ pub struct OwnedDhtHandle {
     failure: Arc<OnceLock<ResourceError>>,
     request_budget: Arc<RequestBudget>,
     publication_observer: crate::resource::Observer,
+    dispatch: Option<tracing::Dispatch>,
 }
 
 impl OwnedDhtHandle {
@@ -109,7 +111,33 @@ impl OwnedDhtHandle {
         hint: Option<crate::resource::FreshnessHint>,
         reseed: bool,
     ) -> Result<OwnedQueryCompletion, ResourceError> {
-        let mut trace = GetTrace::start();
+        self.resolve_mutable_scoped(target, deadline, hint, reseed).await
+    }
+
+    /// Runs one traced GET under the handle's dispatch when one was passed at construction,
+    /// so the caller-side trace reaches the SDK subscriber even under a host global subscriber.
+    async fn resolve_mutable_scoped(
+        &self,
+        target: crate::Id,
+        deadline: tokio::time::Instant,
+        hint: Option<crate::resource::FreshnessHint>,
+        reseed: bool,
+    ) -> Result<OwnedQueryCompletion, ResourceError> {
+        let future = self.resolve_mutable_recorded(target, deadline, hint, reseed);
+        match self.dispatch.clone() {
+            Some(dispatch) => future.with_subscriber(dispatch).await,
+            None => future.await,
+        }
+    }
+
+    async fn resolve_mutable_recorded(
+        &self,
+        target: crate::Id,
+        deadline: tokio::time::Instant,
+        hint: Option<crate::resource::FreshnessHint>,
+        reseed: bool,
+    ) -> Result<OwnedQueryCompletion, ResourceError> {
+        let mut trace = GetTrace::start_scoped(self.dispatch.clone());
         let result = self
             .resolve_mutable_traced(target, deadline, hint, reseed, &mut trace)
             .await;
@@ -308,16 +336,24 @@ mod failed_admission_tests {
     use std::task::Poll;
     use std::future::Future;
 
+    fn handle_for(
+        sender: mpsc::Sender<ActorMessage>,
+        budget: &Arc<RequestBudget>,
+    ) -> OwnedDhtHandle {
+        OwnedDhtHandle {
+            sender,
+            failure: Arc::new(OnceLock::new()),
+            request_budget: Arc::clone(budget),
+            publication_observer: crate::resource::Observer::default(),
+            dispatch: None,
+        }
+    }
+
     #[tokio::test]
     async fn cancel_before_first_poll_releases_local_admission_cleanly() {
         let (sender, mut receiver) = mpsc::channel(1);
         let budget = Arc::new(RequestBudget::default());
-        let handle = OwnedDhtHandle {
-            sender,
-            failure: Arc::new(OnceLock::new()),
-            request_budget: Arc::clone(&budget),
-            publication_observer: crate::resource::Observer::default(),
-        };
+        let handle = handle_for(sender, &budget);
         let item = crate::MutableItem::new(
             &ed25519_dalek::SigningKey::from_bytes(&[0x52; 32]),
             b"cancel-before-poll",
@@ -350,12 +386,7 @@ mod failed_admission_tests {
     async fn absolute_deadline_fails_before_enqueue_with_clean_provenance() {
         let (sender, mut receiver) = mpsc::channel(1);
         let budget = Arc::new(RequestBudget::default());
-        let handle = OwnedDhtHandle {
-            sender,
-            failure: Arc::new(OnceLock::new()),
-            request_budget: Arc::clone(&budget),
-            publication_observer: crate::resource::Observer::default(),
-        };
+        let handle = handle_for(sender, &budget);
         let item = crate::MutableItem::new(
             &ed25519_dalek::SigningKey::from_bytes(&[0x54; 32]),
             b"expired-deadline",
@@ -379,12 +410,7 @@ mod failed_admission_tests {
     async fn cancelled_wait_can_resume_cleanup_without_repolling_submission() {
         let (sender, mut receiver) = mpsc::channel(1);
         let budget = Arc::new(RequestBudget::default());
-        let handle = OwnedDhtHandle {
-            sender,
-            failure: Arc::new(OnceLock::new()),
-            request_budget: Arc::clone(&budget),
-            publication_observer: crate::resource::Observer::default(),
-        };
+        let handle = handle_for(sender, &budget);
         let item = crate::MutableItem::new(
             &ed25519_dalek::SigningKey::from_bytes(&[0x53; 32]),
             b"cancelled-wait",
@@ -433,12 +459,7 @@ mod failed_admission_tests {
     async fn lost_cleanup_receipt_is_classified_unknown() {
         let (sender, mut receiver) = mpsc::channel(1);
         let budget = Arc::new(RequestBudget::default());
-        let handle = OwnedDhtHandle {
-            sender,
-            failure: Arc::new(OnceLock::new()),
-            request_budget: Arc::clone(&budget),
-            publication_observer: crate::resource::Observer::default(),
-        };
+        let handle = handle_for(sender, &budget);
         let item = crate::MutableItem::new(
             &ed25519_dalek::SigningKey::from_bytes(&[0x55; 32]),
             b"lost-cleanup-receipt",
@@ -475,12 +496,7 @@ mod failed_admission_tests {
     async fn rejected_admission_waits_for_actor_cleanup_receipt() {
         let (sender, mut receiver) = mpsc::channel(1);
         let budget = Arc::new(RequestBudget::default());
-        let handle = OwnedDhtHandle {
-            sender,
-            failure: Arc::new(OnceLock::new()),
-            request_budget: Arc::clone(&budget),
-            publication_observer: crate::resource::Observer::default(),
-        };
+        let handle = handle_for(sender, &budget);
         let item = crate::MutableItem::new(
             &ed25519_dalek::SigningKey::from_bytes(&[0x51; 32]),
             b"rejected-admission",
@@ -535,6 +551,27 @@ impl OwnedDht {
     /// All bootstrap addresses are validated before the actor is constructed. Must be
     /// called inside a Tokio runtime because the UDP socket is registered with it.
     pub fn new(bind: SocketAddrV4, bootstrap: &[SocketAddrV4]) -> io::Result<Self> {
+        Self::numeric_actor(bind, bootstrap).map(Self::from_actor)
+    }
+
+    /// `new` with the actor task and the GET lifecycle trace running under the given
+    /// `Dispatch` instead of the ambient global subscriber; the host keeps its own subscriber.
+    pub fn new_traced(
+        dispatch: &tracing::Dispatch,
+        bind: SocketAddrV4,
+        bootstrap: &[SocketAddrV4],
+    ) -> io::Result<Self> {
+        // The library logs while the actor is built: construct it under the dispatch too.
+        tracing::dispatcher::with_default(dispatch, || {
+            Self::numeric_actor(bind, bootstrap)
+                .map(|actor| Self::from_actor_scoped(actor, Some(dispatch.clone())))
+        })
+    }
+
+    fn numeric_actor(
+        bind: SocketAddrV4,
+        bootstrap: &[SocketAddrV4],
+    ) -> io::Result<actor::Actor> {
         if bootstrap.is_empty()
             || bootstrap.len() > 4
             || bootstrap.iter().any(|addr| addr.port() == 0)
@@ -549,10 +586,17 @@ impl OwnedDht {
         actor
             .enable_owned_resources()
             .map_err(|error| io::Error::new(error.io_kind(), error))?;
-        Ok(Self::from_actor(actor))
+        Ok(actor)
     }
 
-    pub(crate) fn from_actor(mut actor: actor::Actor) -> Self {
+    pub(crate) fn from_actor(actor: actor::Actor) -> Self {
+        Self::from_actor_scoped(actor, None)
+    }
+
+    pub(crate) fn from_actor_scoped(
+        mut actor: actor::Actor,
+        dispatch: Option<tracing::Dispatch>,
+    ) -> Self {
         actor
             .enable_owned_resources()
             .expect("validated owned actor resource initialization");
@@ -561,13 +605,21 @@ impl OwnedDht {
         let publication_observer = actor.owned_publication_observer();
         let (sender, receiver) = mpsc::channel(16);
         let (stop, stop_receiver) = oneshot::channel();
-        let join = tokio::spawn(actor::run_owned(actor, receiver, stop_receiver));
+        let join = match dispatch.clone() {
+            Some(dispatch) => {
+                let scoped = actor::run_owned(actor, receiver, stop_receiver)
+                    .with_subscriber(dispatch);
+                tokio::spawn(scoped)
+            }
+            None => tokio::spawn(actor::run_owned(actor, receiver, stop_receiver)),
+        };
         Self {
             handle: OwnedDhtHandle {
                 sender,
                 failure,
                 request_budget,
                 publication_observer,
+                dispatch,
             },
             stop: Some(stop),
             join: Some(join),

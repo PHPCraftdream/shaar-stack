@@ -17,15 +17,17 @@ pub(super) struct GetTrace {
     entry: tokio::time::Instant,
     pub(super) stage: u8,
     finished: bool,
+    dispatch: Option<tracing::Dispatch>,
 }
 
 impl GetTrace {
-    pub(super) fn start() -> Self {
+    pub(super) fn start_scoped(dispatch: Option<tracing::Dispatch>) -> Self {
         Self {
             op: GET_SEQUENCE.fetch_add(1, Ordering::Relaxed),
             entry: tokio::time::Instant::now(),
             stage: 0,
             finished: false,
+            dispatch,
         }
     }
 
@@ -57,12 +59,17 @@ impl GetTrace {
 impl Drop for GetTrace {
     fn drop(&mut self) {
         if !self.finished {
-            tracing::debug!(
+            let emit = || tracing::debug!(
                 op = self.op,
                 stage = self.stage,
                 total_ms = self.total_ms(),
                 "Owned GET dropped"
             );
+            if let Some(dispatch) = &self.dispatch {
+                tracing::dispatcher::with_default(dispatch, emit);
+            } else {
+                emit();
+            }
         }
     }
 }
@@ -70,7 +77,10 @@ impl Drop for GetTrace {
 #[cfg(test)]
 mod get_trace_tests {
     use super::*;
+    use crate::OwnedDht;
+    use std::net::SocketAddrV4;
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
     use tracing::field::{Field, Visit};
     use tracing::span::{Attributes, Id, Record};
     use tracing::{Event, Metadata, Subscriber};
@@ -124,7 +134,7 @@ mod get_trace_tests {
     #[test]
     fn an_unfinished_get_reports_the_stage_it_was_dropped_in() {
         let lines = captured(|| {
-            let mut trace = GetTrace::start();
+            let mut trace = GetTrace::start_scoped(None);
             trace.stage = 3;
         });
         assert_eq!(lines.len(), 1, "{lines:?}");
@@ -135,7 +145,7 @@ mod get_trace_tests {
     #[test]
     fn a_failed_get_reports_once_with_its_stage_and_is_not_reported_again_on_drop() {
         let lines = captured(|| {
-            let mut trace = GetTrace::start();
+            let mut trace = GetTrace::start_scoped(None);
             trace.stage = 2;
             trace.finish(&Err(ResourceError::DeadlineExceeded));
         });
@@ -148,7 +158,7 @@ mod get_trace_tests {
     #[test]
     fn a_finished_get_reports_how_many_records_it_found() {
         let lines = captured(|| {
-            let mut trace = GetTrace::start();
+            let mut trace = GetTrace::start_scoped(None);
             let done = OwnedQueryCompletion {
                 items: Arc::from(Vec::<crate::MutableItem>::new()),
                 network_completed: true,
@@ -164,8 +174,88 @@ mod get_trace_tests {
 
     #[test]
     fn every_get_gets_its_own_operation_number() {
-        let first = GetTrace::start();
-        let second = GetTrace::start();
+        let first = GetTrace::start_scoped(None);
+        let second = GetTrace::start_scoped(None);
         assert_ne!(first.op, second.op);
+    }
+
+    /// The traced owner must run the actor task and the GET lifecycle trace under the dispatch
+    /// passed at construction, so neither label reaches the host's ambient global subscriber.
+    #[tokio::test]
+    async fn a_traced_owner_scopes_actor_and_caller_get_events_to_the_passed_dispatch() {
+        let passed = Arc::new(Mutex::new(Vec::new()));
+        let ambient = Arc::new(Mutex::new(Vec::new()));
+        let bootstrap = tokio::net::UdpSocket::bind(SocketAddrV4::new(
+            std::net::Ipv4Addr::LOCALHOST,
+            0,
+        ))
+        .await
+        .expect("loopback bootstrap socket");
+        let bootstrap_addr = match bootstrap.local_addr().expect("bootstrap socket address") {
+            std::net::SocketAddr::V4(addr) => addr,
+            _ => unreachable!("loopback bootstrap socket is IPv4"),
+        };
+        let dispatch = tracing::Dispatch::new(Capture(Arc::clone(&passed)));
+        let mut owner = OwnedDht::new_traced(
+            &dispatch,
+            SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 0),
+            &[bootstrap_addr],
+        )
+        .expect("traced owned DHT");
+        let handle = owner.handle();
+        let target = crate::Id::random();
+        let query = async {
+            let mut packet = [0_u8; 2048];
+            loop {
+                let (length, source) = bootstrap.recv_from(&mut packet).await.expect("GET packet");
+                let message = crate::common::Message::from_bytes(&packet[..length]).expect("decode GET");
+                if matches!(message.message_type, crate::common::MessageType::Request(crate::common::RequestSpecific {
+                    request_type: crate::common::RequestTypeSpecific::GetValue(_), ..
+                })) {
+                    let response = crate::common::Message {
+                        transaction_id: message.transaction_id,
+                        version: Some([82, 83, 0, 6]),
+                        requester_ip: None,
+                        message_type: crate::common::MessageType::Response(crate::common::ResponseSpecific::NoValues(
+                            crate::common::NoValuesResponseArguments {
+                                responder_id: crate::Id::from([0xA8; 20]),
+                                token: vec![0x44].into_boxed_slice(),
+                                nodes: None,
+                            },
+                        )),
+                        read_only: false,
+                    };
+                    bootstrap.send_to(&response.to_bytes().expect("encode GET response"), source)
+                        .await.expect("reply loopback GET");
+                    break;
+                }
+            }
+        };
+        let resolution = handle.resolve_mutable_until(
+            target,
+            tokio::time::Instant::now() + Duration::from_secs(10),
+        );
+        let (result, query_done) =
+            tokio::join!(resolution, tokio::time::timeout(Duration::from_secs(10), query));
+        query_done.expect("the GET reached the loopback peer");
+        let completion = result.expect("completed loopback GET");
+        assert!(completion.network_completed());
+        let mut pending = Box::pin(handle.resolve_mutable_until(
+            crate::Id::random(),
+            tokio::time::Instant::now() + Duration::from_secs(10),
+        ));
+        use std::future::Future;
+        use std::task::Poll;
+        std::future::poll_fn(|cx| match pending.as_mut().poll(cx) {
+            Poll::Pending => Poll::Ready(()),
+            Poll::Ready(_) => unreachable!("silent peer cannot complete second GET"),
+        }).await;
+        tracing::subscriber::with_default(Capture(Arc::clone(&ambient)), || drop(pending));
+        owner.close().await.expect("actor joined");
+        let passed = passed.lock().unwrap().clone();
+        let ambient = ambient.lock().unwrap().clone();
+        assert!(passed.iter().any(|line| line.starts_with("Done query")), "actor completion missed passed dispatch: {passed:?}");
+        assert_eq!(passed.iter().filter(|line| line.starts_with("Owned GET dropped")).count(), 1, "cancelled GET drop missed passed dispatch: {passed:?}");
+        assert!(ambient.iter().all(|line| !line.starts_with("Done query") && !line.starts_with("Owned GET dropped")), "event leaked to ambient subscriber: {ambient:?}");
     }
 }
