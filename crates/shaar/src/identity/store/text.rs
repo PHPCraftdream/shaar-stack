@@ -321,6 +321,39 @@ mod tests {
         }
     }
 
+    /// Texts derived outside this module (SHA-256 under the domain `shaar-key-checksum/2`, then
+    /// Bitcoin-alphabet base58) pin the exact wire form of each kind.
+    #[test]
+    fn the_text_of_each_kind_matches_a_known_answer() {
+        let identity = "JCFyQWbqVroAqjxtEL684iNHsvA5mAHvBNQz9eu4jAyGkLahQ8T";
+        let address = "JECiak3sMHUPyZYb8ui822y4o2moQs8ny1V6PoaxipyfEywDyjS";
+        assert_eq!(*encode(&SEED, KeyKind::Identity).unwrap(), identity);
+        assert_eq!(*encode(&SEED, KeyKind::Address).unwrap(), address);
+        assert_eq!(*decode(identity, KeyKind::Identity).unwrap(), SEED);
+        assert_eq!(*decode(address, KeyKind::Address).unwrap(), SEED);
+    }
+
+    #[test]
+    fn one_extra_byte_and_each_excluded_character_are_refused() {
+        let mut bytes = payload_of(KeyKind::Identity);
+        bytes.push(0);
+        assert!(matches!(
+            decode(&bs58::encode(bytes).into_string(), KeyKind::Identity),
+            Err(IdentityError::InvalidKeyText)
+        ));
+        let valid = encode(&SEED, KeyKind::Identity).unwrap();
+        for excluded in ['0', 'O', 'I', 'l'] {
+            let text = format!("{excluded}{}", &valid[1..]);
+            assert!(
+                matches!(
+                    decode(&text, KeyKind::Identity),
+                    Err(IdentityError::InvalidKeyText)
+                ),
+                "{excluded}"
+            );
+        }
+    }
+
     #[test]
     fn an_error_does_not_carry_the_text() {
         let text = encode(&SEED, KeyKind::Identity).unwrap();

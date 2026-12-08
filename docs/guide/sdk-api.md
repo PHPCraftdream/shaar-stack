@@ -152,7 +152,9 @@ let client = Client::builder(client_identity, server.address())
 The snippet shows key configuration only: it does not set up a usable admitted pair — the Server here is built with an empty default allowlist, and a Server must be given an `allow` (or allowlist file) entry for each Client it admits.
 `AddressKey::export_text` emits the ADDRESS-key kind (its own kind byte in the
 checksummed body), so its text is NOT interchangeable with an `Identity` text:
-importing one as the other fails with the typed `KeyKindMismatch`. It returns a
+importing one as the other fails with the typed `KeyKindMismatch`. Texts of the earlier
+version 1 carry no kind and are refused as `InvalidKeyText`; binary key files are unchanged, so
+re-export such a key from its file. It returns a
 zeroizing buffer; it is the secret itself, so store it
 where the identity key would be stored. A key file, when one is used, keeps the
 same owner-only rules as the identity key file.

@@ -379,11 +379,11 @@ mod tests {
         let text = crate::identity::AddressKey::generate()
             .export_text()
             .unwrap();
-        let target = dir.join("never");
-        let error = import_key(&target, &text).await.unwrap_err();
+        let never = dir.join("never");
+        let error = import_key(&never.join("key"), &text).await.unwrap_err();
         assert!(error.contains("different kind of key"), "{error}");
         assert!(!error.contains(&text[..8]), "{error}");
-        assert!(!target.exists(), "no directory for a refused kind");
+        assert!(!never.exists(), "no directory for a refused kind");
     }
 
     #[tokio::test]
