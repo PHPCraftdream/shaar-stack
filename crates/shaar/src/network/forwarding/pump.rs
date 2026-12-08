@@ -2,9 +2,11 @@ use iroh::endpoint::{RecvStream, SendStream, VarInt};
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
+    sync::OwnedSemaphorePermit,
 };
 
 use super::ForwardError;
+use crate::network::admission::budget::ChargeGuard;
 
 /// Bytes relative to the local TCP side, excluding the one-byte request/status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,6 +19,12 @@ pub(super) struct Stream {
     pub send: SendStream,
     pub recv: RecvStream,
     pub finished: bool,
+    /// Budget charge of one admitted stream; held from admission until the
+    /// stream is gone, so an escaped handler handle or a pumping target keeps
+    /// occupying its share and releases exactly once on every teardown path.
+    pub service_charge: Option<ChargeGuard>,
+    /// One local service-worker slot; dropped together with the charge.
+    pub service_slot: Option<OwnedSemaphorePermit>,
 }
 
 impl Stream {
@@ -25,6 +33,8 @@ impl Stream {
             send,
             recv,
             finished: false,
+            service_charge: None,
+            service_slot: None,
         }
     }
 }

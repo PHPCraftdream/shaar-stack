@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 
 use iroh::endpoint::{ConnectionError, ReadError, VarInt, WriteError};
-use std::{error::Error, io, time::Duration};
+use std::error::Error;
+use std::io;
+use std::time::Duration;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -64,16 +66,27 @@ async fn unknown_status_rejects_before_any_tcp_payload_is_read() {
             recv.read_exact(&mut request).await.unwrap();
             assert_eq!(request, [1]);
             let mut unexpected = [0];
-            assert!(tokio::time::timeout(Duration::from_millis(100), recv.read(&mut unexpected)).await.is_err());
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), recv.read(&mut unexpected))
+                    .await
+                    .is_err()
+            );
             send.write_all(&[255]).await.unwrap();
             send.finish().unwrap();
-            assert!(matches!(recv.read_to_end(32).await, Err(iroh::endpoint::ReadToEndError::Read(ReadError::Reset(code))) if code == VarInt::from_u32(3)));
+            assert!(matches!(recv.read_to_end(32).await,
+                Err(iroh::endpoint::ReadToEndError::Read(ReadError::Reset(code)))
+                    if code == VarInt::from_u32(3)));
         };
         let (result, ()) = tokio::join!(connected.forward(bridge), peer);
         assert!(matches!(result, Err(ForwardError::Protocol)));
-        assert_eq!(connected.streams.available_permits(), usize::from(STREAM_LIMIT));
+        assert_eq!(
+            connected.streams.available_permits(),
+            usize::from(STREAM_LIMIT)
+        );
         tokio::join!(server.close(), client.close());
-    }).await.expect("forwarding status ordering deadline");
+    })
+    .await
+    .expect("forwarding status ordering deadline");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -86,13 +99,20 @@ async fn setup_deadline_resets_stream_and_returns_client_slot() {
             let mut request = [0];
             recv.read_exact(&mut request).await.unwrap();
             assert_eq!(request, [1]);
-            assert!(matches!(recv.read_to_end(32).await, Err(iroh::endpoint::ReadToEndError::Read(ReadError::Reset(code))) if code == VarInt::from_u32(3)));
+            assert!(matches!(recv.read_to_end(32).await,
+                Err(iroh::endpoint::ReadToEndError::Read(ReadError::Reset(code)))
+                    if code == VarInt::from_u32(3)));
         };
         let (result, ()) = tokio::join!(connected.forward(bridge), peer);
         assert!(matches!(result, Err(ForwardError::Deadline)));
-        assert_eq!(connected.streams.available_permits(), usize::from(STREAM_LIMIT));
+        assert_eq!(
+            connected.streams.available_permits(),
+            usize::from(STREAM_LIMIT)
+        );
         tokio::join!(server.close(), client.close());
-    }).await.expect("forwarding setup deadline/reset proof");
+    })
+    .await
+    .expect("forwarding setup deadline/reset proof");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -300,7 +320,9 @@ async fn cancelling_a_blocked_copy_resets_partial_data_instead_of_finishing_it()
             assert_eq!(byte, [0x7c]);
             ready.send(()).unwrap();
             released.await.unwrap();
-            assert!(matches!(recv.read_to_end(payload.len()).await, Err(iroh::endpoint::ReadToEndError::Read(ReadError::Reset(code))) if code == VarInt::from_u32(3)));
+            assert!(matches!(recv.read_to_end(payload.len()).await,
+                Err(iroh::endpoint::ReadToEndError::Read(ReadError::Reset(code)))
+                    if code == VarInt::from_u32(3)));
         };
         let application = async {
             let mut pending = Box::pin(app.write_all(&payload));
@@ -338,13 +360,22 @@ async fn truncated_request_or_status_is_protocol_failure_not_generic_io() {
                 let peer = async {
                     let (mut send, mut recv) = connected.connection.open_bi().await.unwrap();
                     send.finish().unwrap();
-                    assert!(matches!(recv.read_to_end(32).await, Err(iroh::endpoint::ReadToEndError::Read(ReadError::Reset(code))) if code == VarInt::from_u32(3)));
+                    assert!(matches!(recv.read_to_end(32).await,
+                        Err(iroh::endpoint::ReadToEndError::Read(ReadError::Reset(code)))
+                            if code == VarInt::from_u32(3)));
                 };
                 let handler = async {
                     let pair = accepted.connection.accept_bi().await.unwrap();
                     let mut stream = super::pump::Stream::new(pair);
-                    assert!(matches!(super::protocol::target(&mut stream, address).await, Err(ForwardError::Protocol)));
-                    assert!(tokio::time::timeout(Duration::from_millis(100), target.accept()).await.is_err());
+                    assert!(matches!(
+                        super::protocol::target(&mut stream, address).await,
+                        Err(ForwardError::Protocol)
+                    ));
+                    assert!(
+                        tokio::time::timeout(Duration::from_millis(100), target.accept())
+                            .await
+                            .is_err()
+                    );
                 };
                 tokio::join!(handler, peer);
             } else {
@@ -355,15 +386,22 @@ async fn truncated_request_or_status_is_protocol_failure_not_generic_io() {
                     recv.read_exact(&mut request).await.unwrap();
                     assert_eq!(request, [1]);
                     send.finish().unwrap();
-                    assert!(matches!(recv.read_to_end(32).await, Err(iroh::endpoint::ReadToEndError::Read(ReadError::Reset(code))) if code == VarInt::from_u32(3)));
+                    assert!(matches!(recv.read_to_end(32).await,
+                        Err(iroh::endpoint::ReadToEndError::Read(ReadError::Reset(code)))
+                            if code == VarInt::from_u32(3)));
                 };
                 let (result, ()) = tokio::join!(connected.forward(bridge), peer);
                 assert!(matches!(result, Err(ForwardError::Protocol)));
-                assert_eq!(connected.streams.available_permits(), usize::from(STREAM_LIMIT));
+                assert_eq!(
+                    connected.streams.available_permits(),
+                    usize::from(STREAM_LIMIT)
+                );
             }
             tokio::join!(server.close(), client.close());
         }
-    }).await.expect("truncated protocol fields deadline");
+    })
+    .await
+    .expect("truncated protocol fields deadline");
 }
 
 /// The clean peer close classification, unit-checked without any network.
@@ -502,3 +540,5 @@ async fn a_non_application_close_stays_a_path_error() {
     .await
     .expect("local endpoint teardown classification deadline");
 }
+
+mod gate;

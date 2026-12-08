@@ -415,9 +415,21 @@ async fn an_unoffered_alpn_cannot_produce_an_sdk_session() {
         let remote =
             EndpointAddr::from_parts(key(67).to_iroh(), [TransportAddr::Ip(server.local_addr())]);
         let (accepted, connected) =
-            tokio::join!(server.accept(), raw.connect(remote, b"not-shaar"));
+            tokio::join!(server.accept(), raw.connect(remote, b"shaar/tcp/1"));
         assert!(accepted.is_err());
-        assert!(connected.is_err());
+        // The server only offers `shaar/tcp/2`; the handshake fails with the
+        // NO_APPLICATION_PROTOCOL alert, reported as a QUIC transport error
+        // while the connection is still connecting.
+        assert!(matches!(
+            &connected,
+            Err(iroh::endpoint::ConnectError::Connecting {
+                source: iroh::endpoint::ConnectingError::ConnectionError {
+                    source: iroh::endpoint::ConnectionError::TransportError(_),
+                    ..
+                },
+                ..
+            })
+        ));
         assert_eq!(server.slots.available_permits(), 1);
         tokio::join!(server.close(), raw.close());
     })
