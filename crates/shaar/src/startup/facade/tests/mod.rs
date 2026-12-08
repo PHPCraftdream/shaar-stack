@@ -83,10 +83,8 @@ mod stopped_connect {
                 allowed_public_keys: Vec::new(),
                 group_password: None,
             };
-            match timeout(WAIT, YggTransport::start(config))
-                .await
-                .expect("the loopback Ygg listener starts in time")
-            {
+            // Never cancelled: dropping a start in flight can leave the core running.
+            match YggTransport::start(config).await {
                 Ok(transit) => return (transit, port),
                 // Only a bind collision on the just-reserved port is retried.
                 Err(YggError::Start { .. }) => {}
@@ -136,9 +134,7 @@ mod stopped_connect {
         let SocketAddr::V4(bootstrap_address) = bootstrap.local_addr().unwrap() else {
             unreachable!("the bootstrap fixture is IPv4 loopback");
         };
-        let (transit, transit_port) = timeout(WAIT, transit_listener())
-            .await
-            .expect("the transit listener starts in time");
+        let (transit, transit_port) = transit_listener().await;
         let server = timeout(WAIT, server(bootstrap_address, transit_port).start())
             .await
             .expect("the composed Server starts in time")
@@ -182,6 +178,13 @@ mod stopped_connect {
         assert!(
             matches!(&stopped, Err(SdkError::Closed)),
             "a stop-signalled Client must report Closed: {stopped:?}"
+        );
+        let stopped_with_path = timeout(WAIT, client.connect_with_path())
+            .await
+            .expect("the stop-signalled connect_with_path resolves in time");
+        assert!(
+            matches!(stopped_with_path, Err(SdkError::Closed)),
+            "a stop-signalled Client must refuse connect_with_path too"
         );
         timeout(WAIT, client.wait())
             .await

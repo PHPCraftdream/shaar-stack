@@ -146,5 +146,8 @@ fn client_config_text_rejects_malformed_pins_and_keeps_valid_ones() {
     let key = hex(&Identity::from_seed([6; 32]).public_key_bytes());
     let text =
         client_config_text(&paths, Some(key.as_str()), Some("127.0.0.1:9")).expect("valid pins");
-    assert!(text.contains("server:: ") && text.contains("server_address:: 127.0.0.1:9\n"));
+    assert!(
+        text.contains(&format!("server:: {key}\n"))
+            && text.contains("server_address:: 127.0.0.1:9\n")
+    );
 }

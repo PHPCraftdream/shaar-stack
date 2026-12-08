@@ -210,7 +210,10 @@ async fn an_unreadable_address_key_is_fatal_redacted_and_binds_nothing() {
 #[tokio::test]
 async fn an_encrypted_config_without_any_key_is_fatal_and_binds_nothing() {
     const KEY_SEED: u8 = 0xEA;
-    let signaling_port = reserve_tcp_port();
+    // The signaling port stays occupied for the whole start: a guard that ran after the
+    // signaling bind would fail with a bind error instead of `AddressKey`.
+    let occupied = TcpListener::bind(("127.0.0.1", 0)).expect("the signaling port is taken");
+    let signaling_port = occupied.local_addr().expect("occupied address").port();
     let text = server_config_text(
         SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, reserve_udp_port()),
         &[SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 9)],
@@ -232,7 +235,5 @@ async fn an_encrypted_config_without_any_key_is_fatal_and_binds_nothing() {
         .expect_err("an encrypted config without a key must be fatal");
     assert_eq!(fatal, StartupError::AddressKey);
     join_fatal_shutdown(&mut start, fatal.clone()).await;
-    let rebound = TcpListener::bind(("127.0.0.1", signaling_port))
-        .expect("nothing bound the signaling port before the key check failed");
-    drop(rebound);
+    drop(occupied);
 }

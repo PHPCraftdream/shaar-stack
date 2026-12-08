@@ -55,9 +55,11 @@ impl<R> Running<R> {
     /// or it has ended on its own. The stop sender leaves `stop` on the first
     /// `request_stop`; the role thread sends its outcome when the role ends,
     /// so a non-empty `done` (or an outcome already received by `wait`) means
-    /// the role is over. A running role has sent nothing and keeps `stop`.
+    /// the role is over. A role thread that unwinds sends nothing, but its
+    /// stop receiver is dropped, which the retained sender sees. A running
+    /// role has sent nothing and keeps an open `stop`.
     pub(super) fn stopping(&self) -> bool {
-        self.stop.is_none()
+        self.stop.as_ref().is_none_or(oneshot::Sender::is_closed)
             || self.outcome.is_some()
             || self.done.as_ref().is_none_or(|done| !done.is_empty())
     }
@@ -344,6 +346,33 @@ mod tests {
             "the wait returned only after the role thread ended"
         );
         assert!(matches!(running.wait().await, Err(SdkError::Closed)));
+    }
+
+    /// A role thread that unwinds after it is up ends without an outcome: the
+    /// handle must refuse connections from then on, with no stop requested and
+    /// no `wait` called.
+    #[tokio::test]
+    async fn a_role_that_unwinds_after_ready_counts_as_ended() {
+        let mut running = spawn(
+            "unwind-test",
+            None,
+            move |_stop: Stop, mut ready: Ready<()>| async move {
+                ready.announce(Ok(()));
+                if ready.announced() {
+                    panic!("the role unwinds");
+                }
+                Ok(())
+            },
+        )
+        .await
+        .expect("the role starts");
+        assert!(!running.stopping(), "a running role is not stopping");
+        let joined = running.joining.as_mut().expect("the join is pending");
+        tokio::time::timeout(WAIT, joined)
+            .await
+            .expect("the role thread ends")
+            .expect("the join is reported");
+        assert!(running.stopping(), "an unwound role counts as ended");
     }
 
     /// Cancelling `wait` while the role still runs loses nothing either.

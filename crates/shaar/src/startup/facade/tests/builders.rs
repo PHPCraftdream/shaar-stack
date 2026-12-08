@@ -15,11 +15,11 @@ use crate::config::{ConfigError, Fallback, PublishAddress, ValidationKind};
 use crate::identity::{AddressKey, Identity};
 use crate::network::ServiceStream;
 use crate::path::PathKind;
-use crate::startup::OpenReply;
 use crate::startup::facade::{
     AllowList, Client, Network, NetworkSpec, PeerKey, SdkError, Server, Service, StreamPath,
     tracked_open,
 };
+use crate::startup::{OpenReply, StartupError};
 
 fn key(seed: u8) -> PeerKey {
     PeerKey::of(&identity(seed))
@@ -388,6 +388,22 @@ fn encrypted_publication_accepts_an_in_memory_key_without_a_file() {
     assert_eq!(server.config().publish_address(), PublishAddress::Encrypted);
     assert!(server.config().address_key_file().is_none());
     assert!(server.address_key().is_some());
+}
+
+#[tokio::test]
+async fn a_server_rebuilt_from_a_cloned_encrypted_config_fails_closed_before_it_binds() {
+    let built = Server::builder(identity(1))
+        .forward_to(target())
+        .publish_address(PublishAddress::Encrypted)
+        .address_key(AddressKey::from_bytes([0x41; 32]))
+        .build()
+        .unwrap();
+    let rebuilt = Server::from_config(built.config().clone(), identity(1), AllowList::default());
+    let error = rebuilt.run(std::future::ready(())).await.unwrap_err();
+    assert!(
+        matches!(&error, SdkError::Startup(StartupError::AddressKey)),
+        "{error}"
+    );
 }
 
 #[test]

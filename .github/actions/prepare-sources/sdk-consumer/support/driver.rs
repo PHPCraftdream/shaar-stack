@@ -170,7 +170,8 @@ async fn run() -> Result<(), String> {
     let path = combined?;
     // The path is relayed to CI output only after the WHOLE scenario and
     // teardown have succeeded, and only once, immediately before the receipt.
-    println!("SDK_CONSUMER_COMPOSED_PATH={path}");
+    // `path` is the validated child line, already carrying its prefix: print it verbatim.
+    println!("{path}");
     println!("{DRIVER_OK}");
     Ok(())
 }
@@ -585,6 +586,9 @@ async fn keys_line(reader: &mut BufReader<ChildStdout>) -> Result<String, String
     loop {
         match bounded_line(reader).await? {
             Some(line) if line.starts_with(KEYS_PREFIX) => return Ok(line),
+            Some(line) if line.trim_start().starts_with(PATH_LINE_PREFIX) => {
+                return Err("child emitted a path line before the KEYS line".to_owned());
+            }
             Some(_) => continue,
             None => return Err("child closed stdout before the KEYS line".to_owned()),
         }
