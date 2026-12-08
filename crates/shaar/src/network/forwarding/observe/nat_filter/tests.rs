@@ -86,17 +86,17 @@ fn spawn_listener(
     (lines, task)
 }
 
-/// Like `spawn_listener`, but also returns the time at which the listener emitted its endpoint
-/// line. The product arms its timers right after that emission, so this stamps the true origin of
-/// e.g. the sweep delay instead of the later dequeue time on the channel.
-fn spawn_listener_timed(
-    host: SocketAddrV4,
-    options: Listen,
-) -> (
+/// The line channel of a listener, its task and the instant its endpoint line was emitted.
+type TimedListener = (
     UnboundedReceiver<String>,
     JoinHandle<Result<(), String>>,
     std::sync::Arc<std::sync::OnceLock<Instant>>,
-) {
+);
+
+/// Like `spawn_listener`, but also returns the time at which the listener emitted its endpoint
+/// line. The product arms its timers right after that emission, so this stamps the true origin of
+/// e.g. the sweep delay instead of the later dequeue time on the channel.
+fn spawn_listener_timed(host: SocketAddrV4, options: Listen) -> TimedListener {
     let (sender, lines) = unbounded_channel();
     let stamp = std::sync::Arc::new(std::sync::OnceLock::new());
     let announced = std::sync::Arc::clone(&stamp);
