@@ -665,7 +665,7 @@ async fn error_walk_never_parks() {
             description: "fixture error".to_owned(),
         }),
     };
-    answer(&bootstrap, &mut actor, error_reply).await;
+    answer(&bootstrap, &mut actor, error_reply).await; actor.owned_note_error(request.transaction_id); // as the production wrapper does
     actor.tick_owned();
     assert!(!actor.owned_reseed_parked(&target(8)), "an errored walk never parks");
     let completion = wait_completion(charged).await;
