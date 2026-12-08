@@ -58,8 +58,7 @@ impl tokio::io::AsyncWrite for PendingWriter {
 async fn limited_write_refunds_unwritten_partial_bytes() {
     let limiter = super::rate::Limiter::new(NonZeroU64::new(10).unwrap());
     let mut writer = super::LimitedWrite::new(PartialWriter, limiter.clone());
-    let waker = std::task::Waker::from(std::sync::Arc::new(NoopWake));
-    let mut cx = std::task::Context::from_waker(&waker);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     let result = std::pin::Pin::new(&mut writer).poll_write(&mut cx, b"123456");
     assert!(matches!(result, std::task::Poll::Ready(Ok(2))));
     assert_eq!(limiter.lock().tokens(), 8);
@@ -69,8 +68,7 @@ async fn limited_write_refunds_unwritten_partial_bytes() {
 async fn limited_write_refunds_pending_reservation_before_drop() {
     let limiter = super::rate::Limiter::new(NonZeroU64::new(10).unwrap());
     let mut writer = super::LimitedWrite::new(PendingWriter, limiter.clone());
-    let waker = std::task::Waker::from(std::sync::Arc::new(NoopWake));
-    let mut cx = std::task::Context::from_waker(&waker);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     let result = std::pin::Pin::new(&mut writer).poll_write(&mut cx, b"123456");
     assert!(result.is_pending());
     drop(writer);
