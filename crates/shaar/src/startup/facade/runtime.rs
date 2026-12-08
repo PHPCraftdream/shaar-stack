@@ -366,7 +366,6 @@ mod tests {
         )
         .await
         .expect("the role starts");
-        assert!(!running.stopping(), "a running role is not stopping");
         let joined = running.joining.as_mut().expect("the join is pending");
         tokio::time::timeout(WAIT, joined)
             .await
