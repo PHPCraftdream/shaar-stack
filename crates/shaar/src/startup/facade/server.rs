@@ -19,7 +19,7 @@ use crate::network::observe::{LogSink, SinkHandle};
 use crate::network::{
     Endpoint, ForwardError, Limits, NetworkError, ServeReport, ServiceStream, Session,
 };
-use crate::startup::{RoleOptions, ServerRole, StreamHandler};
+use crate::startup::{RoleOptions, ServerRole, StartupError, StreamHandler};
 
 /// Most sessions a Server serves at once (the same bound as the binary).
 const MAX_SESSIONS: usize = 32;
@@ -398,6 +398,14 @@ impl Server {
             address_key,
             log_sink: _,
         } = self;
+        // Encrypted publication needs a key from the builder or from the configuration's key
+        // file; a rebuilt in-memory configuration carries neither. Refuse it before any shape binds.
+        if config.publish_address() == PublishAddress::Encrypted
+            && address_key.is_none()
+            && config.address_key_file().is_none()
+        {
+            return Err(SdkError::Startup(StartupError::AddressKey));
+        }
         // A fixed-target replacement must reach the configuration: the
         // composed role serves `config.target()`, not the facade's service
         // value. This validates through the config rules before any

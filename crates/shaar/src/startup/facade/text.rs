@@ -22,7 +22,9 @@ pub enum Network {
 }
 
 /// Bootstrap hosts, Yggdrasil peers and an optional relay for [`Network::Custom`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// `Debug` is redacted: only counts and relay presence; peer URIs can carry
+/// secrets (the same rule as the validated network settings).
+#[derive(Clone, PartialEq, Eq)]
 pub struct NetworkSpec {
     /// One to four `ip:port` or `host:port` Mainline bootstrap entries.
     pub bootstrap: Vec<String>,
@@ -30,6 +32,18 @@ pub struct NetworkSpec {
     pub ygg_peers: Vec<String>,
     /// A pinned libp2p relay: its PeerId text and numeric address; optional.
     pub relay: Option<(String, SocketAddr)>,
+}
+
+impl std::fmt::Debug for NetworkSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Bootstrap entries and Yggdrasil peer URIs can carry credentials;
+        // render counts and relay presence only.
+        f.debug_struct("NetworkSpec")
+            .field("bootstrap_count", &self.bootstrap.len())
+            .field("ygg_peer_count", &self.ygg_peers.len())
+            .field("relay_present", &self.relay.is_some())
+            .finish()
+    }
 }
 
 /// Builds one configuration text; values are written as literal strings.

@@ -4,10 +4,11 @@
 //! Protocol with the parent fixture: one flushed `KEYS <server> <client>` line,
 //! then wait for `GO` (retaining the command-pipe reader), start the Client
 //! only afterwards, race the post-GO exchange and handler settle against
-//! parent pipe EOF, emit one flushed `SDK_CONSUMER_COMPOSED_EXCHANGE_OK`
-//! marker once the exact handler exchange, handler outcome and client traces
-//! are verified (BEFORE the role stops), and finally one success marker after
-//! both joined role outcomes.
+//! parent pipe EOF, emit one flushed `SDK_CONSUMER_COMPOSED_PATH=native`
+//! line and then one flushed `SDK_CONSUMER_COMPOSED_EXCHANGE_OK` marker once
+//! the exact handler exchange, handler outcome, client traces and
+//! tracked-open path are verified (BEFORE the role stops), and finally one
+//! success marker after both joined role outcomes.
 
 use std::io::Write as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -17,7 +18,7 @@ use std::time::Duration;
 use shaar::config::{Fallback, PublishAddress};
 use shaar::identity::Identity;
 use shaar::network::ServiceStream;
-use shaar::{AllowList, Client, Network, NetworkSpec, PeerKey, RunningServer, Server};
+use shaar::{AllowList, Client, Network, NetworkSpec, PeerKey, RunningServer, Server, StreamPath};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::timeout;
@@ -207,16 +208,22 @@ async fn run_client(
     // The result is retained and checked before stop (gating EXCHANGE_OK);
     // final failures are still aggregated after the joined stop.
     // The exchange is raced against the parent pipe EOF: if the parent closes
-    // the pipe mid-exchange, the pending `connect` future is dropped. This is
-    // SAFE here: `RunningClient::connect(&self) -> Result<ServiceStream,
-    // SdkError>` is documented `cancel-safe: NO` — dropping it only resets the
-    // one stream being set up, it holds no exclusive handle, and this child
+    // the pipe mid-exchange, the pending `connect_with_path` future is
+    // dropped. This is SAFE here: `RunningClient::connect_with_path(&self) ->
+    // Result<OpenedStream, SdkError>` is documented `cancel-safe: NO` —
+    // dropping it only abandons the caller's result (the Server may still
+    // observe the open), it holds no exclusive handle, and this child
     // never retries the exchange afterwards; it stops both roles via the
     // cancellation-safe `request_stop`/`wait` pair and joins them instead.
+    // The returned `StreamPath` is captured and asserted: with `Fallback::Signal`
+    // (see `build_client`) the payload path can only be native.
     let mut parent_eof = false;
+    let mut path: Option<StreamPath> = None;
     let exchange = {
         let mut exchange_fut = std::pin::pin!(async {
-            let mut stream = client.connect().await?;
+            let mut opened = client.connect_with_path().await?;
+            path = Some(opened.path());
+            let stream = opened.stream_mut();
             stream.write_all(REQUEST).await?;
             stream.shutdown().await?;
             let mut reply = vec![0; REPLY.len()];
@@ -305,6 +312,17 @@ async fn run_client(
     if let Err(error) = verify_traces(client_lines) {
         pre_stop.push(format!("client traces: {error}"));
     }
+    // Exact, code-backed path assertion: this fixture's Client pins
+    // `Fallback::Signal`, which starts no Yggdrasil payload path, so the only
+    // successful tracked open can report `StreamPath::Native`.
+    match path {
+        Some(StreamPath::Native) => {}
+        Some(other) => pre_stop.push(format!(
+            "tracked open path is {}, expected native",
+            other.as_str()
+        )),
+        None => pre_stop.push("the tracked open completed without a path".to_owned()),
+    }
     if parent_eof {
         // The parent is gone: stop ALL started roles BEFORE awaiting either,
         // then join both and report. The EOF watcher has already resolved.
@@ -332,6 +350,12 @@ async fn run_client(
     // no duplicate stop/wait can be triggered by EOF.
     pipe_closed.abort();
     if pre_stop.is_empty() {
+        println!(
+            "SDK_CONSUMER_COMPOSED_PATH={}",
+            // pre_stop is empty only when the path was verified native.
+            path.expect("verified path").as_str()
+        );
+        std::io::stdout().flush()?;
         println!("{EXCHANGE_OK}");
         std::io::stdout().flush()?;
     }

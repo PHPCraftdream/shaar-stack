@@ -49,6 +49,8 @@ struct Seen {
     method: String,
     path: String,
     body: Vec<u8>,
+    /// When the whole request had been read.
+    at: std::time::Instant,
 }
 
 /// A plain-HTTP loopback stand-in of a pkarr relay.
@@ -145,6 +147,7 @@ async fn serve(
         method,
         path,
         body: buffer[head_end..head_end + length].to_vec(),
+        at: std::time::Instant::now(),
     });
     let response = match reply {
         Reply::Status(code) => {
@@ -405,17 +408,19 @@ async fn a_burst_of_replacements_costs_one_request_per_gap_and_the_latest_wins()
     let mirror = RelayMirror::start(key_only(0x6d), spec(&relays, GAPPED)).expect("relay");
     mirror.offer(&[1; 40], true);
     wait_until(|| relay.count() == 1).await;
-    let first = std::time::Instant::now();
     for packet in [[2_u8; 40], [3; 40], [4; 40]] {
         mirror.offer(&packet, true);
     }
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(relay.count(), 1, "the burst waits out the gap");
     wait_until(|| relay.count() == 2).await;
+    let gap = {
+        let seen = relay.seen.lock().expect("seen lock");
+        seen[1].at.saturating_duration_since(seen[0].at)
+    };
+    // Receipt instants differ from send instants by each request's own latency, so three
+    // quarters of the gap still fails any early send and leaves room for that difference.
     assert!(
-        first.elapsed() >= Duration::from_millis(450),
-        "the second request came {:?} after the first, inside the gap",
-        first.elapsed()
+        gap >= GAPPED.gap * 3 / 4,
+        "the second request came {gap:?} after the first, inside the gap"
     );
     tokio::time::sleep(Duration::from_millis(900)).await;
     assert_eq!(

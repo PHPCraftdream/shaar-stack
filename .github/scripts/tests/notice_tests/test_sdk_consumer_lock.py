@@ -132,6 +132,25 @@ class ConsumerManifestRenderingTests(unittest.TestCase):
             shaar_path = document["dependencies"]["shaar"]["path"]
             self.assertTrue(shaar_path.endswith("crates/shaar"))
 
+    def test_an_existing_destination_is_refused_and_left_unchanged(self):
+        with tempfile.TemporaryDirectory() as directory:
+            product = Path(directory, "product")
+            (product / "target" / "prepared" / "dep-a").mkdir(parents=True)
+            (product / "target" / "prepared" / "dep b").mkdir(parents=True)
+            manifest = self._write_product_manifest(product)
+            out = Path(directory, "app", "Cargo.toml")
+            out.parent.mkdir()
+            out.write_bytes(b'[package]\nname = "host-app"\n')
+            before = out.read_bytes()
+            with self.assertRaisesRegex(RENDER.ConsumerManifestError, "already exists.*unchanged"):
+                RENDER.render_manifest(manifest, out)
+            self.assertEqual(out.read_bytes(), before)
+            with mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                status = RENDER.main([str(manifest), str(out)])
+            self.assertEqual(status, 1)
+            self.assertIn("already exists", stderr.getvalue())
+            self.assertEqual(out.read_bytes(), before)
+
     def test_missing_prepared_target_fails_with_named_path(self):
         with tempfile.TemporaryDirectory() as directory:
             product = Path(directory, "product")

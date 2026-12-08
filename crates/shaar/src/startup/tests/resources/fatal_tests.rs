@@ -203,3 +203,37 @@ async fn an_unreadable_address_key_is_fatal_redacted_and_binds_nothing() {
         .expect("nothing bound the signaling port before the key failed");
     drop(rebound);
 }
+
+/// A configuration that asks for an encrypted address while no key source resolves (the shape of
+/// a `Server` rebuilt from a cloned in-memory config) fails closed before anything binds, instead
+/// of publishing plain addresses.
+#[tokio::test]
+async fn an_encrypted_config_without_any_key_is_fatal_and_binds_nothing() {
+    const KEY_SEED: u8 = 0xEA;
+    // The signaling port stays occupied for the whole start: a guard that ran after the
+    // signaling bind would fail with a bind error instead of `AddressKey`.
+    let occupied = TcpListener::bind(("127.0.0.1", 0)).expect("the signaling port is taken");
+    let signaling_port = occupied.local_addr().expect("occupied address").port();
+    let text = server_config_text(
+        SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, reserve_udp_port()),
+        &[SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 9)],
+        format!("127.0.0.1:{signaling_port}")
+            .parse()
+            .expect("signaling bind"),
+        &["tcp://127.0.0.1:9".to_string()],
+        None,
+    );
+    let mut config = parse_server_config(&text);
+    config.set_in_memory_address_publish();
+    assert!(config.address_key_file().is_none());
+    let identity = identity(KEY_SEED);
+    let mut start: SharedResourcesStart = start_composition(&identity, &config, &[]);
+
+    let fatal = tokio::time::timeout(BUDGET, start.wait())
+        .await
+        .expect("fatal wait finishes within the budget")
+        .expect_err("an encrypted config without a key must be fatal");
+    assert_eq!(fatal, StartupError::AddressKey);
+    join_fatal_shutdown(&mut start, fatal.clone()).await;
+    drop(occupied);
+}

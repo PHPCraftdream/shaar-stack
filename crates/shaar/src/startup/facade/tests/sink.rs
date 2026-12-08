@@ -7,6 +7,7 @@ use crate::network::observe::{self, LogSink, SinkHandle};
 use crate::startup::facade::runtime;
 use crate::startup::facade::{AllowList, Client, Network, PeerKey, Server};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UdpSocket;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
@@ -344,15 +345,15 @@ async fn t5_direct_loopback_exchange_keeps_server_and_client_sinks_separate() {
 
 #[tokio::test]
 async fn t6_run_with_sink_uses_role_thread_and_resolves_on_shutdown() {
-    let reservation = timeout(
-        WAIT,
-        tokio::net::TcpListener::bind(super::direct::loopback()),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    let address = reservation.local_addr().unwrap();
-    drop(reservation);
+    // Probe the port with UDP, the protocol the direct QUIC endpoint actually binds;
+    // a TCP reservation proves nothing about UDP occupancy or exclusions. The socket is
+    // dropped before the server binds, so the port is free when the server takes it.
+    let probe = timeout(WAIT, UdpSocket::bind(super::direct::loopback()))
+        .await
+        .unwrap()
+        .unwrap();
+    let address = probe.local_addr().unwrap();
+    drop(probe);
     let server_lines = Arc::new(Mutex::new(Vec::new()));
     let server = super::direct::server_builder()
         .bind(address)
@@ -399,9 +400,21 @@ async fn t6_run_with_sink_uses_role_thread_and_resolves_on_shutdown() {
         client.shutdown().await.unwrap();
         let _ = stop_tx.send(());
     };
-    let (run_result, ()) = timeout(WAIT, async { tokio::join!(run, client_flow) })
-        .await
-        .expect("combined Server::run and client flow complete");
+    let (run_result, ()) = timeout(WAIT, async {
+        tokio::pin!(run);
+        // Both are polled together. The server ends on its own only when it fails (a bind
+        // error) or stops early, and that is reported at once instead of being masked by the
+        // client's startup retries; a normal end needs the stop signal the client sends last.
+        tokio::select! {
+            biased;
+            () = client_flow => (run.await, ()),
+            result = &mut run => {
+                panic!("the server ended before the client asked it to stop: {result:?}")
+            }
+        }
+    })
+    .await
+    .expect("combined Server::run and client flow complete");
     run_result.unwrap();
     assert!(
         snapshot(&server_lines)

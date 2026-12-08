@@ -504,6 +504,10 @@ impl RunningClient {
     /// cancel-safe: NO — cancellation abandons the caller's result; the Server
     /// may still observe the open.
     pub async fn connect_with_path(&self) -> Result<OpenedStream, SdkError> {
+        // The same guard as `connect`: no new open once the role was asked to stop or has ended.
+        if self.running.stopping() {
+            return Err(SdkError::Closed);
+        }
         let up = &self.running.ready;
         if let Some(opener) = &up.composed_opener {
             let (stream, path) = tracked_open(opener).await?;
@@ -525,6 +529,11 @@ impl RunningClient {
     /// cancel-safe: NO — cancellation resets the stream being set up.
     pub async fn connect(&self) -> Result<ServiceStream, SdkError> {
         let up = &self.running.ready;
+        // A stopped or ended role has closed its listener: do not dial the
+        // stale loopback address, which another process may have rebound.
+        if self.running.stopping() {
+            return Err(SdkError::Closed);
+        }
         if let Some(opener) = &up.opener {
             let (reply, answer) = oneshot::channel();
             opener

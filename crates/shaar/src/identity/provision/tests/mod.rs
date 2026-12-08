@@ -5,6 +5,8 @@ use crate::identity::Identity;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+mod pins;
+
 struct FixtureDir(PathBuf);
 
 impl FixtureDir {
@@ -112,6 +114,7 @@ fn digit_only_server_key_stays_a_ktav_string() {
         key: dir.0.join("shaar.key"),
         allowlist: None,
     };
+    // 64 ones are a valid public key (a point of the curve), so the generator accepts them.
     let digits: String = "1".repeat(64);
     let text = client_config_text(&paths, Some(digits.as_str()), None).expect("valid client paths");
     let probe: Probe = ktav::from_str(&text).expect("ktav parse");

@@ -114,6 +114,25 @@ async fn expect_watch_change(watch: &mut tokio::sync::watch::Receiver<Option<IpA
         .expect("watch alive");
 }
 
+/// Bounded wait (real clock, 5 s cap) until the punch hint watch holds `expected`.
+/// The resolver publishes the hint only after its lookup, `info()` read and tally,
+/// so the test must await that value instead of assuming a settle delay covers it.
+async fn expect_hint_value(
+    watch: &mut tokio::sync::watch::Receiver<Option<IpAddr>>,
+    expected: Option<IpAddr>,
+) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if *watch.borrow_and_update() == expected {
+                return;
+            }
+            watch.changed().await.expect("hint watch alive");
+        }
+    })
+    .await
+    .expect("bounded punch hint publication");
+}
+
 /// Bounded negative observation: the value must stay `None` while the
 /// system settles (no fabricated exposure).
 async fn assert_stays_none(owner: &RuntimeOwner) {
@@ -214,9 +233,14 @@ async fn fixture_majority_exposes_after_two_agreeing_windows() {
     }
     let (mut owner, mut watch) = start_owner(0x52, &peers).await;
     assert_eq!(owner.public_address(), None);
+    // Subscribe before window 1 so the hint publication cannot be missed.
+    let mut hint_watch = owner.punch_hint_watch();
 
     // Window 1: single observation, no majority yet; the punch-only hint already holds it.
     drive_window_settled(&counters, 1).await;
+    let ip_a: IpAddr = "203.0.113.5".parse().expect("ip A");
+    expect_hint_value(&mut hint_watch, Some(ip_a)).await;
+    // The window-1 tally is done once the hint is out: the majority must not be exposed yet.
     assert_eq!(owner.public_address(), None);
     assert_eq!(
         owner.punch_hint(),
