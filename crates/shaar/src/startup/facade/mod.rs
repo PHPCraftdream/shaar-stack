@@ -109,21 +109,18 @@ static PROGRAM_BUDGET: OnceLock<Mutex<Option<ProgramBudget>>> = OnceLock::new();
 static UNBUDGETED_SERVER: AtomicBool = AtomicBool::new(false);
 
 impl ProgramBudget {
-    fn installed() -> Option<Self> {
-        PROGRAM_BUDGET.get().and_then(|state| {
-            state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone()
-        })
-    }
-
-    /// The installed budget a new Server joins; remembers that a Server was built without one.
+    /// The installed budget a new Server joins. A Server built while none is installed is
+    /// remembered under the same lock `install` takes, so the two outcomes cannot interleave.
     fn for_new_server() -> Option<Self> {
-        let installed = Self::installed();
+        let state = PROGRAM_BUDGET.get_or_init(|| Mutex::new(None));
+        let guard = state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let installed = guard.clone();
         if installed.is_none() {
             UNBUDGETED_SERVER.store(true, Ordering::Relaxed);
         }
+        drop(guard);
         installed
     }
 
