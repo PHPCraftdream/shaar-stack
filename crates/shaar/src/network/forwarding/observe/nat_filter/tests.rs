@@ -1,6 +1,8 @@
 //! Tests of the NAT measurements: the datagram format, the listener (probes, knocks, sweep), the
 //! prober and the catcher against fake bootstrap hosts and fake peers on the loopback.
 
+mod sweep;
+
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::time::Duration;
 
@@ -84,6 +86,32 @@ fn spawn_listener(
     (lines, task)
 }
 
+/// Like `spawn_listener`, but also returns the time at which the listener emitted its endpoint
+/// line. The product arms its timers right after that emission, so this stamps the true origin of
+/// e.g. the sweep delay instead of the later dequeue time on the channel.
+fn spawn_listener_timed(
+    host: SocketAddrV4,
+    options: Listen,
+) -> (
+    UnboundedReceiver<String>,
+    JoinHandle<Result<(), String>>,
+    std::sync::Arc<std::sync::OnceLock<Instant>>,
+) {
+    let (sender, lines) = unbounded_channel();
+    let stamp = std::sync::Arc::new(std::sync::OnceLock::new());
+    let announced = std::sync::Arc::clone(&stamp);
+    let task = tokio::spawn(async move {
+        let mut emit = |line: String| {
+            if line.starts_with("nat-filter listen local_port=") {
+                let _ = stamp.set(Instant::now());
+            }
+            let _ = sender.send(line);
+        };
+        listen_on(&[host], &options, &mut emit).await
+    });
+    (lines, task, announced)
+}
+
 /// Waits for a listener to end and fails with the state of the fake host when it ended in an
 /// error, so that a miss of the host names its cause.
 async fn listened(listener: JoinHandle<Result<(), String>>, bootstrap: &JoinHandle<()>) {
@@ -120,6 +148,29 @@ fn field(line: &str, name: &str) -> String {
 fn drain(lines: &mut UnboundedReceiver<String>, into: &mut Vec<String>) {
     while let Ok(line) = lines.try_recv() {
         into.push(line);
+    }
+}
+
+/// Like `next_from`, but also stamps the instant the matching datagram arrived, taken
+/// synchronously when `recv_from` returns, so a test observes the arrival time itself rather than
+/// the later moment its own code runs.
+async fn next_from_at(
+    receiver: &UdpSocket,
+    local: u16,
+    wait: Duration,
+    strays: &mut Vec<String>,
+) -> Option<(Vec<u8>, Instant)> {
+    let end = Instant::now() + wait;
+    let mut buffer = [0_u8; 64];
+    loop {
+        let (length, from) = tokio::time::timeout_at(end, receiver.recv_from(&mut buffer))
+            .await
+            .ok()?
+            .expect("received");
+        if from.port() == local {
+            return Some((buffer[..length].to_vec(), Instant::now()));
+        }
+        strays.push(format!("{from} {:?}", parse(&buffer[..length])));
     }
 }
 
@@ -386,69 +437,6 @@ async fn the_prober_refuses_targets_that_cannot_be_probed_and_pauses_between_pha
     assert!(started.elapsed() >= Duration::from_millis(250));
     assert_eq!(printed.len(), 2);
     drop(sink);
-}
-
-#[tokio::test]
-async fn the_sweep_sends_one_datagram_to_every_port_of_its_range_from_the_listening_socket() {
-    let (host, bootstrap) = bootstrap_host().await;
-    // The receivers are bound first and hold the whole range, so the sweep reaches only them.
-    let receivers = consecutive_receivers(3).await;
-    let sweep = Sweep {
-        ip: Ipv4Addr::LOCALHOST,
-        from: receivers[0].1,
-        to: receivers[2].1,
-        after: Duration::from_millis(300),
-        rate: 1000,
-    };
-    let options = Listen {
-        sweep: Some(sweep),
-        ..listening(1500, None, false)
-    };
-    let (mut lines, listener) = spawn_listener(host, options);
-    let (first, _) = external_target(&mut lines).await;
-    let local: u16 = field(&first, "local_port").parse().expect("a port");
-    let opened = Instant::now();
-
-    // Only datagrams of the listening socket count; those of other senders are named on failure.
-    let mut strays = Vec::new();
-    for (index, (receiver, port)) in receivers.iter().enumerate() {
-        let wait = Duration::from_millis(1200);
-        let Some(sent) = next_from(receiver, local, wait, &mut strays).await else {
-            panic!("the listening socket sent nothing to port {port}; others sent {strays:?}");
-        };
-        if index == 0 {
-            assert!(
-                opened.elapsed() >= Duration::from_millis(250),
-                "the sweep started before its delay: {:?}",
-                opened.elapsed()
-            );
-        }
-        assert_eq!(
-            parse(&sent),
-            Some((b'S', *port)),
-            "the datagram carries its destination port"
-        );
-        let more = next_from(receiver, local, Duration::from_millis(100), &mut strays).await;
-        assert!(
-            more.is_none(),
-            "one datagram per port; others sent {strays:?}"
-        );
-    }
-    listened(listener, &bootstrap).await;
-
-    let mut all = Vec::new();
-    drain(&mut lines, &mut all);
-    let swept = all
-        .iter()
-        .find(|line| line.contains(" swept "))
-        .unwrap_or_else(|| panic!("no swept line: {all:?}"));
-    assert_eq!(field(swept, "sent"), "3", "{swept}");
-    assert_eq!(field(swept, "errors"), "0", "{swept}");
-    assert_eq!(field(swept, "from"), sweep.from.to_string());
-    assert_eq!(field(swept, "to"), sweep.to.to_string());
-    let summary = all.last().expect("summary");
-    assert_eq!(field(summary, "sweep_sent"), "3", "{summary}");
-    bootstrap.abort();
 }
 
 #[tokio::test]
