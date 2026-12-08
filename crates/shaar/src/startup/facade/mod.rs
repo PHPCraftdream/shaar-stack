@@ -24,11 +24,15 @@ mod text;
 mod tests;
 
 use std::fmt;
+use std::net::SocketAddr;
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use crate::network::{Activation, Registration, RegistryBudget, RegistryBudgetError, StreamGate};
+use crate::network::{
+    Activation, ForwardError, Registration, RegistryBudget, RegistryBudgetError, ServeReport,
+    Session, StreamGate,
+};
 
 pub use crate::identity::{KeyError, PeerKey};
 pub use crate::network::observe::LogSink;
@@ -65,8 +69,14 @@ pub enum BudgetError {
     ServerBuiltBeforeInstall,
     /// A server supplied zero weight.
     ZeroWeight,
+    /// A server supplied a `weight` that conflicts with its live registration.
+    ConflictingWeight,
     /// Registered weights exceed the representable sum.
     WeightSumOverflow,
+    /// An explicit `program_streams` value conflicts with the installed totals.
+    ConflictingProgramStreams,
+    /// `program_threads` was configured; the field is not enforced in this version.
+    ProgramThreadsRefused,
     /// The registry rejected registration or activation.
     Registry,
 }
@@ -74,12 +84,21 @@ pub enum BudgetError {
 impl fmt::Display for BudgetError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::ConflictingTotals => "program budget totals conflict with installed totals",
+            Self::ConflictingTotals => {
+                "program_streams conflicts with the installed program budget totals"
+            }
             Self::ServerBuiltBeforeInstall => {
                 "a Server was built before the program budget was installed"
             }
             Self::ZeroWeight => "budget weight must be nonzero",
+            Self::ConflictingWeight => {
+                "budget weight conflicts with the identity's live registration"
+            }
             Self::WeightSumOverflow => "budget weight sum overflows",
+            Self::ConflictingProgramStreams => {
+                "program_streams conflicts with the installed program budget totals"
+            }
+            Self::ProgramThreadsRefused => "program_threads is not enforced in this version",
             Self::Registry => "program budget operation failed",
         })
     }
@@ -91,6 +110,7 @@ impl From<RegistryBudgetError> for BudgetError {
     fn from(error: RegistryBudgetError) -> Self {
         match error {
             RegistryBudgetError::ZeroWeight => Self::ZeroWeight,
+            RegistryBudgetError::ConflictingWeight => Self::ConflictingWeight,
             RegistryBudgetError::WeightSumOverflow => Self::WeightSumOverflow,
             _ => Self::Registry,
         }
@@ -165,9 +185,10 @@ impl ProgramBudget {
     }
 }
 
-/// Registered process budget binding for one Server identity.
+/// Registered process budget binding for one Server identity. Opaque: the
+/// fields are private and the value only moves into a role or a start call.
 #[derive(Clone)]
-pub(crate) struct ServerBudget {
+pub struct ServerBudget {
     budget: RegistryBudget,
     key: PeerKey,
     registration: Registration,
@@ -206,14 +227,93 @@ impl ServerBudget {
         StreamGate::new(self.budget.clone(), &self.key)
     }
 
-    pub(crate) fn activate(&self) -> Result<Activation, BudgetError> {
+    /// Activates the registered identity for serving and returns the opaque
+    /// RAII guard holding the activation. Dropping the guard deactivates the
+    /// account (giving back its activation refcount), exactly like the
+    /// composed role's lifecycle. Activate once for a whole serving
+    /// lifetime; per-session serving goes through [`ServerBudget::serve_target`].
+    pub fn activate(&self) -> Result<ServerActivation, BudgetError> {
+        self.activate_for_role().map(|activation| ServerActivation { _activation: activation })
+    }
+
+    /// Role-internal activation returning the raw network guard, so the
+    /// composed role can hold [`Activation`] directly.
+    pub(crate) fn activate_for_role(&self) -> Result<Activation, BudgetError> {
         self.registration.activate().map_err(BudgetError::from)
+    }
+
+    /// Serves one already-accepted session to the fixed loopback `target`
+    /// under this budget's stream gate: the same admission seam the composed
+    /// role uses. The caller keeps the guard from [`ServerBudget::activate`]
+    /// alive for the whole serving lifetime.
+    pub async fn serve_target(
+        &self,
+        session: &mut Session,
+        target: SocketAddr,
+        stop: impl std::future::Future<Output = ()>,
+    ) -> Result<ServeReport, ForwardError> {
+        session.serve_gated(self.gate(), target, stop).await
     }
 }
 
-use crate::config::ConfigError;
-use crate::identity::IdentityError;
-use crate::network::{ForwardError, NetworkError, ServiceStream};
+/// Opaque RAII activation of one registered identity's budget account,
+/// created by [`ServerBudget::activate`]. Dropping the guard deactivates the
+/// account; the underlying activation details stay private.
+pub struct ServerActivation {
+    _activation: Activation,
+}
+
+impl fmt::Debug for ServerActivation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerActivation").finish_non_exhaustive()
+    }
+}
+
+/// The single attachment point for the process budget of a configuration-
+/// loaded Server. Reconciles the file's explicit `program_streams` with the
+/// installed program budget, refuses `program_threads`, and registers the
+/// identity under the configured `weight`. Used by [`Server::from_config`]
+/// (and therefore every `from_config_file*`) and exposed publicly by
+/// [`crate::startup::attach_server_budget`].
+///
+/// - An explicit `program_streams` installs its total via
+///   [`ProgramBudget::install`]: an equal total shares the installed handle,
+///   a conflicting one fails with [`BudgetError::ConflictingProgramStreams`].
+/// - An omitted `program_streams` inherits the currently installed budget;
+///   with neither an install nor a declaration the Server stays uncapped.
+/// - A configured `program_threads` is refused with
+///   [`BudgetError::ProgramThreadsRefused`] before anything is installed.
+pub(crate) fn attach_config_budget(
+    config: &ServerConfig,
+    identity: &Identity,
+) -> Result<Option<ServerBudget>, SdkError> {
+    if config.program_threads().is_some() {
+        return Err(SdkError::Budget(BudgetError::ProgramThreadsRefused));
+    }
+    let budget = match config.program_streams() {
+        Some(streams) => ProgramBudget::install(ProgramTotals::new(Some(streams)))
+            .map_err(|error| match error {
+                BudgetError::ConflictingTotals => BudgetError::ConflictingProgramStreams,
+                error => error,
+            })
+            .map(Some)
+            .map_err(SdkError::Budget)?,
+        // No declaration: inherit the installed budget, if any.
+        None => ProgramBudget::for_new_server(),
+    };
+    match budget {
+        Some(budget) => {
+            let weight = config.weight().get();
+            ServerBudget::register(&budget, &PeerKey::of(identity), weight)
+                .map_err(SdkError::Budget)
+        }
+        None => Ok(None),
+    }
+}
+
+use crate::config::{ConfigError, ServerConfig};
+use crate::identity::{Identity, IdentityError};
+use crate::network::{NetworkError, ServiceStream};
 use crate::path::PathKind;
 use crate::startup::StartupError;
 

@@ -102,7 +102,12 @@ impl ServerRole {
 
     /// Serves under the program stream budget: the account is activated at admission and
     /// released with the role.
-    pub(crate) fn with_stream_budget(mut self, budget: ServerBudget) -> Self {
+    ///
+    /// `budget` is the opaque registration for this Server's identity, as
+    /// returned by the facade's attachment path
+    /// ([`crate::startup::attach_server_budget`] or the SDK builder); passing
+    /// a registration made for another identity is refused at activation.
+    pub fn with_stream_budget(mut self, budget: ServerBudget) -> Self {
         self.budget = Some(budget);
         self
     }
@@ -225,7 +230,7 @@ impl ServerRole {
                             match parts
                                 .budget
                                 .as_ref()
-                                .map(ServerBudget::activate)
+                                .map(ServerBudget::activate_for_role)
                                 .transpose()
                             {
                                 Ok(activation) => {

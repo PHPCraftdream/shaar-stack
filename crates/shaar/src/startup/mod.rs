@@ -23,11 +23,40 @@ pub(crate) use resources::SharedResourcesStart;
 pub(crate) use resources::YggPhase;
 pub(crate) use role::OpenReply;
 pub use role::{ClientRole, RoleOptions, ServerRole, StreamHandler};
+pub use facade::ServerBudget;
 #[cfg(test)]
 pub(crate) use ygg_start::{RetainedYggStart, SameIdentityYgg, start_ygg_same_identity};
 
 #[cfg(test)]
 mod tests;
+
+use crate::config::ServerConfig;
+use crate::identity::Identity;
+use crate::startup::facade::{SdkError, attach_config_budget};
+
+/// Attaches the process budget of one Server from a validated configuration
+/// and its loaded identity. This is the public hook for the composed
+/// `shaar-server` binary: it runs exactly the same attachment as
+/// `Server::from_config_file` / `Server::from_config`.
+///
+/// The file's explicit `program_streams` is reconciled with the installed
+/// program budget via `ProgramBudget::install`: an equal total shares the
+/// installed handle, a conflicting one fails naming the field. An omitted
+/// value inherits the currently installed budget; with neither install nor
+/// declaration the Server stays uncapped. A configured `program_threads` is
+/// refused (not enforced in this version). The identity is registered under
+/// the configured `weight`; a duplicate registration with a conflicting
+/// weight fails naming the field. The registration is performed once: the
+/// caller must not attach the same identity again.
+///
+/// Returns the opaque budget registration for the role; it is `None` when
+/// the Server is uncapped. Pass it to [`ServerRole::with_stream_budget`].
+pub fn attach_server_budget(
+    config: &ServerConfig,
+    identity: &Identity,
+) -> Result<Option<ServerBudget>, SdkError> {
+    attach_config_budget(config, identity)
+}
 
 // Redacted composed-startup errors. Names roles, fields and stages only;
 // never key material and never upstream I/O text (it can echo peer URIs).

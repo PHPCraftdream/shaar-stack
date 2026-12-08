@@ -122,7 +122,7 @@ async fn exchange(client: &RunningClient, request: &[u8]) -> Vec<u8> {
 // Seed discipline: every byte here is globally unique across the whole unit
 // test binary (process-wide Ygg key claims are excluded by seed). Unique
 // cohorts in this file: 0xF8/0xFB-0xFE, 0x9A-0x9E, 0xEE, 0xEF, 0xF0, 0xB7, 0xB8,
-// 0xB9-0xBB.
+// 0xB9-0xBB, (weighted.rs, child-process budget case) 0x61-0x65.
 const COMPOSED_SERVER_A: u8 = 0xF8;
 const COMPOSED_CLIENT_A: u8 = 0xFB;
 const COMPOSED_SERVER_B: u8 = 0xFC;
@@ -343,3 +343,4 @@ fn assert_target_validation(error: SdkError, kind: ValidationKind) {
 mod instances;
 mod replacement;
 mod tracked_open;
+mod weighted;
