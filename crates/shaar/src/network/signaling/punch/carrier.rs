@@ -134,6 +134,7 @@ pub(crate) fn route(
 /// controlled flood instead of sampling a full queue, which cannot prove that every send was
 /// processed. Production `route` passes no hook.
 #[cfg(test)]
+#[allow(clippy::type_complexity)]
 pub(crate) fn route_with_ack(
     port: PunchPort,
     peers: &[([u8; 32], PeerId)],
