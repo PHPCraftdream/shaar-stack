@@ -21,7 +21,10 @@ use tokio::{
     net::TcpStream,
 };
 
-use super::{ForwardError, ForwardStats, ServeReport, protocol, pump::Stream};
+use super::{
+    ForwardError, ForwardStats, ServeReport, protocol,
+    pump::{Stream, Throttle, WaitDirection},
+};
 use crate::identity::PeerKey;
 use crate::network::Session;
 
@@ -33,6 +36,9 @@ use crate::network::Session;
 /// down resets it: unsent bytes are discarded and the peer sees a reset.
 pub struct ServiceStream {
     inner: Inner,
+    /// Present only for a slowed QUIC stream; both directions draw on one bucket.
+    read_throttle: Option<Throttle>,
+    write_throttle: Option<Throttle>,
 }
 
 enum Inner {
@@ -46,20 +52,34 @@ enum Inner {
 
 impl ServiceStream {
     pub(super) fn from_quic(stream: Stream) -> Self {
+        let read_throttle = stream
+            .limiter
+            .clone()
+            .map(|limiter| Throttle::new(limiter, WaitDirection::Read));
+        let write_throttle = stream
+            .limiter
+            .clone()
+            .map(|limiter| Throttle::new(limiter, WaitDirection::Write));
         Self {
             inner: Inner::Quic(stream),
+            read_throttle,
+            write_throttle,
         }
     }
 
     pub(crate) fn from_tcp(stream: TcpStream) -> Self {
         Self {
             inner: Inner::Tcp(stream),
+            read_throttle: None,
+            write_throttle: None,
         }
     }
 
     pub(super) fn from_duplex(stream: tokio::io::DuplexStream) -> Self {
         Self {
             inner: Inner::Duplex(stream),
+            read_throttle: None,
+            write_throttle: None,
         }
     }
 }
@@ -76,8 +96,16 @@ impl AsyncRead for ServiceStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        match &mut self.inner {
-            Inner::Quic(stream) => AsyncRead::poll_read(Pin::new(&mut stream.recv), cx, buf),
+        let Self {
+            inner,
+            read_throttle,
+            ..
+        } = &mut *self;
+        match inner {
+            Inner::Quic(stream) => match read_throttle {
+                Some(throttle) => throttle.poll_read(&mut stream.recv, cx, buf),
+                None => AsyncRead::poll_read(Pin::new(&mut stream.recv), cx, buf),
+            },
             Inner::Tcp(stream) => AsyncRead::poll_read(Pin::new(stream), cx, buf),
             Inner::Duplex(stream) => AsyncRead::poll_read(Pin::new(stream), cx, buf),
         }
@@ -90,8 +118,16 @@ impl AsyncWrite for ServiceStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        match &mut self.inner {
-            Inner::Quic(stream) => AsyncWrite::poll_write(Pin::new(&mut stream.send), cx, buf),
+        let Self {
+            inner,
+            write_throttle,
+            ..
+        } = &mut *self;
+        match inner {
+            Inner::Quic(stream) => match write_throttle {
+                Some(throttle) => throttle.poll_write(&mut stream.send, cx, buf),
+                None => AsyncWrite::poll_write(Pin::new(&mut stream.send), cx, buf),
+            },
             Inner::Tcp(stream) => AsyncWrite::poll_write(Pin::new(stream), cx, buf),
             Inner::Duplex(stream) => AsyncWrite::poll_write(Pin::new(stream), cx, buf),
         }
@@ -204,7 +240,7 @@ impl Session {
         self.serve_loop(
             stop,
             gate,
-            Arc::new(|mut stream: super::pump::Stream, read: bool| {
+            Arc::new(|mut stream: Stream, read: bool| {
                 Box::pin(async move {
                     if read {
                         protocol::send_ready(&mut stream).await?;
@@ -214,7 +250,7 @@ impl Session {
                     Ok((stream, ()))
                 })
             }),
-            Arc::new(move |stream: super::pump::Stream, (): ()| {
+            Arc::new(move |stream: Stream, (): ()| {
                 let handler = Arc::clone(&handler);
                 Box::pin(async move {
                     let service = ServiceStream::from_quic(stream);

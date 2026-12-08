@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, Barrier};
 
-use super::{Budget, BudgetError};
+use super::{Admission, Budget, BudgetError};
 
 fn key(seed: u8) -> [u8; 32] {
     let mut bytes = [0_u8; 32];
@@ -504,4 +504,108 @@ fn has_room_mirrors_try_charge_and_never_takes_a_charge() {
     assert!(uncapped.has_room(third), "uncapped mode has room");
     drop((third_activation, third_registration));
     drop((other_activation, activation, other, registration));
+}
+
+#[test]
+fn counted_charge_reports_exact_admission_classification() {
+    let budget = capped(4);
+    let only = key(33);
+    let registration = budget.register(only, 4).expect("register");
+    let activation = registration.activate().expect("activate");
+    assert_eq!(budget.quota(only), Some(4));
+    let (first_guard, first) = budget.try_charge_counted(only).expect("first charge");
+    assert_eq!(
+        first,
+        Admission {
+            before: 0,
+            quota: 4
+        }
+    );
+    let (second_guard, second) = budget.try_charge_counted(only).expect("second charge");
+    assert_eq!(
+        second,
+        Admission {
+            before: 1,
+            quota: 4
+        }
+    );
+    drop((first_guard, second_guard));
+    let held: Vec<_> = (0..3)
+        .map(|_| budget.try_charge(only).expect("charge within quota"))
+        .collect();
+    let (last_guard, last) = budget.try_charge_counted(only).expect("fourth charge");
+    assert_eq!(
+        last,
+        Admission {
+            before: 3,
+            quota: 4
+        }
+    );
+    assert!(matches!(
+        budget.try_charge_counted(only),
+        Err(BudgetError::LimitReached)
+    ));
+    drop(last_guard);
+    drop(held);
+    drop(activation);
+    drop(registration);
+    // An uncapped total reports the effective uncapped limit as the quota, so the caller's
+    // `before >= soft.min(quota)` classification keys off the soft threshold, never zero.
+    let uncapped = Budget::new(None).expect("uncapped");
+    let streaming = key(34);
+    let uncapped_registration = uncapped.register(streaming, 1).expect("register");
+    let uncapped_activation = uncapped_registration.activate().expect("activate");
+    let (_, first_uncapped) = uncapped
+        .try_charge_counted(streaming)
+        .expect("uncapped charge");
+    assert_eq!(first_uncapped.quota, u32::MAX);
+    drop(uncapped_activation);
+    drop(uncapped_registration);
+}
+
+#[test]
+fn concurrent_counted_charges_produce_unique_before_values_within_quota() {
+    let budget = Arc::new(capped(4));
+    let only = key(35);
+    let registration = budget.register(only, 4).expect("register");
+    let activation = registration.activate().expect("activate");
+    assert_eq!(budget.quota(only), Some(4));
+    let attempts = 16;
+    let start = Arc::new(Barrier::new(attempts as usize + 1));
+    let workers: Vec<_> = (0..attempts)
+        .map(|_| {
+            let budget = Arc::clone(&budget);
+            let start = Arc::clone(&start);
+            std::thread::spawn(move || {
+                start.wait();
+                budget.try_charge_counted(only)
+            })
+        })
+        .collect();
+    start.wait();
+    let mut successes = Vec::new();
+    let mut guards = Vec::new();
+    let mut refusals = 0;
+    for worker in workers {
+        match worker.join().expect("worker thread") {
+            Ok((guard, admission)) => {
+                guards.push(guard);
+                successes.push(admission);
+            }
+            Err(BudgetError::LimitReached) => refusals += 1,
+            Err(error) => panic!("unexpected refusal: {error}"),
+        }
+    }
+    assert_eq!(successes.len(), 4);
+    assert_eq!(refusals, attempts - 4);
+    let mut before: Vec<_> = successes.iter().map(|a| a.before).collect();
+    before.sort_unstable();
+    assert_eq!(before, [0, 1, 2, 3]);
+    assert!(successes.iter().all(|a| a.quota == 4));
+    assert_eq!(budget.total_charges(), 4);
+    drop(guards);
+    drop(successes);
+    drop(activation);
+    drop(registration);
+    assert_eq!(budget.total_charges(), 0);
 }

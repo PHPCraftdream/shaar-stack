@@ -543,3 +543,4 @@ async fn a_non_application_close_stays_a_path_error() {
 
 mod gate;
 mod gate_release;
+mod rate_policy;
