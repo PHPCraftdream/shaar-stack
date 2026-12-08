@@ -25,7 +25,7 @@ mod maintenance;
 #[path = "owned_resources/queries.rs"]
 mod queries;
 #[path = "owned_resources/reseed.rs"]
-mod reseed;
+pub(super) mod reseed;
 #[path = "owned_resources/put.rs"]
 mod put;
 #[path = "owned_resources/tick.rs"]
