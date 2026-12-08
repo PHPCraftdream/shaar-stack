@@ -4,6 +4,7 @@
 use futures::task::AtomicWaker;
 use std::{
     num::NonZeroU64,
+    sync::atomic::{AtomicBool, Ordering},
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
@@ -32,7 +33,11 @@ impl Bucket {
         }
     }
     pub(super) fn refill(&mut self, now: Duration) {
-        let elapsed = now.saturating_sub(self.last);
+        // A backwards clock sample grants nothing and leaves no trace.
+        if now < self.last {
+            return;
+        }
+        let elapsed = now - self.last;
         self.last = now;
         let numerator = u128::from(self.rate.get())
             .saturating_mul(elapsed.as_nanos())
@@ -81,6 +86,10 @@ impl Bucket {
 struct Waiters {
     read: AtomicWaker,
     write: AtomicWaker,
+    /// Set only while the direction is suspended for credit, never while it
+    /// polls its transport, so refunds for transport waits wake nobody.
+    read_waiting: AtomicBool,
+    write_waiting: AtomicBool,
 }
 
 /// The bucket of one slowed stream with the wakers of its two directions.
@@ -98,28 +107,81 @@ impl Limiter {
             start: tokio::time::Instant::now(),
         }
     }
-    pub(super) fn register_read(&self, waker: &std::task::Waker) {
+    /// Starved-path registration: mark the direction as waiting for credit,
+    /// register `waker`, then recheck the bucket once. `true` means credit is
+    /// already available; the caller must clear the marker and retry.
+    pub(super) fn register_read_wait(&self, waker: &std::task::Waker) -> bool {
+        self.waiters.read_waiting.store(true, Ordering::Release);
         self.waiters.read.register(waker);
+        self.lock().tokens > 0 || {
+            // Recheck saw zero: restore the credit-waiter marker. A refund
+            // racing past the recheck already observed the prior marker and
+            // woke; a later refund observes this marker.
+            self.waiters.read_waiting.store(true, Ordering::Release);
+            false
+        }
     }
-    pub(super) fn register_write(&self, waker: &std::task::Waker) {
+    /// Same protocol as [`Limiter::register_read_wait`] for the write side.
+    pub(super) fn register_write_wait(&self, waker: &std::task::Waker) -> bool {
+        self.waiters.write_waiting.store(true, Ordering::Release);
         self.waiters.write.register(waker);
+        self.lock().tokens > 0 || {
+            // See the read-side comment: leave the marker set on a zero
+            // recheck so no refund credit can be missed.
+            self.waiters.write_waiting.store(true, Ordering::Release);
+            false
+        }
     }
-    /// Return unused read-side reservation credit and notify only writers.
-    /// Keep notification outside the bucket lock: waking may synchronously poll.
+    /// Drop the credit-waiter marker; the caller left the starved path.
+    pub(super) fn clear_read_wait(&self) {
+        self.waiters.read_waiting.store(false, Ordering::Release);
+    }
+    /// Drop the credit-waiter marker; the caller left the starved path.
+    pub(super) fn clear_write_wait(&self) {
+        self.waiters.write_waiting.store(false, Ordering::Release);
+    }
+    /// Return positive unused read-side reservation credit and wake only a
+    /// marked writer credit waiter. Wake stays outside the bucket lock:
+    /// waking may synchronously poll.
     pub(super) fn refund_read(&self, n: usize) {
+        if n == 0 {
+            return;
+        }
         self.lock().give(n);
-        self.waiters.write.wake();
+        if self.waiters.write_waiting.swap(false, Ordering::AcqRel) {
+            self.waiters.write.wake();
+        }
     }
-    /// Return unused write-side reservation credit and notify only readers.
-    /// Keep notification outside the bucket lock: waking may synchronously poll.
+    /// Return positive unused write-side reservation credit and wake only a
+    /// marked reader credit waiter. Wake stays outside the bucket lock:
+    /// waking may synchronously poll.
     pub(super) fn refund_write(&self, n: usize) {
+        if n == 0 {
+            return;
+        }
         self.lock().give(n);
-        self.waiters.read.wake();
+        if self.waiters.read_waiting.swap(false, Ordering::AcqRel) {
+            self.waiters.read.wake();
+        }
     }
     pub(super) fn lock(&self) -> MutexGuard<'_, Bucket> {
         self.bucket.lock().unwrap_or_else(|p| p.into_inner())
     }
     pub(super) fn now(&self) -> Duration {
         tokio::time::Instant::now().duration_since(self.start)
+    }
+    /// Deadline for a credit wait: `start + now + delay` from the same clock
+    /// sample that produced `delay`; the fallback resamples `now` only if that
+    /// sum overflows, and drops `delay` only if even `Instant::now() + delay`
+    /// overflows (both unreachable on any realistic clock).
+    pub(super) fn deadline(&self, now: Duration, delay: Duration) -> tokio::time::Instant {
+        self.start
+            .checked_add(now)
+            .and_then(|at| at.checked_add(delay))
+            .unwrap_or_else(|| {
+                tokio::time::Instant::now()
+                    .checked_add(delay)
+                    .unwrap_or_else(tokio::time::Instant::now)
+            })
     }
 }

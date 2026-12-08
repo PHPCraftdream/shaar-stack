@@ -1,3 +1,5 @@
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::{
     error::Error,
     fmt,
@@ -20,7 +22,7 @@ use tokio::{
 use super::{STREAM_LIMIT, Session};
 use crate::{
     identity::PeerKey,
-    network::admission::budget::{Budget, BudgetError, ChargeGuard},
+    network::admission::budget::{Admission, Budget, BudgetError, ChargeGuard},
     path::PathKind,
 };
 
@@ -210,6 +212,10 @@ pub(crate) struct StreamGate {
     key: [u8; 32],
     slots: Arc<Semaphore>,
     slow: Option<SlowPolicy>,
+    /// Test-only shared slow-admission counter: incremented once per successful admission
+    /// that is classified slow. Cloned gates share the same counter.
+    #[cfg(test)]
+    slow_admissions: Arc<AtomicUsize>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -236,6 +242,8 @@ impl StreamGate {
             key: *key.as_bytes(),
             slots: Arc::new(Semaphore::new(usize::from(STREAM_LIMIT))),
             slow: None,
+            #[cfg(test)]
+            slow_admissions: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -251,25 +259,44 @@ impl StreamGate {
         self
     }
 
-    /// Selects slow mode from the read-only quota/charge snapshot at admission.
-    /// The returned limiter becomes fixed stream state on a successful charge.
-    fn slow_at_admission(&self) -> Option<pump::Limiter> {
-        let policy = self.slow?;
-        let hard = self.budget.quota(self.key)?;
-        let live = self.budget.charges(self.key)?;
-        let soft = policy.soft_threshold.min(hard);
-        if live >= soft && live < hard {
+    /// Test-only count of successful admissions classified slow; shared by cloned gates.
+    #[cfg(test)]
+    pub(crate) fn slow_admissions(&self) -> usize {
+        self.slow_admissions.load(Ordering::Relaxed)
+    }
+
+    /// Charges one stream against the Server key's account. Every
+    /// `BudgetError` (including `NotActive` and `NotRegistered`) is a refusal,
+    /// never an admission.
+    fn charge(&self) -> Result<(ChargeGuard, Admission), BudgetError> {
+        self.budget.try_charge_counted(self.key)
+    }
+
+    /// Classifies an admission as slow exactly from the returned admission:
+    /// live charges before this one at or above the soft threshold bounded by
+    /// the hard quota. For an uncapped total the quota is the effective
+    /// uncapped limit, so the threshold alone decides.
+    fn slow_of(&self, policy: &SlowPolicy, admission: &Admission) -> Option<pump::Limiter> {
+        let soft = policy.soft_threshold.min(admission.quota);
+        if admission.before >= soft {
             Some(pump::Limiter::new(policy.bytes_per_second))
         } else {
             None
         }
     }
 
-    /// Charges one stream against the Server key's account. Every
-    /// `BudgetError` (including `NotActive` and `NotRegistered`) is a refusal,
-    /// never an admission.
-    fn charge(&self) -> Result<ChargeGuard, BudgetError> {
-        self.budget.try_charge(self.key)
+    /// The limiter of an admitted stream, or `None` when it runs at full rate. Tests also
+    /// count every admission classified slow.
+    fn limiter_for(&self, admission: &Admission) -> Option<pump::Limiter> {
+        let limiter = self
+            .slow
+            .as_ref()
+            .and_then(|policy| self.slow_of(policy, admission));
+        #[cfg(test)]
+        if limiter.is_some() {
+            self.slow_admissions.fetch_add(1, Ordering::Relaxed);
+        }
+        limiter
     }
 }
 
@@ -299,11 +326,12 @@ async fn admit_to_service(
             }
         }
     };
-    let slow = gate.slow_at_admission();
     match gate.charge() {
-        Ok(charge) => {
+        Ok((charge, admission)) => {
             stream.service_charge = Some(charge);
-            stream.limiter = slow;
+            // The class derives exactly from the admission read inside the successful
+            // charge's critical section; the limiter is built after the lock is released.
+            stream.limiter = gate.limiter_for(&admission);
             Ok(permit)
         }
         Err(_) => {

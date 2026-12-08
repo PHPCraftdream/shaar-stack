@@ -23,7 +23,7 @@ use tokio::{
 
 use super::{
     ForwardError, ForwardStats, ServeReport, protocol,
-    pump::{Stream, Throttle},
+    pump::{Stream, Throttle, WaitDirection},
 };
 use crate::identity::PeerKey;
 use crate::network::Session;
@@ -52,8 +52,14 @@ enum Inner {
 
 impl ServiceStream {
     pub(super) fn from_quic(stream: Stream) -> Self {
-        let read_throttle = stream.limiter.clone().map(Throttle::new);
-        let write_throttle = stream.limiter.clone().map(Throttle::new);
+        let read_throttle = stream
+            .limiter
+            .clone()
+            .map(|limiter| Throttle::new(limiter, WaitDirection::Read));
+        let write_throttle = stream
+            .limiter
+            .clone()
+            .map(|limiter| Throttle::new(limiter, WaitDirection::Write));
         Self {
             inner: Inner::Quic(stream),
             read_throttle,

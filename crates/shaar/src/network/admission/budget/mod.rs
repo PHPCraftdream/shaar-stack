@@ -136,6 +136,15 @@ impl Inner {
     }
 }
 
+/// The admission classification observed atomically with a successful charge: `before` is the
+/// number of the key's live charges immediately before this one, and `quota` is the hard share
+/// (or, for an uncapped total, the effective uncapped limit) the caller classifies against.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Admission {
+    pub(crate) before: u32,
+    pub(crate) quota: u32,
+}
+
 /// Locks `state`, recovering from poisoning by taking the guarded data: a prior panic in a
 /// critical section must not turn later use or drops into a panic.
 fn lock_inner(state: &Mutex<Inner>) -> std::sync::MutexGuard<'_, Inner> {
@@ -279,6 +288,18 @@ impl Budget {
     /// Charges one admitted stream against `key`'s cached quota and the program total. In
     /// uncapped mode only the membership checks apply. One short critical section; no allocation.
     pub(crate) fn try_charge(&self, key: [u8; 32]) -> Result<ChargeGuard, BudgetError> {
+        self.try_charge_counted(key)
+            .map(|(charge, _admission)| charge)
+    }
+
+    /// Like [`Budget::try_charge`], but returns the admission classification read inside the
+    /// same critical section that successfully increments the charges: `before` live charges of
+    /// the key preceded this one and `quota` is its hard share, or the effective uncapped limit
+    /// (`u32::MAX`) when the total is uncapped. Refusals leave the state untouched.
+    pub(crate) fn try_charge_counted(
+        &self,
+        key: [u8; 32],
+    ) -> Result<(ChargeGuard, Admission), BudgetError> {
         let mut guard = self.lock();
         let inner = &mut *guard;
         let Some(account) = inner.accounts.get_mut(&key) else {
@@ -293,13 +314,24 @@ impl Budget {
         {
             return Err(BudgetError::LimitReached);
         }
+        let admission = Admission {
+            before: account.charges,
+            quota: if inner.total.is_some() {
+                account.quota
+            } else {
+                u32::MAX
+            },
+        };
         account.charges += 1;
         inner.total_charges += 1;
-        Ok(ChargeGuard {
-            state: Arc::clone(&self.state),
-            key,
-            generation: account.generation,
-        })
+        Ok((
+            ChargeGuard {
+                state: Arc::clone(&self.state),
+                key,
+                generation: account.generation,
+            },
+            admission,
+        ))
     }
 
     /// Whether `try_charge(key)` would succeed right now, without taking a charge. The answer can

@@ -10,32 +10,48 @@ use std::{
 
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    time::{Instant, Sleep},
+    time::Sleep,
 };
 
 use super::rate::Limiter;
+
+/// Which direction of the shared bucket one [`Throttle`] serves; decides which
+/// credit-wait marker its `Drop` must clear.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(in crate::network::forwarding) enum WaitDirection {
+    Read,
+    Write,
+}
 
 /// The wait state of one direction over the bucket that both directions of a stream share.
 pub(in crate::network::forwarding) struct Throttle {
     limiter: Limiter,
     timer: Pin<Box<Sleep>>,
     armed: bool,
+    /// Which stream half this throttle serves; its `Drop` clears the marker.
+    direction: WaitDirection,
 }
 
 impl Throttle {
-    pub(in crate::network::forwarding) fn new(limiter: Limiter) -> Self {
+    /// Direction-aware construction: the read half passes
+    /// [`WaitDirection::Read`], the write half [`WaitDirection::Write`], so
+    /// `Drop` can clear the credit-wait marker this direction set when the
+    /// future is cancelled while starved.
+    pub(in crate::network::forwarding) fn new(limiter: Limiter, direction: WaitDirection) -> Self {
         Self {
             limiter,
             timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
             armed: false,
+            direction,
         }
     }
 
     /// Waits for the next credit; the timer is armed once per wait and `Ready` means retry.
+    /// The deadline derives from the same `now` sample that computed `delay`.
     fn poll_wait(&mut self, now: Duration, cx: &mut Context<'_>) -> Poll<()> {
         if !self.armed {
             let delay = self.limiter.lock().delay(now).max(Duration::from_nanos(1));
-            self.timer.as_mut().reset(Instant::now() + delay);
+            self.timer.as_mut().reset(self.limiter.deadline(now, delay));
             self.armed = true;
         }
         ready!(self.timer.as_mut().poll(cx));
@@ -43,6 +59,8 @@ impl Throttle {
         Poll::Ready(())
     }
 
+    /// Reserve credit, poll the inner reader and refund the unused part; EOF
+    /// after the final paid byte is seen at the next credit; no read without credit.
     pub(in crate::network::forwarding) fn poll_read<R: AsyncRead + Unpin>(
         &mut self,
         inner: &mut R,
@@ -53,13 +71,21 @@ impl Throttle {
             return Pin::new(inner).poll_read(cx, buf);
         }
         loop {
-            self.limiter.register_read(cx.waker());
             let now = self.limiter.now();
             let cap = self.limiter.lock().reserve(now, buf.remaining());
             if cap == 0 {
+                // First starved check: mark this direction as a credit waiter,
+                // register the waker, then recheck the bucket once before the
+                // timer suspends us. The timer is an independent wake path.
+                if self.limiter.register_read_wait(cx.waker()) {
+                    self.limiter.clear_read_wait();
+                    continue;
+                }
                 ready!(self.poll_wait(now, cx));
+                self.limiter.clear_read_wait();
                 continue;
             }
+            self.limiter.clear_read_wait();
             self.armed = false;
             // The part is a window over the unfilled bytes; they must be initialized
             // before `advance` may count them as filled.
@@ -91,13 +117,21 @@ impl Throttle {
             return Pin::new(inner).poll_write(cx, buf);
         }
         loop {
-            self.limiter.register_write(cx.waker());
             let now = self.limiter.now();
             let cap = self.limiter.lock().reserve(now, buf.len());
             if cap == 0 {
+                // First starved check: mark this direction as a credit waiter,
+                // register the waker, then recheck the bucket once before the
+                // timer suspends us. The timer is an independent wake path.
+                if self.limiter.register_write_wait(cx.waker()) {
+                    self.limiter.clear_write_wait();
+                    continue;
+                }
                 ready!(self.poll_wait(now, cx));
+                self.limiter.clear_write_wait();
                 continue;
             }
+            self.limiter.clear_write_wait();
             self.armed = false;
             let polled = Pin::new(&mut *inner).poll_write(cx, &buf[..cap]);
             return match polled {
@@ -114,6 +148,18 @@ impl Throttle {
     }
 }
 
+impl Drop for Throttle {
+    fn drop(&mut self) {
+        // A cancellation while the direction is parked on the credit-wait path
+        // must not leave its marker set: a later refund would wake a stale
+        // waker registered in the (now dropped) `AtomicWaker` slot.
+        match self.direction {
+            WaitDirection::Read => self.limiter.clear_read_wait(),
+            WaitDirection::Write => self.limiter.clear_write_wait(),
+        }
+    }
+}
+
 /// A reader whose reads draw on the stream's bucket.
 pub(super) struct LimitedRead<R> {
     inner: R,
@@ -124,7 +170,7 @@ impl<R> LimitedRead<R> {
     pub(super) fn new(inner: R, limiter: Limiter) -> Self {
         Self {
             inner,
-            throttle: Throttle::new(limiter),
+            throttle: Throttle::new(limiter, WaitDirection::Read),
         }
     }
 }
@@ -150,7 +196,7 @@ impl<W> LimitedWrite<W> {
     pub(super) fn new(inner: W, limiter: Limiter) -> Self {
         Self {
             inner,
-            throttle: Throttle::new(limiter),
+            throttle: Throttle::new(limiter, WaitDirection::Write),
         }
     }
 }

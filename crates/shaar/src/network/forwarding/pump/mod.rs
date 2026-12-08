@@ -12,8 +12,8 @@ use tokio::{
     net::TcpStream,
 };
 
-pub(super) use limited::Throttle;
 use limited::{LimitedRead, LimitedWrite};
+pub(super) use limited::{Throttle, WaitDirection};
 pub(super) use rate::Limiter;
 
 /// Bytes relative to the local TCP side, excluding the one-byte request/status.

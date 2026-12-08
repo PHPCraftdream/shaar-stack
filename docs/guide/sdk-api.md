@@ -232,7 +232,7 @@ Server-side stream gating: a configured process budget installs a `StreamGate` (
 
 ## Optional stream slowdown
 
-Slowdown is an optional policy on a constructed forwarding gate. With no policy, forwarding is unchanged. Configured admissions below the soft share are unpaced; streams admitted from the soft threshold up to (but below) the hard quota receive a shared per-stream aggregate byte-rate limiter; admissions at the hard quota receive status 3. Existing streams are not re-paced. Policy is not yet exposed by the SDK builder or ktav; those wiring leaves are C and D.
+Slowdown is an optional policy on a constructed forwarding gate. With no policy, forwarding is unchanged. Configured admissions below the soft share are unpaced; streams admitted from the soft threshold up to (but below) the hard quota receive a shared per-stream aggregate byte-rate limiter; admissions at the hard quota receive status 3. Existing streams are not re-paced. Slowdown is a token bucket: after an idle period a stream may burst up to 8 KiB immediately, then continues at the configured rate, and the soft and hard thresholds compare the key's live streams before the new one is admitted. Policy is not yet exposed by the SDK builder or ktav; those wiring leaves are C and D.
 
 ## `shaar::startup` (composed roles)
 
