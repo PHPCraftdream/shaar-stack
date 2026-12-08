@@ -421,6 +421,9 @@ async fn run_startup(
         Ok(key) => key,
         Err(()) => return finish_fatal(shared, StartupError::AddressKey, owner_requests).await,
     };
+    if publish == PublishAddress::Encrypted && address_key.is_none() {
+        return finish_fatal(shared, StartupError::AddressKey, owner_requests).await;
+    }
 
     // One shared admission pool when requested, created BEFORE the signaling
     // endpoint bind; otherwise each endpoint keeps a fresh per-endpoint pool.
