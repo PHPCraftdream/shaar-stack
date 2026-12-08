@@ -51,6 +51,17 @@ fn join_in_background(thread: JoinHandle<()>) -> Result<oneshot::Receiver<()>, S
 }
 
 impl<R> Running<R> {
+    /// Whether the role must no longer serve `connect`: it was asked to stop,
+    /// or it has ended on its own. The stop sender leaves `stop` on the first
+    /// `request_stop`; the role thread sends its outcome when the role ends,
+    /// so a non-empty `done` (or an outcome already received by `wait`) means
+    /// the role is over. A running role has sent nothing and keeps `stop`.
+    pub(super) fn stopping(&self) -> bool {
+        self.stop.is_none()
+            || self.outcome.is_some()
+            || self.done.as_ref().is_none_or(|done| !done.is_empty())
+    }
+
     /// Asks the role to stop without waiting for it to end. Synchronous and
     /// idempotent: only the first call sends the signal; later calls do
     /// nothing. Combine with [`Running::wait`] to observe the outcome.
