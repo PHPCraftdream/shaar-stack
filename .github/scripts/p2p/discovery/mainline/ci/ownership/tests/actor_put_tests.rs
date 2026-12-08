@@ -68,12 +68,32 @@ fn the_failure_report_of_a_put_case_lists_the_notes_in_order_and_names_the_case(
     assert!(report.ends_with("}]}"));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_put_that_stays_unresolved_prints_a_wait_line_at_ten_and_at_twenty_seconds() {
     let mut notes = Notes::new();
     let (_bootstrap_peer, bootstrap) = captured_peer();
     let mut actor = actor(bootstrap);
     actor.owned_disable_maintenance_for_test = true;
+    // A socket with its first send behind it. On a paused clock the first `writable()` of a fresh
+    // socket parks the runtime, which then jumps the clock to the next timer; a warm-up reply
+    // registers no timer, so the jump cannot land inside the measured scenario that follows.
+    let (warm_peer, warm_to) = captured_peer();
+    let warm = crate::common::ErrorSpecific {
+        code: 201,
+        description: "warm-up".to_owned(),
+    };
+    actor
+        .socket
+        .error_owned(warm_to, 1, warm)
+        .expect("warm-up reply");
+    actor.socket.flush_owned().await;
+    let mut warm_bytes = [0_u8; 2048];
+    let warm_len = warm_peer
+        .recv(&mut warm_bytes)
+        .await
+        .expect("warm-up datagram received");
+    notes.note("warm-up datagram length", &warm_len);
+    assert!(warm_len > 0, "the warm-up datagram arrived");
     let now = tokio::time::Instant::now();
     let item = crate::common::MutableItem::new(
         &ed25519_dalek::SigningKey::from_bytes(&[0xA9; 32]),
@@ -117,6 +137,8 @@ async fn a_put_that_stays_unresolved_prints_a_wait_line_at_ten_and_at_twenty_sec
     notes.note("inflight, queued, rpc after the flush", &(inflight, queued, rpc));
     notes.note("state of the socket", &actor.socket.owned_test_state());
     assert_eq!(inflight + queued, 6);
+    assert_eq!(inflight, 4, "{inflight} inflight, {queued} queued");
+    assert_eq!(queued, 2, "{inflight} inflight, {queued} queued");
     assert!(inflight > 0 && queued > 0, "{inflight} left, {queued} queued");
 
     actor.maintain_owned_puts_at(now + Duration::from_millis(9_999));
