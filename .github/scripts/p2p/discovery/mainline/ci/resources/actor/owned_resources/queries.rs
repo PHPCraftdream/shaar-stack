@@ -81,13 +81,6 @@ impl Actor {
         let mut query = IterativeQuery::new(requester, target, request);
         query.enable_owned(operation, budget);
         query.set_fresh_hint(hint);
-        // Reseed eligibility is bound once, at walk creation, from the explicit
-        // admission mode; a joining waiter never changes it. Only a walk whose initial
-        // regular shortlist is smaller than one RPC round may re-seed (once).
-        let initial_shortlist = self.core.routing_table.nodes().count();
-        query.set_owned_reseed_eligible(
-            reseed_eligible && initial_shortlist < super::reseed::RESEED_TABLE_THRESHOLD,
-        );
         match query.request.request_type {
             RequestTypeSpecific::FindNode(_) => {
                 for node in self
@@ -132,6 +125,16 @@ impl Actor {
                 .retire_reseed_marker(operation);
             return Err(error);
         }
+        // Reseed eligibility is bound once, at walk creation, from the explicit
+        // admission mode; a joining waiter never changes it. It is measured on the
+        // walk's own shortlist (`closest().len()`) AFTER the ordinary routing-table
+        // candidate insertion and BEFORE any bootstrap visit — not on the table's
+        // size — so only a walk whose initial regular shortlist is smaller than one
+        // RPC round may re-seed (once).
+        let initial_shortlist = query.closest().len();
+        query.set_owned_reseed_eligible(
+            reseed_eligible && initial_shortlist < super::reseed::RESEED_TABLE_THRESHOLD,
+        );
         let bootstrap_needed =
             query.closest().is_empty() || query.closest().len() < self.core.bootstrap.len();
         // A full bucket offers more closest candidates than one operation may hold in

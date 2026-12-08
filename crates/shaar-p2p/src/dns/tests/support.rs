@@ -429,7 +429,7 @@ async fn owned_dns_pair_allocator_retries_tcp_collision_while_retaining_udp() {
     .unwrap();
     trace.note("pair", (attempts.get(), server.udp.local_addr()));
     assert!(collision.get(), "CONTROLLED_TCP_COLLISION_NOT_EXERCISED");
-    assert!((2..=PAIR_ATTEMPTS).contains(&attempts.get()));
+    assert!((2..=PAIR_ATTEMPTS + TCP_FIRST_PORTS).contains(&attempts.get()));
     assert_eq!(
         server.tcp.local_addr().unwrap(),
         server.udp.local_addr().unwrap()
@@ -457,7 +457,8 @@ async fn owned_dns_pair_selects_ephemeral_udp_port_before_tcp() {
     // TCP port block refuses it makes the allocator rebind UDP on the TCP-chosen port, one more call
     // per attempt.
     assert_eq!(first_port.get(), Some(0), "UDP_PORT_NOT_CHOSEN_FIRST");
-    assert!((1..=2 * PAIR_ATTEMPTS).contains(&calls.get()));
+    // One UDP call per attempt, plus one paired UDP bind per TCP-first fallback port.
+    assert!((1..=2 * PAIR_ATTEMPTS + TCP_FIRST_PORTS).contains(&calls.get()));
     assert_ne!(server.address.port(), 0);
     assert_eq!(server.address, server.udp.local_addr().unwrap());
     assert_eq!(server.address, server.tcp.local_addr().unwrap());
@@ -509,14 +510,17 @@ async fn owned_dns_pair_allocator_bounds_collisions_and_propagates_other_errors(
 #[cfg(windows)]
 #[tokio::test]
 async fn owned_dns_pair_retries_tcp_access_denied_on_udp_selected_ephemeral_port() {
+    let trace =
+        Trace::new("owned_dns_pair_retries_tcp_access_denied_on_udp_selected_ephemeral_port");
     let attempts = std::cell::Cell::new(0);
     let diagnostics = std::cell::RefCell::new(Vec::new());
     let server = socket_pair_with_diagnostic(
         loopback(),
         |address| {
-            let attempts = &attempts;
+            let (attempts, trace) = (&attempts, &trace);
             async move {
                 attempts.set(attempts.get() + 1);
+                trace.note("tcp-closure-call", (attempts.get(), address));
                 if attempts.get() == 1 {
                     Err(io::Error::from_raw_os_error(10013))
                 } else {
@@ -526,6 +530,7 @@ async fn owned_dns_pair_retries_tcp_access_denied_on_udp_selected_ephemeral_port
         },
         UdpSocket::bind,
         |stage, address, error| {
+            trace.note("bind-diagnostic", (stage, address, error.raw_os_error()));
             diagnostics
                 .borrow_mut()
                 .push((stage.to_owned(), address, error.raw_os_error()));
@@ -574,14 +579,12 @@ async fn owned_dns_pair_bounds_tcp_access_denied_retries_and_preserves_os_error(
 #[tokio::test]
 async fn owned_dns_pair_escapes_a_tcp_excluded_port_block_by_letting_tcp_choose() {
     // Regression: upstream CI refused 16 sequential UDP-chosen ports (49720..=49735) with 10013 for TCP.
-    let refusals = std::cell::Cell::new(0);
+    let requested_tcp = std::cell::RefCell::new(Vec::new());
     let server = socket_pair_with_diagnostic(
         loopback(),
         |address| {
+            requested_tcp.borrow_mut().push(address);
             let refused = address.port() != 0;
-            if refused {
-                refusals.set(refusals.get() + 1);
-            }
             async move {
                 if refused {
                     Err(io::Error::from_raw_os_error(10013))
@@ -595,10 +598,17 @@ async fn owned_dns_pair_escapes_a_tcp_excluded_port_block_by_letting_tcp_choose(
     )
     .await
     .unwrap();
-    assert_eq!(
-        refusals.get(),
-        1,
-        "TCP_FALLBACK_NOT_USED_AFTER_EXCLUDED_PORT"
+    let requested_tcp = requested_tcp.into_inner();
+    // The first fixed-port refusal must immediately hand port choice to the TCP allocator.
+    let first_refusal = requested_tcp
+        .iter()
+        .position(|address| address.port() != 0)
+        .unwrap();
+    assert!(
+        requested_tcp
+            .get(first_refusal + 1)
+            .is_some_and(|address| address.port() == 0),
+        "TCP_FALLBACK_NOT_USED_AFTER_EXCLUDED_PORT requested={requested_tcp:?}"
     );
     assert_ne!(server.address.port(), 0);
     assert_eq!(server.address, server.tcp.local_addr().unwrap());

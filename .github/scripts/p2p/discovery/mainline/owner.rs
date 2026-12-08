@@ -89,7 +89,7 @@ impl OwnedDhtHandle {
 
     /// Sibling of `resolve_mutable_until_with_hint` that opts this resolve, explicitly
     /// and at admission, into the conditional re-seed of a normally finished empty walk:
-    /// the walk may park once, bounded by min(original deadline, park entry + 10 s), and
+    /// the walk may park once, bounded by min(original deadline, walk creation + 10 s), and
     /// re-seed from the grown routing table within the same operation. The mode is never
     /// inferred from the freshness predicate.
     /// cancel-safe: NO — cancellation requests actor cleanup but does not join it.

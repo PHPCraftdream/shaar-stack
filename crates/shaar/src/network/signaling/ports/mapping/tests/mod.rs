@@ -389,7 +389,19 @@ async fn a_kept_mapping_is_renewed_with_the_same_nonce_and_deleted_on_stop() {
     let mapping = mapped(&keeper).await;
     assert_eq!(mapping.external_port, INTERNAL);
     assert_eq!(mapping.lifetime, Duration::from_secs(2));
-    tokio::time::sleep(Duration::from_millis(1300)).await;
+    // Stop only after the renewal was accepted (it moves the lease deadline), not after a
+    // timer: a due renewal can still lose to the stop request on a loaded runner. The
+    // guard of the watch is a temporary here, so it is not held across the stop below.
+    let initial_deadline = mapping.details.lease_deadline;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        keeper.watch().wait_for(|state| {
+            matches!(state, State::Mapped(m) if m.details.lease_deadline != initial_deadline)
+        }),
+    )
+    .await
+    .expect("renewed in time")
+    .expect("keeper alive");
     keeper.stop().await;
     let requests = gateway.requests();
     assert!(

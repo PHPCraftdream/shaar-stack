@@ -16,6 +16,8 @@ use tokio::{
     time::{Instant, timeout},
 };
 
+use tokio::sync::watch;
+
 use super::scan::{ScanEpoch, scan_then_connect};
 use super::{PunchLink, PunchMessage, SendError, client_attempt, encode, local_candidates};
 use crate::network::{NetworkError, Session, SignaledEndpoint, signaling::peer_id};
@@ -124,6 +126,36 @@ pub(crate) fn route(
     Vec<([u8; 32], CarrierPeerLink)>,
     impl Future<Output = ()> + Send + use<>,
 ) {
+    route_with(port, peers, None)
+}
+
+/// Test hook: like `route`, but the router reports on `watch` how many allowlisted messages it
+/// has handled (queued or dropped when the queue is full), so a test can await completion of a
+/// controlled flood instead of sampling a full queue, which cannot prove that every send was
+/// processed. Production `route` passes no hook.
+#[cfg(test)]
+#[allow(clippy::type_complexity)]
+pub(crate) fn route_with_ack(
+    port: PunchPort,
+    peers: &[([u8; 32], PeerId)],
+) -> (
+    Vec<([u8; 32], CarrierPeerLink)>,
+    impl Future<Output = ()> + Send + use<>,
+    watch::Receiver<u64>,
+) {
+    let (processed, seen) = watch::channel(0);
+    let (links, router) = route_with(port, peers, Some(processed));
+    (links, router, seen)
+}
+
+fn route_with(
+    port: PunchPort,
+    peers: &[([u8; 32], PeerId)],
+    processed: Option<watch::Sender<u64>>,
+) -> (
+    Vec<([u8; 32], CarrierPeerLink)>,
+    impl Future<Output = ()> + Send + use<>,
+) {
     let sender = port.sender();
     let mut queues = Vec::with_capacity(peers.len());
     let mut links = Vec::with_capacity(peers.len());
@@ -141,9 +173,14 @@ pub(crate) fn route(
     }
     let router = async move {
         let mut port = port;
+        let mut handled = 0_u64;
         while let Some(inbound) = port.recv().await {
             if let Some((_, queue)) = queues.iter().find(|(peer, _)| *peer == inbound.peer) {
                 let _ = queue.try_send(inbound.payload().to_vec());
+                if let Some(processed) = processed.as_ref() {
+                    handled += 1;
+                    let _ = processed.send(handled);
+                }
             }
         }
     };
@@ -372,7 +409,8 @@ mod tests {
             let from_c = CarrierPunch::new(c.punch_port().unwrap(), &b_key).unwrap();
 
             let peers = [(*a_key.as_bytes(), peer_id(&a_key).unwrap())];
-            let (mut links, router) = route(server.punch_port().unwrap(), &peers);
+            let (mut links, router, mut processed) =
+                route_with_ack(server.punch_port().unwrap(), &peers);
             let router = tokio::spawn(router);
             assert_eq!(links.len(), 1);
             let (routed_key, mut link) = links.pop().unwrap();
@@ -388,35 +426,46 @@ mod tests {
                 .expect("the listed peer's message is routed")
                 .expect("link open");
             assert_eq!(epoch_of(first), 2);
-
-            // Flood without reading: nothing blocks and at most one queue of messages is kept.
-            for epoch in 10..10 + 3 * PEER_QUEUE as u32 {
-                let _ = from_a.send(&offer(epoch), budget).await;
-            }
-            // Sends return before delivery: let the flood settle with the queue full and
-            // unread, so the drain below cannot refill it from messages still in flight.
-            let mut stable = 0;
-            timeout(Duration::from_secs(10), async {
-                while stable < 5 {
-                    tokio::time::sleep(Duration::from_millis(40)).await;
-                    stable = if link.inbound.len() == PEER_QUEUE {
-                        stable + 1
-                    } else {
-                        0
-                    };
-                }
-            })
+            // The router acknowledges each allowlisted message after it handles it, whether it
+            // entered the queue or was dropped because the queue was full; wait until the setup
+            // input of the listed peer is acknowledged before snapshotting the flood baseline.
+            // The stranger's dropped input is never acknowledged, so a delayed setup packet
+            // cannot be counted toward the flood.
+            timeout(
+                Duration::from_secs(5),
+                processed.wait_for(|count| *count >= 1),
+            )
             .await
-            .expect("the flood fills the queue and settles");
+            .expect("the router acknowledged the setup message")
+            .expect("the router is alive");
+            let before = *processed.borrow_and_update();
+
+            // Flood without reading: nothing blocks and exactly one queue of messages is kept.
+            // Each send waits for its own acknowledgment, so at most one message is ever in
+            // flight upstream (nothing is lost before the router) and the drain below cannot
+            // race a message still on its way.
+            let flooded = 3 * PEER_QUEUE as u64;
+            for (index, epoch) in (10..10 + flooded as u32).enumerate() {
+                from_a
+                    .send(&offer(epoch), budget)
+                    .await
+                    .expect("a flood send");
+                let handled = before + index as u64 + 1;
+                timeout(
+                    Duration::from_secs(5),
+                    processed.wait_for(|count| *count >= handled),
+                )
+                .await
+                .expect("the router handled the flood message")
+                .expect("the router is alive");
+            }
             let mut kept = 0;
             while link.inbound.try_recv().is_ok() {
                 kept += 1;
             }
             assert_eq!(
-                kept,
-                PEER_QUEUE,
-                "kept {kept} of {} flooded messages",
-                3 * PEER_QUEUE
+                kept, PEER_QUEUE,
+                "kept {kept} of {flooded} acknowledged flood messages"
             );
 
             // The router still serves after the overflow.
