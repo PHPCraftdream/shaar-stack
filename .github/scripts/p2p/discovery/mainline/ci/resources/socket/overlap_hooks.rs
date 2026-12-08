@@ -15,8 +15,8 @@ use crate::MutableItem;
 use crate::common::{Id, Message, MessageType, ResponseSpecific};
 
 use super::{
-    COUNTERS, Class, Outcome, ProcessCounters, PubLog, State, Status, WalkLog, add, now_ms,
-    peer_tag, state, target_tag,
+    COUNTERS, Class, Outcome, ProcessCounters, PubLog, ReseedDecision, ReseedReason, State, Status,
+    WalkLog, add, now_ms, peer_tag, state, target_tag,
 };
 
 /// Open publications and active walks kept at once; further ones are counted as suppressed.
@@ -296,6 +296,25 @@ impl WalkTracker {
         let class = reply_class(message, &answered.target, answered.salt.as_deref());
         if let Some(walk) = self.walks.get_mut(&answered.operation) {
             walk.log.classify(answered.sent, class);
+        }
+    }
+
+    /// Buffers one re-seed decision of the walk of `operation`. A decision with no active
+    /// walk counts as suppressed; nothing is allocated and no line is lost silently.
+    pub(crate) fn trace_reseed(
+        &mut self,
+        operation: u64,
+        decision: ReseedDecision,
+        reason: ReseedReason,
+        round: u8,
+        initial_shortlist: u16,
+        table_size: u16,
+    ) {
+        match self.walks.get_mut(&operation) {
+            Some(walk) => walk
+                .log
+                .reseed(now_ms(), round, decision, initial_shortlist, table_size, reason),
+            None => add(&self.counters.suppressed, 1),
         }
     }
 

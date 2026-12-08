@@ -100,11 +100,18 @@ fn all_seven_events_print_the_exact_grammar() {
     assert_eq!(
         lines,
         [
-            "shaar: dht overlap-put-ack t=42 at_ms=1 op=2 publication=3 target_tag=0000000000000a1b peer_tag=0000000000000a1b",
-            "shaar: dht overlap-get-sent t=42 at_ms=1 op=2 walk=3 round=0 sent=4 target_tag=0000000000000000 peer_tag=0000000000000a1b",
-            "shaar: dht overlap-get-reply t=42 at_ms=1 op=2 walk=3 sent=4 target_tag=ffffffffffffffff peer_tag=0000000000000a1b outcome=answered class=no-value",
-            "shaar: dht overlap-walk-end t=42 at_ms=1 begin_ms=2 op=3 walk=4 target_tag=0000000000000005 status=done items=6 completed=true sends=7 replies=8 suppressed=9",
-            "shaar: dht overlap-pub-end t=42 at_ms=1 op=2 publication=3 target_tag=0000000000000004 status=failed acks=5 suppressed=6",
+            "shaar: dht overlap-put-ack t=42 at_ms=1 op=2 publication=3 \
+                target_tag=0000000000000a1b peer_tag=0000000000000a1b",
+            "shaar: dht overlap-get-sent t=42 at_ms=1 op=2 walk=3 round=0 sent=4 \
+                target_tag=0000000000000000 peer_tag=0000000000000a1b",
+            "shaar: dht overlap-get-reply t=42 at_ms=1 op=2 walk=3 sent=4 \
+                target_tag=ffffffffffffffff peer_tag=0000000000000a1b \
+                outcome=answered class=no-value",
+            "shaar: dht overlap-walk-end t=42 at_ms=1 begin_ms=2 op=3 walk=4 \
+                target_tag=0000000000000005 status=done items=6 completed=true \
+                sends=7 replies=8 suppressed=9",
+            "shaar: dht overlap-pub-end t=42 at_ms=1 op=2 publication=3 \
+                target_tag=0000000000000004 status=failed acks=5 suppressed=6",
             "shaar: dht overlap-end t=42 walks=1 pubs=2 suppressed=3",
             "shaar: dht overlap-disabled t=42 reason=invalid-key",
         ]
@@ -124,7 +131,8 @@ fn a_legacy_get_sent_without_a_round_prints_without_the_field() {
     assert_eq!(
         lines,
         [
-            "shaar: dht overlap-get-sent t=42 at_ms=1 op=2 walk=3 sent=4 target_tag=0000000000000005 peer_tag=0000000000000006"
+            "shaar: dht overlap-get-sent t=42 at_ms=1 op=2 walk=3 sent=4 \
+                target_tag=0000000000000005 peer_tag=0000000000000006"
         ]
     );
 }
@@ -394,7 +402,8 @@ fn fields_outside_the_schema_are_ignored_and_never_printed() {
     assert_eq!(
         lines,
         [
-            "shaar: dht overlap-put-ack t=42 at_ms=1 op=2 publication=3 target_tag=0000000000000004 peer_tag=0000000000000005"
+            "shaar: dht overlap-put-ack t=42 at_ms=1 op=2 publication=3 \
+                target_tag=0000000000000004 peer_tag=0000000000000005"
         ]
     );
 }
@@ -445,6 +454,186 @@ fn the_trace_dispatches_overlap_lines_and_keeps_the_old_ones_unchanged() {
         lines[1].ends_with(" op=4 total_ms=3827 items=0 completed=1"),
         "{}",
         lines[1]
+    );
+}
+
+const SKIP_REASONS: &[&str] = &[
+    "ineligible-at-creation",
+    "no-matched-response",
+    "protocol-error",
+    "stored-item",
+    "round-cap",
+    "deadline",
+    "cancellation",
+    "already-used",
+    "no-new-address",
+    "no-surviving-candidate",
+];
+
+fn reseed_event(decision: impl tracing::field::Value, reason: &str) -> impl FnOnce() {
+    move || {
+        tracing::debug!(
+            target: TARGET,
+            at_ms = 1_u64, op = 2_u64, walk = 3_u64, round = 0_u64, target_tag = 5_u64,
+            initial_shortlist = 4_u64, table_size = 9_u64,
+            decision = decision, reason = reason,
+            "Overlap reseed"
+        );
+    }
+}
+
+#[test]
+fn the_reseed_label_prints_the_exact_grammar() {
+    let lines = direct(reseed_event(tracing::field::display("parked"), "none"));
+    assert_eq!(
+        lines,
+        [
+            "shaar: dht overlap-reseed t=42 at_ms=1 op=2 walk=3 round=0 \
+             target_tag=0000000000000005 initial_shortlist=4 table_size=9 \
+             decision=parked reason=none"
+        ]
+    );
+    let lines = direct(reseed_event(
+        tracing::field::display("skipped:no-new-address"),
+        "no-new-address",
+    ));
+    assert_eq!(
+        lines,
+        [
+            "shaar: dht overlap-reseed t=42 at_ms=1 op=2 walk=3 round=0 \
+             target_tag=0000000000000005 initial_shortlist=4 table_size=9 \
+             decision=skipped:no-new-address reason=no-new-address"
+        ]
+    );
+}
+
+#[test]
+fn every_reseed_decision_and_reason_token_is_accepted() {
+    let mut expected = 0;
+    let mut lines = Vec::new();
+    for decision in ["parked", "released", "offered", "deferred", "scheduled"] {
+        expected += 1;
+        lines.extend(direct(reseed_event(
+            tracing::field::display(decision),
+            if decision == "released" { "cutoff" } else { "none" },
+        )));
+    }
+    for reason in SKIP_REASONS {
+        expected += 1;
+        lines.extend(direct(reseed_event(
+            tracing::field::display(&format!("skipped:{reason}")),
+            reason,
+        )));
+    }
+    for reason in ["table-ready", "other-work-drained", "cutoff", "put-join"] {
+        lines.extend(direct(reseed_event(tracing::field::display("released"), reason)));
+        expected += 1;
+    }
+    assert_eq!(lines.len(), expected, "{lines:?}");
+    assert!(lines[4].ends_with(" decision=scheduled reason=none"), "{}", lines[4]);
+    assert!(
+        lines[9].ends_with(" decision=skipped:round-cap reason=round-cap"),
+        "{}",
+        lines[9]
+    );
+    assert!(
+        lines[18].ends_with(" decision=released reason=put-join"),
+        "{}",
+        lines[18]
+    );
+}
+
+#[test]
+fn a_malformed_reseed_decision_prints_nothing() {
+    let lines = direct(|| {
+        // Not a token of the closed decision set.
+        reseed_event(tracing::field::display("offer"), "none")();
+        // A release reason is not a skip reason behind `skipped:`.
+        reseed_event(tracing::field::display("skipped:cutoff"), "cutoff")();
+        // An empty skip reason and a bare prefix print nothing.
+        reseed_event(tracing::field::display("skipped:"), "none")();
+        reseed_event(tracing::field::display("skipped"), "none")();
+        // A reason outside the closed set prints nothing even with a valid decision.
+        reseed_event(tracing::field::display("parked"), "wrong")();
+        // Each label accepts only its own reason subset.
+        reseed_event(tracing::field::display("parked"), "invalid-key")();
+        // Mismatched decision/reason combinations print nothing.
+        reseed_event(tracing::field::display("parked"), "cutoff")();
+        reseed_event(tracing::field::display("scheduled"), "put-join")();
+        reseed_event(tracing::field::display("offered"), "deadline")();
+        reseed_event(tracing::field::display("released"), "none")();
+        reseed_event(tracing::field::display("skipped:deadline"), "none")();
+        reseed_event(tracing::field::display("skipped:no-new-address"), "deadline")();
+        tracing::debug!(target: TARGET, reason = "none", "Overlap disabled");
+        // The decision may only arrive as one text callback.
+        tracing::debug!(
+            target: TARGET,
+            at_ms = 1_u64, op = 2_u64, walk = 3_u64, round = 0_u64, target_tag = 5_u64,
+            initial_shortlist = 4_u64, table_size = 9_u64,
+            decision = tracing::field::display("parked"),
+            decision = tracing::field::display("released"),
+            reason = "none",
+            "Overlap reseed"
+        );
+    });
+    assert!(lines.is_empty(), "{lines:?}");
+}
+
+#[test]
+fn a_wrong_typed_or_missing_reseed_field_prints_nothing() {
+    let lines = direct(|| {
+        tracing::debug!(
+            target: TARGET,
+            at_ms = 1_u64, op = 2_u64, walk = 3_u64, round = 0_u64, target_tag = 5_u64,
+            initial_shortlist = 4_u64, table_size = 9_u64,
+            decision = 7_u64, reason = "none",
+            "Overlap reseed"
+        );
+        tracing::debug!(
+            target: TARGET,
+            at_ms = 1_u64, op = 2_u64, walk = 3_u64, round = 0_u64, target_tag = 5_u64,
+            initial_shortlist = 4_u64, table_size = 9_u64,
+            decision = tracing::field::display("parked"),
+            "Overlap reseed"
+        );
+        // The re-seed label keeps `round` strictly required: no legacy tolerance.
+        tracing::debug!(
+            target: TARGET,
+            at_ms = 1_u64, op = 2_u64, walk = 3_u64, target_tag = 5_u64,
+            initial_shortlist = 4_u64, table_size = 9_u64,
+            decision = tracing::field::display("parked"), reason = "none",
+            "Overlap reseed"
+        );
+        tracing::debug!(
+            target: TARGET,
+            at_ms = 1_u64, op = 2_u64, walk = 3_u64, round = 0_u64, target_tag = 5_u64,
+            decision = tracing::field::display("parked"), reason = "none",
+            "Overlap reseed"
+        );
+    });
+    assert!(lines.is_empty(), "{lines:?}");
+}
+
+#[test]
+fn the_reseed_line_travels_the_real_trace_and_keeps_the_tags() {
+    let emit = reseed_event(
+        tracing::field::display("skipped:round-cap"),
+        "round-cap",
+    );
+    let lines = through_trace(fresh_votes(), emit);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].starts_with("shaar: dht overlap-reseed t="),
+        "{}",
+        lines[0]
+    );
+    assert!(
+        lines[0].ends_with(
+            " target_tag=0000000000000005 initial_shortlist=4 table_size=9 \
+             decision=skipped:round-cap reason=round-cap"
+        ),
+        "{}",
+        lines[0]
     );
 }
 

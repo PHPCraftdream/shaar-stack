@@ -135,6 +135,23 @@ impl Actor {
         query.set_owned_reseed_eligible(
             reseed_eligible && initial_shortlist < super::reseed::RESEED_TABLE_THRESHOLD,
         );
+        // Keyed diagnostic-only metadata: the creation-time shortlist of a re-seed-mode
+        // walk, read by later `Overlap reseed` decisions. Bounded and cleared on reuse.
+        if reseed_eligible && crate::resource::overlap_enabled() {
+            let owner = self
+                .owned_resources
+                .as_mut()
+                .expect("owned actor initialized");
+            if owner.reseed_initial.len() >= 16 {
+                owner.reseed_initial.clear();
+                owner.reseed_trace_active = false;
+            }
+            owner.reseed_initial.insert(
+                operation,
+                u8::try_from(initial_shortlist).unwrap_or(u8::MAX),
+            );
+            owner.reseed_trace_active = true;
+        }
         let bootstrap_needed =
             query.closest().is_empty() || query.closest().len() < self.core.bootstrap.len();
         // A full bucket offers more closest candidates than one operation may hold in
@@ -173,6 +190,13 @@ impl Actor {
             }
         }
         if let Some(error) = query.owner_error() {
+            if self.reseed_trace_on(operation) {
+                self.trace_owned_reseed(
+                    operation,
+                    ReseedDecision::Skipped("cancellation"),
+                    ReseedReason::Cancellation,
+                );
+            }
             self.socket.cancel_owned_operation(operation);
             self.owned_resources
                 .as_mut()
@@ -209,7 +233,7 @@ impl Actor {
         }
         let target = *request.target();
         // A PUT joining the target releases a parked re-seed walk at once.
-        self.release_owned_reseed(&target);
+        self.release_owned_reseed_for_put(&target);
         if self
             .owned_resources
             .as_ref()

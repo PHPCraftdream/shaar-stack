@@ -13,7 +13,8 @@ use crate::core::put_query::PutQuery;
 use crate::core::{PutError, PutQueryError};
 use crate::resource::{
     HolderLease, OperationId, OwnedQueryCompletion, RequestBudget, RequestLease, RequestReply,
-    ResourceError, ResultBudget, ResultLease, StoreBudget, VisitedLease,
+    ReseedDecision, ReseedReason, ResourceError, ResultBudget, ResultLease, StoreBudget,
+    VisitedLease,
 };
 
 #[path = "owned_resources/admission.rs"]
@@ -114,6 +115,15 @@ pub(crate) struct OwnedActor {
     reseed_parks: HashMap<Id, ParkedReseed>,
     /// Operations that already used their single re-seed offer.
     reseed_used: HashSet<OperationId>,
+    /// Diagnostic-only initial shortlist per re-seed-mode operation (keyed trace); bounded.
+    reseed_initial: HashMap<OperationId, u8>,
+    /// True only while `reseed_initial` holds at least one entry; lets key-off paths
+    /// skip the per-operation map lookup entirely.
+    reseed_trace_active: bool,
+    /// Diagnostic-only pending marker per operation whose re-seed offer was jitter-deferred:
+    /// the `owned_get_rounds` value at deferral. At most one entry per live operation; an
+    /// actual later round increase emits the delayed `scheduled` decision exactly once.
+    reseed_deferred_rounds: HashMap<OperationId, u8>,
     request_budget: Arc<RequestBudget>,
     publication_observer: crate::resource::Observer,
 }
@@ -208,6 +218,9 @@ impl OwnedActor {
             active_puts: HashMap::new(),
             reseed_parks: HashMap::new(),
             reseed_used: HashSet::new(),
+            reseed_initial: HashMap::new(),
+            reseed_trace_active: false,
+            reseed_deferred_rounds: HashMap::new(),
             request_budget,
             publication_observer,
         }
@@ -225,7 +238,32 @@ impl OwnedActor {
                 .any(|active| active.operation == operation);
         if !live {
             self.reseed_used.remove(&operation);
+            self.reseed_initial.remove(&operation);
+            self.reseed_deferred_rounds.remove(&operation);
+            if self.reseed_initial.is_empty() {
+                self.reseed_trace_active = false;
+            }
         }
+    }
+
+    /// Whether `operation` carries keyed re-seed trace metadata. The actor-level
+    /// flag short-circuits before the map lookup, so key-off walks do no lookup.
+    pub(crate) fn reseed_trace_traced(&self, operation: OperationId) -> bool {
+        self.reseed_trace_active && self.reseed_initial.contains_key(&operation)
+    }
+
+    /// Records the diagnostic-only pending marker of a jitter-deferred re-seed offer:
+    /// the walk's `owned_get_rounds` at deferral. A no-op for untraced operations, so
+    /// the map stays bounded by the traced live operations.
+    fn mark_reseed_deferred(&mut self, operation: OperationId, rounds: u8) {
+        if self.reseed_initial.contains_key(&operation) {
+            self.reseed_deferred_rounds.insert(operation, rounds);
+        }
+    }
+
+    /// Removes and returns the pending deferral marker of `operation`.
+    fn take_reseed_deferred(&mut self, operation: OperationId) -> Option<u8> {
+        self.reseed_deferred_rounds.remove(&operation)
     }
 
     fn operation_capacity_available(&self) -> bool {

@@ -230,6 +230,29 @@ impl SocketResources {
             .map(|walks| (walks.pending_gets(), walks.open_walks()))
     }
 
+    /// Buffers one keyed re-seed decision of the walk of `operation`. A no-op without a
+    /// tracker: the key-off path does no work at all.
+    pub(crate) fn trace_reseed(
+        &mut self,
+        operation: OperationId,
+        decision: crate::resource::ReseedDecision,
+        reason: crate::resource::ReseedReason,
+        round: u8,
+        initial_shortlist: u16,
+        table_size: u16,
+    ) {
+        if let Some(walks) = self.walks.as_mut() {
+            walks.trace_reseed(
+                operation.value(),
+                decision,
+                reason,
+                round,
+                initial_shortlist,
+                table_size,
+            );
+        }
+    }
+
     /// Ends the diagnostic walk of `operation`, if one is active.
     pub(crate) fn finish_owned_walk(
         &mut self,
@@ -445,6 +468,23 @@ impl SocketResources {
 }
 
 impl super::KrpcSocket {
+    /// Buffers one keyed re-seed decision of the walk of `operation`.
+    pub(crate) fn trace_owned_reseed(
+        &mut self,
+        operation: OperationId,
+        decision: crate::resource::ReseedDecision,
+        reason: crate::resource::ReseedReason,
+        round: u8,
+        initial_shortlist: u16,
+        table_size: u16,
+    ) {
+        if let Some(owned) = self.owned.as_mut() {
+            owned
+                .resources
+                .trace_reseed(operation, decision, reason, round, initial_shortlist, table_size);
+        }
+    }
+
     /// Ends the diagnostic walk of `operation` after its requests were released.
     pub(crate) fn finish_owned_walk(
         &mut self,

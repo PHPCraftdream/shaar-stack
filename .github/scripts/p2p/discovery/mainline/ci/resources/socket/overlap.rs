@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #![forbid(unsafe_code)]
 
+use std::fmt;
 use std::net::SocketAddrV4;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -147,6 +148,70 @@ impl Class {
         }
     }
 }
+/// The transitions of the keyed `Overlap reseed` trace: one decision of the explicit
+/// re-seed walk. `Skipped` carries the closed reason that ended the walk's re-seed path.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum ReseedDecision {
+    Parked,
+    Released,
+    Offered,
+    Deferred,
+    Scheduled,
+    Skipped(&'static str),
+}
+impl fmt::Display for ReseedDecision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Parked => f.write_str("parked"),
+            Self::Released => f.write_str("released"),
+            Self::Offered => f.write_str("offered"),
+            Self::Deferred => f.write_str("deferred"),
+            Self::Scheduled => f.write_str("scheduled"),
+            Self::Skipped(reason) => write!(f, "skipped:{reason}"),
+        }
+    }
+}
+/// Why a re-seed transition happened; `none` for ordinary events.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum ReseedReason {
+    None,
+    TableReady,
+    OtherWorkDrained,
+    Cutoff,
+    PutJoin,
+    IneligibleAtCreation,
+    NoMatchedResponse,
+    ProtocolError,
+    StoredItem,
+    RoundCap,
+    Deadline,
+    Cancellation,
+    AlreadyUsed,
+    NoNewAddress,
+    NoSurvivingCandidate,
+}
+impl ReseedReason {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::TableReady => "table-ready",
+            Self::OtherWorkDrained => "other-work-drained",
+            Self::Cutoff => "cutoff",
+            Self::PutJoin => "put-join",
+            Self::IneligibleAtCreation => "ineligible-at-creation",
+            Self::NoMatchedResponse => "no-matched-response",
+            Self::ProtocolError => "protocol-error",
+            Self::StoredItem => "stored-item",
+            Self::RoundCap => "round-cap",
+            Self::Deadline => "deadline",
+            Self::Cancellation => "cancellation",
+            Self::AlreadyUsed => "already-used",
+            Self::NoNewAddress => "no-new-address",
+            Self::NoSurvivingCandidate => "no-surviving-candidate",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum Status {
     Done,
@@ -176,6 +241,8 @@ pub(crate) fn now_ms() -> u64 {
 }
 
 const WALK_EVENTS: usize = 96; // At most 192 detail lines plus one receipt per walk.
+/// Buffered `Overlap reseed` decision records per walk; further ones count as suppressed.
+const RESEED_EVENTS: usize = 8;
 const PUB_ACKS: usize = 16; // At most 16 ACK detail lines plus one receipt.
 const BATCHES: u32 = 16; // At most 16 walk and 16 publication batches per process.
 #[derive(Clone, Copy)]
@@ -199,12 +266,22 @@ enum WalkEvent {
     },
 }
 
+/// One buffered re-seed decision; `at_ms` was captured at the transition itself.
+struct ReseedEvent {
+    at_ms: u64,
+    round: u8,
+    decision: ReseedDecision,
+    initial_shortlist: u16,
+    table_size: u16,
+    reason: ReseedReason,
+}
 pub(crate) struct WalkLog {
     op: u64,
     walk: u64,
     target_tag: u64,
     departures: Vec<Departure>,
     order: Vec<WalkEvent>,
+    reseed: Vec<ReseedEvent>,
     suppressed: u32,
     /// The operation-wide round of the first departure: rounds print relative to it.
     round_base: Option<u8>,
@@ -217,6 +294,7 @@ impl WalkLog {
             target_tag,
             departures: Vec::with_capacity(WALK_EVENTS),
             order: Vec::with_capacity(WALK_EVENTS * 2),
+            reseed: Vec::with_capacity(RESEED_EVENTS),
             suppressed: 0,
             round_base: None,
         }
@@ -274,6 +352,30 @@ impl WalkLog {
             }
         }
     }
+    /// Buffers one re-seed decision; printed with the walk's batch at finish. The record is
+    /// bounded, counts through the shared suppression accounting, and never adds a tick event.
+    pub(crate) fn reseed(
+        &mut self,
+        at_ms: u64,
+        round: u8,
+        decision: ReseedDecision,
+        initial_shortlist: u16,
+        table_size: u16,
+        reason: ReseedReason,
+    ) {
+        if self.reseed.len() >= RESEED_EVENTS {
+            self.suppressed = self.suppressed.saturating_add(1);
+            return;
+        }
+        self.reseed.push(ReseedEvent {
+            at_ms,
+            round,
+            decision,
+            initial_shortlist,
+            table_size,
+            reason,
+        });
+    }
     /// Counts events dropped by the caller's own bounds.
     pub(crate) fn suppress(&mut self, amount: u32) {
         self.suppressed = self.suppressed.saturating_add(amount);
@@ -295,6 +397,20 @@ impl WalkLog {
         }
         if !reserve_batch(&counters.walks, &counters.suppressed, self.suppressed) {
             return;
+        }
+        for event in &self.reseed {
+            tracing::debug!(
+                at_ms = event.at_ms,
+                op = self.op,
+                walk = self.walk,
+                target_tag = self.target_tag,
+                round = u64::from(event.round),
+                decision = %event.decision,
+                initial_shortlist = u64::from(event.initial_shortlist),
+                table_size = u64::from(event.table_size),
+                reason = event.reason.as_str(),
+                "Overlap reseed"
+            );
         }
         let mut replies = 0u32;
         for (index, departure) in self.departures.iter().enumerate() {

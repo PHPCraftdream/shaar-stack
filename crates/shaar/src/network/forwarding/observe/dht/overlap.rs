@@ -22,12 +22,63 @@ const CLASSES: &[&str] = &[
 ];
 const STATUSES: &[&str] = &["done", "failed", "cancelled"];
 const REASONS: &[&str] = &["invalid-key"];
+const RESEED_REASONS: &[&str] = &[
+    "none",
+    "table-ready",
+    "other-work-drained",
+    "cutoff",
+    "put-join",
+    "ineligible-at-creation",
+    "no-matched-response",
+    "protocol-error",
+    "stored-item",
+    "round-cap",
+    "deadline",
+    "cancellation",
+    "already-used",
+    "no-new-address",
+    "no-surviving-candidate",
+];
+const RESEED_DECISIONS: &[&str] = &["parked", "released", "offered", "deferred", "scheduled"];
+/// Every `reason` token of either label; the label picks its own closed subset.
+const REASON_TOKENS: &[&str] = &[
+    "invalid-key",
+    "none",
+    "table-ready",
+    "other-work-drained",
+    "cutoff",
+    "put-join",
+    "ineligible-at-creation",
+    "no-matched-response",
+    "protocol-error",
+    "stored-item",
+    "round-cap",
+    "deadline",
+    "cancellation",
+    "already-used",
+    "no-new-address",
+    "no-surviving-candidate",
+];
+const RESEED_SKIP_REASONS: &[&str] = &[
+    "ineligible-at-creation",
+    "no-matched-response",
+    "protocol-error",
+    "stored-item",
+    "round-cap",
+    "deadline",
+    "cancellation",
+    "already-used",
+    "no-new-address",
+    "no-surviving-candidate",
+];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Number,
     Tag,
     Flag,
+    Decision,
+    Reason,
     Token(&'static [&'static str]),
 }
 
@@ -55,9 +106,12 @@ enum Name {
     Walks,
     Pubs,
     Reason,
+    Decision,
+    InitialShortlist,
+    TableSize,
 }
 
-const NAME_COUNT: usize = 21;
+const NAME_COUNT: usize = 24;
 
 impl Name {
     fn parse(name: &str) -> Option<Self> {
@@ -83,6 +137,9 @@ impl Name {
             "walks" => Self::Walks,
             "pubs" => Self::Pubs,
             "reason" => Self::Reason,
+            "decision" => Self::Decision,
+            "initial_shortlist" => Self::InitialShortlist,
+            "table_size" => Self::TableSize,
             _ => return None,
         })
     }
@@ -110,6 +167,9 @@ impl Name {
             Self::Walks => "walks",
             Self::Pubs => "pubs",
             Self::Reason => "reason",
+            Self::Decision => "decision",
+            Self::InitialShortlist => "initial_shortlist",
+            Self::TableSize => "table_size",
         }
     }
 
@@ -120,7 +180,8 @@ impl Name {
             Self::Outcome => Kind::Token(OUTCOMES),
             Self::Class => Kind::Token(CLASSES),
             Self::Status => Kind::Token(STATUSES),
-            Self::Reason => Kind::Token(REASONS),
+            Self::Reason => Kind::Reason,
+            Self::Decision => Kind::Decision,
             _ => Kind::Number,
         }
     }
@@ -139,6 +200,7 @@ enum Label {
     PubEnd,
     End,
     Disabled,
+    Reseed,
 }
 
 impl Label {
@@ -151,6 +213,7 @@ impl Label {
             "Overlap pub-end" => Self::PubEnd,
             "Overlap end" => Self::End,
             "Overlap disabled" => Self::Disabled,
+            "Overlap reseed" => Self::Reseed,
             _ => return None,
         })
     }
@@ -164,6 +227,7 @@ impl Label {
             Self::PubEnd => "pub-end",
             Self::End => "end",
             Self::Disabled => "disabled",
+            Self::Reseed => "reseed",
         }
     }
 
@@ -216,6 +280,17 @@ impl Label {
             ],
             Self::End => &[N::Walks, N::Pubs, N::Suppressed],
             Self::Disabled => &[N::Reason],
+            Self::Reseed => &[
+                N::AtMs,
+                N::Op,
+                N::Walk,
+                N::Round,
+                N::TargetTag,
+                N::InitialShortlist,
+                N::TableSize,
+                N::Decision,
+                N::Reason,
+            ],
         }
     }
 }
@@ -225,6 +300,8 @@ enum Value {
     Number(u64),
     Flag(bool),
     Token(&'static str),
+    /// A `skipped:<reason>` decision: the closed reason is stored for the line.
+    Skipped(&'static str),
     Wrong,
 }
 
@@ -268,6 +345,7 @@ impl Message {
 #[derive(Default)]
 struct Visitor {
     message: Message,
+    decision: Message,
     values: [Option<Value>; NAME_COUNT],
     seen: u32,
     duplicated: u32,
@@ -297,6 +375,10 @@ impl Visit for Visitor {
     fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
         if field.name() == "message" {
             self.message.push(value);
+        } else if field.name() == "decision" {
+            // The emitter renders the decision with its `Display`, so the one callback
+            // arrives here as text and is validated like any other closed token.
+            self.decision.push(value);
         } else if let Some(name) = Name::parse(field.name()) {
             self.put(name, Value::Wrong);
         }
@@ -317,9 +399,16 @@ impl Visit for Visitor {
     fn record_str(&mut self, field: &Field, value: &str) {
         if field.name() == "message" {
             self.message.overflow = true;
+        } else if field.name() == "decision" {
+            self.decision.overflow = true;
         } else if let Some(name) = Name::parse(field.name()) {
             let value = match name.kind() {
                 Kind::Token(set) => set
+                    .iter()
+                    .copied()
+                    .find(|token| *token == value)
+                    .map_or(Value::Wrong, Value::Token),
+                Kind::Reason => REASON_TOKENS
                     .iter()
                     .copied()
                     .find(|token| *token == value)
@@ -331,6 +420,22 @@ impl Visit for Visitor {
     }
 }
 
+/// The closed decision token of the re-seed label, including its `skipped:<reason>` form.
+fn decision_value(text: &str) -> Option<Value> {
+    if let Some(reason) = text.strip_prefix("skipped:") {
+        return RESEED_SKIP_REASONS
+            .iter()
+            .copied()
+            .find(|token| *token == reason)
+            .map(Value::Skipped);
+    }
+    RESEED_DECISIONS
+        .iter()
+        .copied()
+        .find(|token| *token == text)
+        .map(Value::Token)
+}
+
 /// The operator line of one overlap event, or `None` when the event is not an exact match.
 pub(super) fn line_of_event(event: &Event<'_>, since_ms: u64) -> Option<String> {
     if event.metadata().target() != TARGET {
@@ -340,11 +445,51 @@ pub(super) fn line_of_event(event: &Event<'_>, since_ms: u64) -> Option<String> 
     let mut visitor = Visitor::default();
     event.record(&mut visitor);
     let label = Label::parse(visitor.message.text()?)?;
+    if label.fields().contains(&Name::Decision) {
+        let text = visitor.decision.text()?;
+        match decision_value(text) {
+            Some(value) => visitor.put(Name::Decision, value),
+            None => return None,
+        }
+    }
+    // The `reason` field is shared by two labels; each accepts only its own subset.
+    if label.fields().contains(&Name::Reason) {
+        let allowed: &[&str] = match label {
+            Label::Reseed => RESEED_REASONS,
+            _ => REASONS,
+        };
+        match visitor.once(Name::Reason) {
+            Some(Value::Token(token)) if allowed.contains(&token) => {}
+            _ => return None,
+        }
+    }
+    // The re-seed decision and reason must combine: parked/offered/deferred/scheduled
+    // carry reason=none, released one of the four release reasons, and a
+    // skipped:<x> decision the exact skip reason x.
+    if label == Label::Reseed {
+        let combined = match (visitor.once(Name::Decision), visitor.once(Name::Reason)) {
+            (Some(Value::Token(decision)), Some(Value::Token(reason))) => match decision {
+                "parked" | "offered" | "deferred" | "scheduled" => reason == "none",
+                "released" => ["table-ready", "other-work-drained", "cutoff", "put-join"]
+                    .contains(&reason),
+                _ => false,
+            },
+            (Some(Value::Skipped(skip)), Some(Value::Token(reason))) => skip == reason,
+            _ => false,
+        };
+        if !combined {
+            return None;
+        }
+    }
     let mut line = String::with_capacity(320);
     write!(line, "shaar: dht overlap-{} t={since_ms}", label.slug()).ok()?;
     for name in label.fields() {
         // `round` is new: a legacy `get-sent` event without it still prints, minus the field.
-        if *name == Name::Round && visitor.seen & name.bit() == 0 {
+        // The re-seed label keeps `round` strictly required.
+        if *name == Name::Round
+            && *label == Label::GetSent
+            && visitor.seen & name.bit() == 0
+        {
             continue;
         }
         write!(line, " {}=", name.as_str()).ok()?;
@@ -353,6 +498,9 @@ pub(super) fn line_of_event(event: &Event<'_>, since_ms: u64) -> Option<String> 
             (Kind::Tag, Value::Number(tag)) => write!(line, "{tag:016x}"),
             (Kind::Flag, Value::Flag(flag)) => write!(line, "{flag}"),
             (Kind::Token(_), Value::Token(token)) => write!(line, "{token}"),
+            (Kind::Reason, Value::Token(token)) => write!(line, "{token}"),
+            (Kind::Decision, Value::Token(token)) => write!(line, "{token}"),
+            (Kind::Decision, Value::Skipped(reason)) => write!(line, "skipped:{reason}"),
             _ => return None,
         };
         written.ok()?;
@@ -410,6 +558,9 @@ mod tests {
             Name::Walks,
             Name::Pubs,
             Name::Reason,
+            Name::Decision,
+            Name::InitialShortlist,
+            Name::TableSize,
         ];
         assert_eq!(all.len(), NAME_COUNT);
         for (index, name) in all.iter().enumerate() {

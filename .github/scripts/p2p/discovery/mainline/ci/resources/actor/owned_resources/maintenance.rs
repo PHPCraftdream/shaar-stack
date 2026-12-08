@@ -74,6 +74,25 @@ impl Actor {
                 .retain(|target, _| owner.completions.contains_key(target));
         }
         for (target, operation) in retire {
+            // The trace reads creation metadata (`reseed_initial`) that
+            // `retire_reseed_marker` removes below, so the cancellation skip is
+            // emitted first, outside the mutable owner borrow; `reseed_trace_on`
+            // keeps the key-off fast path by checking the diagnostic itself.
+            if operation.is_some_and(|operation| self.reseed_trace_on(operation)) {
+                self.trace_owned_reseed(
+                    operation.expect("checked above"),
+                    ReseedDecision::Skipped("cancellation"),
+                    ReseedReason::Cancellation,
+                );
+                // Flush the buffered cancellation decision and earlier GET events
+                // while the keyed trace metadata is still present; once per walk.
+                self.socket.finish_owned_walk(
+                    operation.expect("checked above"),
+                    crate::resource::Status::Cancelled,
+                    false,
+                    0,
+                );
+            }
             let Some(owner) = self.owned_resources.as_mut() else {
                 continue;
             };
@@ -125,6 +144,16 @@ impl Actor {
                 .iter()
                 .filter_map(|(target, existing)| (*existing == operation).then_some(*target))
                 .collect();
+            // Explicit traced re-seed walks only: the keyed deadline skip must be
+            // traced BEFORE the walk finishes, because `finish_owned_walk` removes
+            // the keyed log and tracing afterwards merely increments suppression.
+            if self.reseed_trace_on(operation) {
+                self.trace_owned_reseed(
+                    operation,
+                    ReseedDecision::Skipped("deadline"),
+                    ReseedReason::Deadline,
+                );
+            }
             self.socket
                 .finish_owned_walk(operation, crate::resource::Status::Failed, false, 0);
             self.socket.cancel_owned_operation(operation);

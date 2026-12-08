@@ -66,6 +66,17 @@ impl Actor {
         operation: OperationId,
         error: ResourceError,
     ) {
+        let traced = self
+            .owned_resources
+            .as_ref()
+            .is_some_and(|owner| owner.reseed_trace_traced(operation));
+        if traced {
+            self.trace_owned_reseed(
+                operation,
+                ReseedDecision::Skipped("cancellation"),
+                ReseedReason::Cancellation,
+            );
+        }
         self.socket
             .finish_owned_walk(operation, crate::resource::Status::Failed, false, 0);
         self.socket.cancel_owned_operation(operation);
@@ -273,6 +284,8 @@ impl Actor {
         owner.response_operations.clear();
         owner.reseed_parks.clear();
         owner.reseed_used.clear();
+        owner.reseed_initial.clear();
+        owner.reseed_trace_active = false;
         owner.maintenance_nodes.clear();
         self.core.iterative_queries.clear();
         self.core.put_queries.clear();

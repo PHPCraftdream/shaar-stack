@@ -7,6 +7,10 @@ use super::*;
 impl Actor {
     pub(crate) fn tick_owned(&mut self) {
         if self.owned_error().is_some() {
+            // Full actor failure: drop any diagnostic-only pending deferral markers.
+            if let Some(owner) = self.owned_resources.as_mut() {
+                owner.reseed_deferred_rounds.clear();
+            }
             self.maintain_owned_puts_at(tokio::time::Instant::now());
             return;
         }
@@ -27,6 +31,15 @@ impl Actor {
             self.owned_fail(error);
             return;
         }
+        // Admitted re-seed rounds detected during the visit loop; the keyed
+        // `scheduled` trace runs after the mutable query-map borrow ends.
+        let mut admitted: Vec<(Id, OperationId)> = Vec::new();
+        // The deferred marker lookup below touches two maps per query; with the
+        // trace key off it is skipped entirely, so key-off walks pay nothing new.
+        let reseed_trace_active = self
+            .owned_resources
+            .as_ref()
+            .is_some_and(|owner| owner.reseed_trace_active);
         for (id, query) in self.core.iterative_queries.iter_mut() {
             // A parked re-seed holds its candidates until its single offer.
             if self
@@ -36,7 +49,38 @@ impl Actor {
             {
                 continue;
             }
+            // A jitter-deferred re-seed offer left a pending marker: an actual
+            // round increase on the ordinary visit loop admits the deferred round.
+            let deferred = if reseed_trace_active {
+                self.owned_resources.as_ref().and_then(|owner| {
+                    owner.operations.get(id).copied().and_then(|operation| {
+                        owner
+                            .reseed_deferred_rounds
+                            .get(&operation)
+                            .map(|rounds| (operation, *rounds))
+                    })
+                })
+            } else {
+                None
+            };
             query.visit_closest(&mut self.socket);
+            if let Some((operation, rounds_before)) = deferred {
+                if self.socket.owned_get_rounds(operation) > rounds_before {
+                    admitted.push((*id, operation));
+                }
+            }
+        }
+        for (_, operation) in admitted {
+            let consumed = self
+                .owned_resources
+                .as_mut()
+                .is_some_and(|owner| owner.take_reseed_deferred(operation).is_some());
+            if !consumed {
+                continue;
+            }
+            // Exactly once: the marker is consumed above; the trace helper emits
+            // the round as `owned_get_rounds - 1`.
+            self.trace_owned_reseed(operation, ReseedDecision::Scheduled, ReseedReason::None);
         }
         self.retire_owned_operation_errors();
         self.expire_owned_operations_at(tokio::time::Instant::now());
@@ -195,116 +239,188 @@ impl Actor {
             // all-timeout (never network-completed) walks and non-empty or
             // cap-exhausted results never park; the park rides the existing
             // tick/wake only.
-            // Deferred: a joining PUT can extend the operation deadline; that bound issue is a later leaf.
-            if !pending_put
+            // Deferred: a joining PUT can extend the operation deadline; that
+            // bound issue is a later leaf.
+            let reseed_walk = !pending_put
                 && terminal_put_failure.is_none()
-                && target != *self.core.routing_table.id()
-                && query.owned_reseed_eligible()
-            {
-                let stored_empty = !query
-                    .responses()
-                    .iter()
-                    .any(|response| matches!(response, crate::core::Response::Mutable(_)));
-                let now = tokio::time::Instant::now();
-                // Departure from the re-seed path stays strictly before the original
-                // operation deadline.
-                let original = self.socket.owned_deadline(operation).unwrap_or(now);
-                // The 10 s window starts at the walk's lookup entry (query creation),
-                // not at this park decision, so handling completion late cannot extend it.
-                let entry_window = query.owned_entry() + std::time::Duration::from_secs(10);
-                let park_deadline = original.min(entry_window);
-                let rounds_left = usize::from(self.socket.owned_get_rounds(operation))
-                    < usize::from(query.owned_effective_round_cap(&self.socket));
-                let deadline_future = self
-                    .socket
-                    .owned_deadline(operation)
-                    .is_some_and(|deadline| now < deadline);
-                let marker_unused = !self
+                && target != *self.core.routing_table.id();
+            if reseed_walk {
+                // Only walks admitted into the explicit re-seed mode carry keyed trace
+                // metadata, so ordinary walks emit nothing even with the key on. The
+                // actor-level flag short-circuits key-off walks before the lookup.
+                let traced = self
                     .owned_resources
                     .as_ref()
-                    .expect("owned actor initialized")
-                    .reseed_used
-                    .contains(&operation);
-                if stored_empty
-                    && query.owned_network_completed()
-                    && !query.owned_had_network_error()
-                    && rounds_left
-                    && query.owner_error().is_none()
-                    && deadline_future
-                    && marker_unused
-                {
-                    let parked = |id: &Id| {
-                        self.owned_resources
-                            .as_ref()
-                            .expect("owned actor initialized")
-                            .reseed_parks
-                            .contains_key(id)
-                    };
-                    let table_ready = self.core.routing_table.size()
-                        >= super::reseed::RESEED_TABLE_THRESHOLD;
-                    let cutoff = now >= entry_window;
-                    // The `any` scan runs only when neither the table threshold
-                    // nor the window cutoff has already released the walk.
-                    let other_working = !table_ready
-                        && !cutoff
-                        && self.core.iterative_queries.iter().any(|(id, other)| {
-                            !parked(id) && !other.is_done(&self.socket)
-                        });
-                    let ready_now = table_ready || !other_working;
-                    let offer_now = ready_now || cutoff;
-                    if offer_now {
-                        let owner = self
-                            .owned_resources
-                            .as_mut()
-                            .expect("owned actor initialized");
-                        owner.reseed_used.insert(operation);
-                        match self.offer_reseed_table(&mut query, now) {
-                            // Either the offered round was admitted now or its added
-                            // candidates ride a jitter-deferred `owned_next_round`:
-                            // either way the same operation keeps running on the
-                            // reinstalled walk (`is_done` stays false) and a later
-                            // tick admits the round through the existing
-                            // scheduled-round policy. No completion is delivered now.
-                            super::reseed::OfferOutcome::Scheduled
-                            | super::reseed::OfferOutcome::Deferred => {
-                                self.core.iterative_queries.insert(target, query);
-                                continue;
-                            }
-                            // An owner error was raised while adding candidates or
-                            // visiting: reinsert the query (owner error intact)
-                            // and skip completion, so the ordinary tick error
-                            // retirement handles it next tick. Completing here
-                            // could deliver success after an owner error.
-                            super::reseed::OfferOutcome::Failed => {
-                                offer_failed = true;
-                                self.core.iterative_queries.insert(target, query);
-                                continue;
-                            }
-                            // Nothing was offered (no newly eligible table node or
-                            // the original deadline has passed): fall through to
-                            // the ordinary completion below, this same tick.
-                            super::reseed::OfferOutcome::NoOffer => {}
-                        }
-                    } else if park_deadline > now {
-                        let owner = self
-                            .owned_resources
-                            .as_mut()
-                            .expect("owned actor initialized");
-                        // Once per operation: the marker is set at the park, as before.
-                        owner.reseed_used.insert(operation);
-                        owner.reseed_parks.insert(
-                            target,
-                            ParkedReseed {
-                                operation,
-                                deadline: park_deadline,
-                            },
+                    .is_some_and(|owner| owner.reseed_trace_traced(operation));
+                if !query.owned_reseed_eligible() {
+                    if traced {
+                        self.trace_owned_reseed(
+                            operation,
+                            ReseedDecision::Skipped("ineligible-at-creation"),
+                            ReseedReason::IneligibleAtCreation,
                         );
-                        // The query was removed above; keep it installed so
-                        // `service_owned_reseed_parks` (and the cutoff) can still
-                        // find the parked walk.
-                        self.core.iterative_queries.insert(target, query);
-                        continue;
                     }
+                } else {
+                    let stored_empty = !query
+                        .responses()
+                        .iter()
+                        .any(|response| matches!(response, crate::core::Response::Mutable(_)));
+                    let now = tokio::time::Instant::now();
+                    // Departure from the re-seed path stays strictly before the original
+                    // operation deadline.
+                    let original = self.socket.owned_deadline(operation).unwrap_or(now);
+                    // The 10 s window starts at the walk's lookup entry (query creation),
+                    // not at this park decision, so handling completion late cannot extend it.
+                    let entry_window = query.owned_entry() + std::time::Duration::from_secs(10);
+                    let park_deadline = original.min(entry_window);
+                    let rounds_left = usize::from(self.socket.owned_get_rounds(operation))
+                        < usize::from(query.owned_effective_round_cap(&self.socket));
+                    let deadline_future = self
+                        .socket
+                        .owned_deadline(operation)
+                        .is_some_and(|deadline| now < deadline);
+                    let marker_unused = !self
+                        .owned_resources
+                        .as_ref()
+                        .expect("owned actor initialized")
+                        .reseed_used
+                        .contains(&operation);
+                    let proceeds = stored_empty
+                        && query.owned_network_completed()
+                        && !query.owned_had_network_error()
+                        && rounds_left
+                        && query.owner_error().is_none()
+                        && deadline_future
+                        && marker_unused;
+                    if !proceeds {
+                        if traced {
+                            if !stored_empty {
+                                self.trace_owned_reseed(
+                                    operation,
+                                    ReseedDecision::Skipped("stored-item"),
+                                    ReseedReason::StoredItem,
+                                );
+                            } else if !query.owned_network_completed() {
+                                self.trace_owned_reseed(
+                                    operation,
+                                    ReseedDecision::Skipped("no-matched-response"),
+                                    ReseedReason::NoMatchedResponse,
+                                );
+                            } else if query.owned_had_network_error()
+                                || query.owner_error().is_some()
+                            {
+                                self.trace_owned_reseed(
+                                    operation,
+                                    ReseedDecision::Skipped("protocol-error"),
+                                    ReseedReason::ProtocolError,
+                                );
+                            } else if !rounds_left {
+                                self.trace_owned_reseed(
+                                    operation,
+                                    ReseedDecision::Skipped("round-cap"),
+                                    ReseedReason::RoundCap,
+                                );
+                            } else if !deadline_future {
+                                self.trace_owned_reseed(
+                                    operation,
+                                    ReseedDecision::Skipped("deadline"),
+                                    ReseedReason::Deadline,
+                                );
+                            } else {
+                                // The one-shot marker is already used: this is a
+                                // normal later referral round of an already
+                                // re-seeded eligible walk, so ordinary completion
+                                // proceeds silently with no re-seed trace.
+                            }
+                        }
+                    } else {
+                        let parked = |id: &Id| {
+                            self.owned_resources
+                                .as_ref()
+                                .expect("owned actor initialized")
+                                .reseed_parks
+                                .contains_key(id)
+                        };
+                        let table_ready = self.core.routing_table.size()
+                            >= super::reseed::RESEED_TABLE_THRESHOLD;
+                        let cutoff = now >= entry_window;
+                        // The `any` scan runs only when neither the table threshold
+                        // nor the window cutoff has already released the walk.
+                        let other_working = !table_ready
+                            && !cutoff
+                            && self.core.iterative_queries.iter().any(|(id, other)| {
+                                !parked(id) && !other.is_done(&self.socket)
+                            });
+                        let ready_now = table_ready || !other_working;
+                        let offer_now = ready_now || cutoff;
+                        if offer_now {
+                            let owner = self
+                                .owned_resources
+                                .as_mut()
+                                .expect("owned actor initialized");
+                            owner.reseed_used.insert(operation);
+                            match self.offer_reseed_table(&mut query, now) {
+                                // Either the offered round was admitted now or its added
+                                // candidates ride a jitter-deferred `owned_next_round`:
+                                // either way the same operation keeps running on the
+                                // reinstalled walk (`is_done` stays false) and a later
+                                // tick admits the round through the existing
+                                // scheduled-round policy. No completion is delivered now.
+                                super::reseed::OfferOutcome::Scheduled
+                                | super::reseed::OfferOutcome::Deferred => {
+                                    self.core.iterative_queries.insert(target, query);
+                                    continue;
+                                }
+                                // An owner error was raised while adding candidates or
+                                // visiting: reinsert the query (owner error intact)
+                                // and skip completion, so the ordinary tick error
+                                // retirement handles it next tick. Completing here
+                                // could deliver success after an owner error.
+                                super::reseed::OfferOutcome::Failed => {
+                                    offer_failed = true;
+                                    self.core.iterative_queries.insert(target, query);
+                                    continue;
+                                }
+                                // Nothing was offered (no newly eligible table node or
+                                // the original deadline has passed): fall through to
+                                // the ordinary completion below, this same tick.
+                                super::reseed::OfferOutcome::NoOffer => {}
+                            }
+                        } else if park_deadline > now {
+                            if traced {
+                                self.trace_owned_reseed(
+                                    operation,
+                                    ReseedDecision::Parked,
+                                    ReseedReason::None,
+                                );
+                            }
+                            let owner = self
+                                .owned_resources
+                                .as_mut()
+                                .expect("owned actor initialized");
+                            // Once per operation: the marker is set at the park, as before.
+                            owner.reseed_used.insert(operation);
+                            owner.reseed_parks.insert(
+                                target,
+                                ParkedReseed {
+                                    operation,
+                                    deadline: park_deadline,
+                                },
+                            );
+                            // The query was removed above; keep it installed so
+                            // `service_owned_reseed_parks` (and the cutoff) can still
+                            // find the parked walk.
+                            self.core.iterative_queries.insert(target, query);
+                            continue;
+                        } else if traced {
+                            // The window closed while other work still ran: the walk completes
+                            // on its original result instead of parking.
+                            self.trace_owned_reseed(
+                                operation,
+                                ReseedDecision::Skipped("deadline"),
+                                ReseedReason::Deadline,
+                            );
+                        }
                 }
             }
             let items: Arc<[crate::MutableItem]> = query
@@ -395,7 +511,9 @@ impl Actor {
             if query.owned_retry_at().is_some() {
                 if let Err(error) = query.retry_owned_at(&mut self.socket, now) {
                     match error {
-                        PutError::Query(PutQueryError::Resource(ResourceError::DeadlineExceeded)) => {
+                        PutError::Query(PutQueryError::Resource(
+                            ResourceError::DeadlineExceeded,
+                        )) => {
                             retry_deadline = true;
                         }
                         error => retry_errors.push((*target, error)),
@@ -445,7 +563,9 @@ impl Actor {
             })
             .collect();
         for (target, result, tids) in done_put {
-            let tids = self.core.put_queries.remove(&target).map(|query| query.transaction_ids().to_vec()).unwrap_or(tids);
+            let tids = self.core.put_queries.remove(&target)
+                .map(|query| query.transaction_ids().to_vec())
+                .unwrap_or(tids);
             self.socket.cancel_owned_transactions(&tids);
             self.owned_finish_put(target, result.clone().map(|_| ()), tids.clone());
             if let Some(senders) = self.put_senders.remove(&target) {
