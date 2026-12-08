@@ -151,12 +151,14 @@ async fn handler_slow_stream_keeps_reverse_response_after_forward_half_close() {
         let first_read_tx = Arc::new(tokio::sync::Mutex::new(Some(first_read_tx)));
         let release_first = Arc::new(tokio::sync::Semaphore::new(0));
         let release_second = Arc::new(tokio::sync::Semaphore::new(0));
+        let handler_release_first = Arc::clone(&release_first);
+        let handler_release_second = Arc::clone(&release_second);
         let handler = move |_peer: PeerKey, mut stream: super::super::ServiceStream| {
             let first_payload = first_handler_payload.clone();
             let second_payload = second_handler_payload.clone();
             let first_read_tx = Arc::clone(&first_read_tx);
-            let release_first = Arc::clone(&release_first);
-            let release_second = Arc::clone(&release_second);
+            let release_first = Arc::clone(&handler_release_first);
+            let release_second = Arc::clone(&handler_release_second);
             async move {
                 let mut got = vec![0; first_payload.len()];
                 stream.read_exact(&mut got).await.unwrap();

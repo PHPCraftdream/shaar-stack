@@ -7,15 +7,9 @@ mod rate_tests;
 use super::ForwardError;
 use crate::network::admission::budget::ChargeGuard;
 use iroh::endpoint::{RecvStream, SendStream, VarInt};
-use std::{
-    pin::Pin,
-    task::{Context, Poll},
-    time::Duration,
-};
 use tokio::{
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
-    time::{Instant, Sleep},
 };
 
 pub(super) use limited::Throttle;
@@ -83,10 +77,10 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let limiter = stream.limiter.clone();
+    let (up_limiter, down_limiter) = (stream.limiter.clone(), stream.limiter.clone());
     let (send, recv) = (&mut stream.send, &mut stream.recv);
     let up = async {
-        let bytes = if let Some(limiter) = limiter.clone() {
+        let bytes = if let Some(limiter) = up_limiter {
             let mut send = LimitedWrite::new(&mut *send, limiter);
             let copied = tokio::io::copy(&mut read, &mut send)
                 .await
@@ -106,7 +100,7 @@ where
         }
     };
     let down = async {
-        let bytes = if let Some(limiter) = limiter {
+        let bytes = if let Some(limiter) = down_limiter {
             let mut recv = LimitedRead::new(&mut *recv, limiter);
             let copied = tokio::io::copy(&mut recv, &mut write)
                 .await

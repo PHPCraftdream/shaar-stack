@@ -1,3 +1,6 @@
+//! Token bucket for a slowed stream: integer arithmetic over a supplied clock, one bucket for
+//! both directions of the stream, no allocation per packet and no task of its own.
+
 use futures::task::AtomicWaker;
 use std::{
     num::NonZeroU64,
@@ -5,8 +8,10 @@ use std::{
     time::Duration,
 };
 
+/// The most credit a bucket holds, in bytes: the initial burst and the idle clamp.
 pub(super) const BURST: u64 = 8192;
 
+/// Credit in bytes at `rate` per second; the clock is the `now` of each call, since creation.
 #[derive(Debug)]
 pub(super) struct Bucket {
     rate: NonZeroU64,
@@ -78,14 +83,15 @@ struct Waiters {
     write: AtomicWaker,
 }
 
+/// The bucket of one slowed stream with the wakers of its two directions.
 #[derive(Clone)]
-pub(super) struct Limiter {
+pub(in crate::network::forwarding) struct Limiter {
     bucket: Arc<Mutex<Bucket>>,
     waiters: Arc<Waiters>,
     start: tokio::time::Instant,
 }
 impl Limiter {
-    pub(super) fn new(rate: NonZeroU64) -> Self {
+    pub(in crate::network::forwarding) fn new(rate: NonZeroU64) -> Self {
         Self {
             bucket: Arc::new(Mutex::new(Bucket::new(rate, Duration::ZERO))),
             waiters: Arc::new(Waiters::default()),
