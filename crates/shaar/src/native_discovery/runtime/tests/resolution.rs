@@ -525,7 +525,7 @@ async fn the_route_line_observation_reports_found_from_a_real_resolve() {
 ///    adds B — newly learned, unvisited for the record target; the bootstrap is
 ///    already visited — and B promptly answers with the valid signed record. The
 ///    ORIGINAL record waiter resolves to exactly `127.0.0.1:9001`.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn parked_empty_walk_reseeds_from_a_separate_same_actor_query() {
     let (mut peer, mut owner, _clock) = setup().await;
     let item = record(0x7d, WALL);
@@ -633,11 +633,12 @@ async fn parked_empty_walk_reseeds_from_a_separate_same_actor_query() {
         .expect("bounded trigger GET delivery")
         .expect("peer B received the trigger GET and holds its reply");
 
-    // Time stays paused, so the parked walk cannot be woken by the periodic
-    // maintenance tick. Give the actor's event loop scheduling room to process
-    // the empty reply (and insert the park), then assert the original waiter is
-    // STILL PENDING — it did not complete as a CacheMiss through an immediate
-    // all-work-drained release.
+    // Real time: a paused clock would auto-advance while the runtime waits for
+    // real UDP and expire the park bound. The gated trigger query keeps other
+    // work in flight, so no maintenance tick can release the park. Give the
+    // actor's event loop scheduling room to process the empty reply (and insert
+    // the park), then assert the original waiter is STILL PENDING — it did not
+    // complete as a CacheMiss through an immediate all-work-drained release.
     for _ in 0..16 {
         tokio::task::yield_now().await;
     }
@@ -652,7 +653,6 @@ async fn parked_empty_walk_reseeds_from_a_separate_same_actor_query() {
         still_pending,
         "the parked record walk must not complete while the trigger query is gated"
     );
-    tokio::time::resume();
 
     // Open the gate: peer B answers the trigger GET immediately with the referral
     // to peer C and NO item — this expected response inserts B into the ordinary
