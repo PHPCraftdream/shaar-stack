@@ -75,3 +75,8 @@ if [ "$receipts" != "1" ]; then
     echo "expected exactly one SDK_CONSUMER_COMPOSED_OK receipt, found $receipts" >&2
     exit 1
 fi
+paths=$(grep -c '^SDK_CONSUMER_COMPOSED_PATH=native$' "$output_file" || true)
+if [ "$paths" != "1" ]; then
+    echo "expected exactly one SDK_CONSUMER_COMPOSED_PATH=native line, found $paths" >&2
+    exit 1
+fi
