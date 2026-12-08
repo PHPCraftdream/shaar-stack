@@ -109,16 +109,19 @@ impl AddressKey {
             .map_err(|e| IdentityError::Io(std::io::Error::other(e)))?
     }
 
-    /// The portable text form of this key: the versioned base58 identity format. It IS the
-    /// secret; the buffer is zeroized on drop.
+    /// The portable text form: base58 of a version byte, an address-key kind byte, the seed
+    /// and a checksum. NOT interchangeable with an identity-key text. Zeroized buffer.
     pub fn export_text(&self) -> Result<Zeroizing<String>, IdentityError> {
-        super::store::text::encode(&self.0)
+        super::store::text::encode(&self.0, super::store::text::KeyKind::Address)
     }
 
-    /// Reads a key from its portable text form. A text that is not a key, or whose checksum
-    /// does not match, is refused; the errors never echo any part of `text`.
+    /// Reads an ADDRESS key from text; not-a-key and bad checksums are refused, an
+    /// identity-key text is a `KeyKindMismatch`. Errors never echo any part of `text`.
     pub fn import_text(text: &str) -> Result<Self, IdentityError> {
-        Ok(Self(super::store::text::decode(text)?))
+        Ok(Self(super::store::text::decode(
+            text,
+            super::store::text::KeyKind::Address,
+        )?))
     }
 
     #[cfg(test)]
@@ -597,17 +600,11 @@ mod facade_tests {
 
     #[test]
     fn bad_text_is_refused_without_echoing_it() {
-        let versioned = |version: u8| {
-            let mut payload = vec![version];
-            payload.extend_from_slice(&[0x11; 32]);
-            payload.extend_from_slice(&[0x22; 4]);
-            bs58::encode(&payload).into_string()
-        };
         let cases: Vec<String> = vec![
             String::new(),
             "   \t\n ".to_owned(),
             "!!! not base58 at all !!!".to_owned(),
-            versioned(2),
+            bs58::encode(&[0x11; 38]).into_string(),
             bs58::encode(&[0x11; 16]).into_string(),
         ];
         for text in &cases {
@@ -619,10 +616,6 @@ mod facade_tests {
                 "error echoed the input: {rendered}"
             );
         }
-        assert!(matches!(
-            AddressKey::import_text(&versioned(2)),
-            Err(IdentityError::KeyChecksum) | Err(IdentityError::InvalidKeyText)
-        ));
     }
 
     #[tokio::test]

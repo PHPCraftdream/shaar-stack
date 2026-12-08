@@ -150,7 +150,12 @@ let client = Client::builder(client_identity, server.address())
 ```
 
 The snippet shows key configuration only: it does not set up a usable admitted pair — the Server here is built with an empty default allowlist, and a Server must be given an `allow` (or allowlist file) entry for each Client it admits.
-`export_text` returns a zeroizing buffer; it is the secret itself, so store it
+`AddressKey::export_text` emits the ADDRESS-key kind (its own kind byte in the
+checksummed body), so its text is NOT interchangeable with an `Identity` text:
+importing one as the other fails with the typed `KeyKindMismatch`. Texts of the earlier
+version 1 carry no kind and are refused as `InvalidKeyText`; binary key files are unchanged, so
+re-export such a key from its file. It returns a
+zeroizing buffer; it is the secret itself, so store it
 where the identity key would be stored. A key file, when one is used, keeps the
 same owner-only rules as the identity key file.
 
@@ -163,12 +168,13 @@ same owner-only rules as the identity key file.
 | `Identity::create_new(path).await -> Result<Identity, IdentityError>` | Creates the key file exclusively; never overwrites. |
 | `Identity::load(path).await` | Loads an existing file; malformed, inaccessible or insecure-permission files are errors. |
 | `Identity::load_or_create(path).await` | Loads, or creates only if the file did not exist when opened; under a race the loser gets an error, not a second identity. |
-| `Identity::export_text()`, `Identity::from_text(&str)` | The portable text form of the identity (base58 with a checksum) and its in-memory import: no file, no runtime. Wrong characters, length, version or checksum are typed errors (`InvalidKeyText`, `KeyChecksum`) that never echo the text. The format is shared with `AddressKey`, so an identity text also decodes as an address key and the other way round: keep the two secrets apart. The text is the secret itself. |
+| `Identity::export_text()`, `Identity::from_text(&str)` | The portable text form of the IDENTITY key: base58 of a version byte, an identity kind byte, the 32-byte seed and a checksum; `from_text` imports it in memory: no file, no runtime. Wrong characters, length, version or checksum are typed errors (`InvalidKeyText`, `KeyChecksum`) and an address-key text is refused as `KeyKindMismatch`; the errors never echo the text. The kind byte makes the text NOT interchangeable with an `AddressKey` text: keep the two secrets apart. The text is the secret itself. |
+| `AddressKey::export_text()`, `AddressKey::import_text(&str)` | The portable text form of the ADDRESS key: base58 of a version byte, an address-key kind byte, the 32-byte seed and a checksum; `import_text` imports it in memory. Wrong characters, length, version or checksum are typed errors and an identity-key text is refused as `KeyKindMismatch`; the errors never echo the text. The kind byte makes the text NOT interchangeable with an `Identity` text. The text is the secret itself and is returned in a zeroizing buffer. |
 | `public_key_bytes() -> [u8; 32]` | Ed25519 public key. |
 | `peer_id_bytes() -> [u8; 38]` | libp2p PeerId bytes. |
 | `ygg_address() -> Ipv6Addr` | Key-derived Yggdrasil address (one-way). |
 
-`IdentityError`: `AlreadyExists`, `Io(std::io::Error)` (its text may contain the path), `InvalidFormat`, `InsecurePermissions`, `NotARegularFile`, plus the text and password variants `InvalidKeyText`, `KeyChecksum`, `PasswordRequired`, `WrongPassword`, `PasswordMismatch`; `Identity::load_with_password(path, password)` opens an encrypted key file. `Identity::import_text(path, text).await` creates a new key file from portable text and never overwrites. `Debug` output of `Identity` is redacted and there is no seed accessor. A complete key-creation program is [`examples/keygen.rs`](examples/keygen.rs).
+`IdentityError`: `AlreadyExists`, `Io(std::io::Error)` (its text may contain the path), `InvalidFormat`, `InsecurePermissions`, `NotARegularFile`, plus the text variants `InvalidKeyText`, `KeyChecksum`, `KeyKindMismatch` and the password variants `PasswordRequired`, `WrongPassword`, `PasswordMismatch`; `Identity::load_with_password(path, password)` opens an encrypted key file. `Identity::import_text(path, text).await` creates a new key file from an identity-key text and never overwrites. `Debug` output of `Identity` is redacted and there is no seed accessor. A complete key-creation program is [`examples/keygen.rs`](examples/keygen.rs).
 
 ## `shaar::identity::provision`
 

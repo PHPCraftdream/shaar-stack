@@ -34,6 +34,10 @@ pub(crate) mod hit;
 )]
 pub(crate) mod ygg;
 
+// The next leaf wires these budget items into the product stream admission.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod budget;
+
 /// The addresses a bind tries, in order (leaf SET-1b). With a port of zero on an address that is
 /// not loopback, the ports of the fixed set in the order of the endpoint's own key come first, so
 /// that the port is known to anyone who knows the key; a busy one is skipped, and the address

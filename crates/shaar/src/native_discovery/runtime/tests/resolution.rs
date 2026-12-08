@@ -300,20 +300,16 @@ async fn real_empty_get_is_a_cache_miss_and_signed_invalid_profile_cannot_poison
     // entry + 10 s park cutoff is only a MAXIMUM and the CacheMiss is returned well
     // inside the original deadline — no product timeout needs widening.
     let mut request = Box::pin(owner.resolve_until(key, Instant::now() + Duration::from_secs(10)));
-    let (served_tx, served_rx) = tokio::sync::oneshot::channel::<()>();
-    let mut served_tx = Some(served_tx);
-    async fn empty_server(
-        peer: &mut LoopbackPeer,
-        key: &[u8; 32],
-        served: &mut Option<tokio::sync::oneshot::Sender<()>>,
-    ) {
+    // Counts the GETs the peer captured. The count is raised BEFORE the reply is sent, so a
+    // walk that ends is always preceded by it; a signal sent after the reply would race with
+    // the immediate release of the walk (the walk may end first, which is legitimate).
+    let served = std::cell::Cell::new(0_u32);
+    async fn empty_server(peer: &mut LoopbackPeer, key: &[u8; 32], served: &std::cell::Cell<u32>) {
         let target = MutableItem::target_from_key(key, None);
         loop {
             let (source, transaction) = peer.capture_get(target).await;
+            served.set(served.get() + 1);
             peer.reply_empty_get(source, &transaction).await;
-            if let Some(sender) = served.take() {
-                let _ = sender.send(());
-            }
         }
     }
     // Every GET is answered immediately with the empty token-only reply, so the empty
@@ -327,23 +323,20 @@ async fn real_empty_get_is_a_cache_miss_and_signed_invalid_profile_cannot_poison
     // which the product maps to a policy CacheMiss before the original deadline
     // (`prepare_query`: an empty network batch is a miss; only a completion after
     // the original deadline substitutes `DeadlineExceeded`).
-    tokio::time::timeout(Duration::from_secs(15), async {
+    let empty = tokio::time::timeout(Duration::from_secs(15), async {
         tokio::select! {
-            first_empty = served_rx => first_empty.expect("first empty batch served"),
-            result = &mut request => panic!(
-                "walk must serve its first empty batch first: {result:?}"
-            ),
-            _ = empty_server(&mut peer, valid.key(), &mut served_tx) => {
+            result = &mut request => result,
+            _ = empty_server(&mut peer, valid.key(), &served) => {
                 unreachable!("serve until completion")
             }
         }
     })
     .await
     .expect("bounded first empty walk");
-    let empty = tokio::select! {
-        result = &mut request => result,
-        _ = empty_server(&mut peer, valid.key(), &mut served_tx) => unreachable!("serve until completion"),
-    };
+    assert!(
+        served.get() >= 1,
+        "the walk must not end before its first empty batch is served: {empty:?}"
+    );
     assert!(matches!(
         empty,
         Err(RuntimeError::Resolve(ResolveError::Policy(

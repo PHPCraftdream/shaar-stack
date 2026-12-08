@@ -104,7 +104,7 @@ pub(super) fn command() -> Command {
         .subcommand_required(true)
         .subcommand(
             Command::new("export")
-                .about("Write the key as text to a new private file, or print it")
+                .about("Write this IDENTITY key as text; not interchangeable with an address-key text: it goes to a new private file, or is printed")
                 .arg(
                     Arg::new("out")
                         .long("out")
@@ -121,7 +121,7 @@ pub(super) fn command() -> Command {
         )
         .subcommand(
             Command::new("import")
-                .about("Create the key file from a text made by `key export`")
+                .about("Create the key file from an identity-key text made by `key export`; address-key texts are a different kind and are refused")
                 .arg(
                     Arg::new("from")
                         .long("from")
