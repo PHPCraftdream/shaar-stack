@@ -470,8 +470,9 @@ pub(super) fn line_of_event(event: &Event<'_>, since_ms: u64) -> Option<String> 
         let combined = match (visitor.once(Name::Decision), visitor.once(Name::Reason)) {
             (Some(Value::Token(decision)), Some(Value::Token(reason))) => match decision {
                 "parked" | "offered" | "deferred" | "scheduled" => reason == "none",
-                "released" => ["table-ready", "other-work-drained", "cutoff", "put-join"]
-                    .contains(&reason),
+                "released" => {
+                    ["table-ready", "other-work-drained", "cutoff", "put-join"].contains(&reason)
+                }
                 _ => false,
             },
             (Some(Value::Skipped(skip)), Some(Value::Token(reason))) => skip == reason,
@@ -486,10 +487,7 @@ pub(super) fn line_of_event(event: &Event<'_>, since_ms: u64) -> Option<String> 
     for name in label.fields() {
         // `round` is new: a legacy `get-sent` event without it still prints, minus the field.
         // The re-seed label keeps `round` strictly required.
-        if *name == Name::Round
-            && *label == Label::GetSent
-            && visitor.seen & name.bit() == 0
-        {
+        if *name == Name::Round && *label == Label::GetSent && visitor.seen & name.bit() == 0 {
             continue;
         }
         write!(line, " {}=", name.as_str()).ok()?;

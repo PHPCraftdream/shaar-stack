@@ -515,7 +515,11 @@ fn every_reseed_decision_and_reason_token_is_accepted() {
         expected += 1;
         lines.extend(direct(reseed_event(
             tracing::field::display(decision),
-            if decision == "released" { "cutoff" } else { "none" },
+            if decision == "released" {
+                "cutoff"
+            } else {
+                "none"
+            },
         )));
     }
     for reason in SKIP_REASONS {
@@ -526,11 +530,18 @@ fn every_reseed_decision_and_reason_token_is_accepted() {
         )));
     }
     for reason in ["table-ready", "other-work-drained", "cutoff", "put-join"] {
-        lines.extend(direct(reseed_event(tracing::field::display("released"), reason)));
+        lines.extend(direct(reseed_event(
+            tracing::field::display("released"),
+            reason,
+        )));
         expected += 1;
     }
     assert_eq!(lines.len(), expected, "{lines:?}");
-    assert!(lines[4].ends_with(" decision=scheduled reason=none"), "{}", lines[4]);
+    assert!(
+        lines[4].ends_with(" decision=scheduled reason=none"),
+        "{}",
+        lines[4]
+    );
     assert!(
         lines[9].ends_with(" decision=skipped:round-cap reason=round-cap"),
         "{}",
@@ -563,7 +574,10 @@ fn a_malformed_reseed_decision_prints_nothing() {
         reseed_event(tracing::field::display("offered"), "deadline")();
         reseed_event(tracing::field::display("released"), "none")();
         reseed_event(tracing::field::display("skipped:deadline"), "none")();
-        reseed_event(tracing::field::display("skipped:no-new-address"), "deadline")();
+        reseed_event(
+            tracing::field::display("skipped:no-new-address"),
+            "deadline",
+        )();
         tracing::debug!(target: TARGET, reason = "none", "Overlap disabled");
         // The decision may only arrive as one text callback.
         tracing::debug!(
@@ -616,10 +630,7 @@ fn a_wrong_typed_or_missing_reseed_field_prints_nothing() {
 
 #[test]
 fn the_reseed_line_travels_the_real_trace_and_keeps_the_tags() {
-    let emit = reseed_event(
-        tracing::field::display("skipped:round-cap"),
-        "round-cap",
-    );
+    let emit = reseed_event(tracing::field::display("skipped:round-cap"), "round-cap");
     let lines = through_trace(fresh_votes(), emit);
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(

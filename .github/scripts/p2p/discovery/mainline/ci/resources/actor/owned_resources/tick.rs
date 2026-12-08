@@ -421,6 +421,7 @@ impl Actor {
                                 ReseedReason::Deadline,
                             );
                         }
+                    }
                 }
             }
             let items: Arc<[crate::MutableItem]> = query
