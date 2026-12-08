@@ -204,9 +204,11 @@ pub(crate) fn parse_named(
     program: &'static str,
     args: impl IntoIterator<Item = String>,
 ) -> Result<Invocation, ParseError> {
+    let args: Vec<String> = args.into_iter().collect();
+    let key_operand = key::secret_operand_command(&args);
     let matches = command_named(program)
         .try_get_matches_from(args)
-        .map_err(ParseError::Clap)?;
+        .map_err(|error| ParseError::Clap(key::redact_operand_error(key_operand, error)))?;
     let (name, sub) = matches.subcommand().expect("a subcommand is required");
     Ok(match name {
         "init" => {

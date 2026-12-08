@@ -487,6 +487,31 @@ fn key_subcommands_parse_and_never_take_the_text_from_an_argument() {
     }
 }
 
+#[test]
+fn a_positional_key_text_operand_is_redacted() {
+    const SENTINEL: &str = "SECRETOPERANDSENTINELXYZ123";
+    const HINT: &str = "it is never taken from an argument";
+    for parts in [
+        &["key", "import", SENTINEL][..],
+        &["key", "export", SENTINEL],
+    ] {
+        match refused(parts) {
+            ParseError::Clap(error) => {
+                assert_eq!(
+                    error.kind(),
+                    clap::error::ErrorKind::UnknownArgument,
+                    "{parts:?}"
+                );
+                assert_eq!(error.exit_code(), 2, "{parts:?}");
+                let rendered = error.to_string();
+                assert!(!rendered.contains(SENTINEL), "{parts:?}: {rendered}");
+                assert!(rendered.contains(HINT), "{parts:?}: {rendered}");
+            }
+            other => panic!("{parts:?}: {other:?}"),
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_key_moves_between_two_data_directories_and_is_never_overwritten() {
     let first = Fixture::new();
