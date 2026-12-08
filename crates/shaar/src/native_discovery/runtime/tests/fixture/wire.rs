@@ -371,6 +371,8 @@ impl LoopbackPeer {
     /// Parked-walk re-seed case: `nodes` referrals go only to the query's private shortlist;
     /// ONLY the responder `(id, source)` of an expected response enters the shared routing table.
     /// Target/method-aware single receive loop; EVERY datagram answered immediately.
+    /// The referral reply uses its own id (`0x44`): the table refuses a same-IP node whose
+    /// id equals a stored one, so reusing B's id `0x42` would keep B out of the table.
     pub(crate) async fn serve_target_aware_bootstrap(
         &mut self,
         record_target: n0_mainline::Id,
@@ -386,7 +388,7 @@ impl LoopbackPeer {
             let (source, transaction, method, target) = self.recv_query("bootstrap receive").await;
             let reply = match (method.as_slice(), target) {
                 (b"get", Some(actual)) if actual == synthetic_target => {
-                    Self::referral_reply([0x42; 20], &node, &transaction)
+                    Self::referral_reply([0x44; 20], &node, &transaction)
                 }
                 (b"get", _) => response(&transaction, ReplyKind::Get),
                 _ => Self::other_reply(&method, &transaction).expect("bootstrap KRPC method"),
