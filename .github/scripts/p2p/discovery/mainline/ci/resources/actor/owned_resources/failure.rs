@@ -97,6 +97,7 @@ impl Actor {
             if let Some(owner) = self.owned_resources.as_mut() {
                 if !has_active {
                     owner.operations.remove(&target);
+                    owner.reseed_parks.remove(&target);
                 }
                 owner.response_operations.remove(&operation);
                 if let Some(waiters) = owner.completions.remove(&target) {
@@ -119,6 +120,7 @@ impl Actor {
 
         if let Some(owner) = self.owned_resources.as_mut() {
             owner.response_operations.remove(&operation);
+            owner.retire_reseed_marker(operation);
 
             if owner.maintenance == Some(operation) {
                 owner.maintenance = None;
@@ -174,6 +176,8 @@ impl Actor {
                 self.core.put_queries.remove(&target);
                 if let Some(owner) = self.owned_resources.as_mut() {
                     owner.operations.remove(&target);
+                    owner.retire_reseed_marker(operation);
+                    owner.reseed_parks.remove(&target);
                     owner.response_operations.remove(&operation);
                 }
                 self.socket.retire_owned_put_deadline(target);
@@ -267,6 +271,8 @@ impl Actor {
         }
         owner.maintenance = None;
         owner.response_operations.clear();
+        owner.reseed_parks.clear();
+        owner.reseed_used.clear();
         owner.maintenance_nodes.clear();
         self.core.iterative_queries.clear();
         self.core.put_queries.clear();

@@ -58,6 +58,24 @@ def run(archive: Path, destination: Path, receipt: dict | None = None) -> tuple[
         overlap = overlap_path.read_text(encoding="utf-8")
         if not overlap:
             raise AssertionError("generated overlap module is empty")
+        reseed = (root / prepare.RESEED_RESOURCE).read_text(encoding="utf-8")
+        if "service_owned_reseed_parks" not in reseed or "release_owned_reseed" not in reseed:
+            raise AssertionError("generated reseed module is missing its park service")
+        owned_handle = (root / prepare.OWNER).read_text(encoding="utf-8")
+        if "resolve_mutable_until_reseeded" not in owned_handle:
+            raise AssertionError("owned handle is missing the explicit re-seed admission API")
+        actor_source = (root / "src/actor.rs").read_text(encoding="utf-8")
+        if "owned_admission_mode(target, sender, deadline, request_lease, hint, reseed)" not in actor_source:
+            raise AssertionError("actor admission mode dispatch missing")
+        if "mod reseed_tests;" not in actor_source:
+            raise AssertionError("reseed test module declaration missing")
+        reseed_tests = (root / prepare.RESEED_TESTS).read_text(encoding="utf-8")
+        if "Conditional re-seed of a still-open GET" not in reseed_tests:
+            raise AssertionError("generated reseed tests module is missing its re-seed coverage")
+        query_source = (root / "src/core/iterative_query.rs").read_text(encoding="utf-8")
+        for identifier in ("owned_table_candidate_eligible", "owned_had_network_error"):
+            if identifier not in query_source:
+                raise AssertionError(f"generated iterative query source is missing {identifier}")
         actor = (root / "src/actor.rs").read_text(encoding="utf-8")
         if actor.count("actor.process_owned_publication_message(message, from);") != 1:
             raise AssertionError("owned actor publication dispatch mismatch")
@@ -66,6 +84,8 @@ def run(archive: Path, destination: Path, receipt: dict | None = None) -> tuple[
         wrapper = (root / prepare.OWNED_ACTOR).read_text(encoding="utf-8")
         if "self.process_message" not in wrapper or "self.owned_note_response" not in wrapper:
             raise AssertionError("owned actor wrapper behavior mismatch")
+        if "self.owned_note_error(transaction_id)" not in wrapper:
+            raise AssertionError("owned actor wrapper error dispatch missing")
         socket_path = root / "src/actor/socket.rs"
         socket = socket_path.read_text(encoding="utf-8")
         if socket.count("is_expected_owned_publication_response(") != 2:
@@ -120,6 +140,14 @@ def run(archive: Path, destination: Path, receipt: dict | None = None) -> tuple[
 
     def altered_owned_completion(root, receipt):
         path = root / prepare.OWNED_COMPLETION
+        path.write_bytes(path.read_bytes() + b"\n")
+
+    def altered_reseed_resource(root, receipt):
+        path = root / prepare.RESEED_RESOURCE
+        path.write_bytes(path.read_bytes() + b"\n")
+
+    def altered_reseed_tests(root, receipt):
+        path = root / prepare.RESEED_TESTS
         path.write_bytes(path.read_bytes() + b"\n")
 
     def ownership_recipe_drift(root, receipt):
@@ -233,6 +261,8 @@ def run(archive: Path, destination: Path, receipt: dict | None = None) -> tuple[
         "altered-owned-actor": lambda: rejected("altered-owned-actor", altered_owned_actor),
         "altered-query-resource-tests": lambda: rejected("altered-query-resource-tests", altered_query_resource_tests),
         "altered-owned-completion": lambda: rejected("altered-owned-completion", altered_owned_completion),
+        "altered-reseed-resource": lambda: rejected("altered-reseed-resource", altered_reseed_resource),
+        "altered-reseed-tests": lambda: rejected("altered-reseed-tests", altered_reseed_tests),
         "ownership-recipe-drift": lambda: rejected("ownership-recipe-drift", ownership_recipe_drift),
         "coordinated-resource-mutation": lambda: rejected("coordinated-resource-mutation", coordinated_resource_source_mutation),
         "altered-ingress-source": lambda: rejected("altered-ingress-source", altered_ingress_source),

@@ -42,13 +42,17 @@ impl RuntimeOwner {
             .reader
             .as_mut()
             .map(|reader| reader.begin(key, tokio::time::Instant::now()));
-        // The hint only reports freshness: the policy window applied to the item's `seq`
-        // with the exact clock sample this lookup already acquired for the resolver; the
-        // unchanged policy still judges the batch at the commit.
+        // The mode is explicit, not inferred: the product remote-record resolve opts
+        // in, at admission, through `resolve_mutable_until_reseeded` — the design's
+        // public sibling of `resolve_mutable_until_with_hint` on the recipe-generated
+        // `n0-mainline` `OwnedDhtHandle` (`.github/scripts/p2p/discovery/mainline/owner.rs`).
+        // The freshness hint only reports the policy freshness window applied to each
+        // item's `seq` with the exact clock sample this lookup already acquired; it
+        // never gates the conditional re-seed of a normally finished empty walk.
         let hint = Some(crate::native_discovery::policy::freshness_hint_for_seq(
             sample.wall_us,
         ));
-        let dht = handle.resolve_mutable_until_with_hint(target, deadline, hint);
+        let dht = handle.resolve_mutable_until_reseeded(target, deadline, hint);
         tokio::pin!(dht);
         let result = loop {
             tokio::select! {

@@ -84,9 +84,34 @@ impl OwnedDhtHandle {
         deadline: tokio::time::Instant,
         hint: Option<crate::resource::FreshnessHint>,
     ) -> Result<OwnedQueryCompletion, ResourceError> {
+        self.resolve_mutable_mode(target, deadline, hint, false).await
+    }
+
+    /// Sibling of `resolve_mutable_until_with_hint` that opts this resolve, explicitly
+    /// and at admission, into the conditional re-seed of a normally finished empty walk:
+    /// the walk may park once, bounded by min(original deadline, park entry + 10 s), and
+    /// re-seed from the grown routing table within the same operation. The mode is never
+    /// inferred from the freshness predicate.
+    /// cancel-safe: NO — cancellation requests actor cleanup but does not join it.
+    pub async fn resolve_mutable_until_reseeded(
+        &self,
+        target: crate::Id,
+        deadline: tokio::time::Instant,
+        hint: Option<crate::resource::FreshnessHint>,
+    ) -> Result<OwnedQueryCompletion, ResourceError> {
+        self.resolve_mutable_mode(target, deadline, hint, true).await
+    }
+
+    async fn resolve_mutable_mode(
+        &self,
+        target: crate::Id,
+        deadline: tokio::time::Instant,
+        hint: Option<crate::resource::FreshnessHint>,
+        reseed: bool,
+    ) -> Result<OwnedQueryCompletion, ResourceError> {
         let mut trace = GetTrace::start();
         let result = self
-            .resolve_mutable_traced(target, deadline, hint, &mut trace)
+            .resolve_mutable_traced(target, deadline, hint, reseed, &mut trace)
             .await;
         trace.finish(&result);
         result
@@ -97,6 +122,7 @@ impl OwnedDhtHandle {
         target: crate::Id,
         deadline: tokio::time::Instant,
         hint: Option<crate::resource::FreshnessHint>,
+        reseed: bool,
         trace: &mut GetTrace,
     ) -> Result<OwnedQueryCompletion, ResourceError> {
         let entry = tokio::time::Instant::now();
@@ -127,6 +153,7 @@ impl OwnedDhtHandle {
             deadline,
             request_lease,
             hint,
+            reseed,
         ));
         trace.stage = 2;
         let result_receiver = match tokio::time::timeout_at(deadline, admission_receiver)
