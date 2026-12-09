@@ -14,14 +14,9 @@ use tokio::time::{Instant, sleep_until, timeout_at};
 use super::model::{ConfigError, Decision, Event, Millis, Mode, PathKind, PolicyConfig};
 use super::policy::PathPolicy;
 
+// The seam has no consumer yet (ADAPTER-B wires it), so it is not re-exported.
 mod adapter;
 mod adapter_registry;
-
-pub(crate) use adapter::{
-    AdapterError, Bearer, ByteStream, OverlayAdapter, QuicHandshake, QuicPath, check_enabled,
-    register_adapter,
-};
-pub(crate) use adapter_registry::{AdapterRegistry, AdapterRegistryBuilder};
 
 /// A dial ended without a connection. The policy only needs to know that it failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

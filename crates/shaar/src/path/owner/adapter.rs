@@ -228,6 +228,7 @@ pub(crate) fn check_enabled(registry: &BackupRegistry, id: BackupId) -> Result<(
 
 #[cfg(test)]
 mod adapter_tests {
+    use std::pin::Pin;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -251,7 +252,9 @@ mod adapter_tests {
         ready_in: Duration,
         closed: bool,
         closes: Arc<Mutex<usize>>,
-        close_ready_at: Option<Instant>,
+        /// Absolute time before which a close stays pending; shared so a test can set it
+        /// after the adapter is borrowed as a trait object.
+        close_ready_at: Arc<Mutex<Option<Instant>>>,
     }
 
     impl FakeAdapter {
@@ -264,9 +267,13 @@ mod adapter_tests {
                 ready_in: Duration::from_millis(5),
                 closed: false,
                 closes: Arc::clone(&closes),
-                close_ready_at: None,
+                close_ready_at: Arc::new(Mutex::new(None)),
             };
             (adapter, closes)
+        }
+
+        fn close_gate(&self) -> Arc<Mutex<Option<Instant>>> {
+            Arc::clone(&self.close_ready_at)
         }
 
         fn mismatching(mut self) -> Self {
@@ -328,7 +335,8 @@ mod adapter_tests {
                 if self.closed {
                     return Ok(());
                 }
-                if let Some(target) = self.close_ready_at {
+                let gate = *self.close_ready_at.lock().expect("close gate");
+                if let Some(target) = gate {
                     sleep_until(target).await;
                 }
                 self.closed = true;
@@ -405,6 +413,7 @@ mod adapter_tests {
         let (mut second, _) = FakeAdapter::new(2, false);
         let (third, _) = FakeAdapter::new(3, true);
         let mut third = third.mismatching();
+        let close_gate = first.close_gate();
         let mut adapters: [&mut dyn OverlayAdapter; 3] = [&mut first, &mut second, &mut third];
         let mut registry = RegistryBuilder::new();
         assert!(register_adapter(&mut registry, &*adapters[0]).is_ok());
@@ -450,8 +459,8 @@ mod adapter_tests {
             adapters[1].accept(deadline).await,
             Err(AdapterError::NotEnabled(BackupId::RELAY))
         ));
-        adapters[0].close_ready_at = Some(Instant::now() + Duration::from_millis(10));
-        let target = adapters[0].close_ready_at.expect("close target");
+        let target = Instant::now() + Duration::from_millis(10);
+        *close_gate.lock().expect("close gate") = Some(target);
         assert!(
             tokio::time::timeout(Duration::from_millis(3), adapters[0].close())
                 .await

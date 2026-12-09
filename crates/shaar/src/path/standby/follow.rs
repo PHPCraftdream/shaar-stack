@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use tokio::time::{Instant, sleep_until};
 
-use super::super::model::{Decision, Event, PathKind};
+use super::super::model::{BackupId, Decision, Event, PathKind};
 use super::super::owner::Dialer;
 #[cfg(test)]
 use super::NativeObservation;
