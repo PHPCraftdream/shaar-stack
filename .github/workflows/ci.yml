@@ -24,6 +24,11 @@ on:
         type: boolean
         required: false
         default: false
+      precise_updates:
+        description: Optional precise lock updates; entries are manifest|name@old|new
+        type: string
+        required: false
+        default: ''
 permissions:
   contents: read
 concurrency:
@@ -67,6 +72,7 @@ jobs:
     timeout-minutes: 90
     env:
       RUSTUP_TOOLCHAIN: "1.99.1"
+      PRECISE_UPDATES: ${{ inputs.precise_updates }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
@@ -81,6 +87,7 @@ jobs:
         with:
           selection: '{"native_graph":true,"relay":false,"dns":false,"resolver":false,"kad":false}'
           resolve_only: "true"
+          precise_updates: ${{ inputs.precise_updates }}
       - name: Resolve native graph candidate
         run: python -I .github/probes/native-graph/ci.py resolve
       - name: Preserve native graph candidate evidence
@@ -112,7 +119,6 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    # Full Windows retains three isolated graph captures after workspace tests.
     timeout-minutes: ${{ fromJSON(needs.plan.outputs.selection).full && matrix.os == 'windows-latest' && 120 || 90 }}
     env:
       RUSTUP_TOOLCHAIN: "1.99.1"
@@ -503,7 +509,6 @@ jobs:
             ${{ runner.temp }}/shaar-driver-*.log
           if-no-files-found: warn
       # --locked rejects mismatches with the lock graph without regenerating it.
-      # Full test runs are executed only in CI.
       - name: cargo fmt
         if: fromJSON(needs.plan.outputs.selection).rust
         shell: bash
