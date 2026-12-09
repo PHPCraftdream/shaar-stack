@@ -15,7 +15,8 @@ use std::sync::atomic::Ordering;
 use tokio::sync::Notify;
 use tokio::sync::watch;
 
-use super::super::transport::{AnswerSet, Limits, WireError};
+use super::super::transport::{Limits, WireError};
+use super::super::wire::AnswerSet;
 use super::descriptor::{EndpointDesc, EndpointKind, OperatorId, ProviderId};
 use super::engine::{AttemptClient, Clock, Selector};
 use super::outcome::{Outcome, VerifiedAddress};

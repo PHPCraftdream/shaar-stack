@@ -28,7 +28,8 @@ use tokio::time::Instant;
 
 use self::flight::Flight;
 use self::plan::{Plan, Step, Witness, build_plan, common, independent, snapshot_candidates};
-use super::super::transport::{AnswerSet, Limits, WireError, ask_a};
+use super::super::transport::{Limits, WireError, ask_a};
+use super::super::wire::AnswerSet;
 use super::cache::{AnswerCache, MAX_TTL_SECS};
 use super::descriptor::EndpointDesc;
 use super::health::{Availability, Health};
@@ -431,7 +432,7 @@ async fn drive(
         Plan::Pair(first, second) => (first, second),
         Plan::Nothing(outcome) => return outcome,
     };
-    let mut used_keys = vec![first.endpoint_key(), second.endpoint_key()];
+    let used_keys = vec![first.endpoint_key(), second.endpoint_key()];
     let mut witnesses: Vec<Witness> = Vec::new();
     let (step_first, step_second) = tokio::join!(
         run_attempt(
