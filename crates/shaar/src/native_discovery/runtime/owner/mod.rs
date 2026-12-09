@@ -49,6 +49,25 @@ impl RuntimeError {
     pub(crate) fn trace_token(&self) -> String {
         flight::trace_token(self)
     }
+
+    /// Whether this is the typed empty-record cache miss, matched by enum structure and never
+    /// by the rendered trace token.
+    pub(crate) fn is_cache_miss(&self) -> bool {
+        matches!(
+            self,
+            RuntimeError::Resolve(ResolveError::Policy(
+                crate::native_discovery::policy::RecordError::CacheMiss,
+            ))
+        )
+    }
+
+    /// Builds the real typed cache miss so in-crate tests can feed it without networking.
+    #[cfg(test)]
+    pub(crate) fn cache_miss_for_tests() -> Self {
+        RuntimeError::Resolve(ResolveError::Policy(
+            crate::native_discovery::policy::RecordError::CacheMiss,
+        ))
+    }
 }
 
 pub(super) enum Command {

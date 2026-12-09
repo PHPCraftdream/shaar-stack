@@ -665,4 +665,6 @@ fn snapshot(address: EndpointAddr) -> Vec<TransportAddr> {
 }
 
 #[cfg(test)]
+mod held_lookup_retry_tests;
+#[cfg(test)]
 mod tests;

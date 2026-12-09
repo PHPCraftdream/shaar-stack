@@ -579,6 +579,12 @@ impl SharedResources {
         operation.release(relay).await
     }
 
+    /// Clones the composition status watch, so a held lookup can stop on `Status::Closed`.
+    /// Synchronous and cancel-safe: it never takes the slot lock.
+    pub(crate) fn status_receiver(&self) -> watch::Receiver<Status> {
+        self.shared.status_rx.clone()
+    }
+
     pub(crate) async fn resolve(&self, key: EndpointId) -> Result<ResolvedAddresses, RuntimeError> {
         self.resolve_with_freshness(key, false).await
     }
