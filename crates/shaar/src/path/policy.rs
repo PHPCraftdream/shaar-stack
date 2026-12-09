@@ -129,9 +129,11 @@ impl PathPolicy {
             Event::AttemptFailed { attempt } => self.attempt_failed(now, attempt),
             // The Yggdrasil variants are compatibility aliases of the generalized
             // `(id, generation)` backup evidence for `BackupId::YGGDRASIL`.
+            #[cfg(test)]
             Event::YggdrasilReady { generation } => {
                 self.observe_backup(now, BackupId::YGGDRASIL, generation, true);
             }
+            #[cfg(test)]
             Event::YggdrasilDown { generation } => {
                 self.observe_backup(now, BackupId::YGGDRASIL, generation, false);
             }
@@ -207,12 +209,15 @@ impl PathPolicy {
 
     /// The first enabled and up backup in rank order; readiness order of the
     /// evidence cannot win over the registry rank.
-    fn usable_backup(&self) -> Option<BackupId> {
+    fn usable_backup(&self) -> Option<BackupSlot> {
+        if self.mode != Mode::Standby {
+            return None;
+        }
         self.backups
             .iter()
             .flatten()
-            .map(|slot| slot.id)
-            .find(|id| self.backup_up(*id))
+            .copied()
+            .find(|slot| slot.link.up)
     }
 
     fn observe_native(&mut self, now: Millis, generation: u64, up: bool) {
@@ -339,53 +344,46 @@ impl PathPolicy {
     /// Native always ranks first; among backups the registry rank decides, so a
     /// lower-ranked backup cannot displace a usable higher-ranked one.
     fn select_payload(&mut self, now: Millis) -> Option<Decision> {
-        let usable = self.usable_backup();
+        let best = self.usable_backup();
+        let active_backup_up = match self.active {
+            Some(PathKind::Backup(active)) => self.backup_up(active),
+            _ => false,
+        };
         let chosen = match self.active {
             None if self.native.up => Some(Decision::Use(PathKind::Native)),
-            None => usable.map(|id| Decision::Use(PathKind::Backup(id))),
+            None => best.map(|slot| Decision::Use(PathKind::Backup(slot.id))),
             Some(PathKind::Native) if self.native.up => None,
             Some(PathKind::Native) => {
                 let expired = now >= self.native.since.saturating_add(self.config.loss_grace);
-                match (expired, usable) {
+                match (expired, best) {
                     (false, _) => None,
-                    (true, Some(id)) => Some(Decision::Use(PathKind::Backup(id))),
+                    (true, Some(slot)) => Some(Decision::Use(PathKind::Backup(slot.id))),
                     (true, None) => Some(Decision::NoPath),
                 }
             }
-            Some(PathKind::Backup(active)) if !self.backup_up(active) => {
+            Some(PathKind::Backup(active)) if !active_backup_up => {
                 if self.native.up {
-                    Some(Decision::Use(PathKind::Native))
+                    let higher_backup = best.is_some_and(|best| best.id < active);
+                    if higher_backup {
+                        best.map(|best| Decision::Use(PathKind::Backup(best.id)))
+                    } else {
+                        Some(Decision::Use(PathKind::Native))
+                    }
                 } else {
-                    // The active backup is gone; if another enabled backup is
-                    // usable, take the best one at once instead of emitting
-                    // NoPath over evidence already in hand.
-                    self.usable_backup()
-                        .map(|best| Decision::Use(PathKind::Backup(best)))
+                    // The active backup is gone; use the best remaining candidate.
+                    best.map(|best| Decision::Use(PathKind::Backup(best.id)))
                         .or(Some(Decision::NoPath))
                 }
             }
             Some(PathKind::Backup(active)) => {
                 let held = now >= self.native.since.saturating_add(self.config.stable_hold);
-                // With equal injected-clock timestamps for the native recovery
-                // and the usable active backup, the hold must not depend on
-                // which evidence arrived first: rank decides, so native wins
-                // at once. A backup that became usable strictly earlier keeps
-                // the documented stable hold.
-                let simultaneous = self.native.up
-                    && self
-                        .backup_index(active)
-                        .and_then(|index| self.backups[index])
-                        .is_some_and(|slot| slot.link.since == self.native.since);
+                let simultaneous =
+                    self.native.up && best.is_some_and(|slot| slot.link.since == self.native.since);
                 if self.native.up && (held || simultaneous) {
                     Some(Decision::Use(PathKind::Native))
-                } else if self.native.up {
-                    None
                 } else {
-                    // A higher-ranked backup that became ready later takes
-                    // priority at once; a lower-ranked one never displaces.
-                    self.usable_backup()
-                        .filter(|best| *best != active)
-                        .map(|best| Decision::Use(PathKind::Backup(best)))
+                    best.filter(|best| best.id < active)
+                        .map(|best| Decision::Use(PathKind::Backup(best.id)))
                 }
             }
         };

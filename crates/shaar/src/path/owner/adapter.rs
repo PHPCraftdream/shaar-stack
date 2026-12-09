@@ -26,22 +26,46 @@ use crate::network::{FailureKind, Session};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AdapterError {
     /// The bearer or its handshake failed; the cause is classified.
+    #[cfg_attr(
+        test,
+        expect(dead_code, reason = "reserved for carrier implementations")
+    )]
     Unavailable(FailureKind),
     /// The deadline of the dial, the acceptance or the close passed.
     Deadline,
     /// The adapter, or the consumed capability, is closed.
+    #[cfg_attr(
+        test,
+        expect(dead_code, reason = "reserved for carrier implementations")
+    )]
     Closed,
     /// The adapter has no free slot for another bearer.
+    #[cfg_attr(
+        test,
+        expect(dead_code, reason = "reserved for carrier implementations")
+    )]
     Capacity,
     /// The adapter cannot take this bearer kind.
+    #[cfg_attr(
+        test,
+        expect(dead_code, reason = "reserved for carrier implementations")
+    )]
     Unsupported,
     /// The remote identity does not match the expected peer.
     PeerMismatch,
     /// The peer was denied by the adapter's own admission.
+    #[cfg_attr(
+        test,
+        expect(dead_code, reason = "reserved for carrier implementations")
+    )]
     AccessDenied,
     /// The handshake bytes or the negotiated protocol were invalid.
     Protocol,
     /// The adapter's circuit or retry budget is spent.
+    #[cfg_attr(
+        test,
+        expect(dead_code, reason = "reserved for carrier implementations")
+    )]
     CircuitLimit,
     /// Registration: the same backup id was already registered.
     Duplicate(BackupId),
@@ -78,8 +102,9 @@ pub(crate) enum Bearer {
 
 /// The carrier-supplied bounded handshake; only an admitted carrier can build
 /// one, and the path code never constructs a `Session` itself.
-pub(crate) type QuicHandshake =
-    Box<dyn FnOnce(Instant) -> Pin<Box<dyn Future<Output = Result<Session, AdapterError>> + Send>>>;
+pub(crate) type QuicHandshakeFuture =
+    Pin<Box<dyn Future<Output = Result<Session, AdapterError>> + Send + 'static>>;
+pub(crate) type QuicHandshake = Box<dyn FnOnce(Instant) -> QuicHandshakeFuture + Send + 'static>;
 
 /// Private owned capability of one future backup carrier.
 #[cfg_attr(
@@ -90,7 +115,7 @@ pub(crate) type QuicHandshake =
     )
 )]
 pub(crate) struct QuicPath {
-    handshake: Option<QuicHandshake>,
+    handshake: QuicHandshake,
 }
 
 #[cfg_attr(
@@ -103,21 +128,17 @@ pub(crate) struct QuicPath {
 impl QuicPath {
     /// Wraps the carrier's own bounded admission handshake.
     pub(crate) fn new(handshake: QuicHandshake) -> Self {
-        Self {
-            handshake: Some(handshake),
-        }
+        Self { handshake }
     }
 
-    /// Consumes the capability once into the bounded handshake ending at
-    /// `deadline`; a consumed capability answers `Closed`.
-    pub(crate) fn handshake(
-        mut self,
-        deadline: Instant,
-    ) -> Pin<Box<dyn Future<Output = Result<Session, AdapterError>> + '_>> {
-        match self.handshake.take() {
-            Some(handshake) => handshake(deadline),
-            None => Box::pin(std::future::ready(Err(AdapterError::Closed))),
-        }
+    /// Consumes the capability into a bounded handshake ending at `deadline`.
+    pub(crate) fn handshake(self, deadline: Instant) -> QuicHandshakeFuture {
+        let handshake = (self.handshake)(deadline);
+        Box::pin(async move {
+            tokio::time::timeout_at(deadline, handshake)
+                .await
+                .unwrap_or(Err(AdapterError::Deadline))
+        })
     }
 }
 
@@ -207,17 +228,17 @@ pub(crate) fn check_enabled(registry: &BackupRegistry, id: BackupId) -> Result<(
 
 #[cfg(test)]
 mod adapter_tests {
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use super::super::adapter_registry::AdapterRegistryBuilder;
     use super::{
-        AdapterError, BackupId, Bearer, OverlayAdapter, RegistryBuilder, RegistryError,
-        check_enabled, register_adapter,
+        AdapterError, BackupId, Bearer, OverlayAdapter, QuicHandshake, RegistryBuilder,
+        RegistryError, check_enabled, register_adapter,
     };
     use crate::identity::{Identity, PeerKey};
-    use std::future::Future;
-    use std::pin::Pin;
-    use std::sync::{Arc, Mutex};
+    use crate::network::Session;
+    use tokio::io::AsyncReadExt;
     use tokio::time::{Instant, sleep_until};
 
     /// A scripted adapter. Its dial answers from flags instead of real I/O, and
@@ -230,6 +251,7 @@ mod adapter_tests {
         ready_in: Duration,
         closed: bool,
         closes: Arc<Mutex<usize>>,
+        close_ready_at: Option<Instant>,
     }
 
     impl FakeAdapter {
@@ -242,6 +264,7 @@ mod adapter_tests {
                 ready_in: Duration::from_millis(5),
                 closed: false,
                 closes: Arc::clone(&closes),
+                close_ready_at: None,
             };
             (adapter, closes)
         }
@@ -273,11 +296,13 @@ mod adapter_tests {
                 if self.mismatch || expected != expected_peer() {
                     return Err(AdapterError::PeerMismatch);
                 }
-                sleep_until(Instant::now() + self.ready_in).await;
+                sleep_until(deadline.min(Instant::now() + self.ready_in)).await;
                 if Instant::now() >= deadline {
                     return Err(AdapterError::Deadline);
                 }
-                Ok(Bearer::Bytes(Box::new(std::io::Cursor::new(Vec::new()))))
+                Ok(Bearer::Bytes(Box::new(std::io::Cursor::new(
+                    b"adapter-payload".to_vec(),
+                ))))
             })
         }
 
@@ -292,7 +317,9 @@ mod adapter_tests {
                 if Instant::now() >= deadline {
                     return Err(AdapterError::Deadline);
                 }
-                Ok(Bearer::Bytes(Box::new(std::io::Cursor::new(Vec::new()))))
+                Ok(Bearer::Bytes(Box::new(std::io::Cursor::new(
+                    b"adapter-payload".to_vec(),
+                ))))
             })
         }
 
@@ -300,6 +327,9 @@ mod adapter_tests {
             Box::pin(async move {
                 if self.closed {
                     return Ok(());
+                }
+                if let Some(target) = self.close_ready_at {
+                    sleep_until(target).await;
                 }
                 self.closed = true;
                 *self.closes.lock().expect("close log") += 1;
@@ -353,7 +383,18 @@ mod adapter_tests {
             check_enabled(&registry, unknown),
             Err(AdapterError::NotEnabled(unknown))
         );
-        assert_eq!(check_enabled(&registry, BackupId::YGGDRASIL), Ok(()));
+        assert_eq!(
+            check_enabled(&registry, BackupId::YGGDRASIL),
+            Err(AdapterError::NotEnabled(BackupId::YGGDRASIL))
+        );
+        let mut positive = RegistryBuilder::new();
+        positive
+            .register(BackupId::YGGDRASIL.raw())
+            .expect("register Yggdrasil");
+        assert_eq!(
+            check_enabled(&positive.build(), BackupId::YGGDRASIL),
+            Ok(())
+        );
     }
 
     /// Turns red if the seam is not object safe, if a disabled adapter dials,
@@ -374,10 +415,19 @@ mod adapter_tests {
             check_enabled(&registry, BackupId::RELAY),
             Err(AdapterError::NotEnabled(BackupId::RELAY))
         );
-        assert!(matches!(
-            adapters[0].dial(expected_peer(), deadline).await,
-            Ok(Bearer::Bytes(_))
-        ));
+        let mut bearer = adapters[0]
+            .dial(expected_peer(), deadline)
+            .await
+            .expect("dial");
+        let Bearer::Bytes(ref mut stream) = bearer else {
+            panic!("expected byte bearer");
+        };
+        let mut payload = Vec::new();
+        stream
+            .read_to_end(&mut payload)
+            .await
+            .expect("read payload");
+        assert_eq!(payload, b"adapter-payload");
         assert!(matches!(
             adapters[1].dial(expected_peer(), deadline).await,
             Err(AdapterError::NotEnabled(BackupId::RELAY))
@@ -386,13 +436,32 @@ mod adapter_tests {
             adapters[2].dial(expected_peer(), deadline).await,
             Err(AdapterError::PeerMismatch)
         ));
-        let offer = adapters[0].accept(deadline).await;
-        assert!(matches!(offer, Ok(Bearer::Bytes(_))));
+        let mut offer = adapters[0].accept(deadline).await.expect("accept");
+        let Bearer::Bytes(ref mut stream) = offer else {
+            panic!("expected byte bearer");
+        };
+        let mut accepted_payload = Vec::new();
+        stream
+            .read_to_end(&mut accepted_payload)
+            .await
+            .expect("read payload");
+        assert_eq!(accepted_payload, b"adapter-payload");
         assert!(matches!(
             adapters[1].accept(deadline).await,
             Err(AdapterError::NotEnabled(BackupId::RELAY))
         ));
+        adapters[0].close_ready_at = Some(Instant::now() + Duration::from_millis(10));
+        let target = adapters[0].close_ready_at.expect("close target");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(3), adapters[0].close())
+                .await
+                .is_err()
+        );
+        assert!(Instant::now() < target);
+        assert_eq!(*first_closes.lock().expect("close log"), 0);
         assert_eq!(adapters[0].close().await, Ok(()));
+        assert_eq!(Instant::now(), target);
+        assert_eq!(*first_closes.lock().expect("close log"), 1);
         assert_eq!(adapters[0].close().await, Ok(()));
         assert_eq!(*first_closes.lock().expect("close log"), 1);
     }
@@ -407,9 +476,27 @@ mod adapter_tests {
             adapter.dial(expected_peer(), expired).await,
             Err(AdapterError::Deadline)
         ));
-        let handshake = Box::new(move |_deadline: Instant| {
+        let deadline = Instant::now() + Duration::from_millis(3);
+        adapter.ready_in = Duration::from_millis(10);
+        assert!(matches!(
+            adapter.dial(expected_peer(), deadline).await,
+            Err(AdapterError::Deadline)
+        ));
+        assert_eq!(Instant::now(), deadline);
+
+        let pending: QuicHandshake = Box::new(move |_deadline: Instant| {
+            Box::pin(std::future::pending::<Result<Session, AdapterError>>())
+        });
+        let path = super::QuicPath::new(pending);
+        let deadline = Instant::now() + Duration::from_millis(7);
+        assert!(matches!(
+            path.handshake(deadline).await,
+            Err(AdapterError::Deadline)
+        ));
+        assert_eq!(Instant::now(), deadline);
+
+        let handshake: QuicHandshake = Box::new(move |_deadline: Instant| {
             Box::pin(std::future::ready(Err(AdapterError::Protocol)))
-                as Pin<Box<dyn Future<Output = Result<Session, AdapterError>> + Send>>
         });
         let capability = Bearer::Quic(super::QuicPath::new(handshake));
         let Bearer::Quic(path) = capability else {
@@ -436,10 +523,19 @@ mod adapter_tests {
         assert!(registry.contains(BackupId::YGGDRASIL));
         let retained = registry.get_mut(BackupId::YGGDRASIL).expect("retained");
         let deadline = Instant::now() + Duration::from_millis(50);
-        assert!(matches!(
-            retained.dial(expected_peer(), deadline).await,
-            Ok(Bearer::Bytes(_))
-        ));
+        let mut bearer = retained
+            .dial(expected_peer(), deadline)
+            .await
+            .expect("dial");
+        let Bearer::Bytes(ref mut stream) = bearer else {
+            panic!("expected byte bearer");
+        };
+        let mut payload = Vec::new();
+        stream
+            .read_to_end(&mut payload)
+            .await
+            .expect("read payload");
+        assert_eq!(payload, b"adapter-payload");
         assert_eq!(*closes.lock().expect("close log"), 0);
         retained.close().await.expect("close");
         assert_eq!(*closes.lock().expect("close log"), 1);

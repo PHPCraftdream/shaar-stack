@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use tokio::time::{Instant, sleep_until};
 
-use super::super::model::{BackupId, Decision, Event, PathKind};
+use super::super::model::{Decision, Event, PathKind};
 use super::super::owner::Dialer;
 #[cfg(test)]
 use super::NativeObservation;
@@ -50,11 +50,11 @@ where
                 .link
                 .as_ref()
                 .map(|_| (PathKind::Native, self.native.generation)),
-            PathKind::Backup(id) if id == BackupId::YGGDRASIL => self
+            PathKind::Yggdrasil => self
                 .fallback
                 .link
                 .as_ref()
-                .map(|_| (PathKind::Backup(id), self.fallback.generation)),
+                .map(|_| (PathKind::Yggdrasil, self.fallback.generation)),
             // No other backup has a carrier side in this owner yet.
             PathKind::Backup(_) => None,
         }

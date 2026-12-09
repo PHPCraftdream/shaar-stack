@@ -20,23 +20,9 @@ use super::adapter::{AdapterError, OverlayAdapter};
         reason = "exercised by the path adapter tests; carriers wire it in later leaves"
     )
 )]
+#[derive(Default)]
 pub(crate) struct AdapterRegistryBuilder {
-    adapters: Vec<Box<dyn OverlayAdapter>>,
-}
-
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "exercised by the path adapter tests; carriers wire it in later leaves"
-    )
-)]
-impl Default for AdapterRegistryBuilder {
-    fn default() -> Self {
-        Self {
-            adapters: Vec::new(),
-        }
-    }
+    adapters: Vec<(BackupId, Box<dyn OverlayAdapter>)>,
 }
 
 #[cfg_attr(
@@ -60,13 +46,13 @@ impl AdapterRegistryBuilder {
         adapter: Box<dyn OverlayAdapter>,
     ) -> Result<(), AdapterError> {
         let id = adapter.id();
-        if self.adapters.iter().any(|known| known.id() == id) {
+        if self.adapters.iter().any(|(known, _)| *known == id) {
             return Err(AdapterError::Duplicate(id));
         }
         if self.adapters.len() >= MAX_BACKUPS {
             return Err(AdapterError::InvalidConfig("backup registry is full"));
         }
-        self.adapters.push(adapter);
+        self.adapters.push((id, adapter));
         Ok(())
     }
 
@@ -75,7 +61,7 @@ impl AdapterRegistryBuilder {
     /// immutable; the only mutation is `iter_mut` over the retained objects.
     pub(crate) fn build(self) -> AdapterRegistry {
         let mut adapters = self.adapters;
-        adapters.sort_by_key(|adapter| adapter.id());
+        adapters.sort_by_key(|(id, _)| *id);
         AdapterRegistry { adapters }
     }
 }
@@ -89,7 +75,7 @@ impl AdapterRegistryBuilder {
     )
 )]
 pub(crate) struct AdapterRegistry {
-    adapters: Vec<Box<dyn OverlayAdapter>>,
+    adapters: Vec<(BackupId, Box<dyn OverlayAdapter>)>,
 }
 
 #[cfg_attr(
@@ -112,21 +98,23 @@ impl AdapterRegistry {
 
     /// Whether `id` is enabled.
     pub(crate) fn contains(&self, id: BackupId) -> bool {
-        self.adapters.iter().any(|known| known.id() == id)
+        self.adapters.iter().any(|(known, _)| *known == id)
     }
 
     /// The enabled adapters for exclusive mutation, always in ascending rank
     /// order: dialing needs `&mut self`, so traversal hands out `&mut` guards
     /// one at a time with no locks or clones. Membership and order stay frozen.
-    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = &mut dyn OverlayAdapter> {
-        self.adapters.iter_mut().map(|adapter| adapter.as_mut())
+    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = &mut (dyn OverlayAdapter + 'static)> {
+        self.adapters
+            .iter_mut()
+            .map(|(_, adapter)| adapter.as_mut())
     }
 
     /// The retained adapter registered under `id`, if any. The returned
     /// reference is the very object that was registered, not a clone.
-    pub(crate) fn get_mut(&mut self, id: BackupId) -> Option<&mut dyn OverlayAdapter> {
-        for adapter in &mut self.adapters {
-            if adapter.id() == id {
+    pub(crate) fn get_mut(&mut self, id: BackupId) -> Option<&mut (dyn OverlayAdapter + 'static)> {
+        for (known, adapter) in &mut self.adapters {
+            if *known == id {
                 return Some(adapter.as_mut());
             }
         }

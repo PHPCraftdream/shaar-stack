@@ -33,7 +33,7 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use super::model::{BackupId, ConfigError, Event, Millis, Mode, PathKind, PolicyConfig};
+use super::model::{ConfigError, Event, Millis, Mode, PathKind, PolicyConfig};
 use super::owner::{DialError, Dialer};
 use super::policy::PathPolicy;
 
@@ -162,7 +162,7 @@ where
                 .link
                 .as_ref()
                 .map(|l| Route::Native(Arc::clone(l))),
-            PathKind::Backup(id) if id == BackupId::YGGDRASIL => self
+            PathKind::Yggdrasil => self
                 .fallback
                 .link
                 .as_ref()

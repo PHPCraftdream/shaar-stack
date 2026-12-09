@@ -21,7 +21,10 @@ pub(crate) struct BackupId(u8);
 impl BackupId {
     /// The Yggdrasil standby route: the first backup by rank.
     pub(crate) const YGGDRASIL: Self = Self(1);
-    /// Reserved rank of the future relay bearer, after the Yggdrasil standby.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "reserved for the future relay adapter")
+    )]
     pub(crate) const RELAY: Self = Self(2);
 
     /// Builds an id from a raw number; zero is not a valid backup identity.
@@ -68,10 +71,10 @@ impl PathKind {
             reason = "documents the ordering; callers rank through the registry"
         )
     )]
-    pub(crate) fn rank(&self) -> u8 {
+    pub(crate) fn rank(&self) -> u16 {
         match self {
             Self::Native => 0,
-            Self::Backup(id) => id.raw().saturating_add(1),
+            Self::Backup(id) => u16::from(id.raw()),
         }
     }
 }
@@ -173,9 +176,11 @@ pub(crate) enum Event {
     /// A requested native attempt ended without a connection. Attempt numbers are
     /// unique for the lifetime of the policy, so a late report cannot cancel a newer attempt.
     AttemptFailed { attempt: u64 },
+    #[cfg(test)]
     /// The Yggdrasil route of this generation proved ready (authenticated probe delivered).
     /// Compatibility alias of `BackupReady` for `BackupId::YGGDRASIL`.
     YggdrasilReady { generation: u64 },
+    #[cfg(test)]
     /// The Yggdrasil route of this generation was lost.
     /// Compatibility alias of `BackupDown` for `BackupId::YGGDRASIL`.
     YggdrasilDown { generation: u64 },

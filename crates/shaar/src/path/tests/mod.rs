@@ -442,14 +442,123 @@ mod backup_rank_tests {
         assert_eq!(policy.step(0, down(unknown, 1)), Decision::Wait);
     }
 
+    #[test]
+    fn a_higher_ranked_backup_takes_relay_while_native_hold_is_pending() {
+        let ygg = BackupId::YGGDRASIL;
+        let relay = BackupId::RELAY;
+        let mut policy = multi_backup(Mode::Standby);
+        assert_eq!(
+            policy.step(0, ready(relay, 1)),
+            Decision::Use(PathKind::Backup(relay))
+        );
+        assert_eq!(
+            policy.step(100, Event::NativeUp { generation: 1 }),
+            Decision::Wait
+        );
+        assert_eq!(policy.active(), Some(PathKind::Backup(relay)));
+        assert_eq!(
+            policy.step(150, ready(ygg, 1)),
+            Decision::Use(PathKind::Yggdrasil)
+        );
+        assert_eq!(policy.active(), Some(PathKind::Yggdrasil));
+        assert_eq!(policy.step(5_099, Event::Tick), Decision::Wait);
+        assert_eq!(
+            policy.step(5_100, Event::Tick),
+            Decision::Use(PathKind::Native)
+        );
+        assert_eq!(policy.active(), Some(PathKind::Native));
+    }
+
+    #[test]
+    fn simultaneous_native_ygg_ready_beats_active_relay_in_both_orders() {
+        let ygg = BackupId::YGGDRASIL;
+        let relay = BackupId::RELAY;
+        for ygg_first in [true, false] {
+            let mut policy = multi_backup(Mode::Standby);
+            assert_eq!(
+                policy.step(0, ready(relay, 1)),
+                Decision::Use(PathKind::Backup(relay))
+            );
+            if ygg_first {
+                assert_eq!(
+                    policy.step(100, ready(ygg, 1)),
+                    Decision::Use(PathKind::Yggdrasil)
+                );
+                assert_eq!(
+                    policy.step(100, Event::NativeUp { generation: 1 }),
+                    Decision::Use(PathKind::Native)
+                );
+            } else {
+                assert_eq!(
+                    policy.step(100, Event::NativeUp { generation: 1 }),
+                    Decision::Wait
+                );
+                assert_eq!(
+                    policy.step(100, ready(ygg, 1)),
+                    Decision::Use(PathKind::Native)
+                );
+            }
+            assert_eq!(policy.active(), Some(PathKind::Native));
+        }
+    }
+
+    #[test]
+    fn native_after_ygg_readiness_waits_full_hold() {
+        let ygg = BackupId::YGGDRASIL;
+        let relay = BackupId::RELAY;
+        let mut policy = multi_backup(Mode::Standby);
+        assert_eq!(
+            policy.step(0, ready(relay, 1)),
+            Decision::Use(PathKind::Backup(relay))
+        );
+        assert_eq!(
+            policy.step(100, ready(ygg, 1)),
+            Decision::Use(PathKind::Backup(ygg))
+        );
+        assert_eq!(
+            policy.step(200, Event::NativeUp { generation: 1 }),
+            Decision::Wait
+        );
+        assert_eq!(policy.step(5_199, Event::Tick), Decision::Wait);
+        assert_eq!(
+            policy.step(5_200, Event::Tick),
+            Decision::Use(PathKind::Native)
+        );
+        assert_eq!(policy.active(), Some(PathKind::Native));
+    }
+
+    #[test]
+    fn higher_ranked_backup_takes_relay_while_native_down_then_native_holds() {
+        let ygg = BackupId::YGGDRASIL;
+        let relay = BackupId::RELAY;
+        let mut policy = multi_backup(Mode::Standby);
+        assert_eq!(
+            policy.step(0, ready(relay, 1)),
+            Decision::Use(PathKind::Backup(relay))
+        );
+        assert_eq!(
+            policy.step(100, ready(ygg, 1)),
+            Decision::Use(PathKind::Backup(ygg))
+        );
+        assert_eq!(
+            policy.step(200, Event::NativeUp { generation: 1 }),
+            Decision::Wait
+        );
+        assert_eq!(policy.step(5_199, Event::Tick), Decision::Wait);
+        assert_eq!(
+            policy.step(5_200, Event::Tick),
+            Decision::Use(PathKind::Native)
+        );
+        assert_eq!(policy.active(), Some(PathKind::Native));
+    }
+
     /// Keeps `Millis` and the trace helpers visible for the module contract.
     #[test]
     fn the_rank_helper_is_deterministic_for_every_kind() {
         assert_eq!(PathKind::Native.rank(), 0);
-        assert_eq!(PathKind::Yggdrasil.rank(), 2);
-        assert_eq!(
-            PathKind::Backup(BackupId::RELAY).rank(),
-            PathKind::Yggdrasil.rank() + 1
-        );
+        assert_eq!(PathKind::Yggdrasil.rank(), 1);
+        assert_eq!(PathKind::Backup(BackupId::RELAY).rank(), 2);
+        assert_eq!(PathKind::Backup(BackupId::new(254).unwrap()).rank(), 254);
+        assert_eq!(PathKind::Backup(BackupId::new(255).unwrap()).rank(), 255);
     }
 }
