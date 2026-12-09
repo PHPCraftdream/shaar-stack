@@ -108,4 +108,23 @@ impl super::super::KrpcSocket {
             .as_ref()
             .map_or(0, |owned| owned.resources.operation_rpc_len(operation))
     }
+
+    /// Test-only: installs a fixture walk tracker with an explicit key, so a scenario
+    /// runs the diagnostic key-on without the process key or any env access (finding 2).
+    pub(crate) fn owned_install_walk_tracker_for_test(
+        &mut self,
+        tracker: crate::resource::WalkTracker,
+    ) {
+        if let Some(owned) = self.owned.as_mut() {
+            owned.resources.install_walk_tracker(tracker);
+        }
+    }
+
+    /// Test-only: `(pending GETs, open walks)` of this socket's walk tracker, `None`
+    /// while no tracker exists (finding 3).
+    pub(crate) fn owned_test_walk_counts(&self) -> Option<(usize, usize)> {
+        self.owned
+            .as_ref()
+            .and_then(|owned| owned.resources.walk_counts())
+    }
 }
