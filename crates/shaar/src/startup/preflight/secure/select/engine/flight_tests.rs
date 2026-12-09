@@ -7,6 +7,7 @@ use super::super::super::outcome::VerifiedAddress;
 use super::*;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 /// A waker counting its wakes.
 struct CountingWaker {
@@ -174,9 +175,15 @@ fn concurrent_poll_while_taken_parks_and_gets_the_same_result() {
                     let mut waiter_cx = Context::from_waker(&waiter);
                     let _ = observed_tx.send(flight.poll_for(2, &mut waiter_cx));
                 });
+                // The wait is time-bounded: if a broken state machine makes
+                // the waiter poll block (a flight-state lock held across the
+                // inner poll), this poll fails instead of deadlocking the
+                // whole test binary; the caught unwind releases the leader's
+                // locks, so the waiter thread still finishes and the join
+                // below stays bounded.
                 let parked = observed_rx
-                    .recv()
-                    .expect("the spawned waiter thread parks and reports");
+                    .recv_timeout(Duration::from_secs(30))
+                    .expect("the spawned waiter thread parks and reports in time");
                 handle.join().expect("waiter thread joins cleanly");
                 assert!(
                     matches!(parked, Poll::Pending),

@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::Ipv4Addr;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -24,6 +24,16 @@ mod flight;
 mod health;
 mod quorum;
 mod rotation;
+
+/// Hang guard: bounds every wrapped test future at 30s so a regression that
+/// deadlocks (e.g. a missed Notify release) fails fast instead of hanging
+/// the suite. Every `#[tokio::test]` body in these submodules is wrapped in
+/// `bounded(async { .. })`.
+pub(crate) async fn bounded<F: Future>(fut: F) -> F::Output {
+    tokio::time::timeout(std::time::Duration::from_secs(30), fut)
+        .await
+        .expect("test timed out after 30s")
+}
 
 /// The fixed rotation and jitter seed of every test selector.
 const SEED: u64 = 0x000A_11CE_5EED;
@@ -117,9 +127,12 @@ struct FakeClient {
     /// Owned explicitly so a cloned handle can move into the boxed future
     /// without borrowing `self`.
     gate: Arc<Notify>,
-    armed: AtomicBool,
+    /// Shared (not just owned) so the boxed future can re-check the flag
+    /// AFTER its waiter registration, closing the lost-wake window of
+    /// `notify_waiters` (which only reaches already-registered waiters).
+    armed: Arc<AtomicBool>,
     /// Providers individually parked on their own gate.
-    parked: Mutex<HashSet<u64>>,
+    parked: Arc<Mutex<HashSet<u64>>>,
     provider_gates: Mutex<HashMap<u64, Arc<Notify>>>,
     /// Fully consumed (returned) fake responses.
     completed: Arc<AtomicUsize>,
@@ -131,8 +144,8 @@ impl FakeClient {
             scripts: Mutex::new(scripts.into_iter().collect()),
             calls: Mutex::new(Vec::new()),
             gate: Arc::new(Notify::new()),
-            armed: AtomicBool::new(false),
-            parked: Mutex::new(HashSet::new()),
+            armed: Arc::new(AtomicBool::new(false)),
+            parked: Arc::new(Mutex::new(HashSet::new())),
             provider_gates: Mutex::new(HashMap::new()),
             completed: Arc::new(AtomicUsize::new(0)),
         })
@@ -242,15 +255,30 @@ impl AttemptClient for FakeClient {
             .expect("gate lock")
             .get(&provider)
             .cloned();
-        let armed = self.armed.load(Ordering::Relaxed);
+        let armed = Arc::clone(&self.armed);
+        let parked_set = Arc::clone(&self.parked);
         let gate = Arc::clone(&self.gate);
         let completed = Arc::clone(&self.completed);
         Box::pin(async move {
+            // Lost-wake discipline: pin both notified futures and REGISTER
+            // them with `enable()` BEFORE re-checking the release flags.
+            // `notify_waiters` wakes only already-registered waiters, and a
+            // `Notified` is not registered until its first poll, so a release
+            // landing between the flag check and the first poll would be lost.
+            // `enable()` completes registration synchronously; after that the
+            // flag re-check inside the same critical window either sees the
+            // release (no await) or the waiter is guaranteed to be woken.
+            let mut global_notified = pin!(gate.notified());
             if let Some(provider_gate) = provider_gate {
-                provider_gate.notified().await;
+                let mut provider_notified = pin!(provider_gate.notified());
+                provider_notified.as_mut().enable();
+                if parked_set.lock().expect("park lock").contains(&provider) {
+                    provider_notified.await;
+                }
             }
-            if armed {
-                gate.notified().await;
+            global_notified.as_mut().enable();
+            if armed.load(Ordering::Relaxed) {
+                global_notified.await;
             }
             let result = match script {
                 Script::Answer(addresses, min_ttl) => Ok(AnswerSet { addresses, min_ttl }),

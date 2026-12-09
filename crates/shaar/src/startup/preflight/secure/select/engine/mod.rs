@@ -1,10 +1,9 @@
-//! Shared resolve engine with injected clock/client and bounded single-flight attempts.
-//! The first pair runs concurrently; a third independent endpoint may start after a useful
-//! witness arrives. No work is spawned, and the shared mutex is never held across an await.
-//!
-//! This module owns the selector surface: construction, registration, close, and the
-//! per-name attempt budgets. The batch drive loop and attempts live in [`work`],
-//! the flight state machine in [`flight`], and the planner in [`plan`].
+//! Shared resolve engine with injected clock/client and bounded single-flight
+//! attempts. The first pair runs concurrently; a third may start after a useful
+//! witness arrives. No work is spawned; the shared mutex is never held across
+//! an await. This module owns construction, registration, close, and per-name
+//! budgets; the batch drive loop, flight state machine, and planner live in
+//! [`work`], [`flight`], and [`plan`].
 
 use std::future::Future;
 use std::pin::Pin;
@@ -298,18 +297,15 @@ impl Selector {
     }
 
     /// Reset the per-selector cache, flight registry, and network generation.
-    /// The health state cleared here is the PROCESS-WIDE `Health` shared by
-    /// every selector of the same `ProcessBudget` (like the budget's
-    /// semaphores): a network-generation bump is a process-level network
-    /// change, so stale cooldowns are dropped for all such selectors, while
-    /// process-lifetime bans are preserved (see `HealthState::clear`).
-    ///
-    /// The network generation IS the process health epoch: `clear` advances
-    /// it under the health mutex, so every selector's pre-reset flights —
-    /// this one's and every peer sharing the budget — fail the epoch gate at
-    /// admission, health recording, and publication. No selector-local
-    /// counter exists anymore, and the advance never wraps: at `u64::MAX`
-    /// the epoch closes permanently (see `HealthState::clear`).
+    /// The cleared health state is PROCESS-WIDE (shared by every selector of
+    /// the same `ProcessBudget`, like the budget's semaphores): a generation
+    /// bump is a process-level network change, so stale cooldowns are dropped
+    /// for all such selectors while lifetime bans are preserved. The
+    /// generation IS the process health epoch: `clear` advances it under the
+    /// health mutex, so every pre-reset flight of the budget fails the epoch
+    /// gate at admission, recording, and publication. No selector-local
+    /// counter exists; the advance never wraps (at `u64::MAX` the epoch
+    /// closes permanently — see `HealthState::clear`).
     pub(super) fn reset_generation(&self) {
         if let Ok(mut shared) = self.shared.lock() {
             shared.cache.clear();
@@ -382,21 +378,17 @@ impl Selector {
         }
         if let Some(existing) = shared.flights.get(name) {
             if let Some(flight) = existing.upgrade() {
-                // Never join a flight pinned to a stale epoch: a peer
-                // `reset_generation` advanced the process health epoch, so
-                // the pre-reset flight can only ever publish `Closed`.
-                // The revalidation runs INSIDE one `Health::if_epoch`
-                // critical section over a cloned handle: comparing against
-                // a separately-read `generation()` would let a reset (its
-                // own selector mutex, then this same health mutex)
-                // linearize between the comparison and the return of the
-                // waiter, parking a fresh resolve on a flight that is
-                // already stale. Residual race: a reset landing strictly
-                // AFTER this decision still hands back a pre-reset waiter —
-                // unavoidable linearization — but that flight's own
-                // publication gate (and the drive's every epoch check)
-                // closes it, so the waiter observes `Closed`, never a
-                // stale result.
+                // Never join a flight pinned to a stale epoch: a peer reset
+                // advanced the epoch, so the pre-reset flight can only ever
+                // publish `Closed`. The revalidation runs INSIDE one
+                // `Health::if_epoch` critical section over a cloned handle:
+                // comparing against a separately-read `generation()` would
+                // let a reset linearize between comparison and return,
+                // parking a fresh resolve on an already-stale flight.
+                // Residual race: a reset landing strictly AFTER this decision
+                // still hands back a pre-reset waiter — unavoidable
+                // linearization — but that flight's publication gate and the
+                // drive's epoch checks close it, so the waiter sees `Closed`.
                 let health = shared.health.clone();
                 if health.if_epoch(flight.generation, |_state| ()).is_none() {
                     // Removing the registry's Weak entry is safe under the
@@ -543,7 +535,10 @@ mod gated_first_poll_tests {
             let inner = &self.inner;
             inner.polls.fetch_add(1, Ordering::SeqCst);
             // First poll only: rendezvous with the closer thread, then stay
-            // pending until released. Every later poll is pure Pending.
+            // pending until released. Every later poll is pure Pending. The
+            // release wait is time-bounded: a closer thread that died (or
+            // never ran) fails this poll instead of parking the whole test
+            // binary inside the gate forever.
             if let Some(release) = inner
                 .release_rx
                 .lock()
@@ -555,8 +550,8 @@ mod gated_first_poll_tests {
                     .send(())
                     .expect("closer thread waits for poll entry");
                 release
-                    .recv()
-                    .expect("closer thread releases the in-gate poll");
+                    .recv_timeout(Duration::from_secs(30))
+                    .expect("closer thread releases the in-gate poll in time");
             }
             Poll::Pending
         }
@@ -608,81 +603,97 @@ mod gated_first_poll_tests {
     /// only the `try_lock` observation catches that. (Whether the final
     /// `Closed` comes from the gate recheck or the watch branch is, by
     /// design, NOT asserted — that is cancellation-surface, not gating.)
+    // Hang guard: the whole body is bounded at 30s (the inner thread waits
+    // are already `recv_timeout`, but a stuck gate poll would otherwise hang
+    // the runtime forever).
     #[tokio::test]
     async fn close_after_network_poll_prevents_later_client_poll() {
-        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(0);
-        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(0);
-        let client = Arc::new(CountingClient {
-            inner: Arc::new(CountingInner {
-                constructions: AtomicUsize::new(0),
-                polls: AtomicUsize::new(0),
-                entered_tx,
-                release_rx: Mutex::new(Some(release_rx)),
-            }),
-        });
-        let selector = Selector::with_parts(
-            vec![EndpointDesc {
-                provider: ProviderId(1),
-                operator: OperatorId(1),
-                tls_name: "p1.example.test".to_owned(),
-                ip: std::net::Ipv4Addr::new(10, 0, 0, 1),
-                port: 853,
-                kind: EndpointKind::Dot,
-                region: None,
-            }],
-            0,
-            Arc::new(GateClock),
-            client.clone(),
-        );
-        let permits = NamePermit::new("close.test".to_owned(), Arc::downgrade(&selector.shared));
-        let mut attempt = Box::pin(attempt::run_attempt(
-            &selector,
-            "close.test",
-            &selector.endpoints[0],
-            10_000,
-            &permits,
-            selector.closed.subscribe(),
-            selector.budget.health.generation(),
-        ));
-        // The closer thread waits for the client poll to announce entry (it
-        // is then inside the gate's critical section on THIS thread), checks
-        // that the `Shared` mutex is held, releases the poll, and only then
-        // closes. `try_lock` failing to fail is the gate-removal detector.
-        let closer_selector = selector.clone();
-        let closer = std::thread::spawn(move || {
-            entered_rx
-                .recv()
-                .expect("client poll announces entry from the gate");
-            let gate_holds_mutex = matches!(
-                closer_selector.shared.try_lock(),
-                Err(std::sync::TryLockError::WouldBlock)
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(0);
+            let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(0);
+            let client = Arc::new(CountingClient {
+                inner: Arc::new(CountingInner {
+                    constructions: AtomicUsize::new(0),
+                    polls: AtomicUsize::new(0),
+                    entered_tx,
+                    release_rx: Mutex::new(Some(release_rx)),
+                }),
+            });
+            let selector = Selector::with_parts(
+                vec![EndpointDesc {
+                    provider: ProviderId(1),
+                    operator: OperatorId(1),
+                    tls_name: "p1.example.test".to_owned(),
+                    ip: std::net::Ipv4Addr::new(10, 0, 0, 1),
+                    port: 853,
+                    kind: EndpointKind::Dot,
+                    region: None,
+                }],
+                0,
+                Arc::new(GateClock),
+                client.clone(),
             );
-            release_tx.send(()).expect("client poll waits for release");
-            closer_selector.close();
-            if gate_holds_mutex {
-                Ok(())
-            } else {
-                Err("Shared mutex was free during an in-flight client poll: \
+            let permits =
+                NamePermit::new("close.test".to_owned(), Arc::downgrade(&selector.shared));
+            let mut attempt = Box::pin(attempt::run_attempt(
+                &selector,
+                "close.test",
+                &selector.endpoints[0],
+                10_000,
+                &permits,
+                selector.closed.subscribe(),
+                selector.budget.health.generation(),
+            ));
+            // The closer thread waits for the client poll to announce entry (it
+            // is then inside the gate's critical section on THIS thread), checks
+            // that the `Shared` mutex is held, releases the poll, and only then
+            // closes. `try_lock` failing to fail is the gate-removal detector.
+            let closer_selector = selector.clone();
+            let closer = std::thread::spawn(move || {
+                // Both waits are bounded: if the client poll never announces
+                // entry (a regression that halts the attempt before any ask is
+                // polled) or the client vanished before the release, this
+                // thread returns an error instead of blocking forever, so the
+                // `join` below always completes and never leaks a parked thread
+                // when an assertion elsewhere fails.
+                entered_rx
+                    .recv_timeout(Duration::from_secs(30))
+                    .map_err(|_| "client poll never entered the gate in time".to_owned())?;
+                let gate_holds_mutex = matches!(
+                    closer_selector.shared.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                );
+                release_tx
+                    .send(())
+                    .map_err(|_| "client poll no longer waits for release".to_owned())?;
+                closer_selector.close();
+                if gate_holds_mutex {
+                    Ok(())
+                } else {
+                    Err("Shared mutex was free during an in-flight client poll: \
                      the first-and-every-poll mutex gate is missing"
-                    .to_owned())
-            }
-        });
-        // (a) The first outer attempt poll blocks inside the client's first
-        // poll (rendezvous above), then returns Pending: the client was
-        // constructed and polled exactly once.
-        assert!(poll_once(&mut attempt).is_none());
-        assert_eq!(client.inner.constructions.load(Ordering::SeqCst), 1);
-        assert_eq!(client.inner.polls.load(Ordering::SeqCst), 1);
-        // (b)/(c) close() was linearized strictly after the in-gate poll.
-        closer
-            .join()
-            .expect("closer thread panicked")
-            .expect("mutex gate must hold the Shared lock across the client poll");
-        // The next attempt poll halts Closed and neither counter moves:
-        // no construction or poll of the network branch after close.
-        let step = poll_once(&mut attempt).expect("attempt halts after close");
-        assert!(matches!(step, Step::Halted(Outcome::Closed)));
-        assert_eq!(client.inner.constructions.load(Ordering::SeqCst), 1);
-        assert_eq!(client.inner.polls.load(Ordering::SeqCst), 1);
+                        .to_owned())
+                }
+            });
+            // (a) The first outer attempt poll blocks inside the client's first
+            // poll (rendezvous above), then returns Pending: the client was
+            // constructed and polled exactly once.
+            assert!(poll_once(&mut attempt).is_none());
+            assert_eq!(client.inner.constructions.load(Ordering::SeqCst), 1);
+            assert_eq!(client.inner.polls.load(Ordering::SeqCst), 1);
+            // (b)/(c) close() was linearized strictly after the in-gate poll.
+            closer
+                .join()
+                .expect("closer thread panicked")
+                .expect("mutex gate must hold the Shared lock across the client poll");
+            // The next attempt poll halts Closed and neither counter moves:
+            // no construction or poll of the network branch after close.
+            let step = poll_once(&mut attempt).expect("attempt halts after close");
+            assert!(matches!(step, Step::Halted(Outcome::Closed)));
+            assert_eq!(client.inner.constructions.load(Ordering::SeqCst), 1);
+            assert_eq!(client.inner.polls.load(Ordering::SeqCst), 1);
+        })
+        .await
+        .expect("test timed out after 30s");
     }
 }
