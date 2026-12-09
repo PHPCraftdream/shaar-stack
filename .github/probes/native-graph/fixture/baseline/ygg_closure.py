@@ -172,6 +172,64 @@ NEW_SHARED_UNITS = frozenset({
 CLOSURE = frozenset(REG) | frozenset(PREPARED.items()) | {WORKSPACE}
 NEW_UNIT_PACKAGES = CLOSURE | FIRST_UNITS
 
+# Stage 1 of task #509: SDK lane growth. Exact edge pairs admitted by
+# check_edges; deliberately distinct from CLOSURE and never admitted there.
+SDK_GROWTH_EDGES = frozenset({
+    (('argon2', '0.6.0'), ('base64ct', '1.8.3')),
+    (('argon2', '0.6.0'), ('cpufeatures', '0.3.1')),
+    (('argon2', '0.6.0'), ('zeroize', '1.9.1')),
+    (('rpassword', '7.5.5'), ('libc', '0.2.191')),
+    (('rpassword', '7.5.5'), ('rtoolbox', '0.0.6')),
+    (('rpassword', '7.5.5'), ('windows-sys', '0.61.2')),
+    (('rtoolbox', '0.0.6'), ('libc', '0.2.191')),
+    (('rtoolbox', '0.0.6'), ('windows-sys', '0.61.2')),
+    (('shaar', '0.1.0'), ('argon2', '0.6.0')),
+    (('shaar', '0.1.0'), ('bs58', '0.5.1')),
+    (('shaar', '0.1.0'), ('h2', '0.4.20')),
+    (('shaar', '0.1.0'), ('http', '1.5.0')),
+    (('shaar', '0.1.0'), ('netwatch', '0.19.3')),
+    (('shaar', '0.1.0'), ('reqwest', '0.13.5')),
+    (('shaar', '0.1.0'), ('rpassword', '7.5.5')),
+    (('shaar', '0.1.0'), ('rustls', '0.23.46')),
+    (('shaar', '0.1.0'), ('tokio-rustls', '0.26.6')),
+    (('shaar', '0.1.0'), ('tracing', '0.1.44')),
+    (('shaar', '0.1.0'), ('webpki-roots', '1.0.10')),
+})
+
+# Stage 2: units the SDK growth compiles for the first time, and the shaar unit edges
+# to units the control already builds. Distinct from FIRST_UNITS and never in CLOSURE.
+SDK_FIRST_UNITS = frozenset({
+    ('argon2', '0.6.0'),
+    ('h2', '0.4.20'),
+    ('rpassword', '7.5.5'),
+    ('rtoolbox', '0.0.6'),
+})
+SDK_UNIT_EDGES = frozenset(edge for edge in SDK_GROWTH_EDGES
+                           if edge[0] == ('shaar', '0.1.0') and edge[1] not in SDK_FIRST_UNITS)
+
+# Checksum-bound registry growth identities of the same lane.
+SDK_GROWTH = {
+    ('argon2', '0.6.0'): "134c52ddac6d63c576bef8168db10c83c49c26444ecbc68060fef078925a901c",
+    ('rpassword', '7.5.5'): "1fa2c5d9304b618df61ff17f3d3485c6e1854a3d94902a49abbb8d43dfbe0464",
+    ('rtoolbox', '0.0.6'): "9a1efe12a1469752d0e6ff5ebec0b6ef4924cc5c4c71046b0ec730040535819d",
+}
+
+# The single approved ktav registry transition, bound on both sides by lock
+# checksums; both versions carry the same eight dependency targets.
+KTAV_OLD = ("ktav", "0.8.0", _REGISTRY + ":"
+            + "961a8932a06e7f2c02a301b70978c190b746925d615f20035a3e07c584282655")
+KTAV_NEW = ("ktav", "0.8.1", _REGISTRY + ":"
+            + "7140dfe2fa6c320e74768cd6a637828c2d26f81746254f4fcd805f3993bd3fd5")
+KTAV_DEPS = (
+    ("bumpalo", "3.20.3"), ("compact_str", "0.9.1"), ("indexmap", "2.14.2"),
+    ("itoa", "1.0.18"), ("memchr", "2.8.3"), ("rustc-hash", "2.1.3"),
+    ("ryu", "1.0.23"), ("serde", "1.0.229"),
+)
+_KTAV_OLD_EDGES = frozenset({(("shaar", "0.1.0"), KTAV_OLD[:2])}
+                            | {(KTAV_OLD[:2], dep) for dep in KTAV_DEPS})
+_KTAV_NEW_EDGES = frozenset({(("shaar", "0.1.0"), KTAV_NEW[:2])}
+                            | {(KTAV_NEW[:2], dep) for dep in KTAV_DEPS})
+
 
 def _need(ok, message):
     if not ok:
@@ -228,8 +286,9 @@ def reduce_metadata(control, candidate):
 
 
 def _normal_edges(parsed):
-    packages, nodes, root = parsed[1], parsed[2], parsed[3]["id"]
-    seen, stack, edges = set(), [root], set()
+    packages, nodes, root = parsed[1], parsed[2], parsed[3]
+    # A vacuous graph (no metadata root) has no edges: it is compared, never skipped.
+    seen, stack, edges = set(), [root["id"]] if root else [], set()
     while stack:
         pid = stack.pop()
         if pid in seen:
@@ -245,16 +304,59 @@ def _normal_edges(parsed):
 
 
 def check_edges(control, candidate):
-    """Normal metadata edges may grow only through the closure or declared pairs."""
+    """Normal metadata edges may grow only through the closure, declared pairs
+    or the checksum-bound ktav transition; removals stay emoji/ktav-bound."""
     before, after = _normal_edges(control), _normal_edges(candidate)
+    ktav = (_KTAV_OLD_EDGES <= before - after and _KTAV_NEW_EDGES <= after - before
+            and KTAV_OLD in control[4] and KTAV_NEW in candidate[4])
     problems = []
     for edge in after - before:
-        if not (edge[0] in CLOSURE or edge[1] in CLOSURE or edge in METADATA_EDGES):
+        if not (edge[0] in CLOSURE or edge[1] in CLOSURE or edge in METADATA_EDGES
+                or edge in SDK_GROWTH_EDGES or (ktav and edge in _KTAV_NEW_EDGES)):
             problems.append("unapproved dependency edge: " + edge[0][0] + " -> " + edge[1][0])
     for edge in before - after:
-        if not (edge[0][0] in _EMOJI or edge[1][0] in _EMOJI):
+        if not (edge[0][0] in _EMOJI or edge[1][0] in _EMOJI
+                or (ktav and edge in _KTAV_OLD_EDGES)):
             problems.append("unapproved dependency edge removal: " + edge[0][0] + " -> " + edge[1][0])
     _need_all(problems)
+
+
+def comparison_inputs(parsed, unitsets):
+    """Comparison-only ktav and SDK growth normalization; proof untouched.
+
+    Maps the checksum-bound candidate ktav identity onto the control one in the
+    feature map and in candidate unit identities/dependency targets, and strips
+    only the three exact SDK growth registry keys. An already-matching ktav
+    identity with no growth leaves the inputs untouched. ktav feature deltas
+    stay visible to the strict comparison.
+    """
+    control, candidate = parsed["approved_route"], parsed["candidate"]
+    growth_keys = sorted((n, v, _REGISTRY + ":" + c) for (n, v), c in SDK_GROWTH.items())
+    ktav_old = [k for k in control[4] if k[0] == "ktav"]
+    ktav_new = [k for k in candidate[4] if k[0] == "ktav"]
+    growth = [k for k in candidate[4] if k[:2] in SDK_GROWTH]
+    if not growth and ktav_old == [KTAV_OLD] and ktav_new == [KTAV_OLD]:
+        return parsed, unitsets
+    if not ktav_new and not growth:
+        return parsed, unitsets
+    _need(ktav_old == [KTAV_OLD], "unapproved ktav control identity")
+    _need(ktav_new == [KTAV_NEW], "unapproved ktav candidate identity")
+    _need(sorted(growth) == growth_keys, "unapproved SDK growth registry identity")
+
+    def _remap(key):
+        return KTAV_OLD if tuple(key) == KTAV_NEW else tuple(key)
+
+    fields = list(candidate)
+    fields[4] = {KTAV_OLD if key == KTAV_NEW else key: feats
+                 for key, feats in candidate[4].items() if key[:2] not in SDK_GROWTH}
+    units = []
+    for unit in unitsets["candidate"]:
+        form = dict(unit, package=_remap(unit["package"]))
+        form["dependencies"] = [
+            dict(dep, unit=dict(dep["unit"], package=_remap(dep["unit"]["package"])))
+            for dep in unit.get("dependencies", [])]
+        units.append(form)
+    return dict(parsed, candidate=tuple(fields)), dict(unitsets, candidate=units)
 
 
 def _label(form):
@@ -294,11 +396,13 @@ def check_units(control, candidate):
         if not had <= has:
             problems.append("control dependency missing from candidate: " + _label(old))
         for _, _, owner, _ in has - had:
-            if not (owner in NEW_UNIT_PACKAGES or (ident, owner) in UNIT_EDGES):
+            if not (owner in NEW_UNIT_PACKAGES or owner in SDK_FIRST_UNITS
+                    or (ident, owner) in UNIT_EDGES or (ident, owner) in SDK_UNIT_EDGES):
                 problems.append("unapproved unit dependency: " + _label(old) + " -> " + owner[0])
     for key, unit in after.items():
         if key not in before:
             ident = tuple(unit["package"][:2])
-            if not (ident in NEW_UNIT_PACKAGES or ident + (unit.get("context"),) in NEW_SHARED_UNITS):
+            if not (ident in NEW_UNIT_PACKAGES or ident in SDK_FIRST_UNITS
+                    or ident + (unit.get("context"),) in NEW_SHARED_UNITS):
                 problems.append("unapproved candidate unit: " + _label(unit))
     _need_all(problems)

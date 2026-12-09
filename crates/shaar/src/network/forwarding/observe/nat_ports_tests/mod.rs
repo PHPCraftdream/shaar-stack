@@ -1,6 +1,7 @@
 //! Tests of the NAT port measurement: the wire format, the reply walker, the summary and the
 //! whole run against fake bootstrap hosts on the loopback.
 
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::time::Duration;
 
@@ -11,7 +12,7 @@ use super::{
     measure, measure_mapped, ping_packet, summary, top_level_bytes,
 };
 use crate::network::ports::mapping::Gateway;
-use crate::network::ports::mapping::tests::{LOCAL, fake, pcp_answer};
+use crate::network::ports::mapping::tests::{LOCAL, fake, is_pcp, pcp_answer};
 
 mod learn;
 
@@ -408,14 +409,41 @@ async fn a_mapped_run_asks_for_every_port_holds_the_mappings_and_deletes_them() 
         "nat-ports map-summary sockets=3 mapped=3 seen_at_mapped_port=3 released=3"
     );
     let requests = gateway.requests();
-    let deletions = requests
-        .iter()
-        .filter(|request| request[4..8] == [0; 4])
-        .count();
+    // Retransmissions repeat the same datagram, so count distinct logical operations by their
+    // stable PCP identity — nonce and internal port — instead of datagrams. Those two fields
+    // link a MAP to its deletion (the deletion repeats them with a zero lifetime), while the
+    // requested external port differs between the two and would break that link.
+    let map_request = |request: &[u8]| {
+        is_pcp(request) && request.len() == 60 && request[1] == 1 && request[36] == 17
+    };
+    let identity = |request: &[u8]| {
+        let mut key = [0_u8; 14];
+        key[..12].copy_from_slice(&request[24..36]);
+        key[12..].copy_from_slice(&request[40..42]);
+        key
+    };
+    assert!(
+        requests.iter().all(|request| map_request(request)),
+        "every datagram is a 60-byte PCP MAP request over UDP"
+    );
+    let mut maps = HashSet::new();
+    let mut deletions = HashSet::new();
+    for request in &requests {
+        let key = identity(request);
+        if request[4..8] == [0; 4] {
+            deletions.insert(key);
+        } else {
+            maps.insert(key);
+        }
+    }
     assert_eq!(
-        (requests.len(), deletions),
-        (6, 3),
-        "three requests, three deletions"
+        (maps.len(), deletions.len()),
+        (3, 3),
+        "three distinct maps and three distinct deletions; retransmissions collapse"
+    );
+    assert_eq!(
+        maps, deletions,
+        "every granted mapping was released: the map and deletion identities coincide"
     );
     one.abort();
     two.abort();

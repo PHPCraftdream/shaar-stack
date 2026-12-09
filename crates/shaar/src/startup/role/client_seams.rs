@@ -38,6 +38,24 @@ impl ClientRole {
         }
     }
 
+    /// Test-only: the native UDP local address and a clone of the mapping
+    /// keeper's state watch, when the live role holds both.
+    #[cfg(test)]
+    pub(crate) fn native_mapping_for_tests(
+        &self,
+    ) -> Option<(
+        std::net::SocketAddr,
+        tokio::sync::watch::Receiver<crate::network::ports::mapping::State>,
+    )> {
+        let parts = match &self.phase {
+            ClientPhase::Live(parts) => parts,
+            _ => return None,
+        };
+        let endpoint = parts.native.as_ref()?;
+        let keeper = parts.mapping.as_ref()?;
+        Some((endpoint.local_addr(), keeper.watch()))
+    }
+
     /// Retained bridge handle; the role's caller must keep its run future driven.
     pub(crate) fn ygg_bridge_for_tests(&self) -> Result<std::sync::Arc<shaar_ygg::YggBridge>, ()> {
         match &self.phase {

@@ -15,7 +15,7 @@ use crate::{
     network::{
         Allowlist, Limits, RelayFixture,
         ports::mapping::{
-            Gateway, RouterMapping, Timing,
+            Gateway, RouterMapping, State, Timing,
             tests::{Fake, fake, is_pcp, pcp_answer},
         },
     },
@@ -47,11 +47,55 @@ const PACE: Timing = Timing {
     silent_retry: Duration::from_millis(100),
 };
 
-/// A PCP gateway on the loopback that grants every request for the port it was asked for.
+/// The external port the fake gateway grants for an initial map request: the request suggests
+/// the internal port, and the gateway answers with [`FIRST`]. Distinct from [`SECOND`] and,
+/// through [`first_for`], from the internal port the role is bound to.
+const FIRST: u16 = 51_234;
+
+/// The external port the fake gateway grants for a renewal, whose request suggests [`FIRST`].
+/// A keeper that holds a mapping at [`SECOND`] has consumed both the initial grant and a
+/// renewal response.
+const SECOND: u16 = 51_235;
+
+/// The external port granted for an initial request about `internal`, bumped when the
+/// ephemeral bound port happens to equal [`FIRST`], so no initial grant collides with it.
+fn first_for(internal: u16) -> u16 {
+    if internal == FIRST { FIRST + 2 } else { FIRST }
+}
+
+/// The external port granted for a renewal about `internal`, bumped when the ephemeral bound
+/// port happens to equal [`SECOND`], so no granted port collides with the bound one.
+fn second_for(internal: u16) -> u16 {
+    if internal == SECOND {
+        SECOND + 2
+    } else {
+        SECOND
+    }
+}
+
+/// A PCP gateway on the loopback that grants the initial map request the first external port
+/// with the two-second lifetime [`PACE`] renews after, and a renewal of that grant the second
+/// one with the original long lease. A deletion (a zero lifetime) is answered with a zero
+/// lifetime and no port.
 async fn granting_gateway() -> Fake {
     fake(|_, request| {
-        let port = u16::from_be_bytes([request[42], request[43]]);
-        vec![pcp_answer(request, 0, port)]
+        let internal = u16::from_be_bytes([request[40], request[41]]);
+        let suggested = u16::from_be_bytes([request[42], request[43]]);
+        let granted = if suggested == internal {
+            first_for(internal)
+        } else {
+            second_for(internal)
+        };
+        let mut answer = pcp_answer(request, 0, granted);
+        if request[4..8] == [0; 4] {
+            answer[4..8].copy_from_slice(&[0; 4]);
+            answer[42..44].copy_from_slice(&[0; 2]);
+        } else if suggested == internal {
+            // The initial grant only: the renewal keeps the 7200 s lifetime `pcp_answer` puts
+            // on the wire, so only the initial grant can expire and force a renewal.
+            answer[4..8].copy_from_slice(&2_u32.to_be_bytes());
+        }
+        vec![answer]
     })
     .await
 }
@@ -68,34 +112,99 @@ fn options_for(gateway: &Fake) -> RoleOptions {
     }
 }
 
-/// The internal port of a request that maps (a lifetime above zero), when `request` is one.
-fn mapped_port(request: &[u8]) -> Option<u16> {
-    (is_pcp(request) && request.len() == 60 && request[4..8] != [0; 4])
-        .then(|| u16::from_be_bytes([request[40], request[41]]))
-}
-
-/// The internal port of the first mapping request the gateway saw, within five seconds.
-async fn first_mapped_port(gateway: &Fake) -> u16 {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if let Some(port) = gateway
-                .requests()
-                .iter()
-                .find_map(|request| mapped_port(request))
-            {
-                return port;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
+/// Waits under the existing five-second bound for a live `State::Mapped` with the internal
+/// port `internal` and the renewal's external port, which only a keeper that consumed the
+/// initial grant and then its renewal response can publish. Also checks the request log:
+/// the initial request suggested the bound port, the renewal suggested [`first_for`] with
+/// the initial grant's nonce, and the renewal holds the original long lease. Returns the
+/// renewal's nonce, so the joined close can be matched against it.
+async fn await_accepted_renewal(
+    gateway: &Fake,
+    watch: &mut tokio::sync::watch::Receiver<State>,
+    internal: u16,
+) -> Vec<u8> {
+    let first = first_for(internal);
+    let second = second_for(internal);
+    assert_ne!(
+        first, internal,
+        "the granted port differs from the bound one"
+    );
+    assert_ne!(
+        second, internal,
+        "the renewed port differs from the bound one"
+    );
+    assert_ne!(first, second, "the two granted ports differ");
+    let state = tokio::time::timeout(
+        Duration::from_secs(5),
+        watch.wait_for(|state| {
+            matches!(
+                state,
+                State::Mapped(m) if m.internal_port == internal && m.external_port == second
+            )
+        }),
+    )
     .await
-    .expect("the role asked its gateway for a mapping")
+    .expect("the accepted renewed mapping arrived in time")
+    .expect("the keeper is alive");
+    let State::Mapped(mapping) = &*state else {
+        panic!("expected a mapped state: {state:?}")
+    };
+    assert_eq!(mapping.internal_port, internal, "the bound port is mapped");
+    assert_eq!(mapping.external_port, second, "the renewal was granted");
+    assert_eq!(
+        mapping.lifetime,
+        Duration::from_secs(7200),
+        "the renewal holds the original long lease"
+    );
+    let requests = gateway.requests();
+    let is_map = |request: &[u8]| is_pcp(request) && request.len() == 60 && request[4..8] != [0; 4];
+    let initial = requests
+        .iter()
+        .find(|request| {
+            is_map(request)
+                && request[40..42] == internal.to_be_bytes()
+                && request[42..44] == internal.to_be_bytes()
+        })
+        .expect("the initial map arrived before its renewal");
+    assert_eq!(
+        u16::from_be_bytes([initial[40], initial[41]]),
+        internal,
+        "the role asked for its bound port"
+    );
+    assert_eq!(
+        u16::from_be_bytes([initial[42], initial[43]]),
+        internal,
+        "the initial request suggested the internal port"
+    );
+    let renewal = requests
+        .iter()
+        .find(|request| {
+            is_map(request)
+                && request[40..42] == internal.to_be_bytes()
+                && request[42..44] == first.to_be_bytes()
+        })
+        .expect("the renewal asked for the first granted port");
+    assert_eq!(
+        &renewal[24..36],
+        &initial[24..36],
+        "the renewal renews the initial grant"
+    );
+    renewal[24..36].to_vec()
 }
 
-/// Whether the last request is the deletion of the mapping of `port`: lifetime zero.
-fn ends_with_deletion_of(gateway: &Fake, port: u16) -> bool {
-    gateway.requests().last().is_some_and(|last| {
-        is_pcp(last) && last[4..8] == [0; 4] && last[40..42] == port.to_be_bytes()
+/// Whether the gateway saw the deletion of the mapping of `port` with `nonce`: a PCP MAP
+/// request (version 2, opcode 1, UDP) with a zero lifetime, the same nonce and internal port,
+/// and no suggested external port. Any position in the log, not only the last datagram.
+fn deletes_mapping_of(gateway: &Fake, port: u16, nonce: &[u8]) -> bool {
+    gateway.requests().iter().any(|request| {
+        is_pcp(request)
+            && request.len() == 60
+            && request[1] == 1
+            && request[36] == 17
+            && request[4..8] == [0; 4]
+            && &request[24..36] == nonce
+            && request[40..42] == port.to_be_bytes()
+            && request[42..44] == [0; 2]
     })
 }
 
@@ -144,14 +253,19 @@ async fn a_started_server_maps_its_bound_port_and_its_close_deletes_the_mapping(
             (source, transaction)
         };
         server_peer.acknowledge(source, &transaction).await;
-        let bound = server
-            .native_addr()
-            .expect("native address after start")
-            .port();
-        assert_eq!(first_mapped_port(&gateway).await, bound);
+        let (native, mut watch) = server
+            .native_mapping_for_tests()
+            .expect("native endpoint and mapping keeper after start");
+        let bound = native.port();
+        let renewal_nonce = tokio::time::timeout(
+            Duration::from_secs(5),
+            await_accepted_renewal(&gateway, &mut watch, bound),
+        )
+        .await
+        .expect("the keeper accepted the renewed mapping before the shutdown");
         server.shutdown().await.expect("server joined close");
         assert!(
-            ends_with_deletion_of(&gateway, bound),
+            deletes_mapping_of(&gateway, bound, &renewal_nonce),
             "the joined close deletes the mapping: {:?}",
             gateway.requests().last()
         );
@@ -254,26 +368,36 @@ async fn a_started_client_maps_its_bound_port_and_its_close_deletes_the_mapping(
             tokio::join!(client.start(), client_peer.capture_put_record());
         started.expect("client starts");
         client_peer.acknowledge(source, &transaction).await;
+        let (native, mut watch) = client
+            .native_mapping_for_tests()
+            .expect("native endpoint and mapping keeper after start");
+        let bound = native.port();
         let (stop, stopped) = oneshot::channel::<()>();
         let mut shutdown = std::pin::pin!(async {
             let _ = stopped.await;
         });
-        let bound = {
+        // Declared out here so the joined close can be matched against it below.
+        let renewal_nonce;
+        {
             let mut run = std::pin::pin!(client.run(&mut shutdown));
-            let bound = tokio::select! {
+            tokio::select! {
                 address = listening => {
-                    address.expect("listener address published");
-                    first_mapped_port(&gateway).await
+                    let _port = address.expect("listener address published").port();
                 }
                 result = &mut run => panic!("client role ended before binding: {result:?}"),
-            };
+            }
+            renewal_nonce = tokio::time::timeout(
+                Duration::from_secs(5),
+                await_accepted_renewal(&gateway, &mut watch, bound),
+            )
+            .await
+            .expect("the keeper accepted the renewed mapping before the shutdown");
             stop.send(()).unwrap();
             run.as_mut().await.expect("client run ends on shutdown");
-            bound
-        };
+        }
         client.shutdown().await.expect("client joined close");
         assert!(
-            ends_with_deletion_of(&gateway, bound),
+            deletes_mapping_of(&gateway, bound, &renewal_nonce),
             "the joined close deletes the mapping: {:?}",
             gateway.requests().last()
         );

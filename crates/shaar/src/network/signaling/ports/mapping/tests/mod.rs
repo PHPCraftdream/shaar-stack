@@ -1,6 +1,5 @@
 //! Tests of the mapping client against a fake gateway on the loopback.
 
-use super::keeper::{Outcome, outcome_line};
 use super::*;
 use std::sync::{Arc, Mutex};
 use std::time::Instant as StdInstant;
@@ -119,9 +118,20 @@ async fn a_pcp_gateway_grants_the_mapping_with_its_external_endpoint() {
     assert_eq!(mapping.external_ip, Some(IpAddr::V4(EXTERNAL_IP)));
     assert_eq!(mapping.lifetime, LIFETIME);
     let requests = gateway.requests();
-    assert_eq!(requests.len(), 1, "one request, no resend");
-    assert_eq!(requests[0].len(), 60);
-    assert_eq!(&requests[0][40..44], [0xbf, 0x00, 0xbf, 0x00]);
+    // Retransmissions repeat the MAP request, so only its semantics are asserted: no position
+    // in the log and no exact datagram count.
+    assert!(
+        requests.iter().any(|request| {
+            is_pcp(request)
+                && request.len() == 60
+                && request[1] == 1
+                && request[36] == 17
+                && request[4..8] == 7200_u32.to_be_bytes()
+                && request[40..42] == INTERNAL.to_be_bytes()
+                && request[42..44] == INTERNAL.to_be_bytes()
+        }),
+        "a PCP MAP request over UDP with lifetime 7200 and the internal ports"
+    );
 }
 
 #[tokio::test]
@@ -141,9 +151,31 @@ async fn a_nat_pmp_only_gateway_is_asked_again_in_its_own_protocol() {
     assert_eq!(mapping.external_ip, Some(IpAddr::V4(EXTERNAL_IP)));
     assert_eq!(mapping.lifetime, Duration::from_secs(3600));
     let requests = gateway.requests();
-    assert!(is_pcp(&requests[0]));
-    assert_eq!(&requests[1][..2], [0, 1], "the NAT-PMP map request");
-    assert_eq!(&requests[1][4..8], [0xbf, 0x00, 0xbf, 0x00]);
+    let pcp_position = requests
+        .iter()
+        .position(|request| {
+            is_pcp(request)
+                && request.len() == 60
+                && request[1] == 1
+                && request[36] == 17
+                && request[4..8] == 7200_u32.to_be_bytes()
+                && request[40..42] == INTERNAL.to_be_bytes()
+                && request[42..44] == INTERNAL.to_be_bytes()
+        })
+        .expect("PCP was attempted");
+    let nat_pmp_position = requests
+        .iter()
+        .position(|request| {
+            request.len() == 12
+                && request[..2] == [0, 1]
+                && request[4..8] == [0xbf, 0x00, 0xbf, 0x00]
+                && request[8..12] == 7200_u32.to_be_bytes()
+        })
+        .expect("the NAT-PMP map request: version, opcode, ports and lifetime 7200");
+    assert!(
+        pcp_position < nat_pmp_position,
+        "the PCP MAP operation precedes the NAT-PMP map operation (retransmissions allowed)"
+    );
 }
 
 #[tokio::test]
@@ -187,7 +219,11 @@ async fn a_request_that_got_no_answer_is_sent_again() {
     let mapping = map(&gateway, BUDGET).await.unwrap();
     assert_eq!(mapping.protocol, Protocol::Pcp);
     let requests = gateway.requests();
-    assert_eq!(requests.len(), 2);
+    assert!(
+        requests.len() >= 2,
+        "the unanswered request was sent again: {}",
+        requests.len()
+    );
     assert_eq!(requests[0], requests[1], "the same request, the same nonce");
 }
 
@@ -222,14 +258,30 @@ async fn releasing_a_pcp_mapping_sends_a_zero_lifetime_with_the_same_nonce() {
     let mapping = map(&gateway, BUDGET).await.unwrap();
     release(gateway.address, LOCAL, &mapping).await.unwrap();
     let requests = gateway.requests();
-    assert_eq!(requests.len(), 2);
-    assert_eq!(&requests[1][4..8], [0, 0, 0, 0], "lifetime zero");
-    assert_eq!(&requests[1][24..36], &requests[0][24..36], "same nonce");
-    assert_eq!(
-        &requests[1][40..42],
-        &requests[0][40..42],
-        "same internal port"
-    );
+    let is_map = |request: &[u8]| {
+        is_pcp(request) && request.len() == 60 && request[1] == 1 && request[36] == 17
+    };
+    let mapped = requests
+        .iter()
+        .find(|request| {
+            is_map(request)
+                && request[4..8] != [0, 0, 0, 0]
+                && request[40..42] == INTERNAL.to_be_bytes()
+                && request[42..44] == INTERNAL.to_be_bytes()
+        })
+        .expect("the map request");
+    let delete = requests
+        .iter()
+        .find(|request| {
+            is_map(request)
+                && request[4..8] == [0, 0, 0, 0]
+                && request[24..36] == mapped[24..36]
+                && request[40..42] == mapped[40..42]
+                && request[42..44] == [0, 0]
+        })
+        .expect("the release with a zero lifetime");
+    assert_eq!(&delete[24..36], &mapped[24..36], "same nonce");
+    assert_eq!(&delete[40..42], &mapped[40..42], "same internal port");
 }
 
 #[tokio::test]
@@ -238,7 +290,16 @@ async fn releasing_a_nat_pmp_mapping_deletes_it_by_port_and_lifetime_zero() {
     let mapping = map(&gateway, BUDGET).await.unwrap();
     release(gateway.address, LOCAL, &mapping).await.unwrap();
     let requests = gateway.requests();
-    let delete = requests.last().unwrap();
+    let delete = requests
+        .iter()
+        .find(|request| {
+            request.len() == 12
+                && request[..2] == [0, 1]
+                && request[4..6] == INTERNAL.to_be_bytes()
+                && request[6..8] == [0, 0]
+                && request[8..12] == [0, 0, 0, 0]
+        })
+        .expect("the release deletes the mapping");
     assert_eq!(
         delete[..],
         [0, 1, 0, 0, 0xbf, 0x00, 0, 0, 0, 0, 0, 0],
@@ -248,8 +309,9 @@ async fn releasing_a_nat_pmp_mapping_deletes_it_by_port_and_lifetime_zero() {
 
 #[tokio::test]
 async fn a_gateway_that_refuses_the_release_is_reported() {
-    let gateway = fake(|index, request| {
-        let code = if index == 0 { 0 } else { 2 };
+    // The release is identified by its zero lifetime, not by its position.
+    let gateway = fake(|_, request| {
+        let code = if request[4..8] == [0, 0, 0, 0] { 2 } else { 0 };
         vec![pcp_answer(request, code, INTERNAL)]
     })
     .await;
@@ -339,11 +401,12 @@ async fn the_measurement_names_a_missing_gateway_a_refusal_and_silence() {
 
 #[tokio::test]
 async fn a_failed_release_is_reported_after_the_grant() {
-    let gateway = fake(|index, request| {
-        if index == 0 {
-            vec![pcp_answer(request, 0, INTERNAL)]
-        } else {
+    // The grant answers the map (a nonzero lifetime); the release stays silent.
+    let gateway = fake(|_, request| {
+        if request[4..8] == [0, 0, 0, 0] {
             Vec::new()
+        } else {
+            vec![pcp_answer(request, 0, INTERNAL)]
         }
     })
     .await;
@@ -361,11 +424,15 @@ const FAST: Timing = Timing {
     silent_retry: Duration::from_millis(100),
 };
 
-async fn mapped(keeper: &Keeper) -> Mapping {
-    let mut watch = keeper.watch();
+/// Waits within five seconds for a live `State::Mapped` satisfying `want`, and clones it so
+/// that no `watch::Ref` outlives the wait (one may not be held across `Keeper::stop`).
+async fn mapped_matching(
+    watch: &mut tokio::sync::watch::Receiver<State>,
+    want: impl Fn(&Mapping) -> bool,
+) -> Mapping {
     let state = tokio::time::timeout(
         Duration::from_secs(5),
-        watch.wait_for(|state| matches!(state, State::Mapped(_))),
+        watch.wait_for(|state| matches!(state, State::Mapped(m) if want(m))),
     )
     .await
     .expect("mapped in time")
@@ -376,56 +443,116 @@ async fn mapped(keeper: &Keeper) -> Mapping {
     }
 }
 
+async fn mapped(keeper: &Keeper) -> Mapping {
+    let mut watch = keeper.watch();
+    mapped_matching(&mut watch, |_| true).await
+}
+
+/// The external port granted for the keeper test's initial request, which suggests the
+/// internal port ([`INTERNAL`]) as its external one.
+const FIRST_EXTERNAL: u16 = 51_000;
+
+/// The external port granted for the keeper test's renewal, which suggests
+/// [`FIRST_EXTERNAL`]. Holding it proves a renewal response was consumed.
+const SECOND_EXTERNAL: u16 = 51_001;
+
 #[tokio::test]
 async fn a_kept_mapping_is_renewed_with_the_same_nonce_and_deleted_on_stop() {
+    // The initial request suggests the internal port and is granted the first external
+    // port; a renewal suggests the first external port and is granted the second one.
     let gateway = fake(|_, request| {
-        let mut answer = pcp_answer(request, 0, INTERNAL);
-        answer[4..8].copy_from_slice(&2_u32.to_be_bytes());
+        let suggested = u16::from_be_bytes([request[42], request[43]]);
+        let granted = if suggested == INTERNAL {
+            FIRST_EXTERNAL
+        } else {
+            SECOND_EXTERNAL
+        };
+        // The initial request is granted the two-second lifetime [`FAST`] renews after; the
+        // renewal gets the original long lease, so only the initial grant can expire early.
+        let mut answer = pcp_answer(request, 0, granted);
+        if request[4..8] == [0, 0, 0, 0] {
+            answer[4..8].copy_from_slice(&[0, 0, 0, 0]);
+            answer[42..44].copy_from_slice(&[0, 0]);
+        } else if suggested == INTERNAL {
+            answer[4..8].copy_from_slice(&2_u32.to_be_bytes());
+        } else {
+            answer[4..8].copy_from_slice(&7200_u32.to_be_bytes());
+        }
         vec![answer]
     })
     .await;
     let keeper = Keeper::start(gateway_of(&gateway), INTERNAL, FAST);
     assert_eq!(keeper.state(), State::Pending);
-    let mapping = mapped(&keeper).await;
-    assert_eq!(mapping.external_port, INTERNAL);
-    assert_eq!(mapping.lifetime, Duration::from_secs(2));
-    // Stop only after the renewal was accepted (it moves the lease deadline), not after a
-    // timer: a due renewal can still lose to the stop request on a loaded runner. The
-    // guard of the watch is a temporary here, so it is not held across the stop below.
-    let initial_deadline = mapping.details.lease_deadline;
-    tokio::time::timeout(
-        Duration::from_secs(5),
-        keeper.watch().wait_for(|state| {
-            matches!(state, State::Mapped(m) if m.details.lease_deadline != initial_deadline)
-        }),
-    )
-    .await
-    .expect("renewed in time")
-    .expect("keeper alive");
+    let mut watch = keeper.watch();
+    let _ = watch.borrow_and_update();
+    let initial = mapped_matching(&mut watch, |m| m.external_port == FIRST_EXTERNAL).await;
+    assert_eq!(initial.internal_port, INTERNAL);
+    assert_eq!(initial.lifetime, Duration::from_secs(2));
+    // A live `State::Mapped` at the second external port is the accepted renewal: only a
+    // keeper that consumed the first grant asks to renew it, and only a renewal answer it
+    // consumed can be published as this state. An outgoing request alone proves nothing.
+    let renewed = mapped_matching(&mut watch, |m| m.external_port == SECOND_EXTERNAL).await;
+    assert_eq!(renewed.details.nonce, initial.details.nonce);
+    assert_eq!(
+        renewed.lifetime, LIFETIME,
+        "the renewal holds the long lease"
+    );
+    assert_ne!(
+        renewed.details.lease_deadline,
+        initial.details.lease_deadline
+    );
+    let requests = gateway.requests();
+    let is_map = |request: &[u8]| {
+        is_pcp(request) && request.len() == 60 && request[1] == 1 && request[36] == 17
+    };
+    let suggests = |request: &[u8], external: u16| {
+        is_map(request)
+            && request[4..8] != [0, 0, 0, 0]
+            && request[40..42] == INTERNAL.to_be_bytes()
+            && request[42..44] == external.to_be_bytes()
+    };
+    let nonce = |external: u16| {
+        requests
+            .iter()
+            .find(|request| suggests(request, external))
+            .expect("the MAP request suggesting the given external port")[24..36]
+            .to_vec()
+    };
+    let initial_nonce = nonce(INTERNAL).to_vec();
+    assert_eq!(nonce(FIRST_EXTERNAL), initial_nonce, "one nonce");
+    // The renewal asks again for the configured FAST lifetime on the wire, not for the
+    // long lease the previous grant returned: only the grant, never the request, may
+    // carry the 7200-second lifetime.
+    let fast_lifetime = u32::try_from(FAST.lifetime.as_secs())
+        .unwrap_or(0)
+        .to_be_bytes();
+    assert!(
+        requests
+            .iter()
+            .any(|request| suggests(request, FIRST_EXTERNAL)
+                && request[24..36] == initial_nonce[..]
+                && request[4..8] == fast_lifetime),
+        "the renewal is a PCP MAP suggesting FIRST_EXTERNAL with the same nonce \
+         and the FAST lifetime"
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|r| !is_pcp(r) || r[24..36] == initial_nonce[..]),
+        "one nonce throughout"
+    );
     keeper.stop().await;
+    // The deletion: the same MAP operation with a zero lifetime and the same identity.
     let requests = gateway.requests();
     assert!(
-        requests.len() >= 3,
-        "map, renewal, release: {}",
-        requests.len()
-    );
-    for request in &requests {
-        assert_eq!(
-            &request[24..36],
-            &requests[0][24..36],
-            "one nonce throughout"
-        );
-    }
-    assert_eq!(
-        &requests[1][4..8],
-        [0, 0, 0, 2],
-        "the renewal asks for the lifetime again"
-    );
-    let last = requests.last().unwrap();
-    assert_eq!(
-        &last[4..8],
-        [0, 0, 0, 0],
-        "the last request deletes the mapping"
+        requests.iter().any(|request| {
+            is_map(request)
+                && request[4..8] == [0, 0, 0, 0]
+                && request[24..36] == initial_nonce[..]
+                && request[40..42] == INTERNAL.to_be_bytes()
+                && request[42..44] == [0, 0]
+        }),
+        "a deletion request arrived at the stop"
     );
 }
 
@@ -515,138 +642,29 @@ async fn a_renewal_uses_the_nonce_of_the_mapping_it_renews() {
         .await
         .unwrap();
     let requests = gateway.requests();
-    assert_eq!(&requests[1][24..36], &requests[0][24..36]);
-    assert_eq!(
-        &requests[1][42..44],
-        [0xc7, 0x38],
-        "asks for the assigned port, 51000"
-    );
+    let is_map = |request: &[u8]| {
+        is_pcp(request) && request.len() == 60 && request[1] == 1 && request[36] == 17
+    };
+    let initial = requests
+        .iter()
+        .find(|request| {
+            is_map(request)
+                && request[4..8] != [0, 0, 0, 0]
+                && request[40..42] == INTERNAL.to_be_bytes()
+                && request[42..44] == INTERNAL.to_be_bytes()
+        })
+        .expect("the initial MAP request");
+    let renew_request = requests
+        .iter()
+        .find(|request| {
+            is_map(request)
+                && request[4..8] != [0, 0, 0, 0]
+                && request[40..42] == INTERNAL.to_be_bytes()
+                && request[42..44] == 51_000_u16.to_be_bytes()
+        })
+        .expect("the renewal asks for the assigned port, 51000");
+    assert_eq!(&renew_request[24..36], &initial[24..36]);
     assert_eq!(renewed.external_port, 51_000);
 }
 
-#[tokio::test]
-async fn a_router_mapping_starts_only_where_there_is_something_to_map() {
-    let gateway = fake(|_, request| vec![pcp_answer(request, 0, INTERNAL)]).await;
-    let setting = RouterMapping::Gateway(gateway_of(&gateway), FAST);
-    let bound = |port| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
-    assert!(RouterMapping::Off.start(bound(INTERNAL)).is_none());
-    assert!(
-        setting.start(bound(0)).is_none(),
-        "port zero has nothing to map"
-    );
-    // The home router is not asked for an endpoint that is bound to loopback.
-    let loopback = SocketAddr::new(LOCAL, INTERNAL);
-    assert!(RouterMapping::HomeRouter.start(loopback).is_none());
-    assert_eq!(RouterMapping::default(), RouterMapping::Off);
-    assert!(gateway.requests().is_empty());
-
-    let keeper = setting
-        .start(bound(INTERNAL))
-        .expect("a keeper for a bound port");
-    let mapping = mapped(&keeper).await;
-    assert_eq!(mapping.internal_port, INTERNAL);
-    keeper.stop().await;
-    let requests = gateway.requests();
-    assert_eq!(&requests[0][40..42], INTERNAL.to_be_bytes());
-    assert_eq!(
-        &requests.last().unwrap()[4..8],
-        [0, 0, 0, 0],
-        "stopping deletes it"
-    );
-}
-
-// Leaf LOG-1: the keeper's one line per change of the outcome class.
-
-fn granted(protocol: Protocol, lifetime: Duration) -> Result<Mapping, MapError> {
-    Ok(Mapping {
-        protocol,
-        internal_port: INTERNAL,
-        external_port: 51_234,
-        external_ip: Some(IpAddr::V4(EXTERNAL_IP)),
-        lifetime,
-        details: MappingDetails {
-            lease_deadline: Some(tokio::time::Instant::now() + lifetime),
-            nonce: fresh_nonce(),
-            igd: None,
-        },
-    })
-}
-
-#[test]
-fn the_first_grant_prints_one_line_with_the_protocol_and_the_lifetime() {
-    let result = granted(Protocol::Pcp, Duration::from_secs(5_400));
-    assert_eq!(
-        outcome_line(None, &result).as_deref(),
-        Some("shaar: router mapping outcome=granted protocol=pcp lifetime_s=5400")
-    );
-    for (protocol, token) in [(Protocol::NatPmp, "nat-pmp"), (Protocol::Upnp, "upnp")] {
-        let line = outcome_line(None, &granted(protocol, LIFETIME)).unwrap();
-        assert!(line.contains(&format!("protocol={token} ")), "{line}");
-    }
-}
-
-#[test]
-fn a_renewal_or_a_repeat_of_the_same_class_prints_nothing() {
-    let first = granted(Protocol::Pcp, Duration::from_secs(5_400));
-    let renewed = granted(Protocol::Pcp, Duration::from_secs(1_800));
-    assert_eq!(outcome_line(Some(Outcome::of(&first)), &renewed), None);
-    for error in [
-        MapError::Refused(2),
-        MapError::Silent,
-        MapError::Unsupported,
-        MapError::Io,
-        MapError::NoGateway,
-    ] {
-        let failed = Err(error);
-        assert!(outcome_line(None, &failed).is_some());
-        assert_eq!(outcome_line(Some(Outcome::of(&failed)), &failed), None);
-    }
-}
-
-#[test]
-fn granted_then_refused_prints_one_line_with_the_reason() {
-    let first = granted(Protocol::Upnp, LIFETIME);
-    let previous = Some(Outcome::of(&first));
-    let expected = [
-        (MapError::Refused(2), "refused:2"),
-        (MapError::Silent, "silent"),
-        (MapError::Unsupported, "unsupported"),
-        (MapError::Io, "io"),
-        (MapError::NoGateway, "no-gateway"),
-    ];
-    for (error, reason) in expected {
-        assert_eq!(
-            outcome_line(previous, &Err(error)),
-            Some(format!(
-                "shaar: router mapping outcome=unavailable reason={reason}"
-            ))
-        );
-    }
-}
-
-#[test]
-fn a_changed_reason_or_a_grant_after_a_failure_prints_again() {
-    let silent = Some(Outcome::of(&Err(MapError::Silent)));
-    assert!(outcome_line(silent, &Err(MapError::Refused(3))).is_some());
-    let refused = Some(Outcome::of(&Err(MapError::Refused(2))));
-    assert!(outcome_line(refused, &Err(MapError::Refused(3))).is_some());
-    let line = outcome_line(refused, &granted(Protocol::NatPmp, LIFETIME)).unwrap();
-    assert!(line.contains("outcome=granted"), "{line}");
-    // Another protocol is another class.
-    let pcp = Some(Outcome::of(&granted(Protocol::Pcp, LIFETIME)));
-    assert!(outcome_line(pcp, &granted(Protocol::Upnp, LIFETIME)).is_some());
-}
-
-#[test]
-fn a_line_never_names_an_address_or_a_port() {
-    let result = granted(Protocol::Pcp, Duration::from_secs(5_400));
-    let line = outcome_line(None, &result).unwrap();
-    for secret in [
-        INTERNAL.to_string(),
-        "51234".to_owned(),
-        EXTERNAL_IP.to_string(),
-        "203".to_owned(),
-    ] {
-        assert!(!line.contains(&secret), "{secret} in {line}");
-    }
-}
+mod outcome_tests;
