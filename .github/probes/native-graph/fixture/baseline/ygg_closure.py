@@ -196,6 +196,17 @@ SDK_GROWTH_EDGES = frozenset({
     (('shaar', '0.1.0'), ('webpki-roots', '1.0.10')),
 })
 
+# Stage 2: units the SDK growth compiles for the first time, and the shaar unit edges
+# to units the control already builds. Distinct from FIRST_UNITS and never in CLOSURE.
+SDK_FIRST_UNITS = frozenset({
+    ('argon2', '0.6.0'),
+    ('h2', '0.4.20'),
+    ('rpassword', '7.5.5'),
+    ('rtoolbox', '0.0.6'),
+})
+SDK_UNIT_EDGES = frozenset(edge for edge in SDK_GROWTH_EDGES
+                           if edge[0] == ('shaar', '0.1.0') and edge[1] not in SDK_FIRST_UNITS)
+
 # Checksum-bound registry growth identities of the same lane.
 SDK_GROWTH = {
     ('argon2', '0.6.0'): "134c52ddac6d63c576bef8168db10c83c49c26444ecbc68060fef078925a901c",
@@ -385,11 +396,13 @@ def check_units(control, candidate):
         if not had <= has:
             problems.append("control dependency missing from candidate: " + _label(old))
         for _, _, owner, _ in has - had:
-            if not (owner in NEW_UNIT_PACKAGES or (ident, owner) in UNIT_EDGES):
+            if not (owner in NEW_UNIT_PACKAGES or owner in SDK_FIRST_UNITS
+                    or (ident, owner) in UNIT_EDGES or (ident, owner) in SDK_UNIT_EDGES):
                 problems.append("unapproved unit dependency: " + _label(old) + " -> " + owner[0])
     for key, unit in after.items():
         if key not in before:
             ident = tuple(unit["package"][:2])
-            if not (ident in NEW_UNIT_PACKAGES or ident + (unit.get("context"),) in NEW_SHARED_UNITS):
+            if not (ident in NEW_UNIT_PACKAGES or ident in SDK_FIRST_UNITS
+                    or ident + (unit.get("context"),) in NEW_SHARED_UNITS):
                 problems.append("unapproved candidate unit: " + _label(unit))
     _need_all(problems)

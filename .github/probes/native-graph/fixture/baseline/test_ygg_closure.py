@@ -243,6 +243,25 @@ class CheckUnitsTests(unittest.TestCase):
         with self.assertRaisesRegex(AuditError, "unapproved candidate unit: chacha20@0.10.2"):
             y.check_units(control, candidate + [_form("chacha20", "0.10.2")])
 
+    def test_sdk_growth_units_and_shaar_unit_edges_are_admitted_and_nothing_else(self):
+        self.assertEqual({edge[1][0] for edge in y.SDK_UNIT_EDGES},
+                         {"bs58", "http", "netwatch", "reqwest", "rustls", "tokio-rustls",
+                          "tracing", "webpki-roots"})
+        tracing = _form("tracing", "0.1.44", ("std",))
+        argon, tool = _form("argon2", "0.6.0"), _form("rtoolbox", "0.0.6")
+        control = [_form("shaar", "0.1.0"), tracing]
+        candidate = copy.deepcopy(control)
+        candidate[0]["dependencies"] += [_dep("tracing", tracing), _dep("argon2", argon)]
+        candidate += [argon, tool]
+        y.check_units(control, candidate)
+        with self.assertRaisesRegex(AuditError, "unapproved candidate unit: argon2@0.6.1"):
+            y.check_units(control, candidate + [_form("argon2", "0.6.1")])
+        other = [_form("hex", "0.4.3"), tracing]
+        changed = copy.deepcopy(other)
+        changed[0]["dependencies"].append(_dep("tracing", tracing))
+        with self.assertRaisesRegex(AuditError, "unapproved unit dependency"):
+            y.check_units(other, changed)
+
     def test_declared_product_edge_to_tokio_passes(self):
         product = _form("shaar-ygg", "0.1.0")
         control = [product, self.tokio]
