@@ -577,14 +577,9 @@ mod gated_first_poll_tests {
     }
 
     fn poll_once<'a>(fut: &mut Pin<Box<impl Future<Output = Step> + 'a>>) -> Option<Step> {
-        struct NoopWake;
-        impl std::task::Wake for NoopWake {
-            fn wake(self: Arc<Self>) {}
-        }
-        let waker = std::task::Waker::from(Arc::new(NoopWake));
         match fut
             .as_mut()
-            .poll(&mut std::task::Context::from_waker(&waker))
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
         {
             Poll::Ready(step) => Some(step),
             Poll::Pending => None,

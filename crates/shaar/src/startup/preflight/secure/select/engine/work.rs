@@ -266,6 +266,8 @@ pub(super) async fn drive(
 }
 
 /// Apply one finished attempt step; `Some` carries a terminal drive outcome.
+// One call site; bundling the two timeout flags would only add a type.
+#[allow(clippy::too_many_arguments)]
 fn handle_step(
     selector: &Selector,
     name: &str,

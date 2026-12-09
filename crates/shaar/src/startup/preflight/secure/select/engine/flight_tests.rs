@@ -471,7 +471,6 @@ fn subscriber_bound_is_enforced_and_slots_are_freed_on_drop() {
         pinned.as_mut().poll(&mut waiter_cx),
         Poll::Pending
     ));
-    drop(pinned);
     let state = flight.state.lock().expect("flight mutex poisoned");
     assert_eq!(
         state.waiters.len(),

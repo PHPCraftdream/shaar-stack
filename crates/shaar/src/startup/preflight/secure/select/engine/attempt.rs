@@ -212,8 +212,8 @@ pub(super) async fn run_attempt(
         /// endpoint (attempt) timeout recorded against the upstream.
         Answer(Result<AnswerSet, WireError>),
     }
-    let mut gated_ask: Option<Pin<Box<dyn Future<Output = Result<AnswerSet, WireError>> + Send>>> =
-        None;
+    type AskFuture = Pin<Box<dyn Future<Output = Result<AnswerSet, WireError>> + Send>>;
+    let mut gated_ask: Option<AskFuture> = None;
     // Whether the gate has constructed and polled the ask future at least
     // once. An `AtomicBool` (not the `Option` itself) is read by the timer
     // branch's wake-time classifier: the poll_fn future holds
