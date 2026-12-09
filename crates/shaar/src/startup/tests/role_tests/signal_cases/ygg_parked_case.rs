@@ -495,15 +495,15 @@ async fn queued_hit_occupies_the_roles_last_live_slot() {
         )
         .await
         .expect("the native client endpoint binds");
-        let (accept_outcome, connect_outcome) = tokio::time::timeout(
-            Duration::from_secs(20),
-            tokio::join!(
-                server.native_accept_for_tests(),
-                native_client.connect(server_key, native_address),
-            ),
-        )
-        .await
-        .expect("the queued-slot native refusal completes within the deadline");
+        let (accept_outcome, connect_outcome) =
+            tokio::time::timeout(Duration::from_secs(20), async {
+                tokio::join!(
+                    server.native_accept_for_tests(),
+                    native_client.connect(server_key, native_address),
+                )
+            })
+            .await
+            .expect("the queued-slot native refusal completes within the deadline");
         assert!(
             matches!(accept_outcome, Err(NetworkError::Capacity)),
             "the production endpoint refuses the native accept while the hit is \
