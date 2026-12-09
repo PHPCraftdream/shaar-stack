@@ -12,7 +12,7 @@
 //! Startup and discovery composition and the efficiency acceptance are later leaves.
 
 mod model;
-mod owner;
+pub(crate) mod owner;
 mod policy;
 mod standby;
 
@@ -32,6 +32,8 @@ pub(crate) use owner::{DialError, Dialer};
 pub(crate) use standby::NativeObservation;
 pub(crate) use standby::{Route, StandbyError, StandbyOwner};
 
+#[cfg(test)]
+pub(crate) use model::{BackupId, RegistryBuilder};
 pub(crate) use model::{ConfigError, Mode, PathKind, PolicyConfig};
 // Used only by the path trace fixtures via this re-export; kept gated so the
 // production build does not carry the unused re-export.
