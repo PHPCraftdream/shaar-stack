@@ -51,7 +51,7 @@ class PolicyTests(unittest.TestCase):
                          {("shaar", "test", "native_graph_witness"), ("shaar", "lib", "shaar"),
                           ("shaar-p2p", "lib", "shaar_p2p")})
         self.assertTrue(bundled["selection"]["native_graph"])
-        mixed = POLICY.select([".github/probes/native-graph/README.md", "Cargo.toml",
+        mixed = POLICY.select([".github/probes/native-graph/precise/README.md", "Cargo.toml",
                                "crates/shaar/Cargo.toml", "Cargo.lock"])
         self.assertEqual(mixed["targets"], [POLICY.target("shaar"), POLICY.target("shaar-p2p")])
         self.assertFalse(mixed["selection"]["native_graph"])
