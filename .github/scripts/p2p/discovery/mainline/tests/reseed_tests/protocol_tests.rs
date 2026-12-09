@@ -166,3 +166,28 @@ async fn put_join_release_without_an_offer_reports_already_used_at_the_finish() 
     );
     drop((other, actor));
 }
+
+/// A traced offer leaves no marker behind once its walk has finished: the marker is retired
+/// after the trace metadata, whose retirement clears the activity flag with the last walk.
+#[tokio::test]
+async fn a_traced_offer_marker_is_reclaimed_when_its_walk_finishes() {
+    let _clock = paused_clock();
+    let (bootstrap, bootstrap_address) = captured_peer();
+    let mut actor = traced_actor(bootstrap_address);
+    let charged = admit_reseed(&mut actor, 29);
+    actor.socket.flush_owned().await;
+    let request = wait_request(&bootstrap).await;
+    answer(&bootstrap, &mut actor, empty_get_response(request.transaction_id)).await;
+    pin_round_jitter(&mut actor, &target(29));
+    assert_reseed_trace(
+        &decisions_of(|| actor.tick_owned()),
+        &[("offered", "none", 0), ("skipped:no-new-address", "no-new-address", 0)],
+    );
+    assert!(wait_completion(charged).await.items().is_empty());
+    assert_eq!(
+        actor.owned_reseed_offered_count_for_test(),
+        0,
+        "the finished walk leaves no offer marker"
+    );
+    drop((bootstrap, actor));
+}

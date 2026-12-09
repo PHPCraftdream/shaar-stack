@@ -300,11 +300,6 @@ impl OwnedActor {
     /// an active or shared PUT is kept while that operation stays live. The per-walk
     /// trace metadata is retired through `retire_reseed_trace` by every caller.
     fn retire_reseed_marker(&mut self, operation: OperationId) {
-        // Capture the gate before `retire_reseed_trace` runs: that call may clear
-        // `reseed_trace_active` (when the last `reseed_initial` entry is removed),
-        // which would otherwise leave this operation's `reseed_offered` entry behind.
-        // Capturing before preserves key-off behavior: no lookup/removal when off.
-        let trace_active = self.reseed_trace_active;
         self.retire_reseed_trace(operation);
         let live = self.operations.values().any(|candidate| *candidate == operation)
             || self.maintenance == Some(operation)
@@ -314,9 +309,10 @@ impl OwnedActor {
                 .any(|active| active.operation == operation);
         if !live {
             self.reseed_used.remove(&operation);
-            // `reseed_offered` only ever fills while the trace gate is on (finding 10),
-            // so a key-off production retirement does no lookup or removal on it (finding 8).
-            if trace_active {
+            // `reseed_offered` fills only while the trace gate is on (finding 10), so it is
+            // empty key-off and the removal is skipped (finding 8). The activity flag is not
+            // consulted: the caller's trace retirement may already have cleared it.
+            if !self.reseed_offered.is_empty() {
                 self.reseed_offered.remove(&operation);
             }
         }
@@ -564,6 +560,14 @@ impl Actor {
         self.owned_resources
             .as_ref()
             .is_some_and(|owner| owner.reseed_trace_traced(operation))
+    }
+
+    /// Test-only: how many operations still hold a traced re-seed offer marker.
+    #[cfg(test)]
+    pub(crate) fn owned_reseed_offered_count_for_test(&self) -> usize {
+        self.owned_resources
+            .as_ref()
+            .map_or(0, |owner| owner.reseed_offered.len())
     }
 
     /// Test-only: disables periodic node maintenance so a loopback walk harness only
