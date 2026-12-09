@@ -1,6 +1,7 @@
 //! Server configuration schema, merge, and validation.
 
 use std::net::SocketAddr;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -8,8 +9,9 @@ use serde::Deserialize;
 use super::error::{ConfigError, ValidationKind};
 use super::network::NetworkSettings;
 use super::raw::{
-    Fallback, PublishAddress, merge, parse_fallback, parse_publish_address, parse_socket_addr,
-    require_loopback, require_nonempty_path,
+    Fallback, PublishAddress, RawInteger, classify_integer_string, classify_integer_text, merge,
+    parse_count, parse_fallback, parse_publish_address, parse_socket_addr, require_loopback,
+    require_nonempty_path,
 };
 
 /// Default key file path used when the schema field is absent.
@@ -40,6 +42,16 @@ pub(crate) struct ServerFile {
     address_key_file: Option<String>,
     #[serde(default)]
     network: Option<super::network::NetworkFile>,
+    /// Unvalidated raw file value of the program stream slot count.
+    /// Absent is `Missing`; a present `null` is wrong-shaped, not missing.
+    #[serde(default)]
+    program_streams: RawInteger,
+    /// Unvalidated raw file value of the program thread count.
+    #[serde(default)]
+    program_threads: RawInteger,
+    /// Unvalidated raw file value of the scheduling weight (default 1).
+    #[serde(default)]
+    weight: RawInteger,
 }
 
 /// Explicit server CLI overrides; supplied values win over file values
@@ -74,6 +86,127 @@ pub struct ServerConfig {
     publish_address: PublishAddress,
     address_key_file: Option<PathBuf>,
     network: Option<NetworkSettings>,
+    program_streams: Option<NonZeroU32>,
+    program_threads: Option<NonZeroU32>,
+    weight: NonZeroU32,
+}
+
+/// The three raw integer fields whose classifications the pre-scan
+/// re-derives from the original event stream.
+#[derive(Debug, Clone, Copy)]
+struct RawIntegerScan {
+    program_streams: RawInteger,
+    program_threads: RawInteger,
+    weight: RawInteger,
+}
+
+/// Which scan target a top-level key names, if any.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScanField {
+    ProgramStreams,
+    ProgramThreads,
+    Weight,
+}
+
+/// Pre-scan the original event stream to classify the three raw integer
+/// fields before regular deserialization results are used.
+///
+/// `RawInteger`'s deserialization conservatively rejects every string,
+/// and the pinned ktav routes typed integer visitors only for values
+/// within `i64`, so deserialization alone cannot classify larger
+/// unquoted integer tokens. The scanner walks the public `ktav::thin`
+/// event stream, which emits `ParseEvent::Integer` for unquoted integer
+/// tokens at any magnitude and `ParseEvent::Str` for both quoted text
+/// and bare decimal tokens beyond `i64` — the text-only event cannot
+/// distinguish those two spellings. Integer tokens classify through
+/// [`classify_integer_text`]; string events classify through
+/// [`classify_integer_string`], whose heuristic accepts that a forced
+/// string spelling a huge or negative number reports `OutOfRange`
+/// rather than `InvalidInteger`. Only the three top-level fields are
+/// classified; everything else is walked without retaining or
+/// formatting any text.
+fn scan_raw_integers(text: &str) -> Result<RawIntegerScan, ConfigError> {
+    use ktav::thin::{ParseEvent, parse_events};
+
+    let mut scan = RawIntegerScan {
+        program_streams: RawInteger::Missing,
+        program_threads: RawInteger::Missing,
+        weight: RawInteger::Missing,
+    };
+    // Current compound nesting depth; the implicit document root
+    // object makes top-level keys live at depth one.
+    let mut depth: usize = 0;
+    // The top-level key awaiting its value, if it names a scan target.
+    let mut pending: Option<ScanField> = None;
+
+    parse_events(text, |event| match event {
+        ParseEvent::Key(key) if depth == 1 => {
+            pending = match key {
+                "program_streams" => Some(ScanField::ProgramStreams),
+                "program_threads" => Some(ScanField::ProgramThreads),
+                "weight" => Some(ScanField::Weight),
+                _ => None,
+            };
+        }
+        ParseEvent::Integer(token) => {
+            if depth == 1
+                && let Some(field) = pending.take()
+            {
+                assign(&mut scan, field, classify_integer_text(token));
+            }
+        }
+        ParseEvent::Float(_) | ParseEvent::Bool(_) | ParseEvent::Null => {
+            if depth == 1
+                && let Some(field) = pending.take()
+            {
+                assign(&mut scan, field, RawInteger::InvalidInteger);
+            }
+        }
+        ParseEvent::Str(text) => {
+            if depth == 1
+                && let Some(field) = pending.take()
+            {
+                // `Str` covers quoted text, `::`-forced strings, and
+                // bare decimal tokens beyond `i64`; the heuristic
+                // classifier separates provably out-of-range numeric
+                // magnitudes from wrong shapes without retaining text.
+                assign(&mut scan, field, classify_integer_string(text));
+            }
+        }
+        ParseEvent::BeginObject | ParseEvent::BeginArray => {
+            if depth == 1
+                && let Some(field) = pending.take()
+            {
+                assign(&mut scan, field, RawInteger::InvalidInteger);
+            }
+            depth += 1;
+        }
+        ParseEvent::EndObject | ParseEvent::EndArray => {
+            depth = depth.saturating_sub(1);
+        }
+        // `ParseEvent` is `#[non_exhaustive]`: consume any future unknown
+        // event without guessing compound nesting. If a top-level pending
+        // target still awaits its value, treat it as an invalid integer;
+        // otherwise walk on without action.
+        _ => {
+            if depth == 1
+                && let Some(field) = pending.take()
+            {
+                assign(&mut scan, field, RawInteger::InvalidInteger);
+            }
+        }
+    })
+    .map_err(|e| ConfigError::from_ktav(&e))?;
+    Ok(scan)
+}
+
+/// Store a finished classification for one scan target.
+fn assign(scan: &mut RawIntegerScan, field: ScanField, value: RawInteger) {
+    match field {
+        ScanField::ProgramStreams => scan.program_streams = value,
+        ScanField::ProgramThreads => scan.program_threads = value,
+        ScanField::Weight => scan.weight = value,
+    }
 }
 
 /// Validates a parsed target address with the one shared rule set (loopback
@@ -115,7 +248,8 @@ impl ServerConfig {
         self.fallback
     }
 
-    /// Whether the DHT record also carries the NAT-observed public address, and whether it is sealed.
+    /// Whether the DHT record also carries the NAT-observed public
+    /// address, and whether it is sealed.
     pub fn publish_address(&self) -> PublishAddress {
         self.publish_address
     }
@@ -130,6 +264,21 @@ impl ServerConfig {
     /// direct-only contract.
     pub fn network(&self) -> Option<&NetworkSettings> {
         self.network.as_ref()
+    }
+
+    /// Configured program stream slot count, when the schema field is present.
+    pub fn program_streams(&self) -> Option<NonZeroU32> {
+        self.program_streams
+    }
+
+    /// Configured program thread count, when the schema field is present.
+    pub fn program_threads(&self) -> Option<NonZeroU32> {
+        self.program_threads
+    }
+
+    /// Scheduling weight; defaults to 1 when the schema field is absent.
+    pub fn weight(&self) -> NonZeroU32 {
+        self.weight
     }
 
     /// Replaces the forward target with one that passed the shared target
@@ -177,6 +326,15 @@ impl ServerConfig {
             ));
         }
         let file: ServerFile = ktav::from_str(text).map_err(|e| ConfigError::from_ktav(&e))?;
+        // The scan classifies the original event stream directly, so it
+        // can tell an unquoted integer token from quoted text even where
+        // deserialization's `visit_str` cannot; its classifications
+        // replace the fields' conservative deserialization results.
+        let scan = scan_raw_integers(text)?;
+        let mut file = file;
+        file.program_streams = scan.program_streams;
+        file.program_threads = scan.program_threads;
+        file.weight = scan.weight;
         let composed = file.network.is_some();
         let target_raw = merge(file.target, over.target.clone());
         let bind_raw = merge(file.bind, endpoint_overrides.bind.clone());
@@ -228,6 +386,9 @@ impl ServerConfig {
         require_nonempty_path("allowlist_path", &allowlist_path)?;
 
         let network = super::network::parse(file.network)?;
+        let program_streams = parse_count("program_streams", file.program_streams)?;
+        let program_threads = parse_count("program_threads", file.program_threads)?;
+        let weight = parse_count("weight", file.weight)?.unwrap_or(NonZeroU32::MIN);
 
         Ok(ServerConfig {
             target,
@@ -238,104 +399,11 @@ impl ServerConfig {
             publish_address,
             address_key_file,
             network,
+            program_streams,
+            program_threads,
+            weight,
         })
     }
 }
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn parse(extra: &str) -> Result<ServerConfig, ConfigError> {
-        let text = format!("target: 127.0.0.1:9\n{extra}");
-        ServerConfig::from_text(&text, &ServerOverrides::default())
-    }
-
-    #[test]
-    fn publish_address_defaults_to_off_and_accepts_both_modes() {
-        assert_eq!(parse("").unwrap().publish_address(), PublishAddress::Off);
-        assert_eq!(
-            parse("publish_address: off\n").unwrap().publish_address(),
-            PublishAddress::Off
-        );
-        assert_eq!(
-            parse("publish_address: plain\n").unwrap().publish_address(),
-            PublishAddress::Plain
-        );
-    }
-
-    #[test]
-    fn encrypted_needs_its_key_file_and_names_the_field_when_it_is_missing() {
-        let config =
-            parse("publish_address: encrypted\naddress_key_file:: /keys/address.key\n").unwrap();
-        assert_eq!(config.publish_address(), PublishAddress::Encrypted);
-        assert_eq!(
-            config.address_key_file(),
-            Some(Path::new("/keys/address.key"))
-        );
-        let error = parse("publish_address: encrypted\n").unwrap_err();
-        assert!(matches!(
-            error,
-            ConfigError::Validation {
-                field: "address_key_file",
-                kind: ValidationKind::MissingRequired
-            }
-        ));
-        assert!(error.to_string().contains("address_key_file"));
-        let empty = parse("publish_address: encrypted\naddress_key_file: \n").unwrap_err();
-        assert!(matches!(
-            empty,
-            ConfigError::Validation {
-                field: "address_key_file",
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn a_key_file_without_encrypted_publication_is_not_applicable() {
-        for mode in ["", "publish_address: off\n", "publish_address: plain\n"] {
-            let error =
-                parse(&format!("{mode}address_key_file:: /keys/address.key\n")).unwrap_err();
-            assert!(
-                matches!(
-                    error,
-                    ConfigError::Validation {
-                        field: "address_key_file",
-                        kind: ValidationKind::NotApplicable
-                    }
-                ),
-                "{mode:?}: {error}"
-            );
-        }
-        assert_eq!(parse("").unwrap().address_key_file(), None);
-        assert_eq!(
-            parse("publish_address: plain\n")
-                .unwrap()
-                .address_key_file(),
-            None
-        );
-    }
-
-    #[test]
-    fn unknown_values_and_bad_syntax_are_rejected_without_echoing_input() {
-        for value in ["Plain", "bogus"] {
-            let error = parse(&format!("publish_address: {value}\n")).unwrap_err();
-            assert!(
-                matches!(
-                    error,
-                    ConfigError::Validation {
-                        field: "publish_address",
-                        kind: ValidationKind::InvalidEnum
-                    }
-                ),
-                "{value:?}: {error}"
-            );
-            assert!(!error.to_string().contains("Plain"));
-        }
-        assert!(matches!(
-            parse("publish_address: [\n").unwrap_err(),
-            ConfigError::Parsing { .. }
-        ));
-    }
-}
+mod tests;
