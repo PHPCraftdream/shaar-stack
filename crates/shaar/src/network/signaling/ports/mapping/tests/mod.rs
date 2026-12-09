@@ -275,7 +275,7 @@ async fn releasing_a_pcp_mapping_sends_a_zero_lifetime_with_the_same_nonce() {
         .find(|request| {
             is_map(request)
                 && request[4..8] == [0, 0, 0, 0]
-                && &request[24..36] == &mapped[24..36]
+                && request[24..36] == mapped[24..36]
                 && request[40..42] == mapped[40..42]
                 && request[42..44] == [0, 0]
         })
@@ -530,7 +530,7 @@ async fn a_kept_mapping_is_renewed_with_the_same_nonce_and_deleted_on_stop() {
         requests
             .iter()
             .any(|request| suggests(request, FIRST_EXTERNAL)
-                && &request[24..36] == &initial_nonce[..]
+                && request[24..36] == initial_nonce[..]
                 && request[4..8] == fast_lifetime),
         "the renewal is a PCP MAP suggesting FIRST_EXTERNAL with the same nonce \
          and the FAST lifetime"
@@ -538,7 +538,7 @@ async fn a_kept_mapping_is_renewed_with_the_same_nonce_and_deleted_on_stop() {
     assert!(
         requests
             .iter()
-            .all(|r| !is_pcp(r) || &r[24..36] == &initial_nonce[..]),
+            .all(|r| !is_pcp(r) || r[24..36] == initial_nonce[..]),
         "one nonce throughout"
     );
     keeper.stop().await;
@@ -548,7 +548,7 @@ async fn a_kept_mapping_is_renewed_with_the_same_nonce_and_deleted_on_stop() {
         requests.iter().any(|request| {
             is_map(request)
                 && request[4..8] == [0, 0, 0, 0]
-                && &request[24..36] == &initial_nonce[..]
+                && request[24..36] == initial_nonce[..]
                 && request[40..42] == INTERNAL.to_be_bytes()
                 && request[42..44] == [0, 0]
         }),
