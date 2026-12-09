@@ -4,10 +4,15 @@
 //! caller's executor. `spawn` runs one role future on its own thread with a
 //! small multi-thread runtime (the role future is driven by `block_on` on that
 //! thread, the `Send` workers it spawns run on the runtime's workers) and gives
-//! back a `Send` handle.
+//! back a `Send` handle. The OS join is owned by one process-wide supervisor
+//! thread, never by a per-role helper or the caller's runtime.
 
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
 use std::thread::JoinHandle;
 
 use tokio::sync::oneshot;
@@ -23,9 +28,10 @@ const WORKER_THREADS: usize = 2;
 pub(super) struct Running<R> {
     stop: Option<oneshot::Sender<()>>,
     done: Option<oneshot::Receiver<Result<(), SdkError>>>,
-    /// Completes when the helper thread has joined the role thread. The helper
-    /// starts with the role, so a refused thread fails `start` and never a
-    /// later joined `wait`; the receiver is kept until it completes.
+    /// Completes when the shared supervisor has joined the role thread. The
+    /// handle is handed to the supervisor before the boot is awaited, so a
+    /// refused supervisor fails `start` and never a later joined `wait`; the
+    /// receiver is kept until it completes.
     joining: Option<oneshot::Receiver<()>>,
     /// The role outcome once received; held until a `wait` call has seen the
     /// role thread end and returned it exactly once.
@@ -33,21 +39,162 @@ pub(super) struct Running<R> {
     pub(super) ready: R,
 }
 
-/// Joins `thread` on a plain helper thread: a join on the caller's runtime
-/// could be cancelled with that runtime, a plain thread always finishes it.
-/// The receiver resolves once the role thread has ended.
-/// A refused helper thread is an error: the role thread is then asked to stop
-/// by the dropped stop sender and stays detached.
-fn join_in_background(thread: JoinHandle<()>) -> Result<oneshot::Receiver<()>, SdkError> {
-    let (done, joined) = oneshot::channel();
+/// What the role threads and `spawn` tell the process-wide join supervisor.
+enum Reaping {
+    /// A just-created role thread; its OS handle leaves `spawn` immediately, so
+    /// cancelling the boot can no longer detach the thread.
+    Register {
+        id: u64,
+        handle: JoinHandle<()>,
+        joined: oneshot::Sender<()>,
+    },
+    /// The named role thread has dropped its runtime and ended; the supervisor
+    /// may now join exactly that thread.
+    Exited { id: u64 },
+}
+
+static SUPERVISOR: Mutex<Option<Sender<Reaping>>> = Mutex::new(None);
+static NEXT_ROLE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// The process-wide supervisor sender, starting the supervisor thread once.
+/// The spawn happens under the mutex, so concurrent first starts cannot create
+/// two supervisors. Once started, the supervisor stays parked after the last
+/// role ends.
+fn supervisor() -> Result<Sender<Reaping>, SdkError> {
+    let mut guard = SUPERVISOR.lock().expect("the supervisor is not poisoned");
+    if let Some(sender) = guard.as_ref() {
+        return Ok(sender.clone());
+    }
+    // Unbounded by design: at most two messages (register, exit) per live role,
+    // and no sender may block a role thread or the caller's executor.
+    let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::Builder::new()
-        .name("shaar-role-join".to_owned())
+        .name("shaar-role-supervisor".to_owned())
         .spawn(move || {
-            let _ = thread.join();
-            let _ = done.send(());
+            note_thread_start("shaar-role-supervisor");
+            supervise(receiver);
         })
-        .map_err(SdkError::Io)?;
-    Ok(joined)
+        .map_err(|_| SdkError::Setup("could not start the join supervisor"))?;
+    *guard = Some(sender.clone());
+    Ok(sender)
+}
+
+/// Joins only role threads whose own exit notification arrived: a still-running
+/// role never blocks the reaping of another one. An exit that arrives before
+/// its registration is retained, so the matching registration joins at once;
+/// the supervisor holds no runtime, sink or role state of its own.
+fn supervise(receiver: Receiver<Reaping>) {
+    let mut waiting: HashMap<u64, (JoinHandle<()>, oneshot::Sender<()>)> = HashMap::new();
+    let mut exited: HashSet<u64> = HashSet::new();
+    while let Ok(message) = receiver.recv() {
+        match message {
+            Reaping::Register { id, handle, joined } => {
+                if exited.remove(&id) {
+                    // The thread ended before its registration arrived; the
+                    // join cannot block on a live role.
+                    let _ = handle.join();
+                    note_join();
+                    let _ = joined.send(());
+                } else {
+                    // Role ids are unique, but never replace a stored handle.
+                    waiting.entry(id).or_insert((handle, joined));
+                }
+            }
+            Reaping::Exited { id } => match waiting.remove(&id) {
+                Some((handle, joined)) => {
+                    let _ = handle.join();
+                    note_join();
+                    let _ = joined.send(());
+                }
+                None => {
+                    exited.insert(id);
+                }
+            },
+        }
+    }
+}
+
+/// Signals the supervisor that this role thread ended. It is the first local of
+/// the role thread, so it drops last, after the runtime — including during the
+/// unwind after a panic.
+struct ThreadExit {
+    id: u64,
+    supervisor: Sender<Reaping>,
+}
+
+impl Drop for ThreadExit {
+    fn drop(&mut self) {
+        let _ = self.supervisor.send(Reaping::Exited { id: self.id });
+    }
+}
+
+/// Test-only bookkeeping hooks; compiled to nothing outside tests.
+fn note_thread_start(name: &str) {
+    #[cfg(test)]
+    probe::note_thread_start(name);
+    #[cfg(not(test))]
+    let _ = name;
+}
+
+fn note_join() {
+    #[cfg(test)]
+    probe::note_join();
+}
+
+#[cfg(test)]
+pub(super) mod probe {
+    //! Counters of real SDK plain-thread starts and real role joins; the
+    //! reaping tests read them in isolated child processes.
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::sync::oneshot;
+
+    pub(super) static SUPERVISOR_STARTS: AtomicUsize = AtomicUsize::new(0);
+    pub(super) static ROLE_THREAD_STARTS: AtomicUsize = AtomicUsize::new(0);
+    pub(super) static ROLE_JOINER_THREAD_STARTS: AtomicUsize = AtomicUsize::new(0);
+    pub(super) static ROLE_JOINS: AtomicUsize = AtomicUsize::new(0);
+
+    /// Counts a real thread start at the plain-thread factory, classified by
+    /// name: anything that is neither the supervisor nor a per-role joiner is a
+    /// role thread.
+    pub(super) fn note_thread_start(name: &str) {
+        let counter = match name {
+            "shaar-role-supervisor" => &SUPERVISOR_STARTS,
+            "shaar-role-join" => &ROLE_JOINER_THREAD_STARTS,
+            _ => &ROLE_THREAD_STARTS,
+        };
+        counter.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Counts a real `join` performed by the supervisor, not a registration.
+    pub(super) fn note_join() {
+        ROLE_JOINS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The test gate that parks `spawn` between thread creation and its
+    /// registration, so a test can let the role thread exit first.
+    static REGISTER_GATE: Mutex<Option<oneshot::Receiver<()>>> = Mutex::new(None);
+
+    /// Arms the register gate; the next `spawn` parks until it is released.
+    pub(super) fn hold_register_gate(receiver: oneshot::Receiver<()>) {
+        REGISTER_GATE
+            .lock()
+            .expect("the register gate is not poisoned")
+            .replace(receiver);
+    }
+
+    /// Parks at the armed register gate, if any; resolves immediately
+    /// otherwise. The lock is never held across the await.
+    pub(super) async fn await_register_release() {
+        let receiver = REGISTER_GATE
+            .lock()
+            .expect("the register gate is not poisoned")
+            .take();
+        if let Some(receiver) = receiver {
+            let _ = receiver.await;
+        }
+    }
 }
 
 impl<R> Running<R> {
@@ -84,7 +231,7 @@ impl<R> Running<R> {
     /// outcome is left to return.
     /// cancel-safe: YES — the receiver is polled by reference and the outcome
     /// is stored in the same step it is received.
-    async fn receive_outcome(&mut self) -> bool {
+    pub(super) async fn receive_outcome(&mut self) -> bool {
         if self.outcome.is_none() {
             let Some(done) = self.done.as_mut() else {
                 return false;
@@ -98,8 +245,9 @@ impl<R> Running<R> {
 
     /// Resolves when the role has ended, with its outcome, exactly once; a
     /// call after the outcome was returned yields [`SdkError::Closed`]. The
-    /// role thread is joined before the outcome is returned, so the joined
-    /// shutdown (including the release of the log sink) is complete on return.
+    /// role thread is joined (by the shared supervisor) before the outcome is
+    /// returned, so the joined shutdown (including the release of the log
+    /// sink) is complete on return.
     /// The outcome and the join are kept in `self` across cancellation.
     /// cancel-safe: YES — a dropped call is resumed by the next one, which
     /// returns the original outcome.
@@ -111,7 +259,7 @@ impl<R> Running<R> {
             let acknowledged = joined.await;
             self.joining = None;
             if acknowledged.is_err() {
-                // The helper ended without reporting the join: it is not proven.
+                // The supervisor ended without reporting the join: it is not proven.
                 self.outcome = None;
                 return Err(SdkError::Closed);
             }
@@ -128,7 +276,7 @@ impl<R> std::fmt::Debug for Running<R> {
 
 impl<R> Drop for Running<R> {
     fn drop(&mut self) {
-        // Best effort: ask the role to stop; the thread ends on its own.
+        // Best effort: ask the role to stop; the supervisor joins the thread.
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
@@ -142,16 +290,12 @@ type Boot<R> = Result<R, SdkError>;
 /// `ready` callback and returns the role future, which must call `ready` once
 /// the role is up; it ends when the role is shut down.
 /// cancel-safe: NO — startup cancellation does not guarantee the thread has
-/// ended before the future is dropped.
+/// ended before the future is dropped, but the thread is never detached: its
+/// OS handle is handed to the process-wide supervisor immediately, and the
+/// supervisor continues the cleanup of a cancelled boot on its own.
 ///
-/// Cancelling while awaiting the boot handshake drops the local
-/// `std::thread::JoinHandle` and detaches the thread; dropping the stop
-/// sender asks it to stop, but it may outlive the cancelled future.
-///
-/// If the boot handshake yields a startup error, the handle is moved into a
-/// blocking task that joins the thread. Cancelling that await drops only the
-/// Tokio `JoinHandle`; the blocking join task continues detached, so there is
-/// no guarantee the caller observes the thread having been joined.
+/// If the boot handshake yields a startup error, `spawn` waits for the
+/// supervisor's join of the role thread before returning the error.
 pub(super) async fn spawn<R, B, F>(
     name: &str,
     sink: Option<SinkHandle>,
@@ -162,13 +306,23 @@ where
     B: FnOnce(Stop, Ready<R>) -> F + Send + 'static,
     F: Future<Output = Result<(), SdkError>>,
 {
+    let supervisor_tx = supervisor()?;
     let (stop_tx, stop_rx) = oneshot::channel();
     let (boot_tx, boot_rx) = oneshot::channel::<Boot<R>>();
     let (done_tx, done_rx) = oneshot::channel();
+    let (joined_tx, joined_rx) = oneshot::channel();
+    let id = NEXT_ROLE_ID.fetch_add(1, Ordering::Relaxed);
     let thread_sink = sink.clone();
+    let thread_name = name.to_owned();
+    let exit_tx = supervisor_tx.clone();
     let thread = std::thread::Builder::new()
-        .name(name.to_owned())
+        .name(thread_name.clone())
         .spawn(move || {
+            note_thread_start(&thread_name);
+            let _exit = ThreadExit {
+                id,
+                supervisor: exit_tx,
+            };
             install_sink(thread_sink.clone());
             let worker_sink = sink.clone();
             let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -184,8 +338,8 @@ where
                     // The outcome is sent while the runtime is still alive, so
                     // receiving it cannot depend on the runtime having shut
                     // down; the runtime then drops and waits for its gated
-                    // blocking tasks. The thread join remains the proof of
-                    // complete teardown.
+                    // blocking tasks. The supervisor's join of the thread
+                    // remains the proof of complete teardown.
                     let outcome = runtime.block_on(build(Stop(stop_rx), ready));
                     let _ = done_tx.send(outcome);
                 }
@@ -196,20 +350,34 @@ where
             }
         })
         .map_err(|_| SdkError::Setup("could not start the role thread"))?;
+    #[cfg(test)]
+    probe::await_register_release().await;
+    let registered = supervisor_tx
+        .send(Reaping::Register {
+            id,
+            handle: thread,
+            joined: joined_tx,
+        })
+        .is_ok();
     match boot_rx.await {
-        Ok(Ok(ready)) => Ok(Running {
+        Ok(Ok(ready)) if registered => Ok(Running {
             stop: Some(stop_tx),
             done: Some(done_rx),
-            joining: Some(join_in_background(thread)?),
+            joining: Some(joined_rx),
             outcome: None,
             ready,
         }),
+        Ok(Ok(_)) => Err(SdkError::Setup("could not register the role thread")),
         Ok(Err(error)) => {
-            let _ = tokio::task::spawn_blocking(move || thread.join()).await;
+            if registered {
+                let _ = joined_rx.await;
+            }
             Err(error)
         }
         Err(_) => {
-            let _ = tokio::task::spawn_blocking(move || thread.join()).await;
+            if registered {
+                let _ = joined_rx.await;
+            }
             Err(SdkError::Closed)
         }
     }
