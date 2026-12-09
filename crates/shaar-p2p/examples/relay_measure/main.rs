@@ -13,12 +13,14 @@
 
 mod budget;
 
-use budget::{Budget, BudgetFail, DNS_WINDOW, TXID, WIRE_CEILING, WireFail, wire};
+use budget::{
+    Budget, BudgetFail, DNS_WINDOW, ResolverFail, WIRE_CEILING, WireFail, dns_deadline_gate,
+    parse_resolver, random_transaction_id, wire,
+};
 use libp2p::identity::Keypair;
 use libp2p::{Multiaddr, PeerId, multiaddr::Protocol};
 use shaar_p2p::{Carrier, CarrierHandle, DiscoveryConfig};
 use std::fmt;
-use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::process::ExitCode;
 use std::str::FromStr;
@@ -35,6 +37,13 @@ const APPROVED_SEED_PEER: &str = "QmbLHAnMoJPWSCR5Zhtx6BHJX9KiKNN6tpvbUcqanj75Nb
 const APPROVED_SEED_PORT: u16 = 4001;
 /// Discovery window for the single collection operation.
 const DISCOVERY_WINDOW: Duration = Duration::from_secs(10);
+/// Reserved carrier-close window: every operational wait stops at least this
+/// long before the absolute 120 s stage deadline so the carrier close runs
+/// under its own hard deadline and no child work lingers past the parent.
+const CLOSE_RESERVE: Duration = Duration::from_secs(20);
+/// Bounded join of an aborted task: abort cannot be awaited indefinitely, and
+/// a still-running aborted task is reported as a forced close, never as a join.
+const ABORT_JOIN_WINDOW: Duration = Duration::from_secs(5);
 
 /// Typed fail-closed stage failure; rendered as a fixed ASCII token only.
 #[derive(Debug)]
@@ -110,7 +119,7 @@ fn once<T: Copy>(slot: &mut Option<T>, value: Result<T, StageFail>) -> Result<T,
 fn parse_args<I: Iterator<Item = String>>(mut args: I) -> Result<Args, StageFail> {
     let mut stage = None;
     let mut mode = None;
-    let mut resolver = None;
+    let mut resolver_raw = None;
     let mut name = None;
     let mut seed_peer = None;
     let mut seed_port = None;
@@ -136,11 +145,10 @@ fn parse_args<I: Iterator<Item = String>>(mut args: I) -> Result<Args, StageFail
                 )?;
             }
             "--resolver" => {
-                once(
-                    &mut resolver,
-                    SocketAddr::from_str(&value)
-                        .map_err(|_| StageFail::Usage("resolver is not a socket address")),
-                )?;
+                if resolver_raw.is_some() {
+                    return Err(StageFail::Usage("duplicate flag"));
+                }
+                resolver_raw = Some(value);
             }
             "--name" => once(&mut name, expect_table(&value, APPROVED_NAME))?,
             "--seed-peer" => {
@@ -186,28 +194,33 @@ fn parse_args<I: Iterator<Item = String>>(mut args: I) -> Result<Args, StageFail
         return Err(StageFail::Usage("missing --mode"));
     };
     stage.ok_or(StageFail::Usage("missing --stage"))?;
-    let resolver = resolver.ok_or(StageFail::Usage("missing --resolver"))?;
+    let resolver_raw = resolver_raw.ok_or(StageFail::Usage("missing --resolver"))?;
     name.ok_or(StageFail::Usage("missing --name"))?;
     let seed_peer = seed_peer.ok_or(StageFail::Usage("missing --seed-peer"))?;
     let seed_port = seed_port.ok_or(StageFail::Usage("missing --seed-port"))?;
-    if resolver.port() == 0 {
-        return Err(StageFail::Usage("resolver port must be nonzero"));
-    }
     if public {
-        if resolver != SocketAddr::from_str(APPROVED_RESOLVER).expect("constant parses") {
-            return Err(StageFail::Usage("public resolver differs from the table"));
-        }
+        // Exact string table before parsing: no alternate spelling of the
+        // approved endpoint (for example `:053`) may slip through a parsed
+        // comparison.
+        expect_table(&resolver_raw, APPROVED_RESOLVER)?;
         if seed_peer.to_string() != APPROVED_SEED_PEER {
             return Err(StageFail::Usage("public seed peer differs from the table"));
         }
         if seed_port != APPROVED_SEED_PORT {
             return Err(StageFail::Usage("public seed port differs from the table"));
         }
-    } else if resolver.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST) {
-        return Err(StageFail::Usage(
-            "loopback resolver must be exactly 127.0.0.1",
-        ));
     }
+    // Shared endpoint gate: public mode has already passed the exact raw
+    // comparison; loopback mode requires only that the parsed address IP be
+    // exactly loopback with a nonzero port (an owned test resolver binds an
+    // ephemeral port).
+    let resolver = parse_resolver(&resolver_raw).map_err(|fail| match fail {
+        ResolverFail::NotApproved => {
+            StageFail::Usage("resolver is not the approved public endpoint or loopback")
+        }
+        ResolverFail::NotSocketAddr => StageFail::Usage("resolver is not a socket address"),
+        ResolverFail::PortZero => StageFail::Usage("resolver port must be nonzero"),
+    })?;
     Ok(Args {
         public,
         resolver,
@@ -229,10 +242,14 @@ async fn measure_dns(
     public: bool,
     budget: &mut Budget,
 ) -> Result<Ipv4Addr, StageFail> {
-    let query = wire::encode_question(TXID, APPROVED_NAME)?;
+    // Fresh random transaction id for the public exchange; the deterministic
+    // fixture id exists only in test builds.
+    let id = random_transaction_id();
+    let query = wire::encode_question(id, APPROVED_NAME)?;
     // The absolute DNS deadline is fixed once here; bind, send and receive are
-    // each wrapped in timeout(min(dns remaining, budget remaining)) and never
-    // reset.
+    // each wrapped in timeout(min(dns remaining, operational cutoff)) and
+    // never reset. The operational cutoff reserves the close window out of
+    // the budget so no child wait reaches the parent stage deadline.
     let dns_deadline = Instant::now() + DNS_WINDOW;
     let bind = if public {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
@@ -242,32 +259,46 @@ async fn measure_dns(
     budget.charge_deadline()?;
     let dns_left = dns_deadline
         .saturating_duration_since(Instant::now())
-        .min(budget.remaining());
+        .min(budget.remaining_operational(CLOSE_RESERVE));
     let socket = tokio::time::timeout(dns_left, UdpSocket::bind(bind))
         .await
         .map_err(|_| StageFail::Dns(WireFail::Timeout))?
         .map_err(|_| StageFail::Io("dns socket bind failed"))?;
     budget.charge_deadline()?;
     budget.charge_send(query.len())?;
+    // Absolute DNS deadline re-checked at the actual send boundary: a slow
+    // charge/encode path must not push the query out after the window.
+    if dns_deadline_gate(Instant::now(), dns_deadline).is_err() {
+        return Err(StageFail::Dns(WireFail::Timeout));
+    }
     let dns_left = dns_deadline
         .saturating_duration_since(Instant::now())
-        .min(budget.remaining());
+        .min(budget.remaining_operational(CLOSE_RESERVE));
     let sent = tokio::time::timeout(dns_left, socket.send_to(&query, resolver))
         .await
         .map_err(|_| StageFail::Dns(WireFail::Timeout))?
         .map_err(|_| StageFail::Io("dns send failed"))?;
+    // The send is observed as soon as the syscall returns, even if it came
+    // back late: observation never depends on admission.
     budget.observe_sent(sent);
     let mut buffer = [0u8; 513];
     budget.charge_deadline()?;
     let dns_left = dns_deadline
         .saturating_duration_since(Instant::now())
-        .min(budget.remaining());
+        .min(budget.remaining_operational(CLOSE_RESERVE));
     let (length, source) = tokio::time::timeout(dns_left, socket.recv_from(&mut buffer))
         .await
         .map_err(|_| StageFail::Dns(WireFail::Timeout))?
         .map_err(|_| StageFail::Io("dns receive failed"))?;
-    // Zero-trust source binding: answers from any other endpoint are refused
-    // before admission, parsing or any budget charge.
+    // The datagram is observed the moment the socket returns it, before any
+    // validation: observed-vs-admitted stays separate. Then the absolute DNS
+    // deadline is re-checked before admission: a response delivered by a
+    // syscall that returned after the deadline is observed but never claimed
+    // as admitted and never parsed.
+    budget.observe_received(length);
+    if dns_deadline_gate(Instant::now(), dns_deadline).is_err() {
+        return Err(StageFail::Dns(WireFail::Timeout));
+    }
     if source != resolver {
         return Err(StageFail::Dns(WireFail::Header));
     }
@@ -275,9 +306,7 @@ async fn measure_dns(
         return Err(StageFail::Dns(WireFail::Overflow));
     }
     budget.charge_recv(length)?;
-    let address = wire::parse_a_response(&buffer[..length], TXID, APPROVED_NAME)?;
-    budget.observe_received(length);
-    Ok(address)
+    wire::parse_a_response(&buffer[..length], id, APPROVED_NAME)
 }
 
 /// Strict, public-visibility validation of the admitted answer: only the
@@ -329,6 +358,16 @@ fn print_receipt(mode: &str, stop: &str, referrals: &[(PeerId, SocketAddr)], bud
     // packets or bytes.
     println!("wire-accounting admitted-only");
     println!("dial-find-node-charges logical-only");
+    // PRIVATE REFERRAL BLOCK: everything between the two markers below is
+    // exactly the canonical public identity encodings of the admitted
+    // referral tuples (PeerId and SocketAddr rendered through the Multiaddr
+    // codec). No other peer text — no wire bytes, no labels, no addresses of
+    // any other peer — is ever printed inside or outside this block.
+    // The private block contains only canonical public identity encodings;
+    // the bounded stdout header below says exactly that before any marker is
+    // printed, so a redirected receipt discloses its own contents without
+    // emitting any peer data ahead of it.
+    println!("private-referrals-contents=canonical-public-identity-encodings");
     println!("PRIVATE_REFERRALS_BEGIN");
     for (peer, address) in referrals.iter().take(2) {
         println!("referral {}", canonical_referral(*peer, *address));
@@ -379,6 +418,12 @@ async fn main() -> ExitCode {
     if let Err(fail) = budget.charge_deadline() {
         return fail_exit(StageFail::Budget(fail), mode, &[], &budget);
     }
+    // The carrier bind itself needs operational room: without a nonzero
+    // operational window the readiness wait and collection would have no
+    // bounded time left, so the stage stops before creating the socket.
+    if budget.remaining_operational(CLOSE_RESERVE).is_zero() {
+        return fail_exit(StageFail::Budget(BudgetFail::Deadline), mode, &[], &budget);
+    }
     let (carrier, handle, _incoming) =
         match Carrier::bind_with_discovery(key, bind, Vec::new(), config) {
             Ok(bound) => bound,
@@ -392,19 +437,73 @@ async fn main() -> ExitCode {
     let mut runner = tokio::spawn(carrier.run(async move {
         let _ = stop_rx.await;
     }));
+    // Listener readiness is observed before any charge or dial: the swarm
+    // publishes the native listener address only while `run` is polled, and
+    // collection must never charge for a dial before the endpoint exists.
+    // The wait is bounded by the absolute operational cutoff.
+    if let Err(fail) = budget.charge_deadline() {
+        return fail_exit(StageFail::Budget(fail), mode, &[], &budget);
+    }
+    let ready = tokio::time::timeout(
+        budget
+            .remaining_operational(CLOSE_RESERVE)
+            .min(DISCOVERY_WINDOW),
+        handle.local_addr(),
+    )
+    .await;
+    let ready = match ready {
+        Ok(Ok(address)) => address,
+        Ok(Err(_)) | Err(_) => {
+            return close_forced(
+                mode,
+                "listener-not-ready",
+                "carrier closed or readiness exceeded the stage deadline",
+                stop_tx,
+                &mut runner,
+                &budget,
+            )
+            .await;
+        }
+    };
+    // The bound address is loopback by construction; anything else means the
+    // carrier exposed a non-loopback listener and the stage must stop.
+    if !ready.ip().is_loopback() {
+        return close_forced(
+            mode,
+            "listener-not-loopback",
+            "carrier published a non-loopback listener",
+            stop_tx,
+            &mut runner,
+            &budget,
+        )
+        .await;
+    }
     let referrals = run_collection(&handle, &mut budget).await;
     let referrals = match referrals {
         Ok(referrals) => referrals,
         Err(fail) => {
-            return close_carrier(fail, mode, handle, stop_tx, runner, &mut budget).await;
+            drop(handle);
+            match close_runner(stop_tx, &mut runner, &budget).await {
+                CloseOutcome::Joined => return fail_exit(fail, mode, &[], &budget),
+                CloseOutcome::Forced => {
+                    eprintln!("stage-a-fail reason=carrier-close-forced joins-claimed=false");
+                    print_receipt(mode, "carrier-close-forced", &[], &budget);
+                    return ExitCode::from(2);
+                }
+                _ => {
+                    eprintln!(
+                        "stage-a-fail reason=carrier-close-undetermined cleanup-may-exceed-deadline=true"
+                    );
+                    print_receipt(mode, fail.reason(), &[], &budget);
+                    return ExitCode::from(2);
+                }
+            }
         }
     };
     drop(handle);
-    let _ = stop_tx.send(());
-    let joined = tokio::time::timeout(budget.remaining(), &mut runner).await;
-    match joined {
-        Ok(Ok(Ok(()))) => {}
-        Ok(Ok(Err(_))) => {
+    match close_runner(stop_tx, &mut runner, &budget).await {
+        CloseOutcome::Joined => {}
+        CloseOutcome::TaskFailed => {
             return fail_exit(
                 StageFail::Io("carrier close exceeded the stage deadline"),
                 mode,
@@ -412,57 +511,82 @@ async fn main() -> ExitCode {
                 &budget,
             );
         }
-        Err(_) => {
-            // The deadline expired with the carrier task still running: abort
-            // it and await destruction before returning. Cleanup may complete
-            // only after the 120s deadline on this timeout path.
-            runner.abort();
-            let _ = runner.await;
-            return fail_exit(
-                StageFail::Io("carrier close exceeded the stage deadline"),
-                mode,
-                &[],
-                &budget,
-            );
-        }
-        Ok(Err(_)) => {
+        CloseOutcome::Panicked => {
             return fail_exit(StageFail::Io("carrier task panicked"), mode, &[], &budget);
+        }
+        CloseOutcome::Forced => {
+            eprintln!("stage-a-fail reason=carrier-close-forced joins-claimed=false");
+            print_receipt(mode, "carrier-close-forced", &[], &budget);
+            return ExitCode::from(2);
         }
     }
     print_receipt("public", "completed", &referrals, &budget);
     ExitCode::SUCCESS
 }
 
-/// Signals stop and awaits the carrier task within the remaining absolute
-/// stage deadline (never reset), on every failure path.
-fn close_carrier<'a>(
-    fail: StageFail,
-    mode: &'a str,
-    handle: CarrierHandle,
+/// Terminal state of the bounded carrier close: `Joined` claims a clean join,
+/// `TaskFailed`/`Panicked` are typed failures, and `Forced` means the hard
+/// close deadline expired and the task was aborted — no join is ever claimed
+/// for an aborted task.
+enum CloseOutcome {
+    Joined,
+    TaskFailed,
+    Panicked,
+    Forced,
+}
+
+/// Signals stop and closes the carrier under the reserved hard deadline
+/// (never longer than the remaining budget): a slow close is aborted, and the
+/// aborted task is joined only inside a bounded window. An abort that cannot
+/// be observed in that window is reported as a forced close so no child work
+/// lingers silently past the parent stage deadline.
+async fn close_runner(
     stop_tx: tokio::sync::oneshot::Sender<()>,
-    mut runner: tokio::task::JoinHandle<std::io::Result<()>>,
-    budget: &'a mut Budget,
-) -> impl Future<Output = ExitCode> + 'a {
-    drop(handle);
+    runner: &mut tokio::task::JoinHandle<std::io::Result<()>>,
+    budget: &Budget,
+) -> CloseOutcome {
     let _ = stop_tx.send(());
-    let remaining = budget.remaining();
-    async move {
-        let joined = tokio::time::timeout(remaining, &mut runner).await;
-        if !matches!(joined, Ok(Ok(Ok(())))) {
-            if joined.is_err() {
-                // Deadline expired with the carrier task still running: abort
-                // and join destruction before returning. Cleanup may finish
-                // only after the 120s deadline on this timeout path.
-                runner.abort();
-                let _ = runner.await;
-            }
-            eprintln!(
-                "stage-a-fail reason=carrier-close-undetermined cleanup-may-exceed-deadline=true"
-            );
-            return ExitCode::from(2);
-        }
-        fail_exit(fail, mode, &[], budget)
+    if budget.remaining().is_zero() {
+        // No time remains for even the bounded join: abort and report the
+        // close as forced immediately, never awaiting an unbounded task.
+        runner.abort();
+        return CloseOutcome::Forced;
     }
+    let hard = budget.remaining().min(CLOSE_RESERVE);
+    match tokio::time::timeout(hard, runner).await {
+        Ok(Ok(Ok(()))) => CloseOutcome::Joined,
+        Ok(Ok(Err(_))) => CloseOutcome::TaskFailed,
+        Ok(Err(_)) => CloseOutcome::Panicked,
+        Err(_) => {
+            runner.abort();
+            let joined =
+                tokio::time::timeout(budget.remaining().min(ABORT_JOIN_WINDOW), runner).await;
+            // Whatever the observed state of the aborted task, the outcome is
+            // a forced close: destruction was not the carrier's clean stop.
+            let _ = joined;
+            CloseOutcome::Forced
+        }
+    }
+}
+
+/// Reports a forced close with its typed receipt; never claims a clean join.
+async fn close_forced(
+    mode: &str,
+    token: &'static str,
+    detail: &'static str,
+    stop_tx: tokio::sync::oneshot::Sender<()>,
+    runner: &mut tokio::task::JoinHandle<std::io::Result<()>>,
+    budget: &Budget,
+) -> ExitCode {
+    if !matches!(
+        close_runner(stop_tx, runner, budget).await,
+        CloseOutcome::Joined
+    ) {
+        eprintln!("stage-a-fail reason=carrier-close-forced joins-claimed=false");
+    }
+    eprintln!("stage-a-fail reason={token} detail={detail}");
+    print_receipt(mode, "carrier-close-forced", &[], budget);
+    ExitCode::from(2)
 }
 
 /// Pre-charges the logical dial-attempt and FIND_NODE, then performs the one
@@ -475,7 +599,11 @@ async fn run_collection(
     budget.charge_deadline()?;
     budget.charge_dial()?;
     budget.charge_find_node()?;
-    let wait = budget.remaining().min(DISCOVERY_WINDOW);
+    // The collection wait stops at the operational cutoff: the reserved close
+    // window is never spent on discovery work.
+    let wait = budget
+        .remaining_operational(CLOSE_RESERVE)
+        .min(DISCOVERY_WINDOW);
     let mut referrals = tokio::time::timeout(wait, handle.collect_referrals())
         .await
         .map_err(|_| StageFail::DiscoveryWindow)?

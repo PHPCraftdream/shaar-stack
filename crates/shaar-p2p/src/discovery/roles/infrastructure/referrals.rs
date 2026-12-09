@@ -5,7 +5,9 @@ use std::net::SocketAddr;
 use tokio::time::Instant;
 
 use super::super::{AttemptKey, Owner, Role, State, View, denied, full};
-use crate::discovery::{REFERRAL_LIMIT, Referral, canonical_public_ipv4_tcp};
+use crate::discovery::{
+    REFERRAL_LIMIT, Referral, canonical_public_ipv4_tcp, scope::discovery_ip_allowed,
+};
 
 const EXCLUDED_LIMIT: usize = 5;
 
@@ -161,6 +163,36 @@ impl Owner {
             excluded_peers.to_vec(),
             excluded_endpoints.to_vec(),
         )
+    }
+
+    /// Adds one observed canonical public endpoint to the active collection
+    /// epoch's exclusion set. Exclusion only: never admission, never dial
+    /// authority. Storage is bounded by the existing excluded-endpoint limit;
+    /// duplicates and post-limit observations are refused without error.
+    pub(crate) fn observe_collection_endpoint(
+        &mut self,
+        epoch: Epoch,
+        endpoint: SocketAddr,
+    ) -> std::io::Result<()> {
+        let mut state = self.view.lock();
+        let current = state.query_admission.as_mut().ok_or_else(denied)?;
+        if current.epoch != epoch || !current.active || !current.collecting || endpoint.port() == 0
+        {
+            return Err(denied());
+        }
+        // Invalid or private-scope observations are silently ignored: exclusion
+        // evidence only admits canonical public endpoints, never loopback,
+        // link-local or otherwise reserved addresses.
+        if !discovery_ip_allowed(endpoint.ip()) {
+            return Ok(());
+        }
+        if current.excluded_endpoints.contains(&endpoint)
+            || current.excluded_endpoints.len() >= EXCLUDED_LIMIT
+        {
+            return Ok(());
+        }
+        current.excluded_endpoints.push(endpoint);
+        Ok(())
     }
 
     fn begin_epoch(

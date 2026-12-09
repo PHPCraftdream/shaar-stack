@@ -1,8 +1,14 @@
 use super::*;
 use libp2p::{identify, kad};
 
+fn canary_panic(context: &str) -> ! {
+    panic!("{context}: collection must never dial a referred peer");
+}
+
 #[path = "discovery.rs"]
 mod discovery;
+#[path = "discovery_public.rs"]
+mod discovery_public;
 #[path = "handoff.rs"]
 mod handoff;
 

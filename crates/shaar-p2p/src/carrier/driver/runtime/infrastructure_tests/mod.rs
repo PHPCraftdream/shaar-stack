@@ -309,7 +309,11 @@ async fn carrier_infrastructure_network_authenticates_without_app_authority_or_d
         tokio::time::resume();
         shutdown(source, &handle).await;
         server.shutdown().await;
-        assert!(dns.shutdown().await > 0);
+        assert_eq!(
+            dns.shutdown().await,
+            1,
+            "one staged seed dial, one DNS resolution"
+        );
     })
     .await
     .unwrap();
@@ -406,7 +410,11 @@ async fn carrier_infrastructure_network_wrong_noise_identity_retires_only_after_
         timeout(DEADLINE, &mut joined).await.unwrap();
         shutdown(source, &handle).await;
         server.shutdown().await;
-        assert!(dns.shutdown().await > 0);
+        assert_eq!(
+            dns.shutdown().await,
+            1,
+            "one staged seed dial, one DNS resolution"
+        );
     })
     .await
     .unwrap();

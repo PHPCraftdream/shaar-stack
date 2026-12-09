@@ -71,6 +71,7 @@ RULES = (
     ("crates/shaar/src/network/error.rs", ("sdk-network",)),
     ("crates/shaar-p2p/src/carrier/driver/runtime/protocols/", ("protocols",)),
     ("crates/shaar-p2p/src/carrier/driver/runtime/infrastructure_tests/identification.rs", ("protocols",)),
+    ("crates/shaar-p2p/src/carrier/driver/runtime/infrastructure_tests/discovery_public.rs", ("infrastructure",)),
     ("crates/shaar-p2p/src/carrier/driver/runtime/infrastructure", ("infrastructure",)),
     ("crates/shaar-p2p/src/carrier/driver/runtime/boundary", ("carrier-core",)),
     ("crates/shaar-p2p/src/carrier/driver/runtime/events.rs", ("carrier-core",)),

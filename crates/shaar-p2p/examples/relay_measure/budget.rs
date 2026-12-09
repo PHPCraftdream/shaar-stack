@@ -11,6 +11,7 @@
 //! (charged) and observed (measured) quantities separately.
 
 use std::fmt;
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 /// Absolute Stage A process window.
@@ -21,8 +22,86 @@ pub const STAGE_PACKETS: usize = 256;
 pub const STAGE_BYTES: usize = 65536;
 /// Absolute DNS deadline per exchange.
 pub const DNS_WINDOW: Duration = Duration::from_secs(2);
-/// Fixed deterministic transaction identifier; no randomness is consulted.
+/// Test-only deterministic transaction identifier for fixtures; the public
+/// path generates a fresh random identifier per exchange (see
+/// `random_transaction_id`). No randomness is consulted in test builds.
+#[cfg(test)]
 pub const TXID: u16 = 0x1b0a;
+
+/// Extracts the transaction identifier from the payload bytes of an Ed25519
+/// public protobuf encoding. For Ed25519 the envelope is fixed:
+/// `[0x08, 0x01, 0x12, 0x20]` (field 1 varint `type=Ed25519`, field 2 tag
+/// `0x12` with length `0x20`) followed by the 32 random public key bytes, so
+/// bytes `[4]` and `[5]` are genuine OS-entropy key payload — unlike bytes
+/// `[0]`/`[1]`, which are the constant protobuf tag/length header. Returns a
+/// nonzero identifier: an all-zero id is a classic off-path spoof amplifier
+/// and is never emitted.
+pub fn txid_from_entropy(encoded: &[u8]) -> u16 {
+    let id = u16::from_be_bytes([
+        encoded.get(4).copied().unwrap_or(0),
+        encoded.get(5).copied().unwrap_or(0),
+    ]);
+    if id == 0 { 0x1b0a } else { id }
+}
+
+/// Fresh random DNS transaction identifier for the public exchange, derived
+/// from per-process OS entropy without any new dependency: an ephemeral
+/// Ed25519 identity is generated from the operating system's cryptographic
+/// RNG and only payload bytes of its public protobuf encoding seed the
+/// identifier (see `txid_from_entropy`); the key material itself is dropped
+/// immediately and never stored, logged or printed. Never returns zero.
+pub fn random_transaction_id() -> u16 {
+    let key = libp2p::identity::Keypair::generate_ed25519();
+    let encoded = key.public().encode_protobuf();
+    txid_from_entropy(&encoded)
+}
+
+/// Pure absolute DNS deadline gate: fails closed once `now` has reached
+/// `deadline`, independent of any socket readiness. The example calls this
+/// directly at the send boundary and again after a successful receive so a
+/// syscall that returns after the deadline can never admit a response.
+pub fn dns_deadline_gate(now: Instant, deadline: Instant) -> Result<(), BudgetFail> {
+    if now >= deadline {
+        Err(BudgetFail::Deadline)
+    } else {
+        Ok(())
+    }
+}
+
+/// Typed resolver-endpoint refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolverFail {
+    /// The endpoint is neither the exact approved public resolver nor a
+    /// loopback address.
+    NotApproved,
+    /// The endpoint is not a parseable socket address.
+    NotSocketAddr,
+    /// The parsed port is zero.
+    PortZero,
+}
+
+/// Strict resolver endpoint gate: the exact approved public string passes
+/// before any parsing (so alternate spellings such as `1.1.1.1:053` are
+/// refused); otherwise the string must parse and the address IP must be
+/// exactly loopback, with a nonzero port. The loopback contract is IP-only so
+/// an owned test resolver on an ephemeral loopback port is accepted.
+pub fn parse_resolver(raw: &str) -> Result<SocketAddr, ResolverFail> {
+    const APPROVED_PUBLIC_RESOLVER: &str = "1.1.1.1:53";
+    if raw == APPROVED_PUBLIC_RESOLVER {
+        return Ok(raw.parse().expect("approved resolver parses"));
+    }
+    let address = raw
+        .parse::<SocketAddr>()
+        .map_err(|_| ResolverFail::NotSocketAddr)?;
+    if address.port() == 0 {
+        return Err(ResolverFail::PortZero);
+    }
+    if address.is_loopback() {
+        Ok(address)
+    } else {
+        Err(ResolverFail::NotApproved)
+    }
+}
 /// Receive buffers are one byte larger than the wire ceiling so an oversized
 /// datagram is detected instead of silently truncated.
 pub const WIRE_CEILING: usize = 512;
@@ -201,6 +280,14 @@ impl Budget {
         self.deadline.saturating_duration_since(Instant::now())
     }
 
+    /// Operational cutoff: remaining time minus the reserved carrier-close
+    /// window. All operational waits (DNS, dial, collection, readiness) must
+    /// fit inside this cutoff so the close phase keeps its own hard deadline
+    /// and no child work can linger past the parent stage deadline.
+    pub fn remaining_operational(&self, reserve: Duration) -> Duration {
+        self.remaining().saturating_sub(reserve)
+    }
+
     /// Charges an outgoing payload; callers MUST send only after `Ok`.
     pub fn charge_send(&mut self, bytes: usize) -> Result<(), BudgetFail> {
         if self.admitted_sent_packets + 1 > STAGE_PACKETS {
@@ -289,8 +376,14 @@ pub mod wire {
     use hickory_resolver::proto::rr::{DNSClass, Name, RData, RecordType};
     use std::net::Ipv4Addr;
 
-    /// Encodes exactly one recursive A question, bounded to 512 bytes.
+    /// Encodes exactly one recursive A question, bounded to 512 bytes. The
+    /// encoder itself enforces the absolute-name grammar: hickory's
+    /// `Message::new` accepts malformed relative names, so the production
+    /// encoder refuses any name that is not an exact absolute spelling.
     pub fn encode_question(id: u16, name: &str) -> Result<Vec<u8>, WireFail> {
+        if !name.ends_with('.') {
+            return Err(WireFail::Name);
+        }
         let parsed = Name::from_ascii(name).map_err(|_| WireFail::Name)?;
         let mut message = Message::new(id, MessageType::Query, OpCode::Query);
         message.metadata.recursion_desired = true;
@@ -313,6 +406,12 @@ pub mod wire {
     ) -> Result<Ipv4Addr, WireFail> {
         if bytes.len() > WIRE_CEILING {
             return Err(WireFail::Overflow);
+        }
+        // Bounded header precheck before any decoding allocation: attacker
+        // controlled section counts are rejected before `Message::from_vec`
+        // sizes its vectors, mirroring the crate's `dns::wire` bounds.
+        if !header_counts_acceptable(bytes) {
+            return Err(WireFail::Header);
         }
         let expected = Name::from_ascii(name).map_err(|_| WireFail::Name)?;
         let message = Message::from_vec(bytes).map_err(|_| WireFail::Decode)?;
@@ -362,187 +461,23 @@ pub mod wire {
         }
         address.ok_or(WireFail::Answer)
     }
+
+    /// Minimal bounded precheck of the 12-byte DNS header: id/flags stay with
+    /// the strict response predicate; here only the section counts are capped
+    /// (at most one question, at most 64 records total) so no decoder can be
+    /// driven into attacker-sized allocation before the message is validated.
+    fn header_counts_acceptable(bytes: &[u8]) -> bool {
+        if bytes.len() < 12 {
+            return false;
+        }
+        let queries = u16::from_be_bytes([bytes[4], bytes[5]]);
+        let answers = u16::from_be_bytes([bytes[6], bytes[7]]);
+        let authorities = u16::from_be_bytes([bytes[8], bytes[9]]);
+        let additionals = u16::from_be_bytes([bytes[10], bytes[11]]);
+        queries <= 1 && u32::from(answers) + u32::from(authorities) + u32::from(additionals) <= 64
+    }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{Budget, BudgetFail, Instant, TXID, WIRE_CEILING, WireFail, wire};
-    use hickory_resolver::proto::op::{Message, MessageType, OpCode};
-    use hickory_resolver::proto::rr::rdata::A;
-    use hickory_resolver::proto::rr::{Name, RData, Record, RecordType};
-    use std::net::Ipv4Addr;
-    use std::time::Duration;
-
-    const NAME: &str = "am6.bootstrap.libp2p.io.";
-
-    #[test]
-    fn budget_fails_closed_on_the_257th_charged_packet() {
-        let mut budget = Budget::new(Instant::now());
-        for _ in 0..256 {
-            budget.charge_send(1).expect("table admits 256 packets");
-        }
-        assert_eq!(budget.charge_send(1), Err(BudgetFail::SentPackets));
-    }
-
-    #[test]
-    fn budget_fails_closed_on_the_first_byte_past_the_65536_ceiling() {
-        let mut budget = Budget::new(Instant::now());
-        // 128 datagrams of 512 bytes fill the 65,536-byte ceiling exactly;
-        // no single datagram may exceed the 512-byte per-datagram cap.
-        for _ in 0..128 {
-            budget
-                .charge_send(512)
-                .expect("128 datagrams of 512 bytes fit exactly");
-        }
-        assert_eq!(budget.charge_send(1), Err(BudgetFail::SentBytes));
-    }
-
-    /// `elapsed_ms` is sampled from the monotonic start instant and is
-    /// therefore nondecreasing across successive receipts.
-    #[test]
-    fn receipt_elapsed_ms_is_monotonic_across_successive_receipts() {
-        let budget = Budget::with_deadline(Instant::now() + Duration::from_secs(5));
-        let first = budget.receipt().elapsed_ms;
-        let second = budget.receipt().elapsed_ms;
-        assert!(second >= first, "elapsed_ms must be nondecreasing");
-        let rendered = budget.receipt().to_string();
-        assert!(rendered.contains("elapsed-ms="), "display exposes elapsed");
-    }
-
-    #[test]
-    fn budget_rejects_every_operation_after_the_stage_deadline() {
-        let budget = Budget::with_deadline(Instant::now());
-        assert_eq!(budget.charge_deadline(), Err(BudgetFail::Deadline));
-    }
-
-    #[test]
-    fn budget_charges_logical_dial_and_find_node_exactly_once() {
-        let mut budget = Budget::new(Instant::now());
-        budget.charge_dial().expect("first dial charge");
-        budget.charge_find_node().expect("first query charge");
-        assert_eq!(budget.charge_dial(), Err(BudgetFail::DuplicateCharge));
-        assert_eq!(budget.charge_find_node(), Err(BudgetFail::DuplicateCharge));
-        let receipt = budget.receipt();
-        assert!(receipt.dial_charged && receipt.find_node_charged);
-        assert_eq!(receipt.admitted_sent_packets, 2);
-    }
-
-    #[test]
-    fn wire_encodes_a_bounded_single_a_question() {
-        let query = wire::encode_question(TXID, NAME).expect("bounded question");
-        assert!(query.len() <= WIRE_CEILING);
-        assert!(wire::encode_question(TXID, "relative.example").is_err());
-    }
-
-    /// A valid NoError response whose single A record carries a different
-    /// owner name than the queried name must be rejected, and so must a
-    /// referral via CNAME in the authority section; no followup is chased.
-    #[test]
-    fn wire_rejects_mismatched_owner_and_authority_cname() {
-        let expected = Name::from_ascii(NAME).expect("approved name parses");
-        let wrong = Name::from_ascii("other.example.").expect("name parses");
-        let mut response = Message::new(TXID, MessageType::Response, OpCode::Query);
-        response.metadata.recursion_available = true;
-        response.queries = vec![hickory_resolver::proto::op::Query::query(
-            expected.clone(),
-            RecordType::A,
-        )];
-        response.answers = vec![Record::from_rdata(
-            wrong.clone(),
-            60,
-            RData::A(A::new(192, 0, 2, 1)),
-        )];
-        let encoded = response.to_vec().expect("encodes");
-        assert_eq!(
-            wire::parse_a_response(&encoded, TXID, NAME),
-            Err(WireFail::Answer)
-        );
-
-        let mut referral = Message::new(TXID, MessageType::Response, OpCode::Query);
-        referral.metadata.recursion_available = true;
-        referral.queries = vec![hickory_resolver::proto::op::Query::query(
-            expected,
-            RecordType::A,
-        )];
-        referral.answers = vec![Record::from_rdata(
-            Name::from_ascii(NAME).expect("approved name parses"),
-            60,
-            RData::A(A::new(192, 0, 2, 1)),
-        )];
-        referral.authorities = vec![Record::from_rdata(
-            Name::from_ascii("referral.example.").expect("name parses"),
-            60,
-            RData::CNAME(hickory_resolver::proto::rr::rdata::CNAME(wrong)),
-        )];
-        let encoded = referral.to_vec().expect("encodes");
-        assert_eq!(
-            wire::parse_a_response(&encoded, TXID, NAME),
-            Err(WireFail::Answer)
-        );
-    }
-
-    /// Loopback-only: one bounded A question to a 127.0.0.1 UDP resolver and
-    /// one bounded answer, exercising the same charge-before-send helpers the
-    /// example uses: deadline check, send charge before send, receive wait
-    /// capped by the budget, and receive charge before admission.
-    #[tokio::test(flavor = "current_thread")]
-    async fn loopback_udp_dns_answers_one_bounded_a_question() {
-        let mut budget = Budget::new(Instant::now());
-        budget.charge_deadline().expect("stage window is open");
-        let server = tokio::net::UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
-        let client = tokio::net::UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
-        let endpoint = server.local_addr().unwrap();
-        let query = wire::encode_question(TXID, NAME).expect("bounded question");
-        let expected_query_len = query.len();
-        budget
-            .charge_send(query.len())
-            .expect("charge admitted before the send");
-        let server_task = tokio::spawn(async move {
-            // Separate fixture budget: the server charges its own deadline
-            // immediately before its response send, mirroring the client's
-            // pre-send hook without sharing mutable budget state.
-            let fixture_budget = Budget::with_deadline(Instant::now() + Duration::from_secs(5));
-            let mut buffer = [0u8; 513];
-            let (length, source) = server.recv_from(&mut buffer).await.unwrap();
-            let question = Message::from_vec(&buffer[..length]).unwrap();
-            assert_eq!(question.queries.len(), 1);
-            assert_eq!(question.queries[0].query_type(), RecordType::A);
-            assert_eq!(length, expected_query_len);
-            let mut response = Message::new(TXID, MessageType::Response, OpCode::Query);
-            response.metadata.recursion_available = true;
-            let record = Record::from_rdata(
-                question.queries[0].name().clone(),
-                60,
-                RData::A(A::new(192, 0, 2, 1)),
-            );
-            response.answers = vec![record];
-            let encoded = response.to_vec().unwrap();
-            assert!(encoded.len() <= WIRE_CEILING);
-            fixture_budget
-                .charge_deadline()
-                .expect("fixture send-admission boundary before the deadline");
-            server.send_to(&encoded, source).await.unwrap();
-        });
-        budget
-            .charge_deadline()
-            .expect("client send-admission boundary before the deadline");
-        client.send_to(&query, endpoint).await.unwrap();
-        let wait = budget.remaining().min(Duration::from_secs(5));
-        budget
-            .charge_deadline()
-            .expect("receive-admission boundary before the deadline");
-        let mut buffer = [0u8; 513];
-        let received = tokio::time::timeout(wait, client.recv_from(&mut buffer))
-            .await
-            .expect("loopback resolver replies within the budget window")
-            .expect("recv succeeds");
-        assert!(received.0 <= WIRE_CEILING);
-        budget
-            .charge_recv(received.0)
-            .expect("receive admitted before parsing");
-        let address =
-            wire::parse_a_response(&buffer[..received.0], TXID, NAME).expect("bounded answer");
-        assert_eq!(address, Ipv4Addr::new(192, 0, 2, 1));
-        server_task.await.unwrap();
-    }
-}
+#[path = "budget_tests.rs"]
+mod tests;

@@ -180,10 +180,6 @@ async fn carrier_discovery_waiter_cancellation_wakes_owner_and_closes_live_contr
     .unwrap();
 }
 
-fn canary_panic(context: &str) -> ! {
-    panic!("{context}: collection must never dial a referred peer");
-}
-
 /// Intercepts any unexpected `BehaviourEvent::Dial` BEFORE `source.core.event`
 /// can perform a real socket attempt: the fixture stays strictly offline and a
 /// dial of anything but the configured seed fails the test immediately.
@@ -215,10 +211,11 @@ async fn carrier_discovery_collection_requires_exactly_one_configured_seed() {
             "collection requires exactly one configured seed"
         );
         assert!(source.core.discovery_operation.is_none());
+        // A predial rejection performs no DNS request at all.
         shutdown(source, &handle).await;
         first.shutdown().await;
         second.shutdown().await;
-        assert!(dns.shutdown().await > 0);
+        assert_eq!(dns.shutdown().await, 0, "zero DNS requests");
     })
     .await
     .unwrap();
@@ -242,9 +239,11 @@ async fn carrier_discovery_collection_requires_published_listener_before_startin
         );
         assert!(source.core.discovery_operation.is_none(), "no operation");
         assert!(source.core.infrastructure.entries.is_empty());
+        // A predial rejection performs no DNS request at all: the fixture
+        // resolver answered nothing before the shutdown counted zero.
         shutdown(source, &handle).await;
         seed.shutdown().await;
-        assert!(dns.shutdown().await > 0);
+        assert_eq!(dns.shutdown().await, 0, "zero DNS requests");
     })
     .await
     .unwrap();
@@ -589,6 +588,13 @@ async fn carrier_discovery_collection_repeat_identify_never_starts_a_second_quer
         seed.swarm.remove_external_address(&multiaddr(seed.address));
         let (mut source, handle, _incoming) = carrier(&dns, vec![(seed.peer, seed_root)]);
         source.core.discovery_witnesses[0] = Some((seed.peer, seed.address));
+        // Listener readiness precedes the collection start: the published
+        // local endpoint is a precondition of the epoch, so the repeat
+        // identify path must be exercised only once the listener is ready.
+        while handle.listening.borrow().is_none() {
+            let event = source.core.swarm.select_next_some().await;
+            source.core.event(event).unwrap();
+        }
         let (reply, result) = oneshot::channel();
         source.core.start_collection(reply);
         let deadline = source.core.discovery_deadline().unwrap();
@@ -678,93 +684,6 @@ async fn carrier_discovery_collection_repeat_identify_never_starts_a_second_quer
         assert!(source.core.discovery_operation.is_none());
         shutdown(source, &handle).await;
         seed.shutdown().await;
-        assert!(dns.shutdown().await > 0);
-    })
-    .await
-    .unwrap();
-}
-
-/// The exact public diagnostics path the example's public mode uses, against
-/// an owned loopback seed and a canary listener: one `CarrierHandle::
-/// collect_referrals` call through the spawned public run task, budget hooks
-/// around the call, and zero connections or events at the canary.
-#[tokio::test(flavor = "current_thread")]
-async fn carrier_discovery_collection_public_api_loopback_fixture_reports_zero_canary_traffic() {
-    timeout(Duration::from_secs(40), async {
-        use crate::carrier::driver::relay_measure_budget::Budget;
-        let dns = Dns::new().await;
-        let mut seed = MetadataServer::new().await;
-        let mut canary = MetadataServer::new().await;
-        let seed_root = root(seed.peer, seed.address.port());
-        seed.swarm.remove_external_address(&multiaddr(seed.address));
-        let (carrier, handle, _incoming) = carrier(&dns, vec![(seed.peer, seed_root)]);
-        seed.swarm
-            .behaviour_mut()
-            .kad
-            .add_address(&canary.peer, multiaddr(canary.address));
-        let (stop_tx, stop_rx) = oneshot::channel::<()>();
-        let mut runner = tokio::spawn(carrier.run(async move {
-            let _ = stop_rx.await;
-        }));
-        let mut budget = Budget::new(std::time::Instant::now());
-        budget.charge_deadline().expect("stage window is open");
-        timeout(DEADLINE, async {
-            while handle.listening.borrow().is_none() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .unwrap();
-        budget.charge_deadline().expect("pre-collection boundary");
-        budget.charge_dial().expect("one-shot logical dial charge");
-        budget
-            .charge_find_node()
-            .expect("one-shot logical FIND_NODE charge");
-        let collected = {
-            let collecting_handle = handle.clone();
-            let collecting = collecting_handle.collect_referrals();
-            tokio::pin!(collecting);
-            tokio::time::timeout(budget.remaining().min(Duration::from_secs(20)), async {
-                loop {
-                    tokio::select! {
-                        collected = &mut collecting => break collected,
-                        event = canary.swarm.select_next_some() => {
-                            canary_panic(&format!("{event:?}"))
-                        },
-                        _ = seed.swarm.select_next_some() => {},
-                    }
-                }
-            })
-            .await
-            .expect("collection inside the budget window")
-            .expect("collection succeeded")
-        };
-        assert!(collected.len() <= 2, "at most two public tuples");
-        assert!(
-            collected
-                .iter()
-                .all(|(_, address)| !address.ip().is_loopback()),
-            "public-only collection"
-        );
-        assert!(
-            collected.iter().all(|(peer, _)| *peer != seed.peer),
-            "seed endpoint excluded"
-        );
-        assert!(
-            collected.iter().all(|(peer, _)| *peer != handle.peer_id()),
-            "self excluded"
-        );
-        let receipt = budget.receipt();
-        assert!(receipt.dial_charged && receipt.find_node_charged);
-        drop(handle);
-        let _ = stop_tx.send(());
-        timeout(DEADLINE, &mut runner)
-            .await
-            .expect("carrier close inside the deadline")
-            .expect("carrier task joined")
-            .expect("carrier stopped cleanly");
-        seed.shutdown().await;
-        canary.shutdown().await;
         assert!(dns.shutdown().await > 0);
     })
     .await

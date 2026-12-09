@@ -512,7 +512,10 @@ impl Core {
     }
 
     pub(in super::super) fn discovery_query_event(&mut self, event: kad::Event) {
-        let kad::Event::OutboundQueryProgressed { id, step, .. } = &event else {
+        let kad::Event::OutboundQueryProgressed {
+            id, step, result, ..
+        } = &event
+        else {
             return;
         };
         let owned = self.discovery_operation.as_ref().is_some_and(|operation| {
@@ -532,7 +535,17 @@ impl Core {
             super::reject_unowned_query(&mut self.swarm.behaviour_mut().inner.protocols, event);
             return;
         }
+        // Only a successfully answered FIND_NODE query completes the epoch;
+        // an error result means the seed RPC never answered: fail, not succeed.
+        let answered = matches!(result, kad::QueryResult::GetClosestPeers(Ok(_)));
         if step.last {
+            if !answered {
+                self.stop_discovery(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "discovery seed RPC did not answer",
+                ));
+                return;
+            }
             let operation = self.discovery_operation.as_mut().expect("same owner");
             operation.query_done = true;
             if let Some(owner) = self.swarm.behaviour_mut().inner.admission.discovery_owner() {

@@ -199,8 +199,11 @@ pub(crate) fn absolute_name(value: &str) -> io::Result<Name> {
     let name = Name::from_ascii(value)
         .map_err(|_| invalid("discovery DNS name is invalid"))?
         .to_lowercase();
-    if name.num_labels() == 0 || name.to_ascii() != value.to_ascii_lowercase() {
-        return Err(invalid("discovery DNS name is not canonical"));
+    // Exact spelling: the wire name must reproduce the input byte for byte,
+    // so a mixed-case or otherwise non-canonical spelling is refused instead
+    // of silently resolving under a lowercased alias.
+    if name.num_labels() == 0 || name.to_ascii() != value {
+        return Err(invalid("discovery DNS name is not exact"));
     }
     Ok(name)
 }
