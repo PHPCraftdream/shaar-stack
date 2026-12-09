@@ -40,13 +40,16 @@ fn found() -> Result<Vec<SocketAddr>, RuntimeError> {
     ])
 }
 
+/// One scripted walk: its release gate and its result.
+type Scripted = (oneshot::Receiver<()>, Result<Vec<SocketAddr>, RuntimeError>);
+
 /// The shared walk harness: counters, per-walk start instants, gates and scripted results.
 struct Walks {
     started: usize,
     active: usize,
     most_active: usize,
     starts: Vec<Instant>,
-    pending: Vec<(oneshot::Receiver<()>, Result<Vec<SocketAddr>, RuntimeError>)>,
+    pending: Vec<Scripted>,
     signal: mpsc::Sender<()>,
 }
 
