@@ -7,7 +7,10 @@
 //! the ordinary budget refills only after the native path stayed up for `stable_hold`.
 //! Identical evidence changes nothing, so it can never restart a switching cycle.
 
-use super::model::{ConfigError, Decision, Event, Millis, Mode, PathKind, PolicyConfig};
+use super::model::{
+    BackupId, BackupRegistry, ConfigError, Decision, Event, Millis, Mode, PathKind, PolicyConfig,
+    MAX_BACKUPS,
+};
 
 /// Last known state of one path and when it last changed.
 #[derive(Clone, Copy, Debug)]
@@ -15,6 +18,13 @@ struct Link {
     up: bool,
     generation: u64,
     since: Millis,
+}
+
+/// One enabled backup slot: its stable id and its `(id, generation)` evidence.
+#[derive(Clone, Copy, Debug)]
+struct BackupSlot {
+    id: BackupId,
+    link: Link,
 }
 
 /// The single native attempt that is currently running.
@@ -31,7 +41,8 @@ pub(crate) struct PathPolicy {
     clock: Millis,
     closed: bool,
     native: Link,
-    yggdrasil: Link,
+    /// Enabled backups, in rank order; `None` beyond the registry size.
+    backups: [Option<BackupSlot>; MAX_BACKUPS],
     active: Option<PathKind>,
     attempts_used: u32,
     last_attempt: u64,
@@ -43,20 +54,39 @@ pub(crate) struct PathPolicy {
 
 impl PathPolicy {
     /// Start with both paths down; the first native attempt is due at `now`.
+    /// Today's registry is used: the Yggdrasil standby alone.
     pub(crate) fn new(mode: Mode, config: PolicyConfig, now: Millis) -> Result<Self, ConfigError> {
+        Self::with_registry(mode, config, &BackupRegistry::yggdrasil_only(), now)
+    }
+
+    /// Start with the given enabled backups; the registry was already validated
+    /// and frozen before any I/O.
+    pub(crate) fn with_registry(
+        mode: Mode,
+        config: PolicyConfig,
+        registry: &BackupRegistry,
+        now: Millis,
+    ) -> Result<Self, ConfigError> {
         config.validate()?;
         let down = Link {
             up: false,
             generation: 0,
             since: now,
         };
+        let mut backups = [None; MAX_BACKUPS];
+        for (slot, id) in backups.iter_mut().zip(registry.enabled()) {
+            *slot = Some(BackupSlot {
+                id: *id,
+                link: down,
+            });
+        }
         Ok(Self {
             mode,
             config,
             clock: now,
             closed: false,
             native: down,
-            yggdrasil: down,
+            backups,
             active: None,
             attempts_used: 0,
             last_attempt: 0,
@@ -97,8 +127,22 @@ impl PathPolicy {
             Event::NativeUp { generation } => self.observe_native(now, generation, true),
             Event::NativeDown { generation } => self.observe_native(now, generation, false),
             Event::AttemptFailed { attempt } => self.attempt_failed(now, attempt),
-            Event::YggdrasilReady { generation } => self.observe_yggdrasil(now, generation, true),
-            Event::YggdrasilDown { generation } => self.observe_yggdrasil(now, generation, false),
+            // The Yggdrasil variants are compatibility aliases of the generalized
+            // `(id, generation)` backup evidence for `BackupId::YGGDRASIL`.
+            Event::YggdrasilReady { generation } => {
+                self.observe_backup(now, BackupId::YGGDRASIL, generation, true);
+            }
+            Event::YggdrasilDown { generation } => {
+                self.observe_backup(now, BackupId::YGGDRASIL, generation, false);
+            }
+            Event::BackupReady {
+                backup,
+                generation,
+            } => self.observe_backup(now, backup, generation, true),
+            Event::BackupDown {
+                backup,
+                generation,
+            } => self.observe_backup(now, backup, generation, false),
             Event::Expedite => self.expedite(now),
             Event::Tick => {}
         }
@@ -124,7 +168,7 @@ impl PathPolicy {
             Some(PathKind::Native) if !self.native.up => {
                 note(self.native.since.saturating_add(self.config.loss_grace));
             }
-            Some(PathKind::Yggdrasil) if self.native.up && self.yggdrasil_usable() => {
+            Some(PathKind::Backup(active)) if self.native.up && self.backup_up(active) => {
                 note(self.native.since.saturating_add(self.config.stable_hold));
             }
             _ => {}
@@ -146,8 +190,31 @@ impl PathPolicy {
             && !self.exhausted_reported
     }
 
-    fn yggdrasil_usable(&self) -> bool {
-        self.mode == Mode::Standby && self.yggdrasil.up
+    /// The slot index of `id`, if it is an enabled backup.
+    fn backup_index(&self, id: BackupId) -> Option<usize> {
+        self.backups
+            .iter()
+            .position(|slot| slot.is_some_and(|slot| slot.id == id))
+    }
+
+    /// Whether `id` is enabled and, in standby mode, currently up.
+    fn backup_up(&self, id: BackupId) -> bool {
+        if self.mode != Mode::Standby {
+            return false;
+        }
+        self.backup_index(id)
+            .and_then(|index| self.backups[index])
+            .is_some_and(|slot| slot.link.up)
+    }
+
+    /// The first enabled and up backup in rank order; readiness order of the
+    /// evidence cannot win over the registry rank.
+    fn usable_backup(&self) -> Option<BackupId> {
+        self.backups
+            .iter()
+            .flatten()
+            .map(|slot| slot.id)
+            .find(|id| self.backup_up(*id))
     }
 
     fn observe_native(&mut self, now: Millis, generation: u64, up: bool) {
@@ -181,18 +248,28 @@ impl PathPolicy {
         }
     }
 
-    fn observe_yggdrasil(&mut self, now: Millis, generation: u64, ready: bool) {
-        if generation < self.yggdrasil.generation {
+    /// Generalized backup evidence: `(id, generation)`. Generations below the
+    /// newest seen one for that id are stale and ignored; ids that are not
+    /// enabled in the registry are ignored too.
+    fn observe_backup(&mut self, now: Millis, id: BackupId, generation: u64, ready: bool) {
+        let Some(index) = self.backup_index(id) else {
+            return;
+        };
+        let Some(slot) = self.backups[index].as_mut() else {
+            return;
+        };
+        if generation < slot.link.generation {
             return;
         }
-        let transition = self.yggdrasil.up != ready;
-        self.yggdrasil.generation = generation;
+        let transition = slot.link.up != ready;
+        slot.link.generation = generation;
         if transition {
-            self.yggdrasil.up = ready;
-            self.yggdrasil.since = now;
+            slot.link.up = ready;
+            slot.link.since = now;
         }
+        let usable = self.usable_backup().is_some();
         if self.attempts_used >= self.config.max_attempts && self.in_flight.is_none() {
-            if !self.yggdrasil_usable() {
+            if !usable {
                 self.next_attempt_at = None;
             } else if transition {
                 self.next_attempt_at = self
@@ -230,7 +307,7 @@ impl PathPolicy {
         }
         if self.attempts_used >= self.config.max_attempts {
             self.last_failure_at = Some(now);
-            let route = self.yggdrasil_usable();
+            let route = self.usable_backup().is_some();
             self.next_attempt_at = if route {
                 Some(now.saturating_add(self.config.backoff_cap))
             } else {
@@ -261,29 +338,57 @@ impl PathPolicy {
 
     /// Choose the payload path with hysteresis: fail over only after the grace,
     /// return to native only after the hold, and never switch without evidence.
+    /// Native always ranks first; among backups the registry rank decides, so a
+    /// lower-ranked backup cannot displace a usable higher-ranked one.
     fn select_payload(&mut self, now: Millis) -> Option<Decision> {
-        let usable = self.yggdrasil_usable();
+        let usable = self.usable_backup();
         let chosen = match self.active {
             None if self.native.up => Some(Decision::Use(PathKind::Native)),
-            None if usable => Some(Decision::Use(PathKind::Yggdrasil)),
-            None => None,
+            None => usable.map(|id| Decision::Use(PathKind::Backup(id))),
             Some(PathKind::Native) if self.native.up => None,
             Some(PathKind::Native) => {
                 let expired = now >= self.native.since.saturating_add(self.config.loss_grace);
                 match (expired, usable) {
                     (false, _) => None,
-                    (true, true) => Some(Decision::Use(PathKind::Yggdrasil)),
-                    (true, false) => Some(Decision::NoPath),
+                    (true, Some(id)) => Some(Decision::Use(PathKind::Backup(id))),
+                    (true, None) => Some(Decision::NoPath),
                 }
             }
-            Some(PathKind::Yggdrasil) if !usable => Some(if self.native.up {
-                Decision::Use(PathKind::Native)
-            } else {
-                Decision::NoPath
-            }),
-            Some(PathKind::Yggdrasil) => {
+            Some(PathKind::Backup(active)) if !self.backup_up(active) => {
+                if self.native.up {
+                    Some(Decision::Use(PathKind::Native))
+                } else {
+                    // The active backup is gone; if another enabled backup is
+                    // usable, take the best one at once instead of emitting
+                    // NoPath over evidence already in hand.
+                    self.usable_backup()
+                        .map(|best| Decision::Use(PathKind::Backup(best)))
+                        .or(Some(Decision::NoPath))
+                }
+            }
+            Some(PathKind::Backup(active)) => {
                 let held = now >= self.native.since.saturating_add(self.config.stable_hold);
-                (self.native.up && held).then_some(Decision::Use(PathKind::Native))
+                // With equal injected-clock timestamps for the native recovery
+                // and the usable active backup, the hold must not depend on
+                // which evidence arrived first: rank decides, so native wins
+                // at once. A backup that became usable strictly earlier keeps
+                // the documented stable hold.
+                let simultaneous = self.native.up
+                    && self
+                        .backup_index(active)
+                        .and_then(|index| self.backups[index])
+                        .is_some_and(|slot| slot.link.since == self.native.since);
+                if self.native.up && (held || simultaneous) {
+                    Some(Decision::Use(PathKind::Native))
+                } else if self.native.up {
+                    None
+                } else {
+                    // A higher-ranked backup that became ready later takes
+                    // priority at once; a lower-ranked one never displaces.
+                    self.usable_backup()
+                        .filter(|best| *best != active)
+                        .map(|best| Decision::Use(PathKind::Backup(best)))
+                }
             }
         };
         match chosen {
@@ -300,7 +405,7 @@ impl PathPolicy {
         }
         if self.attempts_used >= self.config.max_attempts && !self.exhausted_reported {
             self.last_failure_at.get_or_insert(now);
-            if self.yggdrasil_usable() && self.next_attempt_at.is_none() {
+            if self.usable_backup().is_some() && self.next_attempt_at.is_none() {
                 let failed_at = self.last_failure_at.unwrap_or(now);
                 self.next_attempt_at =
                     Some(failed_at.saturating_add(self.config.backoff_cap).max(now));
@@ -311,7 +416,7 @@ impl PathPolicy {
         match self.next_attempt_at {
             Some(at) if now >= at => {
                 let maintenance = self.attempts_used >= self.config.max_attempts;
-                if maintenance && !self.yggdrasil_usable() {
+                if maintenance && self.usable_backup().is_none() {
                     self.next_attempt_at = None;
                     return None;
                 }

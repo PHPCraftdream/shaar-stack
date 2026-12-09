@@ -11,8 +11,19 @@ use std::time::Duration;
 
 use tokio::time::{Instant, sleep_until, timeout_at};
 
-use super::model::{ConfigError, Decision, Event, Millis, Mode, PathKind, PolicyConfig};
+use super::model::{
+    ConfigError, Decision, Event, Millis, Mode, PathKind, PolicyConfig,
+};
 use super::policy::PathPolicy;
+
+mod adapter;
+mod adapter_registry;
+
+pub(crate) use adapter::{
+    AdapterError, Bearer, ByteStream, OverlayAdapter, QuicHandshake, QuicPath, check_enabled,
+    register_adapter,
+};
+pub(crate) use adapter_registry::{AdapterRegistry, AdapterRegistryBuilder};
 
 /// A dial ended without a connection. The policy only needs to know that it failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,7 +34,7 @@ pub(crate) struct DialError;
     not(test),
     expect(
         dead_code,
-        reason = "the signal-mode native-only owner is exercised by the path traces; the roles drive StandbyOwner"
+        reason = "exercised by the path traces; the roles drive StandbyOwner"
     )
 )]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,7 +74,7 @@ pub(crate) trait Dialer {
     not(test),
     expect(
         dead_code,
-        reason = "the signal-mode native-only owner is exercised by the path traces; the roles drive StandbyOwner"
+        reason = "exercised by the path traces; the roles drive StandbyOwner"
     )
 )]
 pub(crate) struct PathOwner<D: Dialer> {
@@ -79,7 +90,7 @@ pub(crate) struct PathOwner<D: Dialer> {
     not(test),
     expect(
         dead_code,
-        reason = "the signal-mode native-only owner is exercised by the path traces; the roles drive StandbyOwner"
+        reason = "exercised by the path traces; the roles drive StandbyOwner"
     )
 )]
 impl<D: Dialer> PathOwner<D> {
@@ -190,7 +201,7 @@ impl<D: Dialer> PathOwner<D> {
                 },
                 Decision::Closed => return Err(EstablishError::Closed),
                 Decision::NoPath => {}
-                Decision::NativeExhausted | Decision::Use(PathKind::Yggdrasil) => {
+                Decision::NativeExhausted | Decision::Use(PathKind::Backup(_)) => {
                     return Err(EstablishError::Exhausted);
                 }
             }
