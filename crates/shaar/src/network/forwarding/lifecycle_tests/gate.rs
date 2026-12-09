@@ -280,6 +280,7 @@ async fn malformed_open_at_quota_never_enters_either_service() {
             let (second_read_send, second_read) = oneshot::channel();
             let (stop, stopped) = oneshot::channel();
             let accept_counter = Arc::clone(&accepts);
+            let (serve_done_send, serve_done) = oneshot::channel();
             let target_io = async move {
                 let (mut tcp, _) = target.accept().await.unwrap();
                 accept_counter.fetch_add(1, Ordering::SeqCst);
@@ -305,21 +306,30 @@ async fn malformed_open_at_quota_never_enters_either_service() {
                 let mut rest = Vec::new();
                 let _ = tcp.read_to_end(&mut rest).await;
                 second_read_send.send(()).unwrap();
+                // The serving worker has fully shut down; with the listener
+                // still alive, no queued or unexpected connection may remain.
+                serve_done.await.unwrap();
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(200), target.accept())
+                        .await
+                        .is_err(),
+                    "an unexpected extra connection was accepted by the target"
+                );
             };
             let driver = async {
                 let (mut send, mut recv) = raw_write(&connected, &[1]).await;
                 assert_eq!(read_status(&mut recv).await, 0, "first open admitted");
                 send.write_all(&PAYLOAD).await.unwrap();
                 // Malformed byte at full quota: exactly [2] then FIN.
-                let (mut bad, mut bad_recv) = raw_write(&connected, &[9]).await;
+                let (bad, mut bad_recv) = raw_write(&connected, &[9]).await;
                 assert_refusal_then_fin(&mut bad_recv, 2, "malformed open at quota").await;
                 drop(bad);
                 // Valid OPEN over quota: exactly [3] then FIN.
-                let (mut over, mut over_recv) = raw_write(&connected, &[1]).await;
+                let (over, mut over_recv) = raw_write(&connected, &[1]).await;
                 assert_refusal_then_fin(&mut over_recv, 3, "valid over-quota open").await;
                 drop(over);
                 // Empty/truncated request: terminal protocol failure, no service.
-                let (empty, mut empty_recv) = connected.connection.open_bi().await.unwrap();
+                let (mut empty, mut empty_recv) = connected.connection.open_bi().await.unwrap();
                 empty.finish().unwrap();
                 assert!(
                     matches!(empty_recv.read_to_end(16).await,
@@ -355,9 +365,16 @@ async fn malformed_open_at_quota_never_enters_either_service() {
                 stop.send(()).unwrap();
             };
             let (report, (), ()) = tokio::join!(
-                accepted.serve_gated(gate, address, async {
-                    stopped.await.unwrap();
-                }),
+                async {
+                    let report = accepted
+                        .serve_gated(gate, address, async {
+                            stopped.await.unwrap();
+                        })
+                        .await;
+                    // Signal done only after the serving worker has returned.
+                    let _ = serve_done_send.send(());
+                    report
+                },
                 driver,
                 target_io,
             );
@@ -377,11 +394,12 @@ async fn malformed_open_at_quota_never_enters_either_service() {
             let entries = Arc::new(AtomicUsize::new(0));
             let (entry_tx, mut entry_rx) = mpsc::channel::<()>(4);
             let release = Arc::new(tokio::sync::Notify::new());
+            let release_for_handler = Arc::clone(&release);
             let handler_entries = Arc::clone(&entries);
             let handler = move |_peer: PeerKey, mut stream: ServiceStream| {
                 let entries = Arc::clone(&handler_entries);
                 let tx = entry_tx.clone();
-                let release = Arc::clone(&release);
+                let release = Arc::clone(&release_for_handler);
                 async move {
                     entries.fetch_add(1, Ordering::SeqCst);
                     let _ = tx.send(()).await;
@@ -407,13 +425,13 @@ async fn malformed_open_at_quota_never_enters_either_service() {
                 let mut echo = [0u8; 1];
                 first.read_exact(&mut echo).await.unwrap();
                 assert_eq!(echo, [BYTE_A], "quota occupied by a live handler stream");
-                let (mut bad, mut bad_recv) = raw_write(&connected, &[9]).await;
+                let (bad, mut bad_recv) = raw_write(&connected, &[9]).await;
                 assert_refusal_then_fin(&mut bad_recv, 2, "malformed open at quota").await;
                 drop(bad);
-                let (mut over, mut over_recv) = raw_write(&connected, &[1]).await;
+                let (over, mut over_recv) = raw_write(&connected, &[1]).await;
                 assert_refusal_then_fin(&mut over_recv, 3, "valid over-quota open").await;
                 drop(over);
-                let (empty, mut empty_recv) = connected.connection.open_bi().await.unwrap();
+                let (mut empty, mut empty_recv) = connected.connection.open_bi().await.unwrap();
                 empty.finish().unwrap();
                 assert!(
                     matches!(empty_recv.read_to_end(16).await,
@@ -482,7 +500,7 @@ async fn open_consumes_one_byte_and_preserves_first_payload_byte() {
                 tcp.shutdown().await.unwrap();
             };
             let driver = async {
-                let (mut send, mut recv) = raw_write(&connected, &[1, b'x', b'y']).await;
+                let (_send, mut recv) = raw_write(&connected, &[1, b'x', b'y']).await;
                 assert_eq!(read_status(&mut recv).await, 0, "admitted with READY");
                 let mut reply = [0u8; 1];
                 recv.read_exact(&mut reply).await.unwrap();
@@ -516,7 +534,7 @@ async fn open_consumes_one_byte_and_preserves_first_payload_byte() {
             };
             let (stop, stopped) = oneshot::channel();
             let driver = async {
-                let (mut send, mut recv) = raw_write(&connected, &[1, b'q']).await;
+                let (_send, mut recv) = raw_write(&connected, &[1, b'q']).await;
                 assert_eq!(read_status(&mut recv).await, 0, "admitted with READY");
                 entry_rx.recv().await.unwrap();
                 let mut echo = [0u8; 1];
@@ -560,30 +578,35 @@ async fn cancel_after_charge_before_setup_releases_once() {
         // then parks after the worker's OPEN read and charge, before the
         // target connect; the park never resolves.
         let parked = Arc::new(std::sync::Mutex::new(Some((entered_send, park))));
-        let parked_setup: super::SetupFactory<tokio::net::TcpStream> =
-            Arc::new(move |_stream: super::pump::Stream| {
+        let parked_setup: super::super::SetupFactory<tokio::net::TcpStream> =
+            Arc::new(move |stream: super::super::pump::Stream| {
                 let parked = Arc::clone(&parked);
                 Box::pin(async move {
-                    let (entered_send, park) = parked
-                        .lock()
-                        .expect("park state lock")
-                        .take()
-                        .expect("setup entered exactly once");
+                    // The std mutex is locked and released inside this block;
+                    // no lock is held across the await below.
+                    let (entered_send, park) = {
+                        let taken = parked.lock().expect("park state lock").take();
+                        taken.expect("setup entered exactly once")
+                    };
                     let _ = entered_send.send(());
+                    // The stream owns the charge: keep it alive across the
+                    // park so the debit is observable while parked.
+                    let held = stream;
                     let _ = park.await;
+                    drop(held);
                     unreachable!("the parked worker is cancelled before any setup");
                 })
             });
         let driver = async {
             let (_send, _recv) = raw_write(&connected, &[1]).await;
             let pair = accepted.connection.accept_bi().await.unwrap();
-            let worker = tokio::spawn(super::spawn_worker(
+            let worker = tokio::spawn(super::super::spawn_worker(
                 pair,
                 Some(Arc::clone(&gate)),
                 false,
                 Arc::new(AtomicBool::new(false)),
                 Arc::clone(&parked_setup),
-                super::pump_run(),
+                super::super::pump_run(),
             ));
             // The charge is observable while the setup is still parked; the
             // setup-entry signal proves the debit already happened.
@@ -595,9 +618,12 @@ async fn cancel_after_charge_before_setup_releases_once() {
             );
             // Cancel and join before any setup progress.
             worker.abort();
+            let error = worker
+                .await
+                .expect_err("the worker ended by cancellation, not completion");
             assert!(
-                worker.await.is_err(),
-                "the worker ended by cancellation, not completion"
+                error.is_cancelled(),
+                "the worker ended by cancellation, not another join error"
             );
             assert_eq!(
                 budget.total_charges(),
@@ -614,20 +640,22 @@ async fn cancel_after_charge_before_setup_releases_once() {
             );
             send.write_all(&PAYLOAD).await.unwrap();
             send.finish().unwrap();
-            drop(recv);
+            // True exact exchange: the target echoes PAYLOAD back.
+            let reply = recv.read_to_end(64).await.unwrap();
+            assert_eq!(reply, PAYLOAD, "exact whole target reply on reopen");
         };
         let reopen = async {
             // Only the parked OPEN was accepted so far; the handshake above
             // guarantees the next accepted stream is this reopen OPEN.
             cancel_done.await.unwrap();
             let pair = accepted.connection.accept_bi().await.unwrap();
-            let worker = super::spawn_worker(
+            let worker = super::super::spawn_worker(
                 pair,
                 Some(Arc::clone(&gate)),
                 false,
                 Arc::new(AtomicBool::new(false)),
-                super::target_setup(address),
-                super::pump_run(),
+                super::super::target_setup(address),
+                super::super::pump_run(),
             );
             worker.await.expect("the reopened worker completes");
         };
@@ -636,6 +664,8 @@ async fn cancel_after_charge_before_setup_releases_once() {
             let mut got = [0u8; 12];
             tcp.read_exact(&mut got).await.unwrap();
             assert_eq!(got, PAYLOAD, "the reopened stream reaches the target");
+            tcp.write_all(&PAYLOAD).await.unwrap();
+            tcp.shutdown().await.unwrap();
         };
         tokio::join!(driver, reopen, target_io);
         assert_eq!(budget.total_charges(), 0);
