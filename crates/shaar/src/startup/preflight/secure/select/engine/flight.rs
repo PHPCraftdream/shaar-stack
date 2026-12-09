@@ -11,18 +11,41 @@
 //! result can arrive. Completion publishes once under the shared selector
 //! mutex, atomically with close and the network generation, and wakes every
 //! registered caller waker. Nothing is ever spawned.
+//!
+//! Subscribers: callers join a flight through [`Flight::subscribe`], which
+//! is bounded by [`MAX_FLIGHT_SUBSCRIBERS`] and yields a [`FlightSubscriber`]
+//! future that owns an `Arc<Flight>` and a subscriber id. Dropping the
+//! subscriber deregisters its waker and frees its slot — including when the
+//! caller's own future is dropped — so the bound tracks live subscriptions.
+//! A drive future that PANICS mid-poll is caught, dropped, and terminalized:
+//! a fixed terminal outcome is gated and published atomically, no panic
+//! payload is ever formatted or logged, and every waiter receives it.
 
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, Wake, Waker};
 
+use tokio::sync::OwnedSemaphorePermit;
+
 use super::super::outcome::Outcome;
 use super::NamePermit;
 use super::Shared;
 
+/// Hard bound of concurrent subscribers of one flight. Subscribing beyond it
+/// fails fast with `Outcome::Overloaded`; the count tracks live subscribers
+/// because every subscriber deregisters on drop.
+const MAX_FLIGHT_SUBSCRIBERS: usize = 32;
+
 /// The single in-flight resolve future shared by every caller of one name.
 type Drive = Pin<Box<dyn Future<Output = Outcome> + Send>>;
+
+/// One parked caller's registration: its subscriber id (0 for the test-only
+/// anonymous registration path) and its current waker.
+struct Waiter {
+    id: u64,
+    waker: Waker,
+}
 
 struct FlightState {
     /// The one drive future; taken out only while one caller polls it, so
@@ -31,9 +54,15 @@ struct FlightState {
     /// The one published outcome, claimed exactly once by the caller whose
     /// poll observed the drive future complete.
     done: Option<Outcome>,
-    /// Every caller's waker; the drive future's wake reaches all of them, so
-    /// a dropped poller never silences the surviving callers.
-    waiters: Vec<Waker>,
+    /// Every registered caller's waker, keyed by subscriber id; the drive
+    /// future's wake reaches all of them, so a dropped poller never silences
+    /// the surviving callers.
+    waiters: Vec<Waiter>,
+    /// Live subscriber count; every `FlightSubscriber` holds one slot from
+    /// `subscribe` until its drop deregisters it.
+    subscribers: usize,
+    /// Next subscriber id (ids start at 1; 0 is the anonymous test path).
+    next_id: u64,
     /// True while some caller holds the drive future out of the state and is
     /// polling it outside every lock.
     polling: bool,
@@ -44,8 +73,9 @@ struct FlightState {
 }
 
 /// One in-flight resolve of one name: the shared drive future plus the
-/// caller wakers. Callers hold `Arc<Flight>` strongly; the selector registry
-/// holds only a weak entry, so the registry never keeps cancelled work alive.
+/// caller wakers. Callers hold `Arc<Flight>` strongly (via their subscriber);
+/// the selector registry holds only a weak entry, so the registry never keeps
+/// cancelled work alive.
 pub(super) struct Flight {
     state: Mutex<FlightState>,
     name: String,
@@ -58,6 +88,9 @@ pub(super) struct Flight {
     /// the shared per-name semaphore — survives exactly as long as any
     /// flight of this name does, including across a generation reset.
     permits: Arc<NamePermit>,
+    /// The process-wide flight permit, owned here: drop releases it. `None`
+    /// only for the hand-built test flights, which bypass the selector.
+    flight_permit: Option<OwnedSemaphorePermit>,
 }
 
 impl Flight {
@@ -67,12 +100,15 @@ impl Flight {
         name: String,
         generation: u64,
         permits: Arc<NamePermit>,
+        flight_permit: Option<OwnedSemaphorePermit>,
     ) -> Arc<Self> {
         Arc::new_cyclic(|self_weak| Self {
             state: Mutex::new(FlightState {
                 fut: None,
                 done: None,
                 waiters: Vec::new(),
+                subscribers: 0,
+                next_id: 1,
                 polling: false,
                 wake_pending: false,
             }),
@@ -81,6 +117,35 @@ impl Flight {
             self_weak: self_weak.clone(),
             shared,
             permits,
+            flight_permit,
+        })
+    }
+
+    /// Join this flight as a bounded subscriber. Fails fast with
+    /// `Outcome::Overloaded` when [`MAX_FLIGHT_SUBSCRIBERS`] live
+    /// subscriptions exist; dropping the returned subscriber frees the slot.
+    pub(super) fn subscribe(self: &Arc<Self>) -> Result<FlightSubscriber, Outcome> {
+        let id = {
+            let mut state = self.state.lock().expect("flight mutex poisoned");
+            if state.subscribers >= MAX_FLIGHT_SUBSCRIBERS {
+                return Err(Outcome::Overloaded);
+            }
+            state.subscribers += 1;
+            // Ids must never collide with the anonymous test id 0 and must
+            // never collide with a live subscriber: saturating advance, and
+            // at exhaustion the flight is declared overloaded even though a
+            // slot is free — id reuse is never allowed while waiters live.
+            let id = state.next_id;
+            if id == u64::MAX {
+                state.subscribers = state.subscribers.saturating_sub(1);
+                return Err(Outcome::Overloaded);
+            }
+            state.next_id = id.saturating_add(1).max(1);
+            id
+        };
+        Ok(FlightSubscriber {
+            flight: Arc::clone(self),
+            id,
         })
     }
 
@@ -98,8 +163,8 @@ impl Flight {
             state.fut = Some(fut);
             std::mem::take(&mut state.waiters)
         };
-        for waker in waiters {
-            waker.wake();
+        for waiter in waiters {
+            waiter.waker.wake();
         }
     }
 
@@ -119,14 +184,18 @@ impl Flight {
     ///   flight-state before shared (`FlightWake` takes flight-state only;
     ///   `Drop for Flight` takes shared only), so no deadlock is possible.
     /// - No waker is ever woken while any lock is held.
-    pub(super) fn poll(&self, cx: &mut Context<'_>) -> Poll<Outcome> {
+    ///
+    /// Panic safety: the inner poll runs inside `catch_unwind`; a panicking
+    /// drive future is dropped by the unwind and the flight is terminalized
+    /// with a fixed outcome — never left pending.
+    fn poll_for(&self, id: u64, cx: &mut Context<'_>) -> Poll<Outcome> {
         // Phase 1: under the flight-state lock — early-out, register the
         // caller's waker, then take the drive future if it is present.
         let mut state = self.state.lock().expect("flight mutex poisoned");
         if let Some(done) = state.done {
             return Poll::Ready(done);
         }
-        Self::register_waiter(&mut state, cx.waker());
+        Self::register_waiter(&mut state, id, cx.waker());
         let Some(mut fut) = state.fut.take() else {
             // Another caller on another thread is mid-poll: the waker is
             // already parked above; the drive future's wake reaches this
@@ -147,8 +216,11 @@ impl Flight {
         // would borrow a temporary dropped at the end of the statement.
         let fanout_waker = Waker::from(fanout);
         let mut inner = Context::from_waker(&fanout_waker);
-        match fut.as_mut().poll(&mut inner) {
-            Poll::Pending => {
+        let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            fut.as_mut().poll(&mut inner)
+        }));
+        match polled {
+            Ok(Poll::Pending) => {
                 // Phase 3a: re-lock. A fanout wake during the poll may have
                 // drained (and woken) the waiters, including this caller; a
                 // concurrent completion may have recorded `done`. If done,
@@ -170,7 +242,7 @@ impl Flight {
                     }
                     state.fut = Some(fut);
                     state.polling = false;
-                    Self::register_waiter(&mut state, cx.waker());
+                    Self::register_waiter(&mut state, id, cx.waker());
                     let wake_pending = std::mem::take(&mut state.wake_pending);
                     if wake_pending {
                         std::mem::take(&mut state.waiters)
@@ -178,57 +250,67 @@ impl Flight {
                         Vec::new()
                     }
                 };
-                for waker in waiters {
-                    waker.wake();
+                for waiter in waiters {
+                    waiter.waker.wake();
                 }
                 Poll::Pending
             }
-            Poll::Ready(outcome) => {
-                // Phase 3b: completion. Shared mutex first, then flight
-                // state, both held across the gate and the `done` transition
-                // so a concurrent `close`/`reset_generation` (shared-only)
-                // cannot slip between gate and publish. Only one poller can
-                // be here: the drive future was taken, so any concurrent
-                // poller parks as a waiter.
-                let published = match self.shared.upgrade() {
-                    Some(shared) => {
-                        let Ok(mut shared) = shared.lock() else {
-                            // Poisoned selector mutex: nothing to gate
-                            // against; record with the flight-state lock.
-                            let state = self.state.lock().expect("flight mutex poisoned");
-                            return Poll::Ready(self.finish_done(state, outcome));
-                        };
-                        let mut state = self.state.lock().expect("flight mutex poisoned");
-                        if let Some(done) = state.done {
-                            return Poll::Ready(done);
-                        }
-                        // Shared then flight state, BOTH held across the
-                        // gate and the `done` transition (see lock
-                        // discipline above); both released before waking.
-                        let published = Self::gate(&mut shared, self, outcome);
-                        Self::record_done(&mut state, published);
-                        state.fut = None;
-                        state.polling = false;
-                        state.wake_pending = false;
-                        let waiters = std::mem::take(&mut state.waiters);
-                        drop(state);
-                        drop(shared);
-                        for waker in waiters {
-                            waker.wake();
-                        }
-                        return Poll::Ready(published);
-                    }
-                    // The selector is gone: record the raw outcome with the
-                    // flight-state lock only; there is nothing left to gate.
-                    None => {
-                        let state = self.state.lock().expect("flight mutex poisoned");
-                        if let Some(done) = state.done {
-                            return Poll::Ready(done);
-                        }
-                        self.finish_done(state, outcome)
-                    }
+            Ok(Poll::Ready(outcome)) => self.publish(outcome),
+            Err(_panic) => {
+                // The drive future panicked; the unwind already dropped it
+                // (it was borrowed by the caught closure). The payload is
+                // deliberately discarded — never formatted, logged, or
+                // resumed. Terminalize with a fixed outcome through the same
+                // gated publish path as an ordinary completion: close and
+                // generation are checked atomically, done becomes sticky,
+                // the registry entry is retired, and every waiter is woken
+                // outside the locks.
+                drop(fut);
+                self.publish(Outcome::NoQuorum)
+            }
+        }
+    }
+
+    /// Publish one final outcome: gate it atomically against close and the
+    /// network generation, retire the registry entry, record `done` sticky,
+    /// and wake every waiter — outside all locks.
+    fn publish(&self, outcome: Outcome) -> Poll<Outcome> {
+        match self.shared.upgrade() {
+            Some(shared) => {
+                let Ok(mut shared) = shared.lock() else {
+                    // Poisoned selector mutex: nothing to gate
+                    // against; record with the flight-state lock.
+                    let state = self.state.lock().expect("flight mutex poisoned");
+                    return Poll::Ready(self.finish_done(state, outcome));
                 };
+                let mut state = self.state.lock().expect("flight mutex poisoned");
+                if let Some(done) = state.done {
+                    return Poll::Ready(done);
+                }
+                // Shared then flight state, BOTH held across the gate; the
+                // epoch check and the `done` transition are additionally
+                // atomic under the health mutex inside `gate`. Both locks
+                // are released before waking.
+                let published = Self::gate(&mut shared, self, outcome, &mut state);
+                state.fut = None;
+                state.polling = false;
+                state.wake_pending = false;
+                let waiters = std::mem::take(&mut state.waiters);
+                drop(state);
+                drop(shared);
+                for waiter in waiters {
+                    waiter.waker.wake();
+                }
                 Poll::Ready(published)
+            }
+            // The selector is gone: record the raw outcome with the
+            // flight-state lock only; there is nothing left to gate.
+            None => {
+                let state = self.state.lock().expect("flight mutex poisoned");
+                if let Some(done) = state.done {
+                    return Poll::Ready(done);
+                }
+                Poll::Ready(self.finish_done(state, outcome))
             }
         }
     }
@@ -263,37 +345,70 @@ impl Flight {
         state.wake_pending = false;
         let waiters = std::mem::take(&mut state.waiters);
         drop(state);
-        for waker in waiters {
-            waker.wake();
+        for waiter in waiters {
+            waiter.waker.wake();
         }
         outcome
     }
 
-    /// Register `waker` in the waiter list unless already present
-    /// (`will_wake` dedup). Caller holds the flight-state lock.
-    fn register_waiter(state: &mut FlightState, waker: &Waker) {
-        if !state.waiters.iter().any(|w| w.will_wake(waker)) {
-            state.waiters.push(waker.clone());
+    /// Register `waker` under `id`: update the existing entry when the waker
+    /// changed (not `will_wake`), otherwise push a new one. Caller holds the
+    /// flight-state lock.
+    fn register_waiter(state: &mut FlightState, id: u64, waker: &Waker) {
+        if let Some(existing) = state.waiters.iter_mut().find(|w| w.id == id) {
+            if !existing.waker.will_wake(waker) {
+                existing.waker = waker.clone();
+            }
+            return;
         }
+        state.waiters.push(Waiter {
+            id,
+            waker: waker.clone(),
+        });
     }
 
     /// Gate one outcome and publish it atomically with respect to close and
     /// generation reset, then retire the registry entry and the per-name
     /// permits under the same critical section. A close or a generation bump
     /// landing after the attempts returned still yields `Closed`, never a
-    /// late `Verified`. Must be called with the shared mutex already held
-    /// and the flight-state mutex NOT held (lock order: shared, then flight
+    /// late `Verified`. Must be called with the shared mutex AND the
+    /// flight-state mutex already held (lock order: shared, then flight
     /// state), so it cannot linearize inside `close`/`reset_generation`.
-    fn gate(shared: &mut Shared, flight: &Flight, outcome: Outcome) -> Outcome {
+    ///
+    /// The epoch gate and the sticky `done` transition share ONE health
+    /// critical section via `Health::if_epoch`: a peer selector's reset —
+    /// which takes its own selector mutex and then the same health mutex —
+    /// can no longer linearize between the epoch check and the publication,
+    /// so a pre-reset outcome can never be recorded as done in the new
+    /// epoch. The health lock is never held across an await here, and the
+    /// health mutex is never acquired before a selector mutex anywhere, so
+    /// no lock cycle exists.
+    fn gate(
+        shared: &mut Shared,
+        flight: &Flight,
+        outcome: Outcome,
+        state: &mut FlightState,
+    ) -> Outcome {
         // Shutdown cancels with no late result: if close or a generation bump
         // has linearized before publication, EVERY outcome — not just a
         // `Verified` — is `Closed`. Recording or publishing a stale
         // `NoQuorum`/`Deadline`/`NoEligibleOperators` from a pre-close attempt
         // would leak pre-shutdown state into the new generation.
-        let published = if shared.closed || shared.generation != flight.generation {
-            Outcome::Closed
-        } else {
-            outcome
+        // The epoch gate is the PROCESS-WIDE health generation: a reset on
+        // any selector sharing the budget (which advances the epoch through
+        // `HealthState::clear`) closes publication for every other
+        // selector's pre-reset flights too. An exhausted epoch never
+        // re-matches.
+        let published = match shared.health.if_epoch(flight.generation, |_health| {
+            let gated = if shared.closed { Outcome::Closed } else { outcome };
+            Self::record_done(state, gated)
+        }) {
+            Some(published) => published,
+            // Stale epoch: record the `Closed` outcome INSIDE the same
+            // health critical section discipline (the lock has been
+            // released by `if_epoch` returning `None`, but the recording
+            // still happens exactly once, before any retirement below).
+            None => Self::record_done(state, Outcome::Closed),
         };
         let ours = shared
             .flights
@@ -313,11 +428,11 @@ impl Flight {
 impl Drop for Flight {
     fn drop(&mut self) {
         // The last caller dropped: the drive future inside `state` drops with
-        // this flight, cancelling every in-flight attempt. Retire the stale
-        // registry entry so a fresh same-name resolve starts a new flight
-        // instead of finding a dead one. The guard is released before the
-        // struct fields drop, so `NamePermit::drop` never locks the shared
-        // mutex re-entrantly.
+        // this flight, cancelling every in-flight attempt, and the owned
+        // process flight permit is released. Retire the stale registry entry
+        // so a fresh same-name resolve starts a new flight instead of finding
+        // a dead one. The guard is released before the struct fields drop, so
+        // `NamePermit::drop` never locks the shared mutex re-entrantly.
         if let Some(shared) = self.shared.upgrade()
             && let Ok(mut shared) = shared.lock()
         {
@@ -329,6 +444,33 @@ impl Drop for Flight {
                 shared.flights.remove(&self.name);
             }
         }
+    }
+}
+
+/// A bounded subscription to one flight: owns an `Arc<Flight>` and a unique
+/// subscriber id, polls the shared drive state, and deregisters its waker and
+/// slot on drop — including when the caller's enclosing future is dropped.
+pub(super) struct FlightSubscriber {
+    flight: Arc<Flight>,
+    id: u64,
+}
+
+impl Future for FlightSubscriber {
+    type Output = Outcome;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Outcome> {
+        // No interior pin projection is needed: the type is structurally
+        // `Unpin` (Arc + u64), so `self.get_mut`-free field access is sound.
+        self.flight.poll_for(self.id, cx)
+    }
+}
+
+impl Drop for FlightSubscriber {
+    fn drop(&mut self) {
+        let mut state = self.flight.state.lock().expect("flight mutex poisoned");
+        state.waiters.retain(|waiter| waiter.id != self.id);
+        state.subscribers = state.subscribers.saturating_sub(1);
+        // No wake is needed: removing a registration never loses a wake.
     }
 }
 
@@ -361,8 +503,8 @@ impl Wake for FlightWake {
                 std::mem::take(&mut state.waiters)
             }
         };
-        for waker in waiters {
-            waker.wake();
+        for waiter in waiters {
+            waiter.waker.wake();
         }
     }
 }
@@ -372,277 +514,5 @@ impl Wake for FlightWake {
 /// the selector test module. No selector is constructed (the shared weak is
 /// empty), so no wallclock or sockets are involved.
 #[cfg(test)]
-mod tests {
-    use super::super::super::outcome::VerifiedAddress;
-    use super::*;
-    use std::sync::atomic::AtomicBool;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    /// A waker counting its wakes.
-    struct CountingWaker {
-        wakes: AtomicUsize,
-    }
-
-    impl Wake for CountingWaker {
-        fn wake(self: Arc<Self>) {
-            self.wakes.fetch_add(1, Ordering::SeqCst);
-        }
-        fn wake_by_ref(self: &Arc<Self>) {
-            self.wakes.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-
-    fn counting_waker() -> (Arc<CountingWaker>, Waker) {
-        let counter = Arc::new(CountingWaker {
-            wakes: AtomicUsize::new(0),
-        });
-        let waker = Waker::from(counter.clone());
-        (counter, waker)
-    }
-
-    fn context_of(waker: &Waker) -> Context<'_> {
-        Context::from_waker(waker)
-    }
-
-    /// A future that, on each Pending poll, wakes the flight's fanout waker
-    /// SYNCHRONOUSLY inside `poll` (via `cx.waker().wake_by_ref()`) before
-    /// returning Pending; once `finish` is set it completes with `Deadline`.
-    struct SyncWakeFuture {
-        finish: Arc<AtomicBool>,
-        polls: Arc<AtomicUsize>,
-    }
-
-    impl Future for SyncWakeFuture {
-        type Output = Outcome;
-
-        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Outcome> {
-            self.polls.fetch_add(1, Ordering::SeqCst);
-            if self.finish.load(Ordering::SeqCst) {
-                return Poll::Ready(Outcome::Deadline);
-            }
-            // The poison: a synchronous self-wake during poll. Under the old
-            // implementation this deadlocked (state mutex held across the
-            // inner poll) or lost the wake (waiter registered only after).
-            cx.waker().wake_by_ref();
-            Poll::Pending
-        }
-    }
-
-    fn flight() -> Arc<Flight> {
-        let permits = NamePermit::new("syncwake.test".into(), Weak::new());
-        Flight::new(Weak::new(), "syncwake.test".into(), 0, permits)
-    }
-
-    /// A synchronous wake during the inner poll must neither deadlock nor be
-    /// lost: the first poll returns Pending, the caller is re-registered, and
-    /// completion is delivered to the same caller on the next poll.
-    #[test]
-    fn synchronous_wake_during_poll_is_neither_deadlock_nor_lost() {
-        let flight = flight();
-        let finish = Arc::new(AtomicBool::new(false));
-        let polls = Arc::new(AtomicUsize::new(0));
-        flight.insert(Box::pin(SyncWakeFuture {
-            finish: finish.clone(),
-            polls: polls.clone(),
-        }));
-        let (_counter, caller) = counting_waker();
-        let mut cx = context_of(&caller);
-        // Must return (not deadlock) despite the in-poll synchronous wake.
-        assert!(matches!(flight.poll(&mut cx), Poll::Pending));
-        assert_eq!(polls.load(Ordering::SeqCst), 1);
-        // The synchronous wake drained the waiter list; the poll state
-        // machine must have re-registered the caller before returning.
-        let state = flight.state.lock().expect("flight mutex poisoned");
-        assert_eq!(
-            state.waiters.len(),
-            1,
-            "caller waker re-registered after sync wake"
-        );
-        assert!(state.waiters[0].will_wake(&caller));
-        drop(state);
-        // Complete the drive future; the next poll observes the outcome.
-        finish.store(true, Ordering::SeqCst);
-        assert!(matches!(
-            flight.poll(&mut cx),
-            Poll::Ready(Outcome::Deadline)
-        ));
-        // Done is sticky: further polls return the same result without
-        // touching the drive future again.
-        assert!(matches!(
-            flight.poll(&mut cx),
-            Poll::Ready(Outcome::Deadline)
-        ));
-        assert_eq!(polls.load(Ordering::SeqCst), 2);
-    }
-
-    /// A concurrent poll while the drive future is taken parks its waker
-    /// (polls no duplicated work) and, on completion, is woken and observes
-    /// the same published result.
-    #[test]
-    fn concurrent_poll_while_taken_parks_and_gets_the_same_result() {
-        let flight = flight();
-        let finish = Arc::new(AtomicBool::new(false));
-        let polls = Arc::new(AtomicUsize::new(0));
-        flight.insert(Box::pin(SyncWakeFuture {
-            finish: finish.clone(),
-            polls: polls.clone(),
-        }));
-        let (_leader_counter, leader) = counting_waker();
-        let (waiter_counter, waiter) = counting_waker();
-        let mut leader_cx = context_of(&leader);
-        let mut waiter_cx = context_of(&waiter);
-        assert!(matches!(flight.poll(&mut leader_cx), Poll::Pending));
-        // The leader is mid-poll (future taken): the waiter's poll must park
-        // without polling the drive future again.
-        assert!(matches!(flight.poll(&mut waiter_cx), Poll::Pending));
-        assert_eq!(polls.load(Ordering::SeqCst), 1);
-        assert_eq!(waiter_counter.wakes.load(Ordering::SeqCst), 0);
-        // Completion wakes every parked waiter and returns the same outcome
-        // to the completing caller.
-        finish.store(true, Ordering::SeqCst);
-        assert!(matches!(
-            flight.poll(&mut leader_cx),
-            Poll::Ready(Outcome::Deadline)
-        ));
-        assert!(waiter_counter.wakes.load(Ordering::SeqCst) >= 1);
-        // The parked waiter, on its wake-up poll, observes the same result.
-        assert!(matches!(
-            flight.poll(&mut waiter_cx),
-            Poll::Ready(Outcome::Deadline)
-        ));
-    }
-
-    /// A hand-built shared selector state: no sockets, no clock, no tokio
-    /// runtime — `gate` only reads `closed`/`generation` and the registry.
-    fn shared_state(closed: bool, generation: u64) -> Shared {
-        use super::super::super::cache::AnswerCache;
-        use super::super::super::health::Health;
-        Shared {
-            closed,
-            rotation: 0,
-            seed: 0,
-            cache: AnswerCache::new(),
-            health: Health::new(0),
-            flights: std::collections::HashMap::new(),
-            name_permits: std::collections::HashMap::new(),
-            generation,
-        }
-    }
-
-    /// Close or generation bump before publication maps EVERY outcome — not
-    /// only `Verified` — to `Closed`; with the selector open and the
-    /// generation matching, the outcome passes through unchanged.
-    #[test]
-    fn gate_maps_every_outcome_closed_after_close_or_generation_bump() {
-        let flight = flight();
-        let verified = Outcome::Verified(VerifiedAddress {
-            address: std::net::Ipv4Addr::LOCALHOST,
-            ttl_secs: 1,
-        });
-        let pass_through = [
-            Outcome::NoQuorum,
-            Outcome::Deadline,
-            Outcome::NoEligibleOperators,
-        ];
-        // Open selector, matching generation: outcomes pass through.
-        let mut open = shared_state(false, 0);
-        for outcome in pass_through {
-            assert_eq!(Flight::gate(&mut open, &flight, outcome), outcome);
-        }
-        assert_eq!(Flight::gate(&mut open, &flight, verified), verified);
-        // Closed before publication: every outcome, including a `Verified`,
-        // yields `Closed`.
-        let mut closed = shared_state(true, 0);
-        for outcome in pass_through {
-            assert_eq!(Flight::gate(&mut closed, &flight, outcome), Outcome::Closed);
-        }
-        assert_eq!(
-            Flight::gate(&mut closed, &flight, verified),
-            Outcome::Closed
-        );
-        // Generation bumped (selector not closed): same mapping.
-        let mut bumped = shared_state(false, 1);
-        for outcome in pass_through {
-            assert_eq!(Flight::gate(&mut bumped, &flight, outcome), Outcome::Closed);
-        }
-    }
-
-    /// Race 1 (registration-to-install): a waiter that parked on `fut: None`
-    /// (the flight is already published but the leader has not yet installed
-    /// the drive future) must be woken by `insert` after the future lands.
-    /// Deterministic: park first, then install; no threads, no wallclock.
-    #[test]
-    fn insert_wakes_waiters_parked_before_install() {
-        let flight = flight();
-        let (waiter_counter, waiter) = counting_waker();
-        let mut waiter_cx = context_of(&waiter);
-        // The drive future is not installed yet: this poll parks the waiter.
-        assert!(matches!(flight.poll(&mut waiter_cx), Poll::Pending));
-        assert_eq!(waiter_counter.wakes.load(Ordering::SeqCst), 0);
-        // The leader installs the future; the parked waiter must be woken.
-        flight.insert(Box::pin(SyncWakeFuture {
-            finish: Arc::new(AtomicBool::new(false)),
-            polls: Arc::new(AtomicUsize::new(0)),
-        }));
-        assert!(
-            waiter_counter.wakes.load(Ordering::SeqCst) >= 1,
-            "insert must wake waiters parked on an uninstalled future"
-        );
-        // And on re-poll the waiter now drives the real future.
-        assert!(matches!(flight.poll(&mut waiter_cx), Poll::Pending));
-    }
-
-    /// A drive future that reproduces the wake-during-poll race on ONE
-    /// thread: while the leader holds the future out (`polling == true`), it
-    /// first parks a second caller through a full `Flight::poll` (registering
-    /// its waker on `fut: None`) and THEN fires the fanout wake. Under the
-    /// fixed implementation that wake must be recorded as pending and
-    /// re-delivered after the leader restores the future.
-    struct ParkThenWakeDuringPoll {
-        flight: Arc<Flight>,
-        parked: Arc<AtomicUsize>,
-        waiter: Waker,
-    }
-
-    impl Future for ParkThenWakeDuringPoll {
-        type Output = Outcome;
-
-        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Outcome> {
-            if self.parked.fetch_add(1, Ordering::SeqCst) == 0 {
-                // Waiter parks: the future is taken, so this registers the
-                // waiter's waker and returns Pending.
-                let mut waiter_cx = Context::from_waker(&self.waiter);
-                assert!(matches!(self.flight.poll(&mut waiter_cx), Poll::Pending));
-            }
-            // The fanout wake fires WHILE the future is taken: under the
-            // fixed state machine this sets `wake_pending` instead of
-            // draining the waiters.
-            cx.waker().wake_by_ref();
-            Poll::Pending
-        }
-    }
-
-    /// Race 2 (wake-during-poll): a fanout wake that lands while the drive
-    /// future is taken must not be lost. The waiter parked mid-poll is
-    /// re-woken after the poller restores the future, so it can never hang.
-    #[test]
-    fn wake_during_poll_is_replayed_after_the_future_is_restored() {
-        let flight = flight();
-        let (waiter_counter, waiter) = counting_waker();
-        flight.insert(Box::pin(ParkThenWakeDuringPoll {
-            flight: flight.clone(),
-            parked: Arc::new(AtomicUsize::new(0)),
-            waiter,
-        }));
-        let (_leader_counter, leader) = counting_waker();
-        let mut leader_cx = context_of(&leader);
-        // The leader's poll parks the waiter, fires the fanout wake mid-poll,
-        // returns Pending — and must re-wake the parked waiter on restore.
-        assert!(matches!(flight.poll(&mut leader_cx), Poll::Pending));
-        assert!(!flight.state.lock().expect("flight mutex poisoned").polling);
-        assert!(
-            waiter_counter.wakes.load(Ordering::SeqCst) >= 1,
-            "wake delivered during poll must be replayed once the future is restored"
-        );
-    }
-}
+#[path = "flight_tests.rs"]
+mod tests;

@@ -34,9 +34,21 @@ async fn rotation_is_deterministic_over_the_maximum_descriptor_set() {
 
 #[tokio::test]
 async fn recent_success_is_preferred_and_equal_rank_candidates_rotate() {
+    // Seed 1 makes the len-2 rotation offsets hand-derivable. The planner
+    // computes offset = ((seed ^ rotation) * 6364136223846793005 mod 2^64)
+    // >> 33, mod 2 — i.e. bit 33 of the product. For seed 1 the rotations
+    // r = 1..4 give x = 1^r in {0, 3, 2, 5}:
+    //   x = 0 -> offset 0;
+    //   x = 3 -> 3M mod 2^64 = 0x08F5_DC87_E5C0_7D87, bit 33 = 1;
+    //   x = 2 -> 2M mod 2^64 = 0xB0A3_E85A_992A_FE5A, bit 33 = 1;
+    //   x = 5 -> 5M mod 2^64 = 0xB999_C4E2_7EEB_7CE1, bit 33 = 1,
+    // so the offsets over rotations 1..4 are 0, 1, 1, 1 and the leading
+    // equal-rank warm endpoint MUST rotate at the second resolve.
     let endpoints: Vec<EndpointDesc> = (1..=4u64).map(|p| endpoint(p, p)).collect();
     let scripts: Vec<(u64, Script)> = (1..=4u64).map(|p| (p, answer([5, 5, 5, 5], 60))).collect();
-    let build = || make_selector(endpoints.clone(), scripts.clone());
+    let build = || {
+        make_selector_with_seed(endpoints.clone(), scripts.clone(), 1, shared_process_budget())
+    };
     let (selector, client, clock) = build();
     // Warm exactly two endpoints through one successful resolve; both share
     // one success timestamp, so they form one equal-recency top group.

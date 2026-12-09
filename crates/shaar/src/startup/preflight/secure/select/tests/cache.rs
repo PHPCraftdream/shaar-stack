@@ -9,12 +9,17 @@ async fn cache_ttl_zero_is_never_reused() {
         vec![endpoint(1, 1), endpoint(2, 2)],
         vec![(1, answer([5, 5, 5, 5], 0)), (2, answer([5, 5, 5, 5], 60))],
     );
+    // Failing scenario: endpoint 1 answers with TTL 0, endpoint 2 with 60.
+    // `engine/work.rs::agree` rejects any agreement with <1000ms remaining,
+    // including a zero-TTL answer, so no quorum is reached and nothing is
+    // cached.
     let outcome = selector.resolve("a.test".into(), None).await;
-    assert!(matches!(outcome, Outcome::Verified(_)));
+    assert!(matches!(outcome, Outcome::NoQuorum));
     assert_eq!(client.call_count(), 2);
-    // Zero TTL on the agreeing pair means no reuse: fresh attempts again.
+    // Zero TTL on the agreeing pair means no reuse: the same pair fails
+    // quorum again, with exactly two fresh attempts per resolve.
     let again = selector.resolve("a.test".into(), None).await;
-    assert!(matches!(again, Outcome::Verified(_)));
+    assert!(matches!(again, Outcome::NoQuorum));
     assert_eq!(client.call_count(), 4);
 }
 

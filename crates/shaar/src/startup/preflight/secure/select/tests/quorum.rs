@@ -3,6 +3,21 @@
 
 use super::*;
 
+/// One DoH endpoint with distinct provider, operator, address, and name.
+fn doh_endpoint(provider: u64, operator: u64) -> EndpointDesc {
+    EndpointDesc {
+        provider: ProviderId(provider),
+        operator: OperatorId(operator),
+        tls_name: format!("p{provider}.example.test"),
+        ip: Ipv4Addr::new(10, 0, 0, provider as u8),
+        port: 443,
+        kind: EndpointKind::Doh {
+            path: "/dns-query".into(),
+        },
+        region: None,
+    }
+}
+
 #[tokio::test]
 async fn two_agreeing_witnesses_yield_common_address_and_ttl() {
     let (selector, client, _clock) = make_selector(
@@ -47,30 +62,42 @@ async fn agreed_ttl_is_capped_at_the_five_minute_bound_in_the_verified_result() 
 
 #[tokio::test]
 async fn disagreeing_pair_verifies_via_a_third_witness() {
+    // Planned order, derived from the source and verified by hand: SEED
+    // 0x000A_11CE_5EED, rotation 0 over the three cold endpoints. With
+    // M = 6364136223846793005, SEED*M mod 2^64 = 0x57E8_358F_1E4F_42C9;
+    // >> 33 gives 737,417,927, and % 3 = 2. The rotation therefore orders
+    // the endpoints 3, 1, 2: the planned pair is providers 3 and 1, which
+    // must DISAGREE, and the third witness is provider 2.
     let (selector, client, _clock) = make_selector(
         vec![endpoint(1, 1), endpoint(2, 2), endpoint(3, 3)],
         vec![
+            (1, answer([8, 8, 8, 8], 120)),
+            (2, answer([1, 1, 1, 1], 120)),
             (
-                1,
+                3,
                 multi_answer(Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(9, 9, 9, 9), 120),
             ),
-            (2, answer([8, 8, 8, 8], 120)),
-            (3, answer([1, 1, 1, 1], 120)),
         ],
     );
-    // The planned pair disagrees, so the third slot runs; the third witness
-    // is independent of both and agrees with the first on one address.
+    // The planned pair (3, 1) disagrees, so the hot-hedged third slot runs;
+    // the third witness is independent of both and agrees with the first on
+    // exactly one address.
     let outcome = selector.resolve("a.test".into(), None).await;
     assert_eq!(outcome, verified([1, 1, 1, 1], 120));
     assert_eq!(client.call_count(), 3);
+    let mut providers = client.call_providers();
+    providers.sort_unstable();
+    assert_eq!(providers, vec![1, 2, 3]);
 }
 
 #[tokio::test]
 async fn same_provider_aliases_are_not_independent() {
-    // Same provider, different operators: the endpoint key collides, so no
-    // independent pair can even be planned.
+    // Same provider across TRANSPORT ALIASES (one DoT, one DoH): the two
+    // descriptors have distinct endpoint keys and distinct operators, yet
+    // independence also requires distinct PROVIDERS, so no independent pair
+    // can ever be planned — regardless of how the endpoint key collapses.
     let (selector, client, _clock) = make_selector(
-        vec![endpoint(1, 1), endpoint(1, 2)],
+        vec![endpoint(1, 1), doh_endpoint(1, 2)],
         vec![(1, answer([5, 5, 5, 5], 60))],
     );
     let outcome = selector.resolve("a.test".into(), None).await;
@@ -133,36 +160,81 @@ async fn one_witness_and_no_compatible_third_yields_no_quorum_without_address() 
 
 #[tokio::test]
 async fn plan_finds_an_independent_pair_past_an_unpairable_leader() {
-    // The health-ordered leader (provider 1, operator 1) shares its provider
-    // with endpoint 2 and its operator with endpoint 3, and both identities
-    // with endpoint 4 — no independent partner for it. Endpoints 2 and 3 are
-    // nevertheless independent by both identities, so the plan must cross the
-    // whole list, not give up after failing to pair the leader: the earliest
-    // independent pair (2, 3) is attempted and must agree on their one
-    // common address.
+    // The leader (provider 1, operator 1) shares its provider with endpoint
+    // B (provider 1, operator 2) and its operator with endpoint C (provider
+    // 2, operator 1), so it has NO independent partner and must never be
+    // attempted. The rotation is deterministic: rotation 0 over the three
+    // cold endpoints yields offset 2 (SEED*M mod 2^64 = 0x57E8_358F_1E4F_42C9,
+    // >> 33 = 737,417,927, % 3 = 2), so with the leader placed last in the
+    // catalog the ranked order is leader, B, C. The scan must cross the
+    // unpairable leader and plan the independent pair (B, C), which agrees
+    // on their one common address.
     let (selector, client, _clock) = make_selector(
-        vec![
-            endpoint(1, 1),
-            endpoint(1, 2),
-            endpoint(2, 1),
-            endpoint(2, 2),
-        ],
+        vec![endpoint(1, 2), endpoint(2, 1), endpoint(1, 1)],
         vec![(1, answer([5, 5, 5, 5], 60)), (2, answer([5, 5, 5, 5], 60))],
     );
     let outcome = selector.resolve("a.test".into(), None).await;
     // Only the common address of the planned independent pair is returned.
     assert_eq!(outcome, verified([5, 5, 5, 5], 60));
-    // Exactly one independent pair ran: providers 1 and 2, never more.
+    // Exactly the (B, C) pair ran, identified by provider AND operator: the
+    // leader (provider 1, operator 1) was never invoked, only B
+    // (provider 1, operator 2) and C (provider 2, operator 1).
     assert_eq!(client.call_count(), 2);
-    let mut providers = client.call_providers();
-    providers.sort_unstable();
-    providers.dedup();
-    assert_eq!(providers, vec![1, 2]);
+    let mut pairs = client.call_pairs();
+    pairs.sort_unstable();
+    assert_eq!(pairs, vec![(1, 2), (2, 1)]);
+}
+
+#[tokio::test]
+async fn constructor_rejects_a_catalog_over_the_maximum_without_traffic() {
+    // One endpoint beyond health::MAX_ENDPOINTS is fail-closed: the selector
+    // is built but marked invalid and pre-closed, so a resolve reports
+    // NoEligibleOperators with zero attempts.
+    let count = MAX_ENDPOINTS + 1;
+    let endpoints: Vec<EndpointDesc> = (1..=count as u64).map(|p| endpoint(p, p)).collect();
+    let scripts: Vec<(u64, Script)> =
+        (1..=count as u64).map(|p| (p, answer([5, 5, 5, 5], 60))).collect();
+    let (selector, client, _clock) = make_selector(endpoints, scripts);
+    assert_eq!(
+        selector.resolve("a.test".into(), None).await,
+        Outcome::NoEligibleOperators
+    );
+    assert_eq!(client.call_count(), 0);
+    assert_eq!(
+        selector.resolve("b.test".into(), None).await,
+        Outcome::NoEligibleOperators
+    );
+    assert_eq!(client.call_count(), 0);
+}
+
+#[tokio::test]
+async fn invalid_names_are_rejected_before_any_registration() {
+    // Canonical validation happens BEFORE registration, cache, health, or
+    // traffic: every malformed name yields InvalidName with zero attempts,
+    // and the selector still works normally afterwards.
+    let (selector, client, _clock) = make_selector(
+        vec![endpoint(1, 1), endpoint(2, 2)],
+        vec![(1, answer([5, 5, 5, 5], 60)), (2, answer([5, 5, 5, 5], 60))],
+    );
+    for name in ["", ".", "a..b", "a.b..", "bad/name", "é.test"] {
+        assert_eq!(
+            selector.resolve(name.to_owned(), None).await,
+            Outcome::InvalidName,
+            "name {name:?} must be rejected"
+        );
+    }
+    assert_eq!(client.call_count(), 0);
+    // No health charge either: the valid resolve still plans the full pair.
+    assert_eq!(
+        selector.resolve("a.test".into(), None).await,
+        verified([5, 5, 5, 5], 60)
+    );
+    assert_eq!(client.call_count(), 2);
 }
 
 #[tokio::test]
 async fn identity_failure_is_permanently_ineligible() {
-    let (selector, client, _clock) = make_selector(
+    let (selector, client, clock) = make_selector(
         vec![endpoint(1, 1), endpoint(2, 2)],
         vec![
             (1, Script::Fail(WireError::Identity)),
@@ -174,7 +246,12 @@ async fn identity_failure_is_permanently_ineligible() {
         Outcome::NoQuorum
     );
     assert_eq!(client.call_count(), 2);
-    // The violating endpoint never becomes eligible again in this process.
+    // The violating endpoint never becomes eligible again in this process:
+    // even far past any backoff cooldown horizon the identity BAN (not a
+    // cooldown) persists, so the retry attempts nothing and the surviving
+    // endpoint still cannot pair alone. The ban-survives-clear property
+    // itself is covered by the health unit tests.
+    clock.advance(960_000);
     assert_eq!(
         selector.resolve("b.test".into(), None).await,
         Outcome::NoQuorum

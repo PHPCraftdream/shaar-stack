@@ -38,8 +38,11 @@ impl AnswerCache {
             return None;
         }
         let remaining = entry.expires_ms - now_ms;
+        if remaining < 1_000 {
+            return None;
+        }
         let secs = u32::try_from(remaining / 1000).unwrap_or(u32::MAX);
-        Some((entry.address, secs.max(1)))
+        Some((entry.address, secs))
     }
 
     /// Insert an agreed positive answer; a zero TTL is never cached.
@@ -47,7 +50,10 @@ impl AnswerCache {
         if ttl_secs == 0 {
             return;
         }
-        let expires_ms = now_ms + u64::from(ttl_secs.min(MAX_TTL_SECS)) * 1000;
+        let Some(expires_ms) = now_ms.checked_add(u64::from(ttl_secs.min(MAX_TTL_SECS)) * 1000)
+        else {
+            return;
+        };
         if self.entries.len() >= MAX_ENTRIES && !self.entries.contains_key(name) {
             self.evict_one();
         }
@@ -90,7 +96,24 @@ mod tests {
     fn zero_ttl_is_never_cached() {
         let mut cache = AnswerCache::new();
         cache.insert(NAME, Ipv4Addr::new(1, 2, 3, 4), 0, 1_000);
+        assert!(cache.entries.is_empty());
         assert!(cache.get(NAME, 1_000).is_none());
+    }
+
+    #[test]
+    fn subsecond_remaining_ttl_is_not_a_cache_hit() {
+        let mut cache = AnswerCache::new();
+        cache.insert(NAME, Ipv4Addr::new(1, 2, 3, 4), 1, 10_000);
+        assert!(cache.get(NAME, 10_001).is_none());
+        assert!(cache.get(NAME, 10_999).is_none());
+    }
+
+    #[test]
+    fn expiration_overflow_fails_closed_without_inserting() {
+        let mut cache = AnswerCache::new();
+        cache.insert(NAME, Ipv4Addr::new(1, 2, 3, 4), 1, u64::MAX - 500);
+        assert!(cache.entries.is_empty());
+        assert!(cache.get(NAME, u64::MAX - 500).is_none());
     }
 
     #[test]
@@ -101,7 +124,7 @@ mod tests {
             cache.get(NAME, 1_000),
             Some((Ipv4Addr::new(1, 2, 3, 4), 300))
         );
-        assert!(cache.get(NAME, 300_999).is_some());
+        assert!(cache.get(NAME, 300_000).is_some());
         assert!(cache.get(NAME, 301_000).is_none());
     }
 

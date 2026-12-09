@@ -1,22 +1,28 @@
-//! Planner helpers of the resolve engine: the witness record, the rotation
-//! shortlist snapshot, and the fixed two-group plan. Pure helpers over the
-//! shared state snapshot; no attempt runs here.
+//! Planner helpers of the resolve engine: witnesses, rotation shortlist, and
+//! pair selection.
+//!
+//! Endpoint ranking happens under the shared selector mutex but returns an
+//! OWNED snapshot, so the O(n²)-bounded pair planning always runs with the
+//! lock released. The candidate list is capped by `health::MAX_ENDPOINTS`
+//! (256), so the bounded pairwise scan cannot blow up.
 
 use std::net::Ipv4Addr;
 
 use super::super::descriptor::{EndpointDesc, OperatorId, ProviderId};
 use super::super::health::Availability;
 use super::super::outcome::Outcome;
-use super::{Selector, Shared};
+use super::Shared;
 
-/// One answered attempt kept for the independence and intersection checks.
+/// One useful answered attempt kept for independence and intersection checks.
 #[derive(Clone)]
 pub(super) struct Witness {
     pub(super) operator: OperatorId,
     pub(super) provider: ProviderId,
-    pub(super) key: super::super::descriptor::EndpointKey,
     pub(super) addresses: Vec<Ipv4Addr>,
-    pub(super) ttl_secs: u32,
+    /// Absolute expiry computed at answer receipt from the answer's own TTL,
+    /// with saturating seconds-to-milliseconds arithmetic; never re-derived
+    /// later (agreement does not restart the TTL clock).
+    pub(super) expires_at_ms: u64,
 }
 
 /// Two witnesses are independent only when both operator and provider differ.
@@ -29,7 +35,6 @@ pub(super) fn common(left: &[Ipv4Addr], right: &[Ipv4Addr]) -> Option<Ipv4Addr> 
     left.iter().find(|address| right.contains(address)).copied()
 }
 
-/// Deterministic rotation offset from the injectable seed and resolve count.
 fn rotate_offset(seed: u64, rotation: u64, len: usize) -> usize {
     if len == 0 {
         return 0;
@@ -42,21 +47,35 @@ fn rotate_offset(seed: u64, rotation: u64, len: usize) -> usize {
 pub(super) enum Step {
     Witnessed(Witness),
     Failed,
+    /// The per-attempt window elapsed mid-flight: an endpoint-level timeout
+    /// recorded as a health failure/cooldown, reported as `Deadline` only
+    /// when nothing else was learned.
+    AttemptTimeout,
+    /// Admission (permit acquisition or admission revalidation) ran out of
+    /// its attempt window: NOT an upstream failure, no health record.
+    AdmissionTimeout,
+    /// Batch deadline or shutdown: carry the terminal outcome directly.
     Halted(Outcome),
 }
 
-/// One candidate endpoint and whether its attempt must open a probe slot.
-pub(super) type Candidate<'a> = (&'a EndpointDesc, bool);
+/// One owned snapshot entry: the endpoint index and whether its attempt must
+/// open a half-open probe slot. Ownership lets the caller drop the shared
+/// mutex before any pair planning.
+pub(super) struct OwnedCandidate {
+    pub(super) index: usize,
+    pub(super) probe: bool,
+}
 
-/// Order eligible endpoints: recent local success first, then the rotating
-/// shortlist from the injectable seed; expired cooldowns become probe slots.
-pub(super) fn snapshot_candidates<'a>(
+/// Rank eligible endpoints by recent success and deterministic rotation.
+/// Caller holds the shared selector mutex; the returned snapshot is owned so
+/// planning can continue after the lock is released.
+pub(super) fn snapshot_candidates(
     shared: &mut Shared,
-    selector: &'a Selector,
+    endpoints: &[EndpointDesc],
     now: u64,
-) -> Vec<Candidate<'a>> {
+) -> Vec<OwnedCandidate> {
     let mut picked: Vec<(usize, bool)> = Vec::new();
-    for (index, endpoint) in selector.endpoints.iter().enumerate() {
+    for (index, endpoint) in endpoints.iter().enumerate() {
         let key = endpoint.endpoint_key();
         match shared.health.availability(key, endpoint.operator, now) {
             Availability::Usable => picked.push((index, false)),
@@ -64,21 +83,16 @@ pub(super) fn snapshot_candidates<'a>(
             _ => {}
         }
     }
-    let last_success = |index: usize| {
-        shared
-            .health
-            .last_success_ms(selector.endpoints[index].endpoint_key())
-    };
-    // Recency successes sort ahead of cold `None` endpoints; the whole
-    // leading equal-rank group then rotates — including an all-`None` cold
-    // shortlist, which must not stay input-order biased.
+    let last_success =
+        |index: usize| shared.health.last_success_ms(endpoints[index].endpoint_key());
     let mut ranked: Vec<(usize, bool, Option<u64>)> = picked
         .into_iter()
         .map(|(index, probe)| (index, probe, last_success(index)))
         .collect();
     ranked.sort_by_key(|&(_, _, success)| std::cmp::Reverse(success));
     let rotation = shared.rotation;
-    shared.rotation = rotation.wrapping_add(1);
+    // Saturating rotation counter: monotonic even after absurd elapsed time.
+    shared.rotation = rotation.saturating_add(1);
     if let Some(lead) = ranked.first().map(|&(_, _, success)| success) {
         let group_len = ranked
             .iter()
@@ -91,37 +105,31 @@ pub(super) fn snapshot_candidates<'a>(
     }
     ranked
         .into_iter()
-        .map(|(index, probe, _)| (&selector.endpoints[index], probe))
+        .map(|(index, probe, _)| OwnedCandidate { index, probe })
         .collect()
 }
 
-/// The fixed two-group plan: two endpoints of independent operators.
+/// The initial independent endpoint pair or a bounded no-work outcome.
 pub(super) enum Plan<'a> {
     Pair(&'a EndpointDesc, &'a EndpointDesc),
     Nothing(Outcome),
 }
 
-pub(super) fn build_plan<'a>(ordered: &[Candidate<'a>]) -> Plan<'a> {
-    if ordered.is_empty() {
+/// Pick the first independent pair from the ranked owned snapshot. The scan
+/// is quadratic in the ranked length, which the constructor caps at
+/// `health::MAX_ENDPOINTS` (256), so the work stays bounded; it runs outside
+/// every lock.
+pub(super) fn build_plan<'a>(endpoints: &'a [EndpointDesc], ranked: &[OwnedCandidate]) -> Plan<'a> {
+    if ranked.is_empty() {
         return Plan::Nothing(Outcome::NoEligibleOperators);
     }
-    // Two witnesses are independent only when both operator and provider
-    // differ, so the planned pair must differ in both identities — the
-    // endpoint key alone can collide across transports of one provider. The
-    // first endpoint is not always viable (it can share a provider or an
-    // operator with every other endpoint), so every ordered pair is examined
-    // in lexicographic `(i, j)` order: the earliest independent pair wins,
-    // which keeps the shortlist priority where feasible and returns quorum
-    // loss only when no independent pair exists anywhere in the list.
-    for i in 0..ordered.len() {
-        for j in (i + 1)..ordered.len() {
-            let (first, second) = (ordered[i].0, ordered[j].0);
+    for i in 0..ranked.len() {
+        for j in (i + 1)..ranked.len() {
+            let (first, second) = (&endpoints[ranked[i].index], &endpoints[ranked[j].index]);
             if first.operator != second.operator && first.provider != second.provider {
                 return Plan::Pair(first, second);
             }
         }
     }
-    // No two endpoints are independent by both identities, so quorum is
-    // already lost.
     Plan::Nothing(Outcome::NoQuorum)
 }

@@ -1,0 +1,409 @@
+//! The shared resolve work: batch drive loop, bounded attempts, and witness
+//! agreement. Split out of the selector module so each code file stays well
+//! under its line bound; every item here is reachable only through the
+//! parent engine module.
+//!
+//! Deadlines are strictly separated: the shared drive fixes its batch
+//! deadline once at leader start (never clipped to any caller's deadline),
+//! while each caller wraps the shared flight poll with its own deadline.
+//! Attempts run inside a fixed window that starts before admission and
+//! covers both semaphore waits, connect, TLS, and body.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::Poll;
+
+use futures::Stream;
+use futures::stream::{FuturesUnordered, StreamExt};
+use tokio::sync::watch;
+
+use super::super::cache::MAX_TTL_SECS;
+use super::super::descriptor::CanonicalName;
+use super::super::outcome::{Outcome, VerifiedAddress};
+use super::plan::{Plan, Step, Witness, build_plan, common, independent, snapshot_candidates};
+use super::attempt::run_attempt;
+use super::{Selector, BATCH_MS, MAX_NAME_ATTEMPTS, MAX_TOTAL_NAME_ATTEMPTS};
+
+/// Wrap the shared flight poll with one caller's independent deadline. An
+/// already-expired caller returns `Deadline` (or `Closed` when the sticky
+/// close flag is set) WITHOUT canceling the shared work: the drive future
+/// keeps running for remaining subscribers until its own fixed batch expiry.
+pub(super) async fn wait_for_flight(
+    selector: &Selector,
+    mut subscriber: super::flight::FlightSubscriber,
+    deadline_ms: Option<u64>,
+) -> Outcome {
+    if let Some(deadline) = deadline_ms {
+        if selector.clock.now_ms() >= deadline {
+            return timeout_outcome(selector);
+        }
+        tokio::select! {
+            biased;
+            _ = selector.clock.sleep_until_ms(deadline) => timeout_outcome(selector),
+            outcome = std::future::poll_fn(|cx| std::pin::Pin::new(&mut subscriber).poll(cx)) => {
+                if selector.clock.now_ms() >= deadline {
+                    timeout_outcome(selector)
+                } else {
+                    outcome
+                }
+            }
+        }
+    } else {
+        std::future::poll_fn(|cx| std::pin::Pin::new(&mut subscriber).poll(cx)).await
+    }
+}
+
+/// Sticky close outranks a plain caller deadline.
+pub(super) fn timeout_outcome(selector: &Selector) -> Outcome {
+    if selector
+        .shared
+        .lock()
+        .map(|shared| shared.closed)
+        .unwrap_or(true)
+    {
+        Outcome::Closed
+    } else {
+        Outcome::Deadline
+    }
+}
+
+/// The one shared drive future of a flight: fixed batch window, initial
+/// concurrent pair, hot-hedged third attempt, and witness agreement.
+pub(super) async fn drive(
+    selector: Selector,
+    name: CanonicalName,
+    permits: Arc<super::NamePermit>,
+    closed: watch::Receiver<bool>,
+    generation: u64,
+) -> Outcome {
+    let selector = &selector;
+    if !selector.endpoints_valid {
+        return Outcome::NoEligibleOperators;
+    }
+    // The batch deadline is FIXED at leader drive start: saturating add on
+    // the injected clock, never clipped to any subscriber's caller deadline.
+    let now = selector.clock.now_ms();
+    let batch_deadline = now.saturating_add(BATCH_MS);
+    if let Some(outcome) = stop_reason(selector, batch_deadline, generation) {
+        return outcome;
+    }
+    // Snapshot candidates under the shared lock, then RELEASE the lock
+    // before pair planning (planning touches no shared state).
+    let plan = {
+        let ranked = {
+            let mut shared = selector.shared.lock().expect("selector mutex poisoned");
+            if shared.closed || !shared.health.epoch_matches(generation) {
+                return Outcome::Closed;
+            }
+            let now = selector.clock.now_ms();
+            if now >= batch_deadline {
+                return Outcome::Deadline;
+            }
+            if let Some((address, ttl_secs)) = shared.cache.get(name.as_str(), now) {
+                return Outcome::Verified(VerifiedAddress { address, ttl_secs });
+            }
+            snapshot_candidates(&mut shared, &selector.endpoints, now)
+        };
+        build_plan(&selector.endpoints, &ranked)
+    };
+    let (first, second) = match plan {
+        Plan::Pair(first, second) => (first, second),
+        Plan::Nothing(outcome) => return outcome,
+    };
+    let mut used_keys = vec![first.endpoint_key(), second.endpoint_key()];
+    let mut witnesses: Vec<Witness> = Vec::new();
+    let mut saw_attempt_timeout = false;
+    let mut saw_admission_timeout = false;
+    let mut third_started = false;
+    // Hard cap of total attempts per name, including the hot hedge.
+    let mut attempts_started = 2usize;
+    let mut active: FuturesUnordered<Pin<Box<dyn Future<Output = Step> + Send + '_>>> =
+        FuturesUnordered::new();
+    active.push(Box::pin(run_attempt(
+        selector,
+        name.as_str(),
+        first,
+        batch_deadline,
+        &permits,
+        closed.clone(),
+        generation,
+    )));
+    active.push(Box::pin(run_attempt(
+        selector,
+        name.as_str(),
+        second,
+        batch_deadline,
+        &permits,
+        closed.clone(),
+        generation,
+    )));
+
+    loop {
+        if let Some(outcome) = stop_reason(selector, batch_deadline, generation) {
+            return outcome;
+        }
+        // Drain every already-ready step before deciding on a third attempt,
+        // so the hedge sees the freshest witness set.
+        loop {
+            let Some(step) = poll_ready(&mut active).await else {
+                break;
+            };
+            if let Some(outcome) = handle_step(
+                selector,
+                name.as_str(),
+                step,
+                &mut witnesses,
+                batch_deadline,
+                generation,
+                &mut saw_attempt_timeout,
+                &mut saw_admission_timeout,
+            ) {
+                return outcome;
+            }
+        }
+        // Hot hedge: as soon as a usable (nonempty, unexpired) witness exists
+        // and a name slot is free, start a third independent endpoint without
+        // waiting for the whole first pair. Empty answers are not witnesses.
+        if !third_started
+            && !witnesses.is_empty()
+            && active.len() < MAX_NAME_ATTEMPTS
+            && attempts_started < MAX_TOTAL_NAME_ATTEMPTS
+        {
+            let fresh = selector.clock.now_ms();
+            let third = {
+                let ranked = {
+                    let mut shared = selector.shared.lock().expect("selector mutex poisoned");
+                    if shared.closed || !shared.health.epoch_matches(generation) {
+                        return Outcome::Closed;
+                    }
+                    // Batch expiry suppresses the hedge before any new
+                    // attempt is admitted: the third future may not be
+                    // polled for a while, so the drive must not launch a
+                    // last ask into an expired batch. This check sits after
+                    // closed/generation in the same critical section.
+                    if fresh >= batch_deadline {
+                        return Outcome::Deadline;
+                    }
+                    snapshot_candidates(&mut shared, &selector.endpoints, fresh)
+                };
+                // Selection runs outside the shared lock on the owned
+                // snapshot; per-witness independence only.
+                ranked
+                    .into_iter()
+                    .find(|candidate| {
+                        let endpoint = &selector.endpoints[candidate.index];
+                        !used_keys.contains(&endpoint.endpoint_key())
+                            && witnesses.iter().any(|witness| {
+                                witness.expires_at_ms > fresh
+                                    && !witness.addresses.is_empty()
+                                    && witness.operator != endpoint.operator
+                                    && witness.provider != endpoint.provider
+                            })
+                    })
+                    .map(|candidate| &selector.endpoints[candidate.index])
+            };
+            if let Some(endpoint) = third {
+                third_started = true;
+                attempts_started += 1;
+                used_keys.push(endpoint.endpoint_key());
+                active.push(Box::pin(run_attempt(
+                    selector,
+                    name.as_str(),
+                    endpoint,
+                    batch_deadline,
+                    &permits,
+                    closed.clone(),
+                    generation,
+                )));
+            }
+        }
+        // Wait for the next step; deadline/close races are re-checked at the
+        // top of the loop and inside each attempt.
+        let Some(step) = active.next().await else {
+            break;
+        };
+        if let Some(outcome) = stop_reason(selector, batch_deadline, generation) {
+            return outcome;
+        }
+        if let Some(outcome) = handle_step(
+            selector,
+            name.as_str(),
+            step,
+            &mut witnesses,
+            batch_deadline,
+            generation,
+            &mut saw_attempt_timeout,
+            &mut saw_admission_timeout,
+        ) {
+            return outcome;
+        }
+    }
+    if let Some(outcome) = stop_reason(selector, batch_deadline, generation) {
+        return outcome;
+    }
+    // Attempt-window expirations (endpoint or admission) report Deadline:
+    // endpoint timeouts DID record failure/cooldown, admission timeouts did
+    // not, and neither is fabricated into NoQuorum or NoEligibleOperators.
+    if saw_attempt_timeout || saw_admission_timeout {
+        Outcome::Deadline
+    } else {
+        Outcome::NoQuorum
+    }
+}
+
+/// Apply one finished attempt step; `Some` carries a terminal drive outcome.
+fn handle_step(
+    selector: &Selector,
+    name: &str,
+    step: Step,
+    witnesses: &mut Vec<Witness>,
+    batch_deadline: u64,
+    generation: u64,
+    saw_attempt_timeout: &mut bool,
+    saw_admission_timeout: &mut bool,
+) -> Option<Outcome> {
+    match step {
+        Step::Witnessed(witness) => {
+            agree(
+                selector,
+                name,
+                witness,
+                witnesses,
+                batch_deadline,
+                selector.clock.now_ms(),
+                generation,
+            )
+            .map(Outcome::Verified)
+        }
+        Step::Failed => None,
+        Step::AttemptTimeout => {
+            *saw_attempt_timeout = true;
+            None
+        }
+        Step::AdmissionTimeout => {
+            *saw_admission_timeout = true;
+            None
+        }
+        Step::Halted(outcome) => Some(outcome),
+    }
+}
+
+/// Non-blocking drain: the next ALREADY-ready step, if any.
+async fn poll_ready(
+    active: &mut FuturesUnordered<Pin<Box<dyn Future<Output = Step> + Send + '_>>>,
+) -> Option<Step> {
+    std::future::poll_fn(|cx| match Pin::new(&mut *active).poll_next(cx) {
+        Poll::Ready(step) => Poll::Ready(step),
+        Poll::Pending => Poll::Ready(None),
+    })
+    .await
+}
+
+/// Shutdown and batch expiry have precedence over any attempt result.
+fn stop_reason(selector: &Selector, batch_deadline: u64, generation: u64) -> Option<Outcome> {
+    if !selector.endpoints_valid {
+        return Some(Outcome::NoEligibleOperators);
+    }
+    let shared = match selector.shared.lock() {
+        Ok(shared) => shared,
+        Err(_) => return Some(Outcome::Closed),
+    };
+    if shared.closed || !shared.health.epoch_matches(generation) {
+        Some(Outcome::Closed)
+    } else if selector.clock.now_ms() >= batch_deadline {
+        Some(Outcome::Deadline)
+    } else {
+        None
+    }
+}
+
+/// Try to agree the new witness with a prior independent one.
+///
+/// The absolute TTL set at answer receipt is validated at acceptance against
+/// the batch deadline and the injected clock; it is never restarted.
+/// Expiration is STRICT: a witness (or pair) whose expiry equals the
+/// acceptance time is already expired. Fewer than one whole remaining
+/// second — including a zero-TTL agreement — means the answer cannot be
+/// reused or cached: it is neither returned nor stored (no-reuse policy for
+/// expired and zero-TTL answers alike).
+fn agree(
+    selector: &Selector,
+    name: &str,
+    witness: Witness,
+    witnesses: &mut Vec<Witness>,
+    batch_deadline: u64,
+    now_ms: u64,
+    generation: u64,
+) -> Option<VerifiedAddress> {
+    // Strict expiration: expiry equal to the clock is already expired.
+    if now_ms >= batch_deadline
+        || witness.expires_at_ms <= now_ms
+        || witness.addresses.is_empty()
+    {
+        return None;
+    }
+    for prior in witnesses.iter() {
+        if prior.expires_at_ms <= now_ms || !independent(prior, &witness) {
+            continue;
+        }
+        if let Some(address) = common(&prior.addresses, &witness.addresses) {
+            let expires_at_ms = prior.expires_at_ms.min(witness.expires_at_ms);
+            // Gate agreement atomically with close under the shared lock and
+            // with the network generation under the SAME health critical
+            // section as the cache insert: a peer selector's reset (its own
+            // selector mutex, then this health mutex) can no longer slip a
+            // `clear` between the epoch check and `cache.insert`, so stale
+            // work can never publish into fresh-epoch local cache state.
+            let mut shared = selector.shared.lock().ok()?;
+            let accepted_at = selector.clock.now_ms();
+            if shared.closed || accepted_at >= batch_deadline {
+                return None;
+            }
+            let agreed = shared.health.if_epoch(generation, |_health| {
+                // Strict expiry re-check on the ACTUAL acceptance clock,
+                // before any zero-TTL consideration: an answer whose expiry
+                // equals the acceptance time is expired and must not be
+                // accepted at all.
+                if expires_at_ms <= accepted_at {
+                    return None;
+                }
+                // Stale (fewer than one whole remaining second, which
+                // includes every zero-TTL agreement): skip this pair
+                // entirely; do not cache, return, or retain as a witness
+                // for reuse.
+                let remaining_ms = expires_at_ms.saturating_sub(accepted_at);
+                if remaining_ms < 1_000 {
+                    return None;
+                }
+                let ttl_secs = u32::try_from(remaining_ms / 1_000)
+                    .unwrap_or(u32::MAX)
+                    .min(MAX_TTL_SECS);
+                if ttl_secs == 0 {
+                    return None;
+                }
+                shared.cache.insert(name, address, ttl_secs, accepted_at);
+                Some(VerifiedAddress { address, ttl_secs })
+            });
+            match agreed {
+                // Epoch stale (a peer reset landed): the whole pre-reset
+                // drive is dead — return without retaining the witness.
+                None => return None,
+                Some(Some(verified)) => return Some(verified),
+                // Expired, sub-second, or zero-TTL pair: try the next prior.
+                Some(None) => continue,
+            }
+        }
+    }
+    // Retain the new witness only when it can still matter for a FUTURE
+    // agreement: nonempty addresses (guaranteed above) and at least one
+    // whole remaining second of TTL. An expired or sub-second witness is
+    // never retained: it would survive later loop iterations as a stale
+    // participant, violating the no-reuse rule for stale answers. A
+    // witness with exactly one second remaining is kept: it can still
+    // agree immediately with another answer arriving on the same tick.
+    if witness.expires_at_ms.saturating_sub(now_ms) >= 1_000 {
+        witnesses.push(witness);
+    }
+    None
+}

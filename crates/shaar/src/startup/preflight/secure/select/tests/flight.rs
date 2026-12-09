@@ -28,6 +28,8 @@ async fn single_flight_drop_one_waiter_preserves_work() {
     });
     settle().await;
     waiter_a.abort();
+    // Tokio abort requires awaiting the handle to observe cancellation.
+    assert!(waiter_a.await.is_err());
     client.release_all();
     let leader_outcome = leader.await.expect("leader join");
     let waiter_outcome = waiter_b.await.expect("waiter join");
@@ -58,6 +60,7 @@ async fn leader_drop_with_live_waiter_still_yields_one_work_result() {
     // waiter keeps polling the SAME pair (no rerun), completing with one
     // work result at the cost of exactly the original two attempts.
     leader.abort();
+    assert!(leader.await.is_err());
     client.release_all();
     let outcome = waiter.await.expect("waiter join");
     assert!(matches!(outcome, Outcome::Verified(_)));
@@ -85,12 +88,17 @@ async fn oracle_leader_drop_invokes_each_witness_exactly_once() {
     });
     settle().await;
     leader.abort();
+    assert!(leader.await.is_err());
     client.release_all();
     let outcome = waiter.await.expect("waiter join");
     assert_eq!(outcome, verified([5, 5, 5, 5], 60));
-    // Exactly one call per witness, in the planned order: the pair was
-    // neither duplicated nor rerun across the leader drop.
-    assert_eq!(client.call_providers(), vec![1, 2]);
+    // Exactly one call per witness: the pair was neither duplicated nor rerun
+    // across the leader drop. The flight starts the planned pair
+    // concurrently, so the two providers appear in either order — assert the
+    // SET, not an order.
+    let mut providers = client.call_providers();
+    providers.sort_unstable();
+    assert_eq!(providers, vec![1, 2]);
     assert_eq!(client.call_count(), 2);
 }
 
@@ -101,7 +109,8 @@ async fn dropped_unpolled_resolve_leaves_no_stale_flight() {
         vec![(1, answer([5, 5, 5, 5], 60)), (2, answer([5, 5, 5, 5], 60))],
     );
     // A resolve future dropped before its first poll must have registered
-    // nothing; otherwise the next resolve would wait on a dead hub forever.
+    // nothing; otherwise the next resolve would wait on a retired flight
+    // that can never publish.
     let never_polled = selector.resolve("a.test".into(), None);
     drop(never_polled);
     let outcome = selector.resolve("a.test".into(), None).await;
@@ -128,7 +137,10 @@ async fn dropping_every_waiter_cancels_with_no_late_result() {
     settle().await;
     waiter.abort();
     leader.abort();
-    settle().await;
+    // Join the aborted handles: cancellation is only observable after the
+    // await, and no late result may arrive afterwards.
+    assert!(waiter.await.is_err());
+    assert!(leader.await.is_err());
     client.release_all();
     // The last caller drop cancelled the shared flight: no late result
     // arrived (nothing was spawned); a fresh resolve re-runs the pair.
@@ -138,38 +150,59 @@ async fn dropping_every_waiter_cancels_with_no_late_result() {
     assert_eq!(client.call_count(), 4);
 }
 
+/// Close lands in the controlled window after one attempt has fully
+/// completed (the fake client counted its consumed response and the drive
+/// holds the witness) but while the other pair member and the hot-hedged
+/// third are still parked: agreement is impossible, publication has not
+/// happened, and shutdown must win with no late `Verified`.
 #[tokio::test]
-async fn close_landing_at_the_completion_boundary_beats_a_late_verified() {
+async fn close_landing_after_a_completed_attempt_beats_a_late_verified() {
     let (selector, client, _clock) = make_selector(
-        vec![endpoint(1, 1), endpoint(2, 2)],
-        vec![(1, answer([5, 5, 5, 5], 60)), (2, answer([5, 5, 5, 5], 60))],
+        vec![endpoint(1, 1), endpoint(2, 2), endpoint(3, 3)],
+        vec![
+            (1, answer([5, 5, 5, 5], 60)),
+            (2, answer([5, 5, 5, 5], 60)),
+            (3, answer([5, 5, 5, 5], 60)),
+        ],
     );
-    client.arm();
+    // Park all three providers: the leader sees only provider 1's answer
+    // once it is released, so agreement cannot complete and the hedge starts
+    // the third attempt.
+    client.park_provider(1);
+    client.park_provider(2);
+    client.park_provider(3);
     let leader = tokio::spawn({
         let selector = selector.clone();
         async move { selector.resolve("a.test".into(), None).await }
     });
     until_calls(&client, 2).await;
+    // Deterministic barrier: release only provider 1, wait until its fake
+    // response is fully consumed, and let the drive start the hedged third
+    // attempt on provider 3.
+    client.release_provider(1);
+    until_completed(&client, 1).await;
+    until_calls(&client, 3).await;
     let waiter = tokio::spawn({
         let selector = selector.clone();
         async move { selector.resolve("a.test".into(), None).await }
     });
     settle().await;
-    // Release the parked pair and close in the same scheduling step: both
-    // attempt futures have been handed their answers, but the leader has not
-    // yet observed the agreement or published it. Shutdown must win: no late
-    // `Verified` is computed or broadcast to the waiter, and no further
-    // attempt is ever invoked.
-    client.release_all();
+    // Attempts 2 and 3 are parked mid-flight and exactly one response was
+    // consumed: publication has not happened.
+    assert_eq!(client.completed_count(), 1);
+    assert_eq!(client.call_count(), 3);
     selector.close();
     assert_eq!(leader.await.expect("leader join"), Outcome::Closed);
     assert_eq!(waiter.await.expect("waiter join"), Outcome::Closed);
-    assert_eq!(client.call_count(), 2);
+    // Close beat the agreement: the consumed witness never published, and no
+    // further attempt was ever invoked.
+    assert_eq!(client.completed_count(), 1);
+    assert_eq!(client.call_count(), 3);
     assert_eq!(
         selector.resolve("a.test".into(), None).await,
         Outcome::Closed
     );
-    assert_eq!(client.call_count(), 2);
+    assert_eq!(client.call_count(), 3);
 }
 
 #[tokio::test]
@@ -194,7 +227,8 @@ async fn close_with_dropped_leader_reports_closed_without_a_rerun() {
     // `Closed` — never a verified result — with no rerun and no further
     // attempt after the close.
     leader.abort();
-    settle().await;
+    // The leader is parked, so cancellation is observable on the join.
+    assert!(leader.await.is_err());
     selector.close();
     assert_eq!(waiter.await.expect("waiter join"), Outcome::Closed);
     // Only the original parked pair was ever invoked; nothing after close.

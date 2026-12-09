@@ -1,69 +1,93 @@
-//! Shared selector state, the injectable clock and attempt client, and the
-//! bounded resolve engine.
+//! Shared resolve engine with injected clock/client and bounded single-flight attempts.
+//! The first pair runs concurrently; a third independent endpoint may start after a useful
+//! witness arrives. No work is spawned, and the shared mutex is never held across an await.
 //!
-//! One resolve is one single-flight leader plus any waiting clones of the
-//! shared state; nothing is ever spawned, so dropping the last future of a
-//! flight is the cancellation and no result can arrive after it. Every
-//! caller of one name polls the same shared drive future held by the flight
-//! (`engine::flight`), so a dropped caller — even the first poller — leaves
-//! the identical pair/attempt futures running for the survivors, which get
-//! one result without re-running attempts. The first two attempts of one
-//! resolve start concurrently and share the fixed
-//! absolute batch deadline; the third runs only after both slots are free and
-//! only when one more independent witness could still agree. Every attempt is
-//! bounded by a fixed window that starts before admission and covers the
-//! permit waits, clipped to the batch deadline; the timeout is driven by the
-//! injectable clock, so tests never sleep on wall time. `close` wakes every
-//! blocked attempt and waiter; a cancelled attempt is never recorded as a
-//! failure. The shared mutex is never held across an await.
+//! This module owns the selector surface: construction, registration, close, and the
+//! per-name attempt budgets. The batch drive loop and attempts live in [`work`],
+//! the flight state machine in [`flight`], and the planner in [`plan`].
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::task::Poll;
 use std::time::Duration;
 
-use tokio::sync::Semaphore;
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use tokio::time::Instant;
 
 use self::flight::Flight;
-use self::plan::{Plan, Step, Witness, build_plan, common, independent, snapshot_candidates};
 use super::super::transport::{Limits, WireError, ask_a};
 use super::super::wire::AnswerSet;
-use super::cache::{AnswerCache, MAX_TTL_SECS};
-use super::descriptor::EndpointDesc;
-use super::health::{Availability, Health};
-use super::outcome::{Outcome, VerifiedAddress};
+use super::cache::AnswerCache;
+use super::descriptor::{CanonicalName, EndpointDesc, EndpointKey, NameError};
+use super::health::{Health, MAX_ENDPOINTS, ProbeToken};
+use super::outcome::Outcome;
 
+mod attempt;
 mod flight;
 mod plan;
+mod work;
 
-/// One encrypted attempt's absolute window, covering admission too.
 const ATTEMPT_MS: u64 = 1500;
-/// The absolute batch window, clipped to the caller's deadline if earlier.
 const BATCH_MS: u64 = 3500;
-/// Maximum simultaneously active attempts for one name.
+/// Per-name concurrent attempt permits (the per-name semaphore capacity).
 const MAX_NAME_ATTEMPTS: usize = 2;
-/// Maximum simultaneously active attempts in the process.
-const MAX_PROCESS_ATTEMPTS: usize = 4;
+/// Hard cap of total attempts per name, including the hot-hedged third.
+const MAX_TOTAL_NAME_ATTEMPTS: usize = 3;
+pub(super) const MAX_PROCESS_ATTEMPTS: usize = 4;
+/// Hard cap of queued+in-flight flights for the whole process: one permit is
+/// acquired synchronously (never awaited) per new flight and owned by the
+/// `Flight` itself, so a cancelled flight releases its permit at drop.
+pub(super) const MAX_PROCESS_FLIGHTS: usize = 32;
 
-/// Injectable monotonic ms clock; tests replace it so no test sleeps on wall time.
+/// The whole-process budget: one semaphore for concurrent attempt admission,
+/// one for concurrently live flights, and the process-wide endpoint health
+/// (operator cooldowns and permanent bans), shared by every independently
+/// constructed selector through a single `OnceLock`.
+#[derive(Clone)]
+pub(super) struct ProcessBudget {
+    attempts: Arc<Semaphore>,
+    flights: Arc<Semaphore>,
+    health: Health,
+}
+
+impl ProcessBudget {
+    pub(super) fn new() -> Self {
+        Self {
+            attempts: Arc::new(Semaphore::new(MAX_PROCESS_ATTEMPTS)),
+            flights: Arc::new(Semaphore::new(MAX_PROCESS_FLIGHTS)),
+            // Process-wide health jitter seed; per-selector rotation seeds
+            // remain untouched on `Shared`.
+            health: Health::new(0),
+        }
+    }
+}
+
+static PROCESS_BUDGET: OnceLock<ProcessBudget> = OnceLock::new();
+
+fn process_budget() -> ProcessBudget {
+    PROCESS_BUDGET.get_or_init(ProcessBudget::new).clone()
+}
+
 pub(super) trait Clock: Send + Sync + 'static {
     fn now_ms(&self) -> u64;
-    /// Resolve when selector time reaches `deadline_ms` (absolute wait).
     fn sleep_until_ms(&self, deadline_ms: u64) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
 }
 
-/// Real monotonic clock anchored at selector construction.
 pub(super) struct SystemClock {
     origin: Instant,
 }
 
+/// One monotonic origin per process: `Health` cooldown timestamps are shared
+/// through the global `ProcessBudget`, so every production `SystemClock` must
+/// measure `now_ms` against the same base or cross-selector comparisons
+/// (e.g. `until_ms` deadlines) disagree. Test fake clocks stay injectable and
+/// are unaffected.
+static CLOCK_ORIGIN: OnceLock<Instant> = OnceLock::new();
+
 impl SystemClock {
     pub(super) fn new() -> Self {
-        Self {
-            origin: Instant::now(),
-        }
+        Self { origin: *CLOCK_ORIGIN.get_or_init(Instant::now) }
     }
 }
 
@@ -73,13 +97,17 @@ impl Clock for SystemClock {
     }
 
     fn sleep_until_ms(&self, deadline_ms: u64) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
-        let deadline = self.origin + Duration::from_millis(deadline_ms);
+        // Safe clipping: an extreme deadline must neither panic on Instant
+        // overflow nor spin; fall back to a far but representable deadline.
+        let delta = Duration::from_millis(deadline_ms);
+        let deadline = self
+            .origin
+            .checked_add(delta)
+            .unwrap_or_else(|| self.origin + Duration::from_secs(3600 * 24 * 365 * 100));
         Box::pin(tokio::time::sleep_until(deadline))
     }
 }
 
-/// Injectable encrypted A-attempt client; the real implementation performs
-/// one socket attempt, tests replace it so no selector test opens a socket.
 pub(super) trait AttemptClient: Send + Sync + 'static {
     fn ask(
         &self,
@@ -89,7 +117,6 @@ pub(super) trait AttemptClient: Send + Sync + 'static {
     ) -> Pin<Box<dyn Future<Output = Result<AnswerSet, WireError>> + Send>>;
 }
 
-/// The real single-socket attempt client.
 pub(super) struct RealAttempts;
 
 impl AttemptClient for RealAttempts {
@@ -105,38 +132,16 @@ impl AttemptClient for RealAttempts {
     }
 }
 
-/// Everything mutable in the selector, behind one short critical-section lock.
 struct Shared {
-    /// Set once by `close` under this mutex; publication gates on it.
     closed: bool,
     rotation: u64,
     seed: u64,
     cache: AnswerCache,
     health: Health,
-    /// Weak so the registry never keeps cancelled work alive; entries are
-    /// retired by `Flight` completion or final drop.
     flights: std::collections::HashMap<String, Weak<Flight>>,
-    /// Weak so a retired per-name budget is removed by its own final drop;
-    /// see [`NamePermit`].
     name_permits: std::collections::HashMap<String, Weak<NamePermit>>,
-    /// Pinned by each resolve at first poll; stale outcomes never publish or
-    /// repopulate cache/health.
-    generation: u64,
 }
 
-/// The per-name attempt budget: owns the one semaphore bounding concurrent
-/// attempts for one name.
-///
-/// Held strongly by every active [`Flight`] of the name (and by its drive
-/// future), weakly by [`Shared`]. Because a generation reset clears the flight
-/// registry but does NOT cancel old-generation attempt futures, the budget —
-/// unlike the flight — must survive the reset while any old flight still
-/// exists: a fresh same-name flight upgrades the weak entry instead of
-/// creating a second semaphore, so the per-name cap stays exact across the
-/// bump. When the final holder drops, `Drop` removes only its own weak entry
-/// (by pointer identity), so the map cannot grow without bound over
-/// distinct names and repeated resets. The `Weak<Shared>` back-reference
-/// avoids a cycle; `Drop` never resurrects the selector state.
 pub(super) struct NamePermit {
     semaphore: Arc<Semaphore>,
     name: String,
@@ -145,8 +150,6 @@ pub(super) struct NamePermit {
 }
 
 impl NamePermit {
-    /// A fresh budget for `name`; the caller inserts the weak handle into
-    /// [`Shared`] before any other thread can observe it.
     fn new(name: String, shared: Weak<Mutex<Shared>>) -> Arc<Self> {
         Arc::new_cyclic(|self_weak| Self {
             semaphore: Arc::new(Semaphore::new(MAX_NAME_ATTEMPTS)),
@@ -159,9 +162,6 @@ impl NamePermit {
 
 impl Drop for NamePermit {
     fn drop(&mut self) {
-        // Only the entry this budget installed, matched by pointer identity:
-        // a successor budget for the same name (installed after this one's
-        // weak entry was already replaced) must never be deleted here.
         if let Some(shared) = self.shared.upgrade()
             && let Ok(mut shared) = shared.lock()
         {
@@ -176,39 +176,33 @@ impl Drop for NamePermit {
     }
 }
 
-/// The cloneable shared selector: clones share one state, so a rate limit
-/// learned in one role cools the operator down in every role. The closed
-/// watch wakes every blocked attempt and waiter on shutdown.
 #[derive(Clone)]
 pub(super) struct Selector {
     shared: Arc<Mutex<Shared>>,
     endpoints: Arc<Vec<EndpointDesc>>,
-    process_permits: Arc<Semaphore>,
+    endpoints_valid: bool,
+    budget: ProcessBudget,
     closed: watch::Sender<bool>,
     clock: Arc<dyn Clock>,
     client: Arc<dyn AttemptClient>,
 }
 
-/// Guard releasing the half-open probe slot; cancellation frees it without
-/// recording any failure, and on an answered attempt it is held through the
-/// success/failure state transition so no concurrent query can slip an
-/// expired half-open probe in between release and update.
 struct ProbeGuard {
     shared: Arc<Mutex<Shared>>,
-    key: super::descriptor::EndpointKey,
+    key: EndpointKey,
+    token: ProbeToken,
 }
 
 impl Drop for ProbeGuard {
     fn drop(&mut self) {
+        // Cancellation path: release the half-open reservation with no
+        // failure recorded.
         if let Ok(mut shared) = self.shared.lock() {
-            shared.health.end_probe(self.key);
+            shared.health.end_probe(self.key, self.token);
         }
     }
 }
 
-/// The bounded resolve future returned by [`Selector::resolve`]. Nothing is
-/// registered before the first poll, so dropping this unpolled leaves no
-/// stale flight.
 pub(super) struct ResolveFuture {
     inner: Pin<Box<dyn Future<Output = Outcome> + Send>>,
 }
@@ -216,127 +210,170 @@ pub(super) struct ResolveFuture {
 impl Future for ResolveFuture {
     type Output = Outcome;
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Outcome> {
+    fn poll(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Outcome> {
         self.inner.as_mut().poll(cx)
     }
 }
 
 impl Selector {
-    /// A selector over `endpoints` with the real clock and socket client.
+    /// The production constructor: the whole-process budget (attempt and
+    /// flight semaphores plus endpoint health) is shared by every
+    /// independently constructed selector via one `OnceLock`.
     pub(super) fn new(endpoints: Vec<EndpointDesc>, seed: u64) -> Self {
         let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
         let client: Arc<dyn AttemptClient> = Arc::new(RealAttempts);
-        Self::with_parts(endpoints, seed, clock, client)
+        Self::assemble(endpoints, seed, clock, client, process_budget())
     }
 
-    /// The test constructor: fake clock and fake attempt client injected.
+    #[cfg(test)]
     pub(super) fn with_parts(
         endpoints: Vec<EndpointDesc>,
         seed: u64,
         clock: Arc<dyn Clock>,
         client: Arc<dyn AttemptClient>,
     ) -> Self {
+        // Test constructors isolate their own process budget.
+        Self::assemble(endpoints, seed, clock, client, ProcessBudget::new())
+    }
+
+    /// Test constructor with an explicit (possibly shared) process budget
+    /// carrying both the attempt and the flight semaphores.
+    #[cfg(test)]
+    pub(super) fn with_parts_and_process_budget(
+        endpoints: Vec<EndpointDesc>,
+        seed: u64,
+        clock: Arc<dyn Clock>,
+        client: Arc<dyn AttemptClient>,
+        budget: ProcessBudget,
+    ) -> Self {
+        Self::assemble(endpoints, seed, clock, client, budget)
+    }
+
+    /// Synchronous assembly shared by every constructor. An oversized
+    /// endpoint catalog (more than `health::MAX_ENDPOINTS`) is fail-closed:
+    /// the selector is built, marked invalid, and pre-closed so it can never
+    /// carry traffic.
+    fn assemble(
+        endpoints: Vec<EndpointDesc>,
+        seed: u64,
+        clock: Arc<dyn Clock>,
+        client: Arc<dyn AttemptClient>,
+        budget: ProcessBudget,
+    ) -> Self {
+        let endpoints_valid = endpoints.len() <= MAX_ENDPOINTS;
         let (closed, _) = watch::channel(false);
+        if !endpoints_valid {
+            closed.send_replace(true);
+        }
         Self {
             shared: Arc::new(Mutex::new(Shared {
                 closed: false,
                 rotation: 0,
                 seed,
                 cache: AnswerCache::new(),
-                health: Health::new(seed),
+                health: budget.health.clone(),
                 flights: std::collections::HashMap::new(),
                 name_permits: std::collections::HashMap::new(),
-                generation: 0,
             })),
             endpoints: Arc::new(endpoints),
-            process_permits: Arc::new(Semaphore::new(MAX_PROCESS_ATTEMPTS)),
+            endpoints_valid,
+            budget,
             closed,
             clock,
             client,
         }
     }
 
-    /// Shut the selector down: every later, waiting, and in-flight resolve is
-    /// `Closed` and every blocked attempt wakes without a recorded failure.
+    /// Set the sticky close flag under the shared lock, RELEASE the lock,
+    /// and only then broadcast on the watch channel (parent decision f):
+    /// no notification is ever sent while a selector mutex is held.
     pub(super) fn close(&self) {
-        // Flag and broadcast are set under the shared mutex, so a publication
-        // holding that mutex can never slip a late `Verified` between the flag
-        // check and the broadcast. `send_replace` sticks even with zero
-        // receivers, so close-before-`resolve` still sticks.
-        if let Ok(mut shared) = self.shared.lock() {
+        {
+            let mut shared = self.shared.lock().expect("selector mutex poisoned");
             shared.closed = true;
-            self.closed.send_replace(true);
-        }
+        };
+        self.closed.send_replace(true);
     }
 
-    /// Drop cache and health on a network-generation bump.
+    /// Reset the per-selector cache, flight registry, and network generation.
+    /// The health state cleared here is the PROCESS-WIDE `Health` shared by
+    /// every selector of the same `ProcessBudget` (like the budget's
+    /// semaphores): a network-generation bump is a process-level network
+    /// change, so stale cooldowns are dropped for all such selectors, while
+    /// process-lifetime bans are preserved (see `HealthState::clear`).
+    ///
+    /// The network generation IS the process health epoch: `clear` advances
+    /// it under the health mutex, so every selector's pre-reset flights —
+    /// this one's and every peer sharing the budget — fail the epoch gate at
+    /// admission, health recording, and publication. No selector-local
+    /// counter exists anymore, and the advance never wraps: at `u64::MAX`
+    /// the epoch closes permanently (see `HealthState::clear`).
     pub(super) fn reset_generation(&self) {
         if let Ok(mut shared) = self.shared.lock() {
             shared.cache.clear();
             shared.health.clear();
-            // The old generation's flights must go with the cache and health:
-            // otherwise a same-name resolve started after the bump would
-            // coalesce onto the stale flight and inherit its
-            // registry, but the per-name budget is deliberately kept across
-            // the bump while any old flight still holds it: old-generation
-            // attempt futures are not cancelled by the reset, so a fresh
-            // semaphore here would let a second same-name pair run while the
-            // old pair still holds `MAX_NAME_ATTEMPTS` slots — four active
-            // attempts for one name. Sharing the old budget keeps the
-            // per-name cap exact; the new flight's attempts simply wait for
-            // the old slots to release (the process-wide cap is independent).
-            // A budget with no surviving flight drops its own weak entry, so
-            // this map stays bounded over distinct names and resets.
             shared.flights.clear();
-            shared.generation = shared.generation.wrapping_add(1);
         }
     }
 
-    /// Begin one bounded resolve of `name` under an optional absolute caller
-    /// deadline in selector milliseconds; the batch deadline is fixed once.
-    /// Registration and, for a fresh flight, installing the one shared drive
-    /// future happen inside the future body at its first poll, before any
-    /// await, so an unpolled resolve registers nothing.
+    /// Canonical input is validated BEFORE any registration, cache, health,
+    /// or traffic: an invalid name returns the redacted `Outcome::InvalidName`
+    /// with zero side effects. Everything downstream keys on
+    /// `canonical.as_str()`.
     pub(super) fn resolve(&self, name: String, absolute_deadline_ms: Option<u64>) -> ResolveFuture {
         let selector = self.clone();
         ResolveFuture {
             inner: Box::pin(async move {
-                // Pin the generation at the first poll: everything this
-                // resolve later writes or publishes is checked against it.
-                let generation = selector
-                    .shared
-                    .lock()
-                    .expect("selector mutex poisoned")
-                    .generation;
-                match selector.register(&name) {
+                let canonical = match CanonicalName::parse(&name) {
+                    Ok(canonical) => canonical,
+                    Err(NameError) => return Outcome::InvalidName,
+                };
+                if !selector.endpoints_valid {
+                    return Outcome::NoEligibleOperators;
+                }
+                if absolute_deadline_ms
+                    .is_some_and(|deadline| selector.clock.now_ms() >= deadline)
+                {
+                    return work::timeout_outcome(&selector);
+                }
+                match selector.register(canonical.as_str()) {
                     Registration::Closed => Outcome::Closed,
                     Registration::Waiter { flight } => {
-                        // Poll the leader's one shared drive future.
-                        std::future::poll_fn(|cx| flight.poll(cx)).await
+                        let subscriber = match flight.subscribe() {
+                            Ok(subscriber) => subscriber,
+                            Err(outcome) => return outcome,
+                        };
+                        work::wait_for_flight(&selector, subscriber, absolute_deadline_ms).await
                     }
-                    Registration::Leader { flight, permits } => {
-                        // Install the one shared drive future before any
-                        // await: no caller can poll a flight without it.
+                    Registration::Leader {
+                        flight,
+                        permits,
+                        generation,
+                    } => {
                         let closed = selector.closed.subscribe();
-                        flight.insert(Box::pin(drive(
+                        flight.insert(Box::pin(work::drive(
                             selector.clone(),
-                            name,
-                            absolute_deadline_ms,
+                            canonical,
                             permits,
                             closed,
                             generation,
                         )));
-                        std::future::poll_fn(|cx| flight.poll(cx)).await
+                        let subscriber = match flight.subscribe() {
+                            Ok(subscriber) => subscriber,
+                            Err(outcome) => return outcome,
+                        };
+                        work::wait_for_flight(&selector, subscriber, absolute_deadline_ms).await
                     }
+                    Registration::Overloaded => Outcome::Overloaded,
                 }
             }),
         }
     }
 
-    /// Register the name: become the single leader or subscribe as a waiter
-    /// on the existing flight's shared future. Synchronous and complete
-    /// before the caller's first await point. A stale weak entry — a flight
-    /// whose every caller dropped without completing — is cleaned here.
+    /// Register (or join) the single flight for `name`; the process health
+    /// epoch is read exactly once inside the registration critical section
+    /// (through the shared `Health` handle, so the epoch pinned here is the
+    /// one every selector of the budget validates against).
     fn register(&self, name: &str) -> Registration {
         let mut shared = self.shared.lock().expect("selector mutex poisoned");
         if shared.closed {
@@ -348,349 +385,267 @@ impl Selector {
             }
             shared.flights.remove(name);
         }
-        // Reuse the surviving budget while any flight of this name still
-        // holds it — including across a generation reset — so the per-name
-        // cap can never be doubled; otherwise install a fresh one, whose own
-        // final drop retires the entry.
         let permits = match shared.name_permits.get(name) {
             Some(existing) => match existing.upgrade() {
                 Some(permits) => permits,
                 None => {
                     shared.name_permits.remove(name);
                     let permits = NamePermit::new(name.to_owned(), Arc::downgrade(&self.shared));
-                    shared
-                        .name_permits
-                        .insert(name.to_owned(), Arc::downgrade(&permits));
+                    shared.name_permits.insert(name.to_owned(), Arc::downgrade(&permits));
                     permits
                 }
             },
             None => {
                 let permits = NamePermit::new(name.to_owned(), Arc::downgrade(&self.shared));
-                shared
-                    .name_permits
-                    .insert(name.to_owned(), Arc::downgrade(&permits));
+                shared.name_permits.insert(name.to_owned(), Arc::downgrade(&permits));
                 permits
             }
         };
-        let generation = shared.generation;
+        // No wholesale registry sweep here: any stale entries are removed
+        // per-name above (line where a dead weak ref is found), and
+        // `Flight::drop` retires its own entry when the last strong ref
+        // dies. A `retain` that calls `upgrade()` under the shared-lock
+        // guard can momentarily create the *only* strong `Arc<Flight>` for
+        // a dying flight and then drop it while we still hold the mutex,
+        // invoking `Flight::drop` -> re-lock -> self-deadlock.
+        // One flight permit per new flight, acquired synchronously — no wait
+        // queue — and owned by the `Flight`, so drop releases it.
+        let Ok(flight_permit) = self.budget.flights.clone().try_acquire_owned() else {
+            // Release the shared guard BEFORE dropping `permits`:
+            // NamePermit::drop re-locks the same mutex and would
+            // self-deadlock while the guard is held. No manual removal:
+            // `permits` may be a clone of a still-live old-flight permit,
+            // and only `NamePermit::drop` (last strong owner) may retire
+            // the registry entry.
+            drop(shared);
+            drop(permits);
+            return Registration::Overloaded;
+        };
+        let generation = shared.health.generation();
         let flight = Flight::new(
             Arc::downgrade(&self.shared),
             name.to_owned(),
             generation,
             Arc::clone(&permits),
+            Some(flight_permit),
         );
-        shared
-            .flights
-            .insert(name.to_owned(), Arc::downgrade(&flight));
-        Registration::Leader { flight, permits }
+        shared.flights.insert(name.to_owned(), Arc::downgrade(&flight));
+        Registration::Leader {
+            flight,
+            permits,
+            generation,
+        }
     }
 }
 
-/// The outcome of registering a name in the shared flight map.
 enum Registration {
     Leader {
         flight: Arc<Flight>,
         permits: Arc<NamePermit>,
+        generation: u64,
     },
-    Waiter {
-        flight: Arc<Flight>,
-    },
+    Waiter { flight: Arc<Flight> },
     Closed,
+    /// The process-wide flight bound rejected the new flight.
+    Overloaded,
 }
 
-/// Drive one leader resolve through cache, shortlist, and bounded attempts.
-/// Owns everything it needs, so it is `'static` and can live inside the one
-/// shared flight future polled by every caller of the name.
-async fn drive(
-    selector: Selector,
-    name: String,
-    absolute_deadline_ms: Option<u64>,
-    permits: Arc<NamePermit>,
-    closed: watch::Receiver<bool>,
-    generation: u64,
-) -> Outcome {
-    // Borrow the owned state for the body so the attempt helpers keep their
-    // shared-reference signatures.
-    let selector = &selector;
-    let now = selector.clock.now_ms();
-    let batch_deadline = absolute_deadline_ms.unwrap_or(u64::MAX).min(now + BATCH_MS);
-    if batch_deadline <= now {
-        return Outcome::Deadline;
-    }
-    let plan = {
-        let mut shared = selector.shared.lock().expect("selector mutex poisoned");
-        if shared.closed {
-            return Outcome::Closed;
-        }
-        if let Some((address, ttl_secs)) = shared.cache.get(&name, now) {
-            return Outcome::Verified(VerifiedAddress { address, ttl_secs });
-        }
-        let ordered = snapshot_candidates(&mut shared, selector, now);
-        build_plan(&ordered)
-    };
-    let (first, second) = match plan {
-        Plan::Pair(first, second) => (first, second),
-        Plan::Nothing(outcome) => return outcome,
-    };
-    let used_keys = [first.endpoint_key(), second.endpoint_key()];
-    let mut witnesses: Vec<Witness> = Vec::new();
-    let (step_first, step_second) = tokio::join!(
-        run_attempt(
-            selector,
-            &name,
-            first,
-            batch_deadline,
-            &permits,
-            closed.clone(),
-            generation,
-        ),
-        run_attempt(
-            selector,
-            &name,
-            second,
-            batch_deadline,
-            &permits,
-            closed.clone(),
-            generation,
-        ),
-    );
-    for step in [step_first, step_second] {
-        match step {
-            Step::Witnessed(witness) => {
-                let checked = selector.clock.now_ms();
-                if let Some(answer) = agree(
-                    selector,
-                    &name,
-                    witness,
-                    &mut witnesses,
-                    checked,
-                    generation,
-                ) {
-                    // The gate itself lives in `Flight::gate`: close and a
-                    // generation bump landing between the attempts and
-                    // publication downgrade this to `Closed` under the shared
-                    // mutex, atomically with the single publish and the wakes.
-                    return Outcome::Verified(answer);
-                }
-            }
-            Step::Failed => {}
-            Step::Halted(outcome) => return outcome,
-        }
-    }
-    // The third slot opens only when both initial attempts are finished and a
-    // still health-eligible endpoint can form an independent pair with some
-    // witness; otherwise quorum is impossible.
-    if witnesses.is_empty() {
-        return Outcome::NoQuorum;
-    }
-    let fresh = selector.clock.now_ms();
-    let third = {
-        let mut shared = selector.shared.lock().expect("selector mutex poisoned");
-        if shared.closed || shared.generation != generation {
-            return Outcome::Closed;
-        }
-        snapshot_candidates(&mut shared, selector, fresh)
-            .into_iter()
-            .find(|(endpoint, _)| {
-                !used_keys.contains(&endpoint.endpoint_key())
-                    && witnesses.iter().any(|witness| {
-                        witness.operator != endpoint.operator
-                            && witness.provider != endpoint.provider
-                    })
-            })
-    };
-    let Some((endpoint, _)) = third else {
-        return Outcome::NoQuorum;
-    };
-    match run_attempt(
-        selector,
-        &name,
-        endpoint,
-        batch_deadline,
-        &permits,
-        closed,
-        generation,
-    )
-    .await
-    {
-        Step::Witnessed(witness) => {
-            let checked = selector.clock.now_ms();
-            if let Some(answer) = agree(
-                selector,
-                &name,
-                witness,
-                &mut witnesses,
-                checked,
-                generation,
-            ) {
-                return Outcome::Verified(answer);
-            }
-        }
-        Step::Failed => {}
-        Step::Halted(outcome) => return outcome,
-    }
-    Outcome::NoQuorum
-}
+#[cfg(test)]
+mod gated_first_poll_tests {
+    use super::*;
+    use super::super::descriptor::{EndpointKind, OperatorId, ProviderId};
+    use super::plan::Step;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// Compare one fresh witness with the earlier ones: an independent pair
-/// agreeing on one address is the verified answer and a cache positive.
-fn agree(
-    selector: &Selector,
-    name: &str,
-    witness: Witness,
-    witnesses: &mut Vec<Witness>,
-    now_ms: u64,
-    generation: u64,
-) -> Option<VerifiedAddress> {
-    for prior in witnesses.iter() {
-        if !independent(prior, &witness) {
-            continue;
+    struct GateClock;
+    impl Clock for GateClock {
+        fn now_ms(&self) -> u64 {
+            0
         }
-        if let Some(address) = common(&prior.addresses, &witness.addresses) {
-            // Lifetime is the smaller agreeing TTL, capped by the cache bound.
-            let ttl_secs = prior.ttl_secs.min(witness.ttl_secs).min(MAX_TTL_SECS);
-            if let Ok(mut shared) = selector.shared.lock() {
-                // A prior-generation agreement never repopulates the cache.
-                if shared.generation == generation {
-                    shared.cache.insert(name, address, ttl_secs, now_ms);
-                }
-            }
-            return Some(VerifiedAddress { address, ttl_secs });
+        fn sleep_until_ms(
+            &self,
+            _deadline_ms: u64,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            Box::pin(std::future::pending())
         }
     }
-    witnesses.push(witness);
-    None
-}
 
-/// Run one bounded attempt. The fixed attempt window starts here, before
-/// admission, covering the permit waits, clipped to the batch deadline.
-/// Shutdown or a dropped future cancels without recording a failure.
-async fn run_attempt(
-    selector: &Selector,
-    name: &str,
-    endpoint: &EndpointDesc,
-    batch_deadline: u64,
-    permits: &Arc<NamePermit>,
-    mut closed: watch::Receiver<bool>,
-    generation: u64,
-) -> Step {
-    let started = selector.clock.now_ms();
-    if *closed.borrow() {
-        return Step::Halted(Outcome::Closed);
+    /// Counts every `ask` construction AND every poll of the constructed
+    /// client future. The FIRST poll of a constructed future performs a
+    /// synchronous rendezvous with the test: it announces entry over a
+    /// zero-capacity channel, then blocks until the test's closer thread
+    /// releases it. This lets an external thread observe, while the client
+    /// poll is in flight inside the gate's critical section, that the
+    /// `Shared` mutex is held — the property ONLY the first-and-every-poll
+    /// mutex gate provides (a bare `biased` watch branch would leave the
+    /// mutex free and let `close()` complete during the poll).
+    /// `ask(&self)` receives `&CountingClient` (not `&Arc<CountingClient>`),
+    /// so the shared state lives behind an `Arc` FIELD; `ask` clones that
+    /// field into each constructed future. `CountingClient` itself is still
+    /// handed to the selector as `Arc<CountingClient>`; the counters/channels
+    /// are `Send + Sync` (`AtomicUsize`, `Mutex`, `SyncSender`).
+    struct CountingClient {
+        inner: Arc<CountingInner>,
     }
-    if started >= batch_deadline {
-        return Step::Halted(Outcome::Deadline);
+
+    struct CountingInner {
+        constructions: AtomicUsize,
+        polls: AtomicUsize,
+        entered_tx: std::sync::mpsc::SyncSender<()>,
+        release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     }
-    let attempt_deadline = started.saturating_add(ATTEMPT_MS).min(batch_deadline);
-    let key = endpoint.endpoint_key();
-    let probe_guard = {
-        let mut shared = selector.shared.lock().expect("selector mutex poisoned");
-        match shared.health.availability(key, endpoint.operator, started) {
-            Availability::ProbeReady => {
-                if shared.health.begin_probe(key) {
-                    Some(ProbeGuard {
-                        shared: Arc::clone(&selector.shared),
-                        key,
-                    })
-                } else {
-                    return Step::Failed;
-                }
-            }
-            Availability::Usable => None,
-            _ => return Step::Failed,
-        }
-    };
-    let name_permit = tokio::select! {
-        biased;
-        permit = Arc::clone(&permits.semaphore).acquire_owned() => match permit {
-            Ok(permit) => permit,
-            Err(_) => return Step::Halted(Outcome::Closed),
-        },
-        _ = selector.clock.sleep_until_ms(attempt_deadline) => {
-            return Step::Halted(Outcome::Deadline);
-        }
-        _ = closed.changed() => return Step::Halted(Outcome::Closed),
-    };
-    let process_permit = tokio::select! {
-        biased;
-        permit = Arc::clone(&selector.process_permits).acquire_owned() => match permit {
-            Ok(permit) => permit,
-            Err(_) => return Step::Halted(Outcome::Closed),
-        },
-        _ = selector.clock.sleep_until_ms(attempt_deadline) => {
-            return Step::Halted(Outcome::Deadline);
-        }
-        _ = closed.changed() => return Step::Halted(Outcome::Closed),
-    };
-    // Synchronous re-check under the shared mutex after both permits are held
-    // and before any network work: a close or a generation bump that landed
-    // while this attempt was waiting on permits can no longer admit traffic
-    // past this point. The lock is dropped before any await.
-    {
-        let shared = selector.shared.lock().expect("selector mutex poisoned");
-        if shared.closed || shared.generation != generation {
-            return Step::Halted(Outcome::Closed);
-        }
+
+    struct CountingAsk {
+        inner: Arc<CountingInner>,
     }
-    let remaining = attempt_deadline.saturating_sub(selector.clock.now_ms());
-    let limits = Limits {
-        attempt: Duration::from_millis(remaining),
-        ..Limits::default()
-    };
-    let result = tokio::select! {
-        biased;
-        // Limitation: the synchronous re-check above cannot fully close the
-        // post-close-traffic window. `close` can land between that check and
-        // the first poll of the `ask` future inside this select, and the
-        // future initiates its TCP connection attempt within that first
-        // poll — so connection traffic can still occur after the close flag
-        // was set (the transport is TCP, so no DNS datagram is involved).
-        // A strict guarantee would require holding the shared mutex across
-        // the await (forbidden here) or a close-aware gate inside the
-        // transport itself; the select below only ensures no *further*
-        // polls happen once the close is observed. Not guaranteed free of
-        // post-close traffic.
-        result = selector.client.ask(endpoint, name, limits) => result,
-        _ = selector.clock.sleep_until_ms(attempt_deadline) => Err(WireError::Deadline),
-        _ = closed.changed() => return Step::Halted(Outcome::Closed),
-    };
-    drop(process_permit);
-    drop(name_permit);
-    let finished = selector.clock.now_ms();
-    // The half-open probe slot is held through the health state transition:
-    // releasing it first would let a concurrent query take the just-expired
-    // slot half-open before the success/failure update.
-    match result {
-        Ok(set) => {
-            let mut addresses = set.addresses;
-            addresses.sort_unstable();
-            addresses.dedup();
+
+    impl Future for CountingAsk {
+        type Output = Result<AnswerSet, WireError>;
+
+        fn poll(self: Pin<&mut Self>, _cx: &mut std::task::Context<'_>) -> Poll<Self::Output> {
+            let inner = &self.inner;
+            inner.polls.fetch_add(1, Ordering::SeqCst);
+            // First poll only: rendezvous with the closer thread, then stay
+            // pending until released. Every later poll is pure Pending.
+            if let Some(release) = inner
+                .release_rx
+                .lock()
+                .expect("release channel lock poisoned")
+                .take()
             {
-                let mut shared = selector.shared.lock().expect("selector mutex poisoned");
-                // A prior-generation success never repopulates health.
-                if shared.generation == generation {
-                    shared.health.record_success(key, finished);
-                }
+                inner
+                    .entered_tx
+                    .send(())
+                    .expect("closer thread waits for poll entry");
+                release
+                    .recv()
+                    .expect("closer thread releases the in-gate poll");
             }
-            drop(probe_guard);
-            Step::Witnessed(Witness {
-                operator: endpoint.operator,
-                provider: endpoint.provider,
-                key,
-                addresses,
-                ttl_secs: set.min_ttl,
-            })
+            Poll::Pending
         }
-        Err(error) => {
-            if let Ok(mut shared) = selector.shared.lock()
-                && shared.generation == generation
-            {
-                shared
-                    .health
-                    .record_failure(key, endpoint.operator, finished, error);
+    }
+
+    impl AttemptClient for CountingClient {
+        fn ask(
+            &self,
+            _endpoint: &EndpointDesc,
+            _name: &str,
+            _limits: Limits,
+        ) -> Pin<Box<dyn Future<Output = Result<AnswerSet, WireError>> + Send>> {
+            self.inner.constructions.fetch_add(1, Ordering::SeqCst);
+            Box::pin(CountingAsk { inner: Arc::clone(&self.inner) })
+        }
+    }
+
+    fn poll_once(fut: &mut Pin<Box<impl Future<Output = Step> + '_>>) -> Option<Step> {
+        struct NoopWake;
+        impl std::task::Wake for NoopWake {
+            fn wake(self: Arc<Self>) {}
+        }
+        let waker = std::task::Waker::from(Arc::new(NoopWake));
+        match fut.as_mut().poll(&mut std::task::Context::from_waker(&waker)) {
+            Poll::Ready(step) => Some(step),
+            Poll::Pending => None,
+        }
+    }
+
+    /// Deterministic, executor-free, and gate-DISTINGUISHING:
+    ///
+    /// 1. The first `run_attempt` poll enters the gate's critical section,
+    ///    constructs exactly one ask, and blocks inside the client's first
+    ///    `Future::poll` while still holding the `Shared` mutex.
+    /// 2. A closer `std::thread` (the runtime thread is intentionally blocked
+    ///    inside the poll) first `try_lock`s the `Shared` mutex: with the
+    ///    mutex gate this is `WouldBlock`; if the gate is removed the mutex
+    ///    is free and the assertion fails. It then releases the poll and
+    ///    calls `close()`, which can only acquire the mutex AFTER the gate
+    ///    drops it — i.e. after the client poll has finished. Close is thus
+    ///    linearized against an in-flight client poll, never after a
+    ///    post-close poll.
+    /// 3. The resumed attempt poll returns `Closed` and NEITHER counter
+    ///    moves: the client was constructed and polled exactly once, and no
+    ///    poll happens after close.
+    ///
+    /// The biased watch branch alone cannot provide step 2: without the
+    /// gate, `close()` completes while the client poll is mid-flight, and
+    /// only the `try_lock` observation catches that. (Whether the final
+    /// `Closed` comes from the gate recheck or the watch branch is, by
+    /// design, NOT asserted — that is cancellation-surface, not gating.)
+    #[tokio::test]
+    async fn close_after_network_poll_prevents_later_client_poll() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(0);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(0);
+        let client = Arc::new(CountingClient {
+            inner: Arc::new(CountingInner {
+                constructions: AtomicUsize::new(0),
+                polls: AtomicUsize::new(0),
+                entered_tx,
+                release_rx: Mutex::new(Some(release_rx)),
+            }),
+        });
+        let selector = Selector::with_parts(
+            vec![EndpointDesc {
+                provider: ProviderId(1),
+                operator: OperatorId(1),
+                tls_name: "p1.example.test".to_owned(),
+                ip: std::net::Ipv4Addr::new(10, 0, 0, 1),
+                port: 853,
+                kind: EndpointKind::Dot,
+                region: None,
+            }],
+            0,
+            Arc::new(GateClock),
+            client.clone(),
+        );
+        let permits = NamePermit::new("close.test".to_owned(), Arc::downgrade(&selector.shared));
+        let mut attempt = Box::pin(attempt::run_attempt(
+            &selector,
+            "close.test",
+            &selector.endpoints[0],
+            10_000,
+            &permits,
+            selector.closed.subscribe(),
+            selector.budget.health.generation(),
+        ));
+        // The closer thread waits for the client poll to announce entry (it
+        // is then inside the gate's critical section on THIS thread), checks
+        // that the `Shared` mutex is held, releases the poll, and only then
+        // closes. `try_lock` failing to fail is the gate-removal detector.
+        let closer_selector = selector.clone();
+        let closer = std::thread::spawn(move || {
+            entered_rx
+                .recv()
+                .expect("client poll announces entry from the gate");
+            let gate_holds_mutex = matches!(
+                closer_selector.shared.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            );
+            release_tx.send(()).expect("client poll waits for release");
+            closer_selector.close();
+            if gate_holds_mutex {
+                Ok(())
+            } else {
+                Err("Shared mutex was free during an in-flight client poll: \
+                     the first-and-every-poll mutex gate is missing"
+                    .to_owned())
             }
-            drop(probe_guard);
-            Step::Failed
-        }
+        });
+        // (a) The first outer attempt poll blocks inside the client's first
+        // poll (rendezvous above), then returns Pending: the client was
+        // constructed and polled exactly once.
+        assert!(poll_once(&mut attempt).is_none());
+        assert_eq!(client.inner.constructions.load(Ordering::SeqCst), 1);
+        assert_eq!(client.inner.polls.load(Ordering::SeqCst), 1);
+        // (b)/(c) close() was linearized strictly after the in-gate poll.
+        closer
+            .join()
+            .expect("closer thread panicked")
+            .expect("mutex gate must hold the Shared lock across the client poll");
+        // The next attempt poll halts Closed and neither counter moves:
+        // no construction or poll of the network branch after close.
+        let step = poll_once(&mut attempt).expect("attempt halts after close");
+        assert!(matches!(step, Step::Halted(Outcome::Closed)));
+        assert_eq!(client.inner.constructions.load(Ordering::SeqCst), 1);
+        assert_eq!(client.inner.polls.load(Ordering::SeqCst), 1);
     }
 }
