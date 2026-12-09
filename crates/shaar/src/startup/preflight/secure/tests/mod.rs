@@ -5,3 +5,4 @@ mod fixtures;
 mod prefix;
 mod transport;
 mod wire;
+mod wire_properties;
