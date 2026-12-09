@@ -733,6 +733,63 @@
       },
       "filtering": "unfiltered",
       "ipv4": [
+        "45.90.30.0"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "adguard",
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "anycast.dns.nextdns.io",
+      "operator_id": "op-bfbf6e9acd45f0e58a15",
+      "provider_id": "dns-1bd14c00633dc084e123",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "adguard",
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/": [
+          "adguard"
+        ],
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ],
+        "dot:853:-": [
+          "adguard"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/",
+          "port": 443,
+          "protocol": "doh"
+        },
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        },
+        {
+          "method": null,
+          "path": null,
+          "port": 853,
+          "protocol": "dot"
+        }
+      ],
+      "upstream_digest": "15f5c7faf19cea292112d1d9a0d882a89c5c0df2047fe0d5278ba7e84bb6c818"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
         "5.134.118.198"
       ],
       "jurisdiction": "unknown",

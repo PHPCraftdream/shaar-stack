@@ -450,6 +450,47 @@ class DnscryptMetadataTests(unittest.TestCase):
                            "redirecting or rewriting\n\n{STAMP}\n")
         self.assertEqual(rows[0]["filtering"], "unfiltered")
 
+    def test_coordinated_negation_covers_every_shared_term(self):
+        rows = self._parse("## plain.example\n\nNo filtering or adblocking.\n\n"
+                           "{STAMP}\n")
+        self.assertEqual(rows[0]["filtering"], "unfiltered")
+
+    def test_coordinated_negation_covers_a_multiword_item(self):
+        # "malware blocking" is one coordinated item: the negation must cover both of
+        # its terms, not stop after "malware" and leave "blocking" as a positive.
+        rows = self._parse("## plain.example\n\nNo filtering or malware blocking.\n\n"
+                           "{STAMP}\n")
+        self.assertEqual(rows[0]["filtering"], "unfiltered")
+
+    def test_positive_only_multiword_declaration_stays_filtering(self):
+        rows = self._parse("## plain.example\n\nMalware blocking is enabled.\n\n"
+                           "{STAMP}\n")
+        self.assertEqual(rows[0]["filtering"], "filtering")
+
+    def test_positive_after_semicolon_with_adult_caveat_stays_filtering(self):
+        # The narrow adult-content caveat must not swallow across the semicolon, so the
+        # later "blocks adult content" clause stays a positive declaration.
+        rows = self._parse("## clause.example\n\nDoes not block ads; blocks adult "
+                           "content.\n\n{STAMP}\n")
+        self.assertEqual(rows[0]["filtering"], "filtering")
+
+    def test_positive_after_exclamation_stays_filtering(self):
+        # A negation cue must not reach a positive term past an exclamation break.
+        rows = self._parse("## clause.example\n\nNo logs! Blocks malware.\n\n"
+                           "{STAMP}\n")
+        self.assertEqual(rows[0]["filtering"], "filtering")
+
+    def test_negation_never_crosses_punctuation_or_clause_boundaries(self):
+        # Strict boundary oracle: "No logs" must terminate at each stop so the
+        # single positive term "Blocks" after it stays visible ("filtering").
+        # If a named stop is removed from the adapter's negation logic, the
+        # negation span reaches across it and consumes "Blocks", so the row
+        # resolves "unfiltered" and this fails with that boundary in the message.
+        for boundary in (";", ".", "!", "?", ":", "but", "however"):
+            prose = "No logs " + boundary + " Blocks."
+            rows = self._parse("## boundary.example\n\n" + prose + "\n\n{STAMP}\n")
+            self.assertEqual(rows[0]["filtering"], "filtering", boundary)
+
     def test_does_not_block_or_filter_resolves_unfiltered(self):
         rows = self._parse("## plain.example\n\nThis resolver does not block or "
                            "filter.\n\n{STAMP}\n")

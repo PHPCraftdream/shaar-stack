@@ -398,6 +398,12 @@ def _carry_baseline(profiles, baseline):
         safe["eligibility"] = {"state": "held", "reason": "baseline-change-held"}
         carried.append(safe)
         exclusions["baseline-change-held"] = exclusions.get("baseline-change-held", 0) + 1
+        # A prior held row whose facts changed stays unaccepted too: growth accounting
+        # must keep seeing it as still-new, never silently re-accept the changed row.
+        if (previous["eligibility"]["state"] == "held"
+                and previous["eligibility"].get("reason") in
+                ("mass-change-held", "baseline-change-held")):
+            unaccepted.add(provider_id)
         current.pop(provider_id, None)
     carried.extend(current.values())
     return carried, exclusions, unaccepted
@@ -416,12 +422,17 @@ def _hold_mass_growth(profiles, baseline_ids, baseline_eligible, baseline_presen
             if profile["provider_id"] in unaccepted
             or (profile["provider_id"] not in baseline_ids
                 and profile["eligibility"]["state"] == "eligible")]
-    if len(pool) <= threshold:
-        return 0
-    for profile in pool:
-        if profile["eligibility"]["state"] == "eligible":
-            profile["eligibility"] = {"state": "held", "reason": "mass-change-held"}
-    return len(pool)
+    if len(pool) > threshold:
+        for profile in pool:
+            if profile["eligibility"]["state"] == "eligible":
+                profile["eligibility"] = {"state": "held", "reason": "mass-change-held"}
+    # The receipt counts the rows actually held as mass change, whichever branch ran: a
+    # risen threshold keeps carried holds excluded, and rows held for another reason
+    # (baseline-change-held) sit in the pool without being mass-held, so identical
+    # reruns report identical counts.
+    return sum(1 for profile in profiles
+               if profile["eligibility"] == {"state": "held",
+                                             "reason": "mass-change-held"})
 
 
 def build_catalog(input_root, as_of, baseline_path=None, *, trusted_key=None):

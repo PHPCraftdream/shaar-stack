@@ -2172,10 +2172,10 @@
     {
       "added": "2026-12-09",
       "eligibility": {
-        "reason": "filtering-declared",
-        "state": "ineligible"
+        "reason": "listed-not-filtering",
+        "state": "eligible"
       },
-      "filtering": "filtering",
+      "filtering": "unfiltered",
       "ipv4": [
         "45.90.30.0"
       ],
@@ -8405,7 +8405,7 @@
         "reason": "missing-public-ipv4",
         "state": "ineligible"
       },
-      "filtering": "unknown",
+      "filtering": "unfiltered",
       "ipv4": [],
       "jurisdiction": "unknown",
       "lineage_groups": [
