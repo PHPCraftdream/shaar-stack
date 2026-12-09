@@ -312,11 +312,9 @@ impl Server {
         allow: AllowList,
     ) -> Result<Self, SdkError> {
         let service = Service::Target(config.target());
-        let budget = ProgramBudget::for_new_server()
-            .map(|budget| ServerBudget::register(&budget, &PeerKey::of(&identity), 1))
-            .transpose()
-            .map_err(SdkError::Budget)?
-            .flatten();
+        // One attachment per built Server: the budget is installed and the
+        // identity registered exactly once, here.
+        let budget = super::attach_config_budget(&config, &identity)?;
         Ok(Self {
             config,
             identity,
@@ -484,17 +482,18 @@ async fn composed(
     ready: impl FnOnce(Option<SocketAddr>),
 ) -> Result<(), SdkError> {
     let limits = Limits::new(MAX_SESSIONS).map_err(SdkError::Network)?;
-    let mut role = ServerRole::new(
+    // The budget was attached once in `from_config` (or by the builder);
+    // hand it to the crate-private constructor so the identity is never
+    // registered twice.
+    let mut role = ServerRole::new_with_attached_budget(
         config.clone(),
         identity,
         allow.to_network(),
         limits,
         RoleOptions::default(),
+        budget,
     )
     .map_err(SdkError::Startup)?;
-    if let Some(budget) = budget {
-        role = role.with_stream_budget(budget);
-    }
     if let Some(key) = address_key {
         role = role.with_address_key(key.duplicate());
     }

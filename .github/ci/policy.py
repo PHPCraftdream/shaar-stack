@@ -103,6 +103,7 @@ RULES = (
     ("crates/shaar/src/path/", ("sdk-path",)),
     ("crates/shaar/src/startup/preflight/secure/", ("sdk-startup",)),
     ("crates/shaar/src/startup/facade/tests/direct/", ("sdk-startup",)),
+    ("crates/shaar/src/startup/facade/tests/composed/weighted.rs", ("sdk-startup",)),
     ("crates/shaar/src/startup/facade/tests/composed/", ("sdk-startup",)),
     ("crates/shaar/src/startup/tests/role_tests/", ("sdk-startup",)),
     ("crates/shaar/src/startup/", ("sdk-startup",)),
