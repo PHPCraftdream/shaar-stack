@@ -497,11 +497,10 @@ fn the_17th_active_walk_counts_as_suppressed_with_16_kept() {
     let mut resources = super::super::resources::SocketResources::default();
     resources.install_walk_tracker(WalkTracker::for_test());
     let to = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 6881);
+    // No deadline is registered: the registry keeps at most eight, and the tracker bound
+    // under test does not read it.
     for tid in 1..=17_u32 {
         let operation = resources.allocate_operation().unwrap();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        resources.register_owned_deadline(operation, deadline).unwrap();
-        resources.admit_owned_get_round(operation).unwrap();
         resources.admit_rpc(tid, operation, to).unwrap();
         resources.trace_get(tid, operation, [9; 20], None);
         assert!(resources.rpc_sent(tid));
