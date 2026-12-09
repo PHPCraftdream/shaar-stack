@@ -414,7 +414,7 @@ mod adapter_tests {
         let (third, _) = FakeAdapter::new(3, true);
         let mut third = third.mismatching();
         let close_gate = first.close_gate();
-        let mut adapters: [&mut dyn OverlayAdapter; 3] = [&mut first, &mut second, &mut third];
+        let adapters: [&mut dyn OverlayAdapter; 3] = [&mut first, &mut second, &mut third];
         let mut registry = RegistryBuilder::new();
         assert!(register_adapter(&mut registry, &*adapters[0]).is_ok());
         let registry = registry.build();
