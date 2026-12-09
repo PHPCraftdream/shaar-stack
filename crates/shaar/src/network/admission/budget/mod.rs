@@ -63,6 +63,11 @@ struct Account {
     /// their global charge: they never touch a new generation's account usage.
     generation: u64,
     charges: u32,
+    /// Live `ChargeGuard`s for any generation of this key; the account cannot be removed while
+    /// any guard refers to it. Kept at `u64` width: in uncapped mode stale charges can
+    /// accumulate across many activation generations even though each generation's
+    /// per-generation `charges` counter is `u32`.
+    outstanding: u64,
     /// Cached hard share, recomputed only on active membership or weight changes.
     quota: u32,
     /// Whether the weight currently counts toward the registered sum.
@@ -224,6 +229,7 @@ impl Budget {
                     activations: 0,
                     generation: 0,
                     charges: 0,
+                    outstanding: 0,
                     quota: 0,
                     reserved: true,
                 })
@@ -323,6 +329,7 @@ impl Budget {
             },
         };
         account.charges += 1;
+        account.outstanding += 1;
         inner.total_charges += 1;
         Ok((
             ChargeGuard {
@@ -362,6 +369,13 @@ impl Budget {
     /// The number of live charges across the whole budget.
     pub(crate) fn total_charges(&self) -> u64 {
         self.lock().total_charges
+    }
+
+    /// Test-only view of the account map size and the registered weight sum.
+    #[cfg(test)]
+    pub(super) fn test_state(&self) -> (usize, u64) {
+        let inner = self.lock();
+        (inner.accounts.len(), inner.registered_weight_sum)
     }
 }
 
@@ -431,6 +445,12 @@ impl Drop for Registration {
                 inner.registered_weight_sum -= u64::from(account.weight);
                 account.reserved = false;
             }
+            if account.registrations == 0
+                && account.activations == 0
+                && account.outstanding == 0
+            {
+                inner.accounts.remove(&self.key);
+            }
         }
     }
 }
@@ -449,6 +469,10 @@ impl Drop for Activation {
     fn drop(&mut self) {
         let mut guard = lock_inner(&self.budget.state);
         let inner = &mut *guard;
+        // Decide while the account is borrowed; the whole-`Inner` recompute needs the
+        // mutable entry borrow to end first, so the removal is deferred behind a flag.
+        let mut deactivated = false;
+        let mut prune = false;
         if let Some(account) = inner.accounts.get_mut(&self.key) {
             account.activations = account.activations.saturating_sub(1);
             if account.activations == 0 {
@@ -462,7 +486,14 @@ impl Drop for Activation {
                     inner.registered_weight_sum -= u64::from(account.weight);
                     account.reserved = false;
                 }
-                inner.refresh_quotas();
+                deactivated = true;
+                prune = account.registrations == 0 && account.outstanding == 0;
+            }
+        }
+        if deactivated {
+            inner.refresh_quotas();
+            if prune {
+                inner.accounts.remove(&self.key);
             }
         }
     }
@@ -483,12 +514,17 @@ impl Drop for ChargeGuard {
     fn drop(&mut self) {
         let mut guard = lock_inner(&self.state);
         let inner = &mut *guard;
-        // A retired generation releases only its global charge: the current account is never
-        // debited or credited by a guard of a former activation.
-        if let Some(account) = inner.accounts.get_mut(&self.key)
-            && account.generation == self.generation
-        {
-            account.charges = account.charges.saturating_sub(1);
+        if let Some(account) = inner.accounts.get_mut(&self.key) {
+            account.outstanding = account.outstanding.saturating_sub(1);
+            if account.generation == self.generation {
+                account.charges = account.charges.saturating_sub(1);
+            }
+            if account.registrations == 0
+                && account.activations == 0
+                && account.outstanding == 0
+            {
+                inner.accounts.remove(&self.key);
+            }
         }
         inner.total_charges = inner.total_charges.saturating_sub(1);
     }
@@ -497,3 +533,7 @@ impl Drop for ChargeGuard {
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "prune_tests.rs"]
+mod prune_tests;
