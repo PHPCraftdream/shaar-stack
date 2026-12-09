@@ -1,0 +1,426 @@
+"""Read RustSec advisories for locked packages without trusting database content."""
+
+import argparse
+import os
+import re
+import stat
+import sys
+import tomllib
+from dataclasses import dataclass
+from datetime import date, datetime
+from functools import cmp_to_key
+
+MAX_LOCK_BYTES = 4 * 1024 * 1024
+MAX_ADVISORY_BYTES = 256 * 1024
+MAX_TOTAL_BYTES = 16 * 1024 * 1024
+MAX_ADVISORY_FILES = 20_000
+NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+-]*\Z")
+ID_RE = re.compile(r"RUSTSEC-[0-9]{4}-[0-9]{4,}\Z")
+VERSION_RE = re.compile(
+    r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+    r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?\Z"
+)
+RANGE_RE = re.compile(r"(>=|<=|>|<|=|\^|~)?\s*(\S+)\Z")
+FENCE_RE = re.compile(r"(?m)^```toml\s*\r?\n(.*?)^```\s*$", re.DOTALL)
+
+
+class ScanError(Exception):
+    """A lock or database error that prevents a complete scan."""
+
+
+@dataclass(frozen=True)
+class Version:
+    major: int
+    minor: int
+    patch: int
+    prerelease: tuple
+
+    @property
+    def core(self):
+        return (self.major, self.minor, self.patch)
+
+
+def parse_version(value):
+    if not isinstance(value, str):
+        raise ValueError("version must be text")
+    match = VERSION_RE.fullmatch(value)
+    if not match:
+        raise ValueError("invalid semantic version")
+    major, minor, patch = (int(match.group(i)) for i in (1, 2, 3))
+    raw_pre = match.group(4)
+    identifiers = ()
+    if raw_pre is not None:
+        parts = raw_pre.split(".")
+        if any(not part for part in parts):
+            raise ValueError("invalid prerelease")
+        if any(part.isdigit() and len(part) > 1 and part[0] == "0" for part in parts):
+            raise ValueError("numeric prerelease identifiers cannot have leading zeroes")
+        identifiers = tuple(int(part) if part.isdigit() else part for part in parts)
+    return Version(major, minor, patch, identifiers)
+
+
+def compare_versions(left, right):
+    """Compare semantic versions, ignoring build metadata."""
+    left_core = left.core
+    right_core = right.core
+    if left_core != right_core:
+        return (left_core > right_core) - (left_core < right_core)
+    if not left.prerelease and not right.prerelease:
+        return 0
+    if not left.prerelease:
+        return 1
+    if not right.prerelease:
+        return -1
+    for first, second in zip(left.prerelease, right.prerelease):
+        if first == second:
+            continue
+        if isinstance(first, int) and isinstance(second, str):
+            return -1
+        if isinstance(first, str) and isinstance(second, int):
+            return 1
+        return (first > second) - (first < second)
+    return (len(left.prerelease) > len(right.prerelease)) - (
+        len(left.prerelease) < len(right.prerelease)
+    )
+
+
+def _parse_comparator(text):
+    match = RANGE_RE.fullmatch(text.strip())
+    if not match:
+        raise ValueError("invalid version requirement")
+    operator = match.group(1) or "^"
+    version = parse_version(match.group(2))
+    if operator == "^":
+        if version.major:
+            upper = Version(version.major + 1, 0, 0, ())
+        elif version.minor:
+            upper = Version(0, version.minor + 1, 0, ())
+        else:
+            upper = Version(0, 0, version.patch + 1, ())
+    elif operator == "~":
+        upper = Version(version.major, version.minor + 1, 0, ())
+    else:
+        upper = None
+    return operator, version, upper
+
+
+def matches_requirement(candidate, requirement):
+    """Return whether a version satisfies Cargo-style conjunctive comparators."""
+    version = parse_version(candidate)
+    if not isinstance(requirement, str) or not requirement.strip():
+        raise ValueError("requirement must be nonempty text")
+    comparators = [_parse_comparator(part) for part in requirement.split(",")]
+    if version.prerelease and not any(
+        ref.prerelease and ref.core == version.core
+        for _, ref, _ in comparators
+    ):
+        return False
+    for operator, ref, upper in comparators:
+        ordering = compare_versions(version, ref)
+        if operator == ">=" and ordering < 0:
+            return False
+        if operator == ">" and ordering <= 0:
+            return False
+        if operator == "<" and ordering >= 0:
+            return False
+        if operator == "<=" and ordering > 0:
+            return False
+        if operator == "=" and ordering != 0:
+            return False
+        if operator in {"^", "~"} and (
+            ordering < 0 or compare_versions(version, upper) >= 0
+        ):
+            return False
+    return True
+
+
+def _safe_name(name):
+    return isinstance(name, str) and NAME_RE.fullmatch(name) is not None
+
+
+def _read_regular(path, limit, label):
+    try:
+        before = os.lstat(path)
+    except OSError as exc:
+        raise ScanError(f"cannot inspect {label}: {exc}") from exc
+    if not stat.S_ISREG(before.st_mode):
+        raise ScanError(f"{label} is not a regular file")
+    nofollow = getattr(os, "O_NOFOLLOW", None)
+    if nofollow is None:
+        raise ScanError("platform cannot safely refuse symbolic links")
+    try:
+        descriptor = os.open(path, os.O_RDONLY | nofollow)
+    except OSError as exc:
+        raise ScanError(f"cannot safely open {label}: {exc}") from exc
+    try:
+        with os.fdopen(descriptor, "rb") as stream:
+            current = os.fstat(stream.fileno())
+            if not stat.S_ISREG(current.st_mode):
+                raise ScanError(f"{label} is not a regular file")
+            if current.st_size > limit:
+                raise ScanError(f"{label} exceeds the {limit}-byte read limit")
+            content = stream.read(limit)
+            if os.fstat(stream.fileno()).st_size > limit:
+                raise ScanError(f"{label} exceeds the {limit}-byte read limit")
+    except ScanError:
+        raise
+    except OSError as exc:
+        raise ScanError(f"cannot read {label}: {exc}") from exc
+    if len(content) != current.st_size:
+        raise ScanError(f"{label} changed while being read")
+    if len(content) > limit:
+        raise ScanError(f"{label} exceeds the {limit}-byte read limit")
+    return content
+
+
+def _load_lock(lock_path):
+    content = _read_regular(lock_path, MAX_LOCK_BYTES, "Cargo.lock")
+    try:
+        lock = tomllib.loads(content.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise ScanError(f"invalid Cargo.lock: {exc}") from exc
+    packages = lock.get("package")
+    if not isinstance(packages, list):
+        raise ScanError("Cargo.lock has no package list")
+    locked = {}
+    try:
+        for package in packages:
+            if not isinstance(package, dict):
+                raise ValueError("package entry must be a table")
+            name = package.get("name")
+            if not _safe_name(name):
+                raise ValueError("package name is not a safe path component")
+            version = parse_version(package.get("version"))
+            locked.setdefault(name, set()).add(version)
+    except (ValueError, TypeError) as exc:
+        raise ScanError(f"invalid Cargo.lock package entry: {exc}") from exc
+    return content, locked
+
+
+def _parse_advisory(content, expected_package, expected_id):
+    try:
+        text = content.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("advisory is not UTF-8") from exc
+    match = FENCE_RE.search(text)
+    if not match:
+        raise ValueError("missing TOML front matter fence")
+    try:
+        data = tomllib.loads(match.group(1))
+    except tomllib.TOMLDecodeError as exc:
+        raise ValueError(f"invalid TOML front matter: {exc}") from exc
+    advisory = data.get("advisory")
+    versions = data.get("versions")
+    if not isinstance(advisory, dict) or not isinstance(versions, dict):
+        raise ValueError("front matter requires advisory and versions tables")
+    identifier = advisory.get("id")
+    package = advisory.get("package")
+    published = advisory.get("date")
+    informational = advisory.get("informational")
+    withdrawn = advisory.get("withdrawn")
+    if not isinstance(identifier, str) or identifier != expected_id:
+        raise ValueError("advisory id does not match its filename")
+    if not ID_RE.fullmatch(identifier):
+        raise ValueError("invalid advisory id")
+    if package != expected_package or not _safe_name(package):
+        raise ValueError("advisory package does not match its directory")
+    if not isinstance(published, (str, date, datetime)):
+        raise ValueError("advisory date is missing or invalid")
+    if isinstance(published, str):
+        try:
+            date.fromisoformat(published)
+        except ValueError as exc:
+            raise ValueError("advisory date is invalid") from exc
+    if isinstance(published, datetime):
+        published = published.date()
+    if informational is not None and not isinstance(informational, str):
+        raise ValueError("informational must be text")
+    if withdrawn is not None and not isinstance(withdrawn, (str, date, datetime)):
+        raise ValueError("withdrawn must be a date")
+    if isinstance(withdrawn, str):
+        try:
+            withdrawn = date.fromisoformat(withdrawn)
+        except ValueError as exc:
+            raise ValueError("withdrawn date is invalid") from exc
+    if isinstance(withdrawn, datetime):
+        withdrawn = withdrawn.date()
+    parsed_ranges = {}
+    for field in ("patched", "unaffected"):
+        ranges = versions.get(field, [])
+        if not isinstance(ranges, list) or any(
+            not isinstance(item, str) for item in ranges
+        ):
+            raise ValueError(f"versions.{field} must be a list of strings")
+        for requirement in ranges:
+            try:
+                [_parse_comparator(part) for part in requirement.split(",")]
+            except ValueError as exc:
+                message = f"invalid versions.{field} requirement: {exc}"
+                raise ValueError(message) from exc
+        parsed_ranges[field] = ranges
+    return {
+        "id": identifier,
+        "informational": informational,
+        "withdrawn": bool(withdrawn),
+        "patched": parsed_ranges["patched"],
+        "unaffected": parsed_ranges["unaffected"],
+    }
+
+
+def _kind(informational):
+    return {"unmaintained": "unmaintained", "unsound": "unsound"}.get(
+        informational, "notice" if informational is not None else "vulnerability"
+    )
+
+
+def _record(identifier, package, version, kind):
+    rendered_version = f"{version.major}.{version.minor}.{version.patch}"
+    if version.prerelease:
+        rendered_version += "-" + ".".join(map(str, version.prerelease))
+    return (
+        f"advisory id={identifier} package={package} version={rendered_version} "
+        f"kind={kind}"
+    )
+
+
+def _database_root(path):
+    try:
+        mode = os.lstat(path).st_mode
+    except OSError as exc:
+        raise ScanError(f"cannot inspect advisory database root: {exc}") from exc
+    if not stat.S_ISDIR(mode):
+        raise ScanError("advisory database root is not a real directory")
+    return path
+
+
+def scan(lock_path, database_path):
+    """Return vulnerability records, warning records, and malformed-file notices."""
+    lock_bytes, locked = _load_lock(lock_path)
+    remaining = MAX_TOTAL_BYTES - len(lock_bytes)
+    if remaining < 0:
+        raise ScanError("Cargo.lock exceeds the aggregate read budget")
+    root = _database_root(database_path)
+    crates_path = os.path.join(root, "crates")
+    try:
+        crates_mode = os.lstat(crates_path).st_mode
+    except OSError as exc:
+        raise ScanError(
+            f"cannot inspect advisory database crates directory: {exc}"
+        ) from exc
+    if not stat.S_ISDIR(crates_mode):
+        raise ScanError("advisory database crates path is not a real directory")
+    vulnerabilities = []
+    warnings = []
+    malformed = []
+    candidate_count = 0
+    for package in sorted(locked):
+        if not _safe_name(package):
+            raise ScanError("unsafe package name in lock")
+        package_path = os.path.join(crates_path, package)
+        try:
+            package_mode = os.lstat(package_path).st_mode
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise ScanError(
+                f"cannot inspect package directory {package}: {exc}"
+            ) from exc
+        if not stat.S_ISDIR(package_mode):
+            raise ScanError(f"package path is not a real directory: {package}")
+        try:
+            with os.scandir(package_path) as directory:
+                candidate_names = []
+                for entry in directory:
+                    if entry.name.startswith("RUSTSEC-") and entry.name.endswith(".md"):
+                        candidate_count += 1
+                        if candidate_count > MAX_ADVISORY_FILES:
+                            raise ScanError(
+                                "advisory candidate count exceeds its configured limit"
+                            )
+                        candidate_names.append(entry.name)
+        except OSError as exc:
+            raise ScanError(f"cannot read package directory {package}: {exc}") from exc
+        for name in sorted(candidate_names):
+            path = os.path.join(package_path, name)
+            try:
+                mode = os.lstat(path).st_mode
+            except OSError as exc:
+                raise ScanError(f"cannot inspect advisory {path}: {exc}") from exc
+            if not stat.S_ISREG(mode):
+                raise ScanError(f"advisory is not a regular file: {path}")
+            try:
+                advisory_size = os.stat(path, follow_symlinks=False).st_size
+            except OSError as exc:
+                raise ScanError(f"cannot inspect advisory {path}: {exc}") from exc
+            if advisory_size > MAX_ADVISORY_BYTES:
+                raise ScanError(
+                    f"advisory exceeds the {MAX_ADVISORY_BYTES}-byte read limit"
+                )
+            allowance = min(MAX_ADVISORY_BYTES, remaining)
+            content = _read_regular(path, allowance, "advisory " + path)
+            remaining -= len(content)
+            expected_id = name[:-3]
+            try:
+                advisory = _parse_advisory(content, package, expected_id)
+            except ValueError as exc:
+                malformed.append(f"{path}: {exc}")
+                continue
+            if advisory["withdrawn"]:
+                continue
+            kind = _kind(advisory["informational"])
+            for version in sorted(locked[package], key=cmp_to_key(compare_versions)):
+                if any(
+                    matches_requirement(_version_text(version), item)
+                    for item in advisory["unaffected"]
+                ):
+                    continue
+                if any(
+                    matches_requirement(_version_text(version), item)
+                    for item in advisory["patched"]
+                ):
+                    continue
+                record = _record(advisory["id"], package, version, kind)
+                if kind == "vulnerability":
+                    vulnerabilities.append(record)
+                else:
+                    warnings.append(record)
+    return vulnerabilities, warnings, malformed
+
+
+def _version_text(version):
+    value = f"{version.major}.{version.minor}.{version.patch}"
+    if version.prerelease:
+        value += "-" + ".".join(map(str, version.prerelease))
+    return value
+
+
+def format_report(vulnerabilities, warnings):
+    lines = ["vulnerabilities:"]
+    lines.extend(vulnerabilities)
+    lines.append("warnings:")
+    lines.extend(warnings)
+    lines.append(
+        f"summary: vulnerabilities={len(vulnerabilities)} warnings={len(warnings)}"
+    )
+    return "\n".join(lines)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--lock", required=True, help="root Cargo.lock path")
+    parser.add_argument("--database", required=True, help="cloned advisory-db root")
+    args = parser.parse_args(argv)
+    try:
+        vulnerabilities, warnings, malformed = scan(args.lock, args.database)
+    except ScanError as exc:
+        print(f"RustSec scan error: {exc}", file=sys.stderr)
+        return 2
+    for message in malformed:
+        print(f"RustSec malformed advisory skipped: {message}", file=sys.stderr)
+    print(format_report(vulnerabilities, warnings))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -104,6 +104,7 @@ RULES = (
     ("crates/shaar/src/startup/preflight/secure/select/", ("sdk-startup",)),
     ("crates/shaar/src/startup/preflight/secure/", ("sdk-startup",)),
     ("crates/shaar/src/startup/facade/tests/direct/", ("sdk-startup",)),
+    ("crates/shaar/src/startup/facade/tests/composed/weighted.rs", ("sdk-startup",)),
     ("crates/shaar/src/startup/facade/tests/composed/", ("sdk-startup",)),
     ("crates/shaar/src/startup/tests/role_tests/", ("sdk-startup",)),
     ("crates/shaar/src/startup/", ("sdk-startup",)),
@@ -162,6 +163,7 @@ PROOFS = (
     (".github/workflows/iroh-gate.yml", "ci_policy"),
     # The deleted noq-gate.yml path stays selectable: cumulative integration-base diffs list removed paths.
     (".github/workflows/noq-gate.yml", "ci_policy"),
+    (".github/actions/dependency-advisories/", "ci_policy"),
     (".github/actions/prepare-sources/", "ci_policy"),
     (".github/scripts/tests/", "ci_policy"),
     # The Android harness is built and run locally on a device; CI only checks the structure.
