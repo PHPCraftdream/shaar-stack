@@ -78,7 +78,7 @@ mod retention_behaviour {
     fn referral_filter_denies_retention_and_iterator_scheduling() {
         let (mut behaviour, query, source) = filtered_lookup(|_, _, _, _| false);
         let input = [referral(2, vec![address(2)])];
-        behaviour.discovered(&query, &source, input.iter());
+        behaviour.discovered(&query, &source, input.iter(), true);
         assert!(
             behaviour
                 .queries
@@ -116,7 +116,7 @@ mod retention_behaviour {
                 current.load(Ordering::SeqCst)
             });
         let input = [referral(2, vec![address(2)])];
-        behaviour.discovered(&query, &source, input.iter());
+        behaviour.discovered(&query, &source, input.iter(), true);
         assert_eq!(
             calls.lock().unwrap().as_slice(),
             &[(query, source, peer(2), vec![address(2)])]
@@ -131,7 +131,7 @@ mod retention_behaviour {
         };
         assert_eq!(next, peer(2));
         allowed.store(false, Ordering::SeqCst);
-        behaviour.discovered(&query, &next, [referral(3, vec![address(3)])].iter());
+        behaviour.discovered(&query, &next, [referral(3, vec![address(3)])].iter(), true);
         assert!(
             !behaviour
                 .queries
@@ -143,7 +143,7 @@ mod retention_behaviour {
         );
         behaviour.query_mut(&query).unwrap().finish();
         let count = calls.lock().unwrap().len();
-        behaviour.discovered(&query, &next, input.iter());
+        behaviour.discovered(&query, &next, input.iter(), true);
         assert_eq!(calls.lock().unwrap().len(), count);
     }
 
@@ -166,10 +166,10 @@ mod retention_behaviour {
             retained.insert(candidate);
             true
         });
-        behaviour.discovered(&first, &source, [referral(2, vec![address(2)])].iter());
+        behaviour.discovered(&first, &source, [referral(2, vec![address(2)])].iter(), true);
         let second = behaviour.get_closest_peers(vec![43]);
         assert_ne!(first, second);
-        behaviour.discovered(&second, &source, [referral(3, vec![address(3)])].iter());
+        behaviour.discovered(&second, &source, [referral(3, vec![address(3)])].iter(), true);
         assert!(
             behaviour
                 .queries
@@ -186,7 +186,7 @@ mod retention_behaviour {
     fn referral_map_is_bounded_before_completion_across_responses() {
         let (mut behaviour, query, source) = lookup();
         let first: Vec<_> = (2..42).map(|id| referral(id, vec![address(1)])).collect();
-        behaviour.discovered(&query, &source, first.iter());
+        behaviour.discovered(&query, &source, first.iter(), true);
         let retained = &behaviour.queries.get(&query).unwrap().peers.addresses;
         assert_eq!(retained.len(), 32);
         for id in 2..34 {
@@ -201,7 +201,7 @@ mod retention_behaviour {
         };
         let mut second: Vec<_> = (42..82).map(|id| referral(id, vec![address(2)])).collect();
         second.push(referral(2, vec![address(2); 64]));
-        behaviour.discovered(&query, &source, second.iter());
+        behaviour.discovered(&query, &source, second.iter(), true);
         let retained = &behaviour.queries.get(&query).unwrap().peers.addresses;
         assert_eq!(retained.len(), 32);
         assert!(!retained.contains_key(&peer(42)));
@@ -224,7 +224,7 @@ mod retention_behaviour {
             referral(4, vec![]),
             referral(0, vec![address(1)]),
         ];
-        behaviour.discovered(&query, &source, input.iter());
+        behaviour.discovered(&query, &source, input.iter(), true);
         let retained = &behaviour.queries.get(&query).unwrap().peers.addresses;
         assert_eq!(retained.len(), 1);
         assert_eq!(
@@ -232,7 +232,7 @@ mod retention_behaviour {
             &[address(1), boundary, address(2), address(3)]
         );
         let repeated = [referral(2, vec![address(5); 64])];
-        behaviour.discovered(&query, &peer(2), repeated.iter());
+        behaviour.discovered(&query, &peer(2), repeated.iter(), true);
         let retained = &behaviour.queries.get(&query).unwrap().peers.addresses;
         assert_eq!(retained[&peer(2)].len(), 4);
         assert!(!retained[&peer(2)].contains(&address(5)));
@@ -242,12 +242,12 @@ mod retention_behaviour {
     fn small_lookup_traverses_referral_and_completes_on_empty_response() {
         let (mut behaviour, query, source) = lookup();
         let input = [referral(2, vec![address(2)])];
-        behaviour.discovered(&query, &source, input.iter());
+        behaviour.discovered(&query, &source, input.iter(), true);
         match behaviour.queries.poll(Instant::now()) {
             QueryPoolState::Waiting(Some((_, source))) => assert_eq!(source, peer(2)),
             _ => panic!("referral must be scheduled"),
         }
-        behaviour.discovered(&query, &peer(2), std::iter::empty());
+        behaviour.discovered(&query, &peer(2), std::iter::empty(), true);
         match behaviour.queries.poll(Instant::now()) {
             QueryPoolState::Finished(finished) => {
                 assert_eq!(finished.peers.addresses.len(), 1);
@@ -261,11 +261,42 @@ mod retention_behaviour {
     }
 
     #[test]
+    fn referral_filter_runs_only_on_find_node_responses() {
+        use std::sync::{Arc, Mutex};
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let observed = calls.clone();
+        let (mut behaviour, query, source) =
+            filtered_lookup(move |query, source, candidate, addresses| {
+                observed
+                    .lock()
+                    .unwrap()
+                    .push((query, source, candidate, addresses.to_vec()));
+                true
+            });
+        let input = [referral(2, vec![address(2)])];
+        // A non-FIND_NODE result kind must never consult the filter; upstream
+        // retention still applies so other query kinds keep their own policy.
+        behaviour.discovered(&query, &source, input.iter(), false);
+        assert!(calls.lock().unwrap().is_empty());
+        assert_eq!(
+            behaviour.queries.get(&query).unwrap().peers.addresses.len(),
+            1
+        );
+        behaviour.discovered(
+            &query,
+            &source,
+            [referral(3, vec![address(3)])].iter(),
+            true,
+        );
+        assert_eq!(calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
     fn finish_and_removed_query_do_not_admit_late_referrals() {
         let (mut behaviour, query, source) = lookup();
         behaviour.query_mut(&query).unwrap().finish();
         let input = [referral(2, vec![address(1)])];
-        behaviour.discovered(&query, &source, input.iter());
+        behaviour.discovered(&query, &source, input.iter(), true);
         assert!(
             behaviour
                 .queries
@@ -279,7 +310,7 @@ mod retention_behaviour {
             behaviour.queries.poll(Instant::now()),
             QueryPoolState::Finished(_)
         ));
-        behaviour.discovered(&query, &source, input.iter());
+        behaviour.discovered(&query, &source, input.iter(), true);
         assert!(behaviour.queries.get(&query).is_none());
     }
 
@@ -290,7 +321,7 @@ mod retention_behaviour {
             2,
             vec![address(1), address(2), address(3), address(4)],
         )];
-        behaviour.discovered(&query, &source, input.iter());
+        behaviour.discovered(&query, &source, input.iter(), true);
         for (old, new, expected) in [
             (
                 address(1),
