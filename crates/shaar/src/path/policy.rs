@@ -8,8 +8,8 @@
 //! Identical evidence changes nothing, so it can never restart a switching cycle.
 
 use super::model::{
-    BackupId, BackupRegistry, ConfigError, Decision, Event, Millis, Mode, PathKind, PolicyConfig,
-    MAX_BACKUPS,
+    BackupId, BackupRegistry, ConfigError, Decision, Event, MAX_BACKUPS, Millis, Mode, PathKind,
+    PolicyConfig,
 };
 
 /// Last known state of one path and when it last changed.
@@ -135,14 +135,12 @@ impl PathPolicy {
             Event::YggdrasilDown { generation } => {
                 self.observe_backup(now, BackupId::YGGDRASIL, generation, false);
             }
-            Event::BackupReady {
-                backup,
-                generation,
-            } => self.observe_backup(now, backup, generation, true),
-            Event::BackupDown {
-                backup,
-                generation,
-            } => self.observe_backup(now, backup, generation, false),
+            Event::BackupReady { backup, generation } => {
+                self.observe_backup(now, backup, generation, true)
+            }
+            Event::BackupDown { backup, generation } => {
+                self.observe_backup(now, backup, generation, false)
+            }
             Event::Expedite => self.expedite(now),
             Event::Tick => {}
         }

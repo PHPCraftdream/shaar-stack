@@ -3,8 +3,8 @@
 //! The bounded, immutable registry of enabled [`OverlayAdapter`] objects and
 //! its builder.
 
-use super::adapter::{AdapterError, OverlayAdapter};
 use super::super::model::{BackupId, MAX_BACKUPS};
+use super::adapter::{AdapterError, OverlayAdapter};
 
 /// Builder of the bounded, immutable registry of enabled [`OverlayAdapter`]
 /// objects. It owns the adapters outright: registration takes the object by
@@ -118,9 +118,7 @@ impl AdapterRegistry {
     /// The enabled adapters for exclusive mutation, always in ascending rank
     /// order: dialing needs `&mut self`, so traversal hands out `&mut` guards
     /// one at a time with no locks or clones. Membership and order stay frozen.
-    pub(crate) fn iter_mut(
-        &mut self,
-    ) -> impl Iterator<Item = &mut dyn OverlayAdapter> {
+    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = &mut dyn OverlayAdapter> {
         self.adapters.iter_mut().map(|adapter| adapter.as_mut())
     }
 
@@ -135,4 +133,3 @@ impl AdapterRegistry {
         None
     }
 }
-

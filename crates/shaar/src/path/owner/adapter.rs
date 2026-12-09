@@ -78,9 +78,8 @@ pub(crate) enum Bearer {
 
 /// The carrier-supplied bounded handshake; only an admitted carrier can build
 /// one, and the path code never constructs a `Session` itself.
-pub(crate) type QuicHandshake = Box<
-    dyn FnOnce(Instant) -> Pin<Box<dyn Future<Output = Result<Session, AdapterError>> + Send>>,
->;
+pub(crate) type QuicHandshake =
+    Box<dyn FnOnce(Instant) -> Pin<Box<dyn Future<Output = Result<Session, AdapterError>> + Send>>>;
 
 /// Private owned capability of one future backup carrier.
 #[cfg_attr(
@@ -198,10 +197,7 @@ pub(crate) fn register_adapter(
         reason = "exercised by the path adapter tests; carriers wire it in later leaves"
     )
 )]
-pub(crate) fn check_enabled(
-    registry: &BackupRegistry,
-    id: BackupId,
-) -> Result<(), AdapterError> {
+pub(crate) fn check_enabled(registry: &BackupRegistry, id: BackupId) -> Result<(), AdapterError> {
     if registry.contains(id) {
         Ok(())
     } else {
@@ -213,11 +209,11 @@ pub(crate) fn check_enabled(
 mod adapter_tests {
     use std::time::Duration;
 
+    use super::super::adapter_registry::AdapterRegistryBuilder;
     use super::{
         AdapterError, BackupId, Bearer, OverlayAdapter, RegistryBuilder, RegistryError,
         check_enabled, register_adapter,
     };
-    use super::super::adapter_registry::AdapterRegistryBuilder;
     use crate::identity::{Identity, PeerKey};
     use std::future::Future;
     use std::pin::Pin;
@@ -512,7 +508,10 @@ mod adapter_tests {
             builder.register(Box::new(item)).expect("valid id");
         }
         let mut registry = builder.build();
-        let ids: Vec<u8> = registry.iter_mut().map(|adapter| adapter.id().raw()).collect();
+        let ids: Vec<u8> = registry
+            .iter_mut()
+            .map(|adapter| adapter.id().raw())
+            .collect();
         assert_eq!(ids, [2, 3, 5, 9]);
         assert_eq!(registry.len(), 4);
         assert!(!registry.is_empty());

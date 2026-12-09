@@ -180,15 +180,9 @@ pub(crate) enum Event {
     /// Compatibility alias of `BackupDown` for `BackupId::YGGDRASIL`.
     YggdrasilDown { generation: u64 },
     /// The named enabled backup of this generation proved ready.
-    BackupReady {
-        backup: BackupId,
-        generation: u64,
-    },
+    BackupReady { backup: BackupId, generation: u64 },
     /// The named enabled backup of this generation was lost.
-    BackupDown {
-        backup: BackupId,
-        generation: u64,
-    },
+    BackupDown { backup: BackupId, generation: u64 },
     /// Time passed; carries no new fact.
     Tick,
     /// A native link is in hand and waits for an attempt to take it (leaf BDAY-6b): the next

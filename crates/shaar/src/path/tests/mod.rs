@@ -220,13 +220,19 @@ mod backup_rank_tests {
         let ygg = BackupId::YGGDRASIL;
         let relay = BackupId::RELAY;
         let mut policy = multi_backup(Mode::Standby);
-        assert_eq!(policy.step(0, ready(ygg, 3)), Decision::Use(PathKind::Yggdrasil));
+        assert_eq!(
+            policy.step(0, ready(ygg, 3)),
+            Decision::Use(PathKind::Yggdrasil)
+        );
         assert_eq!(policy.step(10, down(ygg, 0)), Decision::Wait);
         assert_eq!(policy.active(), Some(PathKind::Yggdrasil));
         assert_eq!(policy.step(20, ready(ygg, 3)), Decision::Wait);
         assert_eq!(policy.step(30, down(ygg, 3)), Decision::NoPath);
         assert_eq!(policy.active(), None);
-        assert_eq!(policy.step(40, ready(relay, 1)), Decision::Use(PathKind::Backup(relay)));
+        assert_eq!(
+            policy.step(40, ready(relay, 1)),
+            Decision::Use(PathKind::Backup(relay))
+        );
         assert_eq!(policy.step(50, down(relay, 0)), Decision::Wait);
         assert_eq!(policy.active(), Some(PathKind::Backup(relay)));
     }
@@ -240,7 +246,10 @@ mod backup_rank_tests {
         // Backup evidence first, then native, both at t=0: with identical
         // injected-clock timestamps the rank, not the arrival order, decides.
         let mut policy = multi_backup(Mode::Standby);
-        assert_eq!(policy.step(0, ready(ygg, 1)), Decision::Use(PathKind::Backup(ygg)));
+        assert_eq!(
+            policy.step(0, ready(ygg, 1)),
+            Decision::Use(PathKind::Backup(ygg))
+        );
         assert_eq!(
             policy.step(0, Event::NativeUp { generation: 1 }),
             Decision::Use(PathKind::Native),
@@ -265,14 +274,20 @@ mod backup_rank_tests {
     fn native_recovering_after_an_earlier_backup_waits_out_the_stable_hold() {
         let ygg = BackupId::YGGDRASIL;
         let mut policy = multi_backup(Mode::Standby);
-        assert_eq!(policy.step(0, ready(ygg, 1)), Decision::Use(PathKind::Backup(ygg)));
+        assert_eq!(
+            policy.step(0, ready(ygg, 1)),
+            Decision::Use(PathKind::Backup(ygg))
+        );
         assert_eq!(
             policy.step(100, Event::NativeUp { generation: 1 }),
             Decision::Wait,
             "the backup has been usable strictly longer: the stable hold applies"
         );
         assert_eq!(policy.step(5_099, Event::Tick), Decision::Wait);
-        assert_eq!(policy.step(5_100, Event::Tick), Decision::Use(PathKind::Native));
+        assert_eq!(
+            policy.step(5_100, Event::Tick),
+            Decision::Use(PathKind::Native)
+        );
         assert_eq!(policy.active(), Some(PathKind::Native));
     }
 
@@ -286,7 +301,10 @@ mod backup_rank_tests {
             policy.step(0, Event::NativeUp { generation: 1 }),
             Decision::Use(PathKind::Native)
         );
-        assert_eq!(policy.step(100, Event::NativeDown { generation: 1 }), Decision::Wait);
+        assert_eq!(
+            policy.step(100, Event::NativeDown { generation: 1 }),
+            Decision::Wait
+        );
         assert_eq!(policy.step(100, ready(ygg, 1)), Decision::Wait);
         // The first attempt was already running when native dropped, so the
         // retry is due one default backoff later: start it explicitly before
@@ -295,7 +313,10 @@ mod backup_rank_tests {
             policy.step(600, Event::Tick),
             Decision::AttemptNative { attempt: 2, .. }
         ));
-        assert_eq!(policy.step(2_100, Event::Tick), Decision::Use(PathKind::Backup(ygg)));
+        assert_eq!(
+            policy.step(2_100, Event::Tick),
+            Decision::Use(PathKind::Backup(ygg))
+        );
         assert_eq!(policy.step(2_200, ready(relay, 1)), Decision::Wait);
         assert_eq!(policy.active(), Some(PathKind::Backup(ygg)));
         // With the Yggdrasil path gone, the relay takes over at once: the
@@ -320,7 +341,10 @@ mod backup_rank_tests {
             policy.step(0, Event::NativeUp { generation: 1 }),
             Decision::Use(PathKind::Native)
         );
-        assert_eq!(policy.step(100, Event::NativeDown { generation: 1 }), Decision::Wait);
+        assert_eq!(
+            policy.step(100, Event::NativeDown { generation: 1 }),
+            Decision::Wait
+        );
         assert!(matches!(
             policy.step(600, Event::Tick),
             Decision::AttemptNative { attempt: 2, .. }
@@ -368,7 +392,10 @@ mod backup_rank_tests {
         assert_eq!(policy.step(2_010, Event::Tick), Decision::Wait);
         assert_eq!(policy.cooldown_deadline(), None);
         // The takeover schedules maintenance at last_failure_at (10) + cap.
-        assert_eq!(policy.step(2_040, ready(ygg, 1)), Decision::Use(PathKind::Backup(ygg)));
+        assert_eq!(
+            policy.step(2_040, ready(ygg, 1)),
+            Decision::Use(PathKind::Backup(ygg))
+        );
         assert_eq!(policy.cooldown_deadline(), Some(4_010));
         assert!(matches!(
             policy.step(4_010, Event::Tick),

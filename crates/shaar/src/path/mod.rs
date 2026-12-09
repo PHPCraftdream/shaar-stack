@@ -25,19 +25,19 @@ pub(crate) use negotiation::{Negotiating, Negotiation};
 
 #[cfg(test)]
 pub(crate) use owner::PathOwner;
-pub(crate) use owner::{DialError, Dialer};
 pub(crate) use owner::{
     AdapterError, AdapterRegistry, AdapterRegistryBuilder, Bearer, ByteStream, OverlayAdapter,
     QuicHandshake, QuicPath, check_enabled, register_adapter,
 };
+pub(crate) use owner::{DialError, Dialer};
 // The startup role modules consume these through this re-export; the standby
 // child module itself stays private.
 #[cfg(test)]
 pub(crate) use standby::NativeObservation;
 pub(crate) use standby::{Route, StandbyError, StandbyOwner};
 
-pub(crate) use model::{ConfigError, Mode, PathKind, PolicyConfig};
 pub(crate) use model::{BackupId, BackupRegistry, RegistryBuilder, RegistryError};
+pub(crate) use model::{ConfigError, Mode, PathKind, PolicyConfig};
 // Used only by the path trace fixtures via this re-export; kept gated so the
 // production build does not carry the unused re-export.
 #[cfg(test)]

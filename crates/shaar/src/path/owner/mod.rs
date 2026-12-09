@@ -11,9 +11,7 @@ use std::time::Duration;
 
 use tokio::time::{Instant, sleep_until, timeout_at};
 
-use super::model::{
-    ConfigError, Decision, Event, Millis, Mode, PathKind, PolicyConfig,
-};
+use super::model::{ConfigError, Decision, Event, Millis, Mode, PathKind, PolicyConfig};
 use super::policy::PathPolicy;
 
 mod adapter;
