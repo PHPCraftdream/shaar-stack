@@ -498,8 +498,8 @@ async fn cancelled_hit_admission_returns_the_slot_without_delivery() {
                 0,
                 "the pending Server outbound dial holds the admission pool's last slot"
             );
-            // Cancellation drops the owned permit; the accept side delivered nothing.
-            drop(pending);
+            // Leaving the block drops the pinned dial: cancellation releases its owned permit,
+            // and the accept side delivered nothing.
         }
         assert_eq!(
             slots.available_permits(),
