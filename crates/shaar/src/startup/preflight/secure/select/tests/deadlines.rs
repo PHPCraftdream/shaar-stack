@@ -271,6 +271,7 @@ async fn process_attempt_cap_admits_four_concurrent_attempts() {
         second.await.expect("second join"),
         Outcome::Verified(_)
     ));
-    // Each verified resolve used exactly its planned two witnesses.
-    assert_eq!(total_calls(), 8);
+    // Each verified resolve used exactly its planned two witnesses; the three queued
+    // resolves were aborted before they ever held an attempt slot.
+    assert_eq!(total_calls(), 4);
 }
