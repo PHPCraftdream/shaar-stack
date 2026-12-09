@@ -657,4 +657,6 @@ mod tests {
             "POST /ctl HTTP/1.1\r\nHost: 192.0.2.1:5000\r\nConnection: close\r\nSOAPAction: \"a#b\"\r\nContent-Length: 4\r\n\r\n<x/>"
         );
     }
+
+    include!("http_properties.rs");
 }
