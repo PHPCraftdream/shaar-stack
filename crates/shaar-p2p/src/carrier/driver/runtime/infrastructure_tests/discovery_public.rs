@@ -211,7 +211,7 @@ async fn carrier_discovery_public_referral_numeric_candidate_dials_loopback_cana
         }
         assert!(accepts >= 1, "routed candidate accepted at the canary");
         assert!(
-            accepted_loopback.is_some_and(|address| matches!(
+            accepted_loopback.as_ref().is_some_and(|address| matches!(
                 address.iter().next(),
                 Some(libp2p::multiaddr::Protocol::Ip4(ip)) if ip.is_loopback()
             )),

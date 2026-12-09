@@ -130,14 +130,15 @@ async fn discovery_failed_seed_rpc_does_not_complete_collection() {
         .core
         .listening
         .send_replace(Some("127.0.0.1:4001".parse().unwrap()));
-    let (reply, mut result) = oneshot::channel();
+    let (reply, result) = oneshot::channel();
     carrier.core.start_collection(reply);
     let operation = carrier.core.discovery_operation.as_ref().unwrap();
     let epoch = operation.epoch;
     assert!(operation.collection.is_some() && operation.reply.is_none());
+    let local = *carrier.core.swarm.local_peer_id();
     let query = super::super::start_query(
         &mut carrier.core.swarm.behaviour_mut().inner.protocols,
-        *carrier.core.swarm.local_peer_id(),
+        local,
     )
     .unwrap();
     carrier.core.discovery_operation.as_mut().unwrap().query = Some(query);

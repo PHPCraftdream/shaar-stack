@@ -267,6 +267,7 @@ impl Budget {
 
     /// A budget whose stage window already ends at `deadline`; elapsed time
     /// is measured from construction.
+    #[cfg(test)]
     pub fn with_deadline(deadline: Instant) -> Self {
         Self::initialize(Instant::now(), deadline)
     }

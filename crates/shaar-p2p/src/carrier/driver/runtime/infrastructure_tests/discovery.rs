@@ -543,7 +543,7 @@ async fn carrier_discovery_collection_cancellation_closes_seed_without_dialing_r
         };
         while !seed.swarm.is_connected(&handle.peer_id()) {
             tokio::select! {
-                event = seed.swarm.select_next_some() => {},
+                _ = seed.swarm.select_next_some() => {},
                 event = canary.swarm.select_next_some() => check_quiet_canary(event),
                 _ = tokio::time::sleep_until(deadline) => panic!("remote seed not established"),
             }
