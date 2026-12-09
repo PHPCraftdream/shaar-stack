@@ -1,7 +1,7 @@
 //! Gated serving: the wire status of a refused stream and the lifetime of its budget charge.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -9,11 +9,39 @@ use tokio::{
     sync::{mpsc, oneshot},
 };
 
-use super::super::{ForwardError, tests::sessions};
+use iroh::endpoint::{ReadError, VarInt};
+
+use super::super::{ForwardError, ServiceStream, StreamGate, tests::sessions};
 use crate::{
     identity::{Identity, PeerKey},
-    network::admission::budget::Budget,
+    network::admission::budget::{Activation, Budget, Registration},
 };
+
+/// A quota-one gate over a fresh budget with the served key registered and
+/// active. The returned registration and activation must outlive the whole
+/// test: the gate's charge account exists only while they are held.
+fn quota_one_gate() -> (StreamGate, Budget, Registration, Activation) {
+    let key = PeerKey::from_bytes(Identity::from_seed([71; 32]).public_key_bytes()).unwrap();
+    let budget = Budget::new(Some(1)).expect("quota-one budget");
+    let registration = budget
+        .register(*key.as_bytes(), 1)
+        .expect("server key registration");
+    let activation = registration.activate().expect("server key activation");
+    (
+        StreamGate::new(budget.clone(), &key),
+        budget,
+        registration,
+        activation,
+    )
+}
+
+/// Waits until the live charges settle at `expected`; release is observed,
+/// never timed, and the outer test timeout bounds the wait.
+async fn wait_charges(budget: &Budget, expected: u64) {
+    while budget.total_charges() != expected {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
 
 /// Gate wire behavior at quota, over the real target path of
 /// `Session::serve_gated`: a valid raw OPEN is refused with exactly status 3
@@ -24,16 +52,7 @@ use crate::{
 async fn gated_target_serve_refuses_3_and_2_at_quota_then_admits_after_release() {
     tokio::time::timeout(Duration::from_secs(30), async {
         let (server, client, mut accepted, connected) = sessions().await;
-        let server_peerkey =
-            PeerKey::from_bytes(Identity::from_seed([71; 32]).public_key_bytes()).unwrap();
-        let budget = Budget::new(Some(1)).expect("quota-one budget");
-        // The registration and activation must outlive the whole test: the
-        // gate's charge account exists only while they are held.
-        let registration = budget
-            .register(*server_peerkey.as_bytes(), 1)
-            .expect("server key registration");
-        let _activation = registration.activate().expect("server key activation");
-        let gate = super::super::StreamGate::new(budget.clone(), &server_peerkey);
+        let (gate, budget, _registration, _activation) = quota_one_gate();
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = target.local_addr().unwrap();
         const PAYLOAD: [u8; 19] = *b"gate-open-payload-A";
@@ -141,14 +160,7 @@ async fn gated_target_serve_refuses_3_and_2_at_quota_then_admits_after_release()
 async fn gated_handler_stream_charges_until_dropped_and_refusal_is_typed() {
     tokio::time::timeout(Duration::from_secs(30), async {
         let (server, client, mut accepted, connected) = sessions().await;
-        let server_peerkey =
-            PeerKey::from_bytes(Identity::from_seed([71; 32]).public_key_bytes()).unwrap();
-        let budget = Budget::new(Some(1)).expect("quota-one budget");
-        let registration = budget
-            .register(*server_peerkey.as_bytes(), 1)
-            .expect("server key registration");
-        let _activation = registration.activate().expect("server key activation");
-        let gate = super::super::StreamGate::new(budget.clone(), &server_peerkey);
+        let (gate, budget, _registration, _activation) = quota_one_gate();
         let calls = Arc::new(AtomicUsize::new(0));
         let (tx, mut rx) = mpsc::channel::<super::super::ServiceStream>(1);
         let handler_calls = Arc::clone(&calls);
@@ -213,4 +225,422 @@ async fn gated_handler_stream_charges_until_dropped_and_refusal_is_typed() {
     })
     .await
     .expect("handler gate charge-lifecycle deadline");
+}
+
+/// One raw open with a written request byte.
+async fn raw_write(
+    session: &crate::network::Session,
+    request: &[u8],
+) -> (iroh::endpoint::SendStream, iroh::endpoint::RecvStream) {
+    let (mut send, recv) = session.connection.open_bi().await.unwrap();
+    send.write_all(request).await.unwrap();
+    (send, recv)
+}
+
+/// Reads the exact one-byte status of an open; READY carries no FIN.
+async fn read_status(recv: &mut iroh::endpoint::RecvStream) -> u8 {
+    let mut byte = [0];
+    recv.read_exact(&mut byte).await.unwrap();
+    byte[0]
+}
+
+/// Asserts an exact rejection status and the FIN that immediately follows it.
+async fn assert_refusal_then_fin(
+    recv: &mut iroh::endpoint::RecvStream,
+    expected: u8,
+    what: &'static str,
+) {
+    assert_eq!(read_status(recv).await, expected, "{what}");
+    assert_eq!(
+        recv.read_to_end(16).await.unwrap().len(),
+        0,
+        "{what}: the stream ends with the status byte"
+    );
+}
+
+/// THE binding test for the single OPEN worker: at full quota, in BOTH service
+/// modes, a malformed byte is answered with exactly status 2 before any budget
+/// admission, a valid over-quota OPEN is refused with exactly 3, an
+/// empty/truncated request is a terminal protocol failure — and none of the
+/// three enters the service (counted real target accepts / handler entries).
+/// A subsequent allowed stream exchanges exact bytes.
+#[tokio::test(flavor = "multi_thread")]
+async fn malformed_open_at_quota_never_enters_either_service() {
+    tokio::time::timeout(Duration::from_secs(40), async {
+        // Target mode: the target listener accepts exactly the admitted streams.
+        {
+            let (server, client, mut accepted, connected) = sessions().await;
+            let (gate, budget, _registration, _activation) = quota_one_gate();
+            let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = target.local_addr().unwrap();
+            const PAYLOAD: [u8; 12] = *b"quota-leaf-A";
+            const PAYLOAD_2: [u8; 12] = *b"quota-leaf-B";
+            let accepts = Arc::new(AtomicUsize::new(0));
+            let (refusals_done_send, refusals_done) = oneshot::channel();
+            let (second_read_send, second_read) = oneshot::channel();
+            let (stop, stopped) = oneshot::channel();
+            let accept_counter = Arc::clone(&accepts);
+            let target_io = async move {
+                let (mut tcp, _) = target.accept().await.unwrap();
+                accept_counter.fetch_add(1, Ordering::SeqCst);
+                let mut got = [0u8; 12];
+                tcp.read_exact(&mut got).await.unwrap();
+                assert_eq!(got, PAYLOAD);
+                refusals_done.await.unwrap();
+                assert_eq!(
+                    accept_counter.load(Ordering::SeqCst),
+                    1,
+                    "no rejected or truncated open dialed the target"
+                );
+                tcp.shutdown().await.unwrap();
+                let (mut tcp, _) = target.accept().await.unwrap();
+                accept_counter.fetch_add(1, Ordering::SeqCst);
+                let mut got = [0u8; 12];
+                tcp.read_exact(&mut got).await.unwrap();
+                assert_eq!(got, PAYLOAD_2);
+                // Round trip: reply with the same bytes, then half-close.
+                tcp.write_all(&PAYLOAD_2).await.unwrap();
+                // Close cleanly so the second worker completes before stop.
+                tcp.shutdown().await.unwrap();
+                let mut rest = Vec::new();
+                let _ = tcp.read_to_end(&mut rest).await;
+                second_read_send.send(()).unwrap();
+            };
+            let driver = async {
+                let (mut send, mut recv) = raw_write(&connected, &[1]).await;
+                assert_eq!(read_status(&mut recv).await, 0, "first open admitted");
+                send.write_all(&PAYLOAD).await.unwrap();
+                // Malformed byte at full quota: exactly [2] then FIN.
+                let (mut bad, mut bad_recv) = raw_write(&connected, &[9]).await;
+                assert_refusal_then_fin(&mut bad_recv, 2, "malformed open at quota").await;
+                drop(bad);
+                // Valid OPEN over quota: exactly [3] then FIN.
+                let (mut over, mut over_recv) = raw_write(&connected, &[1]).await;
+                assert_refusal_then_fin(&mut over_recv, 3, "valid over-quota open").await;
+                drop(over);
+                // Empty/truncated request: terminal protocol failure, no service.
+                let (empty, mut empty_recv) = connected.connection.open_bi().await.unwrap();
+                empty.finish().unwrap();
+                assert!(
+                    matches!(empty_recv.read_to_end(16).await,
+                        Err(iroh::endpoint::ReadToEndError::Read(ReadError::Reset(code)))
+                            if code == VarInt::from_u32(3)),
+                    "the truncated request is a terminal protocol failure"
+                );
+                assert_eq!(
+                    budget.total_charges(),
+                    1,
+                    "only the admitted stream holds a charge"
+                );
+                refusals_done_send.send(()).unwrap();
+                // Release the quota, then an admitted stream carries exact bytes.
+                send.finish().unwrap();
+                drop(recv);
+                wait_charges(&budget, 0).await;
+                let (mut send2, mut recv2) = raw_write(&connected, &[1]).await;
+                assert_eq!(
+                    read_status(&mut recv2).await,
+                    0,
+                    "open after release admitted"
+                );
+                send2.write_all(&PAYLOAD_2).await.unwrap();
+                send2.finish().unwrap();
+                // The target's reply proves a full exact-byte round trip.
+                let mut reply = [0u8; 12];
+                recv2.read_exact(&mut reply).await.unwrap();
+                assert_eq!(reply, PAYLOAD_2, "exact target reply round trip");
+                drop(recv2);
+                drop(send2);
+                second_read.await.unwrap();
+                stop.send(()).unwrap();
+            };
+            let (report, (), ()) = tokio::join!(
+                accepted.serve_gated(gate, address, async {
+                    stopped.await.unwrap();
+                }),
+                driver,
+                target_io,
+            );
+            report.expect("gated target serving ends on stop");
+            assert_eq!(
+                accepts.load(Ordering::SeqCst),
+                2,
+                "exactly two target accepts"
+            );
+            assert_eq!(budget.total_charges(), 0);
+            tokio::join!(server.close(), client.close());
+        }
+        // Handler mode: the callback entries are counted, never logs or dials.
+        {
+            let (server, client, mut accepted, connected) = sessions().await;
+            let (gate, budget, _registration, _activation) = quota_one_gate();
+            let entries = Arc::new(AtomicUsize::new(0));
+            let (entry_tx, mut entry_rx) = mpsc::channel::<()>(4);
+            let release = Arc::new(tokio::sync::Notify::new());
+            let handler_entries = Arc::clone(&entries);
+            let handler = move |_peer: PeerKey, mut stream: ServiceStream| {
+                let entries = Arc::clone(&handler_entries);
+                let tx = entry_tx.clone();
+                let release = Arc::clone(&release);
+                async move {
+                    entries.fetch_add(1, Ordering::SeqCst);
+                    let _ = tx.send(()).await;
+                    let mut byte = [0u8; 1];
+                    stream.read_exact(&mut byte).await.unwrap();
+                    stream.write_all(&byte).await.unwrap();
+                    stream.shutdown().await.unwrap();
+                    // The first entry keeps holding its stream — and the charge
+                    // inside it — until the driver has driven every rejection
+                    // probe and explicitly releases it.
+                    if entries.load(Ordering::SeqCst) == 1 {
+                        release.notified().await;
+                    }
+                }
+            };
+            const BYTE_A: u8 = 0x3a;
+            const BYTE_B: u8 = 0x3b;
+            let (stop, stopped) = oneshot::channel();
+            let driver = async {
+                let mut first = connected.open_stream().await.expect("first open admitted");
+                entry_rx.recv().await.unwrap();
+                first.write_all(&[BYTE_A]).await.unwrap();
+                let mut echo = [0u8; 1];
+                first.read_exact(&mut echo).await.unwrap();
+                assert_eq!(echo, [BYTE_A], "quota occupied by a live handler stream");
+                let (mut bad, mut bad_recv) = raw_write(&connected, &[9]).await;
+                assert_refusal_then_fin(&mut bad_recv, 2, "malformed open at quota").await;
+                drop(bad);
+                let (mut over, mut over_recv) = raw_write(&connected, &[1]).await;
+                assert_refusal_then_fin(&mut over_recv, 3, "valid over-quota open").await;
+                drop(over);
+                let (empty, mut empty_recv) = connected.connection.open_bi().await.unwrap();
+                empty.finish().unwrap();
+                assert!(
+                    matches!(empty_recv.read_to_end(16).await,
+                        Err(iroh::endpoint::ReadToEndError::Read(ReadError::Reset(code)))
+                            if code == VarInt::from_u32(3)),
+                    "the truncated request is a terminal protocol failure"
+                );
+                assert_eq!(
+                    entries.load(Ordering::SeqCst),
+                    1,
+                    "no rejected or truncated open entered the handler"
+                );
+                // The callback has returned but still holds the stream/charge;
+                // release it explicitly, then wait for quota zero.
+                drop(first);
+                release.notify_one();
+                wait_charges(&budget, 0).await;
+                let mut second = connected.open_stream().await.expect("open after release");
+                entry_rx.recv().await.unwrap();
+                second.write_all(&[BYTE_B]).await.unwrap();
+                let mut echo = [0u8; 1];
+                second.read_exact(&mut echo).await.unwrap();
+                assert_eq!(echo, [BYTE_B], "exact exchange after release");
+                drop(second);
+                stop.send(()).unwrap();
+            };
+            let (report, ()) = tokio::join!(
+                accepted.serve_streams_gated(gate, handler, async {
+                    stopped.await.unwrap();
+                }),
+                driver,
+            );
+            report.expect("gated handler serving ends on stop");
+            assert_eq!(
+                entries.load(Ordering::SeqCst),
+                2,
+                "exactly two handler entries"
+            );
+            assert_eq!(budget.total_charges(), 0);
+            tokio::join!(server.close(), client.close());
+        }
+    })
+    .await
+    .expect("malformed/over-quota/truncated rejection deadline");
+}
+
+/// The OPEN consumes exactly one byte: OPEN and the first payload byte in one
+/// write must admit with READY and deliver the payload byte unchanged — to
+/// the target and to the handler. A second OPEN read, or setup treating the
+/// payload as the request, fails this test.
+#[tokio::test(flavor = "multi_thread")]
+async fn open_consumes_one_byte_and_preserves_first_payload_byte() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        // Target mode: the target reads exactly the two payload bytes.
+        {
+            let (server, client, mut accepted, connected) = sessions().await;
+            let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = target.local_addr().unwrap();
+            let (stop, stopped) = oneshot::channel();
+            let target_io = async {
+                let (mut tcp, _) = target.accept().await.unwrap();
+                let mut got = [0u8; 2];
+                tcp.read_exact(&mut got).await.unwrap();
+                assert_eq!(&got, b"xy", "only the payload bytes reach the target");
+                tcp.write_all(b"z").await.unwrap();
+                tcp.shutdown().await.unwrap();
+            };
+            let driver = async {
+                let (mut send, mut recv) = raw_write(&connected, &[1, b'x', b'y']).await;
+                assert_eq!(read_status(&mut recv).await, 0, "admitted with READY");
+                let mut reply = [0u8; 1];
+                recv.read_exact(&mut reply).await.unwrap();
+                assert_eq!(&reply, b"z", "the target's reply returns unchanged");
+                stop.send(()).unwrap();
+            };
+            let (report, (), ()) = tokio::join!(
+                accepted.serve(address, async {
+                    stopped.await.unwrap();
+                }),
+                driver,
+                target_io,
+            );
+            report.expect("ungated target serving ends on stop");
+            tokio::join!(server.close(), client.close());
+        }
+        // Handler mode: the handler's first byte is the payload byte, not OPEN.
+        {
+            let (server, client, mut accepted, connected) = sessions().await;
+            let (entry_tx, mut entry_rx) = mpsc::channel::<()>(1);
+            let handler = move |_peer: PeerKey, mut stream: ServiceStream| {
+                let tx = entry_tx.clone();
+                async move {
+                    let _ = tx.send(()).await;
+                    let mut byte = [0u8; 1];
+                    stream.read_exact(&mut byte).await.unwrap();
+                    assert_eq!(&byte, b"q", "the handler sees the first payload byte");
+                    stream.write_all(&byte).await.unwrap();
+                    stream.shutdown().await.unwrap();
+                }
+            };
+            let (stop, stopped) = oneshot::channel();
+            let driver = async {
+                let (mut send, mut recv) = raw_write(&connected, &[1, b'q']).await;
+                assert_eq!(read_status(&mut recv).await, 0, "admitted with READY");
+                entry_rx.recv().await.unwrap();
+                let mut echo = [0u8; 1];
+                recv.read_exact(&mut echo).await.unwrap();
+                assert_eq!(&echo, b"q", "exact echo of the first payload byte");
+                stop.send(()).unwrap();
+            };
+            let (report, ()) = tokio::join!(
+                accepted.serve_streams(handler, async {
+                    stopped.await.unwrap();
+                }),
+                driver,
+            );
+            report.expect("ungated handler serving ends on stop");
+            tokio::join!(server.close(), client.close());
+        }
+    })
+    .await
+    .expect("one-byte OPEN payload preservation deadline");
+}
+
+/// Cancellation of the production worker AFTER the successful debit but
+/// BEFORE the target connect releases its single charge exactly once; the
+/// quota-one account then admits a fresh stream through the same gate.
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_after_charge_before_setup_releases_once() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let (server, client, mut accepted, connected) = sessions().await;
+        let (gate, budget, _registration, _activation) = quota_one_gate();
+        let gate = Arc::new(gate);
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = target.local_addr().unwrap();
+        const PAYLOAD: [u8; 12] = *b"after-cancel";
+        let (_park_send, park) = oneshot::channel::<()>();
+        let (entered_send, entered) = oneshot::channel::<()>();
+        // Sequencing: `reopen` accepts the next OPEN only after the driver has
+        // aborted, joined the parked worker and asserted budget zero.
+        let (cancel_done_send, cancel_done) = oneshot::channel::<()>();
+        // The channel halves are taken exactly once from shared one-shot state
+        // so the setup factory stays `Fn`. The setup half signals its entry,
+        // then parks after the worker's OPEN read and charge, before the
+        // target connect; the park never resolves.
+        let parked = Arc::new(std::sync::Mutex::new(Some((entered_send, park))));
+        let parked_setup: super::SetupFactory<tokio::net::TcpStream> =
+            Arc::new(move |_stream: super::pump::Stream| {
+                let parked = Arc::clone(&parked);
+                Box::pin(async move {
+                    let (entered_send, park) = parked
+                        .lock()
+                        .expect("park state lock")
+                        .take()
+                        .expect("setup entered exactly once");
+                    let _ = entered_send.send(());
+                    let _ = park.await;
+                    unreachable!("the parked worker is cancelled before any setup");
+                })
+            });
+        let driver = async {
+            let (_send, _recv) = raw_write(&connected, &[1]).await;
+            let pair = accepted.connection.accept_bi().await.unwrap();
+            let worker = tokio::spawn(super::spawn_worker(
+                pair,
+                Some(Arc::clone(&gate)),
+                false,
+                Arc::new(AtomicBool::new(false)),
+                Arc::clone(&parked_setup),
+                super::pump_run(),
+            ));
+            // The charge is observable while the setup is still parked; the
+            // setup-entry signal proves the debit already happened.
+            entered.await.unwrap();
+            assert_eq!(
+                budget.total_charges(),
+                1,
+                "the charge exists at the parked setup point"
+            );
+            // Cancel and join before any setup progress.
+            worker.abort();
+            assert!(
+                worker.await.is_err(),
+                "the worker ended by cancellation, not completion"
+            );
+            assert_eq!(
+                budget.total_charges(),
+                0,
+                "the single charge released exactly once on cancellation"
+            );
+            cancel_done_send.send(()).unwrap();
+            // Reopen through the same gate at quota one, full production setup.
+            let (mut send, mut recv) = raw_write(&connected, &[1]).await;
+            assert_eq!(
+                read_status(&mut recv).await,
+                0,
+                "quota one admits after the cancel"
+            );
+            send.write_all(&PAYLOAD).await.unwrap();
+            send.finish().unwrap();
+            drop(recv);
+        };
+        let reopen = async {
+            // Only the parked OPEN was accepted so far; the handshake above
+            // guarantees the next accepted stream is this reopen OPEN.
+            cancel_done.await.unwrap();
+            let pair = accepted.connection.accept_bi().await.unwrap();
+            let worker = super::spawn_worker(
+                pair,
+                Some(Arc::clone(&gate)),
+                false,
+                Arc::new(AtomicBool::new(false)),
+                super::target_setup(address),
+                super::pump_run(),
+            );
+            worker.await.expect("the reopened worker completes");
+        };
+        let target_io = async {
+            let (mut tcp, _) = target.accept().await.unwrap();
+            let mut got = [0u8; 12];
+            tcp.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, PAYLOAD, "the reopened stream reaches the target");
+        };
+        tokio::join!(driver, reopen, target_io);
+        assert_eq!(budget.total_charges(), 0);
+        tokio::join!(server.close(), client.close());
+    })
+    .await
+    .expect("cancel-after-charge release deadline");
 }
