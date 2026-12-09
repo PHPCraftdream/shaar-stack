@@ -104,12 +104,12 @@ async fn await_join_count(expected: usize) {
     .expect("the supervisor joins the role thread");
 }
 
+type RoleFuture = Pin<Box<dyn Future<Output = Result<(), SdkError>> + Send>>;
+
 /// A role that starts, then serves until it is asked to stop.
 fn waiter_build(
     end_flag: Option<Arc<AtomicBool>>,
-) -> impl FnOnce(Stop, Ready<()>) -> Pin<Box<dyn Future<Output = Result<(), SdkError>> + Send>>
-+ Send
-+ 'static {
+) -> impl FnOnce(Stop, Ready<()>) -> RoleFuture + Send + 'static {
     move |stop: Stop, mut ready: Ready<()>| {
         Box::pin(async move {
             if let Some(flag) = end_flag {
