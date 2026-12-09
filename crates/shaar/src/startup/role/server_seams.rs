@@ -132,6 +132,24 @@ impl ServerRole {
         Ok(role)
     }
 
+    /// Test-only: the native UDP local address and a clone of the mapping
+    /// keeper's state watch, when the started role holds both.
+    #[cfg(test)]
+    pub(crate) fn native_mapping_for_tests(
+        &self,
+    ) -> Option<(
+        std::net::SocketAddr,
+        tokio::sync::watch::Receiver<crate::network::ports::mapping::State>,
+    )> {
+        let parts = match &self.phase {
+            ServerPhase::Admitted(parts) | ServerPhase::Live(parts) => parts,
+            _ => return None,
+        };
+        let endpoint = parts.endpoint.as_ref()?;
+        let keeper = parts.mapping.as_ref()?;
+        Some((endpoint.local_addr(), keeper.watch()))
+    }
+
     /// Test-only handle to THIS role's retained Yggdrasil bridge (a real
     /// `Arc<YggBridge>` clone; its dropped-datagram counter is the carrier
     /// peer filter observation). `Err(())` when no live composition.
