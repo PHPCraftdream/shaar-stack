@@ -95,7 +95,10 @@ fn synchronous_wake_during_poll_is_neither_deadlock_nor_lost() {
     // The replay drained the waiter list after re-registering the caller,
     // so the list is empty until the caller re-polls.
     let state = flight.state.lock().expect("flight mutex poisoned");
-    assert!(state.waiters.is_empty(), "replayed wake drained the waiters");
+    assert!(
+        state.waiters.is_empty(),
+        "replayed wake drained the waiters"
+    );
     drop(state);
     // Re-registration for future wake: the next pending poll registers the
     // caller again, and the same synchronous self-wake fires once more.
@@ -264,7 +267,10 @@ impl Future for ParkThenWakeDuringPoll {
             // Waiter parks: the future is taken, so this registers the
             // waiter's waker and returns Pending.
             let mut waiter_cx = Context::from_waker(&self.waiter);
-            assert!(matches!(self.flight.poll_for(2, &mut waiter_cx), Poll::Pending));
+            assert!(matches!(
+                self.flight.poll_for(2, &mut waiter_cx),
+                Poll::Pending
+            ));
         }
         // The fanout wake fires WHILE the future is taken: under the
         // fixed state machine this sets `wake_pending` instead of
@@ -348,9 +354,7 @@ fn subscriber_bound_is_enforced_and_slots_are_freed_on_drop() {
     // Dropping one subscriber frees exactly one slot; the replacement is
     // HELD in a binding for the rest of the test so the bound stays full.
     drop(subscribers.pop());
-    let replacement = flight
-        .subscribe()
-        .expect("freed slot must be reusable");
+    let replacement = flight.subscribe().expect("freed slot must be reusable");
     assert!(
         flight.subscribe().is_err(),
         "only the freed slot must have been released"
@@ -362,7 +366,10 @@ fn subscriber_bound_is_enforced_and_slots_are_freed_on_drop() {
     let mut parked = flight.subscribe().expect("slot available");
     // Park the subscriber on an empty future (pre-install poll path).
     let mut pinned = Pin::new(&mut parked);
-    assert!(matches!(pinned.as_mut().poll(&mut waiter_cx), Poll::Pending));
+    assert!(matches!(
+        pinned.as_mut().poll(&mut waiter_cx),
+        Poll::Pending
+    ));
     drop(pinned);
     let state = flight.state.lock().expect("flight mutex poisoned");
     assert_eq!(

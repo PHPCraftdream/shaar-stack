@@ -211,11 +211,9 @@ async fn process_attempt_cap_admits_four_concurrent_attempts() {
     // selector share its budget as before.
     let budget = shared_process_budget();
     let endpoints_a: Vec<EndpointDesc> = (1..=4u64).map(|p| endpoint(p, p)).collect();
-    let scripts_a: Vec<(u64, Script)> =
-        (1..=4u64).map(|p| (p, answer([5, 5, 5, 5], 60))).collect();
+    let scripts_a: Vec<(u64, Script)> = (1..=4u64).map(|p| (p, answer([5, 5, 5, 5], 60))).collect();
     let endpoints_b: Vec<EndpointDesc> = (5..=8u64).map(|p| endpoint(p, p)).collect();
-    let scripts_b: Vec<(u64, Script)> =
-        (5..=8u64).map(|p| (p, answer([5, 5, 5, 5], 60))).collect();
+    let scripts_b: Vec<(u64, Script)> = (5..=8u64).map(|p| (p, answer([5, 5, 5, 5], 60))).collect();
     let (selector_a, client_a, _clock_a) =
         make_selector_with_budget(endpoints_a, scripts_a, budget.clone());
     let (selector_b, client_b, _clock_b) =

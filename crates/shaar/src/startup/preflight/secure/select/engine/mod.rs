@@ -87,7 +87,9 @@ static CLOCK_ORIGIN: OnceLock<Instant> = OnceLock::new();
 
 impl SystemClock {
     pub(super) fn new() -> Self {
-        Self { origin: *CLOCK_ORIGIN.get_or_init(Instant::now) }
+        Self {
+            origin: *CLOCK_ORIGIN.get_or_init(Instant::now),
+        }
     }
 }
 
@@ -331,8 +333,7 @@ impl Selector {
                 if !selector.endpoints_valid {
                     return Outcome::NoEligibleOperators;
                 }
-                if absolute_deadline_ms
-                    .is_some_and(|deadline| selector.clock.now_ms() >= deadline)
+                if absolute_deadline_ms.is_some_and(|deadline| selector.clock.now_ms() >= deadline)
                 {
                     return work::timeout_outcome(&selector);
                 }
@@ -391,13 +392,17 @@ impl Selector {
                 None => {
                     shared.name_permits.remove(name);
                     let permits = NamePermit::new(name.to_owned(), Arc::downgrade(&self.shared));
-                    shared.name_permits.insert(name.to_owned(), Arc::downgrade(&permits));
+                    shared
+                        .name_permits
+                        .insert(name.to_owned(), Arc::downgrade(&permits));
                     permits
                 }
             },
             None => {
                 let permits = NamePermit::new(name.to_owned(), Arc::downgrade(&self.shared));
-                shared.name_permits.insert(name.to_owned(), Arc::downgrade(&permits));
+                shared
+                    .name_permits
+                    .insert(name.to_owned(), Arc::downgrade(&permits));
                 permits
             }
         };
@@ -429,7 +434,9 @@ impl Selector {
             Arc::clone(&permits),
             Some(flight_permit),
         );
-        shared.flights.insert(name.to_owned(), Arc::downgrade(&flight));
+        shared
+            .flights
+            .insert(name.to_owned(), Arc::downgrade(&flight));
         Registration::Leader {
             flight,
             permits,
@@ -444,7 +451,9 @@ enum Registration {
         permits: Arc<NamePermit>,
         generation: u64,
     },
-    Waiter { flight: Arc<Flight> },
+    Waiter {
+        flight: Arc<Flight>,
+    },
     Closed,
     /// The process-wide flight bound rejected the new flight.
     Overloaded,
@@ -452,9 +461,9 @@ enum Registration {
 
 #[cfg(test)]
 mod gated_first_poll_tests {
-    use super::*;
     use super::super::descriptor::{EndpointKind, OperatorId, ProviderId};
     use super::plan::Step;
+    use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct GateClock;
@@ -533,7 +542,9 @@ mod gated_first_poll_tests {
             _limits: Limits,
         ) -> Pin<Box<dyn Future<Output = Result<AnswerSet, WireError>> + Send>> {
             self.inner.constructions.fetch_add(1, Ordering::SeqCst);
-            Box::pin(CountingAsk { inner: Arc::clone(&self.inner) })
+            Box::pin(CountingAsk {
+                inner: Arc::clone(&self.inner),
+            })
         }
     }
 
@@ -543,7 +554,10 @@ mod gated_first_poll_tests {
             fn wake(self: Arc<Self>) {}
         }
         let waker = std::task::Waker::from(Arc::new(NoopWake));
-        match fut.as_mut().poll(&mut std::task::Context::from_waker(&waker)) {
+        match fut
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(&waker))
+        {
             Poll::Ready(step) => Some(step),
             Poll::Pending => None,
         }

@@ -47,7 +47,12 @@ async fn recent_success_is_preferred_and_equal_rank_candidates_rotate() {
     let endpoints: Vec<EndpointDesc> = (1..=4u64).map(|p| endpoint(p, p)).collect();
     let scripts: Vec<(u64, Script)> = (1..=4u64).map(|p| (p, answer([5, 5, 5, 5], 60))).collect();
     let build = || {
-        make_selector_with_seed(endpoints.clone(), scripts.clone(), 1, shared_process_budget())
+        make_selector_with_seed(
+            endpoints.clone(),
+            scripts.clone(),
+            1,
+            shared_process_budget(),
+        )
     };
     let (selector, client, clock) = build();
     // Warm exactly two endpoints through one successful resolve; both share

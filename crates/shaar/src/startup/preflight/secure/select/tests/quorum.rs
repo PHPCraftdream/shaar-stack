@@ -192,8 +192,9 @@ async fn constructor_rejects_a_catalog_over_the_maximum_without_traffic() {
     // NoEligibleOperators with zero attempts.
     let count = MAX_ENDPOINTS + 1;
     let endpoints: Vec<EndpointDesc> = (1..=count as u64).map(|p| endpoint(p, p)).collect();
-    let scripts: Vec<(u64, Script)> =
-        (1..=count as u64).map(|p| (p, answer([5, 5, 5, 5], 60))).collect();
+    let scripts: Vec<(u64, Script)> = (1..=count as u64)
+        .map(|p| (p, answer([5, 5, 5, 5], 60)))
+        .collect();
     let (selector, client, _clock) = make_selector(endpoints, scripts);
     assert_eq!(
         selector.resolve("a.test".into(), None).await,

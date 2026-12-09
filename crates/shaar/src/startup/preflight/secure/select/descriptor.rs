@@ -40,9 +40,9 @@ impl CanonicalName {
         if canonical.split('.').any(|label| {
             label.is_empty()
                 || label.len() > 63
-                || !label.bytes().all(|byte| {
-                    byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'
-                })
+                || !label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
         }) {
             return Err(NameError);
         }
@@ -136,8 +136,14 @@ mod tests {
         for input in ["", ".", "a..b", "a..", "bad/name", "é.test"] {
             assert!(matches!(CanonicalName::parse(input), Err(NameError)));
         }
-        assert!(matches!(CanonicalName::parse(&"a".repeat(64)), Err(NameError)));
-        assert!(matches!(CanonicalName::parse(&"a".repeat(254)), Err(NameError)));
+        assert!(matches!(
+            CanonicalName::parse(&"a".repeat(64)),
+            Err(NameError)
+        ));
+        assert!(matches!(
+            CanonicalName::parse(&"a".repeat(254)),
+            Err(NameError)
+        ));
         let boundary = format!(
             "{}.{}.{}.{}",
             "a".repeat(63),
@@ -146,7 +152,10 @@ mod tests {
             "d".repeat(61),
         );
         assert_eq!(boundary.len(), 253);
-        assert_eq!(CanonicalName::parse(&boundary).unwrap().as_str(), boundary.as_str());
+        assert_eq!(
+            CanonicalName::parse(&boundary).unwrap().as_str(),
+            boundary.as_str()
+        );
         let too_long = format!(
             "{}.{}.{}.{}",
             "a".repeat(63),
@@ -157,7 +166,10 @@ mod tests {
         assert_eq!(too_long.len(), 254);
         assert!(matches!(CanonicalName::parse(&too_long), Err(NameError)));
         let dotted = format!("{boundary}.");
-        assert_eq!(CanonicalName::parse(&dotted).unwrap().as_str(), boundary.as_str());
+        assert_eq!(
+            CanonicalName::parse(&dotted).unwrap().as_str(),
+            boundary.as_str()
+        );
         assert_eq!(NameError.to_string(), "invalid name");
         assert_eq!(format!("{NameError:?}"), "NameError");
     }

@@ -17,13 +17,13 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 
-use super::super::descriptor::EndpointDesc;
-use super::super::health::{Availability, ProbeToken};
-use super::plan::{Step, Witness};
 use super::super::super::transport::{Limits, WireError};
 use super::super::super::wire::AnswerSet;
-use super::{ProbeGuard, Selector, ATTEMPT_MS};
+use super::super::descriptor::EndpointDesc;
+use super::super::health::{Availability, ProbeToken};
 use super::super::outcome::Outcome;
+use super::plan::{Step, Witness};
+use super::{ATTEMPT_MS, ProbeGuard, Selector};
 
 /// Why a permit acquisition gave up before admission.
 enum PermitStop {
@@ -63,32 +63,32 @@ pub(super) async fn run_attempt(
     let permit_results = {
         let (mut name_closed, mut process_closed) = (closed.clone(), closed.clone());
         tokio::try_join!(
-        async {
-            let permit = tokio::select! {
-                biased;
-                _ = name_closed.changed() => return Err(PermitStop::Closed),
-                _ = selector.clock.sleep_until_ms(attempt_window_deadline) => {
-                    // Classification is deferred: the winner is decided by
-                    // the absolute clock AFTER the select fires, so an exact
-                    // tie between batch and attempt window resolves to batch
-                    // expiry.
-                    return Err(PermitStop::WindowExpired);
-                }
-                permit = Arc::clone(&permits.semaphore).acquire_owned() => permit,
-            };
-            permit.map_err(|_| PermitStop::Closed)
-        },
-        async {
-            let permit = tokio::select! {
-                biased;
-                _ = process_closed.changed() => return Err(PermitStop::Closed),
-                _ = selector.clock.sleep_until_ms(attempt_window_deadline) => {
-                    return Err(PermitStop::WindowExpired);
-                }
-                permit = Arc::clone(&selector.budget.attempts).acquire_owned() => permit,
-            };
-            permit.map_err(|_| PermitStop::Closed)
-        },
+            async {
+                let permit = tokio::select! {
+                    biased;
+                    _ = name_closed.changed() => return Err(PermitStop::Closed),
+                    _ = selector.clock.sleep_until_ms(attempt_window_deadline) => {
+                        // Classification is deferred: the winner is decided by
+                        // the absolute clock AFTER the select fires, so an exact
+                        // tie between batch and attempt window resolves to batch
+                        // expiry.
+                        return Err(PermitStop::WindowExpired);
+                    }
+                    permit = Arc::clone(&permits.semaphore).acquire_owned() => permit,
+                };
+                permit.map_err(|_| PermitStop::Closed)
+            },
+            async {
+                let permit = tokio::select! {
+                    biased;
+                    _ = process_closed.changed() => return Err(PermitStop::Closed),
+                    _ = selector.clock.sleep_until_ms(attempt_window_deadline) => {
+                        return Err(PermitStop::WindowExpired);
+                    }
+                    permit = Arc::clone(&selector.budget.attempts).acquire_owned() => permit,
+                };
+                permit.map_err(|_| PermitStop::Closed)
+            },
         )
     };
     // Synchronous close-then-clock recheck AFTER `try_join!` returns, applied

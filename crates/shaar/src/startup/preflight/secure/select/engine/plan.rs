@@ -83,8 +83,11 @@ pub(super) fn snapshot_candidates(
             _ => {}
         }
     }
-    let last_success =
-        |index: usize| shared.health.last_success_ms(endpoints[index].endpoint_key());
+    let last_success = |index: usize| {
+        shared
+            .health
+            .last_success_ms(endpoints[index].endpoint_key())
+    };
     let mut ranked: Vec<(usize, bool, Option<u64>)> = picked
         .into_iter()
         .map(|(index, probe)| (index, probe, last_success(index)))

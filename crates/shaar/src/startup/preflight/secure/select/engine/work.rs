@@ -21,9 +21,9 @@ use tokio::sync::watch;
 use super::super::cache::MAX_TTL_SECS;
 use super::super::descriptor::CanonicalName;
 use super::super::outcome::{Outcome, VerifiedAddress};
-use super::plan::{Plan, Step, Witness, build_plan, common, independent, snapshot_candidates};
 use super::attempt::run_attempt;
-use super::{Selector, BATCH_MS, MAX_NAME_ATTEMPTS, MAX_TOTAL_NAME_ATTEMPTS};
+use super::plan::{Plan, Step, Witness, build_plan, common, independent, snapshot_candidates};
+use super::{BATCH_MS, MAX_NAME_ATTEMPTS, MAX_TOTAL_NAME_ATTEMPTS, Selector};
 
 /// Wrap the shared flight poll with one caller's independent deadline. An
 /// already-expired caller returns `Deadline` (or `Closed` when the sticky
@@ -264,18 +264,16 @@ fn handle_step(
     saw_admission_timeout: &mut bool,
 ) -> Option<Outcome> {
     match step {
-        Step::Witnessed(witness) => {
-            agree(
-                selector,
-                name,
-                witness,
-                witnesses,
-                batch_deadline,
-                selector.clock.now_ms(),
-                generation,
-            )
-            .map(Outcome::Verified)
-        }
+        Step::Witnessed(witness) => agree(
+            selector,
+            name,
+            witness,
+            witnesses,
+            batch_deadline,
+            selector.clock.now_ms(),
+            generation,
+        )
+        .map(Outcome::Verified),
         Step::Failed => None,
         Step::AttemptTimeout => {
             *saw_attempt_timeout = true;
@@ -337,10 +335,7 @@ fn agree(
     generation: u64,
 ) -> Option<VerifiedAddress> {
     // Strict expiration: expiry equal to the clock is already expired.
-    if now_ms >= batch_deadline
-        || witness.expires_at_ms <= now_ms
-        || witness.addresses.is_empty()
-    {
+    if now_ms >= batch_deadline || witness.expires_at_ms <= now_ms || witness.addresses.is_empty() {
         return None;
     }
     for prior in witnesses.iter() {

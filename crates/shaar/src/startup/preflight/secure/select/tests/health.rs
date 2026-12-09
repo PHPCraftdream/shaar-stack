@@ -65,7 +65,9 @@ async fn concurrent_resolves_never_share_a_half_open_probe_slot() {
     // Exactly one probe attempt per endpoint, observable by name and count.
     let log = client.call_log();
     assert_eq!(
-        log.iter().filter(|(_, _, name)| name == "probe.test").count(),
+        log.iter()
+            .filter(|(_, _, name)| name == "probe.test")
+            .count(),
         2
     );
     assert!(log.iter().all(|(_, _, name)| name != "cool.test"));
@@ -82,7 +84,10 @@ async fn concurrent_resolves_never_share_a_half_open_probe_slot() {
     // attempts released their slots.
     client.release_all();
     assert_eq!(leader.await.expect("leader join"), Outcome::NoQuorum);
-    assert_eq!(other.await.expect("other join"), Outcome::NoEligibleOperators);
+    assert_eq!(
+        other.await.expect("other join"),
+        Outcome::NoEligibleOperators
+    );
     assert_eq!(client.call_count(), 4);
     // Two calls per endpoint across the whole scenario: the warm pair and
     // the probe pair, never a third probe while slots were held.
@@ -109,8 +114,7 @@ async fn rate_limited_operator_cooldown_spans_independent_selectors() {
     let limited = || Script::Fail(WireError::RateLimited);
     let ok = || Script::Answer(vec![Ipv4Addr::new(5, 5, 5, 5)], 60);
     let endpoints: Vec<EndpointDesc> = (1..=3u64).map(|p| endpoint(p, p)).collect();
-    let scripts: Vec<(u64, Script)> =
-        vec![(1, limited()), (2, ok()), (3, ok())];
+    let scripts: Vec<(u64, Script)> = vec![(1, limited()), (2, ok()), (3, ok())];
     let budget = shared_process_budget();
     let (first, client_a, _clock_a) =
         make_selector_with_budget(endpoints.clone(), scripts, budget.clone());
@@ -124,8 +128,7 @@ async fn rate_limited_operator_cooldown_spans_independent_selectors() {
     // Second INDEPENDENT selector, same process budget: operator 1's
     // cooldown is already active process-wide, so provider 1 is never
     // attempted and the resolve still succeeds from providers 2 and 3.
-    let fresh_scripts: Vec<(u64, Script)> =
-        vec![(1, ok()), (2, ok()), (3, ok())];
+    let fresh_scripts: Vec<(u64, Script)> = vec![(1, ok()), (2, ok()), (3, ok())];
     let (second, client_b, _clock_b) =
         make_selector_with_budget(endpoints.clone(), fresh_scripts, budget);
     assert_eq!(
@@ -138,8 +141,7 @@ async fn rate_limited_operator_cooldown_spans_independent_selectors() {
         "second selector must not call the rate-limited operator"
     );
     // A selector with a FRESH budget does NOT inherit the cooldown.
-    let fresh_scripts: Vec<(u64, Script)> =
-        vec![(1, ok()), (2, ok()), (3, ok())];
+    let fresh_scripts: Vec<(u64, Script)> = vec![(1, ok()), (2, ok()), (3, ok())];
     let (third, client_c, _clock_c) =
         make_selector_with_budget(endpoints, fresh_scripts, shared_process_budget());
     assert_eq!(
@@ -201,8 +203,7 @@ async fn reset_on_one_selector_invalidates_the_other_selectors_stale_attempts() 
     let budget = shared_process_budget();
     let (selector_a, _client_a, _clock_a) =
         make_selector_with_budget(endpoints.clone(), scripts.clone(), budget.clone());
-    let (selector_b, client_b, clock_b) =
-        make_selector_with_budget(endpoints, scripts, budget);
+    let (selector_b, client_b, clock_b) = make_selector_with_budget(endpoints, scripts, budget);
     // Park selector B's pair in flight, holding both attempt windows.
     client_b.arm();
     let leader = tokio::spawn({

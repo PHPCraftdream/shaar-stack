@@ -49,10 +49,12 @@ impl FakeClock {
         let mut prev = self.now_ms.load(Ordering::Relaxed);
         let now = loop {
             let next = prev.saturating_add(ms);
-            match self
-                .now_ms
-                .compare_exchange_weak(prev, next, Ordering::Relaxed, Ordering::Relaxed)
-            {
+            match self.now_ms.compare_exchange_weak(
+                prev,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
                 Ok(_) => break next,
                 Err(actual) => prev = actual,
             }

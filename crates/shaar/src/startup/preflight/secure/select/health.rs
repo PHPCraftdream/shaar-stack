@@ -100,7 +100,9 @@ pub(super) struct Health {
 
 impl Health {
     pub(super) fn new(seed: u64) -> Self {
-        Self { inner: Arc::new(Mutex::new(HealthState::new(seed))) }
+        Self {
+            inner: Arc::new(Mutex::new(HealthState::new(seed))),
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HealthState> {
@@ -133,8 +135,13 @@ impl Health {
     }
 
     /// Records a bounded attempt failure against the shared state.
-    pub(super) fn record_failure(&self, key: EndpointKey, operator: OperatorId,
-        now_ms: u64, error: WireError) {
+    pub(super) fn record_failure(
+        &self,
+        key: EndpointKey,
+        operator: OperatorId,
+        now_ms: u64,
+        error: WireError,
+    ) {
         self.lock().record_failure(key, operator, now_ms, error)
     }
 
@@ -279,9 +286,7 @@ impl HealthState {
             State::Healthy => Availability::Usable,
             // Sentinel-aware: a u64::MAX cooldown (saturated expiry) is
             // active even at now == u64::MAX.
-            State::Cooldown { until_ms, .. }
-                if cooldown_active(*until_ms, now_ms) =>
-            {
+            State::Cooldown { until_ms, .. } if cooldown_active(*until_ms, now_ms) => {
                 Availability::CooldownUntil(*until_ms)
             }
             State::Cooldown { .. } if self.records[index].1.reservation.is_some() => {
@@ -417,11 +422,8 @@ impl HealthState {
         } else if self.operator_cooldown.len() < MAX_OPERATOR_COOLDOWNS {
             self.operator_cooldown.insert(operator, until);
         } else {
-            self.overflow_operator_until = Some(
-                self.overflow_operator_until
-                    .unwrap_or(0)
-                    .max(until),
-            );
+            self.overflow_operator_until =
+                Some(self.overflow_operator_until.unwrap_or(0).max(until));
         }
     }
 
@@ -436,9 +438,7 @@ impl HealthState {
             record.reservation.is_none()
                 && match &record.state {
                     State::Healthy => true,
-                    State::Cooldown { until_ms, .. } => {
-                        !cooldown_active(*until_ms, now_ms)
-                    }
+                    State::Cooldown { until_ms, .. } => !cooldown_active(*until_ms, now_ms),
                 }
         });
         if let Some(index) = evict {

@@ -400,7 +400,11 @@ impl Flight {
         // selector's pre-reset flights too. An exhausted epoch never
         // re-matches.
         let published = match shared.health.if_epoch(flight.generation, |_health| {
-            let gated = if shared.closed { Outcome::Closed } else { outcome };
+            let gated = if shared.closed {
+                Outcome::Closed
+            } else {
+                outcome
+            };
             Self::record_done(state, gated)
         }) {
             Some(published) => published,
