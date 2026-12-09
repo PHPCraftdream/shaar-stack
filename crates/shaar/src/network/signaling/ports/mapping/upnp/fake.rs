@@ -127,6 +127,7 @@ impl Drop for Fake {
         for task in &self.tasks {
             task.abort();
         }
+        super::forget_search_endpoint(self.ssdp);
     }
 }
 
@@ -185,6 +186,9 @@ pub(super) async fn start(script: Script) -> Fake {
     let http = listener.local_addr().unwrap();
     let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let ssdp = udp.local_addr().unwrap();
+    // The endpoint is registered before any mapping can search it, so every `search()`
+    // invocation is counted from the first one on.
+    super::note_search_endpoint(ssdp);
     let log = Arc::new(Mutex::new(Log::default()));
     let posts_notify = Arc::new(Notify::new());
     let script = Arc::new(script);
@@ -197,7 +201,10 @@ pub(super) async fn start(script: Script) -> Fake {
             if !buffer[..length].starts_with(b"M-SEARCH") {
                 continue;
             }
-            ssdp_log.lock().unwrap().searches += 1;
+            {
+                let mut log = ssdp_log.lock().unwrap();
+                log.searches += 1;
+            }
             if ssdp_script.ssdp_answers {
                 let host = ssdp_script.location_host.as_deref().unwrap_or("127.0.0.1");
                 let reply = format!(
