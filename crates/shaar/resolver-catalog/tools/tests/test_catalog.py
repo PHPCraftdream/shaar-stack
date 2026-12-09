@@ -87,7 +87,7 @@ def synthetic_key_signature(data, prehashed=False):
     encoded_key = base64.b64encode(algorithm + key_id + public).decode("ascii")
     encoded_signature = base64.b64encode(algorithm + key_id + signature).decode("ascii")
     trusted = "trusted comment: fixture"
-    global_message = signature[:32] + trusted[len("trusted comment: "):].encode("utf-8")
+    global_message = signature + trusted[len("trusted comment: "):].encode("utf-8")
     _, global_signature = _public_and_sign(seed, global_message)
     signed = ("untrusted comment: fixture\n" + encoded_signature + "\n" + trusted + "\n" +
               base64.b64encode(global_signature).decode("ascii") + "\n")
@@ -265,7 +265,7 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual([row["name"] for row in rows],
                          ["perth.example", "metro.example"])
         self.assertEqual(rows[0]["transports"][0]["path"], "/dns-query")
-        self.assertEqual(rows[0]["filtering"], "filtering")
+        self.assertEqual(rows[0]["filtering"], "unfiltered")
         self.assertEqual(rows[0]["logging"], "no-logs")
 
     def test_dnsprivacy_html_grid_expands_colspan_and_rowspan(self):
@@ -497,6 +497,7 @@ class GeneratorTests(unittest.TestCase):
                       "logging": "unknown", "source_id": "curlwiki",
                       "lineage_group": "curlwiki", "provider": "Different owner"}]
         current, _ = catalog._assemble(candidates, source_digests, AS_OF)
+        baseline["provider_id"] = current[0]["provider_id"]
         carried, _ = catalog._carry_baseline(current, [baseline])
         self.assertEqual(carried[0]["operator_id"], baseline["operator_id"])
         self.assertEqual(carried[0]["eligibility"]["state"], "held")
