@@ -1,0 +1,18 @@
+name: Dependency advisories
+description: Report-only check of the locked dependencies against the RustSec advisory database.
+runs:
+  using: composite
+  steps:
+    - name: Test the advisory reader
+      shell: bash
+      run: python -I -m unittest discover -s .github/actions/dependency-advisories -p 'test_*.py'
+    - name: Report locked RustSec advisories
+      shell: bash
+      run: |
+        db="$RUNNER_TEMP/advisory-db"
+        if timeout 120s git clone --depth 1 https://github.com/rustsec/advisory-db "$db"; then
+          python -I .github/actions/dependency-advisories/advisories.py --lock Cargo.lock --database "$db" \
+            || echo "::warning::the advisory report could not read the database"
+        else
+          echo "::warning::the advisory database was unreachable, no advisory report for this run"
+        fi
