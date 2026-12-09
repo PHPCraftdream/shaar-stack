@@ -14,6 +14,8 @@ use iroh_base::EndpointId;
 use shaar_ygg::{YggBridge, YggPump};
 use tokio::sync::{mpsc, oneshot, watch};
 
+#[cfg(test)]
+use crate::native_discovery::runtime::owner::LOOKUP_BOUND;
 use crate::native_discovery::runtime::owner::{ResolvedAddresses, RuntimeError, RuntimeOwner};
 use crate::native_discovery::runtime::publisher::PublicationStatus;
 use crate::network::signaling::RelayOperations;
@@ -579,21 +581,27 @@ impl SharedResources {
         operation.release(relay).await
     }
 
+    /// Clones the composition status watch, so a held lookup can stop on `Status::Closed`.
+    /// Synchronous and cancel-safe: it never takes the slot lock.
+    pub(crate) fn status_receiver(&self) -> watch::Receiver<Status> {
+        self.shared.status_rx.clone()
+    }
+
+    /// Retained bound-based convenience resolve: its callers are in-crate tests only.
+    #[cfg(test)]
     pub(crate) async fn resolve(&self, key: EndpointId) -> Result<ResolvedAddresses, RuntimeError> {
-        self.resolve_with_freshness(key, false).await
+        self.resolve_until(key, false, tokio::time::Instant::now() + LOOKUP_BOUND)
+            .await
     }
 
-    pub(crate) async fn resolve_fresh(
-        &self,
-        key: EndpointId,
-    ) -> Result<ResolvedAddresses, RuntimeError> {
-        self.resolve_with_freshness(key, true).await
-    }
-
-    async fn resolve_with_freshness(
+    /// Resolves with an explicit absolute deadline (leaf LOOKUP-RETRY-1): the maintenance
+    /// handler passes it to the owner, so the actual backend walk stops at the cutoff the
+    /// caller chose, never at a fresh per-walk deadline. Cancel-safe: no.
+    pub(crate) async fn resolve_until(
         &self,
         key: EndpointId,
         fresh: bool,
+        deadline: tokio::time::Instant,
     ) -> Result<ResolvedAddresses, RuntimeError> {
         let commands = slot_lock(&self.shared.slot)
             .resources
@@ -601,7 +609,7 @@ impl SharedResources {
             .and_then(|resources| resources.maintenance.as_ref())
             .map(|maintenance| maintenance.commands.clone())
             .ok_or(RuntimeError::Closed)?;
-        Maintenance::resolve(&commands, key, fresh).await
+        Maintenance::resolve_until(&commands, key, fresh, deadline).await
     }
 
     #[cfg_attr(
