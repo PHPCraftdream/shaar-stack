@@ -13,8 +13,10 @@ use n0_mainline::{MutableItem, OwnedDht, OwnedPutAdmissionError, OwnedPutError};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
+/// Widen for the held lookup's typed cache-miss classification; no behavior change.
+pub(crate) use self::resolver::ResolveError;
+use self::resolver::ResolverState;
 pub(crate) use self::resolver::{ReflexiveTally, ResolvedAddresses};
-use self::resolver::{ResolveError, ResolverState};
 use super::super::address::SnapshotError;
 #[cfg(test)]
 use super::clock::TestClock;
@@ -48,25 +50,6 @@ impl RuntimeError {
     /// A payload-free token for a failed record lookup or publication, for the operator trace.
     pub(crate) fn trace_token(&self) -> String {
         flight::trace_token(self)
-    }
-
-    /// Whether this is the typed empty-record cache miss, matched by enum structure and never
-    /// by the rendered trace token.
-    pub(crate) fn is_cache_miss(&self) -> bool {
-        matches!(
-            self,
-            RuntimeError::Resolve(ResolveError::Policy(
-                crate::native_discovery::policy::RecordError::CacheMiss,
-            ))
-        )
-    }
-
-    /// Builds the real typed cache miss so in-crate tests can feed it without networking.
-    #[cfg(test)]
-    pub(crate) fn cache_miss_for_tests() -> Self {
-        RuntimeError::Resolve(ResolveError::Policy(
-            crate::native_discovery::policy::RecordError::CacheMiss,
-        ))
     }
 }
 
