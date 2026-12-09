@@ -117,11 +117,7 @@ impl super::KrpcSocket {
         operation: OperationId,
         deadline: tokio::time::Instant,
     ) -> Result<(), ResourceError> {
-        self.owned
-            .as_mut()
-            .ok_or(ResourceError::RpcLimit)?
-            .resources
-            .register_owned_deadline(operation, deadline)
+        self.owned.as_mut().ok_or(ResourceError::RpcLimit)?.resources.register_owned_deadline(operation, deadline)
     }
 
     pub(crate) fn extend_owned_deadline(
@@ -129,11 +125,7 @@ impl super::KrpcSocket {
         operation: OperationId,
         deadline: tokio::time::Instant,
     ) -> Result<(), ResourceError> {
-        self.owned
-            .as_mut()
-            .ok_or(ResourceError::RpcLimit)?
-            .resources
-            .extend_owned_deadline(operation, deadline)
+        self.owned.as_mut().ok_or(ResourceError::RpcLimit)?.resources.extend_owned_deadline(operation, deadline)
     }
 
     pub(crate) fn owned_deadline(&self, operation: OperationId) -> Option<tokio::time::Instant> {
@@ -147,9 +139,7 @@ impl super::KrpcSocket {
     }
 
     pub(crate) fn owned_get_rounds(&self, operation: OperationId) -> u8 {
-        self.owned
-            .as_ref()
-            .map_or(0, |owned| owned.resources.owned_get_rounds(operation))
+        self.owned.as_ref().map_or(0, |owned| owned.resources.owned_get_rounds(operation))
     }
 
     /// Query rounds an owned operation may run: the maintenance operation (a lookup of the
@@ -170,9 +160,7 @@ impl super::KrpcSocket {
     /// RPCs the owned operation may still admit; a query round visits at most this many
     /// candidates and leaves the rest for its next round instead of tripping the cap.
     pub(crate) fn owned_rpc_room(&self, operation: OperationId) -> usize {
-        self.owned
-            .as_ref()
-            .map_or(0, |owned| owned.resources.operation_rpc_room(operation))
+        self.owned.as_ref().map_or(0, |owned| owned.resources.operation_rpc_room(operation))
     }
 
     pub(crate) fn admit_owned_get_round(
@@ -539,7 +527,11 @@ impl super::KrpcSocket {
         }
     }
 
-    pub(crate) fn cancel_owned_operation(&mut self, operation: OperationId) {
+    /// Request-cancel an owned operation: one scan of the operation's transaction ids,
+    /// a clear of the operation's error bookkeeping, and cancellation of those ids. It
+    /// does NOT finish the diagnostic walk or retire the deadline, so the caller can
+    /// buffer trace decisions on the still-open walk before finishing it explicitly.
+    pub(crate) fn request_cancel_owned_operation(&mut self, operation: OperationId) {
         let tids = self.owned.as_ref().map_or_else(Vec::new, |owned| {
             owned.resources.cancel_operation(operation)
         });
@@ -550,6 +542,14 @@ impl super::KrpcSocket {
             }
         }
         self.cancel_owned_transactions(&tids);
+    }
+
+    /// Cancel an operation and retire its deadline: the request-cancel above does the
+    /// single scan-and-cancel, then the retirement finishes the walk (`Cancelled`) and
+    /// drops the deadline. Use `request_cancel_owned_operation` when the caller must
+    /// buffer trace decisions or finish the walk with a classified status first.
+    pub(crate) fn cancel_owned_operation(&mut self, operation: OperationId) {
+        self.request_cancel_owned_operation(operation);
         self.retire_owned_deadline(operation);
     }
 
@@ -680,9 +680,7 @@ impl super::KrpcSocket {
     }
 
     pub(crate) fn take_owned_operation_errors(&mut self) -> Vec<(OperationId, ResourceError)> {
-        self.owned.as_mut().map_or_else(Vec::new, |owned| {
-            owned.operation_errors.drain().collect()
-        })
+        self.owned.as_mut().map_or_else(Vec::new, |owned| owned.operation_errors.drain().collect())
     }
 
     pub(crate) fn take_owned_failure(&mut self) -> Option<ResourceError> {

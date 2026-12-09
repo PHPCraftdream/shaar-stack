@@ -13,7 +13,8 @@ use crate::core::put_query::PutQuery;
 use crate::core::{PutError, PutQueryError};
 use crate::resource::{
     HolderLease, OperationId, OwnedQueryCompletion, RequestBudget, RequestLease, RequestReply,
-    ResourceError, ResultBudget, ResultLease, StoreBudget, VisitedLease,
+    ReseedDecision, ReseedReason, ResourceError, ResultBudget, ResultLease, StoreBudget,
+    VisitedLease,
 };
 
 #[path = "owned_resources/admission.rs"]
@@ -51,7 +52,8 @@ struct PendingAdmission {
 pub(super) struct PendingPut {
     pub(super) target: Id,
     pub(super) request: crate::common::PutMutableRequestArguments,
-    pub(super) reply: tokio::sync::oneshot::Sender<Result<crate::resource::ChargedPutReceiver, ResourceError>>,
+    pub(super) reply:
+        tokio::sync::oneshot::Sender<Result<crate::resource::ChargedPutReceiver, ResourceError>>,
     pub(super) cleanup: tokio::sync::oneshot::Sender<()>,
     pub(super) cancel: tokio::sync::oneshot::Receiver<()>,
     pub(super) request_lease: Arc<RequestLease>,
@@ -60,7 +62,9 @@ pub(super) struct PendingPut {
 #[derive(Debug)]
 pub(super) struct ActivePut {
     pub(super) operation: OperationId,
-    pub(super) result: tokio::sync::oneshot::Sender<Result<crate::resource::OwnedPutCompletion, crate::resource::OwnedPutError>>,
+    pub(super) result: tokio::sync::oneshot::Sender<
+        Result<crate::resource::OwnedPutCompletion, crate::resource::OwnedPutError>,
+    >,
     pub(super) cleanup: tokio::sync::oneshot::Sender<()>,
     pub(super) cancel: tokio::sync::oneshot::Receiver<()>,
     pub(super) result_lease: Arc<ResultLease>,
@@ -114,23 +118,66 @@ pub(crate) struct OwnedActor {
     reseed_parks: HashMap<Id, ParkedReseed>,
     /// Operations that already used their single re-seed offer.
     reseed_used: HashSet<OperationId>,
+    /// Operations whose re-seed offer was actually attempted (the table was really
+    /// offered to the shortlist). A marker alone without an attempted offer means the
+    /// offer never happened, so a later finish may report `already-used` (finding 10).
+    reseed_offered: HashSet<OperationId>,
+    /// Diagnostic-only initial shortlist per re-seed-mode operation (keyed trace); bounded.
+    reseed_initial: HashMap<OperationId, u8>,
+    /// True only while `reseed_initial` holds at least one entry; lets key-off paths
+    /// skip the per-operation map lookup entirely.
+    reseed_trace_active: bool,
+    /// Diagnostic-only pending marker per operation whose re-seed offer was jitter-deferred:
+    /// the `owned_get_rounds` value at deferral. At most one entry per live operation; an
+    /// actual later round increase emits the delayed `scheduled` decision exactly once.
+    reseed_deferred_rounds: HashMap<OperationId, u8>,
+    /// Test-only override that lets a fixture tracker record keyed decisions without the
+    /// process key; set only by `owned_enable_reseed_trace_for_test` (finding 2).
+    #[cfg(test)]
+    reseed_trace_for_test: bool,
     request_budget: Arc<RequestBudget>,
     publication_observer: crate::resource::Observer,
 }
 
+/// Why `prune_waiters` removed its most recent waiter: a sender already closed by the
+/// caller is a cancellation, a deadline prune is an expiry.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum WaiterRemovalReason {
+    #[default]
+    None,
+    Cancelled,
+    Deadline,
+}
+
+/// The reason of `prune_waiters`' last actual removal, so the caller that observes an
+/// emptied waiters list classifies the removal that emptied it — a list emptied only
+/// by expiry reports `Deadline` even if earlier closed waiters were also removed
+/// (finding 5).
+#[derive(Debug, Default)]
+struct PrunedWaiters {
+    last_removal: WaiterRemovalReason,
+}
+
 impl OwnedActor {
-    fn prune_waiters(waiters: &mut Vec<OwnedWaiter>, now: tokio::time::Instant) {
+    fn prune_waiters(
+        waiters: &mut Vec<OwnedWaiter>,
+        now: tokio::time::Instant,
+    ) -> PrunedWaiters {
+        let mut pruned = PrunedWaiters::default();
         let mut index = 0;
         while index < waiters.len() {
             if waiters[index].sender.is_closed() {
                 waiters.swap_remove(index);
+                pruned.last_removal = WaiterRemovalReason::Cancelled;
             } else if now >= waiters[index].deadline {
+                pruned.last_removal = WaiterRemovalReason::Deadline;
                 let waiter = waiters.swap_remove(index);
                 let _ = waiter.sender.send(Err(ResourceError::DeadlineExceeded));
             } else {
                 index += 1;
             }
         }
+        pruned
     }
 
     pub(crate) fn owned_request_budget(&self) -> Arc<RequestBudget> {
@@ -208,15 +255,57 @@ impl OwnedActor {
             active_puts: HashMap::new(),
             reseed_parks: HashMap::new(),
             reseed_used: HashSet::new(),
+            reseed_offered: HashSet::new(),
+            reseed_initial: HashMap::new(),
+            reseed_trace_active: false,
+            reseed_deferred_rounds: HashMap::new(),
+            #[cfg(test)]
+            reseed_trace_for_test: false,
             request_budget,
             publication_observer,
         }
     }
 
+    /// Retires the per-walk trace metadata of `operation` unconditionally: the
+    /// `Overlap reseed` decisions belong to one walk, so they die with the walk even
+    /// when a shared PUT keeps the operation itself live (finding 6). Bounded maps.
+    fn retire_reseed_trace(&mut self, operation: OperationId) {
+        // The maps only ever fill while the gate is on, so a key-off retirement does no
+        // map work at all (finding 8).
+        if !self.reseed_trace_active {
+            return;
+        }
+        self.reseed_initial.remove(&operation);
+        self.reseed_deferred_rounds.remove(&operation);
+        if self.reseed_initial.is_empty() {
+            self.reseed_trace_active = false;
+        }
+    }
+
+    /// Whether keyed re-seed trace metadata may be recorded at all: the process key is
+    /// on (the production diagnostic), or a test explicitly enabled the per-actor
+    /// override. Key-off production walks short-circuit here and write no map (finding 2).
+    #[cfg(test)]
+    fn reseed_trace_gate(&self) -> bool {
+        crate::resource::overlap_enabled() || self.reseed_trace_for_test
+    }
+
+    #[cfg(not(test))]
+    fn reseed_trace_gate(&self) -> bool {
+        crate::resource::overlap_enabled()
+    }
+
     /// Drops the once-per-operation re-seed marker once no ordinary walk, maintenance
     /// walk or active PUT still runs `operation`. A marker of an operation prolonged by
-    /// an active or shared PUT is kept while that operation stays live.
+    /// an active or shared PUT is kept while that operation stays live. The per-walk
+    /// trace metadata is retired through `retire_reseed_trace` by every caller.
     fn retire_reseed_marker(&mut self, operation: OperationId) {
+        // Capture the gate before `retire_reseed_trace` runs: that call may clear
+        // `reseed_trace_active` (when the last `reseed_initial` entry is removed),
+        // which would otherwise leave this operation's `reseed_offered` entry behind.
+        // Capturing before preserves key-off behavior: no lookup/removal when off.
+        let trace_active = self.reseed_trace_active;
+        self.retire_reseed_trace(operation);
         let live = self.operations.values().any(|candidate| *candidate == operation)
             || self.maintenance == Some(operation)
             || self
@@ -225,7 +314,38 @@ impl OwnedActor {
                 .any(|active| active.operation == operation);
         if !live {
             self.reseed_used.remove(&operation);
+            // `reseed_offered` only ever fills while the trace gate is on (finding 10),
+            // so a key-off production retirement does no lookup or removal on it (finding 8).
+            if trace_active {
+                self.reseed_offered.remove(&operation);
+            }
         }
+    }
+
+    /// Whether `operation` carries keyed re-seed trace metadata. The actor-level
+    /// flag short-circuits before the map lookup, so key-off walks do no lookup.
+    pub(crate) fn reseed_trace_traced(&self, operation: OperationId) -> bool {
+        self.reseed_trace_active && self.reseed_initial.contains_key(&operation)
+    }
+
+    /// Whether the single re-seed offer of `operation` was actually attempted; the
+    /// marker alone proves nothing (a park sets it before any offer).
+    fn reseed_offer_attempted(&self, operation: OperationId) -> bool {
+        self.reseed_offered.contains(&operation)
+    }
+
+    /// Records the diagnostic-only pending marker of a jitter-deferred re-seed offer:
+    /// the walk's `owned_get_rounds` at deferral. A no-op for untraced operations, so
+    /// the map stays bounded by the traced live operations.
+    fn mark_reseed_deferred(&mut self, operation: OperationId, rounds: u8) {
+        if self.reseed_initial.contains_key(&operation) {
+            self.reseed_deferred_rounds.insert(operation, rounds);
+        }
+    }
+
+    /// Removes and returns the pending deferral marker of `operation`.
+    fn take_reseed_deferred(&mut self, operation: OperationId) -> Option<u8> {
+        self.reseed_deferred_rounds.remove(&operation)
     }
 
     fn operation_capacity_available(&self) -> bool {
@@ -424,6 +544,26 @@ impl Actor {
     #[cfg(test)]
     pub(crate) fn owned_test_socket(&mut self) -> &mut crate::actor::socket::KrpcSocket {
         &mut self.socket
+    }
+
+    /// Test-only: enables this actor's keyed re-seed trace override, so a fixture
+    /// tracker installed on the owned socket records decisions without the process
+    /// key, the environment or any global state (finding 2).
+    #[cfg(test)]
+    pub(crate) fn owned_enable_reseed_trace_for_test(&mut self) {
+        if let Some(owner) = self.owned_resources.as_mut() {
+            owner.reseed_trace_for_test = true;
+        }
+    }
+
+    /// Test-only: whether `operation` still carries keyed re-seed trace metadata.
+    /// `reseed_trace_traced` is `pub(crate)` on the owned resources, but the field
+    /// holding them is private to this module (finding 6).
+    #[cfg(test)]
+    pub(crate) fn owned_reseed_trace_traced_for_test(&self, operation: OperationId) -> bool {
+        self.owned_resources
+            .as_ref()
+            .is_some_and(|owner| owner.reseed_trace_traced(operation))
     }
 
     /// Test-only: disables periodic node maintenance so a loopback walk harness only

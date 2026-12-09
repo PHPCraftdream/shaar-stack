@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #![forbid(unsafe_code)]
 
-//! Conditional re-seed of a still-open GET (explicit admission mode only): a normally finished empty batch offers the grown ordinary routing table to the same shortlist once, at once or after a park bounded by min(original deadline, walk creation + 10 s).
+//! Conditional re-seed of a still-open GET (admission mode only): a finished empty batch
+//! once offers the grown table to the same shortlist, at once or parked until
+//! min(deadline, walk start + 10 s).
 
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
@@ -17,9 +19,94 @@ use crate::common::{
     MessageType, MutableItem, NoValuesResponseArguments, Node, ResponseSpecific,
 };
 use crate::resource::{OwnedQueryCompletion, RequestReply, ResourceError};
+#[cfg(test)]
+#[derive(Default, Debug)]
+pub(super) struct Decision {
+    decision: Option<String>,
+    reason: Option<String>,
+    round: Option<u64>,
+    outcome: Option<String>,
+}
 
 #[cfg(test)]
-pub(super) type ChargedReply = Result<Result<OwnedQueryCompletion, ResourceError>, oneshot::error::RecvError>;
+impl tracing::field::Visit for Decision {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        match field.name() {
+            "decision" => self.decision = Some(value.to_owned()),
+            "reason" => self.reason = Some(value.to_owned()),
+            "outcome" => self.outcome = Some(value.to_owned()),
+            _ => {}
+        }
+    }
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        if field.name() == "round" {
+            self.round = Some(value);
+        }
+    }
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "decision" {
+            self.decision = Some(format!("{value:?}"));
+        }
+    }
+}
+
+#[cfg(test)]
+struct Collect(std::sync::Arc<std::sync::Mutex<Vec<Decision>>>);
+#[cfg(test)]
+impl tracing::Subscriber for Collect {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool { true }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        if event.metadata().target() != "n0_mainline::resource::overlap" { return; }
+        let mut seen = Decision::default();
+        event.record(&mut seen);
+        self.0.lock().unwrap().push(seen);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[cfg(test)]
+pub(super) fn decisions_of(run: impl FnOnce()) -> Vec<Decision> {
+    let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    tracing::subscriber::with_default(Collect(std::sync::Arc::clone(&events)), run);
+    std::mem::take(&mut *events.lock().unwrap())
+}
+#[cfg(test)]
+fn decision_rows(events: &[Decision]) -> Vec<(&str, &str, u64)> {
+    events.iter().filter_map(|event| {
+        let decision = event.decision.as_deref()?;
+        let reason = event.reason.as_deref().expect("reason record");
+        let round = event.round.expect("round record");
+        Some((decision, reason, round))
+    }).collect()
+}
+#[cfg(test)]
+pub(super) fn assert_reseed_trace(events: &[Decision], expected: &[(&str, &str, u64)]) {
+    assert_eq!(decision_rows(events), expected, "{events:?}");
+}
+#[cfg(test)]
+pub(super) fn reply_outcomes(events: &[Decision]) -> Vec<&str> {
+    events.iter().filter_map(|event| event.outcome.as_deref()).collect()
+}
+#[cfg(test)]
+pub(super) fn traced_actor(bootstrap: std::net::SocketAddrV4) -> Actor {
+    let mut actor = actor(bootstrap);
+    actor.owned_enable_reseed_trace_for_test();
+    actor.socket.owned_install_walk_tracker_for_test(crate::resource::WalkTracker::for_test());
+    actor
+}
+
+#[path = "reseed_tests/protocol_tests.rs"]
+mod protocol_tests;
+
+#[cfg(test)]
+pub(super) type ChargedReply =
+    Result<Result<OwnedQueryCompletion, ResourceError>, oneshot::error::RecvError>;
 
 fn loopback() -> SocketAddrV4 {
     SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)
@@ -35,10 +122,7 @@ pub(super) fn captured_peer() -> (tokio::net::UdpSocket, SocketAddrV4) {
         SocketAddr::V4(address) => address,
         SocketAddr::V6(_) => unreachable!("IPv4 capture bind"),
     };
-    (
-        tokio::net::UdpSocket::from_std(socket).expect("register capture peer"),
-        address,
-    )
+    (tokio::net::UdpSocket::from_std(socket).expect("register capture peer"), address)
 }
 
 fn captured_peers(count: usize) -> (Vec<tokio::net::UdpSocket>, Vec<SocketAddrV4>) {
@@ -136,17 +220,10 @@ fn assert_round_limits(actor: &Actor, operation: crate::resource::OperationId, c
 #[cfg(test)]
 pub(super) async fn answer(peer: &tokio::net::UdpSocket, actor: &mut Actor, response: Message) {
     let destination = actor.socket.local_addr();
-    peer.send_to(
-        &response.to_bytes().expect("encode response"),
-        destination,
-    )
-    .await
-    .expect("send response");
-    let (decoded, from) = actor
-        .socket
-        .recv_from()
+    peer.send_to(&response.to_bytes().expect("encode response"), destination)
         .await
-        .expect("response arrives at actor");
+        .expect("send response");
+    let (decoded, from) = actor.socket.recv_from().await.expect("response arrives at actor");
     let transaction_id = decoded.transaction_id;
     actor.process_message(decoded, from);
     actor.owned_note_response(transaction_id);
@@ -163,13 +240,11 @@ fn empty_get_response_from(transaction_id: u32, responder_id: [u8; 20]) -> Messa
         version: None,
         requester_ip: None,
         read_only: false,
-        message_type: MessageType::Response(ResponseSpecific::NoValues(
-            NoValuesResponseArguments {
-                responder_id: Id::from(responder_id),
-                token: vec![9, 8].into_boxed_slice(),
-                nodes: None,
-            },
-        )),
+        message_type: MessageType::Response(ResponseSpecific::NoValues(NoValuesResponseArguments {
+            responder_id: Id::from(responder_id),
+            token: vec![9, 8].into_boxed_slice(),
+            nodes: None,
+        })),
     }
 }
 
@@ -181,15 +256,14 @@ fn record_get_response(transaction_id: u32, record: &MutableItem) -> Message {
         read_only: false,
         message_type: MessageType::Response(ResponseSpecific::GetMutable(
             GetMutableResponseArguments {
-                responder_id: Id::from([0x22; 20]),
-                token: vec![7, 7].into_boxed_slice(),
-                nodes: None,
-                v: record.value().to_vec().into_boxed_slice(),
-                k: *record.key(),
-                seq: record.seq(),
-                sig: *record.signature(),
-            },
-        )),
+            responder_id: Id::from([0x22; 20]),
+            token: vec![7, 7].into_boxed_slice(),
+            nodes: None,
+            v: record.value().to_vec().into_boxed_slice(),
+            k: *record.key(),
+            seq: record.seq(),
+            sig: *record.signature(),
+        })),
     }
 }
 
@@ -204,12 +278,10 @@ fn referral_nodes_response(transaction_id: u32, nodes: &[Node]) -> Message {
         version: None,
         requester_ip: None,
         read_only: false,
-        message_type: MessageType::Response(ResponseSpecific::FindNode(
-            FindNodeResponseArguments {
-                responder_id: Id::from([0x23; 20]),
-                nodes: nodes.to_vec().into_boxed_slice(),
-            },
-        )),
+        message_type: MessageType::Response(ResponseSpecific::FindNode(FindNodeResponseArguments {
+            responder_id: Id::from([0x23; 20]),
+            nodes: nodes.to_vec().into_boxed_slice(),
+        })),
     }
 }
 
@@ -258,22 +330,33 @@ pub(super) fn admit_mode(
 }
 
 #[cfg(test)]
-pub(super) fn admit_reseed(actor: &mut Actor, seed: u8) -> impl Future<Output = ChargedReply> + use<> {
+pub(super) fn admit_reseed(
+    actor: &mut Actor,
+    seed: u8,
+) -> impl Future<Output = ChargedReply> + use<> {
     admit_mode(actor, target(seed), Duration::from_secs(30), true)
 }
 
 #[cfg(test)]
-pub(super) fn admit_reseed_target(actor: &mut Actor, record_target: Id) -> impl Future<Output = ChargedReply> + use<> {
+pub(super) fn admit_reseed_target(
+    actor: &mut Actor,
+    record_target: Id,
+) -> impl Future<Output = ChargedReply> + use<> {
     admit_mode(actor, record_target, Duration::from_secs(30), true)
 }
 
 #[cfg(test)]
-pub(super) fn admit_plain(actor: &mut Actor, target: Id) -> impl Future<Output = ChargedReply> + use<> {
+pub(super) fn admit_plain(
+    actor: &mut Actor,
+    target: Id,
+) -> impl Future<Output = ChargedReply> + use<> {
     admit_mode(actor, target, Duration::from_secs(30), false)
 }
 
 #[cfg(test)]
-pub(super) async fn wait_completion(completion: impl Future<Output = ChargedReply>) -> OwnedQueryCompletion {
+pub(super) async fn wait_completion(
+    completion: impl Future<Output = ChargedReply>,
+) -> OwnedQueryCompletion {
     tokio::time::timeout(Duration::from_secs(5), completion)
         .await
         .expect("completion joins")
@@ -385,8 +468,12 @@ async fn parked_empty_batch_reseeds_once_to_the_holder_for_the_same_waiter() {
     answer(&holder, &mut actor, record_reply).await;
     pin_round_jitter(&mut actor, &record_target);
     actor.tick_owned();
-    let completion = tokio::time::timeout(Duration::from_secs(5), waiter).await
-        .expect("completion joins").expect("waiter task joins").expect("original waiter receives the record").expect("resolve succeeds");
+    let completion = tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .expect("completion joins")
+        .expect("waiter task joins")
+        .expect("original waiter receives the record")
+        .expect("resolve succeeds");
     assert_eq!(completion.items().len(), 1);
     drop(other);
     assert!(!actor.owned_reseed_parked(&record_target));
@@ -424,12 +511,19 @@ async fn cap_exhausted_empty_walk_never_parks_and_stays_at_six_rounds() {
             request.transaction_id,
             &Node::new(Id::from([0xA0 + round as u8 + 1; 20]), addresses[round + 1]),
         );
-        assert_eq!(actor.owned_walk_rounds(&walk_target), Some(round as u8 + 1), "the round counter advances with each referral round");
+        assert_eq!(
+            actor.owned_walk_rounds(&walk_target),
+            Some(round as u8 + 1),
+            "the round counter advances with each referral round"
+        );
         answer(&peers[round], &mut actor, response).await;
         pin_round_jitter(&mut actor, &walk_target);
         tokio::time::advance(Duration::from_secs(1)).await;
         actor.tick_owned();
-        assert!(!actor.owned_reseed_parked(&walk_target), "a round-consuming walk is never parked mid-walk");
+        assert!(
+            !actor.owned_reseed_parked(&walk_target),
+            "a round-consuming walk is never parked mid-walk"
+        );
         if operation.is_none() {
             operation = actor.owned_walk_operation(&walk_target);
         }
@@ -477,7 +571,8 @@ async fn eight_concurrent_operations_load_the_per_operation_and_socket_caps() {
                 Node::new(Id::from(id), *address)
             })
             .collect();
-        answer(&bootstrap, &mut actor, referral_nodes_response(request.transaction_id, &nodes)).await;
+        let response = referral_nodes_response(request.transaction_id, &nodes);
+        answer(&bootstrap, &mut actor, response).await;
     }
     for candidate in &targets {
         pin_round_jitter(&mut actor, candidate);
@@ -485,10 +580,16 @@ async fn eight_concurrent_operations_load_the_per_operation_and_socket_caps() {
     actor.tick_owned();
     actor.socket.flush_owned().await;
     for (index, candidate) in targets.iter().enumerate() {
-        assert!(!actor.owned_reseed_parked(candidate), "operation {index} is an ordinary non-parked walk");
+        assert!(
+            !actor.owned_reseed_parked(candidate),
+            "operation {index} is an ordinary non-parked walk"
+        );
         let operation = actor.owned_walk_operation(candidate).expect("operation id");
         let per_operation = actor.socket.operation_rpc_len(operation);
-        assert!(per_operation <= 16, "operation {index} exceeds the per-operation cap: {per_operation} > 16");
+        assert!(
+            per_operation <= 16,
+            "operation {index} exceeds the per-operation cap: {per_operation} > 16"
+        );
         assert_eq!(per_operation, 16, "operation {index} holds a full sixteen-wide round");
     }
     let (_datagrams, _bytes, aggregate, inflight) =
@@ -526,7 +627,8 @@ async fn error_walk_never_parks() {
             description: "fixture error".to_owned(),
         }),
     };
-    answer(&bootstrap, &mut actor, error_reply).await; actor.owned_note_error(request.transaction_id); // as the production wrapper does
+    answer(&bootstrap, &mut actor, error_reply).await;
+    actor.owned_note_error(request.transaction_id); // as the production wrapper does
     actor.tick_owned();
     assert!(!actor.owned_reseed_parked(&target(8)), "an errored walk never parks");
     let completion = wait_completion(charged).await;
@@ -534,7 +636,8 @@ async fn error_walk_never_parks() {
     drop(other);
 }
 
-/// A plain same-target walk created by an ordinary GET is never promoted into a parked re-seed walk by a later opted-in waiter joining it: coalescing keeps one walk on one operation and the empty batch finishes it unparked with the original result.
+/// A plain same-target walk is never promoted into a parked re-seed walk by a later
+/// opted-in waiter: one walk stays one operation and finishes unparked with the original result.
 #[tokio::test]
 async fn joining_reseed_waiter_never_promotes_an_ordinary_walk() {
     let (bootstrap, bootstrap_address) = captured_peer();
@@ -548,7 +651,11 @@ async fn joining_reseed_waiter_never_promotes_an_ordinary_walk() {
     let operation = actor.owned_walk_operation(&walk_target).expect("one walk operation");
     let charged = admit_mode(&mut actor, walk_target, Duration::from_secs(30), true);
     let mut waiter = tokio::spawn(async move { charged.await });
-    assert_eq!(actor.owned_walk_operation(&walk_target), Some(operation), "the opted-in waiter coalesces onto the existing walk");
+    assert_eq!(
+        actor.owned_walk_operation(&walk_target),
+        Some(operation),
+        "the opted-in waiter coalesces onto the existing walk"
+    );
     // A second active query: an incorrectly promoted walk would park here.
     let other = admit_plain(&mut actor, target(31));
     actor.socket.flush_owned().await;
@@ -565,7 +672,12 @@ async fn joining_reseed_waiter_never_promotes_an_ordinary_walk() {
     actor.tick_owned();
     assert!(!actor.owned_reseed_parked(&walk_target), "a joined ordinary walk never parks");
     assert_eq!(actor.owned_walk_operation(&walk_target), None, "the walk finished ordinarily");
-    let completion = tokio::time::timeout(Duration::from_secs(5), waiter).await.expect("completion joins").expect("waiter task joins").expect("joining waiter receives the original empty result").expect("resolve succeeds");
+    let completion = tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .expect("completion joins")
+        .expect("waiter task joins")
+        .expect("joining waiter receives the original empty result")
+        .expect("resolve succeeds");
     assert!(completion.items().is_empty());
     drop(other);
 }

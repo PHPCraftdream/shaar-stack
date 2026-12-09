@@ -54,6 +54,7 @@ OVERLAP_WALK_TESTS = "src/overlap_walk_tests.rs"
 OVERLAP_SOCKET_TESTS = "src/actor/socket/overlap_socket_tests.rs"
 RESEED_RESOURCE = "src/actor/owned_resources/reseed.rs"
 RESEED_TESTS = "src/actor/reseed_tests.rs"
+RESEED_PROTOCOL_TESTS = "src/actor/reseed_tests/protocol_tests.rs"
 RESEED_MODULE = '\n#[cfg(test)]\n#[path = "actor/reseed_tests.rs"]\nmod reseed_tests;\n'
 RESEED_RELEASE_TESTS = "src/actor/reseed_release_tests.rs"
 RESEED_RELEASE_MODULE = '\n#[cfg(test)]\n#[path = "actor/reseed_release_tests.rs"]\nmod reseed_release_tests;\n'
@@ -138,7 +139,8 @@ def recipe() -> dict[str, str]:
         "ci/ownership/tests/public_put/deadline.rs", "ci/ownership/tests/public_put/retirement.rs",
         "ci/ownership/tests/public_put/held_retirement.rs", "ci/ownership/tests/public_put/fatal_retirement.rs",
         "ci/resources/socket/test_controls.rs", "ci/resources/socket/pacer.rs", "ci/resources/tests/pacer_tests.rs",
-        "ci/resources/actor/owned_resources/reseed.rs", "tests/reseed_tests.rs", "ci/resources/actor/reseed_release_tests.rs",
+        "ci/resources/actor/owned_resources/reseed.rs", "tests/reseed_tests/mod.rs",
+        "tests/reseed_tests/protocol_tests.rs", "ci/resources/actor/reseed_release_tests.rs",
         "tests/ingress_tests.rs", "tests/udp_ingress_tests.rs", "tests/owned_api.rs",
     )
     return {name: digest((HERE / name).read_bytes()) for name in names}
@@ -263,7 +265,8 @@ def generated_sources() -> dict[str, bytes]:
         "src/actor/owned_resources/queries.rs": (HERE / "ci/resources/actor/owned_resources/queries.rs").read_bytes(),
         "src/actor/owned_resources/put.rs": (HERE / "ci/resources/actor/owned_resources/put.rs").read_bytes(),
         RESEED_RESOURCE: (HERE / "ci/resources/actor/owned_resources/reseed.rs").read_bytes(),
-        RESEED_TESTS: (TESTS / "reseed_tests.rs").read_bytes(),
+        RESEED_TESTS: (TESTS / "reseed_tests/mod.rs").read_bytes(),
+        RESEED_PROTOCOL_TESTS: (TESTS / "reseed_tests/protocol_tests.rs").read_bytes(),
         RESEED_RELEASE_TESTS: (HERE / "ci/resources/actor/reseed_release_tests.rs").read_bytes(),
         ACTOR_LIFECYCLE_TESTS: (HERE / "ci/resources/tests/lifecycle/mod.rs").read_bytes(),
         ACTOR_RESOURCE_TESTS: (HERE / "ci/ownership/tests/actor_resource_tests.rs").read_bytes(),
