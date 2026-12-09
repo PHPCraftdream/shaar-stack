@@ -101,6 +101,7 @@ RULES = (
      ("native-discovery", "startup-dht-contract")),
     ("crates/shaar/src/native_discovery/", ("native-discovery",)),
     ("crates/shaar/src/path/", ("sdk-path",)),
+    ("crates/shaar/src/startup/preflight/secure/select/", ("sdk-startup",)),
     ("crates/shaar/src/startup/preflight/secure/", ("sdk-startup",)),
     ("crates/shaar/src/startup/facade/tests/direct/", ("sdk-startup",)),
     ("crates/shaar/src/startup/facade/tests/composed/", ("sdk-startup",)),
