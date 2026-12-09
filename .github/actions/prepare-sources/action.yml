@@ -7,6 +7,10 @@ inputs:
     description: Prepare all sources but skip locked product metadata checks for candidate resolution
     required: false
     default: "false"
+  precise_updates:
+    description: Optional precise lock updates; nonempty preserves the checked-out Ygg core lock
+    required: false
+    default: ""
 runs:
   using: composite
   steps:
@@ -25,6 +29,8 @@ runs:
         python -I .github/probes/native-graph/prepare.py --adapter-archive target/native-graph-archives/adapter-source.tar.gz --mainline-archive target/native-graph-archives/n0-mainline-0.7.0.crate --future-archive target/native-graph-archives/n0-future-0.3.2.crate --bencode-archive target/native-graph-archives/serde_bencode-0.2.4.crate --dns-archive target/native-graph-archives/iroh-dns-1.3.0.crate --multibase-archive target/native-graph-archives/multibase-0.9.3.crate --destination target/native-graph
     - name: Prepare reviewed Yggdrasil-ng core sources
       shell: bash
+      env:
+        PRECISE_UPDATES_INPUT: ${{ inputs.precise_updates }}
       run: |
         set -euo pipefail
         source .github/actions/prepare-sources/capture.sh ygg
@@ -34,8 +40,13 @@ runs:
         python -I .github/probes/ygg/checks.py target/ygg-archives/yggdrasil-ng.tar.gz
         cp target/ygg/Yggdrasil-ng-c9a54f1587bb133a06072596484c972a336db0d2.provenance.json target/native-graph-preparation-logs/ygg.provenance.json
         if [[ "${{ inputs.resolve_only }}" == "true" ]]; then
-          cargo generate-lockfile --manifest-path crates/shaar-ygg-core/Cargo.toml
-          cp crates/shaar-ygg-core/Cargo.lock target/native-graph-preparation-logs/ygg-core.Cargo.lock.candidate
+          lock=target/native-graph-preparation-logs/ygg-core.Cargo.lock.candidate
+          if [[ -n "$PRECISE_UPDATES_INPUT" ]]; then
+            cp crates/shaar-ygg-core/Cargo.lock "$lock"
+          else
+            cargo generate-lockfile --manifest-path crates/shaar-ygg-core/Cargo.toml
+            cp crates/shaar-ygg-core/Cargo.lock "$lock"
+          fi
         fi
     - name: Prepare reviewed production backend sources
       shell: bash
