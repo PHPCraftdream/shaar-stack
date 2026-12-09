@@ -37,7 +37,10 @@ mod tests {
             resources.register_owned_put_deadline(target, deadline).unwrap();
         }
         let ninth = crate::Id::from([8; 20]);
-        assert_eq!(resources.register_owned_put_deadline(ninth, deadline), Err(ResourceError::OperationLimit));
+        assert_eq!(
+            resources.register_owned_put_deadline(ninth, deadline),
+            Err(ResourceError::OperationLimit)
+        );
         assert_eq!(resources.owned_put_deadline(ninth), None);
         resources.retire_owned_put_deadline(targets[0]);
         resources.register_owned_put_deadline(ninth, deadline).unwrap();
@@ -56,7 +59,8 @@ pub(crate) const OWNED_GET_ROUNDS: u8 = 6;
 /// bound to 10 s and publication waits for it, so six slow rounds do not fit (leaf FIX-3f).
 pub(crate) const OWNED_MAINTENANCE_ROUNDS: u8 = 3;
 
-/// How a request that left was resolved, as the `Owned pace outcome` trace prints it (leaf PACE-3a).
+/// How a request that left was resolved, as the `Owned pace outcome` trace prints it
+/// (leaf PACE-3a).
 const OUTCOME_ANSWERED: u8 = 0;
 const OUTCOME_EXPIRED: u8 = 1;
 /// Released with neither an answer nor an expiry: cancelled with its operation or forgotten.
@@ -230,8 +234,17 @@ impl SocketResources {
             .map(|walks| (walks.pending_gets(), walks.open_walks()))
     }
 
-    /// Buffers one keyed re-seed decision of the walk of `operation`. A no-op without a
-    /// tracker: the key-off path does no work at all.
+    /// Suppression counter of the installed fixture tracker; `None` while no tracker
+    /// exists (finding 9).
+    #[cfg(test)]
+    pub(crate) fn walk_suppressed(&self) -> Option<u32> {
+        self.walks.as_ref().map(|walks| walks.suppressed_count())
+    }
+
+    /// Buffers one keyed re-seed decision of the walk of `operation`. Without a
+    /// tracker the mode is trackerless: the keyed line itself is dropped (finding 8)
+    /// and only the process suppression counter is bumped (finding 9). A per-socket
+    /// tracked mode is itself a tracker, so it is already covered.
     pub(crate) fn trace_reseed(
         &mut self,
         operation: OperationId,
@@ -250,6 +263,8 @@ impl SocketResources {
                 initial_shortlist,
                 table_size,
             );
+        } else {
+            crate::resource::note_reseed_suppressed();
         }
     }
 

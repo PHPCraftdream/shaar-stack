@@ -52,20 +52,24 @@ impl Actor {
         // collected first, so no whole-owner method call (for example
         // `retire_reseed_marker`) runs while a closure still borrows one of the
         // owner's maps.
-        let mut retire: Vec<(Id, Option<OperationId>)> = Vec::new();
+        // Whether retirement follows a closed last waiter (`WaiterRemovalReason::Cancelled`)
+        // or a deadline prune (`WaiterRemovalReason::Deadline`); `prune_waiters` reports the
+        // reason of its last actual removal, used only when the list became empty.
+        let mut retire: Vec<(Id, Option<OperationId>, WaiterRemovalReason)> = Vec::new();
         if let Some(owner) = self.owned_resources.as_mut() {
             owner
                 .maintenance_nodes
                 .retain(|(_, tid, _, _)| self.socket.inflight(tid));
             for (target, waiters) in owner.completions.iter_mut() {
-                OwnedActor::prune_waiters(waiters, now);
+                let pruned = OwnedActor::prune_waiters(waiters, now);
                 if waiters.is_empty()
                     && !self.core.put_queries.contains_key(target)
                     && !owner.active_puts.contains_key(target)
                     && *target != *self.core.routing_table.id()
                     && !self.get_senders.contains_key(target)
                 {
-                    retire.push((*target, owner.operations.get(target).copied()));
+                    let operation = owner.operations.get(target).copied();
+                    retire.push((*target, operation, pruned.last_removal));
                 }
             }
             // A park whose waiters are all gone follows the ordinary retirement above.
@@ -73,35 +77,55 @@ impl Actor {
                 .reseed_parks
                 .retain(|target, _| owner.completions.contains_key(target));
         }
-        for (target, operation) in retire {
-            // The trace reads creation metadata (`reseed_initial`) that
-            // `retire_reseed_marker` removes below, so the cancellation skip is
-            // emitted first, outside the mutable owner borrow; `reseed_trace_on`
-            // keeps the key-off fast path by checking the diagnostic itself.
-            if operation.is_some_and(|operation| self.reseed_trace_on(operation)) {
-                self.trace_owned_reseed(
-                    operation.expect("checked above"),
-                    ReseedDecision::Skipped("cancellation"),
-                    ReseedReason::Cancellation,
-                );
-                // Flush the buffered cancellation decision and earlier GET events
-                // while the keyed trace metadata is still present; once per walk.
-                self.socket.finish_owned_walk(
-                    operation.expect("checked above"),
+        for (target, operation, cancelled) in retire {
+            let cancelled = cancelled == WaiterRemovalReason::Cancelled;
+            let Some(operation) = operation else {
+                let Some(owner) = self.owned_resources.as_mut() else {
+                    continue;
+                };
+                self.core.iterative_queries.remove(&target);
+                owner.reseed_parks.remove(&target);
+                owner.publication_observer.note_query_retired(target);
+                owner.completions.remove(&target);
+                continue;
+            };
+            let traced = self.reseed_trace_on(operation);
+            // The request-cancel collects the walk's transaction ids once, buffers their
+            // releases as dropped replies while the walk is still open, and leaves the
+            // walk open; the skip decision is buffered next on that still-open walk,
+            // the walk is finished once with the classified status (a removal caused by
+            // closed callers is `Cancelled`, a deadline prune is `Failed`), and the
+            // deadline retirement afterwards only drops the deadline — its internal
+            // finish is a no-op on the already-finished walk. It runs exactly once.
+            self.socket.request_cancel_owned_operation(operation);
+            let (token, status, reason) = if cancelled {
+                (
+                    "cancellation",
                     crate::resource::Status::Cancelled,
-                    false,
-                    0,
+                    ReseedReason::Cancellation,
+                )
+            } else {
+                (
+                    "deadline",
+                    crate::resource::Status::Failed,
+                    ReseedReason::Deadline,
+                )
+            };
+            if traced {
+                self.trace_owned_reseed(
+                    operation,
+                    ReseedDecision::Skipped(token),
+                    reason,
                 );
             }
+            self.socket.finish_owned_walk(operation, status, false, 0);
+            self.socket.retire_owned_deadline(operation);
             let Some(owner) = self.owned_resources.as_mut() else {
                 continue;
             };
-            if let Some(operation) = operation {
-                owner.operations.remove(&target);
-                owner.retire_reseed_marker(operation);
-                owner.response_operations.remove(&operation);
-                self.socket.cancel_owned_operation(operation);
-            }
+            owner.operations.remove(&target);
+            owner.retire_reseed_marker(operation);
+            owner.response_operations.remove(&operation);
             self.core.iterative_queries.remove(&target);
             owner.reseed_parks.remove(&target);
             owner.publication_observer.note_query_retired(target);
@@ -144,9 +168,17 @@ impl Actor {
                 .iter()
                 .filter_map(|(target, existing)| (*existing == operation).then_some(*target))
                 .collect();
-            // Explicit traced re-seed walks only: the keyed deadline skip must be
-            // traced BEFORE the walk finishes, because `finish_owned_walk` removes
-            // the keyed log and tracing afterwards merely increments suppression.
+            // The request-cancel (`request_cancel_owned_operation`) collects the walk's
+            // transaction ids once, buffers their releases as dropped replies while the
+            // walk is still open, and drops the operation's error bookkeeping without
+            // finishing the walk. The keyed deadline skip decision is buffered on that
+            // still-open walk, the walk is finished once with `Failed`, and the
+            // deadline retirement afterwards only drops the deadline — its internal
+            // finish is a no-op on the already-finished walk. No hand-rolled
+            // `owned_operation_transactions` + `cancel_owned_transactions` sequence
+            // here: it would rescan (empty) inside the cancel and finish the walk
+            // twice.
+            self.socket.request_cancel_owned_operation(operation);
             if self.reseed_trace_on(operation) {
                 self.trace_owned_reseed(
                     operation,
@@ -156,7 +188,7 @@ impl Actor {
             }
             self.socket
                 .finish_owned_walk(operation, crate::resource::Status::Failed, false, 0);
-            self.socket.cancel_owned_operation(operation);
+            self.socket.retire_owned_deadline(operation);
             let owner = self.owned_resources.as_mut().expect("checked actor owner");
             for target in targets {
                 self.core.iterative_queries.remove(&target);

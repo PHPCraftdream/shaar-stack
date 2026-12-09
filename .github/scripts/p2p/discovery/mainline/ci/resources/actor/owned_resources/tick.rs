@@ -210,14 +210,27 @@ impl Actor {
                         .put_queries
                         .get(&target)
                         .and_then(|put| put.owner_error());
-                    let tids = self.core.put_queries.get(&target)
-                        .map(|put| put.transaction_ids().to_vec())
-                        .unwrap_or_default();
-                    self.socket.cancel_owned_transactions(&tids);
                     if resource_error == Some(ResourceError::DeadlineExceeded) {
+                        // The deadline sweep below retires the whole operation; release
+                        // the in-flight requests now, before that sweep (as before).
+                        let tids = self
+                            .core
+                            .put_queries
+                            .get(&target)
+                            .map(|put| put.transaction_ids().to_vec())
+                            .unwrap_or_default();
+                        self.socket.cancel_owned_transactions(&tids);
                         expire_put_deadline = true;
                     } else {
-                        self.core.put_queries.remove(&target);
+                        // The transaction ids come from the removed entry itself, not
+                        // from an extra lookup before the remove (finding 8).
+                        let tids = self
+                            .core
+                            .put_queries
+                            .remove(&target)
+                            .map(|put| put.transaction_ids().to_vec())
+                            .unwrap_or_default();
+                        self.socket.cancel_owned_transactions(&tids);
                         terminal_put_failure = Some((error, tids));
                     }
                 }
@@ -306,9 +319,7 @@ impl Actor {
                                     ReseedDecision::Skipped("no-matched-response"),
                                     ReseedReason::NoMatchedResponse,
                                 );
-                            } else if query.owned_had_network_error()
-                                || query.owner_error().is_some()
-                            {
+                            } else if query.owned_had_network_error() {
                                 self.trace_owned_reseed(
                                     operation,
                                     ReseedDecision::Skipped("protocol-error"),
@@ -326,11 +337,27 @@ impl Actor {
                                     ReseedDecision::Skipped("deadline"),
                                     ReseedReason::Deadline,
                                 );
+                            } else if !marker_unused {
+                                // The one-shot marker blocked the re-seed attempt. When a
+                                // real offer happened earlier, later normal referral rounds
+                                // of the already re-seeded walk finish silently; a marker
+                                // alone (a park that never offered) reports `already-used`
+                                // once, at the finish (finding 10).
+                                let attempted = self.owned_resources.as_ref().is_none_or(
+                                    |owner| owner.reseed_offer_attempted(operation),
+                                );
+                                if !attempted {
+                                    self.trace_owned_reseed(
+                                        operation,
+                                        ReseedDecision::Skipped("already-used"),
+                                        ReseedReason::AlreadyUsed,
+                                    );
+                                }
                             } else {
-                                // The one-shot marker is already used: this is a
-                                // normal later referral round of an already
-                                // re-seeded eligible walk, so ordinary completion
-                                // proceeds silently with no re-seed trace.
+                                // A local owner error (budget, RPC room, visited store)
+                                // blocked the re-seed path; it is neither a cancellation
+                                // nor a protocol error and no skip token names it, so no
+                                // decision is recorded (finding 5).
                             }
                         }
                     } else {
@@ -468,6 +495,11 @@ impl Actor {
                         let _ = waiter.sender.send(result);
                     }
                 }
+                // The walk finished: retire the per-walk trace metadata unconditionally,
+                // whether or not a shared PUT keeps the operation live. The operation
+                // marker itself is kept for a live PUT and retired with it by
+                // `retire_reseed_marker` below (finding 6).
+                owner.retire_reseed_trace(operation);
                 if !self.core.put_queries.contains_key(&target)
                     && !owner.active_puts.contains_key(&target)
                 {

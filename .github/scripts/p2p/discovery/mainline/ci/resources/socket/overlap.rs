@@ -240,7 +240,7 @@ pub(crate) fn now_ms() -> u64 {
     u64::try_from(base.saturating_add(elapsed).min(max)).unwrap_or(u64::MAX)
 }
 
-const WALK_EVENTS: usize = 96; // At most 192 detail lines plus one receipt per walk.
+const WALK_EVENTS: usize = 96; // At most 192 walk detail lines, 8 re-seed lines, one receipt.
 /// Buffered `Overlap reseed` decision records per walk; further ones count as suppressed.
 const RESEED_EVENTS: usize = 8;
 const PUB_ACKS: usize = 16; // At most 16 ACK detail lines plus one receipt.
@@ -254,8 +254,15 @@ struct Departure {
     /// The admission round of the batch the request belonged to, counted from 0.
     round: u8,
 }
+/// One buffered walk detail event, sequenced among all recorded events so the finish
+/// can interleave the separate bounded decision buffer with it (finding 7).
 #[derive(Clone, Copy)]
-enum WalkEvent {
+struct WalkEvent {
+    seq: u64,
+    kind: WalkEventKind,
+}
+#[derive(Clone, Copy)]
+enum WalkEventKind {
     Sent(usize),
     Reply {
         index: usize,
@@ -268,6 +275,8 @@ enum WalkEvent {
 
 /// One buffered re-seed decision; `at_ms` was captured at the transition itself.
 struct ReseedEvent {
+    /// The sequence number that interleaves the decision with the walk's details.
+    seq: u64,
     at_ms: u64,
     round: u8,
     decision: ReseedDecision,
@@ -283,6 +292,8 @@ pub(crate) struct WalkLog {
     order: Vec<WalkEvent>,
     reseed: Vec<ReseedEvent>,
     suppressed: u32,
+    /// Sequence numbers of the recorded events, in arrival order.
+    next_seq: u64,
     /// The operation-wide round of the first departure: rounds print relative to it.
     round_base: Option<u8>,
 }
@@ -296,6 +307,7 @@ impl WalkLog {
             order: Vec::with_capacity(WALK_EVENTS * 2),
             reseed: Vec::with_capacity(RESEED_EVENTS),
             suppressed: 0,
+            next_seq: 0,
             round_base: None,
         }
     }
@@ -316,19 +328,29 @@ impl WalkLog {
             terminal: false,
             round,
         });
-        self.order.push(WalkEvent::Sent(index));
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.order.push(WalkEvent {
+            seq,
+            kind: WalkEventKind::Sent(index),
+        });
     }
     pub(crate) fn reply(&mut self, sent: u32, outcome: Outcome, class: Class, at_ms: u64) {
         let found = self.departures.iter().position(|entry| entry.sent == sent);
         match found {
             Some(index) if !self.departures[index].terminal => {
                 self.departures[index].terminal = true;
-                self.order.push(WalkEvent::Reply {
-                    index,
-                    outcome,
-                    class,
-                    at_ms,
-                    terminal: true,
+                let seq = self.next_seq;
+                self.next_seq += 1;
+                self.order.push(WalkEvent {
+                    seq,
+                    kind: WalkEventKind::Reply {
+                        index,
+                        outcome,
+                        class,
+                        at_ms,
+                        terminal: true,
+                    },
                 });
             }
             _ => self.suppressed = self.suppressed.saturating_add(1),
@@ -340,20 +362,23 @@ impl WalkLog {
             return;
         };
         for event in &mut self.order {
-            if let WalkEvent::Reply {
+            if let WalkEventKind::Reply {
                 index,
                 class,
                 terminal: true,
                 ..
-            } = event
+            } = &mut event.kind
                 && *index == found
             {
                 *class = new_class;
             }
         }
     }
-    /// Buffers one re-seed decision; printed with the walk's batch at finish. The record is
-    /// bounded, counts through the shared suppression accounting, and never adds a tick event.
+    /// Buffers one re-seed decision in its own bounded buffer, sequenced among the
+    /// walk's other events so the finish interleaves it exactly where it happened
+    /// (finding 7). The decision cap `RESEED_EVENTS` is enforced independently of the
+    /// walk-detail bound: even a walk whose departure and reply slots are exhausted
+    /// keeps its first eight decisions, and a ninth only counts as suppressed.
     pub(crate) fn reseed(
         &mut self,
         at_ms: u64,
@@ -367,7 +392,11 @@ impl WalkLog {
             self.suppressed = self.suppressed.saturating_add(1);
             return;
         }
+        let round = round.saturating_sub(*self.round_base.get_or_insert(round));
+        let seq = self.next_seq;
+        self.next_seq += 1;
         self.reseed.push(ReseedEvent {
+            seq,
             at_ms,
             round,
             decision,
@@ -398,35 +427,46 @@ impl WalkLog {
         if !reserve_batch(&counters.walks, &counters.suppressed, self.suppressed) {
             return;
         }
-        for event in &self.reseed {
-            tracing::debug!(
-                at_ms = event.at_ms,
-                op = self.op,
-                walk = self.walk,
-                target_tag = self.target_tag,
-                round = u64::from(event.round),
-                decision = %event.decision,
-                initial_shortlist = u64::from(event.initial_shortlist),
-                table_size = u64::from(event.table_size),
-                reason = event.reason.as_str(),
-                "Overlap reseed"
-            );
-        }
         let mut replies = 0u32;
         for (index, departure) in self.departures.iter().enumerate() {
             if !departure.terminal {
-                self.order.push(WalkEvent::Reply {
-                    index,
-                    outcome: Outcome::Open,
-                    class: Class::None,
-                    at_ms: now_ms(),
-                    terminal: false,
+                self.order.push(WalkEvent {
+                    seq: self.next_seq,
+                    kind: WalkEventKind::Reply {
+                        index,
+                        outcome: Outcome::Open,
+                        class: Class::None,
+                        at_ms: now_ms(),
+                        terminal: false,
+                    },
                 });
+                self.next_seq += 1;
             }
         }
+        // Two bounded streams, merged by sequence number: the walk details and the
+        // decisions interleave exactly as they were recorded (finding 7).
+        let mut reseed_index = 0usize;
         for event in &self.order {
-            match *event {
-                WalkEvent::Sent(index) => {
+            while reseed_index < self.reseed.len()
+                && self.reseed[reseed_index].seq < event.seq
+            {
+                let decision = &self.reseed[reseed_index];
+                tracing::debug!(
+                    at_ms = decision.at_ms,
+                    op = self.op,
+                    walk = self.walk,
+                    target_tag = self.target_tag,
+                    round = u64::from(decision.round),
+                    decision = %decision.decision,
+                    initial_shortlist = u64::from(decision.initial_shortlist),
+                    table_size = u64::from(decision.table_size),
+                    reason = decision.reason.as_str(),
+                    "Overlap reseed"
+                );
+                reseed_index += 1;
+            }
+            match event.kind {
+                WalkEventKind::Sent(index) => {
                     let departure = self.departures[index];
                     tracing::debug!(
                         at_ms = departure.at_ms,
@@ -439,7 +479,7 @@ impl WalkLog {
                         "Overlap get-sent"
                     );
                 }
-                WalkEvent::Reply {
+                WalkEventKind::Reply {
                     index,
                     outcome,
                     class,
@@ -463,6 +503,20 @@ impl WalkLog {
                     );
                 }
             }
+        }
+        for decision in &self.reseed[reseed_index..] {
+            tracing::debug!(
+                at_ms = decision.at_ms,
+                op = self.op,
+                walk = self.walk,
+                target_tag = self.target_tag,
+                round = u64::from(decision.round),
+                decision = %decision.decision,
+                initial_shortlist = u64::from(decision.initial_shortlist),
+                table_size = u64::from(decision.table_size),
+                reason = decision.reason.as_str(),
+                "Overlap reseed"
+            );
         }
         tracing::debug!(
             at_ms = now_ms(),
@@ -579,6 +633,18 @@ fn reserve_batch(counter: &AtomicU32, suppressed: &AtomicU32, local_suppressed: 
 }
 pub(crate) fn emit_footer() {
     emit_footer_using(state(), &COUNTERS);
+}
+
+/// Counts one keyed re-seed decision that arrived with no WalkTracker to buffer it in
+/// the process suppression counters (finding 9).
+pub(crate) fn note_reseed_suppressed() {
+    add(&COUNTERS.suppressed, 1);
+}
+
+/// Test-only: the process suppression counter, for asserting trackerless decisions.
+#[cfg(test)]
+pub(crate) fn suppressed_for_test() -> u32 {
+    COUNTERS.suppressed.load(Ordering::Relaxed)
 }
 fn emit_footer_using(mode: &State, counters: &ProcessCounters) {
     if matches!(mode, State::On(_)) {

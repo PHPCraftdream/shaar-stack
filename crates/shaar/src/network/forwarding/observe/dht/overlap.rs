@@ -487,7 +487,7 @@ pub(super) fn line_of_event(event: &Event<'_>, since_ms: u64) -> Option<String> 
     for name in label.fields() {
         // `round` is new: a legacy `get-sent` event without it still prints, minus the field.
         // The re-seed label keeps `round` strictly required.
-        if *name == Name::Round && *label == Label::GetSent && visitor.seen & name.bit() == 0 {
+        if *name == Name::Round && label == Label::GetSent && visitor.seen & name.bit() == 0 {
             continue;
         }
         write!(line, " {}=", name.as_str()).ok()?;

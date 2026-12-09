@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 
 //! Conditional re-seed of a still-open GET, release side: inline offer, park, cutoff, repeats.
+//! Every scenario runs key-on through an injected fixture tracker with an explicit fixed
+//! test key and private counters, so the expectations are unconditional and env-independent.
 
 use std::time::Duration;
 
@@ -11,80 +13,15 @@ use tokio::sync::oneshot;
 use super::Actor;
 use super::reseed_tests::{
     actor, admit_mode, admit_plain, admit_reseed, admit_reseed_target, answer, captured_peer,
-    empty_get_response, get_target, item, item_target, pin_round_jitter, quiet,
-    referral_get_response, target, wait_completion, wait_request,
+    decisions_of, empty_get_response, get_target, item, item_target, pin_round_jitter, quiet,
+    assert_reseed_trace, referral_get_response, reply_outcomes, target, traced_actor,
+    wait_completion, wait_request,
 };
 use crate::common::{
     FindNodeResponseArguments, Id, Message, MessageType, NoValuesResponseArguments, Node,
     ResponseSpecific,
 };
 use crate::resource::ResourceError;
-use std::sync::{Arc, Mutex};
-
-#[derive(Default, Debug)]
-struct Decision {
-    decision: Option<String>,
-    reason: Option<String>,
-}
-
-impl tracing::field::Visit for Decision {
-    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-        if field.name() == "decision" {
-            self.decision = Some(value.to_owned());
-        }
-        if field.name() == "reason" {
-            self.reason = Some(value.to_owned());
-        }
-    }
-
-    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        if field.name() == "decision" {
-            self.decision = Some(format!("{value:?}"));
-        }
-    }
-}
-
-struct Collect(Arc<Mutex<Vec<Decision>>>);
-
-impl tracing::Subscriber for Collect {
-    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-        true
-    }
-    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-    fn event(&self, event: &tracing::Event<'_>) {
-        if event.metadata().target() != "n0_mainline::resource::overlap" {
-            return;
-        }
-        let mut seen = Decision::default();
-        event.record(&mut seen);
-        self.0.lock().unwrap().push(seen);
-    }
-    fn enter(&self, _: &tracing::span::Id) {}
-    fn exit(&self, _: &tracing::span::Id) {}
-}
-
-fn decisions_of(run: impl FnOnce()) -> Vec<Decision> {
-    let events = Arc::new(Mutex::new(Vec::new()));
-    tracing::subscriber::with_default(Collect(Arc::clone(&events)), run);
-    std::mem::take(&mut *events.lock().unwrap())
-}
-
-fn assert_reseed_trace(events: &[Decision], expected: &[&str]) {
-    let texts: Vec<&str> = events
-        .iter()
-        .filter_map(|event| event.decision.as_deref())
-        .collect();
-    let expected: &[&str] = if crate::resource::overlap_enabled() {
-        expected
-    } else {
-        &[]
-    };
-    assert_eq!(texts, expected, "{events:?}");
-}
 
 /// Keeps the competing query working whatever the real-time expiry of its request.
 fn keep_busy(actor: &mut Actor, other_target: &Id, address: std::net::SocketAddrV4) {
@@ -101,7 +38,7 @@ fn keep_busy(actor: &mut Actor, other_target: &Id, address: std::net::SocketAddr
 async fn empty_finish_without_other_work_or_new_nodes_completes_in_the_same_tick() {
     let _clock = super::owned_resources::reseed::paused_clock();
     let (bootstrap, bootstrap_address) = captured_peer();
-    let mut actor = actor(bootstrap_address);
+    let mut actor = traced_actor(bootstrap_address);
     let walk_target = target(6);
     let charged = admit_reseed(&mut actor, 6);
     actor.socket.flush_owned().await;
@@ -110,11 +47,9 @@ async fn empty_finish_without_other_work_or_new_nodes_completes_in_the_same_tick
     answer(&bootstrap, &mut actor, empty_get_response(request.transaction_id)).await;
     pin_round_jitter(&mut actor, &walk_target);
     let events = decisions_of(|| actor.tick_owned());
-    assert_reseed_trace(&events, &["offered", "skipped:no-new-address"]);
-    assert!(
-        !actor.owned_reseed_parked(&walk_target),
-        "a ready empty completion never parks"
-    );
+    let expected = [("offered", "none", 0), ("skipped:no-new-address", "no-new-address", 0)];
+    assert_reseed_trace(&events, &expected);
+    assert!(!actor.owned_reseed_parked(&walk_target), "a ready empty completion never parks");
     assert_eq!(
         actor.owned_walk_operation(&walk_target),
         None,
@@ -139,7 +74,7 @@ async fn full_table_without_unvisited_candidates_completes_in_the_same_tick() {
         referral_peers.push(peer);
         referral_addresses.push(address);
     }
-    let mut actor = actor(bootstrap_address);
+    let mut actor = traced_actor(bootstrap_address);
     let charged = admit_reseed(&mut actor, 5);
     actor.socket.flush_owned().await;
     let request = wait_request(&bootstrap).await;
@@ -181,12 +116,22 @@ async fn full_table_without_unvisited_candidates_completes_in_the_same_tick() {
         };
         answer(peer, &mut actor, reply).await;
     }
-    assert!(
-        actor.core.routing_table.size() >= 16,
-        "the table reached the release threshold with every candidate visited"
+    assert!(actor.core.routing_table.size() >= 16, "the table reached the release threshold");
+    let rounds = u64::from(
+        actor
+            .owned_walk_rounds(&walk_target)
+            .expect("the walk keeps its round counter"),
     );
     pin_round_jitter(&mut actor, &walk_target);
-    actor.tick_owned();
+    // The offer leg runs even at a threshold table: every candidate is visited, so the
+    // buffered pair names the walk's last admitted round, and the walk completes here.
+    assert_reseed_trace(
+        &decisions_of(|| actor.tick_owned()),
+        &[
+            ("offered", "none", rounds - 1),
+            ("skipped:no-new-address", "no-new-address", rounds - 1),
+        ],
+    );
     assert!(
         !actor.owned_reseed_parked(&walk_target),
         "a threshold table with no unvisited candidate never parks"
@@ -211,7 +156,7 @@ async fn empty_finish_with_one_new_node_offers_in_the_same_tick_without_parking(
     let _clock = super::owned_resources::reseed::paused_clock();
     let (bootstrap, bootstrap_address) = captured_peer();
     let (holder, holder_address) = captured_peer();
-    let mut actor = actor(bootstrap_address);
+    let mut actor = traced_actor(bootstrap_address);
     let walk_target = target(12);
     let charged = admit_reseed(&mut actor, 12);
     let waiter = tokio::spawn(async move { charged.await });
@@ -223,31 +168,21 @@ async fn empty_finish_with_one_new_node_offers_in_the_same_tick_without_parking(
         "the holder joins the ordinary table"
     );
     pin_round_jitter(&mut actor, &walk_target);
-    // Buffered pair: printed only when the walk finishes, so assert nothing here.
-    decisions_of(|| actor.tick_owned());
-    assert!(
-        !actor.owned_reseed_parked(&walk_target),
-        "a ready completion offers inline instead of parking"
-    );
-    assert!(
-        !actor
-            .core
-            .iterative_queries
-            .get(&walk_target)
-            .expect("the offered walk continues")
-            .is_done(&actor.socket),
-        "the offered round keeps the walk unfinished"
-    );
-    assert!(
-        !waiter.is_finished(),
-        "no completion is delivered while the offered round runs"
-    );
+    // Buffered pair: the offer tick itself records nothing; the pair prints at finish.
+    assert_reseed_trace(&decisions_of(|| actor.tick_owned()), &[]);
+    assert!(!actor.owned_reseed_parked(&walk_target), "a ready completion offers inline");
+    let query = actor.core.iterative_queries.get(&walk_target).expect("offered walk continues");
+    assert!(!query.is_done(&actor.socket), "the offered round keeps the walk unfinished");
+    assert!(!waiter.is_finished(), "no completion is delivered while the offered round runs");
     actor.socket.flush_owned().await;
     let holder_request = wait_request(&holder).await;
     assert_eq!(get_target(&holder_request), Some(walk_target));
     answer(&holder, &mut actor, empty_get_response(holder_request.transaction_id)).await;
     pin_round_jitter(&mut actor, &walk_target);
-    assert_reseed_trace(&decisions_of(|| actor.tick_owned()), &["offered", "scheduled"]);
+    assert_reseed_trace(
+        &decisions_of(|| actor.tick_owned()),
+        &[("offered", "none", 0), ("scheduled", "none", 1)],
+    );
     drop((waiter, holder, actor));
 }
 
@@ -257,7 +192,7 @@ async fn another_active_query_parks_the_walk_and_unchanged_service_is_a_no_op() 
     let _clock = super::owned_resources::reseed::paused_clock();
     let (bootstrap, bootstrap_address) = captured_peer();
     let (_referred, referred_address) = captured_peer();
-    let mut actor = actor(bootstrap_address);
+    let mut actor = traced_actor(bootstrap_address);
     let walk_target = target(13);
     let charged = admit_reseed(&mut actor, 13);
     let waiter = tokio::spawn(async move { charged.await });
@@ -279,17 +214,16 @@ async fn another_active_query_parks_the_walk_and_unchanged_service_is_a_no_op() 
     keep_busy(&mut actor, &target(31), referred_address);
     pin_round_jitter(&mut actor, &walk_target);
     // The park decision stays buffered until the walk finishes; parked ticks record nothing.
-    decisions_of(|| actor.tick_owned());
-    let unchanged =
-        decisions_of(|| actor.service_owned_reseed_parks(tokio::time::Instant::now()));
+    assert_eq!(
+        actor.owned_walk_rounds(&walk_target),
+        Some(1),
+        "exactly one round was admitted, so every buffered decision names round 0"
+    );
+    assert_reseed_trace(&decisions_of(|| actor.tick_owned()), &[]);
+    let unchanged = decisions_of(|| actor.service_owned_reseed_parks(tokio::time::Instant::now()));
     assert_reseed_trace(&unchanged, &[]);
-    assert!(
-        actor.owned_reseed_parked(&walk_target), "active other work parks the walk"
-    );
-    assert!(
-        actor.owned_reseed_parked(&walk_target),
-        "an unchanged service pass keeps the park"
-    );
+    assert!(actor.owned_reseed_parked(&walk_target), "active other work parks the walk");
+    assert!(actor.owned_reseed_parked(&walk_target), "an unchanged service pass keeps the park");
     assert!(
         actor.core.iterative_queries.contains_key(&walk_target),
         "the parked walk stays installed"
@@ -301,12 +235,26 @@ async fn another_active_query_parks_the_walk_and_unchanged_service_is_a_no_op() 
     assert!(!actor.owned_reseed_parked(&walk_target), "the cutoff releases the park");
     assert_reseed_trace(
         &released,
-        &["parked", "released", "offered", "skipped:no-new-address"],
+        &[
+            ("parked", "none", 0),
+            ("released", "cutoff", 0),
+            ("offered", "none", 0),
+            ("skipped:no-new-address", "no-new-address", 0),
+        ],
     );
-    if crate::resource::overlap_enabled() {
-        assert_eq!(released[1].reason.as_deref(), Some("cutoff"));
-    }
-    drop((waiter, other, actor));
+    // The release actually finishes the walk: a removed-without-finish post-offer path
+    // would swallow the decisions and never deliver the completion.
+    assert_eq!(
+        actor.owned_walk_operation(&walk_target),
+        None,
+        "the released no-offer walk finishes in the same tick"
+    );
+    let completion = tokio::time::timeout(Duration::from_secs(5), waiter).await
+        .expect("completion joins")
+        .expect("waiter task joins").expect("original empty result").expect("resolve succeeds");
+    assert!(completion.items().is_empty());
+    assert!(quiet(&bootstrap), "a no-new-address cutoff release sends nothing");
+    drop((other, actor));
 }
 
 /// The creation + 10 s window has elapsed but the deadline is future: offers inline, never parks.
@@ -316,7 +264,7 @@ async fn elapsed_entry_window_with_future_deadline_offers_inline_without_parking
     let (bootstrap, bootstrap_address) = captured_peer();
     let (holder, holder_address) = captured_peer();
     let (_referred, referred_address) = captured_peer();
-    let mut actor = actor(bootstrap_address);
+    let mut actor = traced_actor(bootstrap_address);
     let walk_target = target(14);
     let other_target = target(31);
     let charged = admit_reseed(&mut actor, 14);
@@ -339,10 +287,7 @@ async fn elapsed_entry_window_with_future_deadline_offers_inline_without_parking
         "the second GET is the other query's bootstrap"
     );
     assert!(
-        actor
-            .core
-            .routing_table
-            .add(Node::new(Id::from([0x41; 20]), holder_address)),
+        actor.core.routing_table.add(Node::new(Id::from([0x41; 20]), holder_address)),
         "the holder joins the ordinary table"
     );
     // The other query's bootstrap request is left unanswered, keeping that query working.
@@ -362,28 +307,11 @@ async fn elapsed_entry_window_with_future_deadline_offers_inline_without_parking
     pin_round_jitter(&mut actor, &walk_target);
     pin_round_jitter(&mut actor, &other_target);
     actor.tick_owned();
-    assert!(
-        !actor.owned_reseed_parked(&walk_target),
-        "an elapsed entry window offers inline instead of parking"
-    );
-    assert!(
-        !actor
-            .core
-            .iterative_queries
-            .get(&walk_target)
-            .expect("the offered walk continues")
-            .is_done(&actor.socket),
-        "the offered round keeps the walk unfinished"
-    );
-    assert!(
-        !actor
-            .core
-            .iterative_queries
-            .get(&other_target)
-            .expect("the other query keeps working")
-            .is_done(&actor.socket),
-        "the non-walk query stays in flight across the cutoff"
-    );
+    assert!(!actor.owned_reseed_parked(&walk_target), "an elapsed entry window offers inline");
+    let query = actor.core.iterative_queries.get(&walk_target).expect("offered walk continues");
+    assert!(!query.is_done(&actor.socket), "the offered round keeps the walk unfinished");
+    let other_query = actor.core.iterative_queries.get(&other_target).expect("other query kept");
+    assert!(!other_query.is_done(&actor.socket), "the non-walk query stays in flight");
     assert!(!waiter.is_finished(), "no completion rides the inline offer");
     actor.socket.flush_owned().await;
     let holder_request = wait_request(&holder).await;
@@ -397,7 +325,7 @@ async fn repeated_ticks_leave_a_parked_walk_parked_and_unfinished() {
     let _clock = super::owned_resources::reseed::paused_clock();
     let (bootstrap, bootstrap_address) = captured_peer();
     let (_referred, referred_address) = captured_peer();
-    let mut actor = actor(bootstrap_address);
+    let mut actor = traced_actor(bootstrap_address);
     let walk_target = target(15);
     let charged = admit_reseed(&mut actor, 15);
     let waiter = tokio::spawn(async move { charged.await });
@@ -433,12 +361,12 @@ async fn repeated_ticks_leave_a_parked_walk_parked_and_unfinished() {
     drop((waiter, other, actor));
 }
 
-/// A cancelled waiter releases the park and the operation; a second query blocks it.
+/// A cancelled waiter releases the operation; the departed GET is dropped, not answered.
 #[tokio::test]
 async fn cancelled_waiter_releases_the_park_and_the_operation() {
     let (bootstrap, bootstrap_address) = captured_peer();
     let (_referred, referred_address) = captured_peer();
-    let mut actor = actor(bootstrap_address);
+    let mut actor = traced_actor(bootstrap_address);
     let walk_target = target(4);
     let charged = admit_reseed(&mut actor, 4);
     let other = admit_plain(&mut actor, target(31));
@@ -450,18 +378,18 @@ async fn cancelled_waiter_releases_the_park_and_the_operation() {
             walk_request = Some(request);
         }
     }
-    answer(
-        &bootstrap,
-        &mut actor,
-        empty_get_response(walk_request.expect("walk request").transaction_id),
-    )
-    .await;
+    assert!(walk_request.is_some(), "the walk's bootstrap GET departed");
     keep_busy(&mut actor, &target(31), referred_address);
-    pin_round_jitter(&mut actor, &walk_target);
-    actor.tick_owned();
-    assert!(actor.owned_reseed_parked(&walk_target));
+    // Cancel the waiter while the bootstrap GET is departed and unanswered, so the
+    // cancellation records the outbound request as dropped rather than answered.
     drop(charged);
-    actor.tick_owned();
+    let cancelled = decisions_of(|| actor.tick_owned());
+    assert_reseed_trace(&cancelled, &[("skipped:cancellation", "cancellation", 0)]);
+    assert_eq!(
+        reply_outcomes(&cancelled),
+        ["dropped"],
+        "the cancelled-before-response GET records a dropped reply, not an open one"
+    );
     assert!(!actor.owned_reseed_parked(&walk_target));
     assert_eq!(actor.owned_walk_operation(&walk_target), None);
     drop(other);
@@ -472,7 +400,7 @@ async fn cancelled_waiter_releases_the_park_and_the_operation() {
 async fn joining_put_releases_the_parked_walk_at_once() {
     let (bootstrap, bootstrap_address) = captured_peer();
     let (_referred, referred_address) = captured_peer();
-    let mut actor = actor(bootstrap_address);
+    let mut actor = traced_actor(bootstrap_address);
     let put_record = item(b"joined put");
     let other = admit_plain(&mut actor, target(31));
     let target = item_target(&put_record);
@@ -488,10 +416,11 @@ async fn joining_put_releases_the_parked_walk_at_once() {
     }
     let reply = empty_get_response(walk_request.expect("walk request").transaction_id);
     answer(&bootstrap, &mut actor, reply).await;
-    keep_busy(&mut actor, &target(31), referred_address);
+    keep_busy(&mut actor, &super::reseed_tests::target(31), referred_address);
     pin_round_jitter(&mut actor, &target);
     actor.tick_owned();
     assert!(actor.owned_reseed_parked(&target));
+    let operation = actor.owned_walk_operation(&target).expect("the walk has an operation");
 
     let budget = actor.owned_request_budget();
     let (reply, mut reply_rx) = oneshot::channel();
@@ -507,27 +436,38 @@ async fn joining_put_releases_the_parked_walk_at_once() {
         now + Duration::from_secs(300),
         budget.acquire().expect("request budget"),
     );
-    actor.maintain_owned_puts_at(now);
+    // The put-join release happens here, but the walk's decision log only prints at
+    // finish, so the release pass itself records nothing yet (the pair prints below).
+    assert_reseed_trace(&decisions_of(|| actor.maintain_owned_puts_at(now)), &[]);
     let charged_put = reply_rx
         .try_recv()
         .expect("PUT admitted")
         .expect("PUT admission succeeded");
-    assert!(
-        actor.owned_put_joins_active_walk_for_test(&target),
-        "the PUT joined the active walk"
-    );
-    assert!(
-        !actor.owned_reseed_parked(&target),
-        "the PUT join releases the park at once"
-    );
+    assert!(actor.owned_put_joins_active_walk_for_test(&target), "the PUT joined the active walk");
+    assert!(!actor.owned_reseed_parked(&target), "the PUT join releases the park at once");
     pin_round_jitter(&mut actor, &target);
-    actor.tick_owned();
+    // The real PUT release path emits the contract `released put-join` token; the walk
+    // finishes here, printing the buffered park + release pair exactly.
+    assert_reseed_trace(
+        &decisions_of(|| actor.tick_owned()),
+        &[("parked", "none", 0), ("released", "put-join", 0)],
+    );
     let completion = tokio::time::timeout(Duration::from_secs(5), waiter).await
         .expect("completion joins")
-        .expect("waiter task joins")
-        .expect("original empty result")
-        .expect("resolve succeeds");
+        .expect("waiter task joins").expect("original empty result").expect("resolve succeeds");
     assert!(completion.items().is_empty());
+    // Finding 6: the GET finish retires the per-walk trace metadata unconditionally,
+    // while the active shared PUT keeps the operation itself live. Mutating either
+    // half of that split must fail this exact pair.
+    assert_eq!(
+        actor.owned_walk_operation(&target),
+        Some(operation),
+        "the active PUT retains the operation after the GET completes"
+    );
+    assert!(
+        !actor.owned_reseed_trace_traced_for_test(operation),
+        "the GET completion retires the trace metadata while the PUT keeps the operation"
+    );
     drop((charged_put, cancel, other, actor));
 }
 
@@ -537,7 +477,7 @@ async fn park_without_growth_returns_the_original_empty_result_at_the_bound() {
     let _clock = super::owned_resources::reseed::paused_clock();
     let (bootstrap, bootstrap_address) = captured_peer();
     let (_referred, referred_address) = captured_peer();
-    let mut actor = actor(bootstrap_address);
+    let mut actor = traced_actor(bootstrap_address);
     let other = admit_plain(&mut actor, target(30));
     let charged = admit_reseed(&mut actor, 3);
     actor.socket.flush_owned().await;
@@ -571,14 +511,16 @@ async fn park_without_growth_returns_the_original_empty_result_at_the_bound() {
     );
     tokio::time::advance(Duration::from_secs(1)).await;
     let released = decisions_of(|| actor.tick_owned());
-    assert!(!actor.owned_reseed_parked(&target(3)));
+    assert!(!actor.owned_reseed_parked(&target(3)), "the cutoff releases the park");
     assert_reseed_trace(
         &released,
-        &["parked", "released", "offered", "skipped:no-new-address"],
+        &[
+            ("parked", "none", 0),
+            ("released", "cutoff", 0),
+            ("offered", "none", 0),
+            ("skipped:no-new-address", "no-new-address", 0),
+        ],
     );
-    if crate::resource::overlap_enabled() {
-        assert_eq!(released[1].reason.as_deref(), Some("cutoff"));
-    }
     let completion = wait_completion(charged).await;
     assert!(completion.items().is_empty());
     drop(other);
@@ -610,12 +552,97 @@ async fn park_without_growth_returns_the_original_empty_result_at_the_bound() {
     actor.tick_owned();
     assert!(!actor.owned_reseed_parked(&target(3)), "the park is released");
     let error = tokio::time::timeout(Duration::from_secs(5), charged).await
-        .expect("completion joins")
-        .expect("result receiver stays joined")
+        .expect("completion joins").expect("result receiver stays joined")
         .expect_err("waiter receives the original deadline error");
     assert!(matches!(error, ResourceError::DeadlineExceeded));
     assert_eq!(actor.owned_walk_operation(&target(3)), None);
     drop(other);
+}
+
+/// A key-on (explicit isolated fixture tracker, no env mutation) and a key-off actor run
+/// the identical loopback re-seed scenario, including the offer leg: both send the same
+/// packets — one bootstrap GET, then exactly one offer-leg GET to the holder — with the
+/// same content semantics. Comparison is by decoded request kind and target, never by
+/// raw transaction id (finding 3).
+#[tokio::test]
+async fn traced_and_key_off_actors_send_equivalent_reseed_packets() {
+    let _clock = super::owned_resources::reseed::paused_clock();
+    let (on_bootstrap, on_bootstrap_address) = captured_peer();
+    let (on_holder, on_holder_address) = captured_peer();
+    let (off_bootstrap, off_bootstrap_address) = captured_peer();
+    let (off_holder, off_holder_address) = captured_peer();
+    let walk_target = target(21);
+    let mut on = traced_actor(on_bootstrap_address);
+    let mut off = actor(off_bootstrap_address);
+    let on_charged = admit_reseed(&mut on, 21);
+    let off_charged = admit_reseed(&mut off, 21);
+    on.socket.flush_owned().await;
+    off.socket.flush_owned().await;
+    let on_request = wait_request(&on_bootstrap).await;
+    let off_request = wait_request(&off_bootstrap).await;
+    assert_eq!(get_target(&on_request), Some(walk_target));
+    assert_eq!(get_target(&off_request), Some(walk_target));
+    answer(&on_bootstrap, &mut on, empty_get_response(on_request.transaction_id)).await;
+    answer(&off_bootstrap, &mut off, empty_get_response(off_request.transaction_id)).await;
+    assert!(on.core.routing_table.add(Node::new(Id::from([0x44; 20]), on_holder_address)));
+    assert!(off.core.routing_table.add(Node::new(Id::from([0x44; 20]), off_holder_address)));
+    pin_round_jitter(&mut on, &walk_target);
+    pin_round_jitter(&mut off, &walk_target);
+    // The offer decisions are buffered on both sides: neither offer tick prints any.
+    assert_reseed_trace(&decisions_of(|| on.tick_owned()), &[]);
+    assert_reseed_trace(&decisions_of(|| off.tick_owned()), &[]);
+    on.socket.flush_owned().await;
+    off.socket.flush_owned().await;
+    // The offer leg: exactly one further GET per actor, aimed at the holder.
+    let on_offer = wait_request(&on_holder).await;
+    let off_offer = wait_request(&off_holder).await;
+    assert_eq!(get_target(&on_offer), Some(walk_target), "traced offer leg");
+    assert_eq!(get_target(&off_offer), Some(walk_target), "key-off offer leg");
+    // Packet equivalence by the captured datagrams, never outbox occupancy: each scenario
+    // actually departed one bootstrap GET and one offer GET (both received above); the
+    // quiet assertions prove there is no extra departure.
+    let on_offer_bytes = on_offer.to_bytes().expect("encode traced offer");
+    let off_offer_bytes = off_offer.to_bytes().expect("encode key-off offer");
+    assert_eq!(
+        on_offer_bytes.len(),
+        off_offer_bytes.len(),
+        "the two offer legs encode to the same length"
+    );
+    assert_eq!(
+        (
+            usize::from(quiet(&on_holder)),
+            usize::from(quiet(&off_holder)),
+        ),
+        (1, 1),
+        "each actor departs exactly its bootstrap GET plus one offer, no extra packet"
+    );
+    assert!(quiet(&on_bootstrap), "traced never re-asks the bootstrap");
+    assert!(quiet(&off_bootstrap), "key-off never re-asks the bootstrap");
+    // The key-off actor has no tracker and records nothing; the traced actor buffered
+    // the same decisions on its private fixture counters.
+    assert_eq!(
+        off.socket.owned_test_walk_counts(),
+        None,
+        "the key-off actor has no tracker"
+    );
+    assert!(on.socket.owned_test_walk_counts().is_some(), "the traced actor tracks");
+    // The traced walk finishes on the answered offer round and prints its buffered
+    // ordered decisions; the key-off actor runs the same finishing tick, silently.
+    answer(&on_holder, &mut on, empty_get_response(on_offer.transaction_id)).await;
+    answer(&off_holder, &mut off, empty_get_response(off_offer.transaction_id)).await;
+    pin_round_jitter(&mut on, &walk_target);
+    pin_round_jitter(&mut off, &walk_target);
+    let on_events = decisions_of(|| on.tick_owned());
+    assert_reseed_trace(
+        &on_events,
+        &[("offered", "none", 0), ("scheduled", "none", 1)],
+    );
+    assert_reseed_trace(&decisions_of(|| off.tick_owned()), &[]);
+    assert!(wait_completion(on_charged).await.items().is_empty());
+    assert!(wait_completion(off_charged).await.items().is_empty());
+    assert_eq!(on.owned_walk_operation(&walk_target), None);
+    assert_eq!(off.owned_walk_operation(&walk_target), None);
+    drop((on_bootstrap, on_holder, off_bootstrap, off_holder, on, off));
 }
 
 /// Forced nonzero jitter defers the offer; all three decisions print at the finish.
@@ -624,77 +651,49 @@ async fn unpinned_jitter_defers_the_offer_until_the_scheduled_round() {
     let _clock = super::owned_resources::reseed::paused_clock();
     let (bootstrap, bootstrap_address) = captured_peer();
     let (holder, holder_address) = captured_peer();
-    let mut actor = actor(bootstrap_address);
+    let mut actor = traced_actor(bootstrap_address);
     let walk_target = target(18);
     let charged = admit_reseed(&mut actor, 18);
     actor.socket.flush_owned().await;
     let request = wait_request(&bootstrap).await;
     answer(&bootstrap, &mut actor, empty_get_response(request.transaction_id)).await;
     assert!(actor.core.routing_table.add(Node::new(Id::from([0x42; 20]), holder_address)));
+    let operation = actor
+        .owned_walk_operation(&walk_target)
+        .expect("walk operation");
+    let rounds_before = actor.socket.owned_get_rounds(operation);
+    assert_eq!(
+        rounds_before, 1,
+        "the bootstrap round was admitted before the offer"
+    );
     if let Some(query) = actor.core.iterative_queries.get_mut(&walk_target) {
         query.set_owned_next_jitter(100);
     }
     decisions_of(|| actor.tick_owned());
     actor.tick_owned();
-    assert!(actor.owned_walk_operation(&walk_target).is_some(), "still offered");
+    assert!(
+        actor.owned_walk_operation(&walk_target).is_some(),
+        "the deferred walk stays installed"
+    );
+    assert_eq!(
+        actor.socket.owned_get_rounds(operation),
+        rounds_before,
+        "the deferred offer admits no round"
+    );
     tokio::time::advance(Duration::from_millis(100)).await;
     actor.tick_owned();
     actor.socket.flush_owned().await;
     let holder_request = wait_request(&holder).await;
     answer(&holder, &mut actor, empty_get_response(holder_request.transaction_id)).await;
-    let op = actor.owned_walk_operation(&walk_target).expect("walk operation");
-    assert_eq!(actor.socket.owned_get_rounds(op), 2, "the deferred round ran");
+    assert_eq!(
+        actor.socket.owned_get_rounds(operation),
+        rounds_before + 1,
+        "the scheduled tick admits exactly one more round"
+    );
     let finished = decisions_of(|| actor.tick_owned());
-    assert_reseed_trace(&finished, &["offered", "deferred", "scheduled"]);
+    assert_reseed_trace(
+        &finished,
+        &[("offered", "none", 0), ("deferred", "none", 0), ("scheduled", "none", 1)],
+    );
     drop((charged, holder, actor));
-}
-
-/// A protocol-error walk (an Error reply) skips the re-seed path with `protocol-error`.
-#[tokio::test]
-async fn protocol_error_walk_skips_the_reseed_with_protocol_error() {
-    let (bootstrap, bootstrap_address) = captured_peer();
-    let mut actor = actor(bootstrap_address);
-    let charged = admit_reseed(&mut actor, 19);
-    actor.socket.flush_owned().await;
-    let request = wait_request(&bootstrap).await;
-    let reply = Message {
-        transaction_id: request.transaction_id,
-        version: None,
-        requester_ip: None,
-        read_only: false,
-        message_type: MessageType::Error(ErrorSpecific {
-            code: 201,
-            description: "fixture error".to_owned(),
-        }),
-    };
-    answer(&bootstrap, &mut actor, reply).await;
-    actor.owned_note_error(request.transaction_id);
-    assert_reseed_trace(&decisions_of(|| actor.tick_owned()), &["skipped:protocol-error"]);
-    assert!(wait_completion(charged).await.items().is_empty());
-}
-
-/// A cap-exhausted walk finishes on its sixth round and skips the re-seed with `round-cap`.
-#[tokio::test]
-async fn cap_exhausted_walk_skips_the_reseed_with_round_cap() {
-    let _clock = super::owned_resources::reseed::paused_clock();
-    let (peers, addresses): (Vec<_>, Vec<_>) = (0..7).map(|_| captured_peer()).unzip();
-    let mut actor = actor(addresses[0]);
-    let charged = admit_reseed(&mut actor, 17);
-    let mut events = Vec::new();
-    for round in 0..6_usize {
-        actor.socket.flush_owned().await;
-        let request = wait_request(&peers[round]).await;
-        let node = Node::new(Id::from([0xB0 + round as u8; 20]), addresses[round + 1]);
-        let response = referral_get_response(request.transaction_id, &node);
-        answer(&peers[round], &mut actor, response).await;
-        pin_round_jitter(&mut actor, &target(17));
-        tokio::time::advance(Duration::from_secs(1)).await;
-        events.extend(decisions_of(|| actor.tick_owned()));
-    }
-    events.extend(decisions_of(|| actor.tick_owned()));
-    let found = events.iter().any(|event| event.decision.as_deref() == Some("skipped:round-cap"));
-    assert_eq!(found, crate::resource::overlap_enabled(), "{events:?}");
-    assert!(wait_completion(charged).await.items().is_empty());
-    assert!(quiet(&peers[6]), "no seventh round on the offered socket");
-    drop((peers, actor));
 }

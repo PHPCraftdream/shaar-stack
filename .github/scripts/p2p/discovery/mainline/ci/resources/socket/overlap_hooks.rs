@@ -20,6 +20,7 @@ use super::{
 };
 
 /// Open publications and active walks kept at once; further ones are counted as suppressed.
+/// Both bounds match the per-process batch limit of 16 walk and 16 publication batches.
 const OPEN_PUBLICATIONS: usize = 16;
 const ACTIVE_WALKS: usize = 16;
 /// GET requests waiting for their departure or their resolution on one socket.
@@ -365,5 +366,13 @@ impl WalkTracker {
     #[cfg(test)]
     pub(crate) fn answered_gets(&self) -> usize {
         self.answered.len()
+    }
+
+    /// Suppression counter of this tracker's own (fixture) process counters, so a
+    /// test can assert the `8 + 1` active-walk bound and the trackerless re-seed
+    /// decision suppression without touching the process-wide counters (finding 9).
+    #[cfg(test)]
+    pub(crate) fn suppressed_count(&self) -> u32 {
+        self.counters.suppressed.load(Ordering::Relaxed)
     }
 }

@@ -136,21 +136,26 @@ impl Actor {
             reseed_eligible && initial_shortlist < super::reseed::RESEED_TABLE_THRESHOLD,
         );
         // Keyed diagnostic-only metadata: the creation-time shortlist of a re-seed-mode
-        // walk, read by later `Overlap reseed` decisions. Bounded and cleared on reuse.
-        if reseed_eligible && crate::resource::overlap_enabled() {
+        // walk, read by later `Overlap reseed` decisions. Recorded only when the process
+        // key is on or a test enabled the per-actor override (finding 2), so a key-off
+        // production walk writes no map at all; the socket side stays a no-op without a
+        // tracker. Bounded and cleared on reuse.
+        if reseed_eligible {
             let owner = self
                 .owned_resources
                 .as_mut()
                 .expect("owned actor initialized");
-            if owner.reseed_initial.len() >= 16 {
-                owner.reseed_initial.clear();
-                owner.reseed_trace_active = false;
+            if owner.reseed_trace_gate() {
+                if owner.reseed_initial.len() >= 16 {
+                    owner.reseed_initial.clear();
+                    owner.reseed_trace_active = false;
+                }
+                owner.reseed_initial.insert(
+                    operation,
+                    u8::try_from(initial_shortlist).unwrap_or(u8::MAX),
+                );
+                owner.reseed_trace_active = true;
             }
-            owner.reseed_initial.insert(
-                operation,
-                u8::try_from(initial_shortlist).unwrap_or(u8::MAX),
-            );
-            owner.reseed_trace_active = true;
         }
         let bootstrap_needed =
             query.closest().is_empty() || query.closest().len() < self.core.bootstrap.len();
@@ -190,13 +195,9 @@ impl Actor {
             }
         }
         if let Some(error) = query.owner_error() {
-            if self.reseed_trace_on(operation) {
-                self.trace_owned_reseed(
-                    operation,
-                    ReseedDecision::Skipped("cancellation"),
-                    ReseedReason::Cancellation,
-                );
-            }
+            // A local admission error (budget, RPC room, visited store) is neither a
+            // cancellation nor a protocol error, and no skip token names it, so no
+            // decision is recorded here (finding 5); the walk is retired below.
             self.socket.cancel_owned_operation(operation);
             self.owned_resources
                 .as_mut()

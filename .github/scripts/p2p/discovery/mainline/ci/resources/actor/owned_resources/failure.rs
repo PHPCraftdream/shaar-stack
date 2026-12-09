@@ -4,6 +4,29 @@
 
 use super::*;
 
+/// Classifies a failing owned operation for the keyed re-seed trace and the final
+/// walk status. Only an explicit caller/waiter cancellation (`QueryCancelled`) is a
+/// cancellation (`Cancelled` status); a caller deadline carries the meaningful
+/// `deadline` skip token; any other local error has no accurate skip token, so no
+/// re-seed skip is emitted and the walk keeps the ordinary `Failed` status.
+fn reseed_failure_class(
+    error: ResourceError,
+) -> Option<(&'static str, crate::resource::Status, ReseedReason)> {
+    match error {
+        ResourceError::QueryCancelled => Some((
+            "cancellation",
+            crate::resource::Status::Cancelled,
+            ReseedReason::Cancellation,
+        )),
+        ResourceError::DeadlineExceeded => Some((
+            "deadline",
+            crate::resource::Status::Failed,
+            ReseedReason::Deadline,
+        )),
+        _ => None,
+    }
+}
+
 impl Actor {
     pub(crate) fn owned_failure(&self) -> Option<ResourceError> {
         let owner = self.owned_resources.as_ref()?;
@@ -38,7 +61,10 @@ impl Actor {
         }
 
         for (operation, error) in errors {
-            if matches!(error, ResourceError::NotOwnedProfile | ResourceError::TransactionSpaceExhausted) {
+            if matches!(
+                error,
+                ResourceError::NotOwnedProfile | ResourceError::TransactionSpaceExhausted
+            ) {
                 self.owned_fail(error);
                 return;
             }
@@ -70,16 +96,35 @@ impl Actor {
             .owned_resources
             .as_ref()
             .is_some_and(|owner| owner.reseed_trace_traced(operation));
+        // Request-cancel FIRST: `request_cancel_owned_operation` is the single
+        // scan-and-cancel here (finding 8) — it collects the operation's transaction
+        // ids once, cancels them (releases buffered as dropped replies while the walk
+        // is still open, finding 4) and drops the operation's error bookkeeping, but
+        // leaves the walk open and the deadline in place. The classification and any
+        // skip decision are buffered next, while the trace metadata is still live; the
+        // walk is then finished once with the classified status, and the deadline
+        // retirement afterwards is a no-op second finish. Cancelling the ids
+        // separately before it would leave the second scan empty and the second
+        // cancellation redundant; dropping the call instead would leak both the error
+        // bookkeeping and the deadline, so they stay inside the one remaining call.
+        self.socket.request_cancel_owned_operation(operation);
+        let class = reseed_failure_class(error);
         if traced {
-            self.trace_owned_reseed(
-                operation,
-                ReseedDecision::Skipped("cancellation"),
-                ReseedReason::Cancellation,
-            );
+            if let Some((skip_token, _, reason)) = class {
+                self.trace_owned_reseed(
+                    operation,
+                    ReseedDecision::Skipped(skip_token),
+                    reason,
+                );
+            }
         }
-        self.socket
-            .finish_owned_walk(operation, crate::resource::Status::Failed, false, 0);
-        self.socket.cancel_owned_operation(operation);
+        self.socket.finish_owned_walk(
+            operation,
+            class.map_or(crate::resource::Status::Failed, |(_, status, _)| status),
+            false,
+            0,
+        );
+        self.socket.retire_owned_deadline(operation);
 
         let targets = self
             .owned_resources
@@ -284,6 +329,7 @@ impl Actor {
         owner.response_operations.clear();
         owner.reseed_parks.clear();
         owner.reseed_used.clear();
+        owner.reseed_offered.clear();
         owner.reseed_initial.clear();
         owner.reseed_trace_active = false;
         owner.maintenance_nodes.clear();

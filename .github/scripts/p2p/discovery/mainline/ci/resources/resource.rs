@@ -11,9 +11,11 @@ mod publication_observer;
 #[path = "overlap.rs"]
 mod overlap;
 pub(crate) use overlap::{
-    Outcome, ReseedDecision, ReseedReason, Status, WalkTracker, emit_footer, overlap_enabled,
-    overlap_put_ack, overlap_put_begin, overlap_put_end,
+    Outcome, ReseedDecision, ReseedReason, Status, WalkTracker, emit_footer,
+    note_reseed_suppressed, overlap_enabled, overlap_put_ack, overlap_put_begin, overlap_put_end,
 };
+#[cfg(test)]
+pub(crate) use overlap::suppressed_for_test;
 #[path = "store_owner.rs"]
 mod store_owner;
 #[cfg(test)]

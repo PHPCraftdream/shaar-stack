@@ -51,16 +51,15 @@ pub(crate) enum OfferOutcome {
 impl Actor {
     /// Buffers one keyed `Overlap reseed` decision for `operation`: the walk's current
     /// 0-based round, its creation-time initial shortlist and the current ordinary table
-    /// size. A no-op when the diagnostic is off.
+    /// size. Emission follows the per-operation trace metadata (`reseed_trace_on`), so a
+    /// socket with an injected tracker prints decisions without the process key; the
+    /// socket side is a no-op while no tracker exists.
     pub(crate) fn trace_owned_reseed(
         &mut self,
         operation: OperationId,
         decision: ReseedDecision,
         reason: ReseedReason,
     ) {
-        if !crate::resource::overlap_enabled() {
-            return;
-        }
         let initial_shortlist = self
             .owned_resources
             .as_ref()
@@ -111,35 +110,32 @@ impl Actor {
     }
 
     /// Untraced park removal for the ordinary timer service, which emits its own
-    /// explicit `released` event before calling this.
-    fn remove_owned_reseed_park(&mut self, target: &Id) {
-        if let Some(owner) = self.owned_resources.as_mut() {
-            owner.reseed_parks.remove(target);
-        }
+    /// explicit `released` event before calling this. Returns the removed park, so a
+    /// caller needs only this single key-off `HashMap::remove` (finding 8).
+    fn remove_owned_reseed_park(&mut self, target: &Id) -> Option<ParkedReseed> {
+        self.owned_resources
+            .as_mut()
+            .and_then(|owner| owner.reseed_parks.remove(target))
     }
 
     /// Releases a parked re-seed at once: the still-open walk rejoins the ordinary
     /// completion path and finishes with whatever it has stored. This is the traced
     /// entry point — including the real pending PUT admission in `put.rs`, which
-    /// calls it directly before any wrapper — so it emits the keyed `released`
-    /// decision with the `put-join` reason iff a park exists, then removes it.
+    /// calls it directly before any wrapper — so it removes the park with the single
+    /// key-off `HashMap::remove` of the helper (finding 8) and emits the keyed
+    /// `released` decision with the `put-join` reason only when a park existed and the
+    /// per-operation trace metadata is active. The actual release happens even key-off.
     /// The once-per-operation marker stays, so the released walk never parks again.
     pub(crate) fn release_owned_reseed(&mut self, target: &Id) {
-        let operation = self
-            .owned_resources
-            .as_ref()
-            .and_then(|owner| owner.reseed_parks.get(target))
-            .map(|park| park.operation);
-        if let Some(operation) = operation {
-            if self.reseed_trace_on(operation) {
+        if let Some(park) = self.remove_owned_reseed_park(target) {
+            if self.reseed_trace_on(park.operation) {
                 self.trace_owned_reseed(
-                    operation,
+                    park.operation,
                     ReseedDecision::Released,
                     ReseedReason::PutJoin,
                 );
             }
         }
-        self.remove_owned_reseed_park(target);
     }
 
     /// A joining PUT releases a parked re-seed at once; the release is a keyed
@@ -168,7 +164,12 @@ impl Actor {
             return;
         }
         let table_ready = self.core.routing_table.size() >= RESEED_TABLE_THRESHOLD;
-        let mut release: Vec<(Id, OperationId, ReseedReason)> = Vec::new();
+        // With the diagnostic off (finding 8) the release needs no reason at all, so the
+        // scan collects bare walk ids; only the traced path allocates the tuple payload.
+        let trace_active = self
+            .owned_resources
+            .as_ref()
+            .is_some_and(|owner| owner.reseed_trace_active);
         {
             let Some(owner) = self.owned_resources.as_ref() else {
                 return;
@@ -179,22 +180,44 @@ impl Actor {
                 && self.core.iterative_queries.iter().any(|(target, query)| {
                     !owner.reseed_parks.contains_key(target) && !query.is_done(&self.socket)
                 });
-            for (target, park) in owner.reseed_parks.iter() {
-                let cutoff = now >= park.deadline;
-                if cutoff || table_ready || !other_working {
-                    let reason = if cutoff {
-                        ReseedReason::Cutoff
-                    } else if table_ready {
-                        ReseedReason::TableReady
-                    } else {
-                        ReseedReason::OtherWorkDrained
-                    };
-                    release.push((*target, park.operation, reason));
+            if trace_active {
+                let mut release: Vec<(Id, OperationId, Option<ReseedReason>)> = Vec::new();
+                for (target, park) in owner.reseed_parks.iter() {
+                    let cutoff = now >= park.deadline;
+                    if cutoff || table_ready || !other_working {
+                        // The reason exists only for the keyed trace. The release
+                        // decision itself never depends on it.
+                        if self.reseed_trace_on(park.operation) {
+                            let reason = if cutoff {
+                                ReseedReason::Cutoff
+                            } else if table_ready {
+                                ReseedReason::TableReady
+                            } else {
+                                ReseedReason::OtherWorkDrained
+                            };
+                            release.push((*target, park.operation, Some(reason)));
+                        } else {
+                            release.push((*target, park.operation, None));
+                        }
+                    }
+                }
+                for (target, _operation, reason) in release {
+                    self.release_parked_reseed(target, reason, now);
+                }
+            } else {
+                let release: Vec<Id> = owner
+                    .reseed_parks
+                    .iter()
+                    .filter(|(_target, park)| {
+                        let cutoff = now >= park.deadline;
+                        cutoff || table_ready || !other_working
+                    })
+                    .map(|(target, _park)| *target)
+                    .collect();
+                for target in release {
+                    self.release_parked_reseed(target, None, now);
                 }
             }
-        }
-        for (target, operation, reason) in release {
-            self.release_parked_reseed(target, operation, reason, now);
         }
     }
 
@@ -247,6 +270,12 @@ impl Actor {
         // is emitted even when the offer discovers no candidate at all.
         if traced {
             self.trace_owned_reseed(operation, ReseedDecision::Offered, ReseedReason::None);
+            // From here the re-seed is actually attempted: remember it, so a later
+            // finish blocked only by the once-per-operation marker can tell a real
+            // prior offer from a park that never offered (finding 10).
+            if let Some(owner) = self.owned_resources.as_mut() {
+                owner.reseed_offered.insert(operation);
+            }
         }
         if !eligible {
             if traced {
@@ -269,7 +298,10 @@ impl Actor {
             }
         }
         if query.owner_error().is_some() {
-            if traced {
+            // Only a matched DHT Error is a protocol error; a local owner error
+            // (budget, RPC room, visited store) has no skip token, so no decision is
+            // recorded rather than a mislabel (finding 5).
+            if traced && query.owned_had_network_error() {
                 self.trace_owned_reseed(
                     operation,
                     ReseedDecision::Skipped("protocol-error"),
@@ -281,9 +313,10 @@ impl Actor {
         query.visit_closest_at(&mut self.socket, now);
         // An error raised while visiting ends the walk outright: report it so the
         // caller reinserts the query and the ordinary tick error retirement (not
-        // a success completion) handles it.
+        // a success completion) handles it. Only a matched DHT Error is a protocol
+        // error (finding 5).
         if query.owner_error().is_some() {
-            if traced {
+            if traced && query.owned_had_network_error() {
                 self.trace_owned_reseed(
                     operation,
                     ReseedDecision::Skipped("protocol-error"),
@@ -339,25 +372,33 @@ impl Actor {
     fn release_parked_reseed(
         &mut self,
         target: Id,
-        operation: OperationId,
-        reason: ReseedReason,
+        reason: Option<ReseedReason>,
         now: tokio::time::Instant,
     ) {
-        if self.reseed_trace_on(operation) {
-            self.trace_owned_reseed(operation, ReseedDecision::Released, reason);
+        if let Some(reason) = reason {
+            // The traced path needs the park's operation; resolve it before removal
+            // (the helper's remove below is the single key-off map mutation).
+            if let Some(operation) = self
+                .owned_resources
+                .as_ref()
+                .and_then(|owner| owner.reseed_parks.get(&target))
+                .map(|park| park.operation)
+            {
+                self.trace_owned_reseed(operation, ReseedDecision::Released, reason);
+            }
         }
         let Some(mut query) = self.core.iterative_queries.remove(&target) else {
-            self.remove_owned_reseed_park(&target);
+            let _ = self.remove_owned_reseed_park(&target);
             return;
         };
         if query.operation().is_none() {
             self.core.iterative_queries.insert(target, query);
-            self.remove_owned_reseed_park(&target);
+            let _ = self.remove_owned_reseed_park(&target);
             return;
         }
         self.offer_reseed_table(&mut query, now);
         self.core.iterative_queries.insert(target, query);
-        self.remove_owned_reseed_park(&target);
+        let _ = self.remove_owned_reseed_park(&target);
     }
 }
 
