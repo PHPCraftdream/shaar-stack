@@ -183,6 +183,9 @@ struct CutCase {
     starts: Arc<Mutex<Vec<Instant>>>,
     cutoffs: Arc<Mutex<Vec<Instant>>>,
     gates: Arc<Mutex<Vec<Option<oneshot::Sender<()>>>>>,
+    /// Keeps the start channel open after the lookup task exits and drops the walk closure,
+    /// so `assert_no_start` observes a pending channel (no walk) and not a closed one.
+    _signal_keepalive: mpsc::Sender<()>,
     _status: watch::Sender<Status>,
 }
 
@@ -190,6 +193,7 @@ struct CutCase {
 /// runs the scripted future with the cutoff it was handed.
 fn cut_fixture(third: ThirdWalk) -> CutCase {
     let (signal, started) = mpsc::channel(4);
+    let signal_keepalive = signal.clone();
     let (gate_a, gate_a_wait) = oneshot::channel();
     let (gate_b, gate_b_wait) = oneshot::channel();
     let gates = Arc::new(Mutex::new(vec![Some(gate_a), Some(gate_b)]));
@@ -248,6 +252,7 @@ fn cut_fixture(third: ThirdWalk) -> CutCase {
         starts,
         cutoffs,
         gates,
+        _signal_keepalive: signal_keepalive,
         _status,
     }
 }
