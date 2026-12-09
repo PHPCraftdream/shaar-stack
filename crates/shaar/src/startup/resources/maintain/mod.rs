@@ -13,8 +13,7 @@ use tokio::task::JoinHandle;
 use crate::config::PublishAddress;
 use crate::native_discovery::compose_published;
 use crate::native_discovery::runtime::owner::{
-    LOOKUP_BOUND, PublicationHandle, ResolvedAddresses, RuntimeError, RuntimeOwner, current_vote,
-    vote_changed,
+    PublicationHandle, ResolvedAddresses, RuntimeError, RuntimeOwner, current_vote, vote_changed,
 };
 use crate::native_discovery::runtime::publisher::PublicationStatus;
 use crate::network::observe::{emit, server_publication, server_publication_queued};
@@ -163,22 +162,6 @@ impl Maintenance {
             .await
             .ok()?;
         response.await.ok().flatten()
-    }
-
-    /// Resolves through the real Mainline owner; delivery retains query charges. The walk
-    /// runs to the maintenance lookup bound from now.
-    pub(crate) async fn resolve(
-        commands: &mpsc::Sender<MaintenanceCommand>,
-        key: EndpointId,
-        fresh: bool,
-    ) -> Result<ResolvedAddresses, RuntimeError> {
-        Self::resolve_until(
-            commands,
-            key,
-            fresh,
-            tokio::time::Instant::now() + LOOKUP_BOUND,
-        )
-        .await
     }
 
     /// Resolves with an explicit absolute deadline (leaf LOOKUP-RETRY-1): the walk stops at
@@ -686,6 +669,8 @@ fn snapshot(address: EndpointAddr) -> Vec<TransportAddr> {
     candidates
 }
 
+#[cfg(test)]
+mod held_lookup_retry_deadline_tests;
 #[cfg(test)]
 mod held_lookup_retry_tests;
 #[cfg(test)]

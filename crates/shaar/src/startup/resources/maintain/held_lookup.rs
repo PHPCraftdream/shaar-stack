@@ -86,16 +86,10 @@ struct Shared<T> {
     /// Test-only signal that a line was emitted, so a case can synchronize on the report.
     #[cfg(test)]
     line_signal: tokio::sync::Notify,
-    /// Test-only deterministic seam in `wait`: the arrival signal fires when the check sits
-    /// between the answer read and the finished read, and releasing it resumes the check.
-    /// Arming it lets a case commit a task's answer and exit while `wait` is parked there.
+    /// Test-only signal that a completed walk's answer was stored uncollected, so a case can
+    /// synchronize on the store without taking the answer.
     #[cfg(test)]
-    wait_seam: Mutex<
-        Option<(
-            tokio::sync::oneshot::Sender<()>,
-            tokio::sync::oneshot::Receiver<()>,
-        )>,
-    >,
+    stored_signal: tokio::sync::Notify,
 }
 
 /// One lookup at a time, on an abortable task of its own. An attempt that gives up waiting
@@ -234,7 +228,7 @@ impl<T: Send + 'static> HeldLookup<T> {
             #[cfg(test)]
             line_signal: tokio::sync::Notify::new(),
             #[cfg(test)]
-            wait_seam: Mutex::new(None),
+            stored_signal: tokio::sync::Notify::new(),
         });
         let state = std::sync::Arc::clone(&shared);
         let task = tokio::spawn(async move {
@@ -245,10 +239,10 @@ impl<T: Send + 'static> HeldLookup<T> {
             let took = begun.elapsed();
             let (outcome, record) = (state.describe)(&answer);
             {
-                let mut held = held(&state);
-                held.answer = Some((took, answer));
-                held.version += 1;
-                let _ = state.changed.send(held.version);
+                let mut state_guard = held(&state);
+                state_guard.answer = Some((took, answer));
+                state_guard.version += 1;
+                let _ = state.changed.send(state_guard.version);
             }
             // Exactly one report, decided under one lock: this task owns it only when the
             // dial has stopped waiting and no side has claimed the line yet. No await
@@ -256,11 +250,11 @@ impl<T: Send + 'static> HeldLookup<T> {
             loop {
                 // The guard lives only inside this block, so none is held across the await.
                 let verdict = {
-                    let mut held = held(&state);
-                    if held.reported {
+                    let mut state_guard = held(&state);
+                    if state_guard.reported {
                         Verdict::Done
-                    } else if held.late {
-                        held.reported = true;
+                    } else if state_guard.late {
+                        state_guard.reported = true;
                         Verdict::Report
                     } else {
                         Verdict::Wait
@@ -304,7 +298,7 @@ impl<T: Send + 'static> HeldLookup<T> {
             // finished lookup always was; only then does an expired budget mark the lookup
             // late. The answer and the finished flag are read under one lock, so a task that
             // commits its answer and exits can never be reported as empty after the fact.
-            if let Some(step) = self.collect_step().await {
+            if let Some(step) = self.collect_step() {
                 guard.armed = false;
                 return step;
             }
@@ -320,38 +314,21 @@ impl<T: Send + 'static> HeldLookup<T> {
     /// One atomic wait step under the `HeldState` lock: takes a stored answer (reporting the
     /// one line if neither side has) and, in the same critical section, checks whether the
     /// task already finished. Returns `Some(Some(answer))` on collection, `Some(None)` when
-    /// the task ended without an answer, `None` to keep waiting. In test builds the check can
-    /// park between the answer read and the finished read (the seam), letting a case commit
-    /// the task's answer and exit while `wait` is suspended there — the resumed pass re-reads
-    /// the answer, so a committed result is never reported as empty. No lock is held across
-    /// the seam await.
-    async fn collect_step(&mut self) -> Option<Option<LookupAnswer<T>>> {
-        let mut held = held(&self.shared);
-        // `mut` is exercised only by the test seam re-read below.
-        #[cfg_attr(not(test), expect(unused_mut))]
-        let mut answer = held.answer.take();
-        #[cfg(test)]
-        if let Some((arrived, release)) = self
-            .shared
-            .wait_seam
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-        {
-            let _ = arrived.send(());
-            drop(held);
-            let _ = release.await;
-            held = held(&self.shared);
-            answer = held.answer.take();
-        }
+    /// the task ended without an answer, `None` to keep waiting. The answer and the finished
+    /// flag are decided in one synchronous critical section, so a task that commits its
+    /// answer and exits can never be reported as empty after the fact, and a collected
+    /// answer is never reported twice. The guard is dropped before any side effect runs.
+    fn collect_step(&mut self) -> Option<Option<LookupAnswer<T>>> {
+        let mut state_guard = held(&self.shared);
+        let answer = state_guard.answer.take();
         let finished = self.task.as_ref().is_none_or(JoinHandle::is_finished);
         if let Some((took, result)) = answer {
-            let fresh = !held.reported && !held.line_done;
-            let late = held.late;
-            held.reported = true;
-            held.version += 1;
-            let version = held.version;
-            drop(held);
+            let fresh = !state_guard.reported && !state_guard.line_done;
+            let late = state_guard.late;
+            state_guard.reported = true;
+            state_guard.version += 1;
+            let version = state_guard.version;
+            drop(state_guard);
             // Wake the task so it exits without a second report.
             let _ = self.shared.changed.send(version);
             if fresh {
@@ -361,7 +338,7 @@ impl<T: Send + 'static> HeldLookup<T> {
             return Some(Some((took, result)));
         }
         if finished {
-            drop(held);
+            drop(state_guard);
             self.task = None;
             return Some(None);
         }
@@ -378,21 +355,6 @@ impl<T: Send + 'static> HeldLookup<T> {
     /// task reports the line when it finishes.
     fn mark_late(&mut self) {
         mark_abandoned(&self.shared);
-    }
-
-    /// Arms the test-only `wait` seam: `wait` signals `arrived` when its atomic check sits
-    /// between the answer read and the finished read, and resumes only when `release` fires.
-    #[cfg(test)]
-    pub(crate) fn arm_wait_seam(
-        &self,
-        arrived: tokio::sync::oneshot::Sender<()>,
-        release: tokio::sync::oneshot::Receiver<()>,
-    ) {
-        *self
-            .shared
-            .wait_seam
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some((arrived, release));
     }
 
     /// Test-only: performs the same `mark_late` a timed-out dial does, without a collection,
@@ -428,6 +390,13 @@ impl<T: Send + 'static> HeldLookup<T> {
     #[cfg(test)]
     pub(crate) async fn first_line(&self) {
         self.shared.line_signal.notified().await;
+    }
+
+    /// Whether a completed walk's answer has been stored for the dial while still uncollected,
+    /// so a case can synchronize on the store without collecting the answer.
+    #[cfg(test)]
+    pub(crate) async fn first_stored_answer(&self) {
+        self.shared.stored_signal.notified().await;
     }
 
     /// Drains this lookup's own test line sink, so parallel cases never share lines.

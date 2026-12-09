@@ -14,9 +14,9 @@ use iroh_base::EndpointId;
 use shaar_ygg::{YggBridge, YggPump};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::native_discovery::runtime::owner::{
-    LOOKUP_BOUND, ResolvedAddresses, RuntimeError, RuntimeOwner,
-};
+#[cfg(test)]
+use crate::native_discovery::runtime::owner::LOOKUP_BOUND;
+use crate::native_discovery::runtime::owner::{ResolvedAddresses, RuntimeError, RuntimeOwner};
 use crate::native_discovery::runtime::publisher::PublicationStatus;
 use crate::network::signaling::RelayOperations;
 use crate::network::{FailureKind, NetworkError, SignaledEndpoint, YggEndpoint};
@@ -587,16 +587,10 @@ impl SharedResources {
         self.shared.status_rx.clone()
     }
 
+    /// Retained bound-based convenience resolve: its callers are in-crate tests only.
+    #[cfg(test)]
     pub(crate) async fn resolve(&self, key: EndpointId) -> Result<ResolvedAddresses, RuntimeError> {
         self.resolve_until(key, false, tokio::time::Instant::now() + LOOKUP_BOUND)
-            .await
-    }
-
-    pub(crate) async fn resolve_fresh(
-        &self,
-        key: EndpointId,
-    ) -> Result<ResolvedAddresses, RuntimeError> {
-        self.resolve_until(key, true, tokio::time::Instant::now() + LOOKUP_BOUND)
             .await
     }
 
