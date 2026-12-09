@@ -7,23 +7,21 @@ pub(in super::super) struct Operation {
     pub(in super::super) epoch: DiscoveryEpoch,
     pub(in super::super) deadline: Instant,
     query: Option<kad::QueryId>,
-    /// The persisted FIND_NODE target: set exactly once when the query is
-    /// started. Repeat Identify callbacks reuse the saved target instead of
-    /// starting a second query.
+    /// The FIND_NODE target, set once when the query starts; repeat Identify
+    /// callbacks reuse it instead of starting a second query.
     query_target: Option<PeerId>,
-    /// Collection only: the throwaway query target `PeerId` generated exactly
-    /// once by `start_collection` from an ephemeral locally generated key. The
-    /// key itself is discarded there and never retained, authenticated or
-    /// logged; ordinary discovery keeps the local peer id as target.
+    /// Collection only: the throwaway query target generated once by
+    /// `start_collection` from an ephemeral key that is discarded there and
+    /// never retained, authenticated or logged; ordinary discovery uses the
+    /// local peer id.
     collection_target: Option<PeerId>,
     query_done: bool,
     delivered: bool,
     next_seed: usize,
     reply: Option<Reply<Vec<DiscoveredRelay>>>,
     collection: Option<Reply<Vec<crate::discovery::Referral>>>,
-    /// Collected tuples retained across the one-shot close phase so they are
-    /// sent only after every infrastructure entry for the epoch has fully
-    /// dropped (not merely marked Closing).
+    /// Collected tuples kept across the close phase: sent only after every
+    /// infrastructure entry of the epoch has fully dropped.
     collected: Vec<crate::discovery::Referral>,
 }
 
@@ -136,8 +134,7 @@ impl Core {
             let _ = reply.send(Err(capacity()));
             return;
         }
-        // Fail closed: without a published local listener endpoint the
-        // self-exclusion predicate cannot be enforced, so refuse the epoch.
+        // Fail closed: no published listener endpoint, no self-exclusion, no epoch.
         let Some(listening) = self.listening.borrow().as_ref().copied() else {
             let _ = reply.send(Err(io::Error::new(
                 io::ErrorKind::NotConnected,
