@@ -245,7 +245,8 @@ async fn hit_resume_replacement_forced_path_loss_keeps_budget_charge_until_escap
         )
         .unwrap()
         .with_handler(handler)
-        .with_stream_budget(registration);
+        .with_stream_budget(registration)
+        .unwrap();
         server.start().await.unwrap();
 
         let limits = Limits::new(2).unwrap();

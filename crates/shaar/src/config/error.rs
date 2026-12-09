@@ -69,6 +69,12 @@ pub enum ValidationKind {
     /// A path value is not representable as a config value (not UTF-8
     /// text, or contains control characters); no path text is reported.
     UnrepresentablePath,
+    /// The value is present but is not an integer scalar (wrong shape,
+    /// boolean, or nonnumeric text); no input text is reported.
+    InvalidInteger,
+    /// The value is an integer but outside its permitted range (zero,
+    /// negative, or above the field's maximum); no value is reported.
+    OutOfRange,
 }
 
 /// Configuration error: loading, parsing, or validation.

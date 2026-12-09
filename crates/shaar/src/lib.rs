@@ -18,5 +18,5 @@ pub use startup::facade::{AllowAction, allowlist_command};
 pub use startup::facade::{
     AllowList, AllowListError, BudgetError, Client, ClientBuilder, Handler, KeyError, LogSink,
     Network, NetworkSpec, OpenedStream, PeerKey, ProgramBudget, ProgramTotals, RunningClient,
-    RunningServer, SdkError, Server, ServerBuilder, Service, StreamPath,
+    RunningServer, SdkError, Server, ServerBudget, ServerBuilder, Service, StreamPath,
 };

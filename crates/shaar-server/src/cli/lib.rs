@@ -272,6 +272,9 @@ async fn run_configured(
         Allowlist::new(&keys).map_err(|_| "allowlist exceeds 256 entries".to_owned())?;
     // Composed startup: the shared role layer owns listeners, fallback and
     // relay negotiation; the configured fallback is genuinely honored here.
+    // The role constructor attaches the program budget itself (same shared
+    // helper as `attach_server_budget`), so nothing is attached here — the
+    // identity registers exactly once.
     if config.network().is_some() {
         test_support::check_composed_limit(&keys, shaar::startup::MAX_STARTUP_APP_PEERS)?;
         let fallback = match config.fallback() {
@@ -297,6 +300,9 @@ async fn run_configured(
             shaar::startup::RoleOptions::products(),
         )
         .map_err(|error| format!("composed startup: {error}"))?;
+        // The constructor attached the registration above and holds it; the
+        // role activates the account at admission and releases it with the
+        // joined close.
         let mut shutdown = std::pin::pin!(async {
             if let Err(error) = shutdown_signal().await {
                 *slot
@@ -363,6 +369,11 @@ async fn run_configured(
     } else {
         eprintln!("{program}: warning: signal negotiation is unsupported; direct connections only");
     }
+    // Attach the program budget registration once for the direct path; the
+    // composed path attaches through `ServerRole::new` itself, so this runs
+    // on only one of the two startup shapes.
+    let budget = shaar::startup::attach_server_budget(&config, &identity)
+        .map_err(|error| format!("program budget attachment failed: {error}"))?;
     let mut endpoint = Endpoint::bind(
         &identity,
         bind,
@@ -382,9 +393,33 @@ async fn run_configured(
         }
     }
 
+    // Activate the budget registration once for the whole endpoint loop;
+    // every accepted session serves through the same stream gate.
+    let activation = budget
+        .as_ref()
+        .map(|budget| {
+            budget
+                .activate()
+                .map_err(|error| format!("program budget activation failed: {error}"))
+        })
+        .transpose()?;
     let target = config.target();
     let mut shutdown = Box::pin(shutdown_signal());
-    let outcome = server_loop(&mut endpoint, target, MAX_SESSIONS, &mut shutdown, program).await;
+    let mut sessions = JoinSet::new();
+    let outcome = server_loop_with_options(
+        &mut endpoint,
+        target,
+        &mut shutdown,
+        GateLoopOptions {
+            session_limit: MAX_SESSIONS,
+            serving_budget: budget,
+            program,
+        },
+        &mut sessions,
+        || std::future::ready(()),
+    )
+    .await;
+    drop(activation);
     endpoint.close().await;
     outcome
 }
@@ -415,6 +450,8 @@ async fn shutdown_signal() -> std::io::Result<()> {
     }
 }
 
+// Test-only convenience over the gated loop (tests pass their own JoinSet).
+#[cfg(test)]
 async fn server_loop(
     endpoint: &mut Endpoint,
     target: std::net::SocketAddr,
@@ -433,6 +470,8 @@ async fn server_loop(
     .await
 }
 
+// Test-only convenience over the gated loop (tests pass their own JoinSet).
+#[cfg(test)]
 async fn server_loop_with_sessions(
     endpoint: &mut Endpoint,
     target: std::net::SocketAddr,
@@ -472,7 +511,17 @@ impl SessionSource for Endpoint {
     }
 }
 
+/// Gated-loop options: the admission bound, the optional program-budget
+/// serving seam (each accepted session then serves under the budget's gate
+/// via `ServerBudget::serve_target`) and the program name for error text.
+struct GateLoopOptions {
+    session_limit: usize,
+    serving_budget: Option<shaar::startup::facade::ServerBudget>,
+    program: &'static str,
+}
+
 /// cancel-safe: NO — the caller must abort and join retained session tasks.
+#[cfg(test)]
 async fn server_loop_with_gate<F, G>(
     endpoint: &mut impl SessionSource,
     target: std::net::SocketAddr,
@@ -486,6 +535,36 @@ where
     F: Fn() -> G + Clone + Send + 'static,
     G: std::future::Future<Output = ()> + Send + 'static,
 {
+    server_loop_with_options(
+        endpoint,
+        target,
+        shutdown,
+        GateLoopOptions {
+            session_limit,
+            serving_budget: None,
+            program,
+        },
+        sessions,
+        after_serve,
+    )
+    .await
+}
+
+/// cancel-safe: NO — the caller must abort and join retained session tasks.
+async fn server_loop_with_options<F, G>(
+    endpoint: &mut impl SessionSource,
+    target: std::net::SocketAddr,
+    shutdown: &mut std::pin::Pin<Box<impl std::future::Future<Output = std::io::Result<()>>>>,
+    options: GateLoopOptions,
+    sessions: &mut JoinSet<Result<ServeReport, ForwardError>>,
+    after_serve: F,
+) -> Result<(), String>
+where
+    F: Fn() -> G + Clone + Send + 'static,
+    G: std::future::Future<Output = ()> + Send + 'static,
+{
+    let program = options.program;
+    let session_limit = options.session_limit;
     let (stop_sender, stop_receiver) = watch::channel(false);
     let outcome = 'run: loop {
         while let Some(result) = sessions.try_join_next() {
@@ -545,11 +624,18 @@ where
                         observe::emit(observe::server_route(observe::RoutePath::Native));
                         let mut stop = stop_receiver.clone();
                         let after_serve = after_serve.clone();
+                        let budget = options.serving_budget.clone();
                         sessions.spawn(async move {
-                            let result = session.serve(target, async move {
+                            let stop = async move {
                                 if *stop.borrow() { return; }
                                 let _ = stop.changed().await;
-                            }).await;
+                            };
+                            let result = match budget {
+                                Some(budget) => {
+                                    budget.serve_target(&mut session, target, stop).await
+                                }
+                                None => session.serve(target, stop).await,
+                            };
                             after_serve().await;
                             result
                         });

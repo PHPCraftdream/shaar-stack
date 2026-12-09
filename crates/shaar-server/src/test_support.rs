@@ -61,9 +61,69 @@ pub fn check_composed_limit(keys: &[PeerKey], max: usize) -> Result<(), String> 
     distinct.dedup();
     if distinct.len() > max {
         return Err(format!(
-            "invalid configuration value for field `allowlist_path` (TooMany): {} distinct keys exceed the composed-shape limit of {max}",
+            "invalid configuration value for field `allowlist_path` (TooMany): \
+             {} distinct keys exceed the composed-shape limit of {max}",
             distinct.len()
         ));
     }
     Ok(())
+}
+
+/// Bounded child-process runner for the spawned-test cases (test-only; the
+/// production CLI compiles this module without it).
+#[cfg(test)]
+pub fn run_bounded_child(
+    command: &mut std::process::Command,
+    name: &str,
+    deadline: std::time::Duration,
+) {
+    use std::io::Read;
+    use std::time::Instant;
+    // Poll cadence for `try_wait`; bounded by the caller's deadline.
+    const POLL: std::time::Duration = std::time::Duration::from_millis(50);
+    let mut child = command.spawn().expect("spawn the child test process");
+    let mut stdout_pipe = child.stdout.take().expect("piped stdout");
+    let mut stderr_pipe = child.stderr.take().expect("piped stderr");
+    let stdout_reader = std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        let _ = stdout_pipe.read_to_end(&mut buffer);
+        buffer
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        let _ = stderr_pipe.read_to_end(&mut buffer);
+        buffer
+    });
+    let started = Instant::now();
+    let mut timed_out = false;
+    loop {
+        match child.try_wait().expect("poll the child status") {
+            Some(_) => break,
+            None if started.elapsed() >= deadline => {
+                let _ = child.kill();
+                timed_out = true;
+                break;
+            }
+            None => std::thread::sleep(POLL),
+        }
+    }
+    // Every path reaps the child; the cached status of a finished child is returned.
+    let status = child.wait().expect("reap the child");
+    // The kill (or normal exit) closes the pipes, so both readers see EOF.
+    let stdout_vec = stdout_reader.join().expect("stdout reader");
+    let stderr_vec = stderr_reader.join().expect("stderr reader");
+    let stdout = String::from_utf8_lossy(&stdout_vec).into_owned();
+    let stderr = String::from_utf8_lossy(&stderr_vec).into_owned();
+    let summary = stdout
+        .lines()
+        .find(|line| line.contains(" passed;") && line.contains(" failed;"));
+    assert!(
+        !timed_out
+            && status.success()
+            && summary.is_some_and(|line| line
+                .trim_start()
+                .starts_with("test result: ok. 1 passed; 0 failed;")),
+        "child {name} did not run exactly one passing test (timed_out={timed_out}, \
+         status={status}): stdout={stdout}; stderr={stderr}"
+    );
 }

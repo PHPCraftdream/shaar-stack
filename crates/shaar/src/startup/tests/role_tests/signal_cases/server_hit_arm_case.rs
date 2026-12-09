@@ -25,6 +25,7 @@ use super::*;
 use crate::config::ServerOverrides;
 use crate::identity::PeerKey;
 use crate::network::{Handover, HitDirection as Direction, HitSink};
+use crate::startup::role::server::serve::drive_loop;
 
 /// Seeds of this file only: 0xE8/0xE9 are unused by any other suite in the crate (0xD8/0xD9
 /// belong to the resources close tests, 0xDA–0xDF to the Yggdrasil fixture suites).
