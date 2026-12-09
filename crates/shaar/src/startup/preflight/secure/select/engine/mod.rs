@@ -199,7 +199,7 @@ impl Drop for ProbeGuard {
     fn drop(&mut self) {
         // Cancellation path: release the half-open reservation with no
         // failure recorded.
-        if let Ok(mut shared) = self.shared.lock() {
+        if let Ok(shared) = self.shared.lock() {
             shared.health.end_probe(self.key, self.token);
         }
     }

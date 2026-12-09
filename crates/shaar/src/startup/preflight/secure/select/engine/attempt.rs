@@ -131,7 +131,7 @@ pub(super) async fn run_attempt(
         Failed,
     }
     let probe_guard = {
-        let mut shared = selector.shared.lock().expect("selector mutex poisoned");
+        let shared = selector.shared.lock().expect("selector mutex poisoned");
         if shared.closed {
             return Step::Halted(Outcome::Closed);
         }
@@ -240,7 +240,7 @@ pub(super) async fn run_attempt(
             }
         }
         gated = std::future::poll_fn(|cx| {
-            let mut shared = selector.shared.lock().expect("selector mutex poisoned");
+            let shared = selector.shared.lock().expect("selector mutex poisoned");
             if shared.closed {
                 return Poll::Ready(Gated::Closed);
             }
@@ -321,7 +321,7 @@ pub(super) async fn run_attempt(
     // Permits released before any record/lock work.
     drop(process_permit);
     drop(name_permit);
-    let mut shared = selector.shared.lock().expect("selector mutex poisoned");
+    let shared = selector.shared.lock().expect("selector mutex poisoned");
     if shared.closed {
         return Step::Halted(Outcome::Closed);
     }

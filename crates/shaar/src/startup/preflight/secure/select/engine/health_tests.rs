@@ -311,7 +311,10 @@ fn exhausted_epoch_rejects_stale_probe_token_release() {
     health.record_failure(key(1), OperatorId(1), 100_000, WireError::Protocol);
     health.end_probe(key(1), stale);
     assert!(
-        health.records[0].1.reservation.is_none(),
+        health.inner.lock().expect("health").records[0]
+            .1
+            .reservation
+            .is_none(),
         "a clear already dropped the old record; end_probe must not panic"
     );
     // Reopen the epoch (exhaustion cleared): the stale token from the
@@ -323,7 +326,17 @@ fn exhausted_epoch_rejects_stale_probe_token_release() {
     }
     let fresh = health.begin_probe(key(1)).unwrap();
     health.end_probe(key(1), stale);
-    assert_eq!(health.records[0].1.reservation, Some(fresh));
+    assert_eq!(
+        health.inner.lock().expect("health").records[0]
+            .1
+            .reservation,
+        Some(fresh)
+    );
     health.end_probe(key(1), fresh);
-    assert_eq!(health.records[0].1.reservation, None);
+    assert_eq!(
+        health.inner.lock().expect("health").records[0]
+            .1
+            .reservation,
+        None
+    );
 }

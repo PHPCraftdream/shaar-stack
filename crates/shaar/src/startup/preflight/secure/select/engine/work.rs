@@ -107,8 +107,10 @@ pub(super) async fn drive(
             // candidate snapshot mutates health state, so it runs inside the
             // SAME health critical section as the epoch revalidation (`None`
             // = stale epoch, whole pre-reset drive dead).
-            snapshot_candidates(&mut shared, &selector.endpoints, now, generation)
-                .ok_or(Outcome::Closed)?
+            match snapshot_candidates(&mut shared, &selector.endpoints, now, generation) {
+                Some(ranked) => ranked,
+                None => return Outcome::Closed,
+            }
         };
         build_plan(&selector.endpoints, &ranked)
     };
@@ -193,8 +195,10 @@ pub(super) async fn drive(
                     // The hedge snapshot is epoch-gated identically to the
                     // initial one: candidate health mutations and the epoch
                     // revalidation are one atomic health critical section.
-                    snapshot_candidates(&mut shared, &selector.endpoints, fresh, generation)
-                        .ok_or(Outcome::Closed)?
+                    match snapshot_candidates(&mut shared, &selector.endpoints, fresh, generation) {
+                        Some(ranked) => ranked,
+                        None => return Outcome::Closed,
+                    }
                 };
                 // Selection runs outside the shared lock on the owned
                 // snapshot; per-witness independence only.
