@@ -218,10 +218,13 @@ def select(paths, *, full=False):
         owned = []
         if not path or path.startswith("/") or ".." in path.split("/"):
             raise ValueError("Invalid changed path")
-        if path.endswith(".md") or path in {".gitignore", ".gitattributes", ".github/.gitattributes"}:
-            owned = ["documentation"]
-        elif full:
+        if full:
             owned = ["full"]
+        elif path.startswith("crates/shaar/resolver-catalog/"):
+            flags["resolver"] = True
+            owned = ["resolver"]
+        elif path.endswith(".md") or path in {".gitignore", ".gitattributes", ".github/.gitattributes"}:
+            owned = ["documentation"]
         elif path.startswith(".github/actions/prepare-sources/sdk-consumer/"):
             flags["sdk"] = True
             owned = ["sdk-consumer"]

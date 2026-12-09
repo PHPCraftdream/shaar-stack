@@ -1,0 +1,94 @@
+{
+  "sources_version": 1,
+  "origin_note": "Frozen-snapshot provenance only; the generator performs no network access.",
+  "origin_format": "scheme + '://' + host + path reconstructs each exact URL.",
+  "sources": [
+    {
+      "id": "dnscrypt",
+      "origin": [
+        {
+          "scheme": "https",
+          "host": "raw.githubusercontent.com",
+          "path": "/DNSCrypt/dnscrypt-resolvers/master/v3/public-resolvers.md"
+        },
+        {
+          "scheme": "https",
+          "host": "raw.githubusercontent.com",
+          "path": "/DNSCrypt/dnscrypt-resolvers/master/v3/public-resolvers.md.minisig"
+        },
+        {
+          "scheme": "https",
+          "host": "download.dnscrypt.info",
+          "path": "/resolvers-list/v3/public-resolvers.md"
+        }
+      ],
+      "identity": "DNSCrypt public resolver list v3",
+      "format": "markdown-dns-stamps",
+      "maintainers": "DNSCrypt project maintainers",
+      "licence_status": "not-stated; technical facts only",
+      "input_files": ["dnscrypt/public-resolvers.md", "dnscrypt/public-resolvers.md.minisig"],
+      "max_bytes": 4194304,
+      "lineage_group": "dnscrypt",
+      "fetch_ceiling": {"requests_per_run": 1, "max_bytes": 4194304, "network": false}
+    },
+    {
+      "id": "curlwiki",
+      "origin": [
+        {
+          "scheme": "https",
+          "host": "raw.githubusercontent.com",
+          "path": "/wiki/curl/curl/DNS-over-HTTPS.md"
+        },
+        {
+          "scheme": "https",
+          "host": "github.com",
+          "path": "/curl/curl/wiki/DNS-over-HTTPS"
+        }
+      ],
+      "identity": "curl wiki DNS-over-HTTPS providers",
+      "format": "markdown-table",
+      "maintainers": "curl project wiki maintainers",
+      "licence_status": "not-stated; technical facts only",
+      "input_files": ["curlwiki/DNS-over-HTTPS.md"],
+      "max_bytes": 2097152,
+      "lineage_group": "curlwiki",
+      "fetch_ceiling": {"requests_per_run": 1, "max_bytes": 2097152, "network": false}
+    },
+    {
+      "id": "adguard",
+      "origin": [
+        {
+          "scheme": "https",
+          "host": "raw.githubusercontent.com",
+          "path": "/AdguardTeam/KnowledgeBaseDNS/master/docs/general/dns-providers.md"
+        }
+      ],
+      "identity": "AdGuard KnowledgeBaseDNS providers",
+      "format": "markdown-table",
+      "maintainers": "AdGuard KnowledgeBase maintainers",
+      "licence_status": "not-stated; technical facts only",
+      "input_files": ["adguard/dns-providers.md"],
+      "max_bytes": 2097152,
+      "lineage_group": "adguard",
+      "fetch_ceiling": {"requests_per_run": 1, "max_bytes": 2097152, "network": false}
+    },
+    {
+      "id": "dnsprivacy",
+      "origin": [
+        {
+          "scheme": "https",
+          "host": "dnsprivacy.org",
+          "path": "/public_resolvers/"
+        }
+      ],
+      "identity": "dnsprivacy.org public resolver tables",
+      "format": "html-table",
+      "maintainers": "dnsprivacy.org maintainers",
+      "licence_status": "not-stated; technical facts only",
+      "input_files": ["dnsprivacy/public_resolvers.html"],
+      "max_bytes": 2097152,
+      "lineage_group": "dnsprivacy",
+      "fetch_ceiling": {"requests_per_run": 1, "max_bytes": 2097152, "network": false}
+    }
+  ]
+}
