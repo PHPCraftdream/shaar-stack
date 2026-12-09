@@ -219,7 +219,13 @@ fn cut_fixture(third: ThirdWalk) -> CutCase {
             } else {
                 None
             };
-            let third_walk = third_for_walk.lock().expect("third cell").take();
+            // Ordered attempt script indexed by walk number: only the third walk runs the
+            // scripted future, so neither deadline case can hand it to an earlier walk.
+            let third_walk = if nth_walk == 3 {
+                third_for_walk.lock().expect("third cell").take()
+            } else {
+                None
+            };
             async move {
                 if let Some(gate) = gate {
                     let _ = gate.await;
@@ -254,22 +260,32 @@ fn release_cut_gate(case: &CutCase, index: usize, label: &str) {
         .expect(label);
 }
 
-/// Records whether the scripted attempt future ended by drop (cut) or by completion.
+/// Records whether the scripted attempt future ended by drop (cut) or by completion, and
+/// for a drop the actual Tokio `Instant` of the cancellation.
 struct CutOracle {
-    dropped: AtomicBool,
+    dropped_at: Mutex<Option<Instant>>,
     completed: AtomicBool,
 }
 
 impl CutOracle {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            dropped: AtomicBool::new(false),
+            dropped_at: Mutex::new(None),
             completed: AtomicBool::new(false),
         })
     }
+
+    /// The recorded cancellation instant, for the drop-time assertion.
+    fn dropped_at(&self) -> Option<Instant> {
+        *self
+            .dropped_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
-/// Drop guard inside the scripted future: a drop before completion is the deadline cut.
+/// Drop guard inside the scripted future: a drop before completion is the deadline cut,
+/// and the drop records the instant it fired at.
 struct CutGuard {
     oracle: Arc<CutOracle>,
 }
@@ -277,7 +293,12 @@ struct CutGuard {
 impl Drop for CutGuard {
     fn drop(&mut self) {
         if !self.oracle.completed.load(Ordering::SeqCst) {
-            self.oracle.dropped.store(true, Ordering::SeqCst);
+            let mut at = self
+                .oracle
+                .dropped_at
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *at = Some(Instant::now());
         }
     }
 }
@@ -564,13 +585,20 @@ async fn a_walk_started_at_59s_is_cut_at_the_60s_deadline() {
         .await
         .expect("the lookup task exits at the cutoff");
     assert!(
-        oracle.dropped.load(Ordering::SeqCst),
-        "the 59 s walk's attempt future was cut (dropped) at the 60 s deadline"
-    );
-    assert!(
         !oracle.completed.load(Ordering::SeqCst),
         "the cut attempt future never completed"
     );
+    // The recorded drop instant is the absolute cutoff: on the paused clock the biased
+    // deadline sleep fires at exactly the walk's passed deadline (60 s after the case
+    // start, i.e. 60 s after walk one recorded its start there).
+    {
+        let cutoffs = case.cutoffs.lock().expect("cutoffs");
+        assert_eq!(
+            oracle.dropped_at().expect("the cut instant is recorded"),
+            cutoffs[2],
+            "the future is cancelled at exactly the absolute cutoff instant"
+        );
+    }
     assert_eq!(
         case.starts.lock().expect("starts").len(),
         3,
@@ -598,16 +626,23 @@ async fn a_walk_started_at_59s_is_cut_at_the_60s_deadline() {
     );
 }
 
-/// LOOKUP-RETRY-1l: when the attempt future and the deadline timer become ready in the same
-/// wake, the biased select must pick the deadline branch first. The third walk starts at
-/// 59 s and its scripted future returns a found record exactly at its passed cutoff (the
-/// absolute 60 s deadline): the final outcome must be `DeadlineExceeded`, never the found
-/// record, and no `found` line may be emitted.
+/// LOOKUP-RETRY-1l: when the attempt future and the deadline timer become ready in the
+/// same wake, the biased select must pick the deadline branch first. The third walk
+/// starts at 59 s and its scripted future returns a found record exactly at its passed
+/// cutoff (the absolute 60 s deadline): the final outcome must be `DeadlineExceeded`,
+/// never the found record, and no `found` line may be emitted. The handshakes and the
+/// paused clock line both arms up on one wake: the future's inner sleep resolves in the
+/// very timer tick that the walk's own deadline sleep fires, so both select arms are
+/// ready together. This pins the biased *ordering* of the select, not merely a returned
+/// deadline value — the found record is ready, so a select without the biased priority
+/// (or an attempt future asked to fake a deadline error) could return it and fail the
+/// assertions below.
 #[tokio::test(start_paused = true)]
 async fn a_result_ready_exactly_at_the_deadline_loses_to_the_deadline() {
     let mut case = cut_fixture(Box::new(found_exactly_at_deadline));
     reach_third_walk(&mut case).await;
-    // Both arms are ready at t=60; the deadline branch wins and the found attempt drops.
+    // Both arms are ready at t=60; the biased deadline branch is polled first, wins the
+    // tie and the found attempt drops unfinished.
     tokio::time::timeout(Duration::from_secs(10), case.lookup.finish())
         .await
         .expect("the lookup task exits at the cutoff");

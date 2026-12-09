@@ -82,7 +82,7 @@ fn settle_terminal<T>(
     drop(held);
     let _ = state.changed.send(version);
     #[cfg(test)]
-    super::notify_stored(state);
+    notify_stored(state);
     if say {
         super::report_line(state, &outcome, record, true, took);
     }
@@ -121,11 +121,12 @@ impl<T: Send + 'static> HeldLookup<T> {
     /// and nothing starts or continues past the absolute deadline. Every completed walk
     /// reports one line; while retrying, each later completed walk replaces the previous
     /// miss, but the last completed miss stays stored and is collectible by a later dial
-    /// when the deadline ends retries. A found record is terminal: it is stored for the
-    /// still-waiting dial (which collects and reports it), the task stays alive only until
-    /// that dial's verdict, and no walk ever follows it. No lock is held across an await, the attempt
-    /// future is pinned across status polls (a walk is never restarted), and pausing waits
-    /// are capped by the deadline.
+    /// when the deadline ends retries. A found record is terminal, and so is every other
+    /// error: the answer is stored for the still-waiting dial (which collects and reports
+    /// it), the task stays alive only until that dial's verdict, and no walk ever follows
+    /// it — a late mark only moves the report to this task. No lock is held across an
+    /// await, the attempt future is pinned across status polls (a walk is never
+    /// restarted), and pausing waits are capped by the deadline.
     pub(crate) fn spawn_retrying<F, Fut>(
         work: F,
         describe: Describe<T>,
@@ -262,11 +263,11 @@ impl<T: Send + 'static> HeldLookup<T> {
                         settle_terminal(&state, answer, took);
                         Step::Stop
                     } else {
-                        // The dial is still waiting: the terminal answer is stored
-                        // uncollected and the task stays alive for the dial's verdict —
-                        // success is terminal, so no walk ever follows, only collection.
-                        // The rendered line is kept for a late mark, which moves the
-                        // report to this task.
+                        // The dial is still waiting: the terminal answer (a found record
+                        // or any non-miss error) is stored uncollected and the task stays
+                        // alive for the dial's verdict — no walk ever follows, only
+                        // collection, a late mark or a close. The rendered line is kept
+                        // for a late mark, which moves the report to this task.
                         stored_report = Some((state.describe)(&answer));
                         drop(held);
                         store_for_waiting_dial(&state, answer, took);
@@ -337,9 +338,10 @@ impl<T: Send + 'static> HeldLookup<T> {
                                 }
                             }
                             if pause_elapsed {
-                                if success {
-                                    // Success is terminal: even past the pause, only the
-                                    // dial's verdict ends it — never a new walk.
+                                if success || !retry {
+                                    // Success is terminal, and so is every non-miss
+                                    // error: even past the pause, only the dial's verdict
+                                    // ends them — never a new walk.
                                     break Step::Stop;
                                 }
                                 // The pause already elapsed before the dial gave up:
@@ -391,8 +393,8 @@ impl<T: Send + 'static> HeldLookup<T> {
                                 // The dial gave up before the pause ended: this completed
                                 // miss walk is reported late now, and its line is marked as
                                 // done — the answer itself stays stored until the next walk
-                                // begins. (A success never reaches this branch: it is
-                                // terminal and always kept collectible above.)
+                                // begins. (A terminal non-miss never reaches this branch:
+                                // it already stopped after its late mark above.)
                                 held.line_done = true;
                                 let say = stored_report.take();
                                 drop(held);
@@ -400,7 +402,13 @@ impl<T: Send + 'static> HeldLookup<T> {
                                     super::report_line(&state, &outcome, record, true, took);
                                 }
                             }
-                            break Step::Retry;
+                            if retry {
+                                break Step::Retry;
+                            }
+                            // A terminal non-miss error never walks again: its line is
+                            // out and the stored answer stays collectible — the task just
+                            // keeps the answer for a later dial until a close.
+                            break Step::Stop;
                         }
                     }
                 };

@@ -156,6 +156,21 @@ async fn assert_no_start(started: &mut mpsc::Receiver<()>, window: Duration) {
     }
 }
 
+/// Polls a pinned `wait` future exactly once and asserts it stays pending: the production
+/// `WaitGuard` is only constructed on the first poll, so a drop of a never-polled future
+/// marks nothing — this helper is what makes a later drop a genuine cancellation of a
+/// live dial wait rather than a no-op.
+async fn poll_wait_once(wait: &mut std::pin::Pin<&mut impl std::future::Future>) {
+    let mut polls = 0_usize;
+    let pending = std::future::poll_fn(|cx| {
+        polls += 1;
+        assert_eq!(polls, 1, "the wait is polled exactly once");
+        std::task::Poll::Ready(matches!(wait.as_mut().poll(cx), std::task::Poll::Pending))
+    })
+    .await;
+    assert!(pending, "the wait stays pending on its first poll");
+}
+
 /// The first dial stops waiting after one virtual second and keeps the lookup marked late.
 async fn first_dial_gives_up(fix: &mut Fixture) {
     expect_start(&mut fix.started).await;
@@ -466,47 +481,68 @@ async fn a_dropped_wait_marks_the_lookup_abandoned_and_retries() {
     );
 }
 
-/// LOOKUP-RETRY-1j: a terminal found answer committed only while a real `wait` was still
-/// pending is collected exactly once, and the pending wait's drop exercises the production
-/// `WaitGuard` cancellation path instead of direct late marking. The work future is gated on
-/// a one-shot and signals its completion on a channel; the single-thread paused runtime then
-/// settles the worker synchronously inside the test's handshake await. The pending `wait`
-/// future borrows `&mut lookup`, so no lookup method is queried inside its scope; it drops
-/// at the closing brace, the guard marks the lookup abandoned, and the task reports the one
-/// `late=yes` line and stores the record. A later dial collects it silently. Counterfactual:
-/// a regression that loses the stored answer on the late settle fails the collection
-/// assertion, one that reports it twice fails the single-line oracle, one that invents a
-/// closed outcome fails the typed record assertion, and one that walks again fails the
-/// walk-count oracle.
+/// LOOKUP-RETRY-1j: a terminal found answer committed only while a real production retry
+/// task and a pending dial `wait` were both live is collected exactly once, and the
+/// pending wait's drop exercises the production `WaitGuard` cancellation path instead of
+/// direct late marking. The retry task's walk is gated on a one-shot and signals its
+/// completion on a channel. The pinned `wait` is genuinely polled once (so its guard
+/// exists), stays pending while the found walk is released and its answer is stored for
+/// the still-waiting dial, and then drops at the closing brace: the guard marks the
+/// lookup abandoned, the task reports the one `late=yes` line and keeps the record
+/// stored. A later dial collects it silently. The `wait` borrows `&mut lookup`, so no
+/// lookup method runs inside its scope; the handshakes are the gate and the completion
+/// channel only. Counterfactual: a case that never polled the wait constructs no guard,
+/// so no late mark and no line follow — the `first_line` await fails; a regression that
+/// loses the stored answer on the late settle fails the collection assertion, one that
+/// reports it twice fails the single-line oracle, one that invents a closed outcome fails
+/// the typed record assertion, and one that walks again fails the walk-count oracle.
 #[tokio::test(start_paused = true)]
 async fn a_found_answer_committed_after_the_dial_gave_up_is_collected_once() {
     let (gate, gate_rx) = oneshot::channel();
     let (done_tx, mut done_rx) = mpsc::channel(1);
     let count = Arc::new(Mutex::new(0_usize));
     let walks = Arc::clone(&count);
-    let mut lookup = HeldLookup::spawn(
-        async move {
-            *walks.lock().unwrap_or_else(PoisonError::into_inner) += 1;
-            gate_rx.await.expect("the gated found walk is released");
-            done_tx.try_send(()).expect("the completion fits the bound");
-            found()
+    // One gated walk: the receiver sits in a cell so the `Fn` factory can take it out.
+    let gate_cell = Arc::new(Mutex::new(Some(gate_rx)));
+    let (_status, status_rx) = watch::channel(Status::Pending);
+    let mut lookup = HeldLookup::spawn_retrying(
+        move |_walk_deadline| {
+            let walks = Arc::clone(&walks);
+            let gate_cell = Arc::clone(&gate_cell);
+            let done_tx = done_tx.clone();
+            async move {
+                *walks.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+                let gate_rx = gate_cell
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take()
+                    .expect("one gated walk");
+                gate_rx.await.expect("the gated found walk is released");
+                done_tx.try_send(()).expect("the completion fits the bound");
+                found()
+            }
         },
         |answer| lookup_outcome(answer.as_ref().map_or(0, Vec::len), answer.as_ref().err()),
+        status_rx,
     );
-    // The real `wait` stays pending across the whole scope: its budget is far away, so only
-    // an answer or the drop at the closing brace can end it.
+    // The real `wait` stays pending across the whole scope: its budget is far away, so
+    // only an answer or the drop at the closing brace can end it.
+    let begin = Instant::now();
     {
-        let mut wait = std::pin::pin!(lookup.wait(Instant::now() + Duration::from_secs(30)));
-        // Release the gated found walk; the handshake proves the answer committed while the
-        // dial was still parked in its pending wait.
+        let mut wait = std::pin::pin!(lookup.wait(begin + Duration::from_secs(30)));
+        // One genuine poll constructs the production `WaitGuard`; the wait stays pending.
+        poll_wait_once(&mut wait).await;
+        // Release the gated found walk; the handshake proves the answer committed while
+        // the dial was still parked in its pending wait.
         gate.send(()).expect("release the found walk");
         tokio::time::timeout(SETTLE, done_rx.recv())
             .await
             .expect("the work future settles inside the bound")
             .expect("the completion handshake");
     }
-    // The pending wait dropped here: the `WaitGuard` marked the lookup abandoned (late), and
-    // the committed answer is still unreported — the sink is empty until the task wakes.
+    // The pending wait dropped here: the `WaitGuard` marked the lookup abandoned (late),
+    // and the committed answer is still unreported — the sink is empty until the task
+    // wakes to settle the late mark.
     assert!(
         lookup.taken_lines().is_empty(),
         "the answer committed while the dial was waiting is not yet reported"
@@ -514,7 +550,7 @@ async fn a_found_answer_committed_after_the_dial_gave_up_is_collected_once() {
     tokio::time::timeout(SETTLE, lookup.first_line())
         .await
         .expect("the task reports the one late line for the abandoned wait");
-    tokio::time::timeout(Duration::from_secs(10), lookup.finish())
+    tokio::time::timeout(SETTLE, lookup.finish())
         .await
         .expect("the lookup task exits after the found walk");
     assert_eq!(
@@ -545,5 +581,64 @@ async fn a_found_answer_committed_after_the_dial_gave_up_is_collected_once() {
     assert!(
         lines[0].contains("outcome=found record=1 late=yes"),
         "the committed found answer is reported late exactly once, got {lines:?}"
+    );
+}
+
+/// LOOKUP-RETRY-1m: a non-miss error that settles while a dial's `wait` is still pending
+/// is terminal: the abandoned wait makes the task report the one line and stop — no walk
+/// ever follows a terminal non-miss answer. The `wait` is genuinely polled once, so its
+/// drop is a real cancellation that marks the lookup late. Counterfactual: a regression
+/// that sends a stored non-miss error into the retry loop after the dial's late mark
+/// retracts the stored answer and starts a second walk, failing the walk-count oracle and
+/// the single-line assertion; a case that never polled the wait constructs no guard, so
+/// no late mark follows and the `first_line` await fails.
+#[tokio::test(start_paused = true)]
+async fn a_non_miss_error_settling_while_the_dial_waits_is_never_retried() {
+    let mut fix = retry_fixture(vec![Err(RuntimeError::Closed)]);
+    expect_start(&mut fix.started).await;
+    let begin = Instant::now();
+    {
+        let mut wait = std::pin::pin!(fix.lookup.wait(begin + Duration::from_secs(30)));
+        // One genuine poll constructs the production `WaitGuard`; the walk is still
+        // gated, so the wait stays pending. The wait borrows `&mut fix.lookup`, so no
+        // lookup method runs inside this scope.
+        poll_wait_once(&mut wait).await;
+        release_gate(&mut fix.gates, 0, "release the first walk");
+        // Let the error settle and be stored for the still-waiting dial before the drop.
+        tokio::time::sleep_until(begin + Duration::from_secs(1)).await;
+    }
+    // The dropped wait marks the lookup late: the task reports the stored non-miss error
+    // once and stops — the stored answer stays for a later dial, and no retry starts.
+    tokio::time::timeout(SETTLE, fix.lookup.first_line())
+        .await
+        .expect("the task reports the one late line for the abandoned wait");
+    tokio::time::timeout(SETTLE, fix.lookup.finish())
+        .await
+        .expect("the lookup task exits after the terminal non-miss answer");
+    // The clock runs far past where a retry pause would end: only the terminal status of
+    // the non-miss answer prevents a second walk here.
+    assert_no_start(&mut fix.started, Duration::from_secs(30)).await;
+    assert_eq!(
+        lock(&fix.walks).started,
+        1,
+        "a stored non-miss error is never retried, even after an abandoned wait"
+    );
+    let answer = tokio::time::timeout(
+        SETTLE,
+        fix.lookup.wait(Instant::now() + Duration::from_secs(30)),
+    )
+    .await
+    .expect("the later dial settles")
+    .expect("the stored non-miss answer is collected, never lost");
+    assert!(
+        matches!(answer.1, Err(RuntimeError::Closed)),
+        "the collected answer is the same non-miss error"
+    );
+    assert_eq!(lock(&fix.walks).started, 1, "still no second walk");
+    let lines = fix.lookup.taken_lines();
+    assert_eq!(lines.len(), 1, "exactly one line: the task's late report");
+    assert!(
+        lines[0].contains("outcome=failed:closed record=0 late=yes"),
+        "the terminal non-miss answer is reported late exactly once, got {lines:?}"
     );
 }
