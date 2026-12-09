@@ -695,6 +695,6 @@ class ControlTransportTests(unittest.TestCase):
 
 
 def load_tests(loader, tests, pattern):
-    suite = loader.discover("crates/shaar/resolver-catalog/tools/tests")
-    suite.addTests(tests)
-    return suite
+    sys.path.insert(0, "crates/shaar/resolver-catalog/tools")
+    tests.addTests(loader.loadTestsFromName("tests.test_catalog"))
+    return tests
