@@ -8,6 +8,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import features
+from baseline import backend_sources as b
 from baseline import ygg_closure as y
 from features import AuditError
 
@@ -461,6 +462,50 @@ class BackendSourceTests(unittest.TestCase):
         parsed["candidate"][4][b.key("hickory-resolver", "old")] = ()
         with self.assertRaisesRegex(AuditError, "backend source transition: hickory-resolver"):
             b.comparison_inputs(parsed, units)
+
+
+    def kad_inputs(self, candidate_side):
+        parsed, units = self.inputs()
+        for role, side in (("approved_route", "old"), ("candidate", candidate_side)):
+            fields = list(parsed[role])
+            fields[4], fields[6] = {**fields[4], b.kad_key(side): ()}, {**fields[6], "kad": b.kad_binding(side)}
+            parsed[role] = tuple(fields)
+            units[role].append(dict(_form(b.KAD["name"], b.KAD["version"]), package=b.kad_key(side)))
+        return parsed, units
+
+    def test_kad_transition_and_retained_identity_pass(self):
+        for side in ("old", "new"):
+            parsed, units = self.kad_inputs(side)
+            normalized, normalized_units = b.comparison_inputs(parsed, units)
+            self.assertIn(b.kad_key("old"), normalized["candidate"][4], side)
+            self.assertEqual(normalized_units["candidate"], units["approved_route"], side)
+            features._candidate_matches_control(parsed, units)
+
+    def test_kad_drift_one_sided_and_wrong_old_identity_are_rejected(self):
+        old, new = b.kad_key("old"), b.kad_key("new")
+        def swap(role, gone, came):
+            return lambda p: (p[role][4].pop(gone), p[role][4].update({came: ()}))
+        cases = {
+            "version": swap("candidate", new, (new[0], "0.0.0", new[2])),
+            "candidate-only": lambda p: p["approved_route"][4].pop(old),
+            "control-new": swap("approved_route", old, new),
+            "both-in-candidate": lambda p: p["candidate"][4].update({old: ()}),
+        }
+        for name, mutate in cases.items():
+            with self.subTest(case=name):
+                parsed, units = self.kad_inputs("new")
+                mutate(parsed)
+                with self.assertRaisesRegex(AuditError, "libp2p-kad source transition"):
+                    b.comparison_inputs(parsed, units)
+
+    def test_kad_binding_fields_are_checked_on_both_sides(self):
+        for role in ("approved_route", "candidate"):
+            for field in b.kad_binding("old"):
+                with self.subTest(role=role, field=field):
+                    parsed, units = self.kad_inputs("new")
+                    parsed[role][6]["kad"][field] = "forged"
+                    with self.assertRaisesRegex(AuditError, "libp2p-kad source binding"):
+                        b.comparison_inputs(parsed, units)
 
 
 _KTAV_OLD = ("ktav", "0.8.0", _REG + ":" + "961a8932a06e7f2c02a301b70978c190b746925d615f20035a3e07c584282655")

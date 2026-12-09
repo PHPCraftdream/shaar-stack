@@ -150,14 +150,19 @@ impl Core {
             }) => {
                 let advertised =
                     (info.public_key.to_peer_id() == peer_id).then_some(info.protocols.as_slice());
-                self.discovery_identified(peer_id, connection_id, advertised);
+                // Observed public endpoint: exclusion evidence only, never dial
+                // authority. Only canonical public IPv4/TCP tuples with a real
+                // port are retained; storage stays bounded by the epoch limit.
+                let observed =
+                    crate::discovery::canonical_public_ipv4_tcp(&info.observed_addr, peer_id);
+                self.discovery_identified(peer_id, connection_id, advertised, observed);
             }
             protocols::Event::Identify(libp2p::identify::Event::Error {
                 connection_id,
                 peer_id,
                 ..
             }) => {
-                self.discovery_identified(peer_id, connection_id, None);
+                self.discovery_identified(peer_id, connection_id, None, None);
             }
             _ => {}
         }
@@ -168,7 +173,16 @@ impl Core {
         peer: PeerId,
         connection: ConnectionId,
         advertised: Option<&[StreamProtocol]>,
+        observed: Option<SocketAddr>,
     ) {
+        if let Some(endpoint) = observed
+            && let (Some(owner), Some(operation)) = (
+                self.swarm.behaviour_mut().inner.admission.discovery_owner(),
+                self.discovery_operation.as_ref(),
+            )
+        {
+            let _ = owner.observe_collection_endpoint(operation.epoch, endpoint);
+        }
         let changed = self.record_infrastructure_protocols(peer, connection, advertised);
         if let Some(capabilities) = changed {
             self.relay_discovery_claim(peer, connection, capabilities);

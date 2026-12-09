@@ -165,7 +165,10 @@ impl Owner {
             return Err(denied());
         }
         let root = attempt.root.as_mut().ok_or_else(denied)?;
-        if root.parsed.endpoint.is_some() || !root.matches(encoded) {
+        // The root must match the staged bytes exactly. A DNS-name root (no
+        // numeric endpoint) or a strict canonical public numeric selected root
+        // may pin a loopback fixture endpoint; nothing else is testable.
+        if !root.matches(encoded) || (root.parsed.endpoint.is_some() && !root.parsed.strict) {
             return Err(denied());
         }
         root.fixture_endpoint = Some(endpoint);
@@ -250,32 +253,54 @@ impl View {
             .find(|entry| entry.key.peer == parsed.peer)
             .ok_or_else(denied)?;
         let root = attempt.root.as_ref().ok_or_else(denied)?;
-        let fixture_authorized = {
+        let (fixture_authorized, fixture_endpoint) = {
             #[cfg(test)]
             {
                 match (root.fixture_endpoint, attempt.role) {
                     (Some(endpoint), Role::Infrastructure) => {
-                        if initial {
+                        let authorized = if root.parsed.endpoint.is_some() {
+                            // Public numeric selected root: the initial lease must
+                            // present the exact public root bytes; any later numeric
+                            // request must target that exact selected public endpoint.
+                            if initial {
+                                root.matches(encoded)
+                            } else {
+                                parsed.endpoint == root.parsed.endpoint
+                            }
+                        } else if initial {
                             parsed.endpoint.is_none() && root.matches(encoded)
                         } else {
                             parsed.endpoint == Some(endpoint)
-                        }
+                        };
+                        (authorized, Some(endpoint))
                     }
                     (Some(endpoint), Role::ExplicitRelay(pinned)) if endpoint == pinned => {
                         if initial {
-                            parsed.endpoint.is_none() && root.matches(encoded)
+                            (
+                                parsed.endpoint.is_none() && root.matches(encoded),
+                                Some(endpoint),
+                            )
                         } else {
-                            parsed.endpoint == Some(endpoint)
+                            (parsed.endpoint == Some(endpoint), Some(endpoint))
                         }
                     }
-                    _ => false,
+                    _ => (false, None),
                 }
             }
             #[cfg(not(test))]
             {
-                false
+                (false, None)
             }
         };
+        // Test-only egress guard: once a loopback fixture endpoint is pinned
+        // on the attempt root, every dial authorization must come from the
+        // fixture branch itself; the ordinary `permitted` path (which would
+        // admit the root's public endpoint) is closed so a test build can
+        // never dial a public candidate while a canary fixture is armed.
+        #[cfg(test)]
+        if root.fixture_endpoint.is_some() && !fixture_authorized {
+            return Err(denied());
+        }
         if !live(&state, attempt, now)
             || (!permitted(attempt.role, root, parsed) && !fixture_authorized)
             || (initial && !root.matches(encoded))
@@ -283,7 +308,15 @@ impl View {
         {
             return Err(denied());
         }
-        Ok((attempt.key, parsed.endpoint))
+        // The pinned loopback fixture endpoint replaces the dial endpoint so the
+        // numeric transport records and connects to the canary, never the public
+        // socket; without a fixture the parsed endpoint is standard.
+        let effective = if fixture_authorized {
+            fixture_endpoint
+        } else {
+            parsed.endpoint
+        };
+        Ok((attempt.key, effective))
     }
 
     pub(crate) fn permits_address(&self, encoded: &[u8]) -> bool {

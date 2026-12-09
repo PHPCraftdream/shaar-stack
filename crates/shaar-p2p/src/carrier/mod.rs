@@ -71,6 +71,7 @@ enum Command {
     ReserveDiscovered(DiscoveredRelay, Reply<RelayLease>),
     ReleaseRelay(PeerId, Reply<()>),
     ConnectVia(PeerId, RelayAddr, Reply<ConnectionId>),
+    Collect(Reply<Vec<crate::discovery::Referral>>),
 }
 
 impl CarrierHandle {
@@ -198,6 +199,20 @@ impl CarrierHandle {
         let (reply, result) = oneshot::channel();
         self.submit(Command::ConnectVia(peer, relay, reply))?;
         result.await.map_err(|_| closed())?
+    }
+
+    /// Runs one bounded referral collection: one seed, one query, at most two
+    /// records. Collection never dials a referred peer. The result exposes only
+    /// public `(PeerId, SocketAddr)` tuples, not private `Referral` values.
+    /// cancel-safe: NO — the owner retires admitted work after observing waiter cancellation.
+    pub async fn collect_referrals(&self) -> io::Result<Vec<(PeerId, SocketAddr)>> {
+        let (reply, result) = oneshot::channel();
+        self.submit(Command::Collect(reply))?;
+        let referrals = result.await.map_err(|_| closed())??;
+        Ok(referrals
+            .into_iter()
+            .map(|referral| (referral.peer, referral.endpoint))
+            .collect())
     }
 
     fn submit(&self, command: Command) -> io::Result<()> {

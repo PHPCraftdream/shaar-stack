@@ -7,10 +7,22 @@ pub(in super::super) struct Operation {
     pub(in super::super) epoch: DiscoveryEpoch,
     pub(in super::super) deadline: Instant,
     query: Option<kad::QueryId>,
+    /// The FIND_NODE target, set once when the query starts; repeat Identify
+    /// callbacks reuse it instead of starting a second query.
+    query_target: Option<PeerId>,
+    /// Collection only: the throwaway query target generated once by
+    /// `start_collection` from an ephemeral key that is discarded there and
+    /// never retained, authenticated or logged; ordinary discovery uses the
+    /// local peer id.
+    collection_target: Option<PeerId>,
     query_done: bool,
     delivered: bool,
     next_seed: usize,
     reply: Option<Reply<Vec<DiscoveredRelay>>>,
+    collection: Option<Reply<Vec<crate::discovery::Referral>>>,
+    /// Collected tuples kept across the close phase: sent only after every
+    /// infrastructure entry of the epoch has fully dropped.
+    collected: Vec<crate::discovery::Referral>,
 }
 
 impl Operation {
@@ -21,6 +33,8 @@ impl Operation {
     /// cancel-safe: yes — observes receiver cancellation without mutating admission.
     pub(in super::super) async fn waiter_closed(&mut self) {
         if let Some(reply) = &mut self.reply {
+            reply.closed().await;
+        } else if let Some(reply) = &mut self.collection {
             reply.closed().await;
         } else {
             std::future::pending::<()>().await;
@@ -80,10 +94,103 @@ impl Core {
             epoch,
             deadline,
             query: None,
+            query_target: None,
+            collection_target: None,
             query_done: false,
             delivered: false,
             next_seed: 0,
             reply: Some(reply),
+            collection: None,
+            collected: Vec::new(),
+        });
+        self.discovery_tick(now);
+    }
+
+    /// Explicit referral collection: one authenticated seed, one query, at most
+    /// two typed tuples. The pre-retention predicate denies every referral, so no
+    /// referred peer is ever dialed or retained as an ordinary discovery claim.
+    pub(in super::super) fn start_collection(
+        &mut self,
+        reply: Reply<Vec<crate::discovery::Referral>>,
+    ) {
+        if reply.is_closed() {
+            return;
+        }
+        let Some(discovery) = &self.discovery else {
+            let _ = reply.send(Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "discovery is not configured",
+            )));
+            return;
+        };
+        if discovery.seed_count() != 1 {
+            let _ = reply.send(Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "collection requires exactly one configured seed",
+            )));
+            return;
+        }
+        if self.discovery_operation.is_some() || !self.infrastructure_empty() {
+            let _ = reply.send(Err(capacity()));
+            return;
+        }
+        // Fail closed: no published listener endpoint, no self-exclusion, no epoch.
+        let Some(listening) = self.listening.borrow().as_ref().copied() else {
+            let _ = reply.send(Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "collection requires a published local listener endpoint",
+            )));
+            return;
+        };
+        let excluded_peers: Vec<PeerId> = discovery.seed_peers().collect();
+        let excluded_endpoints = vec![listening];
+        let now = Instant::now();
+        let deadline = now + DEADLINE;
+        let local = *self.swarm.local_peer_id();
+        let epoch = self
+            .swarm
+            .behaviour_mut()
+            .inner
+            .admission
+            .discovery_owner()
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "discovery authority unavailable",
+                )
+            })
+            .and_then(|owner| {
+                owner.begin_collection_epoch(
+                    local,
+                    &excluded_peers,
+                    &excluded_endpoints,
+                    deadline,
+                    now,
+                )
+            });
+        let epoch = match epoch {
+            Ok(epoch) => epoch,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        self.discovery_operation = Some(Operation {
+            epoch,
+            deadline,
+            query: None,
+            query_target: None,
+            collection_target: Some(
+                libp2p::identity::Keypair::generate_ed25519()
+                    .public()
+                    .to_peer_id(),
+            ),
+            query_done: false,
+            delivered: false,
+            next_seed: 0,
+            reply: None,
+            collection: Some(reply),
+            collected: Vec::new(),
         });
         self.discovery_tick(now);
     }
@@ -94,10 +201,37 @@ impl Core {
             .map(|operation| operation.deadline)
     }
 
+    /// The bound FIND_NODE query id, if the query has started.
+    #[cfg(test)]
+    pub(in super::super) fn discovery_query_id(&self) -> Option<kad::QueryId> {
+        self.discovery_operation
+            .as_ref()
+            .and_then(|operation| operation.query)
+    }
+
+    /// The persisted FIND_NODE target for the current operation, if any.
+    #[cfg(test)]
+    pub(in super::super) fn discovery_query_target(&self) -> Option<PeerId> {
+        self.discovery_operation
+            .as_ref()
+            .and_then(|operation| operation.query_target)
+    }
+
+    /// The collection's pre-generated throwaway target, fixed before any
+    /// callback can re-enter; ordinary discovery returns `None` here.
+    #[cfg(test)]
+    pub(in super::super) fn discovery_collection_target(&self) -> Option<PeerId> {
+        self.discovery_operation
+            .as_ref()
+            .and_then(|operation| operation.collection_target)
+    }
+
     fn stop_discovery(&mut self, error: io::Error) {
         let Some(mut operation) = self.discovery_operation.take() else {
             return;
         };
+        let kind = error.kind();
+        let message = error.to_string();
         if let Some(owner) = self.swarm.behaviour_mut().inner.admission.discovery_owner() {
             owner.retire_discovery_epoch(operation.epoch);
         }
@@ -112,7 +246,10 @@ impl Core {
             self.close_infrastructure(control.key, Instant::now());
         }
         if let Some(reply) = operation.reply.take() {
-            let _ = reply.send(Err(error));
+            let _ = reply.send(Err(io::Error::new(kind, message.clone())));
+        }
+        if let Some(reply) = operation.collection.take() {
+            let _ = reply.send(Err(io::Error::new(kind, message)));
         }
     }
 
@@ -134,7 +271,9 @@ impl Core {
             ));
             return;
         }
-        if operation.reply.as_ref().is_some_and(oneshot_closed) {
+        if operation.reply.as_ref().is_some_and(oneshot_closed)
+            || operation.collection.as_ref().is_some_and(oneshot_closed)
+        {
             self.stop_discovery(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "discovery waiter cancelled",
@@ -142,6 +281,9 @@ impl Core {
             return;
         }
         if operation.delivered {
+            if operation.collection.is_some() && self.infrastructure_empty() {
+                self.finish_collection();
+            }
             return;
         }
         let epoch = operation.epoch;
@@ -153,7 +295,9 @@ impl Core {
                 .all(Option::is_none)
         {
             // At most four configured descriptors; synchronous failures need no new wake.
-            for _ in 0..4 {
+            // Collection is budgeted to a single seed dial attempt and fails closed.
+            let attempts = if operation.collection.is_some() { 1 } else { 4 };
+            for _ in 0..attempts {
                 let Some(operation) = &mut self.discovery_operation else {
                     return;
                 };
@@ -248,34 +392,41 @@ impl Core {
             ));
             return;
         }
-        if self
+        // Persisted state decides: one target, one FIND_NODE. A repeated
+        // Identify callback for the same seed (protocol update, DHT/HOP
+        // dispatch) never reaches the query start below once `query` is set.
+        let Some(operation) = self
             .discovery_operation
             .as_ref()
-            .is_some_and(|operation| operation.query.is_none())
-        {
-            let local = *self.swarm.local_peer_id();
-            let Some(query) =
-                super::start_query(&mut self.swarm.behaviour_mut().inner.protocols, local)
-            else {
-                self.stop_discovery(io::Error::other("discovery protocol unavailable"));
-                return;
-            };
-            let bound = self
-                .swarm
-                .behaviour_mut()
-                .inner
-                .admission
-                .discovery_owner()
-                .ok_or_else(|| io::Error::other("discovery owner unavailable"))
-                .and_then(|owner| owner.bind_discovery_query(epoch, query, Instant::now()));
-            if bound.is_err() {
-                super::finish_query(&mut self.swarm.behaviour_mut().inner.protocols, query);
-                self.stop_discovery(io::Error::other("discovery query binding rejected"));
-                return;
-            }
-            if let Some(operation) = &mut self.discovery_operation {
-                operation.query = Some(query);
-            }
+            .filter(|operation| operation.query.is_none())
+        else {
+            return;
+        };
+        let target = operation
+            .collection_target
+            .unwrap_or_else(|| *self.swarm.local_peer_id());
+        let Some(query) =
+            super::start_query(&mut self.swarm.behaviour_mut().inner.protocols, target)
+        else {
+            self.stop_discovery(io::Error::other("discovery protocol unavailable"));
+            return;
+        };
+        let bound = self
+            .swarm
+            .behaviour_mut()
+            .inner
+            .admission
+            .discovery_owner()
+            .ok_or_else(|| io::Error::other("discovery owner unavailable"))
+            .and_then(|owner| owner.bind_discovery_query(epoch, query, Instant::now()));
+        if bound.is_err() {
+            super::finish_query(&mut self.swarm.behaviour_mut().inner.protocols, query);
+            self.stop_discovery(io::Error::other("discovery query binding rejected"));
+            return;
+        }
+        if let Some(operation) = &mut self.discovery_operation {
+            operation.query = Some(query);
+            operation.query_target = Some(target);
         }
     }
 
@@ -300,6 +451,19 @@ impl Core {
     }
 
     pub(in super::super) fn discovery_dependency_dial(&mut self, options: DialOpts) {
+        // Fail closed: a candidate dial observed while collecting must never reach
+        // the swarm, even if upstream predicate behavior regresses.
+        if self
+            .discovery_operation
+            .as_ref()
+            .is_some_and(|operation| operation.collection.is_some())
+        {
+            self.stop_discovery(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "referral dial denied during collection",
+            ));
+            return;
+        }
         let selected = self
             .discovery_operation
             .as_ref()
@@ -337,7 +501,14 @@ impl Core {
     }
 
     pub(in super::super) fn discovery_query_event(&mut self, event: kad::Event) {
-        let kad::Event::OutboundQueryProgressed { id, step, .. } = &event else {
+        let kad::Event::OutboundQueryProgressed {
+            id,
+            step,
+            result,
+            stats,
+            ..
+        } = &event
+        else {
             return;
         };
         let owned = self.discovery_operation.as_ref().is_some_and(|operation| {
@@ -357,7 +528,23 @@ impl Core {
             super::reject_unowned_query(&mut self.swarm.behaviour_mut().inner.protocols, event);
             return;
         }
+        // Only a successfully answered FIND_NODE query completes the epoch; an
+        // error result means the seed RPC never answered. A collection epoch
+        // additionally requires one answered seed RPC; an empty list is fine.
+        let collecting = self
+            .discovery_operation
+            .as_ref()
+            .is_some_and(|operation| operation.collection.is_some());
+        let answered = matches!(result, kad::QueryResult::GetClosestPeers(Ok(_)))
+            && (!collecting || stats.num_successes() == 1);
         if step.last {
+            if !answered {
+                self.stop_discovery(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "discovery seed RPC did not answer",
+                ));
+                return;
+            }
             let operation = self.discovery_operation.as_mut().expect("same owner");
             operation.query_done = true;
             if let Some(owner) = self.swarm.behaviour_mut().inner.admission.discovery_owner() {
@@ -379,6 +566,10 @@ impl Core {
             return;
         }
         if operation.delivered {
+            return;
+        }
+        if operation.reply.is_none() {
+            self.complete_collection();
             return;
         }
         let epoch = operation.epoch;
@@ -437,12 +628,73 @@ impl Core {
             ));
         }
     }
+
+    /// Collection delivers only the bounded typed tuples; every owned control,
+    /// including the authenticated seed, is closed without any candidate claim.
+    fn complete_collection(&mut self) {
+        let Some(operation) = &self.discovery_operation else {
+            return;
+        };
+        if !operation.query_done {
+            return;
+        }
+        let epoch = operation.epoch;
+        let controls = self.discovery_owned_controls(epoch);
+        if controls
+            .iter()
+            .flatten()
+            .any(|control| control.pending || (control.live && !control.identified))
+        {
+            return;
+        }
+        if let Some(owner) = self.swarm.behaviour_mut().inner.admission.discovery_owner() {
+            owner.retire_discovery_epoch(epoch);
+        }
+        let collected = self
+            .swarm
+            .behaviour()
+            .inner
+            .admission
+            .roles_view()
+            .and_then(|view| view.discovery_collected(epoch))
+            .unwrap_or_default();
+        let Some(operation) = &mut self.discovery_operation else {
+            return;
+        };
+        operation.delivered = true;
+        operation.collected = collected;
+        if let Some(query) = operation.query {
+            super::finish_query(&mut self.swarm.behaviour_mut().inner.protocols, query);
+        }
+        // One-shot close phase: close every owned control but keep the reply and
+        // the operation alive; the result is sent by finish_collection once the
+        // close has fully completed (no remaining infrastructure entries).
+        for control in controls.into_iter().flatten() {
+            self.close_infrastructure(control.key, Instant::now());
+        }
+    }
+
+    /// Send the retained collection result and clear the operation. Called only
+    /// once the epoch has no remaining infrastructure entries; deadline and
+    /// cancellation cleanup in `discovery_tick`/`stop_discovery` still apply
+    /// while the close is in flight.
+    fn finish_collection(&mut self) {
+        let Some(mut operation) = self.discovery_operation.take() else {
+            return;
+        };
+        if let Some(owner) = self.swarm.behaviour_mut().inner.admission.discovery_owner() {
+            owner.retire_discovery_epoch(operation.epoch);
+        }
+        if let Some(reply) = operation.collection.take() {
+            let _ = reply.send(Ok(std::mem::take(&mut operation.collected)));
+        }
+    }
 }
 
 #[cfg(test)]
 #[path = "owner_tests.rs"]
 mod tests;
 
-fn oneshot_closed(reply: &Reply<Vec<DiscoveredRelay>>) -> bool {
+fn oneshot_closed<T>(reply: &Reply<T>) -> bool {
     reply.is_closed()
 }

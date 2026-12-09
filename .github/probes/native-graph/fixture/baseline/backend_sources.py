@@ -47,6 +47,19 @@ SOURCES = {
 }
 
 
+# libp2p-kad is a separate, optional transition: the retained recipe on most trees, the FIND_NODE-only
+# referral-filter recipe of RELAY-1b-A on others. Digests are read from the proofs of CI run 48274974198.
+KAD = {
+    "name": "libp2p-kad",
+    "version": "0.49.0",
+    "archive": "973caa45045e53f3cf1cf3d596888b82602b30640fd75485836c81aa66e7c38a",
+    "manifest": "c6a505521e5668c69ef2ad4558b7c246859087809891aa327dbf360a5d26b490",
+    "old_tree": "54958df9f15f1d3fa58dfc7fe467c73938ad7f016fbaa21622c5dad07d34e4f3",
+    "new_tree": "08faa5d9611494538309edc21c423fb98ebfddfb82941b0d5147182bb361715b",
+    "old_recipe": "dd83f6d780fcc05cabfe1fa046c5e2f14d35ecb54152b99ff35734e1d0872f53",
+    "new_recipe": "ea4673411bddbe12daa04976eab42929e1d03dd8ab59bfe1033c683257eaac20",
+}
+
 def version(name):
     return SOURCES[name].get("version", DEFAULT_VERSION)
 
@@ -61,7 +74,7 @@ def key(name, side):
             f"tree={source[side + '_tree']}:recipe={recipe(name, side)}")
 
 
-def comparison_mapping(control, candidate, control_bindings, candidate_bindings):
+def backend_mapping(control, candidate, control_bindings, candidate_bindings):
     """Validate the entire exact transition before returning candidate->control keys."""
     from features import AuditError
     changed = any({k for k in control if k[0] == name} != {k for k in candidate if k[0] == name}
@@ -88,6 +101,42 @@ def comparison_mapping(control, candidate, control_bindings, candidate_bindings)
         result[new] = old
     return result
 
+
+def kad_key(side):
+    return (KAD["name"], KAD["version"], f"path:prepared:{KAD['name']}@{KAD['version']}:archive={KAD['archive']}:"
+            f"tree={KAD[side + '_tree']}:recipe={KAD[side + '_recipe']}")
+
+
+def kad_binding(side):
+    return {"identity": "prepared", "package": KAD["name"], "version": KAD["version"],
+            "archive_sha256": KAD["archive"], "tree_sha256": KAD[side + "_tree"],
+            "manifest_sha256": KAD["manifest"], "recipe_sha256": KAD[side + "_recipe"]}
+
+
+def kad_mapping(control, candidate, control_bindings, candidate_bindings):
+    """Admit libp2p-kad unchanged or as the one exact old->new prepared-source transition."""
+    from features import AuditError
+    name = KAD["name"]
+    have_control = {k for k in control if k[0] == name}
+    have_candidate = {k for k in candidate if k[0] == name}
+    if not have_control and not have_candidate:
+        return {}
+    old, new = kad_key("old"), kad_key("new")
+    if have_control != {old} or have_candidate not in ({old}, {new}):
+        raise AuditError("unapproved libp2p-kad source transition")
+    moved = have_candidate == {new}
+    for bindings, side in ((control_bindings, "old"), (candidate_bindings, "new" if moved else "old")):
+        matches = [b for b in bindings.values() if b.get("package") == name]
+        if len(matches) != 1 or any(matches[0].get(k) != v for k, v in kad_binding(side).items()):
+            raise AuditError("unapproved libp2p-kad source binding")
+    return {new: old} if moved else {}
+
+
+def comparison_mapping(control, candidate, control_bindings, candidate_bindings):
+    """Candidate->control keys of the backend transition plus the optional libp2p-kad transition."""
+    result = backend_mapping(control, candidate, control_bindings, candidate_bindings)
+    result.update(kad_mapping(control, candidate, control_bindings, candidate_bindings))
+    return result
 
 def comparison_inputs(parsed, unitsets):
     """Return comparison copies; never rewrite retained bindings or proof digests."""

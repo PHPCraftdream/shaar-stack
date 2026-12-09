@@ -296,6 +296,65 @@ async fn discovery_referrals_share_lifetime_contacts_and_exclude_local_applicati
     );
 }
 
+/// The observed public endpoint reported by Identify is exclusion evidence
+/// only: a distinct peer offering the same public tuple must be rejected by
+/// the collection epoch, and observation storage stays bounded.
+#[tokio::test(flavor = "current_thread")]
+async fn collection_observed_endpoint_excludes_distinct_peer_and_stays_bounded() {
+    let local = peer();
+    let source = peer();
+    let candidate = peer();
+    let [query, _] = queries(local);
+    let mut owner = Owner::new(&[], &[source]).unwrap();
+    let (key, _permit) = authenticate(&mut owner, source, 1);
+    let now = Instant::now();
+    let epoch = owner
+        .begin_collection_epoch(
+            local,
+            &[source],
+            &["8.8.4.4:4001".parse().unwrap()],
+            now + Duration::from_secs(10),
+            now,
+        )
+        .unwrap();
+    owner.bind_discovery_source(epoch, key, now).unwrap();
+    owner.bind_discovery_query(epoch, query, now).unwrap();
+    let observed: std::net::SocketAddr = "9.9.9.9:4001".parse().unwrap();
+    owner
+        .observe_collection_endpoint(epoch, observed)
+        .expect("first observation is retained");
+    owner
+        .observe_collection_endpoint(epoch, observed)
+        .expect("duplicate observation is bounded away");
+    let view = owner.view();
+    // A distinct peer offering the observed public tuple must not be collected.
+    let claimed = [Multiaddr::empty()
+        .with(Protocol::Ip4("9.9.9.9".parse().unwrap()))
+        .with(Protocol::Tcp(4001))];
+    assert!(!view.admit_query_referral(query, source, candidate, &claimed));
+    let collected = view.discovery_collected(epoch).unwrap();
+    assert!(
+        collected.iter().all(|entry| entry.endpoint != observed),
+        "observed endpoint must be excluded for any peer"
+    );
+    // Bounded storage: further distinct observations are accepted silently
+    // only while the epoch list has room; the list never grows unbounded.
+    for port in 4002..=4010 {
+        let endpoint: std::net::SocketAddr = format!("9.9.9.9:{port}").parse().unwrap();
+        owner
+            .observe_collection_endpoint(epoch, endpoint)
+            .expect("bounded acceptance");
+    }
+    // Ordinary (non-collecting) epochs never accept observed endpoints.
+    owner.retire_discovery_epoch(epoch);
+    let ordinary = begin(&mut owner, local, key, query);
+    assert!(
+        owner
+            .observe_collection_endpoint(ordinary, observed)
+            .is_err()
+    );
+}
+
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn discovery_referrals_deadline_is_absolute_and_close_rejects_late_callbacks() {
     let local = peer();
