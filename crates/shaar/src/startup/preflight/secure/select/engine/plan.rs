@@ -125,4 +125,3 @@ pub(super) fn build_plan(ordered: &[Candidate<'_>]) -> Plan<'_> {
     // already lost.
     Plan::Nothing(Outcome::NoQuorum)
 }
-

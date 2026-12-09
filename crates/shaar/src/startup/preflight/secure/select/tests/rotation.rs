@@ -73,7 +73,10 @@ async fn recent_success_is_preferred_and_equal_rank_candidates_rotate() {
     let mut distinct = firsts.clone();
     distinct.sort_unstable();
     distinct.dedup();
-    assert!(distinct.len() > 1, "equal-rank group never rotated: {firsts:?}");
+    assert!(
+        distinct.len() > 1,
+        "equal-rank group never rotated: {firsts:?}"
+    );
     // The whole sequence is reproducible on a fresh identical selector.
     let (selector2, client2, clock2) = build();
     assert!(matches!(
@@ -111,10 +114,7 @@ async fn cold_shortlist_without_any_success_rotates_across_resolves() {
             // Clear the backoff cooldowns, capped at MAX_BACKOFF_MS, without
             // ever recording a success: the shortlist stays all-`None`.
             clock.advance(960_000);
-            assert_eq!(
-                selector.resolve(name.into(), None).await,
-                Outcome::NoQuorum
-            );
+            assert_eq!(selector.resolve(name.into(), None).await, Outcome::NoQuorum);
             let after = client.call_count();
             let called = client.call_providers()[before..after].to_vec();
             assert_eq!(called.len(), 2, "planned pair per resolve: {called:?}");
@@ -127,7 +127,10 @@ async fn cold_shortlist_without_any_success_rotates_across_resolves() {
     let mut distinct = firsts.clone();
     distinct.sort_unstable();
     distinct.dedup();
-    assert!(distinct.len() > 1, "cold shortlist never rotated: {firsts:?}");
+    assert!(
+        distinct.len() > 1,
+        "cold shortlist never rotated: {firsts:?}"
+    );
     // Fixed-seed determinism: a fresh identical selector replays the order.
     assert_eq!(firsts, run().await);
 }

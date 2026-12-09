@@ -26,14 +26,13 @@ use tokio::sync::Semaphore;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
+use self::flight::Flight;
+use self::plan::{Plan, Step, Witness, build_plan, common, independent, snapshot_candidates};
 use super::cache::{AnswerCache, MAX_TTL_SECS};
 use super::descriptor::EndpointDesc;
 use super::health::{Availability, Health};
 use super::outcome::{Outcome, VerifiedAddress};
 use super::transport::{AnswerSet, Limits, WireError, ask_a};
-use self::flight::Flight;
-use self::plan::{Plan, Step, Witness, build_plan, common, independent,
-    snapshot_candidates};
 
 mod flight;
 mod plan;
@@ -216,10 +215,7 @@ pub(super) struct ResolveFuture {
 impl Future for ResolveFuture {
     type Output = Outcome;
 
-    fn poll(
-        mut self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Outcome> {
+    fn poll(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Outcome> {
         self.inner.as_mut().poll(cx)
     }
 }
@@ -306,8 +302,11 @@ impl Selector {
             inner: Box::pin(async move {
                 // Pin the generation at the first poll: everything this
                 // resolve later writes or publishes is checked against it.
-                let generation =
-                    selector.shared.lock().expect("selector mutex poisoned").generation;
+                let generation = selector
+                    .shared
+                    .lock()
+                    .expect("selector mutex poisoned")
+                    .generation;
                 match selector.register(&name) {
                     Registration::Closed => Outcome::Closed,
                     Registration::Waiter { flight } => {
@@ -357,10 +356,7 @@ impl Selector {
                 Some(permits) => permits,
                 None => {
                     shared.name_permits.remove(name);
-                    let permits = NamePermit::new(
-                        name.to_owned(),
-                        Arc::downgrade(&self.shared),
-                    );
+                    let permits = NamePermit::new(name.to_owned(), Arc::downgrade(&self.shared));
                     shared
                         .name_permits
                         .insert(name.to_owned(), Arc::downgrade(&permits));
@@ -368,8 +364,7 @@ impl Selector {
                 }
             },
             None => {
-                let permits =
-                    NamePermit::new(name.to_owned(), Arc::downgrade(&self.shared));
+                let permits = NamePermit::new(name.to_owned(), Arc::downgrade(&self.shared));
                 shared
                     .name_permits
                     .insert(name.to_owned(), Arc::downgrade(&permits));
@@ -383,7 +378,9 @@ impl Selector {
             generation,
             Arc::clone(&permits),
         );
-        shared.flights.insert(name.to_owned(), Arc::downgrade(&flight));
+        shared
+            .flights
+            .insert(name.to_owned(), Arc::downgrade(&flight));
         Registration::Leader { flight, permits }
     }
 }
@@ -686,7 +683,9 @@ async fn run_attempt(
         Err(error) => {
             if let Ok(mut shared) = selector.shared.lock() {
                 if shared.generation == generation {
-                    shared.health.record_failure(key, endpoint.operator, finished, error);
+                    shared
+                        .health
+                        .record_failure(key, endpoint.operator, finished, error);
                 }
             }
             drop(probe_guard);

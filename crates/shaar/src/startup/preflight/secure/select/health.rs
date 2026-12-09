@@ -121,9 +121,19 @@ impl Health {
         }
         match self.record_mut(key) {
             None => Availability::Usable,
-            Some(Record { state: State::Healthy, .. }) => Availability::Usable,
-            Some(Record { state: State::Ineligible, .. }) => Availability::Blocked,
-            Some(Record { state: State::Cooldown { until_ms, .. }, probing, .. }) => {
+            Some(Record {
+                state: State::Healthy,
+                ..
+            }) => Availability::Usable,
+            Some(Record {
+                state: State::Ineligible,
+                ..
+            }) => Availability::Blocked,
+            Some(Record {
+                state: State::Cooldown { until_ms, .. },
+                probing,
+                ..
+            }) => {
                 if *until_ms > now_ms {
                     Availability::CooldownUntil(*until_ms)
                 } else if *probing {
@@ -233,9 +243,7 @@ impl Health {
                 .iter()
                 .filter(|(_, at)| **at <= now_ms)
                 .next()
-                .or_else(|| {
-                    self.operator_cooldown.iter().min_by_key(|(_, at)| **at)
-                })
+                .or_else(|| self.operator_cooldown.iter().min_by_key(|(_, at)| **at))
                 .map(|(op, _)| *op);
             if let Some(op) = evict {
                 self.operator_cooldown.remove(&op);
@@ -297,10 +305,7 @@ mod tests {
         assert!(health.operator_cooldown.contains_key(&last));
         // Lookup past the expiry prunes the stale key.
         let after = 1_000 + RATE_LIMIT_MS + 1;
-        assert_eq!(
-            health.availability(key, last, after),
-            Availability::Usable
-        );
+        assert_eq!(health.availability(key, last, after), Availability::Usable);
         assert!(!health.operator_cooldown.contains_key(&last));
     }
 }

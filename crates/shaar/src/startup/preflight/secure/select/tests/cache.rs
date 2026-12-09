@@ -24,17 +24,29 @@ async fn cache_expires_and_generation_reset_clears() {
         vec![endpoint(1, 1), endpoint(2, 2)],
         vec![(1, answer([5, 5, 5, 5], 60)), (2, answer([5, 5, 5, 5], 60))],
     );
-    assert!(matches!(selector.resolve("a.test".into(), None).await, Outcome::Verified(_)));
+    assert!(matches!(
+        selector.resolve("a.test".into(), None).await,
+        Outcome::Verified(_)
+    ));
     assert_eq!(client.call_count(), 2);
     // Expiry: past the agreed TTL the answer is re-verified.
     clock.advance(60_000);
-    assert!(matches!(selector.resolve("a.test".into(), None).await, Outcome::Verified(_)));
+    assert!(matches!(
+        selector.resolve("a.test".into(), None).await,
+        Outcome::Verified(_)
+    ));
     assert_eq!(client.call_count(), 4);
     // Generation bump: a fresh positive is dropped with the whole cache.
-    assert!(matches!(selector.resolve("b.test".into(), None).await, Outcome::Verified(_)));
+    assert!(matches!(
+        selector.resolve("b.test".into(), None).await,
+        Outcome::Verified(_)
+    ));
     assert_eq!(client.call_count(), 6);
     selector.reset_generation();
-    assert!(matches!(selector.resolve("b.test".into(), None).await, Outcome::Verified(_)));
+    assert!(matches!(
+        selector.resolve("b.test".into(), None).await,
+        Outcome::Verified(_)
+    ));
     assert_eq!(client.call_count(), 8);
 }
 
@@ -94,7 +106,10 @@ async fn generation_reset_keeps_per_name_cap_across_bump() {
     // The old flight's agreement is stale-generation and publishes `Closed`;
     // only then do its slots free and the fresh pair run — two further calls.
     assert_eq!(old.await.expect("old leader join"), Outcome::Closed);
-    assert_eq!(fresh.await.expect("fresh leader join"), verified([5, 5, 5, 5], 60));
+    assert_eq!(
+        fresh.await.expect("fresh leader join"),
+        verified([5, 5, 5, 5], 60)
+    );
     // Exactly four total calls: the old-generation pair plus the fresh pair,
     // never more than two active attempts for one name at any moment.
     assert_eq!(client.call_count(), 4);
@@ -105,7 +120,10 @@ async fn generation_reset_blocks_the_third_attempt_of_a_stale_resolve() {
     let (selector, client, _clock) = make_selector(
         vec![endpoint(1, 1), endpoint(2, 2), endpoint(3, 3)],
         vec![
-            (1, multi_answer(Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(9, 9, 9, 9), 120)),
+            (
+                1,
+                multi_answer(Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(9, 9, 9, 9), 120),
+            ),
             (2, answer([8, 8, 8, 8], 120)),
             (3, answer([1, 1, 1, 1], 120)),
         ],

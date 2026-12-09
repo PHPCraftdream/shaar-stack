@@ -130,11 +130,17 @@ impl FakeClient {
     }
 
     fn call_providers(&self) -> Vec<u64> {
-        self.call_map().into_iter().map(|(provider, _)| provider).collect()
+        self.call_map()
+            .into_iter()
+            .map(|(provider, _)| provider)
+            .collect()
     }
 
     fn windows(&self) -> Vec<u64> {
-        self.call_map().into_iter().map(|(_, window)| window).collect()
+        self.call_map()
+            .into_iter()
+            .map(|(_, window)| window)
+            .collect()
     }
 }
 
@@ -151,7 +157,12 @@ impl AttemptClient for FakeClient {
             name.to_owned(),
             u64::try_from(limits.attempt.as_millis()).unwrap_or(u64::MAX),
         ));
-        let script = self.scripts.lock().expect("script lock").get(&provider).cloned();
+        let script = self
+            .scripts
+            .lock()
+            .expect("script lock")
+            .get(&provider)
+            .cloned();
         let script = script.unwrap_or(Script::Fail(WireError::Connect));
         let armed = self.armed.load(Ordering::Relaxed);
         let gate = Arc::clone(&self.gate);

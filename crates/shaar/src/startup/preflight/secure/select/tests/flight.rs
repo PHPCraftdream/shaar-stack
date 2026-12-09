@@ -165,7 +165,10 @@ async fn close_landing_at_the_completion_boundary_beats_a_late_verified() {
     assert_eq!(leader.await.expect("leader join"), Outcome::Closed);
     assert_eq!(waiter.await.expect("waiter join"), Outcome::Closed);
     assert_eq!(client.call_count(), 2);
-    assert_eq!(selector.resolve("a.test".into(), None).await, Outcome::Closed);
+    assert_eq!(
+        selector.resolve("a.test".into(), None).await,
+        Outcome::Closed
+    );
     assert_eq!(client.call_count(), 2);
 }
 
@@ -196,7 +199,10 @@ async fn close_with_dropped_leader_reports_closed_without_a_rerun() {
     assert_eq!(waiter.await.expect("waiter join"), Outcome::Closed);
     // Only the original parked pair was ever invoked; nothing after close.
     assert_eq!(client.call_count(), 2);
-    assert_eq!(selector.resolve("a.test".into(), None).await, Outcome::Closed);
+    assert_eq!(
+        selector.resolve("a.test".into(), None).await,
+        Outcome::Closed
+    );
     assert_eq!(client.call_count(), 2);
 }
 
@@ -207,7 +213,10 @@ async fn close_cancels_and_reports_closed() {
         vec![(1, answer([5, 5, 5, 5], 60)), (2, answer([5, 5, 5, 5], 60))],
     );
     selector.close();
-    assert_eq!(selector.resolve("a.test".into(), None).await, Outcome::Closed);
+    assert_eq!(
+        selector.resolve("a.test".into(), None).await,
+        Outcome::Closed
+    );
     assert_eq!(client.call_count(), 0);
     let clone = selector.clone();
     assert_eq!(clone.resolve("b.test".into(), None).await, Outcome::Closed);
@@ -236,6 +245,9 @@ async fn close_wakes_in_flight_attempts_and_waiters_without_late_results() {
     assert_eq!(leader.await.expect("leader join"), Outcome::Closed);
     assert_eq!(waiter.await.expect("waiter join"), Outcome::Closed);
     assert_eq!(client.call_count(), 2);
-    assert_eq!(selector.resolve("a.test".into(), None).await, Outcome::Closed);
+    assert_eq!(
+        selector.resolve("a.test".into(), None).await,
+        Outcome::Closed
+    );
     assert_eq!(client.call_count(), 2);
 }

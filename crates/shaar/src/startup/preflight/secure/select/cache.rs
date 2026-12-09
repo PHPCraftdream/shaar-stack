@@ -51,7 +51,13 @@ impl AnswerCache {
         if self.entries.len() >= MAX_ENTRIES && !self.entries.contains_key(name) {
             self.evict_one();
         }
-        self.entries.insert(name.to_owned(), Entry { address, expires_ms });
+        self.entries.insert(
+            name.to_owned(),
+            Entry {
+                address,
+                expires_ms,
+            },
+        );
     }
 
     /// Drop the entry expiring soonest, ties broken arbitrarily by the map.
@@ -92,7 +98,10 @@ mod tests {
     fn expiry_and_remaining_ttl_are_bounded() {
         let mut cache = AnswerCache::new();
         cache.insert(NAME, Ipv4Addr::new(1, 2, 3, 4), 400, 1_000);
-        assert_eq!(cache.get(NAME, 1_000), Some((Ipv4Addr::new(1, 2, 3, 4), 300)));
+        assert_eq!(
+            cache.get(NAME, 1_000),
+            Some((Ipv4Addr::new(1, 2, 3, 4), 300))
+        );
         assert!(cache.get(NAME, 300_999).is_some());
         assert!(cache.get(NAME, 301_000).is_none());
     }

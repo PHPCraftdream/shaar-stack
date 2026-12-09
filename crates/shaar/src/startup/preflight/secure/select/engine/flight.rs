@@ -140,7 +140,9 @@ impl Flight {
 
         // Phase 2: poll the inner future outside all flight/shared locks,
         // with the fanout waker so registration survives any caller drop.
-        let fanout = Arc::new(FlightWake { flight: self.self_weak.clone() });
+        let fanout = Arc::new(FlightWake {
+            flight: self.self_weak.clone(),
+        });
         // Bind the waker before borrowing it: `Context::from_waker(&Waker::from(fanout))`
         // would borrow a temporary dropped at the end of the statement.
         let fanout_waker = Waker::from(fanout);
@@ -289,12 +291,11 @@ impl Flight {
         // `Verified` — is `Closed`. Recording or publishing a stale
         // `NoQuorum`/`Deadline`/`NoEligibleOperators` from a pre-close attempt
         // would leak pre-shutdown state into the new generation.
-        let published =
-            if shared.closed || shared.generation != flight.generation {
-                Outcome::Closed
-            } else {
-                outcome
-            };
+        let published = if shared.closed || shared.generation != flight.generation {
+            Outcome::Closed
+        } else {
+            outcome
+        };
         let ours = shared
             .flights
             .get(&flight.name)
@@ -392,7 +393,9 @@ mod tests {
     }
 
     fn counting_waker() -> (Arc<CountingWaker>, Waker) {
-        let counter = Arc::new(CountingWaker { wakes: AtomicUsize::new(0) });
+        let counter = Arc::new(CountingWaker {
+            wakes: AtomicUsize::new(0),
+        });
         let waker = Waker::from(counter.clone());
         (counter, waker)
     }
@@ -450,15 +453,25 @@ mod tests {
         // The synchronous wake drained the waiter list; the poll state
         // machine must have re-registered the caller before returning.
         let state = flight.state.lock().expect("flight mutex poisoned");
-        assert_eq!(state.waiters.len(), 1, "caller waker re-registered after sync wake");
+        assert_eq!(
+            state.waiters.len(),
+            1,
+            "caller waker re-registered after sync wake"
+        );
         assert!(state.waiters[0].will_wake(&caller));
         drop(state);
         // Complete the drive future; the next poll observes the outcome.
         finish.store(true, Ordering::SeqCst);
-        assert!(matches!(flight.poll(&mut cx), Poll::Ready(Outcome::Deadline)));
+        assert!(matches!(
+            flight.poll(&mut cx),
+            Poll::Ready(Outcome::Deadline)
+        ));
         // Done is sticky: further polls return the same result without
         // touching the drive future again.
-        assert!(matches!(flight.poll(&mut cx), Poll::Ready(Outcome::Deadline)));
+        assert!(matches!(
+            flight.poll(&mut cx),
+            Poll::Ready(Outcome::Deadline)
+        ));
         assert_eq!(polls.load(Ordering::SeqCst), 2);
     }
 
@@ -487,10 +500,16 @@ mod tests {
         // Completion wakes every parked waiter and returns the same outcome
         // to the completing caller.
         finish.store(true, Ordering::SeqCst);
-        assert!(matches!(flight.poll(&mut leader_cx), Poll::Ready(Outcome::Deadline)));
+        assert!(matches!(
+            flight.poll(&mut leader_cx),
+            Poll::Ready(Outcome::Deadline)
+        ));
         assert!(waiter_counter.wakes.load(Ordering::SeqCst) >= 1);
         // The parked waiter, on its wake-up poll, observes the same result.
-        assert!(matches!(flight.poll(&mut waiter_cx), Poll::Ready(Outcome::Deadline)));
+        assert!(matches!(
+            flight.poll(&mut waiter_cx),
+            Poll::Ready(Outcome::Deadline)
+        ));
     }
 
     /// A hand-built shared selector state: no sockets, no clock, no tokio
@@ -520,7 +539,11 @@ mod tests {
             address: std::net::Ipv4Addr::LOCALHOST,
             ttl_secs: 1,
         });
-        let pass_through = [Outcome::NoQuorum, Outcome::Deadline, Outcome::NoEligibleOperators];
+        let pass_through = [
+            Outcome::NoQuorum,
+            Outcome::Deadline,
+            Outcome::NoEligibleOperators,
+        ];
         // Open selector, matching generation: outcomes pass through.
         let mut open = shared_state(false, 0);
         for outcome in pass_through {
@@ -533,7 +556,10 @@ mod tests {
         for outcome in pass_through {
             assert_eq!(Flight::gate(&mut closed, &flight, outcome), Outcome::Closed);
         }
-        assert_eq!(Flight::gate(&mut closed, &flight, verified), Outcome::Closed);
+        assert_eq!(
+            Flight::gate(&mut closed, &flight, verified),
+            Outcome::Closed
+        );
         // Generation bumped (selector not closed): same mapping.
         let mut bumped = shared_state(false, 1);
         for outcome in pass_through {
@@ -613,7 +639,10 @@ mod tests {
         // The leader's poll parks the waiter, fires the fanout wake mid-poll,
         // returns Pending — and must re-wake the parked waiter on restore.
         assert!(matches!(flight.poll(&mut leader_cx), Poll::Pending));
-        assert_eq!(flight.state.lock().expect("flight mutex poisoned").polling, false);
+        assert_eq!(
+            flight.state.lock().expect("flight mutex poisoned").polling,
+            false
+        );
         assert!(
             waiter_counter.wakes.load(Ordering::SeqCst) >= 1,
             "wake delivered during poll must be replayed once the future is restored"

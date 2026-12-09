@@ -8,7 +8,10 @@ async fn two_agreeing_witnesses_yield_common_address_and_ttl() {
     let (selector, client, _clock) = make_selector(
         vec![endpoint(1, 1), endpoint(2, 2)],
         vec![
-            (1, multi_answer(Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(9, 9, 9, 9), 120)),
+            (
+                1,
+                multi_answer(Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(9, 9, 9, 9), 120),
+            ),
             (2, answer([1, 1, 1, 1], 60)),
         ],
     );
@@ -27,7 +30,10 @@ async fn agreed_ttl_is_capped_at_the_five_minute_bound_in_the_verified_result() 
     // by the second resolve) must hold exactly the same clamped value.
     let (selector, client, _clock) = make_selector(
         vec![endpoint(1, 1), endpoint(2, 2)],
-        vec![(1, answer([5, 5, 5, 5], 600)), (2, answer([5, 5, 5, 5], 900))],
+        vec![
+            (1, answer([5, 5, 5, 5], 600)),
+            (2, answer([5, 5, 5, 5], 900)),
+        ],
     );
     let outcome = selector.resolve("a.test".into(), None).await;
     assert_eq!(outcome, verified([5, 5, 5, 5], 300));
@@ -44,7 +50,10 @@ async fn disagreeing_pair_verifies_via_a_third_witness() {
     let (selector, client, _clock) = make_selector(
         vec![endpoint(1, 1), endpoint(2, 2), endpoint(3, 3)],
         vec![
-            (1, multi_answer(Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(9, 9, 9, 9), 120)),
+            (
+                1,
+                multi_answer(Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(9, 9, 9, 9), 120),
+            ),
             (2, answer([8, 8, 8, 8], 120)),
             (3, answer([1, 1, 1, 1], 120)),
         ],
@@ -132,7 +141,12 @@ async fn plan_finds_an_independent_pair_past_an_unpairable_leader() {
     // independent pair (2, 3) is attempted and must agree on their one
     // common address.
     let (selector, client, _clock) = make_selector(
-        vec![endpoint(1, 1), endpoint(1, 2), endpoint(2, 1), endpoint(2, 2)],
+        vec![
+            endpoint(1, 1),
+            endpoint(1, 2),
+            endpoint(2, 1),
+            endpoint(2, 2),
+        ],
         vec![(1, answer([5, 5, 5, 5], 60)), (2, answer([5, 5, 5, 5], 60))],
     );
     let outcome = selector.resolve("a.test".into(), None).await;
@@ -150,12 +164,21 @@ async fn plan_finds_an_independent_pair_past_an_unpairable_leader() {
 async fn identity_failure_is_permanently_ineligible() {
     let (selector, client, _clock) = make_selector(
         vec![endpoint(1, 1), endpoint(2, 2)],
-        vec![(1, Script::Fail(WireError::Identity)), (2, answer([5, 5, 5, 5], 60))],
+        vec![
+            (1, Script::Fail(WireError::Identity)),
+            (2, answer([5, 5, 5, 5], 60)),
+        ],
     );
-    assert_eq!(selector.resolve("a.test".into(), None).await, Outcome::NoQuorum);
+    assert_eq!(
+        selector.resolve("a.test".into(), None).await,
+        Outcome::NoQuorum
+    );
     assert_eq!(client.call_count(), 2);
     // The violating endpoint never becomes eligible again in this process.
-    assert_eq!(selector.resolve("b.test".into(), None).await, Outcome::NoQuorum);
+    assert_eq!(
+        selector.resolve("b.test".into(), None).await,
+        Outcome::NoQuorum
+    );
     assert_eq!(client.call_count(), 2);
 }
 
@@ -163,10 +186,18 @@ async fn identity_failure_is_permanently_ineligible() {
 async fn rate_limit_cools_operator_across_roles() {
     let limit = || Script::Fail(WireError::RateLimited);
     let (selector, client, _clock) = make_selector(
-        vec![endpoint(1, 1), endpoint(2, 2), endpoint(3, 2), endpoint(4, 2)],
+        vec![
+            endpoint(1, 1),
+            endpoint(2, 2),
+            endpoint(3, 2),
+            endpoint(4, 2),
+        ],
         vec![(1, limit()), (2, limit()), (3, limit()), (4, limit())],
     );
-    assert_eq!(selector.resolve("a.test".into(), None).await, Outcome::NoQuorum);
+    assert_eq!(
+        selector.resolve("a.test".into(), None).await,
+        Outcome::NoQuorum
+    );
     // Only the planned pair ran: one operator-1 endpoint, one operator-2.
     let providers = client.call_providers();
     assert_eq!(providers.len(), 2);

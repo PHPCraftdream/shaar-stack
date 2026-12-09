@@ -10,7 +10,10 @@ async fn failures_cool_down_then_allow_half_open_probes() {
         vec![endpoint(1, 1), endpoint(2, 2)],
         vec![(1, fail()), (2, fail())],
     );
-    assert_eq!(selector.resolve("a.test".into(), None).await, Outcome::NoQuorum);
+    assert_eq!(
+        selector.resolve("a.test".into(), None).await,
+        Outcome::NoQuorum
+    );
     assert_eq!(client.call_count(), 2);
     // Both endpoints are cooling down: nothing is eligible.
     assert_eq!(
@@ -20,7 +23,10 @@ async fn failures_cool_down_then_allow_half_open_probes() {
     assert_eq!(client.call_count(), 2);
     // Past the first backoff step each endpoint allows its half-open probe.
     clock.advance(60_000);
-    assert_eq!(selector.resolve("a.test".into(), None).await, Outcome::NoQuorum);
+    assert_eq!(
+        selector.resolve("a.test".into(), None).await,
+        Outcome::NoQuorum
+    );
     assert_eq!(client.call_count(), 4);
 }
 
@@ -31,7 +37,10 @@ async fn concurrent_resolves_never_share_a_half_open_probe_slot() {
         vec![endpoint(1, 1), endpoint(2, 2), endpoint(3, 3)],
         vec![(1, fail()), (2, fail()), (3, fail())],
     );
-    assert_eq!(selector.resolve("warm.test".into(), None).await, Outcome::NoQuorum);
+    assert_eq!(
+        selector.resolve("warm.test".into(), None).await,
+        Outcome::NoQuorum
+    );
     assert_eq!(client.call_count(), 2);
     // Past the first backoff step the pair probes as two distinct slots.
     clock.advance(60_000);

@@ -78,10 +78,8 @@ async fn permit_waiting_is_inside_the_attempt_window() {
 
 #[tokio::test]
 async fn process_attempt_cap_admits_four_concurrent_attempts() {
-    let endpoints: Vec<EndpointDesc> =
-        (1..=8u64).map(|p| endpoint(p, ((p - 1) % 2) + 1)).collect();
-    let scripts: Vec<(u64, Script)> =
-        (1..=8u64).map(|p| (p, answer([5, 5, 5, 5], 60))).collect();
+    let endpoints: Vec<EndpointDesc> = (1..=8u64).map(|p| endpoint(p, ((p - 1) % 2) + 1)).collect();
+    let scripts: Vec<(u64, Script)> = (1..=8u64).map(|p| (p, answer([5, 5, 5, 5], 60))).collect();
     let (selector, client, _clock) = make_selector(endpoints, scripts);
     client.arm();
     let mut running = Vec::new();
