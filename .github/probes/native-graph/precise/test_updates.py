@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import hashlib
 import json
 import os
@@ -16,6 +17,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import graph
 from precise import updates
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[4]
@@ -342,6 +344,97 @@ class PreciseUpdatesTests(unittest.TestCase):
                                side_effect=AssertionError("cargo must not run"))):
                 self.assertIsNone(ci.apply_precise_updates(b""))
             self.assertEqual(list(logs.glob("*")), [])
+
+
+class U1RootLockDeltaGuardTests(unittest.TestCase):
+    """The root lock delta guard must admit only the exact reviewed U1 delta."""
+
+    @staticmethod
+    def _records():
+        base = {"name": "u1-base", "version": "1.0.0", "source": graph.REGISTRY,
+                "checksum": "base", "dependencies": []}
+        before, after = [dict(base)], [dict(base)]
+        for record in updates.U1_ADDED_PACKAGES.values():
+            after.append(dict(record))
+        for record in updates.U1_REMOVED_PACKAGES.values():
+            before.append(dict(record))
+        for before_record, after_record in updates.U1_EDGE_RECORDS.values():
+            before.append(dict(before_record))
+            after.append(dict(after_record))
+        return before, after
+
+    @staticmethod
+    def _lock_bytes(packages):
+        lines = ["version = 4"]
+        for package in packages:
+            lines.extend(["", "[[package]]", f'name = "{package["name"]}"',
+                          f'version = "{package["version"]}"'])
+            if "source" in package:
+                lines.append(f'source = "{package["source"]}"')
+            if "checksum" in package:
+                lines.append(f'checksum = "{package["checksum"]}"')
+            if "dependencies" in package:
+                deps = ", ".join(f'"{dep}"' for dep in package["dependencies"])
+                lines.append(f"dependencies = [{deps}]")
+        return ("\n".join(lines) + "\n").encode()
+
+    def test_accepts_exact_reviewed_delta(self):
+        before, after = self._records()
+        report = graph.audit_lock_delta(self._lock_bytes(before), self._lock_bytes(after))
+        self.assertEqual(len(report["added"]), 16)
+        self.assertEqual(len(report["removed"]), 5)
+        self.assertEqual(report["source_changed"], [])
+
+    def test_fails_closed_on_mutations(self):
+        before, after = self._records()
+        mutations = (
+            ("added-checksum", lambda data: next(p for p in data if p["name"] == "snow")
+             .update(checksum="0" * 64)),
+            ("added-dependencies", lambda data: next(p for p in data if p["name"] == "snow")
+             ["dependencies"].append("zeroize")),
+            ("added-extra-field", lambda data: next(p for p in data if p["name"] == "cpubits")
+             .update(dependencies=["cmov"])),
+            ("missing-expected-change", lambda data: next(p for p in data
+                                                          if p["name"] == "argon2")
+             .update(dependencies=["base64ct", "blake2 0.11.0", "cpufeatures 0.3.1",
+                                   "zeroize"])),
+            ("unexpected-edge-change", lambda data: next(p for p in data
+                                                         if p["name"] == "argon2")
+             ["dependencies"].append("zeroize")),
+            ("retained-field-change", lambda data: next(p for p in data
+                                                        if p["name"] == "quinn-udp")
+             .update(checksum="changed")),
+            ("unrelated-addition", lambda data: data.append(
+                {"name": "unrelated", "version": "1.0.0", "dependencies": []})),
+            ("unrelated-removal", lambda data: data.remove(
+                next(p for p in data if p["name"] == "u1-base"))),
+        )
+        for label, mutate in mutations:
+            changed = copy.deepcopy(after)
+            mutate(changed)
+            with self.subTest(mutation=label), self.assertRaises(ValueError):
+                graph.audit_lock_delta(self._lock_bytes(before), self._lock_bytes(changed))
+        changed_before = copy.deepcopy(before)
+        next(p for p in changed_before if p["name"] == "ctutils"
+             and p["version"] == "0.4.3").update(checksum="0" * 64)
+        with self.assertRaisesRegex(ValueError, "U1 removed lock identity mismatch"):
+            graph.audit_lock_delta(self._lock_bytes(changed_before), self._lock_bytes(after))
+        changed_before = copy.deepcopy(before)
+        changed_before.remove(next(p for p in changed_before if p["name"] == "blake2"))
+        with self.assertRaisesRegex(ValueError, "must remove exactly the reviewed set"):
+            graph.audit_lock_delta(self._lock_bytes(changed_before), self._lock_bytes(after))
+
+    def test_fails_when_edge_change_checksum_mutated_on_both_sides(self):
+        before, after = self._records()
+        changed_before, changed_after = copy.deepcopy(before), copy.deepcopy(after)
+        wrong = "1" * 64
+        for data in (changed_before, changed_after):
+            next(p for p in data if p["name"] == "aes-gcm"
+                 and p["version"] == "0.10.3").update(checksum=wrong)
+        with self.assertRaisesRegex(ValueError,
+                                    "U1 retained lock record commitment mismatch"):
+            graph.audit_lock_delta(self._lock_bytes(changed_before),
+                                   self._lock_bytes(changed_after))
 
 
 if __name__ == "__main__":
