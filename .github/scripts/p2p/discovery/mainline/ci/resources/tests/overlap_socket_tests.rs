@@ -366,7 +366,7 @@ async fn a_keyed_reseed_decision_sends_no_extra_packet() {
         .unwrap();
     socket.flush_owned().await;
     let mut bytes = [0_u8; 2048];
-    assert!(peer.try_recv_from(&mut bytes).is_ok(), "the GET left the socket");
+    assert!(peer.recv_from(&mut bytes).is_ok(), "the GET left the socket");
     let (datagrams, byte_count) = {
         let resources = &socket.owned.as_ref().expect("owned resources").resources;
         (resources.datagram_count(), resources.byte_count())
@@ -387,7 +387,7 @@ async fn a_keyed_reseed_decision_sends_no_extra_packet() {
     assert_eq!(resources.byte_count(), byte_count, "no byte delta");
     assert!(
         matches!(
-            peer.try_recv_from(&mut bytes),
+            peer.recv_from(&mut bytes),
             Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock
         ),
         "the decision emitted nothing on the wire"
@@ -406,10 +406,10 @@ fn is_get_for(message: &crate::common::Message, expected: Id) -> bool {
 
 /// The departure count of a finished flush is read from the received datagrams of the
 /// capture peer, never from outbox occupancy, which a successful flush drains to zero.
-fn received_departures(peer: &tokio::net::UdpSocket) -> usize {
+fn received_departures(peer: &std::net::UdpSocket) -> usize {
     let mut received = 0_usize;
     let mut bytes = [0_u8; 2048];
-    while peer.try_recv_from(&mut bytes).is_ok() {
+    while peer.recv_from(&mut bytes).is_ok() {
         received += 1;
     }
     received
@@ -433,7 +433,7 @@ async fn a_traced_socket_and_a_key_off_socket_send_equivalent_get_packets() {
         .unwrap();
     traced.flush_owned().await;
     let mut traced_bytes = [0_u8; 2048];
-    let (traced_length, _) = traced_peer.try_recv_from(&mut traced_bytes).expect("traced GET");
+    let (traced_length, _) = traced_peer.recv_from(&mut traced_bytes).expect("traced GET");
     assert_eq!(
         received_departures(&traced_peer),
         0,
@@ -447,7 +447,7 @@ async fn a_traced_socket_and_a_key_off_socket_send_equivalent_get_packets() {
         .unwrap();
     plain.flush_owned().await;
     let mut plain_bytes = [0_u8; 2048];
-    let (plain_length, _) = plain_peer.try_recv_from(&mut plain_bytes).expect("untracked GET");
+    let (plain_length, _) = plain_peer.recv_from(&mut plain_bytes).expect("untracked GET");
     assert_eq!(
         received_departures(&plain_peer),
         0,

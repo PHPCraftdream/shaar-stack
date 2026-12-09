@@ -447,10 +447,8 @@ pub(super) fn line_of_event(event: &Event<'_>, since_ms: u64) -> Option<String> 
     let label = Label::parse(visitor.message.text()?)?;
     if label.fields().contains(&Name::Decision) {
         let text = visitor.decision.text()?;
-        match decision_value(text) {
-            Some(value) => visitor.put(Name::Decision, value),
-            None => return None,
-        }
+        let value = decision_value(text)?;
+        visitor.put(Name::Decision, value);
     }
     // The `reason` field is shared by two labels; each accepts only its own subset.
     if label.fields().contains(&Name::Reason) {
