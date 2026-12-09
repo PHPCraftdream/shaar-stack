@@ -252,6 +252,8 @@ fn rejected_integer_input_never_reaches_display_or_debug() {
         format!("weight: {SENTINEL}\n"),
         format!("program_streams: [{SENTINEL}]\n"),
         format!("program_threads: 99999999999999999999999{SENTINEL}\n"),
+        format!("soft_streams: [{SENTINEL}]\n"),
+        format!("slow_bytes_per_second: 999999999999999999{SENTINEL}\n"),
     ] {
         let error = parse(&extra).unwrap_err();
         assert!(
@@ -268,5 +270,163 @@ fn rejected_integer_input_never_reaches_display_or_debug() {
     assert!(
         !format!("{error:?}").contains(SENTINEL),
         "rejected input must not surface in Debug"
+    );
+}
+
+#[test]
+fn slowdown_fields_are_absent_by_default_and_parse_as_a_pair() {
+    let config = parse("").unwrap();
+    assert_eq!(config.soft_streams(), None);
+    assert_eq!(config.slow_bytes_per_second(), None);
+    let config = parse("soft_streams: 2\nslow_bytes_per_second: 4096\n").unwrap();
+    assert_eq!(config.soft_streams(), NonZeroU32::new(2));
+    assert_eq!(config.slow_bytes_per_second(), NonZeroU64::new(4096));
+}
+
+#[test]
+fn a_lone_slowdown_field_names_the_missing_partner() {
+    let error = parse("soft_streams: 2\n").unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ConfigError::Validation {
+                field: "slow_bytes_per_second",
+                kind: ValidationKind::MissingRequired
+            }
+        ),
+        "{error}"
+    );
+    assert!(error.to_string().contains("slow_bytes_per_second"));
+    let error = parse("slow_bytes_per_second: 4096\n").unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ConfigError::Validation {
+                field: "soft_streams",
+                kind: ValidationKind::MissingRequired
+            }
+        ),
+        "{error}"
+    );
+    assert!(error.to_string().contains("soft_streams"));
+}
+
+#[test]
+fn slow_stream_fields_reject_zero_and_overflow() {
+    for (extra, field) in [
+        (
+            "soft_streams: 0\nslow_bytes_per_second: 4096\n",
+            "soft_streams",
+        ),
+        (
+            "soft_streams: 2\nslow_bytes_per_second: 0\n",
+            "slow_bytes_per_second",
+        ),
+        // Above `u32::MAX` but within `i64`, so the pinned ktav routes it
+        // to the typed `visit_i64`.
+        (
+            "soft_streams: 4294967296\nslow_bytes_per_second: 4096\n",
+            "soft_streams",
+        ),
+        // Beyond `u64::MAX` for the byte rate: classified by the pre-scan
+        // from the raw token, and the error names `slow_bytes_per_second`.
+        (
+            "soft_streams: 2\nslow_bytes_per_second: 18446744073709551616\n",
+            "slow_bytes_per_second",
+        ),
+    ] {
+        let error = parse(extra).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ConfigError::Validation {
+                    kind: ValidationKind::OutOfRange,
+                    ..
+                }
+            ),
+            "{extra:?}: {error}"
+        );
+        let ConfigError::Validation { field: actual, .. } = &error else {
+            unreachable!()
+        };
+        assert_eq!(actual, field, "{extra:?}: {error}");
+        assert!(error.to_string().contains(field), "{error}");
+    }
+}
+
+#[test]
+fn slow_bytes_per_second_accepts_the_full_positive_u64_range() {
+    // Above `u32::MAX` but exactly representable: the byte rate is not
+    // bounded by the u32 fields.
+    let config = parse("soft_streams: 2\nslow_bytes_per_second: 4294967296\n").unwrap();
+    assert_eq!(config.soft_streams(), NonZeroU32::new(2));
+    assert_eq!(config.slow_bytes_per_second(), NonZeroU64::new(4294967296));
+    // Exactly `u64::MAX` is accepted to the exact `NonZeroU64` value.
+    let config = parse("soft_streams: 2\nslow_bytes_per_second: 18446744073709551615\n").unwrap();
+    assert_eq!(config.slow_bytes_per_second(), NonZeroU64::new(u64::MAX));
+    // `i64::MAX + 1`: a 19-digit bare token above `i64::MAX` that
+    // `ktav::thin` also emits as `Str`.
+    let config = parse("soft_streams: 2\nslow_bytes_per_second: 9223372036854775808\n").unwrap();
+    assert_eq!(
+        config.slow_bytes_per_second(),
+        NonZeroU64::new(9223372036854775808)
+    );
+}
+
+#[test]
+fn slow_stream_fields_reject_wrong_shapes() {
+    for (extra, field) in [
+        (
+            "soft_streams: true\nslow_bytes_per_second: 4096\n",
+            "soft_streams",
+        ),
+        (
+            "soft_streams: 2\nslow_bytes_per_second: many\n",
+            "slow_bytes_per_second",
+        ),
+        (
+            "soft_streams: 2\nslow_bytes_per_second: 4.5\n",
+            "slow_bytes_per_second",
+        ),
+        (
+            "soft_streams: 2\nslow_bytes_per_second: [1]\n",
+            "slow_bytes_per_second",
+        ),
+        // Quoted text is never an integer scalar.
+        (
+            "soft_streams: 2\nslow_bytes_per_second: \"4096\"\n",
+            "slow_bytes_per_second",
+        ),
+    ] {
+        let error = parse(extra).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ConfigError::Validation {
+                    kind: ValidationKind::InvalidInteger,
+                    ..
+                }
+            ),
+            "{extra:?}: {error}"
+        );
+        let ConfigError::Validation { field: actual, .. } = &error else {
+            unreachable!()
+        };
+        assert_eq!(actual, field, "{extra:?}: {error}");
+        assert!(error.to_string().contains(field), "{error}");
+    }
+}
+
+#[test]
+fn a_duplicated_slowdown_field_is_rejected_without_echoing_its_value() {
+    let error = parse(concat!(
+        "soft_streams: 2\n",
+        "slow_bytes_per_second: 4096\n",
+        "slow_bytes_per_second: 4096\n",
+    ))
+    .unwrap_err();
+    assert!(
+        !error.to_string().contains("4096") && !format!("{error:?}").contains("4096"),
+        "rejected input must not surface in Display or Debug: {error}"
     );
 }

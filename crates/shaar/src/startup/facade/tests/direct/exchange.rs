@@ -107,6 +107,138 @@ fn the_handles_can_move_between_threads() {
     assert_send::<Client>();
 }
 
+/// Two-stream soft/hard-share oracle against a started Server: holds one
+/// stream running below the soft share, then exchanges `payload` on a
+/// second stream at the hard share and returns that exchange's elapsed
+/// time. The token bucket starts with one burst of 8192 bytes, so a paced
+/// 64 KiB exchange at 20 KiB/s cannot finish under two seconds, while an
+/// unpaced loopback exchange finishes in milliseconds.
+async fn paced_second_stream_exchange(
+    server: &RunningServer,
+    payload: &[u8],
+) -> std::time::Duration {
+    let client = timeout(WAIT, client_of(2, server))
+        .await
+        .expect("client starts in time")
+        .expect("client starts");
+    let held = timeout(WAIT, client.connect())
+        .await
+        .expect("held open resolves in time")
+        .expect("the stream below the soft share is admitted");
+    // The held stream must stay genuinely running: it is kept as-is, with
+    // neither side written to or shut down, so the echo service cannot
+    // finish and release its server charge before the second exchange.
+    let started = tokio::time::Instant::now();
+    let reply = timeout(WAIT, exchange(&client, payload))
+        .await
+        .expect("second-stream exchange finishes in time");
+    let elapsed = started.elapsed();
+    assert_eq!(reply, payload, "the second stream echoes exact bytes");
+    drop(held);
+    timeout(WAIT, client.shutdown())
+        .await
+        .expect("client closes in time")
+        .expect("client closes cleanly");
+    elapsed
+}
+
+#[tokio::test]
+async fn a_slow_budget_admits_between_soft_and_hard_share_as_paced_and_refuses_above() {
+    use std::num::{NonZeroU32, NonZeroU64};
+
+    use crate::network::ForwardError;
+    use crate::startup::facade::ProgramBudget;
+
+    let budget =
+        ProgramBudget::isolated(NonZeroU32::new(2)).expect("create isolated two-stream budget");
+    let (target, _accepted) = echo_target().await;
+    let server = timeout(
+        WAIT,
+        server_builder()
+            .forward_to(target)
+            .budget(budget, 1)
+            .slow(
+                NonZeroU32::new(1).expect("positive soft_streams"),
+                NonZeroU64::new(20_000).expect("positive slow_bytes_per_second"),
+            )
+            .build()
+            .expect("a slow-configured Server builds")
+            .start(),
+    )
+    .await
+    .expect("server starts in time")
+    .unwrap();
+    let payload = vec![0xa5; 64_000];
+    let elapsed = paced_second_stream_exchange(&server, &payload).await;
+    assert!(
+        elapsed >= Duration::from_secs(2),
+        "the stream between the soft and the hard share is paced, took {elapsed:?}"
+    );
+    // With one stream running, the second open lands in the paced band and
+    // is still admitted, while a third beyond the hard share is refused.
+    let client = timeout(WAIT, client_of(2, &server))
+        .await
+        .expect("client starts in time")
+        .unwrap();
+    let first = timeout(WAIT, client.connect())
+        .await
+        .expect("first open resolves in time")
+        .expect("the first stream is admitted");
+    let second = timeout(WAIT, client.connect())
+        .await
+        .expect("second open resolves in time")
+        .expect("the stream in the paced band is admitted, not refused");
+    assert!(matches!(
+        timeout(WAIT, client.connect())
+            .await
+            .expect("third open resolves in time"),
+        Err(SdkError::Forward(ForwardError::LimitReached))
+    ));
+    drop(first);
+    drop(second);
+    timeout(WAIT, client.shutdown())
+        .await
+        .expect("client closes in time")
+        .unwrap();
+    timeout(WAIT, server.shutdown())
+        .await
+        .expect("server closes in time")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_budget_without_slow_fields_keeps_the_unpaced_legacy_behavior() {
+    use std::num::NonZeroU32;
+
+    use crate::startup::facade::ProgramBudget;
+
+    let budget =
+        ProgramBudget::isolated(NonZeroU32::new(2)).expect("create isolated two-stream budget");
+    let (target, _accepted) = echo_target().await;
+    let server = timeout(
+        WAIT,
+        server_builder()
+            .forward_to(target)
+            .budget(budget, 1)
+            .build()
+            .expect("a budgeted Server builds")
+            .start(),
+    )
+    .await
+    .expect("server starts in time")
+    .unwrap();
+    let payload = vec![0xa5; 64_000];
+    let elapsed = paced_second_stream_exchange(&server, &payload).await;
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "without the slowdown pair the overlapping stream is not paced, took {elapsed:?}"
+    );
+    timeout(WAIT, server.shutdown())
+        .await
+        .expect("server closes in time")
+        .unwrap();
+}
+
 #[tokio::test]
 async fn a_handler_answers_an_admitted_client_with_the_authenticated_key() {
     let calls = Arc::new(AtomicUsize::new(0));
