@@ -102,7 +102,7 @@ pub(super) async fn server(
             ServerBudget::register(&budget, &PeerKey::from_iroh(key(&server_identity)), 1)
                 .unwrap()
                 .unwrap();
-        role = role.with_stream_budget(registration);
+        role = role.with_stream_budget(registration).unwrap();
     }
     role.start().await.unwrap();
     (role, log, server_identity, allowed_identity, transit)
