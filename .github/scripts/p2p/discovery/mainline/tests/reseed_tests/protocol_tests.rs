@@ -72,21 +72,23 @@ async fn cap_exhausted_walk_skips_the_reseed_with_round_cap() {
         pin_round_jitter(&mut actor, &target(17));
         tokio::time::advance(Duration::from_secs(1)).await;
         events.extend(decisions_of(|| actor.tick_owned()));
+        // The walk journal is buffered and printed at the finish: the walk stays open until
+        // the tick that follows the sixth reply, which is the last of the loop.
+        if round < 5 {
+            let operation =
+                actor.owned_walk_operation(&target(17)).expect("the walk is still working");
+            assert!(
+                actor.owned_reseed_trace_traced_for_test(operation),
+                "the walk still carries trace metadata before it finishes"
+            );
+        }
     }
-    let rounds = actor.owned_walk_rounds(&target(17)).expect("the walk keeps its round counter");
-    assert_eq!(rounds, 6, "the walk exhausted its six rounds");
-    let operation = actor.owned_walk_operation(&target(17)).expect("the walk has an operation");
-    assert!(
-        actor.owned_reseed_trace_traced_for_test(operation),
-        "the walk still carries trace metadata before it finishes"
-    );
-    events.extend(decisions_of(|| actor.tick_owned()));
     assert_eq!(
-        actor.owned_walk_rounds(&target(17)),
-        Some(rounds),
-        "the finishing tick admits no further round"
+        actor.owned_walk_operation(&target(17)),
+        None,
+        "the tick after the sixth reply finishes the walk at the round cap"
     );
-    assert_reseed_trace(&events, &[("skipped:round-cap", "round-cap", u64::from(rounds - 1))]);
+    assert_reseed_trace(&events, &[("skipped:round-cap", "round-cap", 5)]);
     assert!(wait_completion(charged).await.items().is_empty());
     assert!(quiet(&peers[6]), "no seventh round on the offered socket");
     drop((peers, actor));
@@ -140,9 +142,15 @@ async fn put_join_release_without_an_offer_reports_already_used_at_the_finish() 
     actor.release_owned_reseed(&walk_target);
     assert!(!actor.owned_reseed_parked(&walk_target), "the release removes the park");
     pin_round_jitter(&mut actor, &walk_target);
+    // The journal is buffered and printed at the finish: it holds the park, the release
+    // and the single `already-used` report, in that order.
     assert_reseed_trace(
         &decisions_of(|| actor.tick_owned()),
-        &[("released", "put-join", 0), ("skipped:already-used", "already-used", 0)],
+        &[
+            ("parked", "none", 0),
+            ("released", "put-join", 0),
+            ("skipped:already-used", "already-used", 0),
+        ],
     );
     let completion = tokio::time::timeout(Duration::from_secs(5), waiter)
         .await
