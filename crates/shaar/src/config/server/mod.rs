@@ -149,35 +149,35 @@ fn scan_raw_integers(text: &str) -> Result<RawIntegerScan, ConfigError> {
             };
         }
         ParseEvent::Integer(token) => {
-            if depth == 1 {
-                if let Some(field) = pending.take() {
-                    assign(&mut scan, field, classify_integer_text(token));
-                }
+            if depth == 1
+                && let Some(field) = pending.take()
+            {
+                assign(&mut scan, field, classify_integer_text(token));
             }
         }
         ParseEvent::Float(_) | ParseEvent::Bool(_) | ParseEvent::Null => {
-            if depth == 1 {
-                if let Some(field) = pending.take() {
-                    assign(&mut scan, field, RawInteger::InvalidInteger);
-                }
+            if depth == 1
+                && let Some(field) = pending.take()
+            {
+                assign(&mut scan, field, RawInteger::InvalidInteger);
             }
         }
         ParseEvent::Str(text) => {
-            if depth == 1 {
-                if let Some(field) = pending.take() {
-                    // `Str` covers quoted text, `::`-forced strings, and
-                    // bare decimal tokens beyond `i64`; the heuristic
-                    // classifier separates provably out-of-range numeric
-                    // magnitudes from wrong shapes without retaining text.
-                    assign(&mut scan, field, classify_integer_string(text));
-                }
+            if depth == 1
+                && let Some(field) = pending.take()
+            {
+                // `Str` covers quoted text, `::`-forced strings, and
+                // bare decimal tokens beyond `i64`; the heuristic
+                // classifier separates provably out-of-range numeric
+                // magnitudes from wrong shapes without retaining text.
+                assign(&mut scan, field, classify_integer_string(text));
             }
         }
         ParseEvent::BeginObject | ParseEvent::BeginArray => {
-            if depth == 1 {
-                if let Some(field) = pending.take() {
-                    assign(&mut scan, field, RawInteger::InvalidInteger);
-                }
+            if depth == 1
+                && let Some(field) = pending.take()
+            {
+                assign(&mut scan, field, RawInteger::InvalidInteger);
             }
             depth += 1;
         }
@@ -189,10 +189,10 @@ fn scan_raw_integers(text: &str) -> Result<RawIntegerScan, ConfigError> {
         // target still awaits its value, treat it as an invalid integer;
         // otherwise walk on without action.
         _ => {
-            if depth == 1 {
-                if let Some(field) = pending.take() {
-                    assign(&mut scan, field, RawInteger::InvalidInteger);
-                }
+            if depth == 1
+                && let Some(field) = pending.take()
+            {
+                assign(&mut scan, field, RawInteger::InvalidInteger);
             }
         }
     })
