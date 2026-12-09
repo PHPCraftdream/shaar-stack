@@ -95,25 +95,25 @@ pub fn run_bounded_child(
         buffer
     });
     let started = Instant::now();
-    let mut status = None;
     let mut timed_out = false;
-    while status.is_none() {
+    loop {
         match child.try_wait().expect("poll the child status") {
-            Some(done) => status = Some(done),
+            Some(_) => break,
             None if started.elapsed() >= deadline => {
                 let _ = child.kill();
-                status = Some(child.wait().expect("reap the killed child"));
                 timed_out = true;
+                break;
             }
             None => std::thread::sleep(POLL),
         }
     }
+    // Every path reaps the child; the cached status of a finished child is returned.
+    let status = child.wait().expect("reap the child");
     // The kill (or normal exit) closes the pipes, so both readers see EOF.
     let stdout_vec = stdout_reader.join().expect("stdout reader");
     let stderr_vec = stderr_reader.join().expect("stderr reader");
     let stdout = String::from_utf8_lossy(&stdout_vec).into_owned();
     let stderr = String::from_utf8_lossy(&stderr_vec).into_owned();
-    let status = status.expect("a terminal child status");
     let summary = stdout
         .lines()
         .find(|line| line.contains(" passed;") && line.contains(" failed;"));
