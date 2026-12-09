@@ -197,17 +197,22 @@ impl Flight {
         if let Some(done) = state.done {
             return Poll::Ready(done);
         }
-        Self::register_waiter(&mut state, id, cx.waker());
+        // A displaced waker is dropped only after the guard: its destructor may drop
+        // another subscriber that locks this same flight.
+        let displaced = Self::register_waiter(&mut state, id, cx.waker());
         let Some(mut fut) = state.fut.take() else {
             // Another caller on another thread is mid-poll: the waker is
             // already parked above; the drive future's wake reaches this
             // caller (or, if that wake landed while the future was taken,
             // the poller re-wakes everyone on restore), and every parked
             // caller observes the same result.
+            drop(state);
+            drop(displaced);
             return Poll::Pending;
         };
         state.polling = true;
         drop(state);
+        drop(displaced);
 
         // Phase 2: poll the inner future outside all flight/shared locks,
         // with the fanout waker so registration survives any caller drop.
@@ -233,7 +238,7 @@ impl Flight {
                 // delivered to the parked waiters — including possibly new
                 // ones registered mid-poll — so after restoring the future
                 // and releasing the mutex, re-wake every registered waiter.
-                let waiters = {
+                let (waiters, displaced) = {
                     let mut state = self.state.lock().expect("flight mutex poisoned");
                     if let Some(done) = state.done {
                         state.polling = false;
@@ -244,14 +249,15 @@ impl Flight {
                     }
                     state.fut = Some(fut);
                     state.polling = false;
-                    Self::register_waiter(&mut state, id, cx.waker());
+                    let displaced = Self::register_waiter(&mut state, id, cx.waker());
                     let wake_pending = std::mem::take(&mut state.wake_pending);
                     if wake_pending {
-                        std::mem::take(&mut state.waiters)
+                        (std::mem::take(&mut state.waiters), displaced)
                     } else {
-                        Vec::new()
+                        (Vec::new(), displaced)
                     }
                 };
+                drop(displaced);
                 for waiter in waiters {
                     waiter.waker.wake();
                 }
@@ -355,18 +361,20 @@ impl Flight {
 
     /// Register `waker` under `id`: update the existing entry when the waker
     /// changed (not `will_wake`), otherwise push a new one. Caller holds the
-    /// flight-state lock.
-    fn register_waiter(state: &mut FlightState, id: u64, waker: &Waker) {
+    /// flight-state lock and drops the returned displaced waker only after
+    /// releasing it (a waker destructor may re-enter this flight).
+    fn register_waiter(state: &mut FlightState, id: u64, waker: &Waker) -> Option<Waker> {
         if let Some(existing) = state.waiters.iter_mut().find(|w| w.id == id) {
             if !existing.waker.will_wake(waker) {
-                existing.waker = waker.clone();
+                return Some(std::mem::replace(&mut existing.waker, waker.clone()));
             }
-            return;
+            return None;
         }
         state.waiters.push(Waiter {
             id,
             waker: waker.clone(),
         });
+        None
     }
 
     /// Gate one outcome and publish it atomically with respect to close and
@@ -473,10 +481,16 @@ impl Future for FlightSubscriber {
 
 impl Drop for FlightSubscriber {
     fn drop(&mut self) {
-        let mut state = self.flight.state.lock().expect("flight mutex poisoned");
-        state.waiters.retain(|waiter| waiter.id != self.id);
-        state.subscribers = state.subscribers.saturating_sub(1);
-        // No wake is needed: removing a registration never loses a wake.
+        // The removed waker is dropped after the guard: its destructor may drop another
+        // subscriber of this flight, which locks the same mutex.
+        let removed = {
+            let mut state = self.flight.state.lock().expect("flight mutex poisoned");
+            let index = state.waiters.iter().position(|waiter| waiter.id == self.id);
+            state.subscribers = state.subscribers.saturating_sub(1);
+            // No wake is needed: removing a registration never loses a wake.
+            index.map(|index| state.waiters.swap_remove(index))
+        };
+        drop(removed);
     }
 }
 

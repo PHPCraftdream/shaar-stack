@@ -232,11 +232,15 @@ async fn reset_on_one_selector_invalidates_the_other_selectors_stale_attempts() 
     // Selector A resets while B's third attempt is still parked: the process
     // epoch advances, so B's pre-reset flight and ALL its attempts are stale.
     selector_a.reset_generation();
-    // Release the parked third witness. Its answer must be dropped: no
-    // agreement, no health record, and the flight publishes `Closed`.
-    client_b.release_all();
+    // Release the parked third witness on ITS gate (`release_all` only opens the
+    // global gate, which this attempt already passed). Its answer must be dropped:
+    // no agreement, no health record, and the flight publishes `Closed`.
+    client_b.release_provider(2);
+    let leader = tokio::time::timeout(std::time::Duration::from_secs(30), leader)
+        .await
+        .expect("the stale leader settles in time");
     assert_eq!(
-        leader.await.expect("leader join"),
+        leader.expect("leader join"),
         Outcome::Closed,
         "stale attempts of the non-initiating selector must publish Closed"
     );

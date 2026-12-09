@@ -570,3 +570,88 @@ fn panic_in_drive_future_is_caught_and_terminalized_for_every_waiter() {
     assert!(!state.polling);
     drop(state);
 }
+
+/// A waker whose last owner holds a subscriber of the same flight: dropping the waker re-enters
+/// the flight lock through `FlightSubscriber::drop`.
+struct HoldsSubscriber {
+    _victim: FlightSubscriber,
+}
+
+impl Wake for HoldsSubscriber {
+    fn wake(self: Arc<Self>) {}
+}
+
+/// Runs `body` on its own thread and fails when it does not finish in 30 s: a self-deadlock on
+/// the flight mutex would otherwise hang the whole test binary.
+fn finishes_in_time(body: impl FnOnce() + Send + 'static) {
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        body();
+        let _ = done_tx.send(());
+    });
+    done_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("a waker drop must not re-enter the flight lock");
+}
+
+/// A pending flight with two subscribers; the returned waker is the only owner of the first one.
+fn flight_with_holder_waker() -> (Arc<Flight>, FlightSubscriber, Waker) {
+    let flight = flight();
+    flight.insert(Box::pin(std::future::pending::<Outcome>()));
+    let victim = flight.subscribe().expect("first subscriber");
+    let second = flight.subscribe().expect("second subscriber");
+    let holder = Waker::from(Arc::new(HoldsSubscriber { _victim: victim }));
+    (flight, second, holder)
+}
+
+/// Regression: a waker displaced by a re-poll was dropped under the flight mutex; when it was the
+/// last owner of another subscriber, that subscriber's drop locked the same mutex (self-deadlock).
+#[test]
+fn a_displaced_waker_is_dropped_outside_the_flight_lock() {
+    finishes_in_time(|| {
+        let (flight, second, holder) = flight_with_holder_waker();
+        let id = second.id;
+        assert!(matches!(
+            flight.poll_for(id, &mut context_of(&holder)),
+            Poll::Pending
+        ));
+        drop(holder);
+        let (_, other) = counting_waker();
+        assert!(matches!(
+            flight.poll_for(id, &mut context_of(&other)),
+            Poll::Pending
+        ));
+        assert_eq!(
+            flight
+                .state
+                .lock()
+                .expect("flight mutex poisoned")
+                .subscribers,
+            1
+        );
+        drop(second);
+    });
+}
+
+/// Regression: the waker removed when a subscriber is dropped was itself dropped under the flight
+/// mutex, with the same re-entry when it owned another subscriber.
+#[test]
+fn a_removed_waker_is_dropped_outside_the_flight_lock() {
+    finishes_in_time(|| {
+        let (flight, second, holder) = flight_with_holder_waker();
+        assert!(matches!(
+            flight.poll_for(second.id, &mut context_of(&holder)),
+            Poll::Pending
+        ));
+        drop(holder);
+        drop(second);
+        assert_eq!(
+            flight
+                .state
+                .lock()
+                .expect("flight mutex poisoned")
+                .subscribers,
+            0
+        );
+    });
+}
