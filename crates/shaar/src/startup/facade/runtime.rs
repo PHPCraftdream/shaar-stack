@@ -150,15 +150,16 @@ pub(super) mod probe {
 
     use tokio::sync::oneshot;
 
-    pub(super) static SUPERVISOR_STARTS: AtomicUsize = AtomicUsize::new(0);
-    pub(super) static ROLE_THREAD_STARTS: AtomicUsize = AtomicUsize::new(0);
-    pub(super) static ROLE_JOINER_THREAD_STARTS: AtomicUsize = AtomicUsize::new(0);
-    pub(super) static ROLE_JOINS: AtomicUsize = AtomicUsize::new(0);
+    pub(in crate::startup::facade) static SUPERVISOR_STARTS: AtomicUsize = AtomicUsize::new(0);
+    pub(in crate::startup::facade) static ROLE_THREAD_STARTS: AtomicUsize = AtomicUsize::new(0);
+    pub(in crate::startup::facade) static ROLE_JOINER_THREAD_STARTS: AtomicUsize =
+        AtomicUsize::new(0);
+    pub(in crate::startup::facade) static ROLE_JOINS: AtomicUsize = AtomicUsize::new(0);
 
     /// Counts a real thread start at the plain-thread factory, classified by
     /// name: anything that is neither the supervisor nor a per-role joiner is a
     /// role thread.
-    pub(super) fn note_thread_start(name: &str) {
+    pub(in crate::startup::facade) fn note_thread_start(name: &str) {
         let counter = match name {
             "shaar-role-supervisor" => &SUPERVISOR_STARTS,
             "shaar-role-join" => &ROLE_JOINER_THREAD_STARTS,
@@ -168,7 +169,7 @@ pub(super) mod probe {
     }
 
     /// Counts a real `join` performed by the supervisor, not a registration.
-    pub(super) fn note_join() {
+    pub(in crate::startup::facade) fn note_join() {
         ROLE_JOINS.fetch_add(1, Ordering::SeqCst);
     }
 
@@ -177,7 +178,7 @@ pub(super) mod probe {
     static REGISTER_GATE: Mutex<Option<oneshot::Receiver<()>>> = Mutex::new(None);
 
     /// Arms the register gate; the next `spawn` parks until it is released.
-    pub(super) fn hold_register_gate(receiver: oneshot::Receiver<()>) {
+    pub(in crate::startup::facade) fn hold_register_gate(receiver: oneshot::Receiver<()>) {
         REGISTER_GATE
             .lock()
             .expect("the register gate is not poisoned")
@@ -186,7 +187,7 @@ pub(super) mod probe {
 
     /// Parks at the armed register gate, if any; resolves immediately
     /// otherwise. The lock is never held across the await.
-    pub(super) async fn await_register_release() {
+    pub(in crate::startup::facade) async fn await_register_release() {
         let receiver = REGISTER_GATE
             .lock()
             .expect("the register gate is not poisoned")
