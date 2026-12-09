@@ -521,6 +521,7 @@ struct GateLoopOptions {
 }
 
 /// cancel-safe: NO — the caller must abort and join retained session tasks.
+#[cfg(test)]
 async fn server_loop_with_gate<F, G>(
     endpoint: &mut impl SessionSource,
     target: std::net::SocketAddr,

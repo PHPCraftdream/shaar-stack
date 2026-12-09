@@ -338,10 +338,7 @@ async fn file_config_quota_direct_shape_child() {
                             .pop();
                         let _ = ack.send(());
                     }
-                    result = &mut target_stop => {
-                        let _ = result;
-                        break;
-                    }
+                    _ = &mut target_stop => break,
                 }
             }
         }
