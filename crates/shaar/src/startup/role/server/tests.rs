@@ -85,28 +85,18 @@ const UNCAPPED_IDENTITY: u8 = 0x8F;
 /// loudly unless exactly that one test passed.
 fn run_child(name: &str, marker: &str) {
     let executable = std::env::current_exe().expect("locate the test harness executable");
-    let output = Command::new(&executable)
+    let mut command = Command::new(executable);
+    command
         .args(["--ignored", "--exact", name, "--nocapture"])
         .env(CHILD_ENV, marker)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .expect("spawn the child test process");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let summary = stdout
-        .lines()
-        .find(|line| line.contains(" passed;") && line.contains(" failed;"));
-    assert!(
-        output.status.success()
-            && summary.is_some_and(|line| line
-                .trim_start()
-                .starts_with("test result: ok. 1 passed; 0 failed;")),
-        "child {name} did not run exactly one passing test (status={}): stdout={stdout}; stderr={}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
-    );
+        .stderr(Stdio::piped());
+    crate::startup::tests::child_support::run_bounded_child(&mut command, name, CHILD_DEADLINE);
 }
+
+/// Hard bound for one spawned child test process.
+const CHILD_DEADLINE: std::time::Duration = std::time::Duration::from_secs(90);
 
 #[test]
 fn role_new_attaches_program_streams_in_a_fresh_process() {

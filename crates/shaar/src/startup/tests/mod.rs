@@ -1,5 +1,134 @@
 //! Startup regression tests.
 
+/// Bounded child-process runner shared by the startup suites' spawned-test
+/// cases; also self-tests the runner contract below.
+pub(crate) mod child_support {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    /// Poll cadence for `try_wait`; bounded by the caller's deadline.
+    const POLL: Duration = Duration::from_millis(50);
+    /// Default bound for one spawned child test process.
+    pub(super) const CHILD_DEADLINE: Duration = Duration::from_secs(90);
+    const SUCCESS_CHILD: &str = "startup::tests::child_support::bounded_child_helper_success_child";
+    const FAILING_CHILD: &str = "startup::tests::child_support::bounded_child_helper_failing_child";
+    const SLEEPING_CHILD: &str =
+        "startup::tests::child_support::bounded_child_helper_sleeping_child";
+
+    /// Spawns the caller-configured command, drains stdout and stderr on two
+    /// reader threads, polls `try_wait` and kills the child after `deadline`,
+    /// then fails with the child name and both captured outputs (including
+    /// on the deadline). The harness exactly-one-passing-test summary is
+    /// asserted here so every call site keeps that contract.
+    pub(crate) fn run_bounded_child(command: &mut Command, name: &str, deadline: Duration) {
+        let mut child = command.spawn().expect("spawn the child test process");
+        let mut stdout_pipe = child.stdout.take().expect("piped stdout");
+        let mut stderr_pipe = child.stderr.take().expect("piped stderr");
+        let stdout_reader = std::thread::spawn(move || {
+            let mut buffer = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut stdout_pipe, &mut buffer);
+            buffer
+        });
+        let stderr_reader = std::thread::spawn(move || {
+            let mut buffer = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut stderr_pipe, &mut buffer);
+            buffer
+        });
+        let started = Instant::now();
+        let mut status = None;
+        let mut timed_out = false;
+        while status.is_none() {
+            match child.try_wait().expect("poll the child status") {
+                Some(done) => status = Some(done),
+                None if started.elapsed() >= deadline => {
+                    let _ = child.kill();
+                    status = Some(child.wait().expect("reap the killed child"));
+                    timed_out = true;
+                }
+                None => std::thread::sleep(POLL),
+            }
+        }
+        // The kill (or normal exit) closes the pipes, so both readers see EOF.
+        let stdout_vec = stdout_reader.join().expect("stdout reader");
+        let stderr_vec = stderr_reader.join().expect("stderr reader");
+        let stdout = String::from_utf8_lossy(&stdout_vec).into_owned();
+        let stderr = String::from_utf8_lossy(&stderr_vec).into_owned();
+        let status = status.expect("a terminal child status");
+        let summary = stdout
+            .lines()
+            .find(|line| line.contains(" passed;") && line.contains(" failed;"));
+        assert!(
+            !timed_out
+                && status.success()
+                && summary.is_some_and(|line| line
+                    .trim_start()
+                    .starts_with("test result: ok. 1 passed; 0 failed;")),
+            "child {name} did not run exactly one passing test (timed_out={timed_out}, \
+             status={status}): stdout={stdout}; stderr={stderr}"
+        );
+    }
+
+    /// A harness invocation for exactly one ignored child test.
+    fn child_command(name: &str) -> Command {
+        let mut command =
+            Command::new(std::env::current_exe().expect("locate the harness executable"));
+        command
+            .args(["--ignored", "--exact", name, "--nocapture"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    }
+
+    #[test]
+    fn bounded_child_helper_accepts_an_exactly_passing_child() {
+        run_bounded_child(
+            &mut child_command(SUCCESS_CHILD),
+            SUCCESS_CHILD,
+            CHILD_DEADLINE,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "did not run exactly one passing test")]
+    fn bounded_child_helper_fails_a_failing_child_with_both_outputs() {
+        run_bounded_child(
+            &mut child_command(FAILING_CHILD),
+            FAILING_CHILD,
+            CHILD_DEADLINE,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "timed_out=true")]
+    fn bounded_child_helper_fails_on_a_short_deadline() {
+        // The child sleeps 400 ms; a 100 ms deadline must kill it and the
+        // report must name the timeout with both captured outputs.
+        run_bounded_child(
+            &mut child_command(SLEEPING_CHILD),
+            SLEEPING_CHILD,
+            Duration::from_millis(100),
+        );
+    }
+
+    #[test]
+    #[ignore = "runs only as a spawned child process"]
+    fn bounded_child_helper_success_child() {}
+
+    #[test]
+    #[ignore = "runs only as a spawned child process"]
+    fn bounded_child_helper_failing_child() {
+        panic!("the failing helper child fails on purpose");
+    }
+
+    #[test]
+    #[ignore = "runs only as a spawned child process"]
+    fn bounded_child_helper_sleeping_child() {
+        // Deliberately outlives the parent's fractional-second deadline.
+        std::thread::sleep(Duration::from_millis(400));
+    }
+}
+
 mod preflight_tests;
 mod resources;
 mod role_tests;

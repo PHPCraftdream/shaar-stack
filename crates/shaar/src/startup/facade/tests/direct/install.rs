@@ -84,28 +84,18 @@ async fn write_server_files(dir: &std::path::Path, extra: &str) -> std::path::Pa
 
 fn run_child(name: &str, marker: &str) {
     let executable = std::env::current_exe().expect("locate the test harness executable");
-    let output = Command::new(&executable)
+    let mut command = Command::new(executable);
+    command
         .args(["--ignored", "--exact", name, "--nocapture"])
         .env(CHILD_ENV, marker)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .expect("spawn the child test process");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let summary = stdout
-        .lines()
-        .find(|line| line.contains(" passed;") && line.contains(" failed;"));
-    assert!(
-        output.status.success()
-            && summary.is_some_and(|line| line
-                .trim_start()
-                .starts_with("test result: ok. 1 passed; 0 failed;")),
-        "child {name} did not run exactly one passing test (status={}): stdout={stdout}; stderr={}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
-    );
+        .stderr(Stdio::piped());
+    crate::startup::tests::child_support::run_bounded_child(&mut command, name, CHILD_DEADLINE);
 }
+
+/// Hard bound for one spawned child test process.
+const CHILD_DEADLINE: std::time::Duration = std::time::Duration::from_secs(90);
 
 #[test]
 fn installing_shares_equal_totals_refuses_others_and_attaches_new_servers() {
@@ -207,52 +197,51 @@ fn interleaved_uncapped_and_streams_child() {
     let uncapped_barrier = barrier.clone();
     let streams_barrier = barrier.clone();
     let outcomes = std::thread::scope(|scope| {
-        let uncapped = scope
-            .spawn(move || {
-                uncapped_barrier.wait();
-                match from_config(0xBC, "") {
-                    Ok(server) => BuildOutcome::Built(server.has_stream_budget()),
-                    Err(error) => {
+        // Both threads are spawned before either is joined: joining the first
+        // before spawning the second would deadlock the two-party barrier.
+        let uncapped = scope.spawn(move || {
+            uncapped_barrier.wait();
+            match from_config(0xBC, "") {
+                Ok(server) => BuildOutcome::Built(server.has_stream_budget()),
+                Err(error) => {
+                    assert!(
+                        matches!(
+                            &error,
+                            SdkError::Budget(BudgetError::ServerBuiltBeforeInstall)
+                        ),
+                        "{error}"
+                    );
+                    BuildOutcome::RefusedBeforeInstall
+                }
+            }
+        });
+        let streams = scope.spawn(move || {
+            streams_barrier.wait();
+            match from_config(0xBE, "program_streams: 8\n") {
+                Ok(server) => BuildOutcome::Built(server.has_stream_budget()),
+                Err(error) => {
+                    if matches!(
+                        &error,
+                        SdkError::Budget(BudgetError::ServerBuiltBeforeInstall)
+                    ) {
+                        BuildOutcome::RefusedBeforeInstall
+                    } else {
                         assert!(
                             matches!(
                                 &error,
-                                SdkError::Budget(BudgetError::ServerBuiltBeforeInstall)
+                                SdkError::Budget(BudgetError::ConflictingProgramStreams)
                             ),
                             "{error}"
                         );
-                        BuildOutcome::RefusedBeforeInstall
+                        BuildOutcome::RefusedConflict
                     }
                 }
-            })
-            .join()
-            .expect("the no-streams thread");
-        let streams = scope
-            .spawn(move || {
-                streams_barrier.wait();
-                match from_config(0xBE, "program_streams: 8\n") {
-                    Ok(server) => BuildOutcome::Built(server.has_stream_budget()),
-                    Err(error) => {
-                        if matches!(
-                            &error,
-                            SdkError::Budget(BudgetError::ServerBuiltBeforeInstall)
-                        ) {
-                            BuildOutcome::RefusedBeforeInstall
-                        } else {
-                            assert!(
-                                matches!(
-                                    &error,
-                                    SdkError::Budget(BudgetError::ConflictingProgramStreams)
-                                ),
-                                "{error}"
-                            );
-                            BuildOutcome::RefusedConflict
-                        }
-                    }
-                }
-            })
-            .join()
-            .expect("the streams thread");
-        (uncapped, streams)
+            }
+        });
+        (
+            uncapped.join().expect("the no-streams thread"),
+            streams.join().expect("the streams thread"),
+        )
     });
     // Forbidden: the no-streams Server stayed uncapped while the explicit
     // total still installed. Only the two serialized orders are legal.
@@ -332,9 +321,11 @@ fn serialized_mark_blocks_install_until_released_child() {
         "the install is refused once the mark is set"
     );
     // With the mark settled, the real `from_config` path deterministically
-    // builds an uncapped Server (seed 0xBD, unique in the test binary) and a
-    // later install stays refused.
-    let server = from_config(0xBD, "").expect("a Server builds after the mark");
+    // builds an uncapped Server (seed 0xD0, unused anywhere else in the test
+    // binary; 0xBD collides with the resources status cohort and 0xDB with
+    // SEED_B in the resources ygg cohort) and a later
+    // install stays refused.
+    let server = from_config(0xD0, "").expect("a Server builds after the mark");
     assert!(
         !server.has_stream_budget(),
         "a Server built after the mark stays uncapped"

@@ -9,7 +9,6 @@ use std::{
     },
     task::Poll,
     time::Duration,
-    time::Instant,
 };
 
 use shaar::{
@@ -233,9 +232,13 @@ async fn ready_session_waits_for_server_worker_capacity() {
 // spawning the process and without the composed `ServerRole` layer. The
 // attachment installs the program budget singleton, so the whole case runs
 // in a spawned child process; the parent test process never holds the
-// install. Seed cohort 0x71-0x74 is unused elsewhere in this binary.
+// install. Seed cohorts 0x71/0x73/0x74 (servers and B client) and 0x79-0x7F
+// (seven distinct A clients) are unused elsewhere in this binary.
 const QUOTA_SERVER_A: u8 = 0x71;
-const QUOTA_CLIENT_A: u8 = 0x72;
+/// Seven distinct seeds, one per A client: the server's `after_serve` fires
+/// once per accepted Session, so every held A stream must own its Session,
+/// and each client uses its own seed.
+const QUOTA_CLIENTS_A: [u8; 7] = [0x79, 0x7A, 0x7B, 0x7C, 0x7D, 0x7E, 0x7F];
 const QUOTA_SERVER_B: u8 = 0x73;
 const QUOTA_CLIENT_B: u8 = 0x74;
 const QUOTA_CHILD: &str = "tests::capacity::file_config_quota_direct_shape_child";
@@ -263,27 +266,18 @@ fn quota_config(
 fn file_config_two_servers_share_a_weighted_quota_direct_shape() {
     use std::process::{Command, Stdio};
     let executable = std::env::current_exe().expect("locate the test harness executable");
-    let output = Command::new(&executable)
+    let mut command = Command::new(executable);
+    command
         .args(["--ignored", "--exact", QUOTA_CHILD, "--nocapture"])
         .env(QUOTA_ENV, "file-quota")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .expect("spawn the child test process");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let summary = stdout
-        .lines()
-        .find(|l| l.contains(" passed;") && l.contains(" failed;"));
-    assert!(
-        output.status.success()
-            && summary.is_some_and(|l| {
-                l.trim_start()
-                    .starts_with("test result: ok. 1 passed; 0 failed;")
-            }),
-        "child {QUOTA_CHILD} did not pass exactly once (status={}): stdout={stdout}; stderr={}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
+        .stderr(Stdio::piped());
+    // One spawned child is bounded at ninety seconds and killed past it.
+    crate::test_support::run_bounded_child(
+        &mut command,
+        QUOTA_CHILD,
+        std::time::Duration::from_secs(90),
     );
 }
 
@@ -313,6 +307,10 @@ async fn file_config_quota_direct_shape_child() {
     // Requests to close exactly one held target socket, each acknowledged
     // after the socket is dropped so the release oracle can order itself.
     let (target_close_tx, mut target_close_rx) = mpsc::channel::<oneshot::Sender<()>>(8);
+    // One signal per target socket the accept task has pushed, so each A
+    // `connect_with_path` can deterministically bind its stream to the
+    // matching held socket position.
+    let (target_accept_tx, mut target_accept_rx) = mpsc::channel::<()>(8);
     let mut target_stop = Box::pin(async move {
         let _ = target_stop_rx.await;
     });
@@ -327,6 +325,7 @@ async fn file_config_quota_direct_shape_child() {
                             .lock()
                             .expect("target hold lock")
                             .push(socket);
+                        let _ = target_accept_tx.send(()).await;
                     }
                     close_one = target_close_rx.recv() => {
                         let Some(ack) = close_one else { break };
@@ -369,12 +368,12 @@ async fn file_config_quota_direct_shape_child() {
         .expect("B attaches")
         .expect("B joins the shared file total");
 
-    let client_key_a = PeerKey::of(&Identity::from_seed([QUOTA_CLIENT_A; 32]));
+    let client_keys_a = QUOTA_CLIENTS_A.map(|seed| PeerKey::of(&Identity::from_seed([seed; 32])));
     let client_key_b = PeerKey::of(&Identity::from_seed([QUOTA_CLIENT_B; 32]));
     let mut endpoint_a = Endpoint::bind(
         &identity_a,
         config_a.bind(),
-        Allowlist::new(&[client_key_a]).unwrap(),
+        Allowlist::new(&client_keys_a).unwrap(),
         Limits::new(super::super::MAX_SESSIONS).unwrap(),
     )
     .await
@@ -402,6 +401,23 @@ async fn file_config_quota_direct_shape_child() {
     let mut shutdown_b = Box::pin(async move { stop_rx_b.await.map_err(std::io::Error::other) });
     let mut sessions_a = JoinSet::new();
     let mut sessions_b = JoinSet::new();
+    // `after_serve` fires only once a whole `Session::serve_target` resolves
+    // — one signal per accepted Session, not per stream — so the completion
+    // signal is only a valid release oracle for a stream that owns its own
+    // Session. Each holder client opens its own Session with its own seed
+    // from QUOTA_CLIENTS_A; releasing one stream then ends exactly
+    // one session and yields exactly one signal. Capacity 64 comfortably
+    // covers the small number of sessions this test serves.
+    let (serve_done_tx, mut serve_done_rx) = mpsc::channel::<()>(64);
+    let after_serve = {
+        let serve_done_tx = serve_done_tx.clone();
+        move || {
+            let serve_done_tx = serve_done_tx.clone();
+            async move {
+                let _ = serve_done_tx.send(()).await;
+            }
+        }
+    };
     let loop_a = super::super::server_loop_with_options(
         &mut endpoint_a,
         config_a.target(),
@@ -412,7 +428,7 @@ async fn file_config_quota_direct_shape_child() {
             program: "shaar-server",
         },
         &mut sessions_a,
-        || std::future::ready(()),
+        after_serve,
     );
     let loop_b = super::super::server_loop_with_options(
         &mut endpoint_b,
@@ -428,16 +444,23 @@ async fn file_config_quota_direct_shape_child() {
     );
 
     let scenario = async {
-        let client_a = Client::builder(
-            Identity::from_seed([QUOTA_CLIENT_A; 32]),
-            PeerKey::of(&identity_a),
-        )
-        .server_address(address_a)
-        .build()
-        .expect("A client builds")
-        .start()
-        .await
-        .expect("A client starts");
+        // Each held A stream runs on its own client (hence its own Session):
+        // the server's `after_serve` fires once per accepted Session after
+        // the entire `serve_target` resolves, so a per-session completion
+        // signal can only prove one stream's release when that stream does
+        // not share its Session with the others. Seven clients: six holders
+        // plus one probe/replacement client.
+        let mut clients_a = Vec::new();
+        for seed in QUOTA_CLIENTS_A {
+            let client = Client::builder(Identity::from_seed([seed; 32]), PeerKey::of(&identity_a))
+                .server_address(address_a)
+                .build()
+                .expect("A client builds")
+                .start()
+                .await
+                .expect("A client starts");
+            clients_a.push(client);
+        }
         let client_b = Client::builder(
             Identity::from_seed([QUOTA_CLIENT_B; 32]),
             PeerKey::of(&identity_b),
@@ -452,14 +475,25 @@ async fn file_config_quota_direct_shape_child() {
         // A holds its whole weighted share of six; the seventh is refused.
         // (After the release oracle below, A is topped back up to six held
         // streams before B takes any, so this remains a strict 6:2 proof.)
+        let mut holders_a = clients_a.drain(0..6).collect::<Vec<_>>();
         let mut held_a = Vec::new();
-        for _ in 0..6 {
-            let stream = timeout(Duration::from_secs(20), client_a.connect_with_path())
+        for client in &holders_a {
+            let stream = timeout(Duration::from_secs(20), client.connect_with_path())
                 .await
                 .expect("A stream open resolves")
                 .expect("A stream is admitted");
             held_a.push(stream);
+            // The accept task pushes one target socket per connection; after
+            // this signal, `held_target`'s last entry is this stream's
+            // socket. Iterating in client order keeps `held_target.pop()`
+            // below bound to the socket of the client/stream this oracle
+            // also pops (the last holder).
+            timeout(Duration::from_secs(10), target_accept_rx.recv())
+                .await
+                .expect("target accept signal resolves")
+                .expect("target accept signal sent");
         }
+        let client_a = clients_a.pop().expect("a probe A client remains");
         assert!(matches!(
             timeout(Duration::from_secs(20), client_a.connect_with_path())
                 .await
@@ -475,7 +509,11 @@ async fn file_config_quota_direct_shape_child() {
         // still has room — B holds nothing yet, so the following 6:2 share
         // proof keeps its exact arithmetic (A again holds 6, B then 2).
         {
+            let released_client = holders_a.pop().expect("a held A client");
             let mut released = held_a.pop().expect("a held A stream to release");
+            // By the accept signals above, the last pushed target socket is
+            // exactly this popped stream's socket, so the pop below closes
+            // the matching pump deterministically.
             let _ = released.stream_mut().shutdown().await;
             drop(released);
             let (ack_tx, ack_rx) = oneshot::channel::<()>();
@@ -487,28 +525,21 @@ async fn file_config_quota_direct_shape_child() {
                 .await
                 .expect("target close resolves")
                 .expect("target close acknowledged");
-            // Every attempt below resolves to a typed outcome: an admitted
-            // stream ends the loop; an exact `LimitReached` means the charge
-            // had not finished dropping yet and we retry. Timeouts fail the
-            // test; they never pass it.
-            let deadline = Instant::now() + Duration::from_secs(20);
-            loop {
-                match timeout(Duration::from_secs(5), client_a.connect_with_path()).await {
-                    Err(_) => panic!("replacement A open did not resolve"),
-                    Ok(Ok(stream)) => {
-                        held_a.push(stream);
-                        break;
-                    }
-                    Ok(Err(SdkError::Forward(shaar::network::ForwardError::LimitReached))) => {
-                        assert!(
-                            Instant::now() < deadline,
-                            "released A charge was never refilled"
-                        );
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                    }
-                    Ok(Err(other)) => panic!("unexpected replacement A error: {other:?}"),
-                }
-            }
+            // Ending the released stream's own client ends exactly its one
+            // Session; the server's `after_serve` then fires once that
+            // Session's whole `serve_target` resolves. Await that completion
+            // signal — truthfully one signal per released session — instead
+            // of retrying.
+            let _ = released_client.shutdown().await;
+            timeout(Duration::from_secs(10), serve_done_rx.recv())
+                .await
+                .expect("serve completion resolves")
+                .expect("serve completion signal sent");
+            let stream = timeout(Duration::from_secs(5), client_a.connect_with_path())
+                .await
+                .expect("replacement A open resolves")
+                .expect("replacement A is admitted after charge release");
+            held_a.push(stream);
         }
         // B still has capacity: it takes its whole weighted share of two.
         let mut held_b = Vec::new();
@@ -539,8 +570,9 @@ async fn file_config_quota_direct_shape_child() {
         for stream in held_b.iter_mut() {
             let _ = stream.stream_mut().shutdown().await;
         }
-        drop(held_a);
-        drop(held_b);
+        for client in holders_a.drain(..) {
+            let _ = client.shutdown().await;
+        }
         let _ = client_a.shutdown().await;
         let _ = client_b.shutdown().await;
         held_target.lock().expect("target hold lock").clear();

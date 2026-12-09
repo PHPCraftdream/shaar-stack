@@ -231,8 +231,11 @@ pub(crate) fn classify_integer_text(text: &str) -> RawInteger {
 /// `-` are treated as numeric: any negative value or a magnitude above
 /// `u32::MAX` is out of range, while in-range numeric text stays a
 /// wrong shape (`InvalidInteger`). Anything else is not numeric text
-/// and is `InvalidInteger`. Strings longer than ten digits are out of
-/// range without parsing or allocation; no input text is retained.
+/// and is `InvalidInteger`. Leading zeros are normalized without
+/// allocation before the bound check: a magnitude above `u32::MAX`
+/// after normalization is out of range without parsing, while a long
+/// all-zero or in-range leading-zero string stays a wrong shape; no
+/// input text is retained.
 pub(crate) fn classify_integer_string(text: &str) -> RawInteger {
     let digits = match text.strip_prefix('-') {
         Some(rest) => {
@@ -247,6 +250,10 @@ pub(crate) fn classify_integer_string(text: &str) -> RawInteger {
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return RawInteger::InvalidInteger;
     }
+    // Normalize leading zeros without allocating: "00000000000" must not
+    // escape the ten-digit check by length. All zeros are the in-range zero
+    // magnitude, and every in-range numeric string stays a wrong shape.
+    let digits = digits.trim_start_matches('0');
     // Above `u32::MAX` (any more than ten digits, or ten digits beyond
     // the bound) cannot be valid; shorter in-range numeric text stays a
     // wrong shape because the string spelling is not an integer scalar.
@@ -502,6 +509,18 @@ mod tests {
             RawInteger::InvalidInteger
         );
         assert_eq!(classify_integer_string("007"), RawInteger::InvalidInteger);
+        // A leading-zero in-range positive value keeps the wrong shape even
+        // at the full ten-digit length.
+        assert_eq!(
+            classify_integer_string("0000000005"),
+            RawInteger::InvalidInteger
+        );
+        // Zero spelled with many leading zeros normalizes to the in-range
+        // zero magnitude, still a wrong shape rather than out of range.
+        assert_eq!(
+            classify_integer_string("00000000000"),
+            RawInteger::InvalidInteger
+        );
         // Non-numeric text is a wrong shape as well.
         assert_eq!(classify_integer_string(""), RawInteger::InvalidInteger);
         assert_eq!(classify_integer_string("many"), RawInteger::InvalidInteger);

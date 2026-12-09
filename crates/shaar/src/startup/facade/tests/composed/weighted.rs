@@ -24,29 +24,22 @@ const FILE_WEIGHTED_ENV: &str = "SHAAR_COMPOSED_FILE_WEIGHTED_CHILD";
 fn file_config_two_servers_share_a_weighted_quota_in_a_child_process() {
     use std::process::{Command, Stdio};
     let executable = std::env::current_exe().expect("locate the test harness executable");
-    let output = Command::new(&executable)
+    let mut command = Command::new(executable);
+    command
         .args(["--ignored", "--exact", FILE_WEIGHTED_CHILD, "--nocapture"])
         .env(FILE_WEIGHTED_ENV, "file-weighted")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .expect("spawn the child test process");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let summary = stdout
-        .lines()
-        .find(|l| l.contains(" passed;") && l.contains(" failed;"));
-    assert!(
-        output.status.success()
-            && summary.is_some_and(|l| l
-                .trim_start()
-                .starts_with("test result: ok. 1 passed; 0 failed;")),
-        "child {FILE_WEIGHTED_CHILD} did not pass exactly once (status={}): \
-         stdout={stdout}; stderr={}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
+        .stderr(Stdio::piped());
+    crate::startup::tests::child_support::run_bounded_child(
+        &mut command,
+        FILE_WEIGHTED_CHILD,
+        CHILD_DEADLINE,
     );
 }
+
+/// Hard bound for the spawned child test process.
+const CHILD_DEADLINE: std::time::Duration = std::time::Duration::from_secs(90);
 
 /// Every connection the target accepts is parked here, still open, so each
 /// forwarded stream stays live (and quota-occupying) until the test lets go.
