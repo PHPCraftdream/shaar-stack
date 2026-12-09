@@ -150,7 +150,7 @@ async fn carrier_discovery_public_referral_numeric_candidate_dials_loopback_cana
         let deadline = source.core.discovery_deadline().unwrap();
         let mut accepts = 0usize;
         let mut accepted_loopback = None;
-        loop {
+        let _relays = loop {
             source.core.discovery_tick(Instant::now());
             tokio::select! {
                 discovered = &mut result => break discovered.unwrap().unwrap(),
@@ -180,7 +180,7 @@ async fn carrier_discovery_public_referral_numeric_candidate_dials_loopback_cana
                     panic!("public referral discovery deadline")
                 },
             }
-        }
+        };
         // The candidate's Noise identity intentionally differs from the canary
         // key, so the referral cannot authenticate; TCP acceptance itself is the
         // oracle. Drain briefly in case the reply raced the accept event.
@@ -200,7 +200,10 @@ async fn carrier_discovery_public_referral_numeric_candidate_dials_loopback_cana
         }
         assert!(accepts >= 1, "routed candidate accepted at the canary");
         assert!(
-            accepted_loopback.is_some_and(|address| address.ip().is_loopback()),
+            accepted_loopback.is_some_and(|address| matches!(
+                address.iter().next(),
+                Some(libp2p::multiaddr::Protocol::Ip4(ip)) if ip.is_loopback()
+            )),
             "accepted candidate connection arrived over loopback"
         );
         assert!(source.core.discovery_operation.is_none());

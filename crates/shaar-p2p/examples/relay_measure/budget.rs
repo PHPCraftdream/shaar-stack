@@ -96,7 +96,7 @@ pub fn parse_resolver(raw: &str) -> Result<SocketAddr, ResolverFail> {
     if address.port() == 0 {
         return Err(ResolverFail::PortZero);
     }
-    if address.is_loopback() {
+    if address.ip().is_loopback() {
         Ok(address)
     } else {
         Err(ResolverFail::NotApproved)
