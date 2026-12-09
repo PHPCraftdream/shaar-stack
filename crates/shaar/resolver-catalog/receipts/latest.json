@@ -1,0 +1,30 @@
+{
+  "as_of": "2026-12-09",
+  "eligible_count": 129,
+  "exclusions": {
+    "profile-transports-limit": 13
+  },
+  "freshness": {
+    "as_of": "2026-12-09",
+    "inputs_offline": true
+  },
+  "held_count": 0,
+  "ineligible_count": 297,
+  "input_sha256": {
+    "adguard": "f8bcfeb00d22c3f1c963c90d69cacc5e3b6eec03f56b2f39c8066cedf2124f95",
+    "curlwiki": "b2d3229facd0263b287abd65bc2b84d7e9825905485b76cc9d2b6800762db196",
+    "dnscrypt": "0b23ec00a195588d680e9d55d6929bc90c9ec9fd6c2e8504b690c743a8ea06d8",
+    "dnscrypt_signature": "851b209e47c74f76f8bd6dadf678c28a7a903df8c532ae48a75efad2ff61397a",
+    "dnsprivacy": "ceb407f370e0065430200630409f6ac02afafa56fb9eada55478a0cd4436f6e5"
+  },
+  "operator_count": 212,
+  "profile_count": 426,
+  "provider_count": 426,
+  "receipt_version": 1,
+  "source_coverage": {
+    "adguard": 107,
+    "curlwiki": 225,
+    "dnscrypt": 186,
+    "dnsprivacy": 4
+  }
+}

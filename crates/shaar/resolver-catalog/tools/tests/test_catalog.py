@@ -24,6 +24,7 @@ def profile(**changes):
         "transports": [{"protocol": "doh", "port": 443, "path": "/dns-query", "method": "GET"}],
         "jurisdiction": "unknown", "filtering": "unfiltered", "logging": "unknown",
         "source_ids": ["curlwiki", "adguard"], "lineage_groups": ["curlwiki", "adguard"],
+        "transport_lineages": {"doh:443:/dns-query": ["adguard", "curlwiki"]},
         "upstream_digest": "a" * 64, "added": AS_OF, "reviewed": AS_OF,
         "eligibility": {"state": "eligible", "reason": "corroborated-unfiltered"},
     }
@@ -432,7 +433,7 @@ class GeneratorTests(unittest.TestCase):
         self.assertEqual(rows[0]["ipv4"], ["8.8.8.8"])
         self.assertEqual(rows[0]["eligibility"]["state"], "eligible")
 
-    def test_lineage_eligibility_compromised_feed_and_mirror_votes(self):
+    def test_strict_two_lineage_unfiltered_stays_corroborated(self):
         source_digests = {name: "a" * 64 for name in
                           ("dnscrypt", "curlwiki", "adguard", "dnsprivacy")}
         endpoint = {"name": "resolver.example", "ipv4": ["8.8.8.8"],
@@ -446,16 +447,88 @@ class GeneratorTests(unittest.TestCase):
              "provider": "Operator"},
         ]
         rows, _ = catalog._assemble(candidates, source_digests, AS_OF)
-        self.assertEqual(rows[0]["eligibility"]["state"], "eligible")
-        mirrored = [dict(candidates[0], source_id="adguard", lineage_group="curlwiki"),
-                    dict(candidates[0], source_id="curlwiki", lineage_group="curlwiki")]
+        self.assertEqual(rows[0]["eligibility"],
+                         {"state": "eligible", "reason": "corroborated-unfiltered"})
+
+    def test_single_lineage_unfiltered_or_unknown_is_listed_not_filtering(self):
+        source_digests = {name: "a" * 64 for name in
+                          ("dnscrypt", "curlwiki", "adguard", "dnsprivacy")}
+        endpoint = {"name": "resolver.example", "ipv4": ["8.8.8.8"],
+                    "transports": [{"protocol": "doh", "port": 443, "path": "/dns-query",
+                                    "method": "GET"}],
+                    "logging": "unknown", "provider": "Operator"}
+        single = [{**endpoint, "filtering": "unfiltered", "source_id": "curlwiki",
+                   "lineage_group": "curlwiki"}]
+        rows, _ = catalog._assemble(single, source_digests, AS_OF)
+        self.assertEqual(rows[0]["eligibility"],
+                         {"state": "eligible", "reason": "listed-not-filtering"})
+        core.validate_profile(rows[0], as_of=AS_OF)
+        unknown = [{**endpoint, "filtering": "unknown", "source_id": "dnscrypt",
+                    "lineage_group": "dnscrypt"}]
+        rows, _ = catalog._assemble(unknown, source_digests, AS_OF)
+        self.assertEqual(rows[0]["filtering"], "unknown")
+        self.assertEqual(rows[0]["eligibility"],
+                         {"state": "eligible", "reason": "listed-not-filtering"})
+        core.validate_profile(rows[0], as_of=AS_OF)
+
+    def test_declared_filtering_is_ineligible_even_with_two_lineages(self):
+        source_digests = {name: "a" * 64 for name in
+                          ("dnscrypt", "curlwiki", "adguard", "dnsprivacy")}
+        endpoint = {"name": "resolver.example", "ipv4": ["8.8.8.8"],
+                    "transports": [{"protocol": "doh", "port": 443, "path": "/dns-query",
+                                    "method": "GET"}],
+                    "filtering": "filtering", "logging": "unknown", "provider": "Operator"}
+        candidates = [
+            {**endpoint, "source_id": "curlwiki", "lineage_group": "curlwiki"},
+            {**endpoint, "source_id": "adguard", "lineage_group": "adguard"},
+        ]
+        rows, _ = catalog._assemble(candidates, source_digests, AS_OF)
+        self.assertEqual(rows[0]["eligibility"],
+                         {"state": "ineligible", "reason": "filtering-declared"})
+
+    def test_single_lineage_profiles_are_no_longer_excluded_for_lineage_count(self):
+        source_digests = {name: "a" * 64 for name in
+                          ("dnscrypt", "curlwiki", "adguard", "dnsprivacy")}
+        endpoint = {"name": "resolver.example", "ipv4": ["8.8.8.8"],
+                    "transports": [{"protocol": "doh", "port": 443, "path": "/dns-query",
+                                    "method": "GET"}],
+                    "filtering": "unfiltered", "logging": "unknown", "provider": "Operator"}
+        mirrored = [
+            {**endpoint, "source_id": "adguard", "lineage_group": "curlwiki"},
+            {**endpoint, "source_id": "curlwiki", "lineage_group": "curlwiki"},
+        ]
         rows, _ = catalog._assemble(mirrored, source_digests, AS_OF)
-        self.assertEqual(rows[0]["eligibility"]["state"], "ineligible")
-        self.assertEqual(rows[0]["eligibility"]["reason"], "insufficient-lineages")
-        compromised = [dict(candidates[0], ipv4=["9.9.9.9"], source_id="curlwiki",
-                            lineage_group="curlwiki")]
-        rows, _ = catalog._assemble(compromised, source_digests, AS_OF)
-        self.assertEqual(rows[0]["eligibility"]["state"], "ineligible")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["lineage_groups"], ["curlwiki"])
+        self.assertEqual(rows[0]["eligibility"],
+                         {"state": "eligible", "reason": "listed-not-filtering"})
+        core.validate_profile(rows[0], as_of=AS_OF)
+
+    def test_validator_rejects_removed_and_mismatched_reasons(self):
+        core.validate_profile(profile(), as_of=AS_OF)
+        for state, reason in (("ineligible", "insufficient-lineages"),
+                              ("ineligible", "filtering-unknown")):
+            bad = profile(eligibility={"state": state, "reason": reason})
+            with self.subTest(reason=reason), self.assertRaisesRegex(
+                    core.CatalogError, "eligibility-inconsistent"):
+                core.validate_profile(bad, as_of=AS_OF)
+        cases = (
+            ({"state": "eligible", "reason": "listed-not-filtering"}, {}),
+            ({"state": "eligible", "reason": "corroborated-unfiltered"},
+             {"filtering": "unknown", "lineage_groups": ["curlwiki"],
+              "transport_lineages": {"doh:443:/dns-query": ["curlwiki"]}}),
+            ({"state": "eligible", "reason": "listed-not-filtering"}, {"filtering": "filtering"}),
+            ({"state": "ineligible", "reason": "missing-public-ipv4"}, {}),
+            ({"state": "ineligible", "reason": "filtering-declared"}, {}),
+            ({"state": "ineligible", "reason": "filtering-declared"},
+             {"ipv4": [], "filtering": "filtering"}),
+            ({"state": "ineligible", "reason": "conflicting-facts"}, {"ipv4": []}),
+        )
+        for eligibility, overrides in cases:
+            bad = profile(eligibility=eligibility, **overrides)
+            with self.subTest(reason=eligibility["reason"]), self.assertRaisesRegex(
+                    core.CatalogError, "eligibility-admission-failed"):
+                core.validate_profile(bad, as_of=AS_OF)
 
     def test_baseline_profiles_parse_is_bounded_and_canonical(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -467,40 +540,58 @@ class GeneratorTests(unittest.TestCase):
     def test_baseline_change_is_held_and_missing_feed_never_revokes(self):
         old = profile()
         changed = dict(old, ipv4=["1.1.1.1"])
-        carried, exclusions = catalog._carry_baseline([changed], [old])
+        carried, exclusions, _ = catalog._carry_baseline([changed], [old])
         self.assertEqual(carried[0]["ipv4"], ["8.8.8.8"])
         self.assertEqual(carried[0]["eligibility"],
                          {"state": "held", "reason": "baseline-change-held"})
-        absent, reasons = catalog._carry_baseline([], [old])
+        absent, reasons, _ = catalog._carry_baseline([], [old])
         self.assertEqual(absent[0]["provider_id"], old["provider_id"])
         self.assertIn("baseline-provider-not-revoked", reasons)
 
-    def test_conflicting_declarations_are_ineligible_not_last_writer_wins(self):
-        source_digests = {name: "b" * 64 for name in
+    def test_baseline_carry_never_restores_eligibility_after_new_conflict(self):
+        source_digests = {name: "e" * 64 for name in
                           ("dnscrypt", "curlwiki", "adguard", "dnsprivacy")}
-        base = {"name": "resolver.example", "ipv4": ["8.8.8.8"],
-                "transports": [{"protocol": "doh", "port": 443, "path": "/", "method": "GET"}],
-                "logging": "unknown", "provider": "Operator"}
-        candidates = [dict(base, source_id="curlwiki", lineage_group="curlwiki",
-                           filtering="unfiltered"),
-                      dict(base, source_id="adguard", lineage_group="adguard",
-                           filtering="filtering")]
-        rows, _ = catalog._assemble(candidates, source_digests, AS_OF)
-        self.assertEqual(rows[0]["eligibility"]["reason"], "conflicting-facts")
+        endpoint = {"name": "resolver.example", "ipv4": ["8.8.8.8"],
+                    "transports": [{"protocol": "doh", "port": 443,
+                                    "path": "/dns-query", "method": "GET"}],
+                    "filtering": "unfiltered", "logging": "unknown", "provider": "Operator"}
+        baseline, _ = catalog._assemble(
+            [{**endpoint, "source_id": "curlwiki", "lineage_group": "curlwiki"}],
+            source_digests, AS_OF)
+        self.assertEqual(baseline[0]["eligibility"]["state"], "eligible")
+        # Two sources now disagree on logging for the same endpoint.
+        conflicting = [dict(endpoint, logging="no-logs", source_id="curlwiki",
+                            lineage_group="curlwiki"),
+                       dict(endpoint, logging="logs", source_id="adguard",
+                            lineage_group="adguard")]
+        fresh, _ = catalog._assemble(conflicting, source_digests, AS_OF)
+        self.assertEqual(fresh[0]["eligibility"],
+                         {"state": "ineligible", "reason": "conflicting-facts"})
+        carried, _, _ = catalog._carry_baseline(fresh, baseline)
+        self.assertEqual(carried[0]["eligibility"],
+                         {"state": "ineligible", "reason": "conflicting-facts"})
+        self.assertEqual(carried[0]["added"], baseline[0]["added"])
 
-    def test_operator_baseline_changes_not_overwritten_by_source_operator_identity(self):
-        source_digests = {name: "c" * 64 for name in
+    def test_dnscrypt_prose_filtering_and_located_jurisdiction_are_preserved(self):
+        raw = ("## No Filter Fixture\n"
+               "Fully hosted in Limburg, DE. No filtering, no logs.\n"
+               "sdns://" + stamp(2, 0, "8.8.8.8:443", "hosted.example") + "\n"
+               "## Tiar Fixture\n"
+               "Filtering resolver. Located in Falkenstein, Germany.\n"
+               "sdns://" + stamp(2, 3, "8.8.4.4:443", "tiarap.example") + "\n").encode("utf-8")
+        key, signature = synthetic_key_signature(raw)
+        rows = adapters.parse_dnscrypt(raw, signature, key)
+        # Prose declarations override a missing stamp bit; "hosted in" is not a jurisdiction.
+        self.assertEqual([row["filtering"] for row in rows], ["unfiltered", "filtering"])
+        self.assertEqual([row["jurisdiction"] for row in rows], ["unknown", "DE"])
+        source_digests = {name: "3" * 64 for name in
                           ("dnscrypt", "curlwiki", "adguard", "dnsprivacy")}
-        baseline = profile(operator_id="op-11111111111111111111")
-        candidates = [{"name": baseline["name"], "ipv4": baseline["ipv4"],
-                      "transports": baseline["transports"], "filtering": "unfiltered",
-                      "logging": "unknown", "source_id": "curlwiki",
-                      "lineage_group": "curlwiki", "provider": "Different owner"}]
-        current, _ = catalog._assemble(candidates, source_digests, AS_OF)
-        baseline["provider_id"] = current[0]["provider_id"]
-        carried, _ = catalog._carry_baseline(current, [baseline])
-        self.assertEqual(carried[0]["operator_id"], baseline["operator_id"])
-        self.assertEqual(carried[0]["eligibility"]["state"], "held")
+        profiles, _ = catalog._assemble(rows, source_digests, AS_OF)
+        declared = next(item for item in profiles if item["name"] == "tiarap.example")
+        self.assertEqual(declared["jurisdiction"], "DE")
+        self.assertEqual(declared["eligibility"],
+                         {"state": "ineligible", "reason": "filtering-declared"})
+        core.validate_profile(declared, as_of=AS_OF)
 
     def test_conflicting_logging_facts_stay_ineligible_as_conflicting_facts(self):
         source_digests = {name: "f" * 64 for name in
@@ -539,10 +630,15 @@ class GeneratorTests(unittest.TestCase):
         core.validate_catalog(emit)
         root = Path(tempfile.mkdtemp())
         catalog.write_catalog(emit, {"receipt_version": 1}, root)
-        candidates_bytes = (root / "entries/candidates.json").read_bytes()
+        catalog_bytes = (root / "entries/catalog.json").read_bytes()
         eligible_bytes = (root / "entries/eligible.json").read_bytes()
-        self.assertIn(b"resolver.example", candidates_bytes)
+        self.assertIn(b"resolver.example", catalog_bytes)
         self.assertNotIn(b"resolver.example", eligible_bytes)
+        written = sorted(path.relative_to(root).as_posix()
+                         for path in root.rglob("*") if path.is_file())
+        self.assertEqual(written,
+                         ["entries/catalog.json", "entries/eligible.json",
+                          "receipts/latest.json"])
 
     def test_full_build_is_byte_deterministic_with_four_synthetic_sources(self):
         root = Path(tempfile.mkdtemp())
@@ -580,20 +676,17 @@ class GeneratorTests(unittest.TestCase):
             for path in second_root.rglob("*") if path.is_file()
         }
         self.assertEqual(first_files, second_files)
-        self.assertIn(Path("entries/candidates.json"), first_files)
-        self.assertIn(Path("entries/eligible.json"), first_files)
+        self.assertEqual(sorted(first_files),
+                         [Path("entries/catalog.json"), Path("entries/eligible.json"),
+                          Path("receipts/latest.json")])
+        self.assertEqual(first[0], second[0])
         self.assertEqual(first[1]["operator_count"], 1)
         self.assertEqual(first[1]["eligible_count"], 1)
         self.assertIn("resolver.example",
                       first_files[Path("entries/eligible.json")].decode("utf-8"))
-        provider_shards = [relative for relative in first_files
-                           if relative.parts[0] == "entries"
-                           and relative.parts[1:2] == ("providers",)
-                           and relative.name.startswith("dns-")]
-        self.assertTrue(provider_shards)
-        self.assertNotIn("facts", first_files[Path("entries/candidates.json")].decode("utf-8"))
-        self.assertNotIn("sdns://",
-                         first_files[Path("entries/candidates.json")].decode("utf-8"))
+        catalog_text = first_files[Path("entries/catalog.json")].decode("utf-8")
+        self.assertNotIn("facts", catalog_text)
+        self.assertNotIn("sdns://", catalog_text)
 
 
 if __name__ == "__main__":

@@ -13,7 +13,8 @@ SPECIAL = tuple(ipaddress.ip_network(value) for value in
 PROVIDERS = {"dnscrypt", "curlwiki", "adguard", "dnsprivacy"}
 PROFILE_FIELDS = {
     "provider_id", "operator_id", "name", "ipv4", "transports", "jurisdiction",
-    "filtering", "logging", "source_ids", "lineage_groups", "upstream_digest",
+    "filtering", "logging", "source_ids", "lineage_groups",
+    "transport_lineages", "upstream_digest",
     "added", "reviewed", "eligibility",
 }
 ID_RE = re.compile(r"^(dns|op)-[0-9a-f]{20}$")
@@ -143,6 +144,11 @@ def validate_transport(transport):
         raise CatalogError("invalid-transport-protocol")
 
 
+def transport_key(protocol, port, path):
+    """Deterministic profile key for one (protocol, port, path) transport."""
+    return protocol + ":" + str(port) + ":" + (path if path is not None else "-")
+
+
 def validate_profile(profile, *, as_of=None):
     if not isinstance(profile, dict) or set(profile) != PROFILE_FIELDS:
         raise CatalogError("invalid-profile-fields")
@@ -184,6 +190,29 @@ def validate_profile(profile, *, as_of=None):
             raise CatalogError("invalid-" + key)
         if len(value) != len(set(value)):
             raise CatalogError("invalid-" + key)
+    # Per-transport lineage evidence must cover exactly the profile transports, hold
+    # only valid nonempty lineage sets, union to exactly `lineage_groups`, and agree
+    # with the eligibility reason: strict corroboration needs two distinct lineages on
+    # one transport plus explicit `unfiltered`; the ordinary reason forbids it.
+    evidence = profile["transport_lineages"]
+    expected_keys = {transport_key(item["protocol"], item["port"], item["path"])
+                     for item in transports}
+    if not isinstance(evidence, dict) or not evidence \
+            or set(evidence) != expected_keys:
+        raise CatalogError("invalid-transport-lineages")
+    attested = set()
+    strict_evidence = False
+    for lineages in evidence.values():
+        if not isinstance(lineages, list) or not 1 <= len(lineages) <= 4 \
+                or any(not isinstance(item, str) or item not in PROVIDERS
+                       for item in lineages) \
+                or len(lineages) != len(set(lineages)) or sorted(lineages) != lineages:
+            raise CatalogError("invalid-transport-lineages")
+        attested.update(lineages)
+        if len(lineages) >= 2:
+            strict_evidence = True
+    if attested != set(profile["lineage_groups"]):
+        raise CatalogError("invalid-transport-lineages")
     digest = profile["upstream_digest"]
     if not isinstance(digest, str) or not DIGEST_RE.fullmatch(digest):
         raise CatalogError("invalid-upstream-digest")
@@ -197,21 +226,33 @@ def validate_profile(profile, *, as_of=None):
     if not isinstance(eligibility["state"], str) or eligibility["state"] not in {
             "eligible", "ineligible", "held"}:
         raise CatalogError("invalid-eligibility-state")
-    allowed_reasons = {"corroborated-unfiltered", "insufficient-lineages", "filtering-declared",
-                       "filtering-unknown", "conflicting-facts", "baseline-change-held",
-                       "mass-change-held", "missing-public-ipv4"}
-    if not isinstance(eligibility["reason"], str) or eligibility["reason"] not in allowed_reasons:
-        raise CatalogError("invalid-eligibility-reason")
-    expected = (len(ips) >= 1 and len(set(profile["lineage_groups"])) >= 2
-                and profile["filtering"] == "unfiltered")
-    if eligibility["state"] == "eligible" and (
-            not expected or eligibility["reason"] != "corroborated-unfiltered"):
-        raise CatalogError("eligibility-admission-failed")
-    # Qualification is per transport: a profile with two lineages may still lack corroboration
-    # for one of its transports.
-    if eligibility["state"] == "ineligible" and expected and \
-            eligibility["reason"] not in {"conflicting-facts", "insufficient-lineages"}:
+    # Reasons are tied to states: each admitted reason belongs to exactly one state.
+    state_reasons = {
+        "eligible": {"corroborated-unfiltered", "listed-not-filtering"},
+        "ineligible": {"filtering-declared", "conflicting-facts", "missing-public-ipv4"},
+        "held": {"baseline-change-held", "mass-change-held"},
+    }
+    if not isinstance(eligibility["reason"], str) or \
+            eligibility["reason"] not in state_reasons[eligibility["state"]]:
         raise CatalogError("eligibility-inconsistent")
+    if eligibility["state"] == "eligible":
+        if len(ips) < 1 or profile["filtering"] == "filtering" or not profile["lineage_groups"]:
+            raise CatalogError("eligibility-admission-failed")
+        corroborated = profile["filtering"] == "unfiltered" and strict_evidence
+        if eligibility["reason"] == "corroborated-unfiltered" and (
+                not corroborated or len(set(profile["lineage_groups"])) < 2):
+            raise CatalogError("eligibility-admission-failed")
+        if eligibility["reason"] == "listed-not-filtering" and corroborated:
+            raise CatalogError("eligibility-admission-failed")
+    elif eligibility["state"] == "ineligible":
+        reason = eligibility["reason"]
+        if reason == "missing-public-ipv4" and ips:
+            raise CatalogError("eligibility-admission-failed")
+        if reason == "filtering-declared" and (
+                not ips or profile["filtering"] != "filtering"):
+            raise CatalogError("eligibility-admission-failed")
+        if reason == "conflicting-facts" and not ips:
+            raise CatalogError("eligibility-admission-failed")
     return profile
 
 

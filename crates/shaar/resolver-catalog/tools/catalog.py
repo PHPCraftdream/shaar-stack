@@ -9,8 +9,8 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from adapters import parse_adguard, parse_curlwiki, parse_dnscrypt, parse_dnsprivacy
-from core import (ADMISSION, CatalogError, bounded_source, canonical_json,
-                  parse_bounded_json, public_ipv4, validate_catalog)
+from core import (ADMISSION, CatalogError, HOST_LABEL, bounded_source, canonical_json,
+                  parse_bounded_json, public_ipv4, transport_key, validate_catalog)
 
 SOURCE_FILES = {
     "dnscrypt": ("dnscrypt/public-resolvers.md", 4 * 1024 * 1024),
@@ -36,6 +36,95 @@ def _stable_id(prefix, value):
 def _operator_key(label):
     value = " ".join(label.casefold().split())
     return re.sub(r"[^a-z0-9]+", "-", value).strip("-")[:128] or "unknown-operator"
+
+
+MULTIPART_SUFFIXES = {"co.uk", "com.au", "co.jp", "com.br", "co.in", "co.za",
+                      "org.uk", "com.cn", "co.kr", "com.tr", "com.mx"}
+
+
+def _registrable_domain(host):
+    """Last two labels, or three when the two-label tail is a listed multi-part suffix."""
+    labels = [label for label in host.lower().split(".") if label]
+    if len(labels) < 2 or any(not HOST_LABEL.fullmatch(label) for label in labels):
+        return None
+    depth = 3 if len(labels) >= 3 and ".".join(labels[-2:]) in MULTIPART_SUFFIXES else 2
+    return ".".join(labels[-depth:])
+
+
+def _endpoint_keys(candidate):
+    keys = {"label:" + _operator_key(candidate["provider"])}
+    domain = _registrable_domain(candidate["name"])
+    if domain:
+        keys.add("domain:" + domain)
+    return keys
+
+
+def _assign_operator_ids(slots):
+    """Deterministic union-find over bounded profiles: profiles sharing any normalized
+    label key or registrable domain key receive one operator id, transitively."""
+    if len(slots) > ADMISSION["max_rows"]:
+        raise CatalogError("row-limit")
+    parent = {}
+
+    def find(key):
+        root = key
+        while parent[root] != root:
+            root = parent[root]
+        while parent[key] != root:
+            parent[key], key = root, parent[key]
+        return root
+
+    def union(left, right):
+        parent.setdefault(left, left)
+        parent.setdefault(right, right)
+        low, high = sorted((find(left), find(right)))
+        if low != high:
+            parent[high] = low
+
+    for slot in slots:
+        keys = sorted(slot["_operator_keys"])
+        parent.setdefault(keys[0], keys[0])
+        for first, second in zip(keys, keys[1:]):
+            union(first, second)
+    for slot in slots:
+        keys = sorted(slot["_operator_keys"])
+        slot["operator_id"] = _stable_id("op-", find(keys[0]))
+
+
+def _reconcile_operator_ids(profiles):
+    """Rebuild operator ids over current and carried baseline profiles in one union so a
+    retained baseline profile never survives as its own operator: fresh profiles reuse
+    their assembled label and domain keys, retained profiles contribute their registrable
+    domain and their namespaced prior operator id, so a baseline group stays unioned even
+    when none of its profiles appear in current feeds. A component carrying prior ids
+    keeps its smallest prior id, so pre-existing operator groups are never split or
+    renamed; every component member, including held rows, receives that same id, so a
+    held verdict can never keep a diverging recorded id that would split its group."""
+    wrappers = []
+    for profile in profiles:
+        keys = set(profile.pop("_operator_keys")) if "_operator_keys" in profile else set()
+        domain = _registrable_domain(profile["name"])
+        if domain:
+            keys.add("domain:" + domain)
+        prior_ids = sorted(key[len("prior:"):] for key in keys if key.startswith("prior:"))
+        if not keys:
+            continue
+        wrapper = {"_operator_keys": keys, "operator_id": None,
+                   "_prior_id": prior_ids[0] if prior_ids else None}
+        wrappers.append((profile, wrapper))
+    _assign_operator_ids([wrapper for _, wrapper in wrappers])
+    components = {}
+    for _, wrapper in wrappers:
+        components.setdefault(wrapper["operator_id"], []).append(wrapper)
+    for members in components.values():
+        prior_ids = sorted(member["_prior_id"] for member in members if member["_prior_id"])
+        chosen = prior_ids[0] if prior_ids else members[0]["operator_id"]
+        for wrapper in members:
+            wrapper["operator_id"] = chosen
+    for profile, wrapper in wrappers:
+        # Held rows adopt the component id too: eligibility is preserved, but operator
+        # identity must stay consistent across every member of the reconciled component.
+        profile["operator_id"] = wrapper["operator_id"]
 
 
 def _read_inputs(input_root):
@@ -101,7 +190,7 @@ def _endpoint_key(candidate):
             candidate["transports"][0]["port"], candidate["transports"][0]["path"])
 
 
-def _assemble(candidates, source_digests, as_of):
+def _assemble(candidates, source_digests, as_of, keep_keys=False):
     grouped = {}
     for candidate in candidates:
         if not candidate["name"] or not candidate["transports"]:
@@ -117,7 +206,9 @@ def _assemble(candidates, source_digests, as_of):
         addresses = sorted({
             public_ipv4(address) for item in group for address in item["ipv4"]
         })
-        labels = sorted({_operator_key(item["provider"]) for item in group})
+        keys = set()
+        for item in group:
+            keys.update(_endpoint_keys(item))
         facts = {item["filtering"] for item in group if item["filtering"] != "unknown"}
         conflict = len(facts) > 1
         filtering = "filtering" if "filtering" in facts else (
@@ -127,82 +218,109 @@ def _assemble(candidates, source_digests, as_of):
         if len(logging_facts) > 1:
             conflict = True
         provider_id = _stable_id("dns-", name)
-        operator_id = _stable_id("op-", labels[0] if len(labels) == 1 else name)
         evidence = {"endpoint": [name, protocol, port, path], "addresses": addresses,
                     "filtering": filtering, "sources": sources, "lineages": lineages}
         upstream_digest = _digest(canonical_json({"evidence": evidence,
                                                    "source_digests": {source: source_digests[source]
                                                                        for source in sources}}))
         slot = by_provider.setdefault(provider_id, {
-            "provider_id": provider_id, "operator_id": operator_id, "name": name,
-            "ipv4": set(), "transports": {}, "_transport_qualified": {},
+            "provider_id": provider_id, "operator_id": None, "name": name,
+            "ipv4": set(), "transports": {},
             "jurisdiction": "unknown", "filtering": "unknown",
-            "_filtering_facts": set(), "_qualified": False, "_conflict": False,
+            "_filtering_facts": set(), "_jurisdictions": set(),
+            "_operator_keys": set(), "_conflict": False,
+            "_transport_lineages": {},
             "logging": logging, "source_ids": set(), "lineage_groups": set(),
             "upstream_digest": upstream_digest,
             "added": as_of, "reviewed": as_of,
-            "eligibility": {"state": "ineligible", "reason": "filtering-unknown"},
+            "eligibility": {"state": "ineligible", "reason": "missing-public-ipv4"},
         })
+        slot["_operator_keys"].update(keys)
         transport = {"protocol": protocol, "port": port,
                      "path": path if protocol == "doh" else None,
                      "method": "GET" if protocol == "doh" else None}
-        if slot["operator_id"] != operator_id:
-            slot["_conflict"] = True
         if logging != "unknown" and slot["logging"] != "unknown" and slot["logging"] != logging:
             slot["_conflict"] = True
         if slot["logging"] == "unknown" and logging != "unknown":
             slot["logging"] = logging
         if filtering != "unknown":
             slot["_filtering_facts"].add(filtering)
-        group_qualified = filtering == "unfiltered" and len(lineages) >= 2 and not conflict
         if len(slot["_filtering_facts"]) > 1:
             slot["_conflict"] = True
         if conflict:
             slot["_conflict"] = True
-        if group_qualified:
-            slot["_qualified"] = True
-        slot["_transport_qualified"][(protocol, port, path)] = group_qualified
+        for item in group:
+            if item.get("jurisdiction", "unknown") != "unknown":
+                slot["_jurisdictions"].add(item["jurisdiction"])
         slot["ipv4"].update(addresses)
         slot["transports"][(protocol, port, path)] = transport
         slot["source_ids"].update(sources)
         slot["lineage_groups"].update(lineages)
+        # Corroboration evidence is per transport: a lineage only attests the exact
+        # (protocol, port, path) endpoint group it was parsed from, so lineages are
+        # recorded per transport key instead of being pooled across the profile.
+        slot["_transport_lineages"].setdefault((protocol, port, path), set())
+        slot["_transport_lineages"][(protocol, port, path)].update(lineages)
+    slots = list(by_provider.values())
+    _assign_operator_ids(slots)
     profiles = []
-    for slot in by_provider.values():
+    for slot in slots:
         slot["ipv4"] = sorted(slot["ipv4"])
         slot["transports"] = [slot["transports"][key]
                               for key in sorted(slot["transports"], key=str)]
+        transport_limit = ADMISSION["max_transports_per_profile"]
         # A profile over its bounds keeps the first sorted items; the rest is counted, not lost silently.
-        for field, limit in (("ipv4", ADMISSION["max_ipv4_per_profile"]),
-                             ("transports", ADMISSION["max_transports_per_profile"])):
-            if len(slot[field]) > limit:
-                label = "profile-" + field + "-limit"
-                exclusions[label] = exclusions.get(label, 0) + len(slot[field]) - limit
-                slot[field] = slot[field][:limit]
+        if len(slot["ipv4"]) > ADMISSION["max_ipv4_per_profile"]:
+            label = "profile-ipv4-limit"
+            exclusions[label] = exclusions.get(label, 0) \
+                + len(slot["ipv4"]) - ADMISSION["max_ipv4_per_profile"]
+            slot["ipv4"] = slot["ipv4"][:ADMISSION["max_ipv4_per_profile"]]
+        if len(slot["transports"]) > transport_limit:
+            label = "profile-transports-limit"
+            exclusions[label] = exclusions.get(label, 0) + len(slot["transports"]) - transport_limit
+            slot["transports"] = slot["transports"][:transport_limit]
+        kept_keys = {(item["protocol"], item["port"], item["path"])
+                     for item in slot["transports"]}
+        transport_lineages = {key: sorted(lineages)
+                              for key, lineages in sorted(slot.pop("_transport_lineages").items())
+                              if key in kept_keys}
+        # Per-transport lineage evidence is a profile field: each retained transport key
+        # maps to the sorted lineages attesting exactly that transport.
+        slot["transport_lineages"] = {transport_key(*key): lineages
+                                      for key, lineages in transport_lineages.items()}
+        slot["lineage_groups"] = sorted(
+            {lineage for lineages in slot["transport_lineages"].values()
+             for lineage in lineages})
+        # Strict corroboration needs two distinct lineages attesting one and the
+        # same retained transport, not two lineages somewhere in the profile.
+        corroborated = any(len(lineages) >= 2 for lineages in transport_lineages.values())
         facts = slot.pop("_filtering_facts")
         slot["filtering"] = next(iter(facts)) if len(facts) == 1 else "unknown"
-        transport_qualified = slot.pop("_transport_qualified")
+        jurisdictions = slot.pop("_jurisdictions")
+        # Only stated geography reaches the profile; hosting locations never do.
+        slot["jurisdiction"] = next(iter(jurisdictions)) if len(jurisdictions) == 1 \
+            else "unknown"
         conflict = slot.pop("_conflict")
-        qualified = slot.pop("_qualified") and all(transport_qualified.values())
         if not slot["ipv4"]:
             slot["eligibility"] = {"state": "ineligible", "reason": "missing-public-ipv4"}
         elif conflict:
             slot["eligibility"] = {"state": "ineligible", "reason": "conflicting-facts"}
         elif slot["filtering"] == "filtering":
             slot["eligibility"] = {"state": "ineligible", "reason": "filtering-declared"}
-        elif slot["filtering"] == "unknown":
-            slot["eligibility"] = {"state": "ineligible", "reason": "filtering-unknown"}
-        elif not qualified:
-            slot["eligibility"] = {"state": "ineligible", "reason": "insufficient-lineages"}
-        else:
+        elif slot["filtering"] == "unfiltered" and corroborated:
             slot["eligibility"] = {"state": "eligible", "reason": "corroborated-unfiltered"}
+        else:
+            slot["eligibility"] = {"state": "eligible", "reason": "listed-not-filtering"}
         slot["source_ids"] = sorted(slot["source_ids"])
-        slot["lineage_groups"] = sorted(slot["lineage_groups"])
         slot["upstream_digest"] = _digest(canonical_json({
             "name": slot["name"], "ipv4": slot["ipv4"], "transports": slot["transports"],
             "sources": slot["source_ids"], "lineages": slot["lineage_groups"],
+            "transport_lineages": [[list(key), lineages]
+                                   for key, lineages in transport_lineages.items()],
             "source_digests": {source: source_digests[source] for source in slot["source_ids"]},
         }))
-        slot["logging"] = slot["logging"] if slot["logging"] != "unknown" else "unknown"
+        if not keep_keys:
+            slot.pop("_operator_keys", None)
         profiles.append(slot)
     return profiles, exclusions
 
@@ -215,6 +333,13 @@ def _baseline_profiles(path):
         baseline = parse_bounded_json(raw)
     except CatalogError as error:
         raise CatalogError("baseline-invalid:" + str(error)) from error
+    entries = baseline.get("profiles") if isinstance(baseline, dict) else None
+    if isinstance(entries, list) and any(
+            isinstance(profile, dict) and "transport_lineages" not in profile
+            for profile in entries):
+        # Pre-catalog-transport-lineages version-1 baselines are not accepted: only
+        # baselines generated by the current builder are valid carry inputs.
+        raise CatalogError("baseline-schema-mismatch")
     validate_catalog(baseline)
     return baseline["profiles"]
 
@@ -223,47 +348,80 @@ def _carry_baseline(profiles, baseline):
     current = {profile["provider_id"]: profile for profile in profiles}
     old = {profile["provider_id"]: profile for profile in baseline}
     exclusions = {}
+    unaccepted = set()
     carried = []
     for provider_id, previous in old.items():
         candidate = current.get(provider_id)
         if candidate is None:
+            if previous.get("operator_id"):
+                previous.setdefault("_operator_keys", set())
+                previous["_operator_keys"].add("prior:" + previous["operator_id"])
             carried.append(previous)
             exclusions["baseline-provider-not-revoked"] = exclusions.get(
                 "baseline-provider-not-revoked", 0) + 1
             continue
+        # operator_id is deliberately excluded: it is derived from name-derived keys and
+        # prior-key reconciliation, so it can differ from the baseline id purely because
+        # reconciliation reassigned a shared prior id — never because this provider's
+        # operator changed. Comparing it would hold an unchanged profile on a second run
+        # over identical feeds once the reconciled id was recorded in the baseline.
         same = (candidate["name"] == previous["name"] and candidate["ipv4"] == previous["ipv4"]
                 and candidate["transports"] == previous["transports"]
-                and candidate["operator_id"] == previous["operator_id"]
                 and candidate["filtering"] == previous["filtering"]
                 and candidate["logging"] == previous["logging"])
         if same:
+            if previous.get("operator_id"):
+                candidate.setdefault("_operator_keys", set())
+                candidate["_operator_keys"].add("prior:" + previous["operator_id"])
             candidate["added"] = previous["added"]
-            if candidate["eligibility"]["state"] != "eligible":
-                candidate["eligibility"] = previous["eligibility"]
+            prior_reason = previous["eligibility"].get("reason")
+            if (previous["eligibility"]["state"] == "held"
+                    and prior_reason in ("mass-change-held", "baseline-change-held")):
+                # A held baseline row whose current facts still match is never accepted:
+                # it stays held with its prior reason and growth accounting must keep
+                # seeing it as still-new, so an identical rerun holds exactly the same
+                # rows again and the emitted catalog is byte-identical across runs.
+                candidate["eligibility"] = {"state": "held", "reason": prior_reason}
+                unaccepted.add(provider_id)
+            # Never restore a prior verdict: a candidate that is now conflicting, held,
+            # or otherwise ineligible must keep the freshly assembled state even when
+            # the flattened facts compare equal to the baseline.
+            if (candidate["eligibility"]["state"] == "eligible"
+                    and previous["eligibility"]["state"] == "eligible"):
                 candidate["reviewed"] = previous["reviewed"]
             carried.append(candidate)
+            current.pop(provider_id, None)
             continue
         safe = dict(previous)
+        if previous.get("operator_id"):
+            safe["_operator_keys"] = {"prior:" + previous["operator_id"]}
         safe["eligibility"] = {"state": "held", "reason": "baseline-change-held"}
         carried.append(safe)
         exclusions["baseline-change-held"] = exclusions.get("baseline-change-held", 0) + 1
         current.pop(provider_id, None)
     carried.extend(current.values())
-    return carried, exclusions
+    return carried, exclusions, unaccepted
 
 
-def _hold_mass_growth(profiles, baseline_ids, baseline_eligible, baseline_present=False):
+def _hold_mass_growth(profiles, baseline_ids, baseline_eligible, baseline_present=False,
+                      unaccepted=()):
     if not baseline_present:
         return 0
     threshold = max(ADMISSION["max_provider_growth_floor"],
                     int(baseline_eligible * ADMISSION["max_provider_growth_fraction"]))
-    new_eligible = [profile for profile in profiles if profile["provider_id"] not in baseline_ids
-                    and profile["eligibility"]["state"] == "eligible"]
-    if len(new_eligible) <= threshold:
+    # Growth accounting counts genuinely new eligible profiles plus carried held rows
+    # that remain unaccepted (prior mass-change-held / matching baseline-change-held):
+    # those stay in the pool so an identical rerun holds the same rows again.
+    pool = [profile for profile in profiles
+            if profile["provider_id"] in unaccepted
+            or (profile["provider_id"] not in baseline_ids
+                and profile["eligibility"]["state"] == "eligible")]
+    if len(pool) <= threshold:
         return 0
-    for profile in new_eligible:
-        profile["eligibility"] = {"state": "held", "reason": "mass-change-held"}
-    return len(new_eligible)
+    for profile in pool:
+        if profile["eligibility"]["state"] == "eligible":
+            profile["eligibility"] = {"state": "held", "reason": "mass-change-held"}
+    return len(pool)
 
 
 def build_catalog(input_root, as_of, baseline_path=None, *, trusted_key=None):
@@ -279,14 +437,18 @@ def build_catalog(input_root, as_of, baseline_path=None, *, trusted_key=None):
     source_digests = {identity: _digest(content) for identity, content in data.items()
                       if identity != "dnscrypt-signature"}
     candidates = _collect(data, trusted_key)
-    profiles, exclusions = _assemble(candidates, source_digests, as_of)
+    profiles, exclusions = _assemble(candidates, source_digests, as_of, keep_keys=True)
     baseline = _baseline_profiles(baseline_path)
     baseline_eligible = sum(profile["eligibility"]["state"] == "eligible" for profile in baseline)
     baseline_ids = {profile["provider_id"] for profile in baseline}
-    profiles, held = _carry_baseline(profiles, baseline)
+    profiles, held, unaccepted = _carry_baseline(profiles, baseline)
     exclusions.update(held)
+    # Operator independence spans the baseline: current and carried profiles are unioned
+    # together before mass-growth handling and sorting.
+    _reconcile_operator_ids(profiles)
     mass_held = _hold_mass_growth(profiles, baseline_ids, baseline_eligible,
-                                  baseline_present=baseline_path is not None)
+                                  baseline_present=baseline_path is not None,
+                                  unaccepted=unaccepted)
     if mass_held:
         exclusions["mass-change-held"] = mass_held
     profiles.sort(key=lambda item: item["provider_id"])
@@ -314,29 +476,6 @@ def build_catalog(input_root, as_of, baseline_path=None, *, trusted_key=None):
     return catalog, receipt
 
 
-def _provider_shard_paths(profiles):
-    paths = {}
-
-    def assign(items, depth, parent):
-        if len(items) <= 4:
-            for profile in items:
-                paths[profile["provider_id"]] = parent / (profile["provider_id"] + ".json")
-            return
-        if depth >= 80:
-            raise CatalogError("duplicate-provider-id")
-        groups = {0: [], 1: []}
-        for profile in items:
-            digest = profile["provider_id"][4:]
-            bit = (int(digest, 16) >> (79 - depth)) & 1
-            groups[bit].append(profile)
-        for bit, group in groups.items():
-            if group:
-                assign(group, depth + 1, parent / str(bit))
-
-    assign(profiles, 0, Path("providers"))
-    return paths
-
-
 def write_catalog(catalog, receipt, output_root):
     root = Path(output_root)
     entries = root / "entries"
@@ -348,28 +487,8 @@ def write_catalog(catalog, receipt, output_root):
         profile for profile in catalog["profiles"]
         if profile["eligibility"]["state"] == "eligible"
     ]}
-    shard_paths = _provider_shard_paths(catalog["profiles"])
-    for profile in catalog["profiles"]:
-        entry_path = entries / shard_paths[profile["provider_id"]]
-        entry_path.parent.mkdir(parents=True, exist_ok=True)
-        shard = {"catalog_version": 1, "as_of": catalog["as_of"], "profiles": [profile]}
-        data = canonical_json(shard)
-        if len(data.splitlines()) >= 600:
-            raise CatalogError("provider-shard-line-limit")
-        entry_path.write_bytes(data)
     (entries / "catalog.json").write_bytes(canonical_json(catalog))
-    (entries / "candidates.json").write_bytes(canonical_json(catalog))
     (entries / "eligible.json").write_bytes(canonical_json(eligible))
-    for path in entries.glob("dns-*.json"):
-        path.unlink()
-    providers = entries / "providers"
-    if providers.exists():
-        for path in providers.rglob("*.json"):
-            if path.relative_to(entries) not in shard_paths.values():
-                path.unlink()
-        for path in sorted(providers.rglob("*"), key=lambda item: len(item.parts), reverse=True):
-            if path.is_dir() and not any(path.iterdir()):
-                path.rmdir()
     (receipts / "latest.json").write_bytes(canonical_json(receipt))
 
 

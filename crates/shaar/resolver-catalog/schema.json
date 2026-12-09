@@ -38,7 +38,8 @@
         "required": [
           "provider_id", "operator_id", "name", "ipv4", "transports",
           "jurisdiction", "filtering", "logging", "source_ids",
-          "lineage_groups", "upstream_digest", "added", "reviewed",
+          "lineage_groups",
+          "transport_lineages", "upstream_digest", "added", "reviewed",
           "eligibility"
         ],
         "additionalProperties": false,
@@ -69,6 +70,19 @@
             "uniqueItems": true,
             "items": {"enum": ["dnscrypt", "curlwiki", "adguard", "dnsprivacy"]}
           },
+          "transport_lineages": {
+            "type": "object",
+            "minProperties": 1,
+            "maxProperties": 8,
+            "patternProperties": {
+              "^(doh|dot):(443|853):.*$": {
+                "type": "array", "minItems": 1, "maxItems": 4,
+                "uniqueItems": true,
+                "items": {"enum": ["dnscrypt", "curlwiki", "adguard", "dnsprivacy"]}
+              }
+            },
+            "additionalProperties": false
+          },
           "upstream_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
           "added": {"$ref": "#/$defs/date"},
           "reviewed": {"$ref": "#/$defs/date"},
@@ -80,8 +94,8 @@
               "state": {"enum": ["eligible", "ineligible", "held"]},
               "reason": {
                 "enum": [
-                  "corroborated-unfiltered", "insufficient-lineages",
-                  "filtering-declared", "filtering-unknown", "conflicting-facts",
+                  "corroborated-unfiltered", "listed-not-filtering",
+                  "filtering-declared", "conflicting-facts",
                   "baseline-change-held", "mass-change-held", "missing-public-ipv4"
                 ]
               }
@@ -119,8 +133,8 @@
     "doh_port": 443,
     "dot_port": 853,
     "doh_methods": ["GET", "POST"],
-    "require_two_lineages": true,
-    "require_known_unfiltered": true,
+    "require_two_lineages": false,
+    "require_known_unfiltered": false,
     "read_only_ipv4_admission": true
   }
 }

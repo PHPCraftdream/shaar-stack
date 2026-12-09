@@ -13,6 +13,28 @@ MAX_STAMP = 4096
 MAX_COLUMNS = 32
 MAX_ROWSPAN = 16
 MAX_SCHEDULED_CELLS = 100000
+MAX_SECTION_CHARS = 4096
+
+# ISO codes accepted from explicit resolver/operator/service location statements in a
+# DNSCrypt section (heading or prose). Hosting locations ("hosted in", "Hosted by") are
+# not legal jurisdictions. The table is a bounded list of country names observed in the
+# frozen source; wording outside the table stays "unknown".
+JURISDICTION_WORDS = {
+    "australia": "AU", "austria": "AT", "belgium": "BE", "canada": "CA",
+    "china": "CN", "czech republic": "CZ", "denmark": "DK", "finland": "FI",
+    "france": "FR", "germany": "DE", "hong kong": "HK", "hungary": "HU",
+    "iceland": "IS", "italy": "IT", "japan": "JP", "jersey": "JE",
+    "luxembourg": "LU", "mexico": "MX", "moldova": "MD", "netherlands": "NL",
+    "norway": "NO", "poland": "PL", "portugal": "PT", "romania": "RO",
+    "serbia": "RS", "singapore": "SG", "spain": "ES", "sweden": "SE",
+    "switzerland": "CH", "united kingdom": "GB", "united states": "US",
+    "usa": "US", "u.s.a.": "US",
+}
+
+# Only these forms between the country and the statement make it a jurisdiction fact;
+# anything that reads as hosting ("hosted in", server or node lists) does not.
+JURISDICTION_CONTEXT = (r"(?:located in|based in|resolver in|service in|"
+                        r"operated(?:\s+by[^.\n]{0,80}?)?\s+in\b)")
 
 
 def _text(raw):
@@ -25,13 +47,14 @@ def _text(raw):
 
 
 def _candidate(source, provider, host=None, ips=(), transport=None,
-               filtering="unknown", logging="unknown"):
+               filtering="unknown", logging="unknown", jurisdiction="unknown"):
     if not isinstance(provider, str) or not provider.strip() or len(provider) > 128:
         raise CatalogError("invalid-provider-label")
     result = {"source_id": source, "lineage_group": source, "provider": provider.strip(),
               "name": canonical_host(host) if host else None,
               "ipv4": sorted(set(ips)), "transports": [],
-              "filtering": filtering, "logging": logging}
+              "filtering": filtering, "logging": logging,
+              "jurisdiction": jurisdiction}
     if transport:
         result["transports"] = [transport]
     return result
@@ -114,6 +137,78 @@ def _markdown_tables(text):
     return tables
 
 
+# Broad no-filter declarations; a narrow caveat (adult-content only) is stripped first.
+NEGATIONS = (r"no[- ]filtering|without[- ]filtering|unfiltered\b|non-?filtering|"
+             r"no intentional filtering|no[- ]filters?\b|no ad[- ]blocking|"
+             r"does(?: not|n't) (?:block|filter|rewrite)")
+# Narrow caveats declare nothing on their own.
+NARROW = (r"does(?: not|n't) (?:block|filter)[^.\n]{0,60}adult|"
+          r"without adult[- ]content filtering")
+# Filtering/blocking/redirecting/rewriting terms recognized as positive declarations.
+POSITIVE_TERMS = (r"\b(?:blocks?|blocked|blocking|blockers?|filtering|filtered|filter|"
+                  r"redirects?|redirected|redirecting|rewrites?|rewriting|rewritten)\b")
+POSITIVE_FILTERING = POSITIVE_TERMS + "|ad-?blocking|adblock|noads|no-ads"
+# A negation cue: these words put every coordinated positive term that follows under
+# negation.
+NEGATION_CUE = (r"(?:does(?: not|n't)|\b(?:no|not|without|never)\b|non-|"
+                r"free of)")
+# Filler between a cue (or a coordination separator) and a positive term. It stops at
+# clause breaks — period, semicolon, newline (a new sentence) — and at "but"/"however".
+NEGATED_FILLER = r"(?:(?!\b(?:but|however)\b)[^.\n;,])*?"
+# Coordinated terms are separated by comma, or, and, or nor.
+COORD_SEPARATOR = r"(?:\s*,\s*|\s+(?:or|and|nor)\s+)"
+# One negated span: a cue, the first coordinated positive term, then any number of
+# further comma/or/and/nor-coordinated positive terms, none of them crossing a clause
+# break. Every matched span is removed from the positive check, while a positive term
+# after a clause break (for example "but blocks malware") stays visible.
+NEGATED_SPAN = (NEGATION_CUE + NEGATED_FILLER + POSITIVE_TERMS +
+                "(?:" + COORD_SEPARATOR + NEGATED_FILLER + POSITIVE_TERMS + ")*")
+
+
+def _section_filtering(text):
+    """Explicit filtering declaration in a DNSCrypt heading or prose, or None; stamp
+    bits stay authoritative when the source makes no declaration. Conflicting
+    declarations never relax a blocking one: the result stays "filtering"."""
+    lowered = text.casefold()
+    # Narrow statements such as "does not block adult content" declare nothing and
+    # must not yield "unfiltered"; strip them before either check.
+    narrowed = re.sub(NARROW, " ", lowered)
+    # A negated declaration ("no DNS filtering", or a coordinated list such as
+    # "no intentional filtering, blocking, redirecting or rewriting") is also an
+    # unfiltered declaration; the negated-span probe below only strips those terms
+    # from the positive check, leaving post-clause-break positives visible.
+    unfiltered = bool(re.search(NEGATIONS, narrowed) or
+                      re.search(NEGATED_SPAN, narrowed))
+    probe = re.sub(NEGATED_SPAN, " ", narrowed)
+    blocking = bool(re.search(POSITIVE_FILTERING, probe))
+    if unfiltered and blocking:
+        return "filtering"
+    if unfiltered:
+        return "unfiltered"
+    if blocking:
+        return "filtering"
+    return None
+
+
+def _section_jurisdiction(text):
+    """ISO code from an explicit resolver/operator/service location statement in the
+    section (heading or prose); hosting locations never set a jurisdiction."""
+    lowered = text.casefold()
+    words = sorted(JURISDICTION_WORDS.items(), key=lambda item: -len(item[0]))
+    for word, code in words:
+        for match in re.finditer(
+                JURISDICTION_CONTEXT + r"([^.\n]{0,120}?)\b" + re.escape(word) +
+                r"(?![a-z])", lowered):
+            if not any(token in match.group(1) for token in
+                       ("host", "mainland", "nodes", "users")):
+                return code
+    # A country directly qualifying the resolver ("<City>, <Country> resolver").
+    for word, code in words:
+        if re.search(r"\b" + re.escape(word) + r"\s+resolver\b", lowered):
+            return code
+    return "unknown"
+
+
 def parse_dnscrypt(raw, signature, trusted_key=None):
     from minisign import TRUSTED_KEY, verify_dnscrypt_pair
     key = TRUSTED_KEY if trusted_key is None else trusted_key
@@ -123,21 +218,40 @@ def parse_dnscrypt(raw, signature, trusted_key=None):
         raise CatalogError("row-limit")
     results = []
     provider = None
+    heading = ""
+    section = []
+    # Total heading + section prose fed to metadata analysis is bounded.
+    section_chars = 0
     for line in text.splitlines():
-        heading = re.match(r"^##\s+(.+?)\s*#*\s*$", line)
-        if heading:
-            provider = heading.group(1).strip()
+        heading_match = re.match(r"^##\s+(.+?)\s*#*\s*$", line)
+        if heading_match:
+            provider = heading_match.group(1).strip()
+            heading = provider
+            section = []
+            section_chars = len(heading) + 1
             continue
         if provider is None:
             continue
         if len(line) > MAX_ROW:
             raise CatalogError("dnscrypt-row-size")
-        for stamp_text in re.findall(r"sdns://([A-Za-z0-9_-]+)", line):
+        stamps = re.findall(r"sdns://([A-Za-z0-9_-]+)", line)
+        prose_line = re.sub(r"sdns://[A-Za-z0-9_-]+", " ", line)
+        room = MAX_SECTION_CHARS - section_chars
+        if room > 0:
+            kept = prose_line[:room]
+            section.append(kept)
+            section_chars += len(kept)
+        for stamp_text in stamps:
             candidate = parse_dns_stamp(stamp_text, provider)
             if candidate:
-                results.append(_candidate("dnscrypt", provider, candidate["name"],
-                                          candidate["ipv4"], candidate["transport"],
-                                          candidate["filtering"], candidate["logging"]))
+                # Heading metadata is section evidence; prose after a stamp on the same
+                # line is kept (stamp URLs are stripped above).
+                prose = heading + "\n" + "\n".join(section)
+                declared = _section_filtering(prose)
+                results.append(_candidate(
+                    "dnscrypt", provider, candidate["name"], candidate["ipv4"],
+                    candidate["transport"], declared or candidate["filtering"],
+                    candidate["logging"], _section_jurisdiction(prose)))
     return results
 
 

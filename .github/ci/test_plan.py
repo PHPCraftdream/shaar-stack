@@ -416,20 +416,18 @@ class PolicyTests(unittest.TestCase):
         result = POLICY.select(paths)
         self.assertEqual(result, POLICY.select(list(reversed(paths))))
         self.assertEqual(len(result["targets"]), 1)
-        self.assertEqual(result["targets"][0]["filters"],
-                         ["discovery::roles::", "discovery::roles::infrastructure::tests::contacts::"])
+        filters = ["discovery::roles::", "discovery::roles::infrastructure::tests::contacts::"]
+        self.assertEqual(result["targets"][0]["filters"], filters)
 
-    def test_full_is_all_explicit_proofs_without_targeted_double_execution(self):
+    def test_full_scope_is_all_explicit_proofs_and_keeps_full_ownership(self):
         result = POLICY.select([], full=True)
         self.assertTrue(all(result["selection"][key] for key in (*POLICY.DOMAINS, "full")))
-        self.assertFalse(result["targets"])
-        self.assertEqual(result["suites"], ["full"])
-
-    def test_full_scope_keeps_full_ownership_for_changed_paths(self):
+        self.assertEqual((result["suites"], result["targets"]), (["full"], []))
         for paths in (["unowned/source.txt"], ["crates/shaar/resolver-catalog/tools/catalog.py"]):
             with self.subTest(paths=paths):
-                result = POLICY.select(paths, full=True)
-                self.assertEqual((result["suites"], result["selection"]["full"]), (["full"], True))
+                selected = POLICY.select(paths, full=True)
+                self.assertEqual((selected["suites"], selected["selection"]["full"]),
+                                 (["full"], True))
 
     def test_commit_values_cannot_be_git_options_or_shell(self):
         for value in ("--help", "$(command)", "a" * 39, "0" * 40, None):
@@ -696,5 +694,7 @@ class ControlTransportTests(unittest.TestCase):
 
 def load_tests(loader, tests, pattern):
     sys.path.insert(0, "crates/shaar/resolver-catalog/tools")
-    tests.addTests(loader.loadTestsFromName("tests.test_catalog"))
+    for name in ("tests.test_catalog", "tests.test_lineage_contract", "tests.test_operators"):
+        tests.addTests(loader.loadTestsFromName(name))
+    sys.path.pop(0)
     return tests
