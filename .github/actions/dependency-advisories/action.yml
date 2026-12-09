@@ -1,0 +1,13 @@
+name: Dependency advisories
+description: Report-only check of the locked dependencies against the RustSec advisory database.
+runs:
+  using: composite
+  steps:
+    - name: Report locked RustSec advisories
+      shell: bash
+      run: |
+        set -euo pipefail
+        db="$RUNNER_TEMP/advisory-db"
+        timeout 120s git clone --depth 1 https://github.com/rustsec/advisory-db "$db"
+        python -I -m unittest discover -s .github/actions/dependency-advisories -p 'test_*.py'
+        python -I .github/actions/dependency-advisories/advisories.py --lock Cargo.lock --database "$db"
