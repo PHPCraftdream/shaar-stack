@@ -349,7 +349,7 @@ fn slow_stream_fields_reject_zero_and_overflow() {
         let ConfigError::Validation { field: actual, .. } = &error else {
             unreachable!()
         };
-        assert_eq!(actual, field, "{extra:?}: {error}");
+        assert_eq!(*actual, field, "{extra:?}: {error}");
         assert!(error.to_string().contains(field), "{error}");
     }
 }
@@ -412,7 +412,7 @@ fn slow_stream_fields_reject_wrong_shapes() {
         let ConfigError::Validation { field: actual, .. } = &error else {
             unreachable!()
         };
-        assert_eq!(actual, field, "{extra:?}: {error}");
+        assert_eq!(*actual, field, "{extra:?}: {error}");
         assert!(error.to_string().contains(field), "{error}");
     }
 }

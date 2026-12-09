@@ -393,10 +393,11 @@ async fn slow_policy_ktav_and_builder_gates_agree_child() {
         dir.0.join("server.ktav"),
         format!(
             concat!(
-                "target:: {target}\nbind:: 127.0.0.1:0\nkey_file:: {}\n",
+                "target:: {}\nbind:: 127.0.0.1:0\nkey_file:: {}\n",
                 "allowlist_path:: {}\nsoft_streams: 1\n",
                 "slow_bytes_per_second: 20000\n"
             ),
+            target,
             dir.0.join("server.key").display(),
             dir.0.join("allowed.txt").display()
         ),

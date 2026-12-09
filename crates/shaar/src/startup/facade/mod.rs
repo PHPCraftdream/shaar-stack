@@ -247,7 +247,7 @@ impl ProgramBudget {
     /// `unbudgeted_server`, so a later install is not retroactively joined.
     fn installed_budget() -> Option<Self> {
         let state = BudgetState::lock();
-        state.budget.as_ref().map(|budget| budget.clone())
+        state.budget.clone()
     }
 
     #[cfg(test)]
