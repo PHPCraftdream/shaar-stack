@@ -139,4 +139,5 @@ mod exchange;
 mod install;
 mod lifecycle;
 mod reaping;
+mod slow;
 mod targets;
