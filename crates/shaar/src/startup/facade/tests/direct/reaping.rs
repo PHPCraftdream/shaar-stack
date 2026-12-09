@@ -449,7 +449,7 @@ async fn exit_before_registration_is_still_joined_child() {
     let boot = spawn(
         "reaping-early-exit",
         None,
-        move |_stop: Stop, mut ready: Ready<()>| {
+        move |_stop: Stop, ready: Ready<()>| {
             let end_flag = Arc::clone(&end_for_role);
             Box::pin(async move {
                 arm_witness(&end_flag);
