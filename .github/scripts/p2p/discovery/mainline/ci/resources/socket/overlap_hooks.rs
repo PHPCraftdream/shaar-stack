@@ -15,11 +15,12 @@ use crate::MutableItem;
 use crate::common::{Id, Message, MessageType, ResponseSpecific};
 
 use super::{
-    COUNTERS, Class, Outcome, ProcessCounters, PubLog, State, Status, WalkLog, add, now_ms,
-    peer_tag, state, target_tag,
+    COUNTERS, Class, Outcome, ProcessCounters, PubLog, ReseedDecision, ReseedReason, State, Status,
+    WalkLog, add, now_ms, peer_tag, state, target_tag,
 };
 
 /// Open publications and active walks kept at once; further ones are counted as suppressed.
+/// Both bounds match the per-process batch limit of 16 walk and 16 publication batches.
 const OPEN_PUBLICATIONS: usize = 16;
 const ACTIVE_WALKS: usize = 16;
 /// GET requests waiting for their departure or their resolution on one socket.
@@ -299,6 +300,25 @@ impl WalkTracker {
         }
     }
 
+    /// Buffers one re-seed decision of the walk of `operation`. A decision with no active
+    /// walk counts as suppressed; nothing is allocated and no line is lost silently.
+    pub(crate) fn trace_reseed(
+        &mut self,
+        operation: u64,
+        decision: ReseedDecision,
+        reason: ReseedReason,
+        round: u8,
+        initial_shortlist: u16,
+        table_size: u16,
+    ) {
+        match self.walks.get_mut(&operation) {
+            Some(walk) => walk
+                .log
+                .reseed(now_ms(), round, decision, initial_shortlist, table_size, reason),
+            None => add(&self.counters.suppressed, 1),
+        }
+    }
+
     /// The walk of `operation` ended; prints its lines. A no-op when none is active.
     pub(crate) fn finish(&mut self, operation: u64, status: Status, completed: bool, items: usize) {
         if let Some(walk) = self.walks.remove(&operation) {
@@ -346,5 +366,13 @@ impl WalkTracker {
     #[cfg(test)]
     pub(crate) fn answered_gets(&self) -> usize {
         self.answered.len()
+    }
+
+    /// Suppression counter of this tracker's own (fixture) process counters, so a
+    /// test can assert the `8 + 1` active-walk bound and the trackerless re-seed
+    /// decision suppression without touching the process-wide counters (finding 9).
+    #[cfg(test)]
+    pub(crate) fn suppressed_count(&self) -> u32 {
+        self.counters.suppressed.load(Ordering::Relaxed)
     }
 }
