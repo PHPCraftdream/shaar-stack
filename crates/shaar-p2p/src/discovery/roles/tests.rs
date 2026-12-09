@@ -502,3 +502,35 @@ fn destination_roles_revocation_discards_an_already_recorded_numeric_witness() {
     owner.admit_identity(p, Role::Infrastructure).unwrap();
     assert!(view.check(key, Instant::now()).is_err());
 }
+
+#[test]
+fn destination_roles_infrastructure_fixture_pins_the_numeric_dial_endpoint() {
+    let p = peer();
+    let mut owner = Owner::new(&[], &[p]).unwrap();
+    let now = Instant::now();
+    let root_address = libp2p::Multiaddr::empty()
+        .with(libp2p::multiaddr::Protocol::Dns4("example.test.".into()))
+        .with(libp2p::multiaddr::Protocol::Tcp(4001))
+        .with(libp2p::multiaddr::Protocol::P2p(p));
+    let (key, _permit) = owner
+        .stage_infrastructure(
+            p,
+            id(7),
+            now + Duration::from_secs(10),
+            now,
+            Root::new(root_address.as_ref(), p).unwrap(),
+        )
+        .unwrap();
+    let fixture: SocketAddr = "127.0.0.1:41000".parse().unwrap();
+    owner
+        .allow_infrastructure_fixture(key, root_address.as_ref(), fixture, now)
+        .unwrap();
+    let view = owner.view();
+    let _root = view.root_lease(root_address.as_ref()).unwrap();
+    let public: libp2p::Multiaddr = format!("/ip4/9.9.9.9/tcp/4001/p2p/{p}").parse().unwrap();
+    assert!(view.numeric_lease(public.as_ref()).is_err());
+    let loopback: libp2p::Multiaddr = format!("/ip4/127.0.0.1/tcp/41000/p2p/{p}").parse().unwrap();
+    let (lease, endpoint) = view.numeric_lease(loopback.as_ref()).unwrap();
+    assert_eq!(endpoint, fixture);
+    assert!(lease.check().is_ok());
+}

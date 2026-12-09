@@ -139,6 +139,20 @@ where
         lease
             .check()
             .map_err(|error| TransportError::Other(Error::Authority(error)))?;
+        // Test-only canary redirect: when the numeric lease authorized a pinned
+        // loopback fixture endpoint that differs from the dialed numeric
+        // endpoint, rebuild the address for the real TCP dial. Release builds
+        // dial the authorized address unchanged.
+        #[cfg(test)]
+        let address = if matches!(self.boundary, Boundary::Numeric)
+            && let Some(endpoint) = endpoint
+            && endpoint.ip().is_loopback()
+            && let Some(rewritten) = fixture_dial_address(&address, endpoint)
+        {
+            rewritten
+        } else {
+            address
+        };
         let future = self
             .inner
             .dial(address, options)
@@ -186,6 +200,38 @@ where
             .map_err(Error::Inner)
         })
     }
+}
+
+/// Test-only canary redirect helper. Rebuilds a strictly shaped numeric
+/// Multiaddr (`/ip4|ip6/tcp/<port>` optionally followed by `/p2p/<peer>`) with
+/// the loopback fixture endpoint, preserving the P2p suffix; any other shape is
+/// rejected. Returns `None` when the dial already targets the fixture endpoint.
+/// No unsafe code; production builds never compile this.
+#[cfg(test)]
+fn fixture_dial_address(address: &Multiaddr, endpoint: SocketAddr) -> Option<Multiaddr> {
+    use libp2p::multiaddr::Protocol;
+    let mut parts = address.iter();
+    let current = match (parts.next()?, parts.next()?) {
+        (Protocol::Ip4(ip), Protocol::Tcp(port)) => SocketAddr::new(ip.into(), port),
+        (Protocol::Ip6(ip), Protocol::Tcp(port)) => SocketAddr::new(ip.into(), port),
+        _ => return None,
+    };
+    if current == endpoint {
+        return None;
+    }
+    let mut rewritten = Multiaddr::empty();
+    match endpoint.ip() {
+        std::net::IpAddr::V4(ip) => rewritten.push(Protocol::Ip4(ip)),
+        std::net::IpAddr::V6(ip) => rewritten.push(Protocol::Ip6(ip)),
+    }
+    rewritten.push(Protocol::Tcp(endpoint.port()));
+    for part in parts {
+        if !matches!(part, Protocol::P2p(_)) {
+            return None;
+        }
+        rewritten.push(part);
+    }
+    Some(rewritten)
 }
 
 pub(crate) struct ListenerFuture<F, O, E> {

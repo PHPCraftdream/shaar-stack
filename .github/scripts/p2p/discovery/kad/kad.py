@@ -46,9 +46,11 @@ DISCOVERED_NEW = '''            if query.is_finished() {
                 {
                     continue;
                 }
-                if self.query_referral_filter.as_ref().is_some_and(|filter| {
-                    !(filter.0)(*query_id, *source, peer.node_id, &peer.multiaddrs)
-                }) {
+                if find_node
+                    && self.query_referral_filter.as_ref().is_some_and(|filter| {
+                        !(filter.0)(*query_id, *source, peer.node_id, &peer.multiaddrs)
+                    })
+                {
                     continue;
                 }
                 let mut bounded = smallvec::SmallVec::<[&Multiaddr; 4]>::new();
@@ -90,6 +92,41 @@ ADDRESS_NEW = '''                if old != new {
                     }
                 }'''
 
+# Response-kind provenance: only a successful FIND_NODE response handler event
+# may consult the referral filter. The provider and record response arms share
+# the upstream `discovered` path and pass `find_node: false`, so a filter can
+# never retain tuples from any other RPC result kind.
+SIGNATURE_OLD = '''    fn discovered<'a, I>(&'a mut self, query_id: &QueryId, source: &PeerId, peers: I)'''
+SIGNATURE_NEW = '''    fn discovered<'a, I>(
+        &'a mut self,
+        query_id: &QueryId,
+        source: &PeerId,
+        peers: I,
+        find_node: bool,
+    )'''
+FIND_NODE_OLD = '''            HandlerEvent::FindNodeRes {
+                closer_peers,
+                query_id,
+            } => {
+                self.discovered(&query_id, &source, closer_peers.iter());
+            }'''
+FIND_NODE_NEW = '''            HandlerEvent::FindNodeRes {
+                closer_peers,
+                query_id,
+            } => {
+                self.discovered(&query_id, &source, closer_peers.iter(), true);
+            }'''
+PROVIDERS_OLD = '''                self.discovered(&query_id, &source, peers);'''
+PROVIDERS_NEW = '''                self.discovered(&query_id, &source, peers, false);'''
+RECORD_OLD = '''                self.discovered(&query_id, &source, closer_peers.iter());
+            }
+
+            HandlerEvent::PutRecord { record, request_id } => {'''
+RECORD_NEW = '''                self.discovered(&query_id, &source, closer_peers.iter(), false);
+            }
+
+            HandlerEvent::PutRecord { record, request_id } => {'''
+
 
 REFERRAL_FILTER = '''type ReferralPredicate = dyn Fn(QueryId, PeerId, PeerId, &[Multiaddr]) -> bool + Send + Sync;
 
@@ -105,7 +142,9 @@ impl std::fmt::Debug for ReferralFilter {
 '''
 REFERRAL_SETTER = '''    /// Filters referrals before query address and closest-peer retention.
     /// The predicate receives the query, reporting peer, candidate and addresses.
-    /// It runs synchronously without Kademlia locks; it must not block or re-enter.
+    /// It runs only for successful FIND_NODE responses; provider, record and
+    /// bootstrap results never consult it. It runs synchronously without
+    /// Kademlia locks; it must not block or re-enter.
     /// Existing cached addresses are not revoked by rejecting a later referral.
     /// No predicate preserves the default per-query retention policy.
     pub fn set_query_referral_filter(
@@ -145,6 +184,10 @@ def transform(files):
         raise ValueError("Kademlia archive test lock changed")
     behaviour = replace(files["src/behaviour.rs"].decode(), DISCOVERED_OLD, DISCOVERED_NEW)
     behaviour = replace(behaviour, ADDRESS_OLD, ADDRESS_NEW)
+    behaviour = replace(behaviour, SIGNATURE_OLD, SIGNATURE_NEW)
+    behaviour = replace(behaviour, FIND_NODE_OLD, FIND_NODE_NEW)
+    behaviour = replace(behaviour, PROVIDERS_OLD, PROVIDERS_NEW)
+    behaviour = replace(behaviour, RECORD_OLD, RECORD_NEW)
     behaviour = referral_filter(behaviour)
     behaviour = replace(behaviour, "    #[cfg(test)]\n    pub(crate) fn set_automatic_bootstrap_throttle(",
                         "    pub fn set_automatic_bootstrap_throttle(")
@@ -207,6 +250,7 @@ def prepare(archive, destination):
         "query_referral_peers": 32, "addresses_per_peer": 4, "encoded_address_bytes": 256,
         "states_per_closest_iterator": 32, "global_operation_contact_bound": False,
         "query_referral_filter_api": True,
+        "referral_filter_result_kind": "find-node-only",
         "fixture_instrumentation": False,
     }
     files.update(changes)
