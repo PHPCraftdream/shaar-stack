@@ -60,7 +60,7 @@ async fn a_pcp_grant_ends_the_chain_before_upnp_is_asked() {
         .await
         .unwrap();
     assert_eq!(mapping.protocol, Protocol::Pcp);
-    assert_eq!(upnp.searches(), 0);
+    assert_eq!(super::search_invocations(upnp.ssdp), 0);
     assert!(upnp.gets().is_empty() && upnp.posts().is_empty());
 }
 
@@ -109,6 +109,13 @@ async fn a_upnp_mapping_is_renewed_and_released_at_its_own_endpoint() {
     let upnp = fake::start(Script::standard()).await;
     let gateway = gateway(&pcp, &upnp);
     let mapping = map_upnp(gateway, INTERNAL, LIFETIME, BUDGET).await.unwrap();
+    let gets_at_map = upnp.gets();
+    assert!(
+        !gets_at_map.is_empty(),
+        "the initial discovery fetched the description"
+    );
+    let searches_at_map = super::search_invocations(upnp.ssdp);
+    assert!(searches_at_map >= 1, "{searches_at_map}");
     let renewed = renew(
         gateway.address,
         LOCAL,
@@ -131,7 +138,16 @@ async fn a_upnp_mapping_is_renewed_and_released_at_its_own_endpoint() {
             "DeletePortMapping"
         ]
     );
-    assert_eq!(upnp.searches(), 1, "one search for the three requests");
+    assert_eq!(
+        upnp.gets(),
+        gets_at_map,
+        "the renewal and the release do not search again"
+    );
+    assert_eq!(
+        super::search_invocations(upnp.ssdp),
+        searches_at_map,
+        "no fresh SSDP search after the initial discovery, retries included"
+    );
     assert!(pcp.requests().is_empty(), "the PCP port is not asked");
 }
 
@@ -144,10 +160,34 @@ const FAST: Timing = Timing {
     silent_retry: Duration::from_millis(100),
 };
 
+/// A test-only gateway script for the lease-expiry race: the first `AddPortMapping` (the
+/// initial grant) succeeds with a finite lease, every later finite-lease `AddPortMapping`
+/// (a renewal) is refused with UPnP error 725 `OnlyPermanentLeasesSupported`, and the
+/// product's permanent zero-lease fallback succeeds. Everything else is standard. The
+/// decision is semantic — a counter that only `AddPortMapping` advances — never an index
+/// into the packet log.
+fn expiry_race_script() -> Script {
+    let adds = std::sync::Arc::new(std::sync::AtomicUsize::new(0));
+    let standard_soap = Script::standard().soap;
+    Script {
+        soap: Box::new(move |name, body| {
+            if name == "AddPortMapping" {
+                let seen = adds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let permanent = body.contains("<NewLeaseDuration>0</NewLeaseDuration>");
+                if seen >= 1 && !permanent {
+                    return fake::fault(725);
+                }
+            }
+            standard_soap(name, body)
+        }),
+        ..Script::standard()
+    }
+}
+
 #[tokio::test]
 async fn the_keeper_holds_a_upnp_mapping_renews_it_and_deletes_it_on_stop() {
     let pcp = silent_pcp().await;
-    let upnp = fake::start(Script::standard()).await;
+    let upnp = fake::start(expiry_race_script()).await;
     let keeper = Keeper::start(gateway(&pcp, &upnp), INTERNAL, FAST);
     let mut watch = keeper.watch();
     let mapped = tokio::time::timeout(
@@ -162,18 +202,66 @@ async fn the_keeper_holds_a_upnp_mapping_renews_it_and_deletes_it_on_stop() {
         State::Mapped(mapping) => mapping,
         other => panic!("{other:?}"),
     };
+    let gets_at_map = upnp.gets();
+    assert!(
+        !gets_at_map.is_empty(),
+        "the initial discovery fetched the description"
+    );
+    let searches_at_map = super::search_invocations(upnp.ssdp);
+    assert!(searches_at_map >= 1, "{searches_at_map}");
     assert_eq!(mapping.protocol, Protocol::Upnp);
-    tokio::time::sleep(Duration::from_millis(1300)).await;
+    let initial_deadline = mapping.details.lease_deadline;
+    assert!(
+        initial_deadline.is_some(),
+        "the first grant carries a finite lease"
+    );
+    let renewed = tokio::time::timeout(
+        Duration::from_secs(5),
+        watch.wait_for(|state| {
+            matches!(
+                state,
+                State::Mapped(m) if m.details.lease_deadline != initial_deadline
+            )
+        }),
+    )
+    .await
+    .expect("renewed in time")
+    .expect("keeper alive")
+    .clone();
+    let State::Mapped(renewed) = renewed else {
+        panic!("expected renewed mapping")
+    };
+    assert_eq!(renewed.protocol, Protocol::Upnp);
+    assert!(
+        renewed.details.lease_deadline.is_none(),
+        "the renewal fell back to a permanent zero lease: {:?}",
+        renewed.details.lease_deadline
+    );
     keeper.stop().await;
     let actions = upnp.actions();
     assert_eq!(actions.first().map(String::as_str), Some("AddPortMapping"));
-    assert_eq!(
-        actions.last().map(String::as_str),
-        Some("DeletePortMapping")
+    assert!(
+        actions.contains(&"DeletePortMapping".to_owned()),
+        "the permanent mapping is deleted on stop: {actions:?}"
     );
-    let adds = actions.iter().filter(|a| *a == "AddPortMapping").count();
-    assert!(adds >= 2, "mapped and renewed: {actions:?}");
-    assert_eq!(upnp.searches(), 1, "a renewal does not search again");
+    assert!(
+        actions.iter().filter(|a| *a == "AddPortMapping").count() >= 3,
+        "initial grant, refused renewal and zero-lease fallback: {actions:?}"
+    );
+    let adds = upnp.posts();
+    assert!(
+        adds.iter().any(|post| {
+            post.action.ends_with("#AddPortMapping")
+                && post.body.contains("<NewLeaseDuration>0</NewLeaseDuration>")
+        }),
+        "the permanent fallback re-Added with a zero lease: {adds:?}"
+    );
+    assert_eq!(upnp.gets(), gets_at_map, "a renewal does not search again");
+    assert_eq!(
+        super::search_invocations(upnp.ssdp),
+        searches_at_map,
+        "the keeper starts no fresh SSDP search after the discovery, retries included"
+    );
 }
 
 #[tokio::test]
