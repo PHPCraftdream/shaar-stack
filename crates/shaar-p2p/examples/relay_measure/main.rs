@@ -306,7 +306,11 @@ async fn measure_dns(
         return Err(StageFail::Dns(WireFail::Overflow));
     }
     budget.charge_recv(length)?;
-    Ok(wire::parse_a_response(&buffer[..length], id, APPROVED_NAME)?)
+    Ok(wire::parse_a_response(
+        &buffer[..length],
+        id,
+        APPROVED_NAME,
+    )?)
 }
 
 /// Strict, public-visibility validation of the admitted answer: only the
@@ -560,8 +564,7 @@ async fn close_runner(
         Err(_) => {
             runner.abort();
             let joined =
-                tokio::time::timeout(budget.remaining().min(ABORT_JOIN_WINDOW), &mut *runner)
-                    .await;
+                tokio::time::timeout(budget.remaining().min(ABORT_JOIN_WINDOW), &mut *runner).await;
             // Whatever the observed state of the aborted task, the outcome is
             // a forced close: destruction was not the carrier's clean stop.
             let _ = joined;
