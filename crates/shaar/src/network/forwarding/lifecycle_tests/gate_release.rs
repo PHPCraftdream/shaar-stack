@@ -471,10 +471,15 @@ async fn the_seventeenth_open_waits_for_a_worker_slot_then_admits_with_exact_ech
             let mut echo = [0u8; 13];
             recv17.read_exact(&mut echo).await.unwrap();
             assert_eq!(echo, PAYLOAD, "exact echo back to the client");
-            // Release everything, then stop exactly once.
+            // Release everything and let every handler return before the client drops its
+            // streams: a handler whose select sees the reset first would fail on its read.
             release_handle.add_permits(32);
+            while running_observer.load(Ordering::SeqCst) != 0 {
+                tokio::task::yield_now().await;
+            }
             drop(sixteen);
             wait_total(&budget, &key, 0).await;
+            // Stop exactly once.
             stop.send(()).unwrap();
         };
         let (report, ()) = tokio::join!(

@@ -1,9 +1,12 @@
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::{
     error::Error,
     fmt,
     future::Future,
     io,
     net::SocketAddr,
+    num::NonZeroU64,
     pin::Pin,
     sync::Arc,
     sync::atomic::{AtomicBool, Ordering},
@@ -19,7 +22,7 @@ use tokio::{
 use super::{STREAM_LIMIT, Session};
 use crate::{
     identity::PeerKey,
-    network::admission::budget::{Budget, BudgetError, ChargeGuard},
+    network::admission::budget::{Admission, Budget, BudgetError, ChargeGuard},
     path::PathKind,
 };
 
@@ -208,6 +211,26 @@ pub(crate) struct StreamGate {
     budget: Budget,
     key: [u8; 32],
     slots: Arc<Semaphore>,
+    slow: Option<SlowPolicy>,
+    /// Test-only shared slow-admission counter: incremented once per successful admission
+    /// that is classified slow. Cloned gates share the same counter.
+    #[cfg(test)]
+    slow_admissions: Arc<AtomicUsize>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SlowPolicy {
+    soft_threshold: u32,
+    bytes_per_second: NonZeroU64,
+}
+
+impl SlowPolicy {
+    fn new(soft_threshold: u32, bytes_per_second: NonZeroU64) -> Self {
+        Self {
+            soft_threshold,
+            bytes_per_second,
+        }
+    }
 }
 
 impl StreamGate {
@@ -218,14 +241,62 @@ impl StreamGate {
             budget,
             key: *key.as_bytes(),
             slots: Arc::new(Semaphore::new(usize::from(STREAM_LIMIT))),
+            slow: None,
+            #[cfg(test)]
+            slow_admissions: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// Configures the soft threshold and aggregate byte rate; None preserves existing behavior.
+    /// Kept for tests until wiring leaves C/D consume it.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn with_slow_policy(
+        mut self,
+        soft_threshold: u32,
+        bytes_per_second: NonZeroU64,
+    ) -> Self {
+        self.slow = Some(SlowPolicy::new(soft_threshold, bytes_per_second));
+        self
+    }
+
+    /// Test-only count of successful admissions classified slow; shared by cloned gates.
+    #[cfg(test)]
+    pub(crate) fn slow_admissions(&self) -> usize {
+        self.slow_admissions.load(Ordering::Relaxed)
     }
 
     /// Charges one stream against the Server key's account. Every
     /// `BudgetError` (including `NotActive` and `NotRegistered`) is a refusal,
     /// never an admission.
-    fn charge(&self) -> Result<ChargeGuard, BudgetError> {
-        self.budget.try_charge(self.key)
+    fn charge(&self) -> Result<(ChargeGuard, Admission), BudgetError> {
+        self.budget.try_charge_counted(self.key)
+    }
+
+    /// Classifies an admission as slow exactly from the returned admission:
+    /// live charges before this one at or above the soft threshold bounded by
+    /// the hard quota. For an uncapped total the quota is the effective
+    /// uncapped limit, so the threshold alone decides.
+    fn slow_of(&self, policy: &SlowPolicy, admission: &Admission) -> Option<pump::Limiter> {
+        let soft = policy.soft_threshold.min(admission.quota);
+        if admission.before >= soft {
+            Some(pump::Limiter::new(policy.bytes_per_second))
+        } else {
+            None
+        }
+    }
+
+    /// The limiter of an admitted stream, or `None` when it runs at full rate. Tests also
+    /// count every admission classified slow.
+    fn limiter_for(&self, admission: &Admission) -> Option<pump::Limiter> {
+        let limiter = self
+            .slow
+            .as_ref()
+            .and_then(|policy| self.slow_of(policy, admission));
+        #[cfg(test)]
+        if limiter.is_some() {
+            self.slow_admissions.fetch_add(1, Ordering::Relaxed);
+        }
+        limiter
     }
 }
 
@@ -256,8 +327,11 @@ async fn admit_to_service(
         }
     };
     match gate.charge() {
-        Ok(charge) => {
+        Ok((charge, admission)) => {
             stream.service_charge = Some(charge);
+            // The class derives exactly from the admission read inside the successful
+            // charge's critical section; the limiter is built after the lock is released.
+            stream.limiter = gate.limiter_for(&admission);
             Ok(permit)
         }
         Err(_) => {
