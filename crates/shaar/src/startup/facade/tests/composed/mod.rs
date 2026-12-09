@@ -122,7 +122,9 @@ async fn exchange(client: &RunningClient, request: &[u8]) -> Vec<u8> {
 // Seed discipline: every byte here is globally unique across the whole unit
 // test binary (process-wide Ygg key claims are excluded by seed). Unique
 // cohorts in this file: 0xF8/0xFB-0xFE, 0x9A-0x9E, 0xEE, 0xEF, 0xF0, 0xB7, 0xB8,
-// 0xB9-0xBB, (weighted.rs, child-process budget case) 0x61-0x65.
+// 0xB9-0xBB, (weighted.rs, child-process budget case) 0x2C, 0x2E, 0x3A — its
+// Server key files are freshly generated, so only clients and transit take
+// seeds.
 const COMPOSED_SERVER_A: u8 = 0xF8;
 const COMPOSED_CLIENT_A: u8 = 0xFB;
 const COMPOSED_SERVER_B: u8 = 0xFC;

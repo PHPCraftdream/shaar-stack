@@ -14,6 +14,7 @@ pub(crate) mod resources;
 mod role;
 pub(crate) mod ygg_start;
 
+pub use facade::{BudgetError, ServerBudget};
 pub use preflight::MAX_STARTUP_APP_PEERS;
 #[cfg(test)]
 pub(crate) use preflight::{preflight_client, preflight_server};
@@ -23,7 +24,6 @@ pub(crate) use resources::SharedResourcesStart;
 pub(crate) use resources::YggPhase;
 pub(crate) use role::OpenReply;
 pub use role::{ClientRole, RoleOptions, ServerRole, StreamHandler};
-pub use facade::ServerBudget;
 #[cfg(test)]
 pub(crate) use ygg_start::{RetainedYggStart, SameIdentityYgg, start_ygg_same_identity};
 
@@ -51,6 +51,14 @@ use crate::startup::facade::{SdkError, attach_config_budget};
 ///
 /// Returns the opaque budget registration for the role; it is `None` when
 /// the Server is uncapped. Pass it to [`ServerRole::with_stream_budget`].
+///
+/// [`ServerRole::new`] attaches through the same helper on its own; callers
+/// that construct the role directly must therefore NOT attach first (the
+/// registration would conflict). Callers that attach before building a role
+/// (the SDK facade builder) pass the result into the crate-private
+/// `new_with_attached_budget`, so the identity registers exactly once; a
+/// caller that serves without a role (the composed CLI's direct path) uses
+/// this hook alone.
 pub fn attach_server_budget(
     config: &ServerConfig,
     identity: &Identity,
@@ -111,6 +119,11 @@ pub enum StartupError {
     /// resolve within the deadline and no numeric entry is configured. Names the
     /// field only; host names and resolver text are withheld.
     BootstrapUnresolved,
+    /// The configuration's program budget fields could not be attached:
+    /// a typed [`BudgetError`] (the `program_threads` refusal, a
+    /// `program_streams` conflict, a registration or activation failure).
+    /// Carries the redacted budget error only.
+    Budget(BudgetError),
 }
 
 impl fmt::Display for StartupError {
@@ -143,6 +156,7 @@ impl fmt::Display for StartupError {
                 f,
                 "no bootstrap host of `network.mainline.bootstrap` could be resolved"
             ),
+            Self::Budget(error) => write!(f, "program budget: {error}"),
         }
     }
 }

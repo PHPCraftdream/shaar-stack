@@ -9,8 +9,8 @@ use serde::Deserialize;
 use super::error::{ConfigError, ValidationKind};
 use super::network::NetworkSettings;
 use super::raw::{
-    Fallback, PublishAddress, RawInteger, classify_integer_text, merge, parse_count,
-    parse_fallback, parse_publish_address, parse_socket_addr, require_loopback,
+    Fallback, PublishAddress, RawInteger, classify_integer_string, classify_integer_text, merge,
+    parse_count, parse_fallback, parse_publish_address, parse_socket_addr, require_loopback,
     require_nonempty_path,
 };
 
@@ -112,13 +112,19 @@ enum ScanField {
 /// fields before regular deserialization results are used.
 ///
 /// `RawInteger`'s deserialization conservatively rejects every string,
-/// but `ktav` funnels unquoted integer tokens overflowing `u64` into
-/// `visit_str` together with quoted strings, so deserialization alone
-/// cannot distinguish the two. The scanner walks the public
-/// `ktav::thin` event stream, which emits `ParseEvent::Integer` for
-/// unquoted integer tokens at any magnitude, and classifies only the
-/// three top-level fields; everything else is walked without retaining
-/// or formatting any text.
+/// and the pinned ktav routes typed integer visitors only for values
+/// within `i64`, so deserialization alone cannot classify larger
+/// unquoted integer tokens. The scanner walks the public `ktav::thin`
+/// event stream, which emits `ParseEvent::Integer` for unquoted integer
+/// tokens at any magnitude and `ParseEvent::Str` for both quoted text
+/// and bare decimal tokens beyond `i64` — the text-only event cannot
+/// distinguish those two spellings. Integer tokens classify through
+/// [`classify_integer_text`]; string events classify through
+/// [`classify_integer_string`], whose heuristic accepts that a forced
+/// string spelling a huge or negative number reports `OutOfRange`
+/// rather than `InvalidInteger`. Only the three top-level fields are
+/// classified; everything else is walked without retaining or
+/// formatting any text.
 fn scan_raw_integers(text: &str) -> Result<RawIntegerScan, ConfigError> {
     use ktav::thin::{ParseEvent, parse_events};
 
@@ -149,10 +155,21 @@ fn scan_raw_integers(text: &str) -> Result<RawIntegerScan, ConfigError> {
                 }
             }
         }
-        ParseEvent::Float(_) | ParseEvent::Str(_) | ParseEvent::Bool(_) | ParseEvent::Null => {
+        ParseEvent::Float(_) | ParseEvent::Bool(_) | ParseEvent::Null => {
             if depth == 1 {
                 if let Some(field) = pending.take() {
                     assign(&mut scan, field, RawInteger::InvalidInteger);
+                }
+            }
+        }
+        ParseEvent::Str(text) => {
+            if depth == 1 {
+                if let Some(field) = pending.take() {
+                    // `Str` covers quoted text, `::`-forced strings, and
+                    // bare decimal tokens beyond `i64`; the heuristic
+                    // classifier separates provably out-of-range numeric
+                    // magnitudes from wrong shapes without retaining text.
+                    assign(&mut scan, field, classify_integer_string(text));
                 }
             }
         }

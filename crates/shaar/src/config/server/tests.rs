@@ -49,8 +49,7 @@ fn encrypted_needs_its_key_file_and_names_the_field_when_it_is_missing() {
 #[test]
 fn a_key_file_without_encrypted_publication_is_not_applicable() {
     for mode in ["", "publish_address: off\n", "publish_address: plain\n"] {
-        let error =
-            parse(&format!("{mode}address_key_file:: /keys/address.key\n")).unwrap_err();
+        let error = parse(&format!("{mode}address_key_file:: /keys/address.key\n")).unwrap_err();
         assert!(
             matches!(
                 error,
@@ -116,10 +115,14 @@ fn zero_negative_and_overflow_are_out_of_range() {
         ("weight: 0\n", "weight"),
         ("program_streams: -2\n", "program_streams"),
         ("program_threads: 4294967296\n", "program_threads"),
-        // Within `u64` so ktav routes it to the typed `visit_u64`;
-        // integer text beyond `u64` reaches `visit_str` and is a
-        // wrong shape, not out of range.
+        // Above `u32::MAX` but within `i64`, so the pinned ktav routes
+        // it to the typed `visit_i64`.
         ("weight: 5000000000\n", "weight"),
+        // `i64::MAX + 1` bare: the pinned ktav reports the token as a
+        // text-only event, and the pre-scan classifies its numeric
+        // magnitude as out of range either way; it never reaches a typed
+        // visitor.
+        ("weight: 9223372036854775808\n", "weight"),
     ] {
         let error = parse(extra).unwrap_err();
         assert!(
@@ -199,13 +202,34 @@ fn a_present_null_and_a_float_are_invalid_integers_not_missing() {
 }
 
 #[test]
-fn quoted_numeric_strings_are_invalid_but_huge_unquoted_integers_are_out_of_range() {
+fn quoted_and_in_range_forced_strings_are_invalid_but_huge_integers_are_out_of_range() {
     // Quoted text is a wrong shape even when it looks like a number.
     assert!(matches!(
         parse("weight: \"7\"\n").unwrap_err(),
         ConfigError::Validation {
             field: "weight",
             kind: ValidationKind::InvalidInteger
+        }
+    ));
+    // A `::`-forced string value with ordinary numeric text is a wrong
+    // shape: the heuristic never accepts an in-range number from a
+    // string spelling.
+    assert!(matches!(
+        parse("weight:: 7\n").unwrap_err(),
+        ConfigError::Validation {
+            field: "weight",
+            kind: ValidationKind::InvalidInteger
+        }
+    ));
+    // A forced string spelling a huge integer literal is NOT valid: the
+    // specified heuristic cannot distinguish this from a bare decimal
+    // beyond `i64` (ktav's text-only event shows the same text for both
+    // spellings), so the accepted policy reports it as out of range.
+    assert!(matches!(
+        parse("weight:: 9223372036854775808\n").unwrap_err(),
+        ConfigError::Validation {
+            field: "weight",
+            kind: ValidationKind::OutOfRange
         }
     ));
     // An unquoted integer token far beyond `u64` (10^30) is a real

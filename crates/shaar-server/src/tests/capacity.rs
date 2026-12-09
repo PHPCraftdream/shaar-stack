@@ -1,14 +1,15 @@
 use std::{
     collections::VecDeque,
     future::Future,
+    net::SocketAddr,
     panic::AssertUnwindSafe,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
     task::Poll,
-    net::SocketAddr,
     time::Duration,
+    time::Instant,
 };
 
 use shaar::{
@@ -18,6 +19,7 @@ use shaar::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
+    sync::mpsc,
     sync::oneshot,
     task::JoinSet,
     time::timeout,
@@ -242,10 +244,16 @@ const QUOTA_ENV: &str = "SHAAR_CAPACITY_FILE_QUOTA_CHILD";
 /// A legacy (no network object) ktav configuration through the same parser a
 /// file takes: the dynamically bound loopback target (a listener holds it,
 /// and every connection the loop dials, so served streams stay charged), a
-/// port-zero bind, and the file budget fields under test.
-fn quota_config(weight: u32, target: SocketAddr) -> shaar::config::ServerConfig {
+/// port-zero bind, and the file budget fields under test. The program
+/// `total` and the server's `weight` are separate parameters so the
+/// conflicting-total case can keep the joining server's weight unchanged.
+fn quota_config(
+    total: std::num::NonZeroU32,
+    weight: u32,
+    target: SocketAddr,
+) -> shaar::config::ServerConfig {
     let text = format!(
-        "target: {target}\nbind: 127.0.0.1:0\nprogram_streams: 8\nweight: {weight}\n"
+        "target: {target}\nbind: 127.0.0.1:0\nprogram_streams: {total}\nweight: {weight}\n"
     );
     shaar::config::ServerConfig::from_text(&text, &shaar::config::ServerOverrides::default())
         .expect("a valid legacy server configuration")
@@ -264,14 +272,18 @@ fn file_config_two_servers_share_a_weighted_quota_direct_shape() {
         .output()
         .expect("spawn the child test process");
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let summary = stdout.lines().find(|l| l.contains(" passed;") && l.contains(" failed;"));
+    let summary = stdout
+        .lines()
+        .find(|l| l.contains(" passed;") && l.contains(" failed;"));
     assert!(
         output.status.success()
             && summary.is_some_and(|l| {
-                l.trim_start().starts_with("test result: ok. 1 passed; 0 failed;")
+                l.trim_start()
+                    .starts_with("test result: ok. 1 passed; 0 failed;")
             }),
         "child {QUOTA_CHILD} did not pass exactly once (status={}): stdout={stdout}; stderr={}",
-        output.status, String::from_utf8_lossy(&output.stderr)
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
     );
 }
 
@@ -298,6 +310,9 @@ async fn file_config_quota_direct_shape_child() {
     assert_ne!(target_address.port(), 0, "target port is nonzero");
     let held_target: std::sync::Arc<std::sync::Mutex<Vec<TcpStream>>> = Default::default();
     let (target_stop_tx, target_stop_rx) = oneshot::channel::<()>();
+    // Requests to close exactly one held target socket, each acknowledged
+    // after the socket is dropped so the release oracle can order itself.
+    let (target_close_tx, mut target_close_rx) = mpsc::channel::<oneshot::Sender<()>>(8);
     let mut target_stop = Box::pin(async move {
         let _ = target_stop_rx.await;
     });
@@ -313,6 +328,16 @@ async fn file_config_quota_direct_shape_child() {
                             .expect("target hold lock")
                             .push(socket);
                     }
+                    close_one = target_close_rx.recv() => {
+                        let Some(ack) = close_one else { break };
+                        // Dropping the socket ends that pump; the matching
+                        // forward worker (and its budget charge) completes.
+                        let _ = held_target
+                            .lock()
+                            .expect("target hold lock")
+                            .pop();
+                        let _ = ack.send(());
+                    }
                     result = &mut target_stop => {
                         let _ = result;
                         break;
@@ -324,16 +349,21 @@ async fn file_config_quota_direct_shape_child() {
 
     let identity_a = Identity::from_seed([QUOTA_SERVER_A; 32]);
     let identity_b = Identity::from_seed([QUOTA_SERVER_B; 32]);
-    let config_a = quota_config(3, target_address);
-    let config_b = quota_config(1, target_address);
+    let config_a = quota_config(std::num::NonZeroU32::new(8).unwrap(), 3, target_address);
+    let config_b = quota_config(std::num::NonZeroU32::new(8).unwrap(), 1, target_address);
 
     // The first file attachment installs the eight-stream program total.
     let budget_a = attach_server_budget(&config_a, &identity_a)
         .expect("A attaches")
         .expect("A is capped by the file total");
-    // Any other total is now refused: the file installed exactly eight.
-    let conflict = attach_server_budget(&quota_config(7, target_address), &identity_b)
-        .expect_err("a conflicting program_streams is refused");
+    // Any other total is now refused: the file installed exactly eight. The
+    // refusal keeps the joining server's weight identical to B's, so it is
+    // the program *total* (seven vs eight) that conflicts, never a weight.
+    let conflict = attach_server_budget(
+        &quota_config(std::num::NonZeroU32::new(7).unwrap(), 1, target_address),
+        &identity_b,
+    )
+    .expect_err("a conflicting program_streams is refused");
     assert!(matches!(
         conflict,
         SdkError::Budget(BudgetError::ConflictingProgramStreams)
@@ -348,7 +378,7 @@ async fn file_config_quota_direct_shape_child() {
         &identity_a,
         config_a.bind(),
         Allowlist::new(&[client_key_a]).unwrap(),
-        Limits::new(MAX_SESSIONS).unwrap(),
+        Limits::new(super::super::MAX_SESSIONS).unwrap(),
     )
     .await
     .expect("A endpoint binds");
@@ -356,7 +386,7 @@ async fn file_config_quota_direct_shape_child() {
         &identity_b,
         config_b.bind(),
         Allowlist::new(&[client_key_b]).unwrap(),
-        Limits::new(MAX_SESSIONS).unwrap(),
+        Limits::new(super::super::MAX_SESSIONS).unwrap(),
     )
     .await
     .expect("B endpoint binds");
@@ -380,8 +410,8 @@ async fn file_config_quota_direct_shape_child() {
         config_a.target(),
         &mut shutdown_a,
         super::super::GateLoopOptions {
-            session_limit: MAX_SESSIONS,
-            serving_budget: budget_a,
+            session_limit: super::super::MAX_SESSIONS,
+            serving_budget: Some(budget_a),
             program: "shaar-server",
         },
         &mut sessions_a,
@@ -392,8 +422,8 @@ async fn file_config_quota_direct_shape_child() {
         config_b.target(),
         &mut shutdown_b,
         super::super::GateLoopOptions {
-            session_limit: MAX_SESSIONS,
-            serving_budget: budget_b,
+            session_limit: super::super::MAX_SESSIONS,
+            serving_budget: Some(budget_b),
             program: "shaar-server",
         },
         &mut sessions_b,
@@ -401,24 +431,30 @@ async fn file_config_quota_direct_shape_child() {
     );
 
     let scenario = async {
-        let client_a =
-            Client::builder(Identity::from_seed([QUOTA_CLIENT_A; 32]), PeerKey::of(&identity_a))
-            .server_address(address_a)
-            .build()
-            .expect("A client builds")
-            .start()
-            .await
-            .expect("A client starts");
-        let client_b =
-            Client::builder(Identity::from_seed([QUOTA_CLIENT_B; 32]), PeerKey::of(&identity_b))
-            .server_address(address_b)
-            .build()
-            .expect("B client builds")
-            .start()
-            .await
-            .expect("B client starts");
+        let client_a = Client::builder(
+            Identity::from_seed([QUOTA_CLIENT_A; 32]),
+            PeerKey::of(&identity_a),
+        )
+        .server_address(address_a)
+        .build()
+        .expect("A client builds")
+        .start()
+        .await
+        .expect("A client starts");
+        let client_b = Client::builder(
+            Identity::from_seed([QUOTA_CLIENT_B; 32]),
+            PeerKey::of(&identity_b),
+        )
+        .server_address(address_b)
+        .build()
+        .expect("B client builds")
+        .start()
+        .await
+        .expect("B client starts");
 
         // A holds its whole weighted share of six; the seventh is refused.
+        // (After the release oracle below, A is topped back up to six held
+        // streams before B takes any, so this remains a strict 6:2 proof.)
         let mut held_a = Vec::new();
         for _ in 0..6 {
             let stream = timeout(Duration::from_secs(20), client_a.connect_with_path())
@@ -431,8 +467,52 @@ async fn file_config_quota_direct_shape_child() {
             timeout(Duration::from_secs(20), client_a.connect_with_path())
                 .await
                 .expect("A seventh open resolves"),
-            Err(SdkError::Forward(shaar::network::ForwardError::LimitReached))
+            Err(SdkError::Forward(
+                shaar::network::ForwardError::LimitReached
+            ))
         ));
+
+        // Release oracle: end ONE held A stream (client side shutdown, then
+        // close its target-side socket so the forward pump surely ends) and
+        // prove a replacement A stream is admitted while the program total
+        // still has room — B holds nothing yet, so the following 6:2 share
+        // proof keeps its exact arithmetic (A again holds 6, B then 2).
+        {
+            let mut released = held_a.pop().expect("a held A stream to release");
+            let _ = released.stream_mut().shutdown().await;
+            drop(released);
+            let (ack_tx, ack_rx) = oneshot::channel::<()>();
+            timeout(Duration::from_secs(10), target_close_tx.send(ack_tx))
+                .await
+                .expect("target closer accepts a close request")
+                .expect("target closer channel open");
+            timeout(Duration::from_secs(10), ack_rx)
+                .await
+                .expect("target close resolves")
+                .expect("target close acknowledged");
+            // Every attempt below resolves to a typed outcome: an admitted
+            // stream ends the loop; an exact `LimitReached` means the charge
+            // had not finished dropping yet and we retry. Timeouts fail the
+            // test; they never pass it.
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                match timeout(Duration::from_secs(5), client_a.connect_with_path()).await {
+                    Err(_) => panic!("replacement A open did not resolve"),
+                    Ok(Ok(stream)) => {
+                        held_a.push(stream);
+                        break;
+                    }
+                    Ok(Err(SdkError::Forward(shaar::network::ForwardError::LimitReached))) => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "released A charge was never refilled"
+                        );
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    Ok(Err(other)) => panic!("unexpected replacement A error: {other:?}"),
+                }
+            }
+        }
         // B still has capacity: it takes its whole weighted share of two.
         let mut held_b = Vec::new();
         for _ in 0..2 {
@@ -447,7 +527,9 @@ async fn file_config_quota_direct_shape_child() {
             timeout(Duration::from_secs(20), client_b.connect_with_path())
                 .await
                 .expect("B third open resolves"),
-            Err(SdkError::Forward(shaar::network::ForwardError::LimitReached))
+            Err(SdkError::Forward(
+                shaar::network::ForwardError::LimitReached
+            ))
         ));
 
         // Proper cleanup in the success path: end every held stream (which
@@ -473,14 +555,11 @@ async fn file_config_quota_direct_shape_child() {
     };
 
     tokio::pin!(scenario);
-    timeout(
-        Duration::from_secs(120),
-        async {
-            let (result_a, result_b, ()) = tokio::join!(loop_a, loop_b, &mut scenario);
-            result_a.expect("A loop serves");
-            result_b.expect("B loop serves");
-        },
-    )
+    timeout(Duration::from_secs(120), async {
+        let (result_a, result_b, ()) = tokio::join!(loop_a, loop_b, &mut scenario);
+        result_a.expect("A loop serves");
+        result_b.expect("B loop serves");
+    })
     .await
     .expect("the weighted file-config quota scenario completes");
     // The gated loop is not cancel-safe: abort and join the retained session

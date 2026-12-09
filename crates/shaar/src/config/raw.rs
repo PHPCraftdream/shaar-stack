@@ -13,8 +13,8 @@
 use std::fmt;
 use std::num::NonZeroU32;
 
-use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
+use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
 use super::error::{ConfigError, ValidationKind};
 
@@ -165,13 +165,12 @@ pub(crate) fn merge<T: Clone>(file: Option<T>, over: Option<T>) -> Option<T> {
 /// integer in `1..=u32::MAX`, a marker for anything that is not an
 /// integer scalar (wrong shape, boolean, or nonnumeric text), or a
 /// marker for an integer outside the permitted positive range (zero,
-/// negative, or above `u32::MAX`). Integer *text* beyond `u64` reaches
-/// the string visitor together with quoted strings and is conservatively
-/// classified as a wrong shape by deserialization alone; [`RawInteger`]
-/// therefore never keeps the original text. Public config parsing
-/// re-derives the top-level classification from `ktav::thin` events,
-/// which distinguish integer tokens from quoted strings at any
-/// magnitude (see `server.rs`). Compound values (arrays, maps) are
+/// negative, or above `u32::MAX`). The pinned ktav routes typed integer
+/// visitors only for values within `i64`; larger unquoted integer tokens
+/// are conservatively a wrong shape by deserialization alone and are
+/// re-classified from the `ktav::thin` event pre-scan instead, which
+/// distinguishes integer tokens from quoted strings at any magnitude
+/// (see `server.rs`). Compound values (arrays, maps) are
 /// consumed element by element during deserialization and their
 /// contents are dropped, so rejected input can never surface through
 /// `Display`, `Debug`, or error messages.
@@ -183,12 +182,13 @@ pub(crate) enum RawInteger {
     /// A recognized integer in `1..=u32::MAX`.
     Valid(u32),
     /// Present but not an integer scalar (wrong shape, boolean, null,
-    /// quoted text, or integer text overflowing `u64`); no input text is
-    /// retained.
+    /// quoted text, or in-range numeric text); no input text is retained.
     InvalidInteger,
     /// A typed integer outside `1..=u32::MAX` (zero, negative, or above
-    /// the range). Typed visitors and unquoted integer tokens from the
-    /// `ktav::thin` pre-scan can both reach this classification.
+    /// the range), or numeric text whose magnitude provably escapes the
+    /// positive `u32` range (negative or above `u32::MAX`). Typed
+    /// visitors, unquoted integer tokens, and numeric string text from
+    /// the `ktav::thin` pre-scan can all reach this classification.
     OutOfRange,
 }
 
@@ -222,6 +222,41 @@ pub(crate) fn classify_integer_text(text: &str) -> RawInteger {
     }
 }
 
+/// Classify a string value's text for the top-level integer fields.
+///
+/// `ktav::thin`'s text-only `ParseEvent::Str` cannot distinguish a
+/// quoted or `::`-forced string from a bare decimal token beyond
+/// `i64`, so exact shape reporting is unavailable; this heuristic is
+/// the accepted policy. ASCII decimal digits with at most one leading
+/// `-` are treated as numeric: any negative value or a magnitude above
+/// `u32::MAX` is out of range, while in-range numeric text stays a
+/// wrong shape (`InvalidInteger`). Anything else is not numeric text
+/// and is `InvalidInteger`. Strings longer than ten digits are out of
+/// range without parsing or allocation; no input text is retained.
+pub(crate) fn classify_integer_string(text: &str) -> RawInteger {
+    let digits = match text.strip_prefix('-') {
+        Some(rest) => {
+            // A negative value can never be a valid magnitude.
+            if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+                return RawInteger::InvalidInteger;
+            }
+            return RawInteger::OutOfRange;
+        }
+        None => text,
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return RawInteger::InvalidInteger;
+    }
+    // Above `u32::MAX` (any more than ten digits, or ten digits beyond
+    // the bound) cannot be valid; shorter in-range numeric text stays a
+    // wrong shape because the string spelling is not an integer scalar.
+    if digits.len() > 10 || (digits.len() == 10 && digits > "4294967295") {
+        RawInteger::OutOfRange
+    } else {
+        RawInteger::InvalidInteger
+    }
+}
+
 /// Classify an exact integer value against the positive `u32` range.
 fn classify_integer(value: i128) -> RawInteger {
     if value > 0 && value <= i128::from(u32::MAX) {
@@ -248,8 +283,8 @@ impl<'de> Deserialize<'de> for RawInteger {
             {
                 // Deserialization alone conservatively rejects every
                 // string as a wrong shape: `visit_str` cannot tell a
-                // quoted value from an integer token overflowing `u64`,
-                // so no text is parsed here. The public config path
+                // quoted value from an integer token beyond the typed
+                // visitors, so no text is parsed here. The public config path
                 // re-classifies unquoted integer tokens via the
                 // `ktav::thin` pre-scan before `parse_count`.
                 Ok(RawInteger::InvalidInteger)
@@ -345,17 +380,12 @@ pub(crate) fn parse_count(
 ) -> Result<Option<NonZeroU32>, ConfigError> {
     match raw {
         RawInteger::Missing => Ok(None),
-        RawInteger::Valid(value) => {
-            Ok(Some(NonZeroU32::new(value).expect("Valid is nonzero")))
-        }
+        RawInteger::Valid(value) => Ok(Some(NonZeroU32::new(value).expect("Valid is nonzero"))),
         RawInteger::InvalidInteger => Err(ConfigError::validation(
             field,
             ValidationKind::InvalidInteger,
         )),
-        RawInteger::OutOfRange => Err(ConfigError::validation(
-            field,
-            ValidationKind::OutOfRange,
-        )),
+        RawInteger::OutOfRange => Err(ConfigError::validation(field, ValidationKind::OutOfRange)),
     }
 }
 
@@ -385,15 +415,16 @@ mod tests {
     }
 
     #[test]
-    fn in_range_and_u64_bounded_overflow_are_classified_from_the_scalar() {
+    fn in_range_and_i64_bounded_overflow_are_classified_from_the_scalar() {
         assert_eq!(from_ktav_scalar("7"), RawInteger::Valid(7));
         assert_eq!(from_ktav_scalar("0"), RawInteger::OutOfRange);
         assert_eq!(from_ktav_scalar("-2"), RawInteger::OutOfRange);
-        // Above `u32::MAX` but within `u64`: an integer scalar token
-        // that `ktav` delivers through `visit_u64`, not as text.
+        // Above `u32::MAX` but within `i64`: an integer scalar token
+        // that the pinned ktav delivers through the typed `visit_i64`,
+        // never as text.
         assert_eq!(from_ktav_scalar("4294967296"), RawInteger::OutOfRange);
         assert_eq!(
-            from_ktav_scalar("18446744073709551615"),
+            from_ktav_scalar("9223372036854775807"),
             RawInteger::OutOfRange
         );
     }
@@ -420,19 +451,62 @@ mod tests {
     }
 
     #[test]
-    fn integer_text_overflowing_u64_is_a_wrong_shape_not_out_of_range() {
-        // Local ktav 0.8.0 routes integer tokens beyond `u64` into
-        // `visit_str` together with quoted strings; since text parsing is
-        // forbidden, the unavoidable conservative classification is a
-        // wrong shape — never `Valid`, and `OutOfRange` is not claimed
-        // for it either.
+    fn integer_text_beyond_the_typed_visitors_is_classified_by_the_scanner() {
+        // The pinned ktav routes typed integer visitors only for values
+        // within `i64`; larger unquoted tokens are classified from the
+        // `ktav::thin` event pre-scan via `classify_integer_text` or
+        // `classify_integer_string`, so the deserialization path makes
+        // no claim about them here.
         assert_eq!(
-            from_ktav_scalar("18446744073709551616"),
-            RawInteger::InvalidInteger
+            classify_integer_text("18446744073709551616"),
+            RawInteger::OutOfRange
         );
         assert_eq!(
-            from_ktav_scalar("1180591620717411303424"),
+            classify_integer_text("1180591620717411303424"),
+            RawInteger::OutOfRange
+        );
+    }
+
+    #[test]
+    fn string_text_classifies_numeric_magnitudes_by_range_not_shape() {
+        // A bare decimal beyond `i64::MAX` arrives as `ParseEvent::Str`
+        // in the pinned ktav; the heuristic classifies it as a real
+        // integer that is too large.
+        assert_eq!(
+            classify_integer_string("9223372036854775808"),
+            RawInteger::OutOfRange
+        );
+        // Far beyond `u64` too (10^30), and long inputs are rejected
+        // by digit count without parsing or allocation.
+        assert_eq!(
+            classify_integer_string("1000000000000000000000000000000"),
+            RawInteger::OutOfRange
+        );
+        assert_eq!(
+            classify_integer_string(&"9".repeat(40)),
+            RawInteger::OutOfRange
+        );
+        // Above `u32::MAX` but short enough to compare directly.
+        assert_eq!(
+            classify_integer_string("4294967296"),
+            RawInteger::OutOfRange
+        );
+        // Negative numeric text is always out of range, never a magnitude.
+        assert_eq!(classify_integer_string("-2"), RawInteger::OutOfRange);
+        assert_eq!(classify_integer_string("-0"), RawInteger::OutOfRange);
+        // In-range numeric text is still a wrong shape: the string
+        // spelling is not an integer scalar.
+        assert_eq!(classify_integer_string("7"), RawInteger::InvalidInteger);
+        assert_eq!(
+            classify_integer_string("4294967295"),
             RawInteger::InvalidInteger
         );
+        assert_eq!(classify_integer_string("007"), RawInteger::InvalidInteger);
+        // Non-numeric text is a wrong shape as well.
+        assert_eq!(classify_integer_string(""), RawInteger::InvalidInteger);
+        assert_eq!(classify_integer_string("many"), RawInteger::InvalidInteger);
+        assert_eq!(classify_integer_string("7x"), RawInteger::InvalidInteger);
+        assert_eq!(classify_integer_string("+7"), RawInteger::InvalidInteger);
+        assert_eq!(classify_integer_string("7.0"), RawInteger::InvalidInteger);
     }
 }

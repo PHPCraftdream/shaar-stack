@@ -23,11 +23,10 @@ pub(super) use super::server_close::ServerParts;
 use super::server_close::{RELAY_RESERVE_ATTEMPTS, ServerCloseContinuation, reserve_pause};
 use crate::config::ServerConfig;
 use crate::identity::{AddressKey, Identity, PeerKey};
-use crate::network::observe;
-use crate::network::{Allowlist, Limits, NetworkError, SignaledEndpoint};
+use crate::network::{Allowlist, Limits, SignaledEndpoint};
 use crate::path::PathKind;
 use crate::startup::StartupError;
-use crate::startup::facade::ServerBudget;
+use crate::startup::facade::{BudgetError, SdkError, ServerBudget, attach_config_budget};
 use crate::startup::preflight::{preflight_server, resolve::resolve_network};
 use crate::startup::resources::SharedResourcesStart;
 #[cfg(test)]
@@ -35,8 +34,10 @@ use crate::startup::role::{RoleEvent, RoleEventLog, emit};
 use crate::startup::role::{RoleOptions, StreamHandler, server_close};
 
 #[cfg(test)]
-#[path = "server_seams.rs"]
+#[path = "../server_seams.rs"]
 mod test_seams;
+
+mod serve;
 
 /// Retained server phase; owners live in the phase, so cancellation loses nothing.
 enum ServerPhase {
@@ -71,6 +72,18 @@ pub struct ServerRole {
 impl ServerRole {
     /// Validates the options only; no I/O. The allowlist is taken by value
     /// (not `Clone`) and its keys preflight the composed plan.
+    ///
+    /// The configuration's budget fields are honored here: through the same
+    /// crate helper (`attach_config_budget`) that
+    /// [`crate::startup::attach_server_budget`] and the SDK facade use, an
+    /// explicit `program_streams` is reconciled with the installed program
+    /// budget and installed if needed, a configured `program_threads` is
+    /// refused, and the identity is registered under the configured `weight`
+    /// — all before any I/O. Callers that ALREADY attached a budget (the SDK
+    /// facade builder) must use `new_with_attached_budget` instead, so the
+    /// identity is registered exactly once. A caller that only attaches to
+    /// serve outside the role (the composed CLI's direct path) keeps
+    /// [`crate::startup::attach_server_budget`].
     pub fn new(
         config: ServerConfig,
         identity: &Identity,
@@ -79,7 +92,43 @@ impl ServerRole {
         options: RoleOptions,
     ) -> Result<Self, StartupError> {
         options.validate()?;
-        Ok(Self {
+        let budget = attach_budget(&config, identity)?;
+        Ok(Self::composed(
+            config, identity, allowlist, limits, options, budget,
+        ))
+    }
+
+    /// Crate-private variant for callers that already attached the process
+    /// budget through the shared attachment helper (`attach_config_budget`,
+    /// via [`crate::startup::attach_server_budget`] or the SDK facade
+    /// builder): the registration is taken as is, never duplicated. The SDK
+    /// facade passes its builder-created budget here; the composed CLI's
+    /// direct path, which serves without a role, keeps its own
+    /// [`crate::startup::attach_server_budget`] call.
+    pub(crate) fn new_with_attached_budget(
+        config: ServerConfig,
+        identity: &Identity,
+        allowlist: Allowlist,
+        limits: Limits,
+        options: RoleOptions,
+        budget: Option<ServerBudget>,
+    ) -> Result<Self, StartupError> {
+        options.validate()?;
+        Ok(Self::composed(
+            config, identity, allowlist, limits, options, budget,
+        ))
+    }
+
+    /// The single field assembly; every constructor ends here.
+    fn composed(
+        config: ServerConfig,
+        identity: &Identity,
+        allowlist: Allowlist,
+        limits: Limits,
+        options: RoleOptions,
+        budget: Option<ServerBudget>,
+    ) -> Self {
+        Self {
             config,
             identity: identity.clone(),
             allowlist,
@@ -87,11 +136,11 @@ impl ServerRole {
             options,
             handler: None,
             address_key: None,
-            budget: None,
+            budget,
             #[cfg(test)]
             events: None,
             phase: ServerPhase::New,
-        })
+        }
     }
 
     /// Serves admitted streams with `handler` instead of the configured TCP target.
@@ -106,10 +155,16 @@ impl ServerRole {
     /// `budget` is the opaque registration for this Server's identity, as
     /// returned by the facade's attachment path
     /// ([`crate::startup::attach_server_budget`] or the SDK builder); passing
-    /// a registration made for another identity is refused at activation.
-    pub fn with_stream_budget(mut self, budget: ServerBudget) -> Self {
+    /// a registration made for another identity is refused here, before any
+    /// start I/O, with [`BudgetError::IdentityMismatch`]. The check compares
+    /// the registration's stored identity with this role's identity only; no
+    /// key material is exposed.
+    pub fn with_stream_budget(mut self, budget: ServerBudget) -> Result<Self, BudgetError> {
+        if budget.identity_key() != PeerKey::of(&self.identity) {
+            return Err(BudgetError::IdentityMismatch);
+        }
         self.budget = Some(budget);
-        self
+        Ok(self)
     }
 
     /// Installs the facade builder's in-memory address key for encrypted publication.
@@ -388,7 +443,7 @@ impl ServerRole {
             server_close::spawn_responders(parts, &self.identity, &self.allowlist, self.limits);
         }
         let budget = parts.budget.clone();
-        let outcome = drive_loop(
+        let outcome = serve::drive_loop(
             parts,
             self.limits,
             &self.config,
@@ -452,194 +507,28 @@ impl ServerRole {
     }
 }
 
-/// Drives the accept loop until a terminal condition; cached outcome if any.
-async fn drive_loop(
-    parts: &mut ServerParts,
-    limits: Limits,
+/// The shared attachment contract: [`ServerRole::new`] and
+/// [`crate::startup::attach_server_budget`] (and therefore the SDK facade)
+/// all go through the same `attach_config_budget` helper, so the field
+/// reconciliation, the `program_threads` refusal and the identity
+/// registration behave identically on every path. Only budget errors are
+/// possible; they are carried typed inside [`StartupError::Budget`].
+fn attach_budget(
     config: &ServerConfig,
-    handler: Option<&StreamHandler>,
-    budget: Option<&ServerBudget>,
-    shutdown: &mut std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
-) -> Option<StartupError> {
-    if let Some(error) = parts.outcome.clone() {
-        return Some(error);
-    }
-    #[cfg(test)]
-    super::emit_server_admission(parts);
-    loop {
-        // Reap finished sessions without blocking on the accept arms.
-        while let Some(joined) = parts.sessions.try_join_next() {
-            match joined {
-                Ok(outcome) => {
-                    if server_close::reap_session(&outcome) {
-                        parts.outcome = Some(StartupError::Close {
-                            stage: "session-serve",
-                        });
-                    }
-                }
-                Err(_) => {
-                    parts.outcome = Some(StartupError::Close {
-                        stage: "session-serve",
-                    });
-                }
-            }
-        }
-        if parts.outcome.is_some() {
-            break;
-        }
-        // Split borrows: Ygg `accept(&mut self)` requires the exclusive
-        // mutable endpoint, so both the endpoint and the pump are
-        // split-borrowed mutably.
-        let (mut ygg_endpoint, mut pump) = match parts.payload.as_mut() {
-            Some(pair) => (Some(&mut pair.0), Some(&mut pair.1)),
-            None => (None, None),
-        };
-        let mut hits = parts.hits.as_mut();
-        tokio::select! {
-            biased;
-            () = &mut *shutdown => break,
-            // Bounded gate: sessions are reaped before admitting more.
-            result = parts.sessions.join_next(), if parts.sessions.len() >= limits.sessions => {
-                match result {
-                    Some(Ok(outcome)) => {
-                        if server_close::reap_session(&outcome) {
-                            parts.outcome = Some(StartupError::Close { stage: "session-serve" });
-                            break;
-                        }
-                    }
-                    Some(Err(_)) => {
-                        parts.outcome = Some(StartupError::Close { stage: "session-serve" });
-                        break;
-                    }
-                    None => {}
-                }
-            }
-            accepted = parts
-                .endpoint
-                .as_mut()
-                .expect("server holds the native endpoint while live")
-                .accept() => match accepted {
-                Ok(session) => {
-                    observe::emit(observe::server_route(observe::RoutePath::Native));
-                    #[cfg(test)]
-                    if let Some(events) = &parts.events {
-                        events.capture_native(&session);
-                    }
-                    #[cfg(test)]
-                    emit(parts.events.as_ref(), RoleEvent::SessionAdmitted(PathKind::Native));
-                    server_close::spawn_session(
-                        &mut parts.sessions,
-                        PathKind::Native,
-                        session,
-                        config,
-                        &parts.stop.as_ref().expect("server holds the stop watch").1,
-                        handler,
-                        budget.map(ServerBudget::gate),
-                    );
-                }
-                // Endpoint closed: serving cannot continue truthfully.
-                Err(NetworkError::Closed) => {
-                    parts.outcome = Some(StartupError::Close {
-                        stage: "native-accept",
-                    });
-                    break;
-                }
-                Err(NetworkError::AccessDenied) => {
-                    #[cfg(test)]
-                    emit(parts.events.as_ref(), RoleEvent::AdmissionDenied(PathKind::Native));
-                    observe::emit_str("shaar: rejected/failed session");
-                }
-                Err(NetworkError::Capacity) => {
-                    #[cfg(test)]
-                    emit(
-                        parts.events.as_ref(),
-                        RoleEvent::AdmissionCapacity(PathKind::Native),
-                    );
-                    observe::emit_str("shaar: rejected/failed session");
-                }
-                // Single rejected/failed admission attempt; the loop serves on.
-                Err(error) => observe::emit(error.rejected_line()),
-            },
-            accepted = async {
-                ygg_endpoint
-                    .as_mut()
-                    .expect("ygg accept arm is guarded")
-                    .accept()
-                    .await
-            }, if ygg_endpoint.is_some() && !parts.ygg_down => match accepted {
-                Ok(session) => {
-                    observe::emit(observe::server_route(observe::RoutePath::YggStandby));
-                    #[cfg(test)]
-                    emit(parts.events.as_ref(), RoleEvent::SessionAdmitted(PathKind::Yggdrasil));
-                    server_close::spawn_session(
-                        &mut parts.sessions,
-                        PathKind::Yggdrasil,
-                        session,
-                        config,
-                        &parts.stop.as_ref().expect("server holds the stop watch").1,
-                        handler,
-                        budget.map(ServerBudget::gate),
-                    );
-                }
-                Err(NetworkError::Closed) => parts.ygg_down = true,
-                Err(NetworkError::Capacity) => {
-                    #[cfg(test)]
-                    emit(
-                        parts.events.as_ref(),
-                        RoleEvent::AdmissionCapacity(PathKind::Yggdrasil),
-                    );
-                    observe::emit_str("shaar: rejected/failed session");
-                }
-                Err(error) => observe::emit(error.rejected_line()),
-            },
-            // A session that a birthday-trial hit made (leaf BDAY-2c-2): direct, so Native, and
-            // counted by the same session cap as any other.
-            hit = async {
-                hits.as_mut()
-                    .expect("hit arm is guarded")
-                    .recv()
-                    .await
-            }, if hits.is_some() && !parts.hits_down && parts.sessions.len() < limits.sessions => match hit {
-                Some(session) => {
-                    observe::emit(observe::server_route(observe::RoutePath::Native));
-                    #[cfg(test)]
-                    emit(parts.events.as_ref(), RoleEvent::SessionAdmitted(PathKind::Native));
-                    #[cfg(test)]
-                    let spawn = if std::mem::take(&mut parts.force_next_hit_path_loss) {
-                        server_close::spawn_session_forced_path_loss_for_tests
-                    } else {
-                        server_close::spawn_session
-                    };
-                    #[cfg(not(test))]
-                    let spawn = server_close::spawn_session;
-                    spawn(
-                        &mut parts.sessions,
-                        PathKind::Native,
-                        session,
-                        config,
-                        &parts.stop.as_ref().expect("server holds the stop watch").1,
-                        handler,
-                        budget.map(ServerBudget::gate),
-                    );
-                }
-                None => {
-                    #[cfg(test)]
-                    parts.note_hit_receiver_closed_for_tests().await;
-                    parts.hits_down = true;
-                }
-            },
-            driven = async {
-                pump.as_mut()
-                    .expect("pump arm is guarded")
-                    .run()
-                    .await
-            }, if pump.is_some() && !parts.pump_finished => {
-                parts.pump_finished = true;
-                if driven.is_err() {
-                    parts.ygg_down = true;
-                }
-            },
-        }
-    }
-    parts.outcome.clone()
+    identity: &Identity,
+) -> Result<Option<ServerBudget>, StartupError> {
+    attach_config_budget(config, identity).map_err(|error| match error {
+        SdkError::Budget(budget) => StartupError::Budget(budget),
+        // `attach_config_budget` fails only with budget errors.
+        _ => StartupError::Close {
+            stage: "stream-budget",
+        },
+    })
 }
+
+// Named `budget_identity_tests` so the spawned `--ignored --exact` child
+// names in `tests.rs` (`startup::role::server::budget_identity_tests::...`)
+// match the real nested test paths.
+#[cfg(test)]
+#[path = "tests.rs"]
+mod budget_identity_tests;

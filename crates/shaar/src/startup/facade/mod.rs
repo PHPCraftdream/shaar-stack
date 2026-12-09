@@ -26,7 +26,6 @@ mod tests;
 use std::fmt;
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crate::network::{
@@ -79,6 +78,9 @@ pub enum BudgetError {
     ProgramThreadsRefused,
     /// The registry rejected registration or activation.
     Registry,
+    /// The budget registration was made for a different identity than the
+    /// Server it was attached to.
+    IdentityMismatch,
 }
 
 impl fmt::Display for BudgetError {
@@ -100,6 +102,9 @@ impl fmt::Display for BudgetError {
             }
             Self::ProgramThreadsRefused => "program_threads is not enforced in this version",
             Self::Registry => "program budget operation failed",
+            Self::IdentityMismatch => {
+                "the stream budget identity does not match the Server identity"
+            }
         })
     }
 }
@@ -124,27 +129,89 @@ pub struct ProgramBudget {
     total: ProgramTotals,
 }
 
-static PROGRAM_BUDGET: OnceLock<Mutex<Option<ProgramBudget>>> = OnceLock::new();
-/// Set when a Server was built while no budget was installed: a later `install` would not reach it.
-static UNBUDGETED_SERVER: AtomicBool = AtomicBool::new(false);
+/// The singleton state: the installed budget (before it, `None`) and whether a
+/// Server was built while nothing was installed. Both live behind one mutex, so
+/// the installed-read-or-mark of [`ProgramBudget::for_new_server`] and the
+/// install-or-refuse of [`ProgramBudget::install`] cannot interleave.
+struct BudgetState {
+    budget: Option<ProgramBudget>,
+    unbudgeted_server: bool,
+}
 
-impl ProgramBudget {
-    fn installed() -> Option<Self> {
-        PROGRAM_BUDGET.get().and_then(|state| {
-            state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone()
-        })
+impl BudgetState {
+    const UNINSTALLED: Self = Self {
+        budget: None,
+        unbudgeted_server: false,
+    };
+
+    fn lock() -> std::sync::MutexGuard<'static, Self> {
+        PROGRAM_BUDGET
+            .get_or_init(|| Mutex::new(Self::UNINSTALLED))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+static PROGRAM_BUDGET: OnceLock<Mutex<BudgetState>> = OnceLock::new();
+
+/// Test-only seam for deterministic serialization of the singleton critical
+/// sections: runs `f` while the singleton budget mutex is held, so a
+/// concurrent [`ProgramBudget::install`] provably cannot complete until `f`
+/// returns. The test then observes a mark before releasing the lock, pinning
+/// the "mark wins" interleaving that the barrier-based race test cannot. No
+/// global hook state is added: the guard never leaves this module.
+#[cfg(test)]
+pub(crate) mod budget_test_hooks {
+    /// The locked singleton state; only the mark operation is exposed.
+    pub(crate) struct LockedBudgetState {
+        guard: std::sync::MutexGuard<'static, super::BudgetState>,
     }
 
-    /// The installed budget a new Server joins; remembers that a Server was built without one.
-    fn for_new_server() -> Option<Self> {
-        let installed = Self::installed();
-        if installed.is_none() {
-            UNBUDGETED_SERVER.store(true, Ordering::Relaxed);
+    impl LockedBudgetState {
+        /// Reproduces the mark half of [`ProgramBudget::for_new_server`] for a
+        /// Server built while nothing was installed.
+        pub(crate) fn mark_unbudgeted_server(&mut self) {
+            assert!(
+                super::ProgramBudget::for_new_server_locked(&mut self.guard).is_none(),
+                "no budget is installed before the mark"
+            );
         }
-        installed
+    }
+
+    pub(crate) fn lock<R>(f: impl FnOnce(&mut LockedBudgetState) -> R) -> R {
+        let mut guard = super::BudgetState::lock();
+        f(&mut LockedBudgetState { guard })
+    }
+
+    /// `true` exactly when the singleton budget mutex can be locked right
+    /// now: the test's installer thread reports `false` while the main
+    /// thread holds the lock through [`lock`], proving the blockage without
+    /// any timed wait. Poisoning is not occupancy: `BudgetState::lock`
+    /// recovers from poison, so only a live holder reports `false`.
+    pub(crate) fn try_lock_available() -> bool {
+        let probe = super::PROGRAM_BUDGET
+            .get_or_init(|| Mutex::new(super::BudgetState::UNINSTALLED))
+            .try_lock();
+        !matches!(probe, Err(std::sync::TryLockError::WouldBlock))
+    }
+}
+
+impl ProgramBudget {
+    /// The installed budget a new Server joins; under the same lock as
+    /// [`ProgramBudget::install`], remembers that a Server was built without one.
+    fn for_new_server() -> Option<Self> {
+        let mut state = BudgetState::lock();
+        Self::for_new_server_locked(&mut state)
+    }
+
+    /// The critical section of [`ProgramBudget::for_new_server`] on an
+    /// already-held singleton state; the test hook runs this exact code.
+    fn for_new_server_locked(state: &mut BudgetState) -> Option<Self> {
+        if let Some(budget) = state.budget.as_ref() {
+            return Some(budget.clone());
+        }
+        state.unbudgeted_server = true;
+        None
     }
 
     #[cfg(test)]
@@ -160,18 +227,15 @@ impl ProgramBudget {
     /// Installs the budget once; identical totals share the installed budget. Install before
     /// the first Server is built: a Server built earlier is outside the budget, so that fails.
     pub fn install(totals: ProgramTotals) -> Result<Self, BudgetError> {
-        let mut installed = PROGRAM_BUDGET
-            .get_or_init(|| Mutex::new(None))
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(existing) = installed.as_ref() {
+        let mut state = BudgetState::lock();
+        if let Some(existing) = state.budget.as_ref() {
             return if existing.total == totals {
                 Ok(existing.clone())
             } else {
                 Err(BudgetError::ConflictingTotals)
             };
         }
-        if UNBUDGETED_SERVER.load(Ordering::Relaxed) {
+        if state.unbudgeted_server {
             return Err(BudgetError::ServerBuiltBeforeInstall);
         }
         let budget =
@@ -180,7 +244,7 @@ impl ProgramBudget {
             budget,
             total: totals,
         };
-        *installed = Some(handle.clone());
+        *state.budget = Some(handle.clone());
         Ok(handle)
     }
 }
@@ -227,13 +291,21 @@ impl ServerBudget {
         StreamGate::new(self.budget.clone(), &self.key)
     }
 
+    /// The identity this registration was made for; the role compares it
+    /// against its own identity before installing the budget.
+    pub(crate) fn identity_key(&self) -> PeerKey {
+        self.key
+    }
+
     /// Activates the registered identity for serving and returns the opaque
     /// RAII guard holding the activation. Dropping the guard deactivates the
     /// account (giving back its activation refcount), exactly like the
     /// composed role's lifecycle. Activate once for a whole serving
     /// lifetime; per-session serving goes through [`ServerBudget::serve_target`].
     pub fn activate(&self) -> Result<ServerActivation, BudgetError> {
-        self.activate_for_role().map(|activation| ServerActivation { _activation: activation })
+        self.activate_for_role().map(|activation| ServerActivation {
+            _activation: activation,
+        })
     }
 
     /// Role-internal activation returning the raw network guard, so the

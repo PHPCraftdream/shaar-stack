@@ -270,13 +270,11 @@ async fn run_configured(
 ) -> Result<(), String> {
     let allowlist =
         Allowlist::new(&keys).map_err(|_| "allowlist exceeds 256 entries".to_owned())?;
-    // Attach the program budget registration once; both startup shapes below
-    // consume the same opaque registration, so the identity is never
-    // registered twice.
-    let budget = shaar::startup::attach_server_budget(&config, &identity)
-        .map_err(|error| format!("program budget attachment failed: {error}"))?;
     // Composed startup: the shared role layer owns listeners, fallback and
     // relay negotiation; the configured fallback is genuinely honored here.
+    // The role constructor attaches the program budget itself (same shared
+    // helper as `attach_server_budget`), so nothing is attached here — the
+    // identity registers exactly once.
     if config.network().is_some() {
         test_support::check_composed_limit(&keys, shaar::startup::MAX_STARTUP_APP_PEERS)?;
         let fallback = match config.fallback() {
@@ -302,11 +300,9 @@ async fn run_configured(
             shaar::startup::RoleOptions::products(),
         )
         .map_err(|error| format!("composed startup: {error}"))?;
-        // Pass the attached registration once; the role activates the
-        // account at admission and releases it with the joined close.
-        if let Some(budget) = budget {
-            role = role.with_stream_budget(budget);
-        }
+        // The constructor attached the registration above and holds it; the
+        // role activates the account at admission and releases it with the
+        // joined close.
         let mut shutdown = std::pin::pin!(async {
             if let Err(error) = shutdown_signal().await {
                 *slot
@@ -373,6 +369,11 @@ async fn run_configured(
     } else {
         eprintln!("{program}: warning: signal negotiation is unsupported; direct connections only");
     }
+    // Attach the program budget registration once for the direct path; the
+    // composed path attaches through `ServerRole::new` itself, so this runs
+    // on only one of the two startup shapes.
+    let budget = shaar::startup::attach_server_budget(&config, &identity)
+        .map_err(|error| format!("program budget attachment failed: {error}"))?;
     let mut endpoint = Endpoint::bind(
         &identity,
         bind,
@@ -537,7 +538,11 @@ where
         endpoint,
         target,
         shutdown,
-        GateLoopOptions { session_limit, serving_budget: None, program },
+        GateLoopOptions {
+            session_limit,
+            serving_budget: None,
+            program,
+        },
         sessions,
         after_serve,
     )
