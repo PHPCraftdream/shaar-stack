@@ -179,7 +179,7 @@ pub(crate) mod budget_test_hooks {
     }
 
     pub(crate) fn lock<R>(f: impl FnOnce(&mut LockedBudgetState) -> R) -> R {
-        let mut guard = super::BudgetState::lock();
+        let guard = super::BudgetState::lock();
         f(&mut LockedBudgetState { guard })
     }
 
@@ -190,7 +190,7 @@ pub(crate) mod budget_test_hooks {
     /// recovers from poison, so only a live holder reports `false`.
     pub(crate) fn try_lock_available() -> bool {
         let probe = super::PROGRAM_BUDGET
-            .get_or_init(|| Mutex::new(super::BudgetState::UNINSTALLED))
+            .get_or_init(|| super::Mutex::new(super::BudgetState::UNINSTALLED))
             .try_lock();
         !matches!(probe, Err(std::sync::TryLockError::WouldBlock))
     }
@@ -244,7 +244,7 @@ impl ProgramBudget {
             budget,
             total: totals,
         };
-        *state.budget = Some(handle.clone());
+        state.budget = Some(handle.clone());
         Ok(handle)
     }
 }

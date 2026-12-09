@@ -206,7 +206,7 @@ fn interleaved_uncapped_and_streams_child() {
     let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
     let uncapped_barrier = barrier.clone();
     let streams_barrier = barrier.clone();
-    let uncapped = std::thread::scope(|scope| {
+    let outcomes = std::thread::scope(|scope| {
         let uncapped = scope
             .spawn(move || {
                 uncapped_barrier.wait();
@@ -256,7 +256,7 @@ fn interleaved_uncapped_and_streams_child() {
     });
     // Forbidden: the no-streams Server stayed uncapped while the explicit
     // total still installed. Only the two serialized orders are legal.
-    match (uncapped, streams) {
+    match outcomes {
         // The install won the race: the no-streams Server inherited the cap.
         (BuildOutcome::Built(true), BuildOutcome::Built(true)) => {}
         // The mark won the race: the explicit total must refuse to install.
@@ -322,11 +322,14 @@ fn serialized_mark_blocks_install_until_released_child() {
     );
     continue_tx.send(()).expect("command the actual install");
     installer.join().expect("the install thread");
-    assert_eq!(
-        result_rx
-            .recv()
-            .expect("install finished after the guard was released"),
-        Err(BudgetError::ServerBuiltBeforeInstall)
+    assert!(
+        matches!(
+            result_rx
+                .recv()
+                .expect("install finished after the guard was released"),
+            Err(BudgetError::ServerBuiltBeforeInstall)
+        ),
+        "the install is refused once the mark is set"
     );
     // With the mark settled, the real `from_config` path deterministically
     // builds an uncapped Server (seed 0xBD, unique in the test binary) and a

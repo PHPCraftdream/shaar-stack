@@ -58,7 +58,8 @@ fn with_stream_budget_refuses_a_registration_for_another_identity() {
     .expect("role builds");
     let error = role
         .with_stream_budget(registration)
-        .expect_err("mismatched identity is refused");
+        .err()
+        .expect("mismatched identity is refused");
     assert_eq!(error, BudgetError::IdentityMismatch);
 }
 
@@ -148,7 +149,8 @@ fn role_new_attaches_program_streams_child() {
 fn role_new_refuses_program_threads_child() {
     assert_eq!(std::env::var(CHILD_ENV).as_deref(), Ok("threads"));
     let error = new_role(config_with("program_threads: 2\n"), THREADS_IDENTITY)
-        .expect_err("program_threads is refused at construction");
+        .err()
+        .expect("program_threads is refused at construction");
     assert!(
         matches!(
             error,

@@ -24,13 +24,14 @@ use super::server_close::{RELAY_RESERVE_ATTEMPTS, ServerCloseContinuation, reser
 use crate::config::ServerConfig;
 use crate::identity::{AddressKey, Identity, PeerKey};
 use crate::network::{Allowlist, Limits, SignaledEndpoint};
+#[cfg(test)]
 use crate::path::PathKind;
 use crate::startup::StartupError;
 use crate::startup::facade::{BudgetError, SdkError, ServerBudget, attach_config_budget};
 use crate::startup::preflight::{preflight_server, resolve::resolve_network};
 use crate::startup::resources::SharedResourcesStart;
 #[cfg(test)]
-use crate::startup::role::{RoleEvent, RoleEventLog, emit};
+use crate::startup::role::{RoleEvent, RoleEventLog};
 use crate::startup::role::{RoleOptions, StreamHandler, server_close};
 
 #[cfg(test)]
