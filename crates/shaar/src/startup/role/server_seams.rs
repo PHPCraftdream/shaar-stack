@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::identity::PeerKey;
-use crate::network::Session;
+use crate::network::{NetworkError, Session};
 use crate::startup::resources::SharedResources;
 
 #[cfg(test)]
@@ -221,6 +221,39 @@ impl ServerRole {
                 Ok(sender)
             }
             _ => Err(()),
+        }
+    }
+
+    /// Test-only clone of THIS role's native Endpoint admission semaphore —
+    /// the pool the hit handover shares since B1 — for fixtures and oracles.
+    /// `Err(())` outside Live or without the owned endpoint.
+    #[cfg(test)]
+    pub(crate) fn admission_slots_for_tests(
+        &self,
+    ) -> Result<std::sync::Arc<tokio::sync::Semaphore>, ()> {
+        match &self.phase {
+            ServerPhase::Live(parts) => match parts.endpoint.as_ref() {
+                Some(endpoint) => Ok(endpoint.admission_slots()),
+                None => Err(()),
+            },
+            _ => Err(()),
+        }
+    }
+
+    /// Test-only accept over THIS role's owned native Endpoint: borrows the
+    /// `Live` phase's endpoint and awaits its real `accept`, returning the
+    /// endpoint's own `Result<Session, NetworkError>`. This observes the
+    /// production accept arm directly — it never binds a second endpoint over
+    /// the shared admission pool and never closes it. `Err(NetworkError::
+    /// Closed)` outside Live or without the owned endpoint.
+    #[cfg(test)]
+    pub(crate) async fn native_accept_for_tests(&mut self) -> Result<Session, NetworkError> {
+        match &mut self.phase {
+            ServerPhase::Live(parts) => match parts.endpoint.as_mut() {
+                Some(endpoint) => endpoint.accept().await,
+                None => Err(NetworkError::Closed),
+            },
+            _ => Err(NetworkError::Closed),
         }
     }
 

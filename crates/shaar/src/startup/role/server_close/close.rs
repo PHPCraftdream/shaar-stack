@@ -340,6 +340,10 @@ fn spawn_session_inner(
     let handler = handler.cloned();
     let stop_rx = stop_rx.clone();
     sessions.spawn(async move {
+        // The authenticated peer of the hit, bound before the session can drop: every resume of
+        // this socket may only be accepted from the SAME identity (B1), never another allowlisted
+        // one.
+        let expected = session.peer_id().to_iroh();
         let mut resume = session.hit_resume();
         let mut resumes = 0_u8;
         loop {
@@ -384,7 +388,7 @@ fn spawn_session_inner(
             let began = std::time::Instant::now();
             let opened = kept
                 .open_until(
-                    HitDirection::Accept,
+                    HitDirection::AcceptExpected(expected),
                     RESUME_WINDOW,
                     stopped(stop_rx.clone()),
                 )

@@ -26,6 +26,9 @@ pub(crate) enum Direction {
     Dial(PublicKey),
     /// The easy side waits for the handshake of an allowed peer on its spray socket.
     Accept,
+    /// The easy side waits for the handshake of one bound peer: TLS `remote_id` must equal the
+    /// key, even when another allowed key would also pass the allowlist.
+    AcceptExpected(PublicKey),
 }
 
 /// What a role gives the handover once: its identity, whom it lets in, its limits and the
@@ -137,6 +140,11 @@ impl Handover {
                 Direction::Accept => {
                     endpoint.follow_first_source();
                     tokio::time::timeout(window, endpoint.accept()).await
+                }
+                Direction::AcceptExpected(key) => {
+                    endpoint.follow_first_source();
+                    let key = PeerKey::from_iroh(key);
+                    tokio::time::timeout(window, endpoint.accept_expected(key)).await
                 }
             }
             .unwrap_or(Err(NetworkError::Deadline))
@@ -353,7 +361,7 @@ impl HitResume {
 fn direction_word(direction: &Direction) -> &'static str {
     match direction {
         Direction::Dial(_) => "dial",
-        Direction::Accept => "accept",
+        Direction::Accept | Direction::AcceptExpected(_) => "accept",
     }
 }
 

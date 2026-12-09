@@ -3,11 +3,13 @@
 //! the direct-path marker of the session, and the release of the socket. Real iroh endpoints and
 //! real UDP sockets, no model.
 
+use std::future::Future as _;
 use std::net::SocketAddr;
 
 use iroh::endpoint::PathStats;
 use tokio::net::UdpSocket;
 
+use super::handover::{Direction, Handover};
 use super::*;
 
 fn identity(seed: u8) -> Identity {
@@ -326,4 +328,213 @@ async fn a_background_close_lets_go_of_the_socket_before_anything_yields() {
     // new endpoint over it never shares it with this one.
     assert!(!handle.is_attached());
     assert_eq!(Arc::strong_count(&kept), 1);
+}
+
+/// Seeds of the two binding tests only (iroh-only identities, no transport claim): server 0xC4,
+/// allowed peer 0xC5, allowed-but-wrong 0xC6; cancellation server 0xC7, dialer 0xC8.
+fn handover_of(seed: u8, allowed: &[u8], slots: Arc<Semaphore>) -> Handover {
+    let allowed: Vec<_> = allowed.iter().map(|seed| key(*seed).to_iroh()).collect();
+    Handover::new(&identity(seed), &allowed, Limits::new(2).unwrap(), slots)
+}
+
+/// Drives a rejected dial to a terminal outcome: an error, or a dial-side session that is closed
+/// locally after the server returned its terminal refusal.
+async fn rejected_dial(dialed: Result<Session, NetworkError>) {
+    match dialed {
+        Err(_) => {}
+        Ok(session) => session.close(),
+    }
+}
+
+/// Two allowed keys, one expected (leaf BDAY-2c-1 binding): a wrong key during the hit accept and
+/// a wrong key during the server resume each end at the terminal mismatch, and the matching peer
+/// then succeeds both ways with an exact stream echo.
+#[tokio::test]
+async fn hit_accept_and_resume_reject_a_different_allowed_key() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let slots = pool(4);
+        let mut server = bind(0xC4, &[key(0xC5), key(0xC6)], slots.clone()).await;
+        let (dialer_socket, dialer_address) = socket().await;
+        let dialer_socket = Arc::new(dialer_socket);
+        let (server_socket, server_address) = socket().await;
+        server.attach(server_socket, dialer_address, never).unwrap();
+        // The wrong key is otherwise allowed: only the accept binding refuses it.
+        let wrong_dialer = handover_of(0xC6, &[0xC4], Arc::clone(&slots));
+        let (accepted, dialed) = tokio::join!(
+            server.accept_expected(key(0xC5)),
+            wrong_dialer.open_shared(
+                Arc::clone(&dialer_socket),
+                server_address,
+                Direction::Dial(key(0xC4).to_iroh()),
+                Duration::from_secs(15),
+            ),
+        );
+        assert!(
+            matches!(accepted, Err(NetworkError::PeerMismatch)),
+            "the accept bound to one key refuses another allowed key"
+        );
+        rejected_dial(dialed.0).await;
+        // The matching peer is accepted and carries the exact echo.
+        let good_dialer = handover_of(0xC5, &[0xC4], Arc::clone(&slots));
+        let (accepted, dialed) = tokio::join!(
+            server.accept(),
+            good_dialer.open_shared(
+                Arc::clone(&dialer_socket),
+                server_address,
+                Direction::Dial(key(0xC4).to_iroh()),
+                Duration::from_secs(15),
+            ),
+        );
+        let server_session = accepted.expect("the matching key is accepted");
+        let client_session = dialed.0.expect("the matching dial opens");
+        echo(&client_session, &server_session).await;
+        drop((client_session, server_session));
+        // The resume keeps the socket and the peer; the accept binding stays with the session.
+        let wrong_resume = server
+            .resume(Arc::new(handover_of(
+                0xC4,
+                &[0xC5, 0xC6],
+                Arc::clone(&slots),
+            )))
+            .expect("the server keeps its hit socket for a resume");
+        let good_resume = server
+            .resume(Arc::new(handover_of(
+                0xC4,
+                &[0xC5, 0xC6],
+                Arc::clone(&slots),
+            )))
+            .expect("the server keeps its hit socket for a resume");
+        server.close().await;
+        // A wrong key during the server resume ends at the same terminal mismatch.
+        let wrong_resume_dialer = handover_of(0xC6, &[0xC4], Arc::clone(&slots));
+        let (resumed, dialed) = tokio::join!(
+            wrong_resume.open(
+                Direction::AcceptExpected(key(0xC5).to_iroh()),
+                Duration::from_secs(15),
+            ),
+            wrong_resume_dialer.open_shared(
+                Arc::clone(&dialer_socket),
+                server_address,
+                Direction::Dial(key(0xC4).to_iroh()),
+                Duration::from_secs(15),
+            ),
+        );
+        assert!(
+            matches!(resumed, Err("peer-mismatch")),
+            "the resume accept bound to one key refuses another allowed key"
+        );
+        rejected_dial(dialed.0).await;
+        // The matching resume then completes and carries the exact echo again.
+        let good_resume_dialer = handover_of(0xC5, &[0xC4], slots);
+        let (resumed, dialed) = tokio::join!(
+            good_resume.open(
+                Direction::AcceptExpected(key(0xC5).to_iroh()),
+                Duration::from_secs(15),
+            ),
+            good_resume_dialer.open_shared(
+                dialer_socket,
+                server_address,
+                Direction::Dial(key(0xC4).to_iroh()),
+                Duration::from_secs(15),
+            ),
+        );
+        let server_session = resumed.expect("the matching resume completes");
+        let client_session = dialed.0.expect("the matching resume dial opens");
+        echo(&client_session, &server_session).await;
+        drop((client_session, server_session));
+    })
+    .await
+    .expect("binding deadline");
+}
+
+/// A cancelled Server-side outbound hit dial (leaf BDAY-2c-1 cancel safety): the admission
+/// permit the pending dial holds returns to the pool, nothing is delivered, and a valid
+/// replacement is then admitted and echoes exactly.
+#[tokio::test]
+async fn cancelled_hit_admission_returns_the_slot_without_delivery() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        // Server-side outbound hit dial: the dialing HitEndpoint (identity C8, allowed C7) is the
+        // Server's outbound path and dials through the tested admission pool `slots` — the one
+        // permit whose return on cancellation is proven below. The remote accepting endpoint
+        // (identity C7, allowed C8) carries a separate `remote_slots` pool, so the later accept
+        // proves genuinely that no session was delivered (not vacuously a capacity refusal).
+        let slots = pool(1);
+        let (dialer_socket, dialer_address) = socket().await;
+        let dialer_socket = Arc::new(dialer_socket);
+        let remote_slots = pool(1);
+        let mut remote = bind(0xC7, &[key(0xC8)], Arc::clone(&remote_slots)).await;
+        let (remote_socket, remote_address) = socket().await;
+        remote.attach(remote_socket, dialer_address, never).unwrap();
+        let mut dialer = bind(0xC8, &[key(0xC7)], Arc::clone(&slots)).await;
+        dialer
+            .attach_shared(dialer_socket.clone(), remote_address, never)
+            .unwrap();
+        // A controlled pending handshake: polled BY HAND, one step at a time and never to
+        // completion, until its QUIC Initial is on the wire; the accept side stays idle, so the
+        // handshake itself must stay pending (a completion is a failure, not a stage).
+        // The pinned dial future borrows `dialer`: it lives only inside this block, so the
+        // borrow ends before the endpoint close below.
+        {
+            let mut pending = std::pin::pin!(dialer.connect(key(0xC7)));
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if dialer.counts().sent > 0 {
+                        break;
+                    }
+                    let step = std::future::poll_fn(|cx| match pending.as_mut().poll(cx) {
+                        std::task::Poll::Ready(_) => std::task::Poll::Ready(true),
+                        std::task::Poll::Pending => std::task::Poll::Ready(false),
+                    })
+                    .await;
+                    assert!(!step, "the dial completed without an acceptor");
+                    // One yield per step keeps the timer and the endpoint driver live between polls.
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the pending dial sends its QUIC Initial");
+            assert_eq!(
+                slots.available_permits(),
+                0,
+                "the pending Server outbound dial holds the admission pool's last slot"
+            );
+            // Leaving the block drops the pinned dial: cancellation releases its owned permit,
+            // and the accept side delivered nothing.
+        }
+        assert_eq!(
+            slots.available_permits(),
+            1,
+            "cancellation returns the admission slot"
+        );
+        // The dial side is gone, so its half handshake cannot complete in the background: the
+        // accept check is about delivery, and it may end only with a timeout or a terminal
+        // handshake error — never with a session.
+        dialer.close().await;
+        match tokio::time::timeout(Duration::from_millis(400), remote.accept()).await {
+            Err(_) => {}
+            Ok(Err(_)) => {}
+            Ok(Ok(_)) => panic!("a session was delivered for the cancelled handshake"),
+        }
+        // The remote acceptor is closed so a pending remote Initial cannot connect later; the
+        // replacement stage below gets a fresh acceptor over the same pools.
+        remote.close().await;
+        // A valid replacement over the same hit socket is admitted and echoes exactly: the
+        // Server-side dialer reuses `slots`, the fresh remote acceptor draws from `remote_slots`.
+        let mut replacement = bind(0xC8, &[key(0xC7)], Arc::clone(&slots)).await;
+        let mut remote = bind(0xC7, &[key(0xC8)], Arc::clone(&remote_slots)).await;
+        let (remote_socket, replacement_remote_address) = socket().await;
+        remote.attach(remote_socket, dialer_address, never).unwrap();
+        replacement
+            .attach_shared(dialer_socket, replacement_remote_address, never)
+            .unwrap();
+        let (dialed, accepted) = tokio::join!(replacement.connect(key(0xC7)), remote.accept());
+        let client = dialed.expect("the replacement dial opens");
+        let server_session = accepted.expect("the replacement is admitted");
+        echo(&client, &server_session).await;
+        drop((client, server_session));
+        replacement.close().await;
+        remote.close().await;
+    })
+    .await
+    .expect("cancellation deadline");
 }
