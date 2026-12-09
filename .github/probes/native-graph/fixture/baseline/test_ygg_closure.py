@@ -369,6 +369,29 @@ class BackendSourceTests(unittest.TestCase):
             parsed[role] = tuple(fields)
         return parsed, units
 
+    def test_binding_diagnostic_reports_only_kad_sides_and_fields(self):
+        from baseline import backend_sources as b
+        fields = ("package", "version", "identity", "archive_sha256", "tree_sha256",
+                  "manifest_sha256", "recipe_sha256")
+        parsed = {}
+        for role in ("approved_route", "candidate"):
+            values = {field: "synthetic-" + role + "-" + field for field in fields}
+            values["package"] = "libp2p-kad"
+            identity = ("libp2p-kad", "synthetic-version", "synthetic-" + role)
+            parsed[role] = (None, None, None, None, {identity: ()}, None,
+                            {"kad": values, "other": {"package": "unrelated"}})
+        message = b.binding_diagnostic(parsed)
+        for role in ("approved_route", "candidate"):
+            identity = ("libp2p-kad", "synthetic-version", "synthetic-" + role)
+            self.assertIn(repr(identity), message)
+            for field in fields:
+                self.assertIn(field, message)
+                if field != "package":
+                    self.assertIn("synthetic-" + role + "-" + field, message)
+        self.assertIn("synthetic-approved_route", message)
+        self.assertIn("synthetic-candidate", message)
+        self.assertNotIn("unrelated", message)
+
     def test_exact_transition_is_wired_into_metadata_and_unit_comparison_without_mutation(self):
         from baseline import backend_sources as b
         parsed, units = self.inputs()

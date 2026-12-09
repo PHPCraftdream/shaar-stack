@@ -55,6 +55,22 @@ def recipe(name, side):
     return SOURCES[name].get(side + "_recipe", OLD_RECIPE if side == "old" else NEW_RECIPE)
 
 
+def binding_diagnostic(parsed):
+    """Format only KAD identities and approved source-binding fields for CI errors."""
+    fields = ("package", "version", "identity", "archive_sha256", "tree_sha256",
+              "manifest_sha256", "recipe_sha256")
+    sides, present = [], False
+    for role in ("approved_route", "candidate"):
+        proof = parsed[role]
+        identities = sorted((key for key in proof[4] if key[0] == "libp2p-kad"), key=repr)
+        bindings = [{field: binding.get(field) for field in fields}
+                    for binding in proof[6].values()
+                    if isinstance(binding, dict) and binding.get("package") == "libp2p-kad"]
+        present = present or bool(identities or bindings)
+        sides.append(role + " identities=" + repr(identities) + " bindings=" + repr(bindings))
+    return " [libp2p-kad: " + "; ".join(sides) + "]" if present else ""
+
+
 def key(name, side):
     source = SOURCES[name]
     return (name, version(name), f"path:prepared:{name}@{version(name)}:archive={source['archive']}:"
