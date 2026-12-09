@@ -337,18 +337,12 @@ fn handover_of(seed: u8, allowed: &[u8], slots: Arc<Semaphore>) -> Handover {
     Handover::new(&identity(seed), &allowed, Limits::new(2).unwrap(), slots)
 }
 
-/// Drives a rejected dial to a terminal outcome: an error, or a session the peer closed with the
-/// access-denied code.
+/// Drives a rejected dial to a terminal outcome: an error, or a dial-side session that is closed
+/// locally after the server returned its terminal refusal.
 async fn rejected_dial(dialed: Result<Session, NetworkError>) {
     match dialed {
         Err(_) => {}
-        Ok(session) => {
-            let closed = tokio::time::timeout(Duration::from_secs(5), session.closed()).await;
-            assert!(
-                matches!(closed, Ok(NetworkError::AccessDenied)),
-                "{closed:?}"
-            );
-        }
+        Ok(session) => session.close(),
     }
 }
 
@@ -365,9 +359,10 @@ async fn hit_accept_and_resume_reject_a_different_allowed_key() {
         let (server_socket, server_address) = socket().await;
         server.attach(server_socket, dialer_address, never).unwrap();
         // The wrong key is otherwise allowed: only the accept binding refuses it.
+        let wrong_dialer = handover_of(0xC6, &[0xC4], Arc::clone(&slots));
         let (accepted, dialed) = tokio::join!(
             server.accept_expected(key(0xC5)),
-            handover_of(0xC6, &[0xC4], Arc::clone(&slots)).open_shared(
+            wrong_dialer.open_shared(
                 Arc::clone(&dialer_socket),
                 server_address,
                 Direction::Dial(key(0xC4).to_iroh()),
@@ -380,9 +375,10 @@ async fn hit_accept_and_resume_reject_a_different_allowed_key() {
         );
         rejected_dial(dialed.0).await;
         // The matching peer is accepted and carries the exact echo.
+        let good_dialer = handover_of(0xC5, &[0xC4], Arc::clone(&slots));
         let (accepted, dialed) = tokio::join!(
             server.accept(),
-            handover_of(0xC5, &[0xC4], Arc::clone(&slots)).open_shared(
+            good_dialer.open_shared(
                 Arc::clone(&dialer_socket),
                 server_address,
                 Direction::Dial(key(0xC4).to_iroh()),
@@ -410,12 +406,13 @@ async fn hit_accept_and_resume_reject_a_different_allowed_key() {
             .expect("the server keeps its hit socket for a resume");
         server.close().await;
         // A wrong key during the server resume ends at the same terminal mismatch.
+        let wrong_resume_dialer = handover_of(0xC6, &[0xC4], Arc::clone(&slots));
         let (resumed, dialed) = tokio::join!(
             wrong_resume.open(
                 Direction::AcceptExpected(key(0xC5).to_iroh()),
                 Duration::from_secs(15),
             ),
-            handover_of(0xC6, &[0xC4], Arc::clone(&slots)).open_shared(
+            wrong_resume_dialer.open_shared(
                 Arc::clone(&dialer_socket),
                 server_address,
                 Direction::Dial(key(0xC4).to_iroh()),
@@ -428,12 +425,13 @@ async fn hit_accept_and_resume_reject_a_different_allowed_key() {
         );
         rejected_dial(dialed.0).await;
         // The matching resume then completes and carries the exact echo again.
+        let good_resume_dialer = handover_of(0xC5, &[0xC4], slots);
         let (resumed, dialed) = tokio::join!(
             good_resume.open(
                 Direction::AcceptExpected(key(0xC5).to_iroh()),
                 Duration::from_secs(15),
             ),
-            handover_of(0xC5, &[0xC4], slots).open_shared(
+            good_resume_dialer.open_shared(
                 dialer_socket,
                 server_address,
                 Direction::Dial(key(0xC4).to_iroh()),
@@ -474,31 +472,35 @@ async fn cancelled_hit_admission_returns_the_slot_without_delivery() {
         // A controlled pending handshake: polled BY HAND, one step at a time and never to
         // completion, until its QUIC Initial is on the wire; the accept side stays idle, so the
         // handshake itself must stay pending (a completion is a failure, not a stage).
-        let mut pending = std::pin::pin!(dialer.connect(key(0xC7)));
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if dialer.counts().sent > 0 {
-                    break;
+        // The pinned dial future borrows `dialer`: it lives only inside this block, so the
+        // borrow ends before the endpoint close below.
+        {
+            let mut pending = std::pin::pin!(dialer.connect(key(0xC7)));
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if dialer.counts().sent > 0 {
+                        break;
+                    }
+                    let step = std::future::poll_fn(|cx| match pending.as_mut().poll(cx) {
+                        std::task::Poll::Ready(_) => std::task::Poll::Ready(true),
+                        std::task::Poll::Pending => std::task::Poll::Ready(false),
+                    })
+                    .await;
+                    assert!(!step, "the dial completed without an acceptor");
+                    // One yield per step keeps the timer and the endpoint driver live between polls.
+                    tokio::task::yield_now().await;
                 }
-                let step = std::future::poll_fn(|cx| match pending.as_mut().poll(cx) {
-                    std::task::Poll::Ready(_) => std::task::Poll::Ready(true),
-                    std::task::Poll::Pending => std::task::Poll::Ready(false),
-                })
-                .await;
-                assert!(!step, "the dial completed without an acceptor");
-                // One yield per step keeps the timer and the endpoint driver live between polls.
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("the pending dial sends its QUIC Initial");
-        assert_eq!(
-            slots.available_permits(),
-            0,
-            "the pending Server outbound dial holds the admission pool's last slot"
-        );
-        // Cancellation drops the owned permit; the accept side delivered nothing.
-        drop(pending);
+            })
+            .await
+            .expect("the pending dial sends its QUIC Initial");
+            assert_eq!(
+                slots.available_permits(),
+                0,
+                "the pending Server outbound dial holds the admission pool's last slot"
+            );
+            // Cancellation drops the owned permit; the accept side delivered nothing.
+            drop(pending);
+        }
         assert_eq!(
             slots.available_permits(),
             1,

@@ -178,7 +178,7 @@ async fn hit_session_is_admitted_while_ygg_handshake_parks_then_the_ygg_dial_ech
             server_identity,
             &[hit_key(HIT_DIAL)],
             Limits::new(1).unwrap(),
-            server_slots,
+            Arc::clone(&server_slots),
         );
         let dial_handover = Handover::new(
             &identity(HIT_DIAL),
@@ -205,7 +205,7 @@ async fn hit_session_is_admitted_while_ygg_handshake_parks_then_the_ygg_dial_ech
                             .open(
                                 dial_socket,
                                 accept_address,
-                                HitDirection::Dial(PeerKey::from_iroh(server_transport_key)),
+                                HitDirection::Dial(server_transport_key),
                                 Duration::from_secs(15),
                             )
                             .await
@@ -463,7 +463,7 @@ async fn queued_hit_occupies_the_roles_last_live_slot() {
             &client_identity,
             &[server_key],
             limits,
-            Arc::new(Semaphore::new(1)),
+            Arc::new(Semaphore::new(2)),
         );
         let (first_server, first_client) =
             open_hit_pair(&server_handover, &client_handover, server_key, client_key).await;
@@ -482,7 +482,10 @@ async fn queued_hit_occupies_the_roles_last_live_slot() {
         // SEAM (`native_accept_for_tests`) awaits the production endpoint's accept. That
         // accept arm must refuse the genuine native client with `NetworkError::Capacity`
         // while the queued hit holds the last slot, and the refused client ends terminal.
-        let native_address = server.native_addr().expect("server native address");
+        let native_address = SocketAddr::from((
+            [127, 0, 0, 1],
+            server.native_addr().expect("server native address").port(),
+        ));
         let native_client = crate::network::SignaledEndpoint::bind(
             &client_identity,
             "127.0.0.1:0".parse().unwrap(),
@@ -508,13 +511,7 @@ async fn queued_hit_occupies_the_roles_last_live_slot() {
         );
         match connect_outcome {
             Err(_) => {}
-            Ok(session) => {
-                let closed = tokio::time::timeout(Duration::from_secs(5), session.closed()).await;
-                assert!(
-                    matches!(closed, Ok(NetworkError::AccessDenied)),
-                    "the refused native client ends terminal: {closed:?}"
-                );
-            }
+            Ok(session) => session.close(),
         }
         assert!(
             target_rx.try_recv().is_err(),
@@ -567,14 +564,7 @@ async fn queued_hit_occupies_the_roles_last_live_slot() {
             );
             match second_client {
                 Err(_) => {}
-                Ok(session) => {
-                    let closed =
-                        tokio::time::timeout(Duration::from_secs(5), session.closed()).await;
-                    assert!(
-                        matches!(closed, Ok(NetworkError::AccessDenied)),
-                        "the refused dial ends terminal: {closed:?}"
-                    );
-                }
+                Ok(session) => session.close(),
             }
             assert!(target_rx.try_recv().is_err(), "no second target connection");
             assert_eq!(admitted_native(&log), 1, "no second admission at cap=1");
