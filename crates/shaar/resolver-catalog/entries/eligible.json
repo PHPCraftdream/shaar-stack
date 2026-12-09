@@ -1,0 +1,4842 @@
+{
+  "as_of": "2026-12-09",
+  "catalog_version": 1,
+  "profiles": [
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "corroborated-unfiltered",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "8.8.4.4",
+        "8.8.8.8"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "adguard",
+        "curlwiki",
+        "dnsprivacy"
+      ],
+      "logging": "logs",
+      "name": "dns.google",
+      "operator_id": "op-6f97ec83e6af7f807dcc",
+      "provider_id": "dns-026042d01ac6e8faf294",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "adguard",
+        "curlwiki",
+        "dnsprivacy"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "adguard",
+          "curlwiki",
+          "dnsprivacy"
+        ],
+        "dot:853:-": [
+          "adguard",
+          "dnsprivacy"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        },
+        {
+          "method": null,
+          "path": null,
+          "port": 853,
+          "protocol": "dot"
+        }
+      ],
+      "upstream_digest": "62eb4d4822370a07b7d13f805a7c8f60ab5a15d5b488039e0d25a15c3e0af55e"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "157.20.27.79"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "bom02.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-0425f4bb99814ab1da3b",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "69999dfad8fbfdd251f668e8e77188c9e68ff3c9a54c6e968201d0bcc35195d6"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "185.231.100.106"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "sto02.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-04954ee7db0fcc161922",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "cee319d0779cab668a31f6c5a289b1619327d8033112916c71547b8ded431e9b"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "172.93.167.214"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "yyz01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-04b40f8b9ffaf3cd0049",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "471b9e88598ca3819f83a34fef7128559e0f4e1df7bc9aa1e7496d0314daa97e"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "45.82.120.61"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "fra01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-05b90aaab8859daeffc0",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "325c38451faca1e77b7255351ccb1e3516b80d3b9ccd136ca658fca24f3c8f73"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "216.73.159.26"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "zal01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-08699d284c60c826bb16",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "e099942233e236b75764031ba58aaa5be9efb3e557cabf198346bc35fceeaec8"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "93.183.106.222"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "mow01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-0ed2a25af94163a16d04",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "ab26b261115ecd79107b3aa11da0919c90e23da0247503b80bf76c52c96041b6"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "83.138.55.186"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "vie01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-0f4d4d5195a2c9316ef6",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "2984ee0fc2f107ccf39418c161f97a9fe9a79b195dbcc3d026d90cb4e0c0fa59"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "45.147.51.123"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "fra02.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-10a88c88e145c015c362",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "a68e9f67d2f6980f680fc6f207360378f17e5cbc98dde9376f3f13d446b08212"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "185.207.125.100"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "omr01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-110bb63f59207011460e",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "34a7af29f793181d35a8b8acea125936764133bf14f13495497ebdddc8af9565"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "104.156.154.11"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "lax01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-1320c7221c6498b2d585",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "3d041d821eb74a5c2ce64ef73047efd308c81becc1af65fe79f4ec4a86817d0b"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "103.144.177.57"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "yyz02.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-13794e496d60e0b65eff",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "eb85ce1790a65dcf0f95d18bb491ca98a94379123a5e150f679fde07344126f8"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "66.187.7.140"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "dtw01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-14ac0eaa99f52787642a",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "61aade05240e96444dc3bec6dfce586faf1ebdbd04d71ac59991ae9aed1c52cc"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "23.150.40.121"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "mci01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-152aa3e166057206bc12",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "791a11911ef12c76a288f977b6227891bc4bcc33666c6f6eea4f53ec5655a517"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "103.199.16.93"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "han01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-1548267024744d920600",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "3750b920e8331a5e5c40a97237f05a0e9da40d6bc4eb1b532f598c22f385afc1"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "corroborated-unfiltered",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "80.67.169.40"
+      ],
+      "jurisdiction": "FR",
+      "lineage_groups": [
+        "curlwiki",
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "ns1.fdn.fr",
+      "operator_id": "op-d61464ee469fa6aee144",
+      "provider_id": "dns-15b93d073eaf97239449",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "curlwiki",
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "curlwiki",
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "24003dd37580f2e25c5da98a8601ce013a6681992d9b484a2aa62a7d4541d053"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "160.191.182.216"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "blr01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-161fc4a4e5eeac9f183a",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "48c3be61993c2bbdf86a93f8f445fe9a08718616892decf7678d1bfcf8c365e2"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "23.137.253.24"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "abe01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-1801b8af8dbeaa8c823f",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "0c29b6e92abe55bfd898bb3317e35849142e6092a3caac3cfb92864ff0343c7e"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "104.225.129.106"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "jax01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-1953ac0b5c8d9a03abb7",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "0000e54ba532ebdbc68b9d6e5ca21720439bffbe5b320cc2be20d4234d915fad"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "5.134.118.198"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "mad01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-1dcb2926ff764b4bef36",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "367871cb94e252b9dabbae0247363b43f5a6a717d840a8b4fb9a512c6ae007f5"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "169.128.191.202"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "mia01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-1df9a2e898914b28a48e",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "d09bbf9a88c13f7692070d352fb1b6fac63ac8cf59464db0ed43db9b0f599975"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "217.197.91.153"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "dns.artikel10.org",
+      "operator_id": "op-e427bce23f82478338df",
+      "provider_id": "dns-1ebbfc8ba113d84376bd",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "e4e1196285ed3f811b99c50a86cd97939c00f54d7c52848f5bf7e99e0e2175bf"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "216.245.140.20"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "man01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-1ffd6c9c90070de8efd8",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "f314d14b87272263fd57eae3622426f15a0c4bea3083a77a27d60e68f4555961"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "65.21.252.201"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "tuu01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-21b77504db9c9dd39985",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "f1ae32b754de1c5da461651ca6eb537735528ab11d98830eb39a3333fd5758ac"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "157.20.105.115"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "sin03.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-22a51249a46e3a6f030f",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "78b9dbe016f18079e5e88207a962ec52483ddb968948b52bf2706e893f3e0e5c"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "194.32.107.48"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "trf01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-25c9a21ee688b16b8181",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "4bd4abc3833295b71f33f29730add0f7e6b218e56f2bfce6a39d5a8de9eb894f"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "91.209.16.98"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "lis02.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-27592b65213cace5a2a7",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "7557f885674b8e7b7d7a90346c1baf78c75574cf8ee0a8a24f3a499e670456f0"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "93.95.115.21"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "eyg01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-277fcb632c7c62eadc7c",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "c438bb9e7e5c047856be997f81d80063a973fd58621ca8beff8b0cc1fa538ece"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "89.106.78.106"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "bre01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-28615e483e6477364ac5",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "244659d1d1a72883c86093230fb7b346a048596615cd53ed0ccb7746302a1ee4"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "209.135.170.51"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "iah01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-2b3a878834c5f7e42306",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "d749292be0c22eac7277149b444b55a1cf8256e7b44de7a750ab8b4570514a41"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "95.143.196.16"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "huv01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-2b598a34161f8a3b5f7a",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "10bf524642a380bf6b6d6cd05185916091c9aa80cf00912fcba7699753f6b574"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "103.114.162.65"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "slc01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-2bdc2e3a2729a90a4967",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "5f956fa6dc4132b24c43104e8c8a89afa0e70f860d5f0d184a75bc04e9cedb6f"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "216.120.201.105"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "den01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-2eac917d5a02fcfaf0f7",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "f96258ba0d37d0b3dff07b53c520843ef458755cd545ab38109a0b0e9771e193"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "45.134.48.25"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "tsr01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-2f50b5532bff123ae002",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "3802347b2e83b572f67684fdf2695c86ba3536a1017578f1e94ac8b6ca92036e"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "23.154.81.92"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "yvr01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-2f8d7a8f41ab6244a0a6",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "aa7a805c5b931409408ea08cae63a337745a9fd8c22c47d433fcd697f57f66cd"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "104.21.6.78",
+        "172.67.134.157"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "doh.crypto.sx",
+      "operator_id": "op-fd8592af01f7034e23c3",
+      "provider_id": "dns-3084539a23747a48696c",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "7defb13bfe2ac7fda082cbb3365c9c341a7f380e00837b8d61e5040a37156230"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "103.124.106.233"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "pdx01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-3b4b12c7f534db4c8b61",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "9627f924a04825eb1890c42d45cdfd442e5c849046d8cbc5615851d0554c7b5a"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "173.249.205.198"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "phx01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-429cd00e766cc7bf1082",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "6687854adca025a7903c8e925861cc5023388f2ea3912ef9f071287e6a80126f"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "23.133.64.121"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "yyc01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-43713ebe348857bec54d",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "883f759b3ddd24133fe374a4c8c7b192423ad5d21b09a44c37aa19734dd0b945"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "corroborated-unfiltered",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "149.112.121.10",
+        "149.112.122.10"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "adguard",
+        "curlwiki",
+        "dnscrypt"
+      ],
+      "logging": "logs",
+      "name": "private.canadianshield.cira.ca",
+      "operator_id": "op-fc16b429458ea7333121",
+      "provider_id": "dns-44446460b7982f25636f",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "adguard",
+        "curlwiki",
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "adguard",
+          "curlwiki",
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "9092b12d8e8fe11caa6434e49b007f31a234c7ee558d8caf1a7ae0f114055581"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "corroborated-unfiltered",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "217.169.20.22",
+        "217.169.20.23"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "curlwiki",
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "dns.aa.net.uk",
+      "operator_id": "op-64579daf062da6bcfb12",
+      "provider_id": "dns-46e3d92a6938553445b6",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "curlwiki",
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "curlwiki",
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "17d80e96150034c5624beafa0785ca3357f21794cfa9141a32ab4cc6d96b9d88"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "160.119.233.245"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "cpt02.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-47fb2711af1091298cae",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "c0d7a5777e707118032e2f87281c5e2a58d3faab9cdf383687b68e92b7c8f4d1"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "207.180.3.189"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "sao01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-4abc0e16e5bc27050f9e",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "99d5ac2de723ceb93c247990974d3f8e3d3f61a5eb28ac785570c17df29fd924"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "45.155.37.165"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "cvt01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-4fe57ec08d148b31fea1",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "f3cb5a7688ec009eb7d0439a3f00eb256f1cce5e56b2ee9580fa13f4ac4da699"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "45.86.162.110"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "ams02.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-58b1f0d5e6afc6778c11",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "21fc890e4a958f8e8c201827033a641b08104f9dbe75f6bb7ac5cccb48f9e251"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "66.187.4.39"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "las01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-60ddd9abbf5a1c2e80de",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "824964145ea63372c28e503fece0fbc681d8dc6750c643fc55025018dec78bd9"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "195.123.245.19"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "prg01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-61f74d818151f276985d",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "576716a69a9903f1a23d8caa41aa5cbb35b944768ee21813d4c6740a9186ad7d"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "194.242.2.2"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "dns.mullvad.net",
+      "operator_id": "op-4d42f3f3e826e0452c17",
+      "provider_id": "dns-620e809bd55b1f31dbb8",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "c0ec7bf1fd91971e609db0fcdf321f75d5d65ec19f1ba1f4a575ee513776eea8"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "177.177.83.64"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "dns64.dns.yunzheng.space",
+      "operator_id": "op-ac35dc2739131744e7dd",
+      "provider_id": "dns-64079ed203e635cf5a70",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "817c967efe857a33c955b8fff1678acb32306662aeec42462c870f9d730f3115"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "194.26.213.15"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "dub01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-6546fae14e4bf03bc78f",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "e74ccff59ebbd8a40cf926ea8637b5a89fbfffb13567028b94f8e8ceb8b37200"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "185.111.188.46"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "dns1.dnscrypt.ca",
+      "operator_id": "op-c723f7a2f3c27907f322",
+      "provider_id": "dns-6a6e12329e9f60a07502",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "5eebf07502d912e36a3f8165df59ac58ffd84506a940bca37cef75f9ee86d9ec"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "103.174.51.71"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "dac01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-6b42ce84560a12c8f274",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "5080fdd16834853701b85e3ead0bab0d1c10a45b2dee0574f50bfa3c042ece10"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "170.249.237.154"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "atl01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-6da60f57ca17fe9fc655",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "158541db5acff2b201959c87cd9ce15c9d0b1a792d2d313415f034696f43a966"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "94.26.35.57"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "zrh01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-6ec6be22ecf72579be5e",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "afb914909e99fbc306268465b1dd86860407c2aa1e6c2f83e778d91360f78363"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "corroborated-unfiltered",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "74.82.42.42"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "adguard",
+        "dnscrypt"
+      ],
+      "logging": "unknown",
+      "name": "ordns.he.net",
+      "operator_id": "op-7bb626b573905fa404e7",
+      "provider_id": "dns-706386706001609a178c",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "adguard",
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "adguard",
+          "dnscrypt"
+        ],
+        "dot:853:-": [
+          "adguard"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        },
+        {
+          "method": null,
+          "path": null,
+          "port": 853,
+          "protocol": "dot"
+        }
+      ],
+      "upstream_digest": "bdd1a0613a90663c7bb263e5086ec64f665e4c60df3f166288e75f7abdacd0b5"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "176.123.10.105"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "kiv01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-720da7cbd873b22adaa3",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "9c08205c96f570184dde6ffcac713be203bcd13194033891650efcd816f9adc9"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "185.194.53.22"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "tll01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-722e30b1e7cb413654c9",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "ece8b5dd40ea053f63496197762fd92cb72764c2f701efe53855143cd1d5897c"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "169.239.128.124"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "jnb01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-7432a69965f156119ed5",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "6d9f0caf8c68f2927c2f107dd2b3ed5b73f854b0c4ff7f3228422ce6b5b67bd7"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "23.137.249.26"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "ams03.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-74e804d116052263461e",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "05d039a31358be3394f86339a411515c016d844dd2c6aed8197582e143b68193"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "196.46.50.93"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "mru02.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-7652976008eb72669329",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "3167dd9eb0a864cb7d05d7010f9005c0a46c5c62c5f223d8ddcbfe2893f7230b"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "45.67.86.123"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "tyo03.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-77c1b96ea1444ec05189",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "db8dd536e0a8050dd8827db84c0ee092fbc68a493214783b1704925c1013753b"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "45.41.204.204"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "ord01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-79730e5662330eb4281d",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "9de68f25de456a08b85505a2a4390cffac70fa4e92b447a29200b17b47ef2f07"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "corroborated-unfiltered",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "185.95.218.42",
+        "185.95.218.43"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "curlwiki",
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "dns.digitale-gesellschaft.ch",
+      "operator_id": "op-ff3ebabc266ef147607c",
+      "provider_id": "dns-7c85e2cd7ea69b30e9ac",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "curlwiki",
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "curlwiki",
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "7bf3def83017b3ad536fac701c0669c1f2ceb79152f380a540a36751f7812a53"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "104.234.231.239"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "ott01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-7dbe73628a5c38d6dd6b",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "6b8d474c4950848377f921e13b3b9b0fe5c2075fb2bc8c8fbc064b79b324bf89"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "216.250.97.148"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "hkg02.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-7edc55aeb5ddc68181b8",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "362c617bb3f1f3bac91f6979343f539fd3244ae6729cfa3efa663a86c419ad24"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "23.230.253.98"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "dfw02.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-83939edd3bc8a4be9ab3",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "5fc0e8b85743f8e6a51efcbab247556bb9e1755ab02aa28a9eff036a64155f81"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "45.123.188.129"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "hkg03.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-859539163b829809d61e",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "b4885797fe85a29e6a9b69a154dcb47c80ba007ccb0b6c50021187543c9cb671"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "185.93.221.167"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "buh01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-865448016b37411527b8",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "a18470c231dbc1cd892ca0b910b9e397c08a10ee2434a96ea7df24062b9e49d2"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "195.3.221.162"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "waw01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-8886577aed26ff2d3d00",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "e27f76d9a13122f77b220ca3c9d753fdb4683743a46d9d998df3b30444026451"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "160.119.234.156"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "jnb02.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-8bfd6e5367cae368709c",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "2763a68db048d1995ca62ce64d8a45965325d68ec14e3c87a7d06239449c98cc"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "104.200.67.194"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "lax02.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-8d1f45ecbc4106da1769",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "cc62e7160cfc2aecfdc90b530b6e80bcacbadef2c35326a1c655306ac3535e0b"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "193.228.1.199"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "ist01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-8e5adb370e6c716bf42b",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "826c0bab284fe432a88f7c4f4b100e7bb6584e3ac2cc8bd7cffb937b11fa0e1c"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "corroborated-unfiltered",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "185.150.99.255",
+        "5.1.66.255"
+      ],
+      "jurisdiction": "DE",
+      "lineage_groups": [
+        "curlwiki",
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "doh.ffmuc.net",
+      "operator_id": "op-18dcc6b9a7f0520190f2",
+      "provider_id": "dns-9028fe7e6d9dce16361d",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "curlwiki",
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "curlwiki",
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "a8f96b3df6af825dacd3b8b94fb2512815c38fd8a1a1fdef9d39229ddaccd680"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "195.114.14.74"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "syd02.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-91cbd4034932dd15eb0d",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "a4f571dabc53268047720ed61985bfae11465a84592445cf2b2b498f0a3f7cd8"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "103.179.44.73"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "sin02.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-943bff1d30d565ba9e8a",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "7e7f1dc39012d38d8f4bfee18741d8d36d029e81a084d2fcfba600e13070cf39"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "89.117.2.17"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "par01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-9837c9c8daee9763b421",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "f0d9a10bdf254dbbf9f6e6ba2ed4cd4258ae95cc97e974c83dc84304a05044a3"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "138.199.149.249",
+        "78.47.71.194"
+      ],
+      "jurisdiction": "DE",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "blank.dnsforge.de",
+      "operator_id": "op-f4afdbee73ca5be54eb3",
+      "provider_id": "dns-9ca5520baf84518d3c77",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "c72ec6b319f99cdeedff1051ebcd498f57f4ed8bd8a46f87761cfab67c4e4795"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "1.0.0.1",
+        "104.16.132.229",
+        "104.16.133.229"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "dns.cloudflare.com",
+      "operator_id": "op-f4acdacc19ad88938f7f",
+      "provider_id": "dns-a0121dfe8a7dca781b18",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "f23493d5e5a848dd5f21183c4d5de2710b699cdfa9a55b71baf513856f12d8d1"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "82.22.20.34"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "ncl01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-a17cfcf56a47ed11ac01",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "bc99e50893d3a10fc28e75345307f3fb35537c29c5128cb31b8e69246602e305"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "192.71.218.121"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "haf01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-a31778b0584a6c65e4ad",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "c1950a910a5437ec22bf49528f7b81563a5923a283be96643102afbc36902c90"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "194.39.205.10"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "muc01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-a3d9c392a7a482bdff04",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "08de9fdf16345ede8a9ce2d7a0dd268ee6bd66ef4a6129eb254072ca0cab6001"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "96.9.228.27"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "hkg01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-a5a3677045c147d9c3de",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "84a2b4b4e8b1090e7c596b59c9e4598d75e71d3ec1165e60d78bcfea72757812"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "103.99.133.110"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "isb01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-a62064a18dc2df888325",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "a890ea44e33446b40611493e2a5212e2770e310c12c8d56889f4dff03f0dcaee"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "144.79.161.88",
+        "144.79.161.89"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "dns.moklav.co.jp",
+      "operator_id": "op-43049d58293b643bd122",
+      "provider_id": "dns-a71c6c112b0006483552",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "521d43f7341d92a4d48f5056542d75eea69194ec673afe9fd2d06f45f80630a9"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "107.182.173.83"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "ogd01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-aba007e8f7fd3913d9dc",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "b7c693c368e4880db0030ceaed2168e08b1b217a68476f517a93ec347207e274"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "193.70.85.11"
+      ],
+      "jurisdiction": "FR",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "doh.bortzmeyer.fr",
+      "operator_id": "op-8fb725de49e4f093434e",
+      "provider_id": "dns-ac2f2de2f187d142c325",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "88bd0d84652f26de82936ae3bae318dfc755d008847886cca5e8ad13be84642a"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "79.124.7.43"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "sof01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-acc881cd9cfdeef6d603",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "d328991b532b6184ce5b2f360852eb096bf971d27b568bd2e8e22698ce11a055"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "103.108.228.15"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "mel01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-ad707b0b2a7a705efb0e",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "ff009429d3c31815b21de5fbfd10635da3094f3ab3d7f3cac4da5f667324f2a7"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "91.108.80.159"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "moe01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-b02c5c44a843ea9c50ad",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "effa2a4e2802bd9d06e6fffea8d37eb1eac038c1e1d90eead4febc49f49b3a34"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "198.140.141.46"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "ams01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-b1343dd54e3adc1dfd44",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "fe2b9cc83635cee883986e08aafcf1d33d72a5b5018145addfe342c4a4cd2839"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "192.121.119.19"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "cph01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-b22c806821a4a04d897f",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "767872d3b09f3843a3aee5a5d41c909aa6470539ca81f52c58582e89b9ffaf1d"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "corroborated-unfiltered",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "207.2.121.35"
+      ],
+      "jurisdiction": "GB",
+      "lineage_groups": [
+        "curlwiki",
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "beatquantum.com",
+      "operator_id": "op-b9fb3b86d26fc0fe18e1",
+      "provider_id": "dns-b3025255cdbfeda4aa46",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "curlwiki",
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "curlwiki",
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "7135199a14bc4b9bf4959da67bcce8776de45c80120220231612c68716d78dc7"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "77.247.127.107"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "abn01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-b4c32e2444734c0aa1b7",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "0fac1cbaeb8067850df87cd66645f5fc9c93cbe63d0c3135cdad3e2d683f67c2"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "165.140.117.248"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "tpa01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-b730defc947b13c8f559",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "1b2e1fb5be5e8f815410e4bcb05b86b5ab771acc74b394f4795b8877c1594d4d"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "198.134.107.82"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "ind01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-bd9244e61cdb5c30b550",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "43b1c4ea354ee40da7795e486d7a38f87b219afcd41a2a82323e1f729d8cccb7"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "5.175.180.171"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "dus01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-bf6606413e7f88e7131e",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "e358f52713bd8d42f8ec6aa3db94d047fc120348fc3a6cb79fb7910979df34bb"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "185.126.255.30"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "iev02.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-c01ce57a403562ebbafb",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "1f858f236f65c4c361b52bc50773c6902a6b7d23174cc7dc0e61c312c609a66a"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "23.184.48.19"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "llk01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-c0fec959efbb2f4dcf74",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "fa95bea83d47546a5e482c0b518053cebe2fb000295ff3efbf78ad1808ce5884"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "103.179.45.6"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "tyo02.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-c348a5e877dc16220ee2",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "88a16d29cdaf5b7991867baa7e8def6f9924a46fbfe4793e508b561b5b62259d"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "199.119.137.74"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "nyc01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-c73b4bb047c652ec2f7e",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "88c8caf8221ee358af40317874081bafcec5468b07cb6a134a1c9e76078801ed"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "45.249.91.150"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "jhb01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-c87c0fecd298e967b265",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "53620aa710a4bbeed9b57a2f6abbad42c5496e83806e9d238258fafa26a113e7"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "corroborated-unfiltered",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "177.177.83.83"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "curlwiki",
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "dns.yunzheng.space",
+      "operator_id": "op-ac35dc2739131744e7dd",
+      "provider_id": "dns-c9672c11f5701e2c73d0",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "curlwiki",
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "curlwiki",
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "7c6cf6c17b3aa59fb0aee63fa00f03b0e6d9e2176089d544098c210b31d79635"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "185.99.133.112"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "akl01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-c981d0e53f40896b7eda",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "98931e60fad7c9e4016cfb2a3216a1ddc09a8d50493ace30c84920d3098c6a10"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "151.243.222.94"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "jkt01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-cbc5495956e53f5015e3",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "9a5254afa08810faddeebc4beaf3b0206d843f06cce8ac43d5ade139f236fd59"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "37.228.129.160"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "hel01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-cd641467c48800cfbb83",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "693e2eaece16392359cc28d57f27189ce92d9527163859eb2b47f38f3832245d"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "89.233.43.71"
+      ],
+      "jurisdiction": "DK",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "unicast.uncensoreddns.org",
+      "operator_id": "op-97981f7778d6a543e5a3",
+      "provider_id": "dns-d04ec2fe96f1ff45ac15",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "f110a3612675a018a31e903b0323aa4a0960550b5f4eb9b0c515fd20e8255107"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "167.88.51.245"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "los02.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-d0a02c154ba66b1f0a4a",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "071f03cf151b0c5a1eed34b41a53208ca35690a39b37370d64c1a221fe9108cd"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "45.140.164.127"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "mrs01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-d0b493d69fadb15945d7",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "f3c2f51ca4e00cd62903cab88393408a4b80c9b567823627f79634d05a053b84"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "143.20.12.32"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "lis01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-d1edcf330e7919a35ec4",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "c1e92323e42f2645d0147caa1ca570373c387504b591602f85214ce7f5db9f0a"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "118.91.184.89"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "dus03.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-d22c80332f70710538ff",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "b4063b7b13417811da1b6e2f517e4811332344d944b71122e2117a8311b8819e"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "147.189.136.183"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "ymq01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-d7dce821cfbf66958492",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "9ca9a02c56acba7457c606cdfd2dc0f2659b8831cdb8bbe9e157cc5e17ddcbea"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "185.194.94.71"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "dns.circl.lu",
+      "operator_id": "op-d4e2fa292fde9e00d02c",
+      "provider_id": "dns-d9cb84898794dadfbd5f",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "ad106f78cca91fdd68f8cc26784c8a22dc2140326c48e203489a9b09363cd96f"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "195.72.60.66"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "sto01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-e02046bc7cce3fedfecb",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "9fb8efee92b27b5f9b73fa30640c3797c4c691f6f1ab16fe40bdf10f1b81c4ec"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "102.216.79.237"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "cpt01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-e27241cdf281e93475e9",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "3a6ff529bb08207848322b745dedc61030486240736c3917c4fc1f190475caf1"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "185.75.243.80"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "tia01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-e59e1e7c4ae7f73896c3",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "ecb0495da65d6f14b05c88e6a9f4200453fdda5d280e5a4fbb4f40dbedddb087"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "162.254.86.13"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "vno01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-e6a093b531ea10d651c3",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "eddb76e7b52d13b56f8b8394030acb0da890aa968ac5fe13345f36ed8c7a2126"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "37.114.58.115"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "dus02.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-eb4557a07aaf17ff6dc1",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "72f5e0b663cc4b258b00851f968adbae1e594f71b639063f723c2926d1ca6e4e"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "165.99.131.95"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "sgn01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-ec5cbdabba452a1a2a63",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "b8478a8c4a34af5ac50ab46522b6ecc300fb1fa053c3948a54ac878cfaddbc27"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "151.245.106.181"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "sel02.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-f055bb6605e75c01e807",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "33a02862af0237951975b146b9466ff7a7cfec567d6da23dc10c370b9ab669d3"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "23.129.180.195"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "aqx01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-f0987d9f7363a79f125b",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "190b04aafe9520c869efd5090d5107e72b6ff4cf75069f2f1de74a209fdeecda"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "185.165.44.164"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "grr01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-f0eb519ec9c1e07c6c58",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "96ac9a25bd7c5c4121cc4a38424b526be3087b93cc65990d09358eda5ba47efa"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "167.88.48.18"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "fet02.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-f626f4f5a54fdd82e842",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "e69a376c4d8387ce9dda3c206a3a57fd9d707275ed9209eea5eacd67eb5606be"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "23.191.80.43"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "yhz01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-f6c1b39d75d9170f24d2",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "3b1a0be56030b89ce74b86649987073167a294e7b9e6cf2e460d7b10709df76a"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "5.182.115.74",
+        "5.182.115.75"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "dns.as212683.net",
+      "operator_id": "op-0b1402c169ddb15f66cd",
+      "provider_id": "dns-fa3db016bb81e9288714",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "593718582597352ec22de820a74f35d1b2105f44959ca1629e17e70565175f4c"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "45.67.84.132"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "lon01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-fa4e7bb7be1718f4d6c0",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "83f34189c489456bd6939e4db92d96287fd2d50aaf421c96ad8449bbc945591e"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "45.67.85.219"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "rdd01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-fd6edf8b31bac4749110",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "a2f576909d57f14167c9a4c33ca233a436d537155bf578d99b0856d27d9935d2"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "202.61.236.67"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "nue01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-fdd3daa242a7f0ed16c9",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "fe3e3661de3bfe7170b27a758429ea1aa6e18aa3cc347424877f35526509ba49"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "95.131.202.105"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "bts01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-fec4d624b485b2f43b54",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "58c2ff6d231a00b47a86bb9ee64bc12443fe1e9a89c98b37cc031aade334422a"
+    },
+    {
+      "added": "2026-12-09",
+      "eligibility": {
+        "reason": "listed-not-filtering",
+        "state": "eligible"
+      },
+      "filtering": "unfiltered",
+      "ipv4": [
+        "209.182.225.103"
+      ],
+      "jurisdiction": "unknown",
+      "lineage_groups": [
+        "dnscrypt"
+      ],
+      "logging": "no-logs",
+      "name": "sea01.dnscry.pt",
+      "operator_id": "op-c4f36b5547a052cad02f",
+      "provider_id": "dns-fff9e96605704988e01f",
+      "reviewed": "2026-12-09",
+      "source_ids": [
+        "dnscrypt"
+      ],
+      "transport_lineages": {
+        "doh:443:/dns-query": [
+          "dnscrypt"
+        ]
+      },
+      "transports": [
+        {
+          "method": "GET",
+          "path": "/dns-query",
+          "port": 443,
+          "protocol": "doh"
+        }
+      ],
+      "upstream_digest": "868b501ea3f6fdbb3b37730950619972b86b8c497f993d47f5b6418145a625f5"
+    }
+  ]
+}

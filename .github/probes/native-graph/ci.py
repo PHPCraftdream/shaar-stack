@@ -21,6 +21,7 @@ sys.path.insert(0, str(HERE / "fixture"))
 import evidence
 import graph
 import prepare
+from precise import updates
 
 ROOT = HERE.parents[2]
 ARCHIVE_DIR = ROOT / "target/native-graph-archives"
@@ -107,30 +108,74 @@ def save_receipt(receipt: dict) -> None:
     RECEIPT.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
 
 
+def apply_precise_updates(root_lock: bytes) -> dict | None:
+    return updates.apply(root_lock, root=ROOT, logs=LOGS, commands=COMMANDS, run=run)
+
+
 def resolve_candidate() -> dict:
     COMMANDS.clear()
     before = graph.read_lock(ROOT / "Cargo.lock")
     try:
-        graph.audit_product_workspace(tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8")))
+        entries = updates.request_entries()
+        if updates.includes_root(entries):
+            graph.audit_product_workspace(
+                tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8")))
         ensure_sources()
         (DESTINATION / "Cargo.before.lock").write_bytes(before)
-        metadata_text, code = run(["cargo", "metadata", "--format-version", "1"], cwd=ROOT, log_name="candidate-resolution.json")
+        precise = apply_precise_updates(before)
+        if not updates.includes_root(entries):
+            # Standalone-only requests skip root audits, metadata, and product audits.
+            (DESTINATION / "Cargo.candidate.lock").write_bytes(before)
+            receipt = {"mode": "candidate-resolution-not-acceptance", "accepted": False,
+                       "scope": "standalone-precise",
+                       "before_sha256": hashlib.sha256(before).hexdigest(),
+                       "after_sha256": hashlib.sha256(before).hexdigest(),
+                       "verification_status": "deferred-to-verify-locked"}
+            if precise:
+                receipt["precise_updates"] = precise
+            save_receipt(receipt)
+            return receipt
+        metadata_text, code = run(["cargo", "metadata", "--format-version", "1"],
+                                  cwd=ROOT, log_name="candidate-resolution.json")
         after = graph.read_lock(ROOT / "Cargo.lock")
         (DESTINATION / "Cargo.candidate.lock").write_bytes(after)
+        # Keep the uploaded root precise after-snapshot identical to the final
+        # candidate bytes even when cargo metadata rewrote the root lock.
+        after_snapshot = LOGS / "precise-Cargo.after.lock"
+        if after_snapshot.is_file():
+            after_snapshot.write_bytes(after)
+        receipt = {"mode": "candidate-resolution-not-acceptance", "accepted": False,
+                   "before_sha256": hashlib.sha256(before).hexdigest(),
+                   "after_sha256": hashlib.sha256(after).hexdigest()}
+        receipt["verification_status"] = "deferred-to-verify-locked"
+        # Bind the root workspace receipt to the exact candidate bytes before any
+        # product audit, so audit failures still preserve the candidate evidence.
+        if precise:
+            precise = updates.rewrite_root_delta(precise, before, after)
+            updates.SUMMARY = precise
+            updates.write_summary(LOGS, precise)
+            receipt["precise_updates"] = precise
+        save_receipt(receipt)
         if code:
             raise RuntimeError(f"cargo metadata resolution failed ({code})")
         graph.audit_product_metadata(json.loads(metadata_text), ROOT)
         graph.audit_candidate_metadata(json.loads(metadata_text), ROOT)
         delta = graph.audit_lock_delta(before, after)
-        receipt = {"mode": "candidate-resolution-not-acceptance", "accepted": False,
-                   "before_sha256": hashlib.sha256(before).hexdigest(),
-                   "after_sha256": hashlib.sha256(after).hexdigest(), "delta": delta}
-        receipt["verification_status"] = "deferred-to-verify-locked"
+        receipt["delta"] = delta
+        if precise:
+            precise["workspace_deltas"][updates.ROOT_MANIFEST]["delta"] = delta
+            updates.SUMMARY = precise
+            updates.write_summary(LOGS, precise)
         save_receipt(receipt)
         return receipt
     except Exception as error:
-        save_receipt({"mode": "candidate-resolution-failed", "accepted": False,
-                      "audit_error": str(error), "lock_after": graph.read_lock(ROOT / "Cargo.lock").decode("utf-8", errors="replace")})
+        failure = {"mode": "candidate-resolution-failed", "accepted": False,
+                   "audit_error": str(error),
+                   "lock_after": graph.read_lock(ROOT / "Cargo.lock").decode(
+                       "utf-8", errors="replace")}
+        if updates.SUMMARY:
+            failure["precise_updates"] = updates.SUMMARY
+        save_receipt(failure)
         raise
 
 

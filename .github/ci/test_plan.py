@@ -22,6 +22,21 @@ POLICY = PLAN.POLICY
 
 
 class PolicyTests(unittest.TestCase):
+
+    def test_resolver_catalog_path_has_narrow_resolver_ownership(self):
+        for path in (
+                "crates/shaar/resolver-catalog/tools/catalog.py",
+                "crates/shaar/resolver-catalog/tools/tests/test_catalog.py",
+                "crates/shaar/resolver-catalog/README.md"):
+            result = POLICY.select([path])
+            self.assertEqual([k for k in POLICY.DOMAINS if result["selection"][k]], ["resolver"])
+            self.assertEqual(result["suites"], ["resolver"])
+            self.assertEqual(result["targets"], [])
+            self.assertTrue(result["selection"]["prepare"])
+            self.assertFalse(result["selection"]["rust"])
+            self.assertFalse(result["selection"]["product"])
+            self.assertFalse(result["selection"]["full"])
+
     def test_native_graph_ownership_is_narrow(self):
         result = POLICY.select([".github/probes/native-graph/graph.py"])
         self.assertEqual([key for key in POLICY.DOMAINS if result["selection"][key]], ["native_graph"])
@@ -36,7 +51,7 @@ class PolicyTests(unittest.TestCase):
                          {("shaar", "test", "native_graph_witness"), ("shaar", "lib", "shaar"),
                           ("shaar-p2p", "lib", "shaar_p2p")})
         self.assertTrue(bundled["selection"]["native_graph"])
-        mixed = POLICY.select([".github/probes/native-graph/README.md", "Cargo.toml",
+        mixed = POLICY.select([".github/probes/native-graph/precise/README.md", "Cargo.toml",
                                "crates/shaar/Cargo.toml", "Cargo.lock"])
         self.assertEqual(mixed["targets"], [POLICY.target("shaar"), POLICY.target("shaar-p2p")])
         self.assertFalse(mixed["selection"]["native_graph"])
@@ -131,10 +146,9 @@ class PolicyTests(unittest.TestCase):
         RUNNER.validate(source_target)
         self.assertEqual(source_target, [POLICY.target("shaar", (selector,))])
 
-        listing = ("native_discovery::tests::address::valid: test\n"
-                   "native_discovery::tests::codec::roundtrip: test\n"
-                   "native_discovery::tests::address::ignored: test\n"
-                   "network::unrelated: test\n")
+        listing = "".join(case + ": test\n" for case in (
+            "native_discovery::tests::address::valid", "native_discovery::tests::codec::roundtrip",
+            "native_discovery::tests::address::ignored", "network::unrelated"))
         ignored = "native_discovery::tests::address::ignored: test\n"
         selected, skipped = RUNNER.selected_cases(listing, ignored, [selector])
         self.assertEqual(selected, ["native_discovery::tests::address::valid", "native_discovery::tests::codec::roundtrip"])
@@ -402,15 +416,18 @@ class PolicyTests(unittest.TestCase):
         result = POLICY.select(paths)
         self.assertEqual(result, POLICY.select(list(reversed(paths))))
         self.assertEqual(len(result["targets"]), 1)
-        self.assertEqual(result["targets"][0]["filters"],
-                         ["discovery::roles::", "discovery::roles::infrastructure::tests::contacts::"])
+        filters = ["discovery::roles::", "discovery::roles::infrastructure::tests::contacts::"]
+        self.assertEqual(result["targets"][0]["filters"], filters)
 
-    def test_full_is_all_explicit_proofs_without_targeted_double_execution(self):
+    def test_full_scope_is_all_explicit_proofs_and_keeps_full_ownership(self):
         result = POLICY.select([], full=True)
-        self.assertTrue(all(result["selection"][key] for key in POLICY.DOMAINS))
-        self.assertTrue(result["selection"]["full"])
-        self.assertFalse(result["targets"])
-        self.assertEqual(result["suites"], ["full"])
+        self.assertTrue(all(result["selection"][key] for key in (*POLICY.DOMAINS, "full")))
+        self.assertEqual((result["suites"], result["targets"]), (["full"], []))
+        for paths in (["unowned/source.txt"], ["crates/shaar/resolver-catalog/tools/catalog.py"]):
+            with self.subTest(paths=paths):
+                selected = POLICY.select(paths, full=True)
+                self.assertEqual((selected["suites"], selected["selection"]["full"]),
+                                 (["full"], True))
 
     def test_commit_values_cannot_be_git_options_or_shell(self):
         for value in ("--help", "$(command)", "a" * 39, "0" * 40, None):
@@ -486,10 +503,9 @@ class GitTests(unittest.TestCase):
     def test_native_discovery_shared_obligation_survives_policy_only_repair_push(self):
         base = self.commit_file("common.rs", "one")
         self.git("update-ref", "refs/remotes/ci-upstream/develop", base)
-        failed = self.commit_file("crates/shaar/src/native_discovery/tests/address.rs", "native test")
-        failed = self.commit_file("crates/shaar/src/lib.rs", "shared wiring")
-        failed = self.commit_file("crates/shaar/Cargo.toml", "manifest")
-        failed = self.commit_file("Cargo.lock", "lock")
+        for name in ("crates/shaar/src/native_discovery/tests/address.rs", "crates/shaar/src/lib.rs",
+                     "crates/shaar/Cargo.toml", "Cargo.lock"):
+            failed = self.commit_file(name, "fixture")
         head = self.commit_file(".github/ci/policy.py", "policy repair")
         result = PLAN.plan("push", self.event(failed, head, "refs/heads/feature"), head)
         self.assertEqual(result["base"], base)
@@ -627,44 +643,24 @@ class ControlTransportTests(unittest.TestCase):
 
     def test_control_rejects_missing_malformed_mismatched_and_oversized_inputs(self):
         original = self.tranche()
-        mutations = []
-        missing = dict(original)
-        del missing["base"]
-        mutations.append(missing)
-        missing_selection = dict(original)
-        del missing_selection["selection"]
-        mutations.append(missing_selection)
-        malformed_boolean = dict(original, selection=dict(original["selection"]))
-        malformed_boolean["selection"]["license"] = 1
-        mutations.append(malformed_boolean)
-        unknown_selection = dict(original, selection=dict(original["selection"]))
-        unknown_selection["selection"]["unknown"] = False
-        mutations.append(unknown_selection)
-        mutations.append(None)
-        malformed_selection = dict(original, selection=None)
-        mutations.append(malformed_selection)
-        scope_mismatch = dict(original, scope="full")
-        mutations.append(scope_mismatch)
-        malformed = dict(original, head="z" * 40)
-        mutations.append(malformed)
-        zero_head = dict(original, head="0" * 40)
-        mutations.append(zero_head)
-        bad_base = dict(original, base="z" * 40)
-        mutations.append(bad_base)
-        null_base = dict(original, base=None)
-        mutations.append(null_base)
-        checkout_mismatch = dict(original, checkout="a" * 40)
-        mutations.append(checkout_mismatch)
+        selection = original["selection"]
+        mutations = [
+            {key: value for key, value in original.items() if key != "base"},
+            {key: value for key, value in original.items() if key != "selection"}, None,
+            dict(original, selection=None), dict(original, scope="full"),
+            dict(original, head="z" * 40), dict(original, head="0" * 40),
+            dict(original, base="z" * 40), dict(original, base=None),
+            dict(original, checkout="a" * 40),
+            dict(original, selection=dict(selection, license=1)),
+            dict(original, selection=dict(selection, unknown=False)),
+        ]
         with tempfile.TemporaryDirectory() as directory:
             for index, result in enumerate(mutations):
-                receipt = Path(directory) / (str(index) + ".json")
-                output = Path(directory) / (str(index) + ".output")
-                summary = Path(directory) / (str(index) + ".summary")
+                paths = [Path(directory) / (str(index) + suffix)
+                         for suffix in (".json", ".output", ".summary")]
                 with self.subTest(index=index), self.assertRaises(ValueError):
-                    PLAN.write_outputs(result, self.head, receipt, output, summary)
-                self.assertFalse(receipt.exists())
-                self.assertFalse(output.exists())
-                self.assertFalse(summary.exists())
+                    PLAN.write_outputs(result, self.head, *paths)
+                self.assertFalse(any(path.exists() for path in paths))
         with patch.object(PLAN, "CONTROL_LIMIT", 1):
             with self.assertRaisesRegex(ValueError, "bounded transport"):
                 PLAN.serialize_outputs(original, self.head)
@@ -696,5 +692,9 @@ class ControlTransportTests(unittest.TestCase):
                                  ("targeted", self.head, self.base, self.head))
 
 
-if __name__ == "__main__":
-    unittest.main()
+def load_tests(loader, tests, pattern):
+    sys.path.insert(0, "crates/shaar/resolver-catalog/tools")
+    for name in ("tests.test_catalog", "tests.test_lineage_contract", "tests.test_operators"):
+        tests.addTests(loader.loadTestsFromName(name))
+    sys.path.pop(0)
+    return tests
