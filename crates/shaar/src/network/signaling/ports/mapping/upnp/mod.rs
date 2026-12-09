@@ -43,6 +43,53 @@ const NO_SUCH_ENTRY: u16 = 714;
 /// Bound of the request for the external address that follows a grant.
 const EXTERNAL_BUDGET: Duration = Duration::from_millis(500);
 
+/// Test-only count of the logical SSDP search invocations, keyed by the fake endpoint's
+/// `ssdp` address, so parallel tests against other fakes never interfere. The test fake
+/// registers its endpoint before any mapping and unregisters it on drop, which bounds the
+/// map to the endpoints that are actually alive.
+#[cfg(test)]
+static SEARCH_INVOCATIONS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<SocketAddr, usize>>,
+> = std::sync::OnceLock::new();
+
+/// Registers the test fake's `ssdp` endpoint with a fresh invocation counter of zero.
+#[cfg(test)]
+pub(super) fn note_search_endpoint(ssdp: SocketAddr) {
+    SEARCH_INVOCATIONS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap()
+        .insert(ssdp, 0);
+}
+
+/// Removes the endpoint's counter when its fake is dropped.
+#[cfg(test)]
+pub(super) fn forget_search_endpoint(ssdp: SocketAddr) {
+    if let Some(map) = SEARCH_INVOCATIONS.get() {
+        map.lock().unwrap().remove(&ssdp);
+    }
+}
+
+/// The count of logical `search` invocations against `ssdp` so far; zero when the fake at
+/// `ssdp` is gone or never registered.
+#[cfg(test)]
+pub(super) fn search_invocations(ssdp: SocketAddr) -> usize {
+    SEARCH_INVOCATIONS
+        .get()
+        .and_then(|map| map.lock().unwrap().get(&ssdp).copied())
+        .unwrap_or(0)
+}
+
+/// Counts exactly one logical search invocation; the retransmission loop below is excluded.
+#[cfg(test)]
+fn count_search_invocation(ssdp: SocketAddr) {
+    let mut map = SEARCH_INVOCATIONS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap();
+    *map.entry(ssdp).or_insert(0) += 1;
+}
+
 /// The control endpoint of the mapping service of one gateway.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Igd {
@@ -79,6 +126,8 @@ async fn discover(ssdp: SocketAddr, deadline: Instant) -> Result<Igd, MapError> 
 /// One SSDP search for the gateway, sent again with doubling waits; the `LOCATION` of the first
 /// answer that comes from the gateway's address.
 async fn search(ssdp: SocketAddr, deadline: Instant) -> Result<String, MapError> {
+    #[cfg(test)]
+    count_search_invocation(ssdp);
     let any = match ssdp {
         SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         SocketAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),

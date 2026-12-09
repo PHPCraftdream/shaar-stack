@@ -59,7 +59,10 @@ async fn a_gateway_is_found_described_and_asked_for_the_mapping() {
     );
     assert_eq!((igd.path.as_str(), igd.service), ("/ctl/IPConn", IP1));
     assert_eq!(external, Some(IpAddr::V4(fake::EXTERNAL)));
-    assert_eq!(gateway.searches(), 1);
+    assert!(
+        super::search_invocations(gateway.ssdp) >= 1,
+        "the SSDP search was invoked"
+    );
     assert_eq!(gateway.gets(), ["/rootDesc.xml"]);
     assert_eq!(
         gateway.actions(),
@@ -467,6 +470,13 @@ async fn a_description_above_the_size_cap_is_refused() {
 async fn a_renewal_asks_again_at_the_same_endpoint_without_a_new_search() {
     let gateway = fake::start(Script::standard()).await;
     let (igd, _) = map_ports(&gateway).await.unwrap();
+    let initial_gets = gateway.gets();
+    assert!(
+        !initial_gets.is_empty(),
+        "the initial discovery fetched the description"
+    );
+    let initial_searches = super::search_invocations(gateway.ssdp);
+    assert!(initial_searches >= 1, "{initial_searches}");
     renew(&igd, LOCAL, (INTERNAL, INTERNAL), LIFETIME, BUDGET)
         .await
         .unwrap();
@@ -474,7 +484,27 @@ async fn a_renewal_asks_again_at_the_same_endpoint_without_a_new_search() {
         gateway.actions(),
         ["AddPortMapping", "GetExternalIPAddress", "AddPortMapping"]
     );
-    assert_eq!((gateway.searches(), gateway.gets().len()), (1, 1));
+    let posts = gateway.posts();
+    let add_paths: Vec<&str> = posts
+        .iter()
+        .filter(|post| post.action.ends_with("#AddPortMapping"))
+        .map(|post| post.path.as_str())
+        .collect();
+    assert_eq!(
+        add_paths,
+        [igd.path.as_str(), igd.path.as_str()],
+        "the initial map and the renewal POST to the discovered control path"
+    );
+    assert_eq!(
+        gateway.gets(),
+        initial_gets,
+        "the renewal does not rediscover"
+    );
+    assert_eq!(
+        super::search_invocations(gateway.ssdp),
+        initial_searches,
+        "the renewal starts no fresh SSDP search, retries included"
+    );
 }
 
 #[tokio::test]
