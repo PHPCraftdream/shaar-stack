@@ -275,8 +275,9 @@ def reduce_metadata(control, candidate):
 
 
 def _normal_edges(parsed):
-    packages, nodes, root = parsed[1], parsed[2], parsed[3]["id"]
-    seen, stack, edges = set(), [root], set()
+    packages, nodes, root = parsed[1], parsed[2], parsed[3]
+    # A vacuous graph (no metadata root) has no edges: it is compared, never skipped.
+    seen, stack, edges = set(), [root["id"]] if root else [], set()
     while stack:
         pid = stack.pop()
         if pid in seen:

@@ -138,6 +138,14 @@ class CheckEdgesTests(unittest.TestCase):
         with self.assertRaisesRegex(AuditError, "unapproved dependency edge: hex"):
             self.check(added=[(("hex", "0.4.3"), ("tokio", "1.54.1"))])
 
+    def test_a_vacuous_graph_has_no_edges_and_still_rejects_an_unapproved_one(self):
+        vacuous = (None, {}, {}, None, {}, {}, {}, "")
+        y.check_edges(vacuous, vacuous)
+        grown = _parsed([(("shaar", "0.1.0"), ("hex", "0.4.3")),
+                         (("hex", "0.4.3"), ("tokio", "1.54.1"))], {})
+        with self.assertRaisesRegex(AuditError, "unapproved dependency edge: hex"):
+            y.check_edges(vacuous, grown)
+
     def test_only_declared_shaar_ygg_direct_edges_are_admitted(self):
         declared = [(("shaar-ygg", "0.1.0"), (name, version)) for name, version in (
             ("iroh", "1.3.0"),
