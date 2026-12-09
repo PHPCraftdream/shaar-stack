@@ -15,7 +15,7 @@ mod budget;
 
 use budget::{
     Budget, BudgetFail, DNS_WINDOW, ResolverFail, WIRE_CEILING, WireFail, dns_deadline_gate,
-    parse_resolver, random_transaction_id, wire,
+    mode_resolver_gate, random_transaction_id, wire,
 };
 use libp2p::identity::Keypair;
 use libp2p::{Multiaddr, PeerId, multiaddr::Protocol};
@@ -29,8 +29,6 @@ use tokio::net::UdpSocket;
 
 /// The one approved Stage A bootstrap name.
 const APPROVED_NAME: &str = "am6.bootstrap.libp2p.io.";
-/// The one approved public resolver endpoint.
-const APPROVED_RESOLVER: &str = "1.1.1.1:53";
 /// The one approved seed peer identity.
 const APPROVED_SEED_PEER: &str = "QmbLHAnMoJPWSCR5Zhtx6BHJX9KiKNN6tpvbUcqanj75Nb";
 /// The one approved seed TCP port.
@@ -199,10 +197,6 @@ fn parse_args<I: Iterator<Item = String>>(mut args: I) -> Result<Args, StageFail
     let seed_peer = seed_peer.ok_or(StageFail::Usage("missing --seed-peer"))?;
     let seed_port = seed_port.ok_or(StageFail::Usage("missing --seed-port"))?;
     if public {
-        // Exact string table before parsing: no alternate spelling of the
-        // approved endpoint (for example `:053`) may slip through a parsed
-        // comparison.
-        expect_table(&resolver_raw, APPROVED_RESOLVER)?;
         if seed_peer.to_string() != APPROVED_SEED_PEER {
             return Err(StageFail::Usage("public seed peer differs from the table"));
         }
@@ -210,11 +204,10 @@ fn parse_args<I: Iterator<Item = String>>(mut args: I) -> Result<Args, StageFail
             return Err(StageFail::Usage("public seed port differs from the table"));
         }
     }
-    // Shared endpoint gate: public mode has already passed the exact raw
-    // comparison; loopback mode requires only that the parsed address IP be
-    // exactly loopback with a nonzero port (an owned test resolver binds an
-    // ephemeral port).
-    let resolver = parse_resolver(&resolver_raw).map_err(|fail| match fail {
+    // Mode/resolver gate, before any socket is created: public mode keeps the
+    // strict approved-endpoint contract; loopback mode accepts only a
+    // nonzero-port loopback endpoint and rejects anything else.
+    let resolver = mode_resolver_gate(public, &resolver_raw).map_err(|fail| match fail {
         ResolverFail::NotApproved => {
             StageFail::Usage("resolver is not the approved public endpoint or loopback")
         }

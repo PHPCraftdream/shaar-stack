@@ -5,6 +5,19 @@ fn canary_panic(context: &str) -> ! {
     panic!("{context}: collection must never dial a referred peer");
 }
 
+fn check_quiet_canary(event: SwarmEvent<MetadataEvent>) {
+    match event {
+        SwarmEvent::IncomingConnection { .. }
+        | SwarmEvent::IncomingConnectionError { .. }
+        | SwarmEvent::ConnectionEstablished { .. }
+        | SwarmEvent::ConnectionClosed { .. } => canary_panic(&format!("{event:?}")),
+        SwarmEvent::ListenerError { .. } | SwarmEvent::ListenerClosed { .. } => {
+            panic!("canary listener unavailable: {event:?}")
+        }
+        _ => {}
+    }
+}
+
 #[path = "discovery.rs"]
 mod discovery;
 #[path = "discovery_public.rs"]

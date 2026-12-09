@@ -34,11 +34,16 @@ SUITES = {
     "carrier-admission": ("shaar-p2p", ("carrier_destination_",)),
     "roles": ("shaar-p2p", ("discovery::roles::",)),
     "contacts": ("shaar-p2p", ("discovery::roles::infrastructure::tests::contacts::",)),
-    "discovery-config": ("shaar-p2p", ("discovery::tests::", "discovery_address_")),
+    "discovery-config": ("shaar-p2p", (
+        "discovery::tests::", "discovery::canonical_tests::", "discovery_address_",
+    )),
     "addresses": ("shaar-p2p", ("discovery_address_",)),
     "destination-guard": ("shaar-p2p", ("destination_guard_",)),
     "owned-dns": ("shaar-p2p", ("owned_dns_", "wire_dns_")),
-    "carrier-relay": ("shaar-p2p", ("carrier::driver::relay::", "carrier::driver::relay_")),
+    "carrier-relay": ("shaar-p2p", (
+        "carrier::driver::relay::", "carrier::driver::relay_retention_tests::",
+        "carrier::driver::relay_roles_tests::",
+    )),
     "relay-gate": ("shaar-p2p", ("carrier::driver::roles_gate_tests::", "carrier::driver::roles_tests::",
                                  "infrastructure::tests::identification::handoff::")),
     "relay-measure": ("shaar-p2p", ("carrier::driver::relay_measure_budget::",)),

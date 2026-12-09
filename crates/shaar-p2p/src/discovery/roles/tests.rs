@@ -526,6 +526,7 @@ fn destination_roles_infrastructure_fixture_pins_the_numeric_dial_endpoint() {
         .allow_infrastructure_fixture(key, root_address.as_ref(), fixture, now)
         .unwrap();
     let view = owner.view();
+    let _root = view.root_lease(root_address.as_ref()).unwrap();
     let public: libp2p::Multiaddr = format!("/ip4/9.9.9.9/tcp/4001/p2p/{p}").parse().unwrap();
     assert!(view.numeric_lease(public.as_ref()).is_err());
     let loopback: libp2p::Multiaddr = format!("/ip4/127.0.0.1/tcp/41000/p2p/{p}").parse().unwrap();

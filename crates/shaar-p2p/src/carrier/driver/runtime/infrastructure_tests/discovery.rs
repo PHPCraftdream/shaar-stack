@@ -323,8 +323,8 @@ async fn carrier_discovery_collection_records_bounded_typed_referrals_without_di
                     source.core.event(event).unwrap();
                 },
                 _ = seed.swarm.select_next_some() => {},
-                event = canary.swarm.select_next_some() => canary_panic(&format!("{event:?}")),
-                event = extra.swarm.select_next_some() => canary_panic(&format!("{event:?}")),
+                event = canary.swarm.select_next_some() => check_quiet_canary(event),
+                event = extra.swarm.select_next_some() => check_quiet_canary(event),
                 _ = tokio::time::sleep_until(deadline) => panic!("referral collection deadline"),
             }
         };
@@ -444,9 +444,9 @@ async fn carrier_discovery_collection_exact_budget_plus_one_retains_two_of_three
                     source.core.event(event).unwrap();
                 },
                 _ = seed.swarm.select_next_some() => {},
-                event = canary_a.swarm.select_next_some() => canary_panic(&format!("{event:?}")),
-                event = canary_b.swarm.select_next_some() => canary_panic(&format!("{event:?}")),
-                event = canary_c.swarm.select_next_some() => canary_panic(&format!("{event:?}")),
+                event = canary_a.swarm.select_next_some() => check_quiet_canary(event),
+                event = canary_b.swarm.select_next_some() => check_quiet_canary(event),
+                event = canary_c.swarm.select_next_some() => check_quiet_canary(event),
                 _ = tokio::time::sleep_until(deadline) => {
                     panic!("budget referral collection deadline")
                 },
@@ -535,12 +535,19 @@ async fn carrier_discovery_collection_cancellation_closes_seed_without_dialing_r
                     }
                 },
                 _ = seed.swarm.select_next_some() => {},
-                event = canary.swarm.select_next_some() => canary_panic(&format!("{event:?}")),
+                event = canary.swarm.select_next_some() => check_quiet_canary(event),
                 _ = tokio::time::sleep_until(deadline) => {
                     panic!("collection seed connection deadline")
                 },
             }
         };
+        while !seed.swarm.is_connected(&handle.peer_id()) {
+            tokio::select! {
+                event = seed.swarm.select_next_some() => {},
+                event = canary.swarm.select_next_some() => check_quiet_canary(event),
+                _ = tokio::time::sleep_until(deadline) => panic!("remote seed not established"),
+            }
+        }
         drop(result);
         {
             let driving = source
@@ -557,7 +564,7 @@ async fn carrier_discovery_collection_cancellation_closes_seed_without_dialing_r
                             break;
                         }
                     },
-                    event = canary.swarm.select_next_some() => canary_panic(&format!("{event:?}")),
+                    event = canary.swarm.select_next_some() => check_quiet_canary(event),
                     _ = tokio::time::sleep_until(deadline) => {
                         panic!("collection cancellation close boundary")
                     },
@@ -626,7 +633,7 @@ async fn carrier_discovery_collection_repeat_identify_never_starts_a_second_quer
         }
         let connection = connection.unwrap();
         timeout(DEADLINE, async {
-            while !source.core.discovery_query_started() {
+            while source.core.discovery_query_id().is_none() {
                 tokio::select! {
                     event = source.core.swarm.select_next_some() => {
                         guard_collection_dial(&event, seed.peer);

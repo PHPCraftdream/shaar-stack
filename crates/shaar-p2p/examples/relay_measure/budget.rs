@@ -102,6 +102,22 @@ pub fn parse_resolver(raw: &str) -> Result<SocketAddr, ResolverFail> {
         Err(ResolverFail::NotApproved)
     }
 }
+/// Pure mode/resolver gate applied before any socket is created: loopback
+/// mode accepts only a nonzero-port IPv4 loopback endpoint (production binds
+/// an IPv4 loopback socket, so IPv6 loopback is unreachable), while public mode
+/// keeps the unchanged strict approved-resolver contract (exact raw string
+/// first, then the approved endpoint via `parse_resolver`).
+pub fn mode_resolver_gate(public: bool, raw: &str) -> Result<SocketAddr, ResolverFail> {
+    if public && raw != "1.1.1.1:53" {
+        return Err(ResolverFail::NotApproved);
+    }
+    let address = parse_resolver(raw)?;
+    if !public && !(address.is_ipv4() && address.ip().is_loopback()) {
+        return Err(ResolverFail::NotApproved);
+    }
+    Ok(address)
+}
+
 /// Receive buffers are one byte larger than the wire ceiling so an oversized
 /// datagram is detected instead of silently truncated.
 pub const WIRE_CEILING: usize = 512;
@@ -243,15 +259,23 @@ pub struct Budget {
 }
 
 impl Budget {
-    /// Starts the absolute stage window at `now`.
+    /// Starts the absolute stage window at `now`; `now` is also retained as
+    /// the elapsed measurement start so receipts measure from construction.
     pub fn new(now: Instant) -> Self {
-        Self::with_deadline(now + STAGE_WINDOW)
+        Self::initialize(now, now + STAGE_WINDOW)
     }
 
-    /// A budget whose stage window already ends at `deadline`.
+    /// A budget whose stage window already ends at `deadline`; elapsed time
+    /// is measured from construction.
     pub fn with_deadline(deadline: Instant) -> Self {
+        Self::initialize(Instant::now(), deadline)
+    }
+
+    /// Shared initialization: `started` is the elapsed origin and `deadline`
+    /// the absolute stage window end; every counter begins at zero.
+    fn initialize(started: Instant, deadline: Instant) -> Self {
         Self {
-            started: Instant::now(),
+            started,
             deadline,
             admitted_sent_packets: 0,
             admitted_sent_bytes: 0,

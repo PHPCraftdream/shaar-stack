@@ -1,6 +1,6 @@
 use super::{
     Budget, BudgetFail, Instant, ResolverFail, TXID, WIRE_CEILING, WireFail, dns_deadline_gate,
-    parse_resolver, random_transaction_id, txid_from_entropy, wire,
+    mode_resolver_gate, parse_resolver, random_transaction_id, txid_from_entropy, wire,
 };
 use hickory_resolver::proto::op::{Message, MessageType, OpCode};
 use hickory_resolver::proto::rr::rdata::A;
@@ -120,6 +120,38 @@ fn resolver_gate_accepts_public_exact_and_loopback_any_port() {
     assert_eq!(
         parse_resolver("not-an-address"),
         Err(ResolverFail::NotSocketAddr)
+    );
+}
+
+/// `elapsed_ms` measures from the budget's start instant: a budget
+/// constructed on a known past `Instant` reports at least that age.
+#[test]
+fn receipt_elapsed_ms_measures_from_construction_instant() {
+    let started = Instant::now() - Duration::from_secs(2);
+    let budget = Budget::new(started);
+    assert!(
+        budget.receipt().elapsed_ms >= 2_000,
+        "elapsed_ms must reflect at least the 2-second construction offset"
+    );
+}
+
+/// The shared production mode gate in loopback mode accepts any nonzero-port
+/// loopback endpoint, but refuses a parseable non-loopback address: the
+/// approved public resolver is not approved for loopback mode.
+#[test]
+fn mode_resolver_gate_loopback_mode_refuses_public_endpoint() {
+    assert_eq!(
+        mode_resolver_gate(false, "127.0.0.1:53531"),
+        Ok(SocketAddr::from(([127, 0, 0, 1], 53531)))
+    );
+    assert_eq!(
+        mode_resolver_gate(false, "1.1.1.1:53"),
+        Err(ResolverFail::NotApproved)
+    );
+    // IPv6 loopback is refused: production binds an IPv4 loopback socket.
+    assert_eq!(
+        mode_resolver_gate(false, "[::1]:53531"),
+        Err(ResolverFail::NotApproved)
     );
 }
 

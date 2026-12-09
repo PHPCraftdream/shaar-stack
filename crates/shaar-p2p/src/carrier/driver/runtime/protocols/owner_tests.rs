@@ -110,3 +110,64 @@ async fn discovery_completion_retires_expired_epoch_before_reply_even_without_ti
     carrier.run(async {}).await.unwrap();
     view.join_infrastructure_release().await;
 }
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn discovery_failed_seed_rpc_does_not_complete_collection() {
+    let seed = Keypair::generate_ed25519().public().to_peer_id();
+    let config = DiscoveryConfig::new(
+        vec![(seed, "/dns4/owned.example./tcp/4001".parse().unwrap())],
+        vec!["127.0.0.1:53".parse().unwrap()],
+    )
+    .unwrap();
+    let (mut carrier, _handle, _incoming) = Carrier::bind_with_discovery(
+        Keypair::generate_ed25519(),
+        "127.0.0.1:0".parse().unwrap(),
+        vec![],
+        config,
+    )
+    .unwrap();
+    carrier
+        .core
+        .listening
+        .send_replace(Some("127.0.0.1:4001".parse().unwrap()));
+    let (reply, mut result) = oneshot::channel();
+    carrier.core.start_collection(reply);
+    let operation = carrier.core.discovery_operation.as_ref().unwrap();
+    let epoch = operation.epoch;
+    assert!(operation.collection.is_some() && operation.reply.is_none());
+    let query = super::super::start_query(
+        &mut carrier.core.swarm.behaviour_mut().inner.protocols,
+        *carrier.core.swarm.local_peer_id(),
+    )
+    .unwrap();
+    carrier.core.discovery_operation.as_mut().unwrap().query = Some(query);
+    // The seed answered zero RPCs: a matched empty response is not success.
+    let unanswered = kad::Event::OutboundQueryProgressed {
+        id: query,
+        result: kad::QueryResult::GetClosestPeers(Ok(kad::GetClosestPeersOk {
+            key: Vec::new(),
+            peers: Vec::new(),
+        })),
+        stats: kad::QueryStats::empty(),
+        step: kad::ProgressStep {
+            count: std::num::NonZeroUsize::new(1).unwrap(),
+            last: true,
+        },
+    };
+    carrier.core.discovery_query_event(unanswered);
+    let error = result.await.unwrap().unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert_eq!(error.to_string(), "discovery seed RPC did not answer");
+    assert!(carrier.core.discovery_operation.is_none());
+    let view = carrier
+        .core
+        .swarm
+        .behaviour()
+        .inner
+        .admission
+        .roles_view()
+        .unwrap();
+    assert!(!view.discovery_epoch_active(epoch, Instant::now()));
+    carrier.run(async {}).await.unwrap();
+    view.join_infrastructure_release().await;
+}

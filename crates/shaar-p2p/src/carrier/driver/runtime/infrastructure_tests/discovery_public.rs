@@ -24,7 +24,8 @@ async fn carrier_discovery_collection_public_api_loopback_fixture_reports_zero_c
         let mut canary = MetadataServer::new().await;
         let seed_root = root(seed.peer, seed.address.port());
         seed.swarm.remove_external_address(&multiaddr(seed.address));
-        let (carrier, handle, _incoming) = carrier(&dns, vec![(seed.peer, seed_root)]);
+        let (mut carrier, handle, _incoming) = carrier(&dns, vec![(seed.peer, seed_root)]);
+        carrier.core.discovery_witnesses[0] = Some((seed.peer, seed.address));
         seed.swarm
             .behaviour_mut()
             .kad
@@ -63,7 +64,7 @@ async fn carrier_discovery_collection_public_api_loopback_fixture_reports_zero_c
                     tokio::select! {
                         collected = &mut collecting => break collected,
                         event = canary.swarm.select_next_some() => {
-                            canary_panic(&format!("{event:?}"))
+                            check_quiet_canary(event)
                         },
                         _ = seed.swarm.select_next_some() => {},
                     }
@@ -128,29 +129,29 @@ async fn carrier_discovery_public_referral_numeric_candidate_dials_loopback_cana
         let seed_root = root(seed.peer, seed.address.port());
         seed.swarm.remove_external_address(&multiaddr(seed.address));
         let (mut source, handle, _incoming) = carrier(&dns, vec![(seed.peer, seed_root)]);
+        let candidate = Keypair::generate_ed25519().public().to_peer_id();
+        assert_ne!(candidate, canary.peer, "candidate is a distinct identity");
         source.core.discovery_witnesses = [
             Some((seed.peer, seed.address)),
-            Some((canary.peer, canary.address)),
+            Some((candidate, canary.address)),
             None,
             None,
         ];
         let pin: libp2p::Multiaddr = format!(
             "/ip4/8.8.8.8/tcp/{}/p2p/{}",
             canary.address.port(),
-            canary.peer
+            candidate
         )
         .parse()
         .unwrap();
-        seed.swarm
-            .behaviour_mut()
-            .kad
-            .add_address(&canary.peer, pin);
+        seed.swarm.behaviour_mut().kad.add_address(&candidate, pin);
         let (reply, mut result) = oneshot::channel();
         source.core.command(Command::Discover(reply));
         let deadline = source.core.discovery_deadline().unwrap();
         let mut accepts = 0usize;
         let mut accepted_loopback = None;
-        let _relays = loop {
+        let mut wrong_peer = false;
+        let relays = loop {
             source.core.discovery_tick(Instant::now());
             tokio::select! {
                 discovered = &mut result => break discovered.unwrap().unwrap(),
@@ -158,9 +159,19 @@ async fn carrier_discovery_public_referral_numeric_candidate_dials_loopback_cana
                     if let SwarmEvent::Behaviour(BehaviourEvent::Dial(options)) = &event {
                         let target = options.get_peer_id();
                         assert!(
-                            target == Some(seed.peer) || target == Some(canary.peer),
+                            target == Some(seed.peer) || target == Some(candidate),
                             "unexpected dial target {target:?} before source.core.event"
                         );
+                    }
+                    if let SwarmEvent::OutgoingConnectionError {
+                        peer_id: Some(expected),
+                        error: libp2p::swarm::DialError::WrongPeerId { obtained, .. },
+                        ..
+                    } = &event
+                        && *expected == candidate
+                        && *obtained == canary.peer
+                    {
+                        wrong_peer = true;
                     }
                     if let SwarmEvent::ConnectionEstablished { peer_id, .. } = &event
                         && *peer_id == canary.peer
@@ -206,7 +217,52 @@ async fn carrier_discovery_public_referral_numeric_candidate_dials_loopback_cana
             )),
             "accepted candidate connection arrived over loopback"
         );
-        assert!(source.core.discovery_operation.is_none());
+        // The WrongPeerId rejection can land after the discovery result, so
+        // extend the bounded drain over the source swarm until it is observed.
+        // The canary must keep driving after IncomingConnection or the Noise
+        // handshake can stall before WrongPeerId is observed.
+        if !wrong_peer {
+            timeout(Duration::from_secs(5), async {
+                while !wrong_peer {
+                    tokio::select! {
+                        event = source.core.swarm.select_next_some() => {
+                            if let SwarmEvent::OutgoingConnectionError {
+                                peer_id: Some(expected),
+                                error: libp2p::swarm::DialError::WrongPeerId { obtained, .. },
+                                ..
+                            } = &event
+                                && *expected == candidate
+                                && *obtained == canary.peer
+                            {
+                                wrong_peer = true;
+                            }
+                            source.core.event(event).unwrap();
+                        },
+                        event = canary.swarm.select_next_some() => {
+                            if let SwarmEvent::IncomingConnection { send_back_addr, .. } = event {
+                                accepts += 1;
+                                accepted_loopback = Some(send_back_addr);
+                            }
+                        },
+                    }
+                }
+            })
+            .await
+            .expect("candidate dial rejection at the canary was never observed");
+        }
+        assert!(
+            wrong_peer,
+            "candidate dial must be rejected at the canary on peer identity"
+        );
+        assert!(
+            relays.is_empty(),
+            "no relay survives the identity rejection"
+        );
+        assert_eq!(
+            source.core.discovery_deadline(),
+            Some(deadline),
+            "discovery deadline remains armed"
+        );
         assert!(handle.links().borrow().is_empty());
         shutdown(source, &handle).await;
         seed.shutdown().await;
@@ -215,6 +271,92 @@ async fn carrier_discovery_public_referral_numeric_candidate_dials_loopback_cana
             dns.shutdown().await,
             1,
             "one seed DNS resolution; the candidate dial is numeric, never DNS"
+        );
+    })
+    .await
+    .unwrap();
+}
+
+/// Collection success on the public path is gated on exactly one answered seed
+/// RPC, not on a non-empty referral vector: the authenticated seed owns no
+/// other Kademlia entry, so its FIND_NODE answer carries zero referrals, and
+/// the production `CarrierHandle::collect_referrals` call must still complete
+/// with an empty result. A gate that required any referral — or that rejected a
+/// zero-referral success — would leave this collection unsettled past the
+/// budget window and fail here. The only fixture witness set is the seed
+/// loopback permit needed to reach the owned seed root; unlike the fixture test
+/// above, the seed's Kademlia table holds no referral at all.
+#[tokio::test(flavor = "current_thread")]
+async fn carrier_discovery_collection_public_api_succeeds_on_one_seed_rpc_with_zero_referrals() {
+    timeout(Duration::from_secs(40), async {
+        use crate::carrier::driver::relay_measure_budget::Budget;
+        let dns = Dns::new().await;
+        let mut seed = MetadataServer::new().await;
+        let seed_root = root(seed.peer, seed.address.port());
+        seed.swarm.remove_external_address(&multiaddr(seed.address));
+        let (mut carrier, handle, _incoming) = carrier(&dns, vec![(seed.peer, seed_root)]);
+        carrier.core.discovery_witnesses[0] = Some((seed.peer, seed.address));
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let mut runner = tokio::spawn(carrier.run(async move {
+            let _ = stop_rx.await;
+        }));
+        let mut budget = Budget::new(std::time::Instant::now());
+        budget.charge_deadline().expect("stage window is open");
+        timeout(DEADLINE, async {
+            while handle.listening.borrow().is_none() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let ready = timeout(DEADLINE, handle.local_addr())
+            .await
+            .expect("listener ready")
+            .expect("published listener");
+        assert!(ready.ip().is_loopback());
+        budget.charge_deadline().expect("pre-collection boundary");
+        budget.charge_dial().expect("one-shot logical dial charge");
+        budget
+            .charge_find_node()
+            .expect("one-shot logical FIND_NODE charge");
+        let collected = {
+            let collecting_handle = handle.clone();
+            let collecting = collecting_handle.collect_referrals();
+            tokio::pin!(collecting);
+            tokio::time::timeout(budget.remaining().min(Duration::from_secs(20)), async {
+                loop {
+                    tokio::select! {
+                        collected = &mut collecting => break collected,
+                        _ = seed.swarm.select_next_some() => {},
+                    }
+                }
+            })
+            .await
+            .expect("collection inside the budget window")
+            .expect("collection succeeded on one seed RPC with zero referrals")
+        };
+        assert!(
+            collected.is_empty(),
+            "seed-only topology must yield no referrals"
+        );
+        assert!(
+            collected.iter().all(|(peer, _)| *peer != seed.peer),
+            "seed endpoint excluded"
+        );
+        let receipt = budget.receipt();
+        assert!(receipt.dial_charged && receipt.find_node_charged);
+        drop(handle);
+        let _ = stop_tx.send(());
+        timeout(DEADLINE, &mut runner)
+            .await
+            .expect("carrier close inside the deadline")
+            .expect("carrier task joined")
+            .expect("carrier stopped cleanly");
+        seed.shutdown().await;
+        assert_eq!(
+            dns.shutdown().await,
+            1,
+            "exactly one seed DNS resolution and no further lookups"
         );
     })
     .await

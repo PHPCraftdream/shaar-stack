@@ -204,14 +204,6 @@ impl Core {
             .map(|operation| operation.deadline)
     }
 
-    /// True exactly once the single FIND_NODE query of the epoch has started.
-    #[cfg(test)]
-    pub(in super::super) fn discovery_query_started(&self) -> bool {
-        self.discovery_operation
-            .as_ref()
-            .is_some_and(|operation| operation.query.is_some())
-    }
-
     /// The bound FIND_NODE query id, if the query has started.
     #[cfg(test)]
     pub(in super::super) fn discovery_query_id(&self) -> Option<kad::QueryId> {
@@ -513,7 +505,11 @@ impl Core {
 
     pub(in super::super) fn discovery_query_event(&mut self, event: kad::Event) {
         let kad::Event::OutboundQueryProgressed {
-            id, step, result, ..
+            id,
+            step,
+            result,
+            stats,
+            ..
         } = &event
         else {
             return;
@@ -535,9 +531,15 @@ impl Core {
             super::reject_unowned_query(&mut self.swarm.behaviour_mut().inner.protocols, event);
             return;
         }
-        // Only a successfully answered FIND_NODE query completes the epoch;
-        // an error result means the seed RPC never answered: fail, not succeed.
-        let answered = matches!(result, kad::QueryResult::GetClosestPeers(Ok(_)));
+        // Only a successfully answered FIND_NODE query completes the epoch; an
+        // error result means the seed RPC never answered. A collection epoch
+        // additionally requires one answered seed RPC; an empty list is fine.
+        let collecting = self
+            .discovery_operation
+            .as_ref()
+            .is_some_and(|operation| operation.collection.is_some());
+        let answered = matches!(result, kad::QueryResult::GetClosestPeers(Ok(_)))
+            && (!collecting || stats.num_successes() == 1);
         if step.last {
             if !answered {
                 self.stop_discovery(io::Error::new(
