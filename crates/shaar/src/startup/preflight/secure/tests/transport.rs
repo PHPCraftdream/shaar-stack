@@ -1,0 +1,208 @@
+//! End-to-end transport tests over loopback fixtures only, in real time:
+//! exact DoH/DoT answers, identity failures with zero questions, split DoT
+//! frames, typed DoH failures, deadline, cancellation, and flood rejection.
+
+use std::net::Ipv4Addr;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use super::super::transport::{Kind, Limits, Resolver, WireError, ask_a};
+use super::super::wire::build_question;
+use super::fixtures::{self, DohMode, DotMode};
+
+const NAME: &str = "peer.example.test";
+
+/// The exact wire bytes the client must send for `NAME`: one IN A question
+/// with the attempt's fixed transaction id.
+fn expected_question() -> Vec<u8> {
+    build_question(super::super::transport::QUESTION_ID, NAME)
+        .expect("the test name builds a valid question")
+}
+
+/// A resolver aimed at a running fixture; the catalog name is the fixture's.
+fn make_resolver(server: &fixtures::FixtureServer, kind: Kind) -> Resolver {
+    Resolver {
+        addr: server.addr,
+        tls_name: fixtures::TLS_NAME.to_owned(),
+        kind,
+    }
+}
+
+/// Limits trusting exactly the fixture's own CA root.
+fn limits_with_roots(server: &fixtures::FixtureServer) -> Limits {
+    Limits {
+        extra_roots: Some(fixtures::fixture_roots(&server.ca)),
+        ..Limits::default()
+    }
+}
+
+/// Assert the fixture's socket count returned to zero.
+async fn expect_all_closed(server: &fixtures::FixtureServer) {
+    for _ in 0..100 {
+        if server.opens.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(server.opens.load(Ordering::SeqCst), 0);
+}
+
+/// One DoT attempt against the good fixture, limits supplied by the caller.
+async fn ask_dot(
+    server: &fixtures::FixtureServer,
+    limits: &Limits,
+) -> Result<super::super::wire::AnswerSet, WireError> {
+    let resolver = make_resolver(server, Kind::Dot);
+    ask_a(&resolver, NAME, limits).await
+}
+
+/// One DoH attempt against the good fixture, limits supplied by the caller.
+async fn ask_doh(
+    server: &fixtures::FixtureServer,
+    limits: &Limits,
+) -> Result<super::super::wire::AnswerSet, WireError> {
+    let resolver = make_resolver(
+        server,
+        Kind::Doh {
+            path: fixtures::DOH_PATH.to_owned(),
+        },
+    );
+    ask_a(&resolver, NAME, limits).await
+}
+
+/// The expected single answer address of the fixtures: public, non-special.
+const FIXTURE_ADDRESS: [u8; 4] = [1, 2, 3, 4];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dot_answers_exact_question_and_address() {
+    let server = fixtures::start_dot(DotMode::Answer).await;
+    let limits = limits_with_roots(&server);
+    let set = ask_dot(&server, &limits).await.expect("dot answer");
+    assert_eq!(set.addresses.len(), 1);
+    assert_eq!(set.addresses[0], Ipv4Addr::from(FIXTURE_ADDRESS));
+    assert_eq!(set.min_ttl, 120);
+    let recorded = server.questions.lock().expect("fixture lock").clone();
+    assert_eq!(recorded.len(), 1);
+    // The recorded question bytes are exactly the intended question: its id,
+    // flags, QDCOUNT, name, QTYPE (A), and QCLASS (IN) all match.
+    assert_eq!(recorded[0], expected_question());
+    // The loopback server saw the catalog TLS name as SNI at handshake.
+    assert_eq!(
+        server.sni.lock().expect("fixture lock").as_slice(),
+        &[fixtures::TLS_NAME.to_owned()]
+    );
+    expect_all_closed(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn doh_answers_exact_question_and_address() {
+    let server = fixtures::start_doh(DohMode::Answer).await;
+    let limits = limits_with_roots(&server);
+    let set = ask_doh(&server, &limits).await.expect("doh answer");
+    assert_eq!(set.addresses[0], Ipv4Addr::from(FIXTURE_ADDRESS));
+    let recorded = server.questions.lock().expect("fixture lock").clone();
+    assert_eq!(recorded.len(), 1);
+    // The recorded question bytes are exactly the intended question: its id,
+    // flags, QDCOUNT, name, QTYPE (A), and QCLASS (IN) all match.
+    assert_eq!(recorded[0], expected_question());
+    // The h2 request carried the catalog name as authority over the fixed path,
+    // and the loopback server validated the same name at TLS handshake.
+    assert_eq!(
+        server.requests.lock().expect("fixture lock").as_slice(),
+        &[format!(
+            "https://{}{}",
+            fixtures::TLS_NAME,
+            fixtures::DOH_PATH
+        )]
+    );
+    assert_eq!(
+        server.sni.lock().expect("fixture lock").as_slice(),
+        &[fixtures::TLS_NAME.to_owned()]
+    );
+    expect_all_closed(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn identity_failures_record_zero_questions() {
+    for mode in [DotMode::WrongSan, DotMode::Expired, DotMode::Untrusted] {
+        let server = fixtures::start_dot(mode).await;
+        let limits = limits_with_roots(&server);
+        let error = ask_dot(&server, &limits)
+            .await
+            .expect_err("identity failure");
+        assert_eq!(error, WireError::Identity, "mode {mode:?}");
+        assert!(
+            server.questions.lock().expect("fixture lock").is_empty(),
+            "no DNS question may be recorded on identity failure"
+        );
+        expect_all_closed(&server).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dot_split_frames_still_answer() {
+    let server = fixtures::start_dot(DotMode::SplitFrame).await;
+    let limits = limits_with_roots(&server);
+    let set = ask_dot(&server, &limits).await.expect("split-frame answer");
+    assert_eq!(set.addresses[0], Ipv4Addr::from(FIXTURE_ADDRESS));
+    expect_all_closed(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn doh_typed_http_failures() {
+    let cases = [
+        (DohMode::Redirect, WireError::Http),
+        (DohMode::RateLimited, WireError::Http),
+        (DohMode::WrongContentType, WireError::Http),
+        (DohMode::HugeHeaders, WireError::Http),
+        (DohMode::HugeBody, WireError::Oversize),
+    ];
+    for (mode, expected) in cases {
+        let server = fixtures::start_doh(mode).await;
+        let limits = limits_with_roots(&server);
+        let error = ask_doh(&server, &limits).await.expect_err("typed failure");
+        assert_eq!(error, expected, "mode {mode:?}");
+        expect_all_closed(&server).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn short_deadline_fires_and_socket_closes() {
+    let server = fixtures::start_dot(DotMode::StallAfterQuestion).await;
+    let limits = Limits {
+        attempt: Duration::from_millis(200),
+        ..limits_with_roots(&server)
+    };
+    let error = ask_dot(&server, &limits).await.expect_err("deadline");
+    assert_eq!(error, WireError::Deadline);
+    expect_all_closed(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancellation_mid_handshake_leaves_no_socket() {
+    let server = fixtures::start_dot(DotMode::StallTls).await;
+    let limits = limits_with_roots(&server);
+    {
+        let attempt = ask_dot(&server, &limits);
+        tokio::pin!(attempt);
+        tokio::select! {
+            result = &mut attempt => panic!("stalled TLS must not complete: {result:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
+        // The block's end drops the attempt future, closing its socket.
+    }
+    expect_all_closed(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn endless_flood_is_rejected_oversize() {
+    // The fixture declares a 65535-byte frame and then floods; the client
+    // must cut the stream typed `Oversize` on the declared frame length.
+    // Note: this evidences the frame/message bound, not the 48 KiB socket
+    // byte cap, which the single-frame read path cannot reach.
+    let server = fixtures::start_dot(DotMode::Flood).await;
+    let limits = limits_with_roots(&server);
+    let error = ask_dot(&server, &limits).await.expect_err("flood cut");
+    assert_eq!(error, WireError::Oversize);
+    expect_all_closed(&server).await;
+}
