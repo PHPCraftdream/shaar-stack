@@ -577,6 +577,8 @@ struct HoldsSubscriber {
     _victim: FlightSubscriber,
 }
 
+// Not a plain no-op waker: it owns a subscriber, whose drop is the point of the tests.
+#[allow(clippy::manual_noop_waker)]
 impl Wake for HoldsSubscriber {
     fn wake(self: Arc<Self>) {}
 }
