@@ -24,11 +24,14 @@ mod text;
 mod tests;
 
 use std::fmt;
+use std::net::SocketAddr;
 use std::num::NonZeroU32;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use crate::network::{Activation, Registration, RegistryBudget, RegistryBudgetError, StreamGate};
+use crate::network::{
+    Activation, ForwardError, Registration, RegistryBudget, RegistryBudgetError, ServeReport,
+    Session, StreamGate,
+};
 
 pub use crate::identity::{KeyError, PeerKey};
 pub use crate::network::observe::LogSink;
@@ -65,22 +68,43 @@ pub enum BudgetError {
     ServerBuiltBeforeInstall,
     /// A server supplied zero weight.
     ZeroWeight,
+    /// A server supplied a `weight` that conflicts with its live registration.
+    ConflictingWeight,
     /// Registered weights exceed the representable sum.
     WeightSumOverflow,
+    /// An explicit `program_streams` value conflicts with the installed totals.
+    ConflictingProgramStreams,
+    /// `program_threads` was configured; the field is not enforced in this version.
+    ProgramThreadsRefused,
     /// The registry rejected registration or activation.
     Registry,
+    /// The budget registration was made for a different identity than the
+    /// Server it was attached to.
+    IdentityMismatch,
 }
 
 impl fmt::Display for BudgetError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::ConflictingTotals => "program budget totals conflict with installed totals",
+            Self::ConflictingTotals => {
+                "program_streams conflicts with the installed program budget totals"
+            }
             Self::ServerBuiltBeforeInstall => {
                 "a Server was built before the program budget was installed"
             }
             Self::ZeroWeight => "budget weight must be nonzero",
+            Self::ConflictingWeight => {
+                "budget weight conflicts with the identity's live registration"
+            }
             Self::WeightSumOverflow => "budget weight sum overflows",
+            Self::ConflictingProgramStreams => {
+                "program_streams conflicts with the installed program budget totals"
+            }
+            Self::ProgramThreadsRefused => "program_threads is not enforced in this version",
             Self::Registry => "program budget operation failed",
+            Self::IdentityMismatch => {
+                "the stream budget identity does not match the Server identity"
+            }
         })
     }
 }
@@ -91,6 +115,7 @@ impl From<RegistryBudgetError> for BudgetError {
     fn from(error: RegistryBudgetError) -> Self {
         match error {
             RegistryBudgetError::ZeroWeight => Self::ZeroWeight,
+            RegistryBudgetError::ConflictingWeight => Self::ConflictingWeight,
             RegistryBudgetError::WeightSumOverflow => Self::WeightSumOverflow,
             _ => Self::Registry,
         }
@@ -104,24 +129,89 @@ pub struct ProgramBudget {
     total: ProgramTotals,
 }
 
-static PROGRAM_BUDGET: OnceLock<Mutex<Option<ProgramBudget>>> = OnceLock::new();
-/// Set when a Server was built while no budget was installed: a later `install` would not reach it.
-static UNBUDGETED_SERVER: AtomicBool = AtomicBool::new(false);
+/// The singleton state: the installed budget (before it, `None`) and whether a
+/// Server was built while nothing was installed. Both live behind one mutex, so
+/// the installed-read-or-mark of [`ProgramBudget::for_new_server`] and the
+/// install-or-refuse of [`ProgramBudget::install`] cannot interleave.
+struct BudgetState {
+    budget: Option<ProgramBudget>,
+    unbudgeted_server: bool,
+}
+
+impl BudgetState {
+    const UNINSTALLED: Self = Self {
+        budget: None,
+        unbudgeted_server: false,
+    };
+
+    fn lock() -> std::sync::MutexGuard<'static, Self> {
+        PROGRAM_BUDGET
+            .get_or_init(|| Mutex::new(Self::UNINSTALLED))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+static PROGRAM_BUDGET: OnceLock<Mutex<BudgetState>> = OnceLock::new();
+
+/// Test-only seam for deterministic serialization of the singleton critical
+/// sections: runs `f` while the singleton budget mutex is held, so a
+/// concurrent [`ProgramBudget::install`] provably cannot complete until `f`
+/// returns. The test then observes a mark before releasing the lock, pinning
+/// the "mark wins" interleaving that the barrier-based race test cannot. No
+/// global hook state is added: the guard never leaves this module.
+#[cfg(test)]
+pub(crate) mod budget_test_hooks {
+    /// The locked singleton state; only the mark operation is exposed.
+    pub(crate) struct LockedBudgetState {
+        guard: std::sync::MutexGuard<'static, super::BudgetState>,
+    }
+
+    impl LockedBudgetState {
+        /// Reproduces the mark half of [`ProgramBudget::for_new_server`] for a
+        /// Server built while nothing was installed.
+        pub(crate) fn mark_unbudgeted_server(&mut self) {
+            assert!(
+                super::ProgramBudget::for_new_server_locked(&mut self.guard).is_none(),
+                "no budget is installed before the mark"
+            );
+        }
+    }
+
+    pub(crate) fn lock<R>(f: impl FnOnce(&mut LockedBudgetState) -> R) -> R {
+        let guard = super::BudgetState::lock();
+        f(&mut LockedBudgetState { guard })
+    }
+
+    /// `true` exactly when the singleton budget mutex can be locked right
+    /// now: the test's installer thread reports `false` while the main
+    /// thread holds the lock through [`lock`], proving the blockage without
+    /// any timed wait. Poisoning is not occupancy: `BudgetState::lock`
+    /// recovers from poison, so only a live holder reports `false`.
+    pub(crate) fn try_lock_available() -> bool {
+        let probe = super::PROGRAM_BUDGET
+            .get_or_init(|| super::Mutex::new(super::BudgetState::UNINSTALLED))
+            .try_lock();
+        !matches!(probe, Err(std::sync::TryLockError::WouldBlock))
+    }
+}
 
 impl ProgramBudget {
-    /// The installed budget a new Server joins. A Server built while none is installed is
-    /// remembered under the same lock `install` takes, so the two outcomes cannot interleave.
+    /// The installed budget a new Server joins; under the same lock as
+    /// [`ProgramBudget::install`], remembers that a Server was built without one.
     fn for_new_server() -> Option<Self> {
-        let state = PROGRAM_BUDGET.get_or_init(|| Mutex::new(None));
-        let guard = state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let installed = guard.clone();
-        if installed.is_none() {
-            UNBUDGETED_SERVER.store(true, Ordering::Relaxed);
+        let mut state = BudgetState::lock();
+        Self::for_new_server_locked(&mut state)
+    }
+
+    /// The critical section of [`ProgramBudget::for_new_server`] on an
+    /// already-held singleton state; the test hook runs this exact code.
+    fn for_new_server_locked(state: &mut BudgetState) -> Option<Self> {
+        if let Some(budget) = state.budget.as_ref() {
+            return Some(budget.clone());
         }
-        drop(guard);
-        installed
+        state.unbudgeted_server = true;
+        None
     }
 
     #[cfg(test)]
@@ -137,18 +227,15 @@ impl ProgramBudget {
     /// Installs the budget once; identical totals share the installed budget. Install before
     /// the first Server is built: a Server built earlier is outside the budget, so that fails.
     pub fn install(totals: ProgramTotals) -> Result<Self, BudgetError> {
-        let mut installed = PROGRAM_BUDGET
-            .get_or_init(|| Mutex::new(None))
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(existing) = installed.as_ref() {
+        let mut state = BudgetState::lock();
+        if let Some(existing) = state.budget.as_ref() {
             return if existing.total == totals {
                 Ok(existing.clone())
             } else {
                 Err(BudgetError::ConflictingTotals)
             };
         }
-        if UNBUDGETED_SERVER.load(Ordering::Relaxed) {
+        if state.unbudgeted_server {
             return Err(BudgetError::ServerBuiltBeforeInstall);
         }
         let budget =
@@ -157,14 +244,15 @@ impl ProgramBudget {
             budget,
             total: totals,
         };
-        *installed = Some(handle.clone());
+        state.budget = Some(handle.clone());
         Ok(handle)
     }
 }
 
-/// Registered process budget binding for one Server identity.
+/// Registered process budget binding for one Server identity. Opaque: the
+/// fields are private and the value only moves into a role or a start call.
 #[derive(Clone)]
-pub(crate) struct ServerBudget {
+pub struct ServerBudget {
     budget: RegistryBudget,
     key: PeerKey,
     registration: Registration,
@@ -203,14 +291,101 @@ impl ServerBudget {
         StreamGate::new(self.budget.clone(), &self.key)
     }
 
-    pub(crate) fn activate(&self) -> Result<Activation, BudgetError> {
+    /// The identity this registration was made for; the role compares it
+    /// against its own identity before installing the budget.
+    pub(crate) fn identity_key(&self) -> PeerKey {
+        self.key
+    }
+
+    /// Activates the registered identity for serving and returns the opaque
+    /// RAII guard holding the activation. Dropping the guard deactivates the
+    /// account (giving back its activation refcount), exactly like the
+    /// composed role's lifecycle. Activate once for a whole serving
+    /// lifetime; per-session serving goes through [`ServerBudget::serve_target`].
+    pub fn activate(&self) -> Result<ServerActivation, BudgetError> {
+        self.activate_for_role().map(|activation| ServerActivation {
+            _activation: activation,
+        })
+    }
+
+    /// Role-internal activation returning the raw network guard, so the
+    /// composed role can hold [`Activation`] directly.
+    pub(crate) fn activate_for_role(&self) -> Result<Activation, BudgetError> {
         self.registration.activate().map_err(BudgetError::from)
+    }
+
+    /// Serves one already-accepted session to the fixed loopback `target`
+    /// under this budget's stream gate: the same admission seam the composed
+    /// role uses. The caller keeps the guard from [`ServerBudget::activate`]
+    /// alive for the whole serving lifetime.
+    pub async fn serve_target(
+        &self,
+        session: &mut Session,
+        target: SocketAddr,
+        stop: impl std::future::Future<Output = ()>,
+    ) -> Result<ServeReport, ForwardError> {
+        session.serve_gated(self.gate(), target, stop).await
     }
 }
 
-use crate::config::ConfigError;
-use crate::identity::IdentityError;
-use crate::network::{ForwardError, NetworkError, ServiceStream};
+/// Opaque RAII activation of one registered identity's budget account,
+/// created by [`ServerBudget::activate`]. Dropping the guard deactivates the
+/// account; the underlying activation details stay private.
+pub struct ServerActivation {
+    _activation: Activation,
+}
+
+impl fmt::Debug for ServerActivation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerActivation").finish_non_exhaustive()
+    }
+}
+
+/// The single attachment point for the process budget of a configuration-
+/// loaded Server. Reconciles the file's explicit `program_streams` with the
+/// installed program budget, refuses `program_threads`, and registers the
+/// identity under the configured `weight`. Used by [`Server::from_config`]
+/// (and therefore every `from_config_file*`) and exposed publicly by
+/// [`crate::startup::attach_server_budget`].
+///
+/// - An explicit `program_streams` installs its total via
+///   [`ProgramBudget::install`]: an equal total shares the installed handle,
+///   a conflicting one fails with [`BudgetError::ConflictingProgramStreams`].
+/// - An omitted `program_streams` inherits the currently installed budget;
+///   with neither an install nor a declaration the Server stays uncapped.
+/// - A configured `program_threads` is refused with
+///   [`BudgetError::ProgramThreadsRefused`] before anything is installed.
+pub(crate) fn attach_config_budget(
+    config: &ServerConfig,
+    identity: &Identity,
+) -> Result<Option<ServerBudget>, SdkError> {
+    if config.program_threads().is_some() {
+        return Err(SdkError::Budget(BudgetError::ProgramThreadsRefused));
+    }
+    let budget = match config.program_streams() {
+        Some(streams) => ProgramBudget::install(ProgramTotals::new(Some(streams)))
+            .map_err(|error| match error {
+                BudgetError::ConflictingTotals => BudgetError::ConflictingProgramStreams,
+                error => error,
+            })
+            .map(Some)
+            .map_err(SdkError::Budget)?,
+        // No declaration: inherit the installed budget, if any.
+        None => ProgramBudget::for_new_server(),
+    };
+    match budget {
+        Some(budget) => {
+            let weight = config.weight().get();
+            ServerBudget::register(&budget, &PeerKey::of(identity), weight)
+                .map_err(SdkError::Budget)
+        }
+        None => Ok(None),
+    }
+}
+
+use crate::config::{ConfigError, ServerConfig};
+use crate::identity::{Identity, IdentityError};
+use crate::network::{NetworkError, ServiceStream};
 use crate::path::PathKind;
 use crate::startup::StartupError;
 
@@ -224,6 +399,9 @@ pub enum StreamPath {
     Native,
     /// The key-derived Yggdrasil standby path.
     YggdrasilStandby,
+    /// A generic backup bearer that is not the Yggdrasil standby; no carrier
+    /// materializes one yet.
+    GenericBackup,
 }
 
 impl StreamPath {
@@ -232,13 +410,17 @@ impl StreamPath {
         match self {
             Self::Native => "native",
             Self::YggdrasilStandby => "ygg-standby",
+            Self::GenericBackup => "backup",
         }
     }
 
     const fn from_kind(kind: PathKind) -> Self {
         match kind {
             PathKind::Native => Self::Native,
+            // The Yggdrasil standby keeps its historical label.
             PathKind::Yggdrasil => Self::YggdrasilStandby,
+            // Future backups are labeled honestly as generic, never as Ygg.
+            PathKind::Backup(_) => Self::GenericBackup,
         }
     }
 }
