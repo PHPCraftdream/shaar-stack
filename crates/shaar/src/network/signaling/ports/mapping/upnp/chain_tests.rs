@@ -167,7 +167,7 @@ const FAST: Timing = Timing {
 /// decision is semantic — a counter that only `AddPortMapping` advances — never an index
 /// into the packet log.
 fn expiry_race_script() -> Script {
-    let adds = std::sync::Arc::new(std::sync::AtomicUsize::new(0));
+    let adds = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let standard_soap = Script::standard().soap;
     Script {
         soap: Box::new(move |name, body| {
