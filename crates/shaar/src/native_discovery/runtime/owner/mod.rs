@@ -25,6 +25,7 @@ use crate::identity::Identity;
 use crate::identity::address_key::AddressKey;
 use iroh_base::{EndpointId, TransportAddr};
 use iroh_dns::pkarr::SignedPacket;
+use tracing::instrument::WithSubscriber;
 
 const CLOSE_BOUND: Duration = Duration::from_secs(5);
 const COMMANDS: usize = 8;
@@ -158,6 +159,21 @@ impl RuntimeOwner {
         )
     }
 
+    /// Starts a controlled owner for the scoped-trace process fixtures of the network module.
+    #[cfg(test)]
+    pub(crate) fn start_scoped_test(
+        identity: Identity,
+        bind: SocketAddrV4,
+        bootstrap: &[SocketAddrV4],
+    ) -> std::io::Result<Self> {
+        Self::start_controlled(
+            identity,
+            bind,
+            bootstrap,
+            TestClock::new(1_700_000_000_000_000),
+        )
+    }
+
     /// `start_controlled` with the address key and the pkarr relays of a Client (leaf PKARR-4).
     #[cfg(test)]
     pub(super) fn start_controlled_relays(
@@ -206,11 +222,10 @@ impl RuntimeOwner {
         address_key: Option<AddressKey>,
         mirror: MirrorSpec<'_>,
     ) -> std::io::Result<Self> {
-        // The library's query counters reach the operator trace (leaf FIX-3b).
-        crate::network::observe::install_dht_trace();
-        // Each RuntimeOwner uses its own bootstrap directly for independent DHT operations; the
-        // process-global spray observation now gets these nodes from the composed role instead.
-        let dht = OwnedDht::new(bind, bootstrap)?;
+        // The library's query counters reach the operator trace through a scoped dispatcher
+        // passed to the library; no global subscriber is installed (leaf SDK-TRACING-HOST-1).
+        let dht_trace = crate::network::observe::dht_trace_dispatch();
+        let dht = n0_mainline::OwnedDht::new_traced(&dht_trace, bind, bootstrap)?;
         let handle = dht.handle();
         let key = endpoint_key(&identity)?;
         // Self-lookup target computed before `key` moves into the publisher spawn.
@@ -224,28 +239,34 @@ impl RuntimeOwner {
             watch::channel(PublicationStatus::Pending { generation: 0 });
         let (reflexive_tx, public_address) = watch::channel(None);
         let (hint_tx, punch_hint) = watch::channel(None);
-        let reflexive = tokio::spawn(resolver::reflexive_loop(
-            reflexive_handle,
-            reflexive_target,
-            ReflexiveTally::new(),
-            resolver::ReflexiveSinks {
-                sender: reflexive_tx,
-                hint: hint_tx,
-            },
-            reflexive_stop_receiver,
-            fast_reflexive,
-        ));
-        let publisher = tokio::spawn(loop_state::publisher_loop(
-            identity,
-            PublisherState::new(key)
-                .with_seal(address_key.as_ref().map(AddressKey::duplicate))
-                .with_mirror(RelayMirror::start(key, mirror)),
-            handle,
-            receiver,
-            stop_receiver,
-            clock,
-            publication_tx,
-        ));
+        let reflexive = tokio::spawn(
+            resolver::reflexive_loop(
+                reflexive_handle,
+                reflexive_target,
+                ReflexiveTally::new(),
+                resolver::ReflexiveSinks {
+                    sender: reflexive_tx,
+                    hint: hint_tx,
+                },
+                reflexive_stop_receiver,
+                fast_reflexive,
+            )
+            .with_subscriber(dht_trace.clone()),
+        );
+        let publisher = tokio::spawn(
+            loop_state::publisher_loop(
+                identity,
+                PublisherState::new(key)
+                    .with_seal(address_key.as_ref().map(AddressKey::duplicate))
+                    .with_mirror(RelayMirror::start(key, mirror)),
+                handle,
+                receiver,
+                stop_receiver,
+                clock,
+                publication_tx,
+            )
+            .with_subscriber(dht_trace.clone()),
+        );
         Ok(Self {
             commands,
             stop: Some(stop),
@@ -585,6 +606,18 @@ mod tests;
 mod wiring_tests;
 #[cfg(test)]
 pub(crate) use tests::fixture::LoopbackPeer;
+
+/// Whether a resolution ended as the typed empty-record miss: lets the scoped-trace process
+/// fixtures of the network module check the typed outcome without naming private modules.
+#[cfg(test)]
+pub(crate) fn is_cache_miss<T>(result: &Result<T, RuntimeError>) -> bool {
+    matches!(
+        result,
+        Err(RuntimeError::Resolve(ResolveError::Policy(
+            crate::native_discovery::policy::RecordError::CacheMiss
+        )))
+    )
+}
 
 pub(super) fn to_mutable(packet: &SignedSnapshot) -> Result<MutableItem, RuntimeError> {
     let bytes = &packet.bytes;

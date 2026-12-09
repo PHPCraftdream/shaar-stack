@@ -500,10 +500,15 @@ impl RunningClient {
     /// a stream nor a path. The composed stream behaves like a TCP hop:
     /// dropping it without `shutdown` ends it like a closed connection, and a
     /// Server reset after partial data reads as end-of-file, so frame messages
-    /// when truncation matters.
+    /// when truncation matters. A Server refusal, such as a spent stream budget,
+    /// is a typed `ForwardError` in `SdkError::Forward`.
     /// cancel-safe: NO — cancellation abandons the caller's result; the Server
     /// may still observe the open.
     pub async fn connect_with_path(&self) -> Result<OpenedStream, SdkError> {
+        // The same guard as `connect`: no new open once the role was asked to stop or has ended.
+        if self.running.stopping() {
+            return Err(SdkError::Closed);
+        }
         let up = &self.running.ready;
         if let Some(opener) = &up.composed_opener {
             let (stream, path) = tracked_open(opener).await?;
@@ -520,11 +525,19 @@ impl RunningClient {
     ///
     /// The direct shape opens a QUIC stream on the Client's session. The composed
     /// shape connects to the loopback listener of the role, which forwards it over
-    /// the active path (direct QUIC or Yggdrasil). An error means the Server
-    /// refused the stream, is unreachable or the Client has ended.
+    /// the active path (direct QUIC or Yggdrasil). An error means the Client has
+    /// ended or, for the direct shape, the Server refused the stream or is
+    /// unreachable. The composed shape's plain `connect` only returns local TCP
+    /// connect failures and cannot report remote refusal; use `connect_with_path`
+    /// for an acknowledged open and typed error.
     /// cancel-safe: NO — cancellation resets the stream being set up.
     pub async fn connect(&self) -> Result<ServiceStream, SdkError> {
         let up = &self.running.ready;
+        // A stopped or ended role has closed its listener: do not dial the
+        // stale loopback address, which another process may have rebound.
+        if self.running.stopping() {
+            return Err(SdkError::Closed);
+        }
         if let Some(opener) = &up.opener {
             let (reply, answer) = oneshot::channel();
             opener

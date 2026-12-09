@@ -1,14 +1,30 @@
-use std::{error::Error, fmt, future::Future, io, net::SocketAddr};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
+use std::{
+    error::Error,
+    fmt,
+    future::Future,
+    io,
+    net::SocketAddr,
+    num::NonZeroU64,
+    pin::Pin,
+    sync::Arc,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use iroh::endpoint::{Connection, RecvStream, SendStream, VarInt};
 use tokio::{
     net::TcpStream,
-    sync::oneshot,
+    sync::{OwnedSemaphorePermit, Semaphore, oneshot},
     task::{JoinError, JoinSet},
 };
 
 use super::{STREAM_LIMIT, Session};
-use crate::path::PathKind;
+use crate::{
+    identity::PeerKey,
+    network::admission::budget::{Admission, Budget, BudgetError, ChargeGuard},
+    path::PathKind,
+};
 
 pub mod observe;
 mod protocol;
@@ -83,6 +99,9 @@ pub enum ForwardError {
     Deadline,
     StreamReset,
     TaskFailure,
+    /// The peer's stream budget refused a valid OPEN (wire status `3`); the
+    /// refusal is a typed outcome, never a path failure or a protocol error.
+    LimitReached,
     /// An ordinary local I/O failure, reduced to its standard kind; the
     /// underlying error value is never retained.
     Io(io::ErrorKind),
@@ -149,6 +168,7 @@ impl fmt::Display for ForwardError {
             Self::Deadline => f.write_str("forwarding setup deadline exceeded"),
             Self::StreamReset => f.write_str("forwarding stream was reset"),
             Self::TaskFailure => f.write_str("forwarding worker did not complete normally"),
+            Self::LimitReached => f.write_str("peer forwarding budget refused this stream"),
             Self::Io(_) => f.write_str("forwarding I/O failed"),
         }
     }
@@ -167,6 +187,222 @@ impl Drop for CloseOnExit<'_> {
     fn drop(&mut self) {
         self.0.close(VarInt::from_u32(0), b"");
     }
+}
+
+/// Setup future of one gated or ungated worker: consumes the stream, performs
+/// the shape-specific setup (target connect or admission ack; the request read
+/// unless the gate already did it) and returns the stream with its artifact.
+type SetupFut<S> = Pin<Box<dyn Future<Output = Result<(pump::Stream, S), ForwardError>> + Send>>;
+
+/// Long-lived body of one worker after a successful setup (pump or handler).
+type RunFut = Pin<Box<dyn Future<Output = WorkerResult> + Send>>;
+
+/// Builds one worker's setup stage; `read` says the gated worker already read
+/// the request. The factory aliases keep the function signatures simple and
+/// carry the `Send + Sync` bounds `JoinSet::spawn` needs.
+type SetupFactory<S> = Arc<dyn Fn(pump::Stream, bool) -> SetupFut<S> + Send + Sync>;
+/// Builds one worker's long-lived body after a successful setup.
+type RunFactory<S> = Arc<dyn Fn(pump::Stream, S) -> RunFut + Send + Sync>;
+
+/// The server-side admission gate of one served session: the Server identity's
+/// budget account plus the local service-slot semaphore.
+#[derive(Clone)]
+pub(crate) struct StreamGate {
+    budget: Budget,
+    key: [u8; 32],
+    slots: Arc<Semaphore>,
+    slow: Option<SlowPolicy>,
+    /// Test-only shared slow-admission counter: incremented once per successful admission
+    /// that is classified slow. Cloned gates share the same counter.
+    #[cfg(test)]
+    slow_admissions: Arc<AtomicUsize>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SlowPolicy {
+    soft_threshold: u32,
+    bytes_per_second: NonZeroU64,
+}
+
+impl SlowPolicy {
+    fn new(soft_threshold: u32, bytes_per_second: NonZeroU64) -> Self {
+        Self {
+            soft_threshold,
+            bytes_per_second,
+        }
+    }
+}
+
+impl StreamGate {
+    /// Binds `budget` to the authenticated Server key with `STREAM_LIMIT`
+    /// local service slots.
+    pub(crate) fn new(budget: Budget, key: &PeerKey) -> Self {
+        Self {
+            budget,
+            key: *key.as_bytes(),
+            slots: Arc::new(Semaphore::new(usize::from(STREAM_LIMIT))),
+            slow: None,
+            #[cfg(test)]
+            slow_admissions: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Configures the soft threshold and aggregate byte rate; None preserves existing behavior.
+    /// Kept for tests until wiring leaves C/D consume it.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn with_slow_policy(
+        mut self,
+        soft_threshold: u32,
+        bytes_per_second: NonZeroU64,
+    ) -> Self {
+        self.slow = Some(SlowPolicy::new(soft_threshold, bytes_per_second));
+        self
+    }
+
+    /// Test-only count of successful admissions classified slow; shared by cloned gates.
+    #[cfg(test)]
+    pub(crate) fn slow_admissions(&self) -> usize {
+        self.slow_admissions.load(Ordering::Relaxed)
+    }
+
+    /// Charges one stream against the Server key's account. Every
+    /// `BudgetError` (including `NotActive` and `NotRegistered`) is a refusal,
+    /// never an admission.
+    fn charge(&self) -> Result<(ChargeGuard, Admission), BudgetError> {
+        self.budget.try_charge_counted(self.key)
+    }
+
+    /// Classifies an admission as slow exactly from the returned admission:
+    /// live charges before this one at or above the soft threshold bounded by
+    /// the hard quota. For an uncapped total the quota is the effective
+    /// uncapped limit, so the threshold alone decides.
+    fn slow_of(&self, policy: &SlowPolicy, admission: &Admission) -> Option<pump::Limiter> {
+        let soft = policy.soft_threshold.min(admission.quota);
+        if admission.before >= soft {
+            Some(pump::Limiter::new(policy.bytes_per_second))
+        } else {
+            None
+        }
+    }
+
+    /// The limiter of an admitted stream, or `None` when it runs at full rate. Tests also
+    /// count every admission classified slow.
+    fn limiter_for(&self, admission: &Admission) -> Option<pump::Limiter> {
+        let limiter = self
+            .slow
+            .as_ref()
+            .and_then(|policy| self.slow_of(policy, admission));
+        #[cfg(test)]
+        if limiter.is_some() {
+            self.slow_admissions.fetch_add(1, Ordering::Relaxed);
+        }
+        limiter
+    }
+}
+
+/// Takes one local service slot and charges the gate for `stream`. The charge
+/// is attached to the stream, so it lives exactly as long as the stream (an
+/// escaped handler handle keeps its share) and releases exactly once; the slot
+/// is returned to the worker, which holds it for as long as it runs. A full
+/// slot set refuses early only when the budget has no room (a read-only probe,
+/// never a provisional charge another session could see), otherwise it waits
+/// inside the caller's setup deadline and charges at the real admission: local
+/// backpressure never surfaces as a false budget refusal.
+async fn admit_to_service(
+    gate: &StreamGate,
+    stream: &mut pump::Stream,
+) -> Result<OwnedSemaphorePermit, ForwardError> {
+    let permit = match Arc::clone(&gate.slots).try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            if !gate.budget.has_room(gate.key) {
+                protocol::reject(stream, protocol::LIMIT_REACHED).await?;
+                return Err(ForwardError::LimitReached);
+            }
+            match Arc::clone(&gate.slots).acquire_owned().await {
+                Ok(permit) => permit,
+                // The slot semaphore is never closed; a close would be a bug.
+                Err(_) => return Err(ForwardError::TaskFailure),
+            }
+        }
+    };
+    match gate.charge() {
+        Ok((charge, admission)) => {
+            stream.service_charge = Some(charge);
+            // The class derives exactly from the admission read inside the successful
+            // charge's critical section; the limiter is built after the lock is released.
+            stream.limiter = gate.limiter_for(&admission);
+            Ok(permit)
+        }
+        Err(_) => {
+            drop(permit);
+            protocol::reject(stream, protocol::LIMIT_REACHED).await?;
+            Err(ForwardError::LimitReached)
+        }
+    }
+}
+
+/// Clears the single extra setup-only flag: explicitly once the extra worker is
+/// admitted as a service worker, and on every other end of the worker, panic
+/// included, through `Drop`.
+struct ExtraFlag(Option<Arc<AtomicBool>>);
+
+impl ExtraFlag {
+    fn clear(&mut self) {
+        if let Some(flag) = self.0.take() {
+            flag.store(false, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for ExtraFlag {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+/// Builds one worker task: read the request, charge and take a slot when
+/// gated, run the shape-specific setup, then the long-lived body. `extra`
+/// marks the single bounded setup-only worker spawned while all service slots
+/// are busy: it frees the extra flag as soon as it owns a service slot (or on
+/// any other end), so the next excess OPEN is answered too. A gated worker
+/// holds its service slot until its body ends, whether or not the stream
+/// handle outlives the body.
+fn spawn_worker<S: Send + 'static>(
+    pair: (SendStream, RecvStream),
+    gate: Option<Arc<StreamGate>>,
+    extra: bool,
+    extra_busy: Arc<AtomicBool>,
+    setup: SetupFactory<S>,
+    run: RunFactory<S>,
+) -> Pin<Box<dyn Future<Output = WorkerResult> + Send>> {
+    Box::pin(async move {
+        let mut extra_flag = ExtraFlag(extra.then(|| Arc::clone(&extra_busy)));
+        let mut stream = pump::Stream::new(pair);
+        let (stream, artifact, _slot) = match &gate {
+            None => {
+                // Unchanged behavior: the ungated setup stages (request read,
+                // target connect or admission ack) carry the single
+                // ten-second deadline themselves; no second deadline here.
+                let (stream, artifact) = setup(stream, false).await?;
+                (stream, artifact, None)
+            }
+            Some(gate) => {
+                // The one ten-second deadline over read, charge, slot wait and
+                // ack; the gated setup halves carry no deadline of their own.
+                tokio::time::timeout(protocol::SETUP_TIMEOUT, async {
+                    protocol::read_request(&mut stream).await?;
+                    let slot = admit_to_service(gate, &mut stream).await?;
+                    extra_flag.clear();
+                    let (stream, artifact) = setup(stream, true).await?;
+                    Ok::<_, ForwardError>((stream, artifact, Some(slot)))
+                })
+                .await
+                .map_err(|_| ForwardError::Deadline)??
+            }
+        };
+        run(stream, artifact).await
+    })
 }
 
 impl Session {
@@ -247,18 +483,25 @@ impl Session {
         &self,
         result: Result<ForwardStats, ForwardError>,
     ) -> Result<ForwardStats, ForwardError> {
-        result.map_err(|error| match self.connection.close_reason() {
-            // Denied and clean-close classification flows through the shared
-            // mapping; without a close reason the original error stays.
-            Some(reason) => {
-                observe::emit(observe::forward_lost_line(observe::close_cause(&reason)));
-                ForwardError::from_connection_error(reason)
+        result.map_err(|error| {
+            // A decoded budget refusal is a typed outcome: it is never
+            // replaced by a subsequently observed connection close reason.
+            if matches!(error, ForwardError::LimitReached) {
+                return error;
             }
-            None => {
-                if matches!(error, ForwardError::PathUnavailable) {
-                    observe::emit(observe::forward_lost_line("open-failed"));
+            match self.connection.close_reason() {
+                // Denied and clean-close classification flows through the shared
+                // mapping; without a close reason the original error stays.
+                Some(reason) => {
+                    observe::emit(observe::forward_lost_line(observe::close_cause(&reason)));
+                    ForwardError::from_connection_error(reason)
                 }
-                error
+                None => {
+                    if matches!(error, ForwardError::PathUnavailable) {
+                        observe::emit(observe::forward_lost_line("open-failed"));
+                    }
+                    error
+                }
             }
         })
     }
@@ -288,28 +531,77 @@ impl Session {
         if !target.ip().to_canonical().is_loopback() || target.port() == 0 {
             return Err(ForwardError::InvalidTarget);
         }
-        self.serve_loop(stop, |tasks, pair| {
-            tasks.spawn(async move {
-                let mut stream = pump::Stream::new(pair);
-                let tcp = protocol::target(&mut stream, target).await?;
-                pump::pump(stream, tcp).await
-            });
-        })
+        self.serve_loop(
+            stop,
+            None,
+            Arc::new(move |mut stream: pump::Stream, read: bool| {
+                Box::pin(async move {
+                    let tcp = if read {
+                        protocol::connect_admitted(&mut stream, target).await?
+                    } else {
+                        protocol::target(&mut stream, target).await?
+                    };
+                    Ok((stream, tcp))
+                })
+            }),
+            Arc::new(|stream: pump::Stream, tcp: TcpStream| {
+                Box::pin(async move { pump::pump(stream, tcp).await })
+            }),
+        )
+        .await
+    }
+
+    /// Fixed-target serving under a stream gate: the authenticated Server key
+    /// is charged per admitted stream and the charge lives as long as the
+    /// stream itself.
+    pub(crate) async fn serve_gated(
+        &mut self,
+        gate: StreamGate,
+        target: SocketAddr,
+        stop: impl Future<Output = ()>,
+    ) -> Result<ServeReport, ForwardError> {
+        if !target.ip().to_canonical().is_loopback() || target.port() == 0 {
+            return Err(ForwardError::InvalidTarget);
+        }
+        self.serve_loop(
+            stop,
+            Some(&gate),
+            Arc::new(move |mut stream: pump::Stream, read: bool| {
+                Box::pin(async move {
+                    let tcp = if read {
+                        protocol::connect_admitted(&mut stream, target).await?
+                    } else {
+                        protocol::target(&mut stream, target).await?
+                    };
+                    Ok((stream, tcp))
+                })
+            }),
+            Arc::new(|stream: pump::Stream, tcp: TcpStream| {
+                Box::pin(async move { pump::pump(stream, tcp).await })
+            }),
+        )
         .await
     }
 
     /// Accept loop shared by the fixed-target and the in-process serving: at most
-    /// `STREAM_LIMIT` workers, joined before returning, `stop` closes the session.
-    /// cancel-safe: NO — see [`Session::serve`].
-    pub(super) async fn serve_loop(
+    /// `STREAM_LIMIT` workers (plus at most one bounded setup-only worker while
+    /// all service slots are busy under a gate; that extra worker never becomes
+    /// a seventeenth concurrent service worker), joined before returning, `stop`
+    /// closes the session. cancel-safe: NO — see [`Session::serve`].
+    async fn serve_loop<S: Send + 'static>(
         &mut self,
         stop: impl Future<Output = ()>,
-        mut spawn: impl FnMut(&mut JoinSet<WorkerResult>, (SendStream, RecvStream)),
+        gate: Option<&StreamGate>,
+        setup: SetupFactory<S>,
+        run: RunFactory<S>,
     ) -> Result<ServeReport, ForwardError> {
         let close = CloseOnExit(&self.connection);
         let mut tasks = JoinSet::new();
         let mut report = ServeReport::default();
         tokio::pin!(stop);
+        let gate = gate.cloned().map(Arc::new);
+        // At most one extra setup-only worker while all service slots are busy.
+        let extra_busy = Arc::new(AtomicBool::new(false));
         let mut outcome = loop {
             tokio::select! {
                 biased;
@@ -320,9 +612,27 @@ impl Session {
                         break Err(error);
                     }
                 }
-                pair = self.connection.accept_bi(), if tasks.len() < usize::from(STREAM_LIMIT) => {
+                pair = self.connection.accept_bi(),
+                    if tasks.len() < usize::from(STREAM_LIMIT)
+                        || (gate.is_some()
+                            && tasks.len() == usize::from(STREAM_LIMIT)
+                            && !extra_busy.load(Ordering::Relaxed)) => {
                     match pair {
-                        Ok(pair) => spawn(&mut tasks, pair),
+                        Ok(pair) => {
+                            let extra =
+                                gate.is_some() && tasks.len() == usize::from(STREAM_LIMIT);
+                            if extra {
+                                extra_busy.store(true, Ordering::Relaxed);
+                            }
+                            tasks.spawn(spawn_worker(
+                                pair,
+                                gate.clone(),
+                                extra,
+                                Arc::clone(&extra_busy),
+                                Arc::clone(&setup),
+                                Arc::clone(&run),
+                            ));
+                        }
                         Err(reason) => {
                             observe::emit(observe::serve_ended_line(
                                 observe::close_cause(&reason),

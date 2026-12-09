@@ -39,3 +39,197 @@ impl Drop for FixtureDir {
 pub(super) fn identity(seed: u8) -> Identity {
     Identity::from_seed([seed; 32])
 }
+
+/// Stop-then-connect: a joined stopped composed Client must answer `connect`
+/// with `Closed` without dialing its stale loopback listener address.
+mod stopped_connect {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+    use std::time::Duration;
+
+    use tokio::io::AsyncReadExt;
+    use tokio::net::{TcpListener, UdpSocket};
+    use tokio::time::timeout;
+
+    use super::identity;
+    use crate::config::{Fallback, PublishAddress};
+    use crate::network::ServiceStream;
+    use crate::startup::facade::{
+        AllowList, Client, Network, NetworkSpec, PeerKey, RunningServer, SdkError, Server,
+    };
+    use shaar_ygg::{YggConfig, YggError, YggTransport};
+
+    const WAIT: Duration = Duration::from_secs(20);
+    /// Identity cohort for this fixture only; disjoint from every other test.
+    const SERVER_SEED: u8 = 0x0A;
+    const CLIENT_SEED: u8 = 0x0B;
+    const TRANSIT_SEED: u8 = 0x0C;
+
+    fn loopback() -> SocketAddr {
+        "127.0.0.1:0".parse().unwrap()
+    }
+
+    async fn transit_listener() -> (YggTransport, u16) {
+        for _ in 0..50 {
+            let reservation = timeout(WAIT, TcpListener::bind(loopback()))
+                .await
+                .expect("the transit port reservation binds in time")
+                .unwrap();
+            let port = reservation.local_addr().unwrap().port();
+            drop(reservation);
+            let config = YggConfig {
+                seed: [TRANSIT_SEED; 32],
+                listen: vec![format!("tcp://127.0.0.1:{port}")],
+                peers: Vec::new(),
+                allowed_public_keys: Vec::new(),
+                group_password: None,
+            };
+            // Never cancelled: dropping a start in flight can leave the core running.
+            match YggTransport::start(config).await {
+                Ok(transit) => return (transit, port),
+                // Only a bind collision on the just-reserved port is retried.
+                Err(YggError::Start { .. }) => {}
+                Err(error) => panic!("loopback Ygg listener failed: {error}"),
+            }
+        }
+        panic!("could not bind the loopback Ygg listener");
+    }
+
+    fn server(bootstrap: SocketAddrV4, transit_port: u16) -> Server {
+        Server::builder(identity(SERVER_SEED))
+            .allow(AllowList::new([PeerKey::of(&identity(CLIENT_SEED))]).unwrap())
+            .handler(|_peer, mut stream: ServiceStream| async move {
+                let mut request = Vec::new();
+                let _ = timeout(WAIT, stream.read_to_end(&mut request)).await;
+            })
+            .network(Network::Custom(NetworkSpec {
+                bootstrap: vec![bootstrap.to_string()],
+                ygg_peers: vec![format!("tcp://127.0.0.1:{transit_port}")],
+                relay: None,
+            }))
+            .fallback(Fallback::Signal)
+            .publish_address(PublishAddress::Off)
+            .build()
+            .unwrap()
+    }
+
+    async fn close(server: RunningServer, transit: YggTransport, bootstrap: UdpSocket) {
+        timeout(WAIT, server.shutdown())
+            .await
+            .expect("the server shuts down in time")
+            .unwrap();
+        timeout(WAIT, transit.close())
+            .await
+            .expect("the transit closes in time")
+            .unwrap();
+        drop(bootstrap);
+    }
+
+    /// One full fixture round; `Err(())` retries with a completely fresh
+    /// fixture (fresh ports, no sleeps). Only the probe rebind may fail.
+    async fn attempt() -> Result<(), ()> {
+        let bootstrap = timeout(WAIT, UdpSocket::bind(loopback()))
+            .await
+            .expect("the bootstrap socket binds in time")
+            .unwrap();
+        let SocketAddr::V4(bootstrap_address) = bootstrap.local_addr().unwrap() else {
+            unreachable!("the bootstrap fixture is IPv4 loopback");
+        };
+        let (transit, transit_port) = transit_listener().await;
+        let server = timeout(WAIT, server(bootstrap_address, transit_port).start())
+            .await
+            .expect("the composed Server starts in time")
+            .expect("the composed Server starts");
+        let address = server
+            .local_addr()
+            .expect("a started Server has an address");
+        let address = if address.ip().is_unspecified() {
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), address.port())
+        } else {
+            address
+        };
+        let client = timeout(
+            WAIT,
+            Client::builder(identity(CLIENT_SEED), server.address())
+                .server_address(address)
+                .listen(loopback())
+                .network(Network::Custom(NetworkSpec {
+                    bootstrap: vec![bootstrap_address.to_string()],
+                    ygg_peers: vec![format!("tcp://127.0.0.1:{transit_port}")],
+                    relay: None,
+                }))
+                .fallback(Fallback::Standby)
+                .build()
+                .expect("the composed Client builds")
+                .start(),
+        )
+        .await
+        .expect("the composed Client starts in time")
+        .unwrap();
+        let stale_address = client
+            .local_addr()
+            .expect("the composed Client listens on loopback");
+        // The documented handle-preserving joined stop.
+        let mut client = client;
+        client.request_stop();
+        // A stop request already rejects `connect`, before any TCP dial.
+        let stopped = timeout(WAIT, client.connect())
+            .await
+            .expect("the stop-signalled connect resolves in time");
+        assert!(
+            matches!(&stopped, Err(SdkError::Closed)),
+            "a stop-signalled Client must report Closed: {stopped:?}"
+        );
+        let stopped_with_path = timeout(WAIT, client.connect_with_path())
+            .await
+            .expect("the stop-signalled connect_with_path resolves in time");
+        assert!(
+            matches!(stopped_with_path, Err(SdkError::Closed)),
+            "a stop-signalled Client must refuse connect_with_path too"
+        );
+        timeout(WAIT, client.wait())
+            .await
+            .expect("the joined stop resolves in time")
+            .expect("the joined stop is clean");
+        // The role thread is joined, so its listener socket is closed; rebind
+        // the exact stale address as an outsider would.
+        let probe = match timeout(WAIT, TcpListener::bind(stale_address)).await {
+            Ok(Ok(probe)) => probe,
+            _ => {
+                close(server, transit, bootstrap).await;
+                return Err(());
+            }
+        };
+        let attempt = timeout(WAIT, client.connect())
+            .await
+            .expect("the post-stop connect resolves in time");
+        assert!(
+            matches!(&attempt, Err(SdkError::Closed)),
+            "a joined stopped Client must report Closed: {attempt:?}"
+        );
+        // One-shot nonblocking accept probes queued readiness exactly:
+        // a queued connection is returned at once, an empty backlog is
+        // `WouldBlock`. `into_std` yields a nonblocking listener.
+        let std_probe = probe
+            .into_std()
+            .expect("the probe converts to a std listener");
+        match std_probe.accept() {
+            Ok(_) => panic!("the stopped Client dialed the stale loopback address"),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(error) => panic!("the probe accept failed unexpectedly: {error}"),
+        }
+        drop(std_probe);
+        drop(client);
+        close(server, transit, bootstrap).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_joined_stopped_client_connect_reports_closed_without_dialing() {
+        for _ in 0..3 {
+            if attempt().await.is_ok() {
+                return;
+            }
+        }
+        panic!("could not rebind the stale loopback address in three fresh fixtures");
+    }
+}

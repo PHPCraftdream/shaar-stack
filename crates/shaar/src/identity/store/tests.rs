@@ -478,6 +478,54 @@ fn the_text_of_a_key_is_stable_and_differs_between_keys() {
     assert_ne!(*text, *second.export_text().expect("export"));
 }
 
+/// Kind texts are not interchangeable: identity and address keys refuse each other's text as a
+/// typed `KeyKindMismatch` that never echoes the input, in every import path.
+#[tokio::test]
+async fn kind_texts_are_refused_by_the_other_kind_without_echo() {
+    use crate::identity::AddressKey;
+    let address_text = AddressKey::from_bytes([0x11; 32]).export_text().unwrap();
+    let identity_text = Identity::from_seed([0x11; 32])
+        .export_text()
+        .expect("export");
+    assert_ne!(identity_text.as_str(), address_text.as_str());
+    let expect_mismatch = |error: &IdentityError, text: &str| {
+        assert!(matches!(error, IdentityError::KeyKindMismatch), "{error:?}");
+        assert!(!error.to_string().contains(&text[..8]), "{error}");
+        assert!(!format!("{error:?}").contains(&text[..8]));
+    };
+    expect_mismatch(
+        &AddressKey::import_text(identity_text.as_str()).unwrap_err(),
+        identity_text.as_str(),
+    );
+    expect_mismatch(
+        &Identity::from_text(address_text.as_str()).unwrap_err(),
+        address_text.as_str(),
+    );
+    let dir = FixtureDir::new();
+    let path = dir.0.join("never.key");
+    expect_mismatch(
+        &Identity::import_text(&path, address_text.as_str())
+            .await
+            .unwrap_err(),
+        address_text.as_str(),
+    );
+    assert!(!path.exists(), "nothing is created");
+}
+
+/// A tampered kind byte with a stale checksum is a CHECKSUM error: the checksum precedes the kind.
+#[test]
+fn a_tampered_kind_byte_with_a_stale_checksum_is_a_checksum_error() {
+    use crate::identity::AddressKey;
+    let exported = AddressKey::from_bytes([0x33; 32]).export_text().unwrap();
+    let mut payload = vec![0_u8; 38];
+    assert_eq!(bs58::decode(&*exported).onto(&mut payload[..]).unwrap(), 38);
+    payload[1] = text::KeyKind::Identity.byte();
+    let broken = bs58::encode(payload).into_string();
+    let error = AddressKey::import_text(&broken).unwrap_err();
+    assert!(matches!(error, IdentityError::KeyChecksum), "{error:?}");
+    assert!(!error.to_string().contains(&broken[..8]));
+}
+
 fn fast_cost() -> seal::Cost {
     seal::Cost {
         memory_kib: 8,

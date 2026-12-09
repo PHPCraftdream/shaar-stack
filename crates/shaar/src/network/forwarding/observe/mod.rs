@@ -11,7 +11,7 @@ mod fanout;
 mod nat_filter;
 mod nat_ports;
 mod trace;
-pub use dht::install_dht_trace;
+pub(crate) use dht::dht_trace_dispatch;
 pub(crate) use dht::{MIN_VOTES, VOTES};
 pub use fanout::{DEFAULT_DESTINATIONS, DEFAULT_RATE, MAX_DESTINATIONS, MAX_RATE, nat_fanout};
 pub use nat_filter::{
@@ -196,6 +196,7 @@ impl SessionOutcome {
             ForwardError::Deadline => "deadline",
             ForwardError::StreamReset => "stream-reset",
             ForwardError::TaskFailure => "task-failure",
+            ForwardError::LimitReached => "limit-reached",
             ForwardError::Io(_) => "io",
             ForwardError::PeerClosed => "peer-closed",
         }
@@ -466,6 +467,7 @@ mod tests {
             ForwardError::Deadline,
             ForwardError::StreamReset,
             ForwardError::TaskFailure,
+            ForwardError::LimitReached,
             ForwardError::Io(io::ErrorKind::Other),
         ];
         for error in errors {

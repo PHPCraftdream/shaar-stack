@@ -4,7 +4,7 @@
 //! Server side: [`Session::serve_streams`] hands every admitted stream and the
 //! authenticated peer key to a handler. Client side: [`Session::open_stream`]
 //! opens one stream after the same one-byte request/status exchange that
-//! `forward` uses, so the wire protocol `shaar/tcp/1` is unchanged.
+//! `forward` uses, on the wire protocol `shaar/tcp/2`.
 
 use std::{
     future::Future,
@@ -21,7 +21,10 @@ use tokio::{
     net::TcpStream,
 };
 
-use super::{ForwardError, ForwardStats, ServeReport, protocol, pump::Stream};
+use super::{
+    ForwardError, ForwardStats, ServeReport, protocol,
+    pump::{Stream, Throttle, WaitDirection},
+};
 use crate::identity::PeerKey;
 use crate::network::Session;
 
@@ -33,6 +36,9 @@ use crate::network::Session;
 /// down resets it: unsent bytes are discarded and the peer sees a reset.
 pub struct ServiceStream {
     inner: Inner,
+    /// Present only for a slowed QUIC stream; both directions draw on one bucket.
+    read_throttle: Option<Throttle>,
+    write_throttle: Option<Throttle>,
 }
 
 enum Inner {
@@ -46,20 +52,34 @@ enum Inner {
 
 impl ServiceStream {
     pub(super) fn from_quic(stream: Stream) -> Self {
+        let read_throttle = stream
+            .limiter
+            .clone()
+            .map(|limiter| Throttle::new(limiter, WaitDirection::Read));
+        let write_throttle = stream
+            .limiter
+            .clone()
+            .map(|limiter| Throttle::new(limiter, WaitDirection::Write));
         Self {
             inner: Inner::Quic(stream),
+            read_throttle,
+            write_throttle,
         }
     }
 
     pub(crate) fn from_tcp(stream: TcpStream) -> Self {
         Self {
             inner: Inner::Tcp(stream),
+            read_throttle: None,
+            write_throttle: None,
         }
     }
 
     pub(super) fn from_duplex(stream: tokio::io::DuplexStream) -> Self {
         Self {
             inner: Inner::Duplex(stream),
+            read_throttle: None,
+            write_throttle: None,
         }
     }
 }
@@ -76,8 +96,16 @@ impl AsyncRead for ServiceStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        match &mut self.inner {
-            Inner::Quic(stream) => AsyncRead::poll_read(Pin::new(&mut stream.recv), cx, buf),
+        let Self {
+            inner,
+            read_throttle,
+            ..
+        } = &mut *self;
+        match inner {
+            Inner::Quic(stream) => match read_throttle {
+                Some(throttle) => throttle.poll_read(&mut stream.recv, cx, buf),
+                None => AsyncRead::poll_read(Pin::new(&mut stream.recv), cx, buf),
+            },
             Inner::Tcp(stream) => AsyncRead::poll_read(Pin::new(stream), cx, buf),
             Inner::Duplex(stream) => AsyncRead::poll_read(Pin::new(stream), cx, buf),
         }
@@ -90,8 +118,16 @@ impl AsyncWrite for ServiceStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        match &mut self.inner {
-            Inner::Quic(stream) => AsyncWrite::poll_write(Pin::new(&mut stream.send), cx, buf),
+        let Self {
+            inner,
+            write_throttle,
+            ..
+        } = &mut *self;
+        match inner {
+            Inner::Quic(stream) => match write_throttle {
+                Some(throttle) => throttle.poll_write(&mut stream.send, cx, buf),
+                None => AsyncWrite::poll_write(Pin::new(&mut stream.send), cx, buf),
+            },
             Inner::Tcp(stream) => AsyncWrite::poll_write(Pin::new(stream), cx, buf),
             Inner::Duplex(stream) => AsyncWrite::poll_write(Pin::new(stream), cx, buf),
         }
@@ -126,6 +162,8 @@ impl Session {
     /// must serve this session with [`Session::serve_streams`] or `serve`.
     /// At most 16 streams may be in setup at once (`ForwardError::Capacity`
     /// otherwise, no queue); the transport caps open streams at 16 as well.
+    /// A peer stream budget that refuses a valid OPEN is the typed
+    /// `ForwardError::LimitReached` (wire status 3), never a path failure.
     /// cancel-safe: NO — cancellation resets the QUIC stream being set up.
     pub async fn open_stream(&self) -> Result<ServiceStream, ForwardError> {
         let permit = self
@@ -138,9 +176,14 @@ impl Session {
         drop(permit);
         match result {
             Ok(stream) => Ok(ServiceStream::from_quic(stream)),
-            Err(error) => Err(match self.connection.close_reason() {
-                Some(reason) => ForwardError::from_connection_error(reason),
-                None => error,
+            Err(error) => Err(match error {
+                // A decoded budget refusal keeps its type even when the peer
+                // closes the session right after refusing.
+                ForwardError::LimitReached => error,
+                error => match self.connection.close_reason() {
+                    Some(reason) => ForwardError::from_connection_error(reason),
+                    None => error,
+                },
             }),
         }
     }
@@ -160,24 +203,68 @@ impl Session {
         H: Fn(PeerKey, ServiceStream) -> F + Send + Sync + 'static,
         F: Future<Output = ()> + Send + 'static,
     {
+        self.serve_streams_with_gate(None, handler, stop).await
+    }
+
+    /// [`Session::serve_streams`] under a stream gate: the authenticated peer
+    /// key is charged per admitted stream, and the charge lives as long as the
+    /// handler's `ServiceStream` handle — including while it is held outside
+    /// this callback or after its write half was shut down.
+    pub(crate) async fn serve_streams_gated<H, F>(
+        &mut self,
+        gate: super::StreamGate,
+        handler: H,
+        stop: impl Future<Output = ()>,
+    ) -> Result<ServeReport, ForwardError>
+    where
+        H: Fn(PeerKey, ServiceStream) -> F + Send + Sync + 'static,
+        F: Future<Output = ()> + Send + 'static,
+    {
+        self.serve_streams_with_gate(Some(&gate), handler, stop)
+            .await
+    }
+
+    /// Shared handler-serving body over the optional gate.
+    async fn serve_streams_with_gate<H, F>(
+        &mut self,
+        gate: Option<&super::StreamGate>,
+        handler: H,
+        stop: impl Future<Output = ()>,
+    ) -> Result<ServeReport, ForwardError>
+    where
+        H: Fn(PeerKey, ServiceStream) -> F + Send + Sync + 'static,
+        F: Future<Output = ()> + Send + 'static,
+    {
         let peer = self.peer_id();
         let handler = Arc::new(handler);
-        self.serve_loop(stop, move |tasks, pair| {
-            let handler = Arc::clone(&handler);
-            tasks.spawn(async move {
-                let mut stream = Stream::new(pair);
-                protocol::admit(&mut stream).await?;
-                let service = ServiceStream::from_quic(stream);
-                AssertUnwindSafe(async move { handler(peer, service).await })
-                    .catch_unwind()
-                    .await
-                    .map_err(|_| ForwardError::TaskFailure)?;
-                Ok(ForwardStats {
-                    to_peer: 0,
-                    from_peer: 0,
+        self.serve_loop(
+            stop,
+            gate,
+            Arc::new(|mut stream: Stream, read: bool| {
+                Box::pin(async move {
+                    if read {
+                        protocol::send_ready(&mut stream).await?;
+                    } else {
+                        protocol::admit(&mut stream).await?;
+                    }
+                    Ok((stream, ()))
                 })
-            });
-        })
+            }),
+            Arc::new(move |stream: Stream, (): ()| {
+                let handler = Arc::clone(&handler);
+                Box::pin(async move {
+                    let service = ServiceStream::from_quic(stream);
+                    AssertUnwindSafe(async move { handler(peer, service).await })
+                        .catch_unwind()
+                        .await
+                        .map_err(|_| ForwardError::TaskFailure)?;
+                    Ok(ForwardStats {
+                        to_peer: 0,
+                        from_peer: 0,
+                    })
+                })
+            }),
+        )
         .await
     }
 }

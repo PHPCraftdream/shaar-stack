@@ -117,7 +117,14 @@ def render_manifest(product_manifest: Path, consumer_manifest: Path) -> str:
     lines.extend(f"{crate} = {{ path = {_toml_string(path)} }}" for crate, path in rebased)
     text = "\n".join(lines) + "\n"
     consumer_root.mkdir(parents=True, exist_ok=True)
-    with consumer_manifest.open("w", encoding="utf-8", newline="\n") as handle:
+    try:
+        handle = consumer_manifest.open("x", encoding="utf-8", newline="\n")
+    except FileExistsError as error:
+        raise ConsumerManifestError(
+            f"{consumer_manifest.as_posix()} already exists and is left unchanged; "
+            "render to a fresh file name beside the host workspace manifest"
+        ) from error
+    with handle:
         handle.write(text)
     return text
 

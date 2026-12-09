@@ -1,8 +1,12 @@
 # Native SDK admission boundary
 
+## Optional stream slowdown
+
+Slowdown is an optional policy on a constructed forwarding gate. With no policy, forwarding is unchanged. Configured admissions below the soft share are unpaced; streams admitted from the soft threshold up to (but below) the hard quota receive a shared per-stream aggregate byte-rate limiter; admissions at the hard quota receive status 3. Existing streams are not re-paced. Slowdown is a token bucket: after an idle period a stream may burst up to 8 KiB immediately, then continues at the configured rate, and the soft and hard thresholds compare the key's live streams before the new one is admitted. EOF after the last paid byte is observed only at the next credit, so close propagation can be delayed. Policy is not yet exposed by the SDK builder or ktav; those wiring leaves are C and D.
+
 `Endpoint` binds one native socket with the Minimal preset, no n0 preset, relay,
 port mapping or external lookup. The caller supplies the exact public peer key
-and native socket address. It offers only `shaar/tcp/1` and never exposes early
+and native socket address. It offers only `shaar/tcp/2` and never exposes early
 data, a raw iroh builder/connection, or a cloneable endpoint. The crate-private
 identity bridge clones the safe SecretKey object, not seed bytes.
 
@@ -78,11 +82,14 @@ This accepts endpoint admission, not the entire P06 stage.
 ## Fixed-target forwarding
 
 `Session::forward(tcp)` owns one local TCP socket and one bidirectional QUIC stream.
-It admits at most 16 calls without queued admission. Under `shaar/tcp/1`, the client
+It admits at most 16 calls without queued admission. Under `shaar/tcp/2`, the client
 writes request byte 1; the server reads it before opening its locally configured,
 validated nonzero loopback target. No peer supplies a host or port. Server status
-0 means target connected, 1 means target unavailable, 2 means invalid request.
-Unknown request/status values fail closed. Setup is bounded by ten seconds. No
+0 means target connected, 1 means target unavailable, 2 means invalid request, and 3
+means the peer's stream-budget limit was reached: status 3 carries no body — the
+server sends the one status byte and then finishes its send direction (FIN) — and
+the client maps it to the typed `ForwardError::LimitReached`. Unknown
+request/status values fail closed. Setup is bounded by ten seconds. No
 TCP application bytes are read by the client pump before a successful status.
 
 `Session::serve(target, stop)` owns at most 16 tasks in a JoinSet and never accepts
@@ -92,6 +99,22 @@ and borrowed TCP halves, not additional per-half Arc allocations. EOF finishes o
 the corresponding write direction; a completed QUIC send also awaits its final ACK
 or peer stop. Stream failure/cancellation resets the affected pair, not the session.
 Typed error mapping inspects actual backend error variants, never peer text.
+The server-side stream gate (`StreamGate`) is installed by the startup facade
+when a Server draws on a program stream budget (`ProgramBudget`); without a
+budget the served loop runs ungated and every admission is unchanged. An installed gate, even over an uncapped budget, differs from no gate:
+it takes one of 16 local service slots per admitted stream (held by the worker
+while it runs) and may start the extra setup-only OPEN below. The budget charge
+is held by the stream, so a `ServiceStream` handle kept outside its callback
+keeps the charge until it is dropped, also after the connection has ended; a
+finite budget affects only newly admitted streams, never streams already
+admitted. While all 16 slots are busy, the accept loop admits at most one
+additional bounded setup-only OPEN: it reads the request, is refused with status
+3 at once when the budget has no room (a read-only probe; a charge is never
+taken just to wait), and otherwise waits inside its setup deadline for a free
+slot and charges at the actual admission, so local slot backpressure never
+surfaces as a false quota response to the peer. That extra worker never becomes
+a seventeenth concurrent service worker, and it frees the extra flag as soon as
+it owns a slot.
 
 On `stop`, serve closes the session, aborts outstanding workers and awaits every
 terminal result. Per-stream I/O failures are counted and isolated; worker panic is

@@ -1,10 +1,20 @@
+mod limited;
+mod rate;
+#[cfg(test)]
+#[path = "rate_tests.rs"]
+mod rate_tests;
+
+use super::ForwardError;
+use crate::network::admission::budget::ChargeGuard;
 use iroh::endpoint::{RecvStream, SendStream, VarInt};
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
 };
 
-use super::ForwardError;
+use limited::{LimitedRead, LimitedWrite};
+pub(super) use limited::{Throttle, WaitDirection};
+pub(super) use rate::Limiter;
 
 /// Bytes relative to the local TCP side, excluding the one-byte request/status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,18 +27,24 @@ pub(super) struct Stream {
     pub send: SendStream,
     pub recv: RecvStream,
     pub finished: bool,
+    /// Budget charge of one admitted stream; held from admission until the
+    /// stream is gone, so an escaped handler handle or a pumping target keeps
+    /// occupying its share and releases exactly once on every teardown path.
+    pub service_charge: Option<ChargeGuard>,
+    /// Set at admission for a slowed stream: both directions debit one bucket.
+    pub limiter: Option<Limiter>,
 }
-
 impl Stream {
     pub fn new((send, recv): (SendStream, RecvStream)) -> Self {
         Self {
             send,
             recv,
             finished: false,
+            service_charge: None,
+            limiter: None,
         }
     }
 }
-
 impl Drop for Stream {
     fn drop(&mut self) {
         if !self.finished {
@@ -38,7 +54,6 @@ impl Drop for Stream {
         }
     }
 }
-
 /// Small request/response flows must not wait on Nagle's algorithm.
 fn tuned(tcp: TcpStream) -> TcpStream {
     let _ = tcp.set_nodelay(true);
@@ -52,7 +67,6 @@ pub(super) async fn pump(stream: Stream, tcp: TcpStream) -> Result<ForwardStats,
     let (read, write) = tcp.split();
     copy_halves(stream, read, write).await
 }
-
 /// cancel-safe: NO — both owned QUIC directions are reset; neither copy is replayed.
 pub(super) async fn copy_halves<R, W>(
     mut stream: Stream,
@@ -63,11 +77,21 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    let (up_limiter, down_limiter) = (stream.limiter.clone(), stream.limiter.clone());
     let (send, recv) = (&mut stream.send, &mut stream.recv);
     let up = async {
-        let bytes = tokio::io::copy(&mut read, &mut *send)
-            .await
-            .map_err(ForwardError::from_io)?;
+        let bytes = if let Some(limiter) = up_limiter {
+            let mut send = LimitedWrite::new(&mut *send, limiter);
+            let copied = tokio::io::copy(&mut read, &mut send)
+                .await
+                .map_err(ForwardError::from_io)?;
+            send.flush().await.map_err(ForwardError::from_io)?;
+            copied
+        } else {
+            tokio::io::copy(&mut read, &mut *send)
+                .await
+                .map_err(ForwardError::from_io)?
+        };
         send.finish().map_err(|_| ForwardError::StreamReset)?;
         match send.stopped().await {
             Ok(None) => Ok(bytes),
@@ -76,10 +100,20 @@ where
         }
     };
     let down = async {
-        let bytes = tokio::io::copy(&mut *recv, &mut write)
-            .await
-            .map_err(ForwardError::from_io)?;
-        write.shutdown().await.map_err(ForwardError::from_io)?;
+        let bytes = if let Some(limiter) = down_limiter {
+            let mut recv = LimitedRead::new(&mut *recv, limiter);
+            let copied = tokio::io::copy(&mut recv, &mut write)
+                .await
+                .map_err(ForwardError::from_io)?;
+            write.shutdown().await.map_err(ForwardError::from_io)?;
+            copied
+        } else {
+            let copied = tokio::io::copy(&mut *recv, &mut write)
+                .await
+                .map_err(ForwardError::from_io)?;
+            write.shutdown().await.map_err(ForwardError::from_io)?;
+            copied
+        };
         Ok(bytes)
     };
     let (to_peer, from_peer) = tokio::try_join!(up, down)?;
@@ -91,7 +125,6 @@ where
 mod tuning_tests {
     use super::tuned;
     use tokio::net::{TcpListener, TcpStream};
-
     #[tokio::test]
     async fn forwarded_tcp_sockets_disable_nagle_delay() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

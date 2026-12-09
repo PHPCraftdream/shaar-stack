@@ -155,10 +155,11 @@ fn from_text_refuses_malformed_text_without_echo() {
 fn from_text_refuses_a_wrong_checksum_without_echo() {
     let id = Identity::from_seed(common::TEST1_SEED);
     let text = id.export_text().expect("export");
-    let mut payload = vec![0_u8; 37];
+    // Version byte, kind byte, the 32-byte seed and the four-byte checksum.
+    let mut payload = vec![0_u8; 38];
     let length = bs58::decode(&*text).onto(&mut payload[..]).expect("decode");
-    assert_eq!(length, 37);
-    payload[36] ^= 0x40;
+    assert_eq!(length, 38);
+    payload[37] ^= 0x40;
     let broken = bs58::encode(payload).into_string();
 
     let error = Identity::from_text(&broken).expect_err("checksum must be refused");

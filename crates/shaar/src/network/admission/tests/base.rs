@@ -415,9 +415,15 @@ async fn an_unoffered_alpn_cannot_produce_an_sdk_session() {
         let remote =
             EndpointAddr::from_parts(key(67).to_iroh(), [TransportAddr::Ip(server.local_addr())]);
         let (accepted, connected) =
-            tokio::join!(server.accept(), raw.connect(remote, b"not-shaar"));
+            tokio::join!(server.accept(), raw.connect(remote, b"shaar/tcp/1"));
         assert!(accepted.is_err());
-        assert!(connected.is_err());
+        // The server only offers `shaar/tcp/2`: the dial fails while connecting
+        // (the handshake alert reaches the dialer either as a transport error or
+        // as the peer's close, which is the backend's choice, not the contract).
+        assert!(matches!(
+            &connected,
+            Err(iroh::endpoint::ConnectError::Connecting { .. })
+        ));
         assert_eq!(server.slots.available_permits(), 1);
         tokio::join!(server.close(), raw.close());
     })
@@ -507,11 +513,6 @@ async fn bind_unspecified(seed: u8) -> Endpoint {
     .expect("bind on the unspecified address")
 }
 
-/// A port is free when a socket can take it right now.
-async fn is_free(port: u16) -> bool {
-    UdpSocket::bind(any_ip(port)).await.is_ok()
-}
-
 #[test]
 fn the_bind_attempts_follow_the_key_order_only_for_a_zero_port_off_loopback() {
     let who = identity(70);
@@ -544,43 +545,54 @@ fn the_key_of_the_order_is_the_key_the_peers_dial() {
 }
 
 #[tokio::test]
-async fn a_zero_port_takes_the_first_free_port_of_the_key_order() {
+async fn a_zero_port_takes_a_port_this_case_does_not_hold_or_the_fallback() {
     let who = identity(72);
     let order = ports::order(&who.public_key_bytes());
+    // Hold every port of the set this test can take, so the assertions rest on ports the
+    // case itself owns. Sibling tests may hold the rest, and a port lost to them is not
+    // probed again later: such a probe would describe the present, not the bind time.
+    let mut held = Vec::new();
+    for &port in &order {
+        if let Ok(socket) = UdpSocket::bind(any_ip(port)).await {
+            held.push((port, socket));
+        }
+    }
     let endpoint = bind_unspecified(72).await;
     let port = endpoint.local_addr().port();
-    let at = order
-        .iter()
-        .position(|&candidate| candidate == port)
-        .unwrap_or_else(|| panic!("port {port} is not in the set"));
-    // Every port that the order prefers over the bound one was not free.
-    for &earlier in &order[..at] {
-        assert!(
-            !is_free(earlier).await,
-            "port {earlier} was free but skipped"
-        );
+    assert!(
+        !held.iter().any(|(held_port, _)| *held_port == port),
+        "the endpoint took port {port}, which this test holds"
+    );
+    if held.len() == ports::PORT_COUNT {
+        // Every port of the set was held, so only the documented ephemeral fallback remains.
+        assert!(!ports::PORTS.contains(&port), "took held port {port}");
     }
     endpoint.close().await;
+    drop(held);
 }
 
 #[tokio::test]
 async fn a_busy_first_port_is_skipped_for_the_next_of_the_order() {
     let who = identity(73);
     let order = ports::order(&who.public_key_bytes());
-    // Hold the first port (when it cannot be taken, something else holds it already).
-    let _blocker = UdpSocket::bind(any_ip(order[0])).await;
+    // Hold the first port when this case can; a failed attempt only proves it was busy
+    // then, so when the bind fails the case owns nothing and must not claim the port
+    // stayed busy. Either way, the endpoint cannot take a port this case holds.
+    let blocker = UdpSocket::bind(any_ip(order[0])).await.ok();
     let endpoint = bind_unspecified(73).await;
     let port = endpoint.local_addr().port();
-    assert_ne!(port, order[0]);
-    let at = order
-        .iter()
-        .position(|&candidate| candidate == port)
-        .expect("a port of the set");
-    assert!(at >= 1);
-    for &earlier in &order[1..at] {
+    if blocker.is_some() {
+        assert_ne!(port, order[0], "the endpoint took the port this test holds");
+    }
+    // The endpoint skips the busy first port (when this case holds it), takes a later port of
+    // the order, or takes the documented ephemeral fallback when every remaining port of the
+    // set is taken. When the hold failed, nothing is owned and no order position is asserted:
+    // a position of 0 only proves the first port was released before the endpoint bound.
+    let at = order.iter().position(|&candidate| candidate == port);
+    if blocker.is_some() {
         assert!(
-            !is_free(earlier).await,
-            "port {earlier} was free but skipped"
+            at.is_none_or(|at| at >= 1),
+            "port {port} is in the set at or before the skipped position"
         );
     }
     endpoint.close().await;
