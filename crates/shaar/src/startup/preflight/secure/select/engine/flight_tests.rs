@@ -63,6 +63,21 @@ fn flight() -> Arc<Flight> {
     Flight::new(Weak::new(), "syncwake.test".into(), 0, permits, None)
 }
 
+/// A fresh, empty per-flight poll state: no drive future, no published
+/// outcome, no waiters or subscribers. `Flight::gate` requires the caller
+/// to own the state it records into.
+fn empty_state() -> FlightState {
+    FlightState {
+        fut: None,
+        done: None,
+        waiters: Vec::new(),
+        subscribers: 0,
+        next_id: 1,
+        polling: false,
+        wake_pending: false,
+    }
+}
+
 /// A synchronous wake during the inner poll must neither deadlock nor be
 /// lost: the first poll returns Pending AND the in-poll self-wake — which
 /// lands while the future is taken and is recorded as `wake_pending` — is
@@ -127,26 +142,82 @@ fn synchronous_wake_during_poll_is_neither_deadlock_nor_lost() {
 
 /// A concurrent poll while the drive future is taken parks its waker
 /// (polls no duplicated work) and, on completion, is woken and observes
-/// the same published result.
+/// the same published result. The "concurrent" poller is a REAL other
+/// thread launched from inside the leader's in-flight `Future::poll`
+/// (the drive future is taken out of the state) — so the waiter poll
+/// provably runs while the leader is mid-poll — and the thread is JOINED
+/// inside the same drive poll through an unbounded rendezvous channel
+/// (a `SyncSender` rendezvous would self-deadlock inside one poll). No
+/// thread is detached: the waiter thread is joined before the drive poll
+/// returns.
 #[test]
 fn concurrent_poll_while_taken_parks_and_gets_the_same_result() {
+    struct InterleavedDrive {
+        finish: Arc<AtomicBool>,
+        polls: Arc<AtomicUsize>,
+        flight: Arc<Flight>,
+        waiter: Waker,
+    }
+    impl Future for InterleavedDrive {
+        type Output = Outcome;
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Outcome> {
+            let first = self.polls.fetch_add(1, Ordering::SeqCst) == 0;
+            if first {
+                // We are inside the leader's poll: the drive future is
+                // provably taken. Spawn the concurrent waiter poll on
+                // another thread, block on its observed result, and JOIN
+                // the thread before finishing this poll.
+                let (observed_tx, observed_rx) = std::sync::mpsc::channel();
+                let flight = self.flight.clone();
+                let waiter = self.waiter.clone();
+                let handle = std::thread::spawn(move || {
+                    let mut waiter_cx = Context::from_waker(&waiter);
+                    let _ = observed_tx.send(flight.poll_for(2, &mut waiter_cx));
+                });
+                let parked = observed_rx
+                    .recv()
+                    .expect("the spawned waiter thread parks and reports");
+                handle.join().expect("waiter thread joins cleanly");
+                assert!(
+                    matches!(parked, Poll::Pending),
+                    "the concurrent poll must park while the future is taken"
+                );
+                assert_eq!(
+                    self.polls.load(Ordering::SeqCst),
+                    1,
+                    "the parked waiter must not poll the drive future again"
+                );
+            }
+            if self.finish.load(Ordering::SeqCst) {
+                return Poll::Ready(Outcome::Deadline);
+            }
+            // The poison: a synchronous self-wake during poll. Under the old
+            // implementation this deadlocked (state mutex held across the
+            // inner poll) or lost the wake (waiter registered only after).
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    }
     let flight = flight();
     let finish = Arc::new(AtomicBool::new(false));
     let polls = Arc::new(AtomicUsize::new(0));
-    flight.insert(Box::pin(SyncWakeFuture {
+    let (waiter_counter, waiter) = counting_waker();
+    flight.insert(Box::pin(InterleavedDrive {
         finish: finish.clone(),
         polls: polls.clone(),
+        flight: flight.clone(),
+        waiter: waiter.clone(),
     }));
     let (_leader_counter, leader) = counting_waker();
-    let (waiter_counter, waiter) = counting_waker();
     let mut leader_cx = context_of(&leader);
-    let mut waiter_cx = context_of(&waiter);
     assert!(matches!(flight.poll_for(1, &mut leader_cx), Poll::Pending));
-    // The leader is mid-poll (future taken): the waiter's poll must park
-    // without polling the drive future again.
-    assert!(matches!(flight.poll_for(2, &mut waiter_cx), Poll::Pending));
     assert_eq!(polls.load(Ordering::SeqCst), 1);
-    assert_eq!(waiter_counter.wakes.load(Ordering::SeqCst), 0);
+    // The leader's synchronous self-wake was replayed after the future was
+    // restored, reaching the concurrently parked waiter's waker.
+    assert!(
+        waiter_counter.wakes.load(Ordering::SeqCst) >= 1,
+        "the parked waiter's waker must be woken on restore"
+    );
     // Completion wakes every parked waiter and returns the same outcome
     // to the completing caller.
     finish.store(true, Ordering::SeqCst);
@@ -154,12 +225,19 @@ fn concurrent_poll_while_taken_parks_and_gets_the_same_result() {
         flight.poll_for(1, &mut leader_cx),
         Poll::Ready(Outcome::Deadline)
     ));
-    assert!(waiter_counter.wakes.load(Ordering::SeqCst) >= 1);
-    // The parked waiter, on its wake-up poll, observes the same result.
+    assert!(
+        waiter_counter.wakes.load(Ordering::SeqCst) >= 1,
+        "terminal publication must wake the concurrently parked waiter"
+    );
+    // The parked waiter, on its wake-up poll, observes the same result
+    // (`done` is sticky) without re-polling the drive future.
+    assert_eq!(polls.load(Ordering::SeqCst), 2);
+    let mut waiter_cx = context_of(&waiter);
     assert!(matches!(
         flight.poll_for(2, &mut waiter_cx),
         Poll::Ready(Outcome::Deadline)
     ));
+    assert_eq!(polls.load(Ordering::SeqCst), 2);
 }
 
 /// A hand-built shared selector state: no sockets, no clock, no tokio
@@ -199,27 +277,50 @@ fn gate_maps_every_outcome_closed_after_close_or_generation_bump() {
         Outcome::NoEligibleOperators,
         Outcome::Overloaded,
     ];
-    // Open selector, matching generation: outcomes pass through.
+    // Open selector, matching generation: outcomes pass through and each is
+    // recorded exactly once as `done` in the gate-owned state (`done` is
+    // sticky-first, so every gate call gets a fresh state).
     let mut open = shared_state(false, 0);
     for outcome in pass_through {
-        assert_eq!(Flight::gate(&mut open, &flight, outcome), outcome);
+        let mut state = empty_state();
+        assert_eq!(
+            Flight::gate(&mut open, &flight, outcome, &mut state),
+            outcome
+        );
+        assert_eq!(state.done, Some(outcome));
     }
-    assert_eq!(Flight::gate(&mut open, &flight, verified), verified);
-    // Closed before publication: every outcome, including a `Verified`,
-    // yields `Closed`.
-    let mut closed = shared_state(true, 0);
-    for outcome in pass_through {
-        assert_eq!(Flight::gate(&mut closed, &flight, outcome), Outcome::Closed);
-    }
+    let mut open_state = empty_state();
     assert_eq!(
-        Flight::gate(&mut closed, &flight, verified),
+        Flight::gate(&mut open, &flight, verified, &mut open_state),
+        verified
+    );
+    assert_eq!(open_state.done, Some(verified));
+    // Closed before publication: every outcome, including a `Verified`,
+    // yields `Closed` (and is recorded as `Closed`).
+    let mut closed = shared_state(true, 0);
+    let mut closed_state = empty_state();
+    for outcome in pass_through {
+        assert_eq!(
+            Flight::gate(&mut closed, &flight, outcome, &mut closed_state),
+            Outcome::Closed
+        );
+    }
+    assert_eq!(closed_state.done, Some(Outcome::Closed));
+    assert_eq!(
+        Flight::gate(&mut closed, &flight, verified, &mut closed_state),
         Outcome::Closed
     );
-    // Generation bumped (selector not closed): same mapping.
+    // Generation bumped (selector not open): same mapping; the stale-epoch
+    // path also records `Closed` exactly once.
     let mut bumped = shared_state(false, 1);
+    let mut bumped_state = empty_state();
     for outcome in pass_through {
-        assert_eq!(Flight::gate(&mut bumped, &flight, outcome), Outcome::Closed);
+        assert_eq!(
+            Flight::gate(&mut bumped, &flight, outcome, &mut bumped_state),
+            Outcome::Closed
+        );
     }
+    assert_eq!(bumped_state.done, Some(Outcome::Closed));
 }
 
 /// Race 1 (registration-to-install): a waiter that parked on `fut: None`
@@ -429,7 +530,7 @@ fn panic_in_drive_future_is_caught_and_terminalized_for_every_waiter() {
     flight.insert(Box::pin(PanicAfterParking {
         flight: flight.clone(),
         parked: parked.clone(),
-        waiter,
+        waiter: waiter.clone(),
     }));
     let wakes_baseline = waiter_counter.wakes.load(Ordering::SeqCst);
     let (_leader_counter, leader) = counting_waker();
@@ -444,7 +545,7 @@ fn panic_in_drive_future_is_caught_and_terminalized_for_every_waiter() {
     // (an ADDITIONAL wake beyond the pre-insert baseline; if publication
     // does not wake, this fails)...
     assert!(
-        waiter_counter.wakes.load(Ordering::SeqCst) >= wakes_baseline + 1,
+        waiter_counter.wakes.load(Ordering::SeqCst) > wakes_baseline,
         "terminal publication must wake every waiter"
     );
     // ...observes the same terminal result, and done is sticky.

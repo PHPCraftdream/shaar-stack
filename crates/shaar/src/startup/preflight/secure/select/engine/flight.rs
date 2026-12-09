@@ -80,7 +80,9 @@ pub(super) struct Flight {
     state: Mutex<FlightState>,
     name: String,
     /// The generation pinned at registration; publication is gated on it.
-    generation: u64,
+    /// Read by `register` so a same-name resolve never joins a pre-reset
+    /// (stale-epoch) flight.
+    pub(super) generation: u64,
     self_weak: Weak<Flight>,
     /// Weak on purpose: the flight must not resurrect the selector state.
     shared: Weak<Mutex<Shared>>,

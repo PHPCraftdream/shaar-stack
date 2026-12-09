@@ -191,49 +191,74 @@ async fn permanent_identity_ban_spans_independent_selectors() {
 
 /// The network generation IS the process-wide health epoch: a reset on ONE
 /// selector must invalidate the old attempts of a SECOND selector sharing
-/// the budget. Selector B's parked pair is released AFTER selector A resets;
-/// the stale attempts must (1) publish `Closed` instead of any outcome and
-/// (2) record NO health (no cooldown), so B's next resolve attempts the
-/// endpoints fresh instead of seeing them as repopulated failures.
+/// the budget. The scripted pair DISAGREES (provider 1 answers one address,
+/// provider 2 another), so the drive starts the hot-hedged THIRD attempt on
+/// provider 3, whose answer agrees with witness 2 — on an isolated budget
+/// the very same scripts VERIFY, demonstrating that absent a reset the
+/// third attempt demonstrably happens and publishes. Here selector A resets
+/// WHILE the third attempt is parked; its stale answer must be dropped: the
+/// flight publishes `Closed`, no further attempt is invoked, and process
+/// health is not repopulated (the fresh resolve runs a full new flight).
 #[tokio::test]
 async fn reset_on_one_selector_invalidates_the_other_selectors_stale_attempts() {
-    let fail = || Script::Fail(WireError::Connect);
-    let endpoints = vec![endpoint(1, 1), endpoint(2, 2)];
-    let scripts = vec![(1, fail()), (2, fail())];
+    let endpoints = vec![endpoint(1, 1), endpoint(2, 2), endpoint(3, 3)];
+    let scripts = vec![
+        (1, Script::Answer(vec![Ipv4Addr::new(8, 8, 8, 8)], 120)),
+        (2, Script::Answer(vec![Ipv4Addr::new(1, 1, 1, 1)], 120)),
+        (3, Script::Answer(vec![Ipv4Addr::new(1, 1, 1, 1)], 120)),
+    ];
+    // Counterfactual on an isolated budget: the pair disagrees, so the
+    // third witness runs and agrees with witness 2 — the fixture would
+    // verify WITHOUT any reset.
+    let (counterfactual, cf_client, _cf_clock) = make_selector(endpoints.clone(), scripts.clone());
+    assert_eq!(
+        counterfactual.resolve("c.test".into(), None).await,
+        verified([1, 1, 1, 1], 120)
+    );
+    assert_eq!(cf_client.call_count(), 3);
     let budget = shared_process_budget();
     let (selector_a, _client_a, _clock_a) =
         make_selector_with_budget(endpoints.clone(), scripts.clone(), budget.clone());
     let (selector_b, client_b, clock_b) = make_selector_with_budget(endpoints, scripts, budget);
-    // Park selector B's pair in flight, holding both attempt windows.
-    client_b.arm();
+    // Park the hedged third attempt. With the fixed SEED the planned pair is
+    // providers (3, 1) (derived in quorum.rs), which disagree; the drive then
+    // hedges provider 2, whose answer agrees with witness 3.
+    client_b.park_provider(2);
     let leader = tokio::spawn({
         let selector = selector_b.clone();
         async move { selector.resolve("b.test".into(), None).await }
     });
-    until_calls(&client_b, 2).await;
-    // Selector A resets while B's pair is still parked: the process epoch
-    // advances, so B's pre-reset flight and attempts are now stale.
+    until_calls(&client_b, 3).await;
+    // Selector A resets while B's third attempt is still parked: the process
+    // epoch advances, so B's pre-reset flight and ALL its attempts are stale.
     selector_a.reset_generation();
-    // Release B's parked pair. Its answers must be dropped: no health
-    // record, and the flight publishes `Closed` (stale publication gate).
+    // Release the parked third witness. Its answer must be dropped: no
+    // agreement, no health record, and the flight publishes `Closed`.
     client_b.release_all();
     assert_eq!(
         leader.await.expect("leader join"),
         Outcome::Closed,
         "stale attempts of the non-initiating selector must publish Closed"
     );
-    // No stale cooldown may have been recorded: both endpoints are usable
-    // again, so the fresh resolve makes two NEW calls (NoQuorum from the
-    // failing scripts) instead of NoEligibleOperators with zero calls.
+    // The reset demonstrably stopped the work: the third answer was consumed
+    // but nothing further was ever attempted (exactly three calls total).
+    assert_eq!(
+        client_b.call_count(),
+        3,
+        "no fourth attempt may follow the stale third witness"
+    );
+    // No stale health may have been repopulated: the fresh resolve re-runs a
+    // complete new flight from scratch and verifies again, like the
+    // isolated counterfactual.
     clock_b.advance(1);
     assert_eq!(
         selector_b.resolve("b.test".into(), None).await,
-        Outcome::NoQuorum
+        verified([1, 1, 1, 1], 120)
     );
     assert_eq!(
         client_b.call_count(),
-        4,
-        "fresh resolve must attempt both endpoints: stale attempts must not \
-         have repopulated process health"
+        6,
+        "fresh resolve must run its own complete pair plus third witness: \
+         stale attempts must not have repopulated process health"
     );
 }

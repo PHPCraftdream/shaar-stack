@@ -1,4 +1,3 @@
-
 use super::super::descriptor::ProviderId;
 use super::*;
 
@@ -75,8 +74,14 @@ fn capacity_preserves_cooldowns_and_probe_while_unknown_is_blocked() {
         health.availability(probe_key, OperatorId(0), probe_time),
         Availability::Blocked,
     );
-    assert!(health.records[1].1.state_matches_cooldown(until));
-    assert!(health.records[0].1.state_matches_cooldown(probe_until));
+    assert!(matches!(
+        &health.records[1].1.state,
+        State::Cooldown { until_ms, .. } if *until_ms == until
+    ));
+    assert!(matches!(
+        &health.records[0].1.state,
+        State::Cooldown { until_ms, .. } if *until_ms == probe_until
+    ));
     assert_eq!(
         health.availability(key(99), OperatorId(99), probe_time),
         Availability::Blocked,

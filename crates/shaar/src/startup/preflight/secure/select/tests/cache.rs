@@ -129,8 +129,17 @@ async fn generation_reset_blocks_the_third_attempt_of_a_stale_resolve() {
                 1,
                 multi_answer(Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(9, 9, 9, 9), 120),
             ),
-            (2, answer([8, 8, 8, 8], 120)),
-            (3, answer([1, 1, 1, 1], 120)),
+            // Source-derived deterministic ranking: with SEED
+            // (0x000A_11CE_5EED), rotation 0, and an all-tied lead group of
+            // three, `rotate_offset` = ((seed ^ 0) * 6364136223846793005 mod
+            // 2^64) >> 33, mod 3 = 2, so the snapshot order is [3, 1, 2] and
+            // `build_plan` pairs providers 3 and 1. The scripts make that
+            // pair DISAGREE (3 vs the multi-answer of 1), so WITHOUT a reset
+            // the hot hedge would pick provider 2 — independent of witness 1
+            // and agreeing with it (1.1.1.1) — as a third call. With the
+            // reset, the hedge is rejected and only two calls are made.
+            (2, answer([1, 1, 1, 1], 120)),
+            (3, answer([8, 8, 8, 8], 120)),
         ],
     );
     client.arm();
@@ -139,6 +148,10 @@ async fn generation_reset_blocks_the_third_attempt_of_a_stale_resolve() {
         async move { selector.resolve("a.test".into(), None).await }
     });
     until_calls(&client, 2).await;
+    // Pin the derived ranking: the parked pair really is providers 3 and 1,
+    // the disagreeing pair, so a hedge WOULD have been required without the
+    // bump.
+    assert_eq!(client.call_providers(), vec![3, 1]);
     // The bump lands while the disagreeing prior-generation pair is parked:
     // when it releases, the stale resolve reaches the third slot, which must
     // reject post-bump traffic instead of issuing another attempt.

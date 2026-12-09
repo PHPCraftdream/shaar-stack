@@ -103,7 +103,12 @@ pub(super) async fn drive(
             if let Some((address, ttl_secs)) = shared.cache.get(name.as_str(), now) {
                 return Outcome::Verified(VerifiedAddress { address, ttl_secs });
             }
-            snapshot_candidates(&mut shared, &selector.endpoints, now)
+            // Snapshot candidates atomically with the epoch check: the
+            // candidate snapshot mutates health state, so it runs inside the
+            // SAME health critical section as the epoch revalidation (`None`
+            // = stale epoch, whole pre-reset drive dead).
+            snapshot_candidates(&mut shared, &selector.endpoints, now, generation)
+                .ok_or(Outcome::Closed)?
         };
         build_plan(&selector.endpoints, &ranked)
     };
@@ -185,7 +190,11 @@ pub(super) async fn drive(
                     if fresh >= batch_deadline {
                         return Outcome::Deadline;
                     }
-                    snapshot_candidates(&mut shared, &selector.endpoints, fresh)
+                    // The hedge snapshot is epoch-gated identically to the
+                    // initial one: candidate health mutations and the epoch
+                    // revalidation are one atomic health critical section.
+                    snapshot_candidates(&mut shared, &selector.endpoints, fresh, generation)
+                        .ok_or(Outcome::Closed)?
                 };
                 // Selection runs outside the shared lock on the owned
                 // snapshot; per-witness independence only.
@@ -355,7 +364,15 @@ fn agree(
             if shared.closed || accepted_at >= batch_deadline {
                 return None;
             }
-            let agreed = shared.health.if_epoch(generation, |_health| {
+            // Clone the `Health` handle out of `shared` before taking the
+            // field borrow: `if_epoch` takes the whole `Health` receiver by
+            // reference, so borrowing `shared.health` directly would pin a
+            // borrow of `*shared` across the call while the closure mutably
+            // borrows `shared.cache` (E0502). The cloned handle owns its own
+            // `Arc`, so the method borrow no longer aliases `*shared`.
+            let health = shared.health.clone();
+            let cache = &mut shared.cache;
+            let agreed = health.if_epoch(generation, |_health| {
                 // Strict expiry re-check on the ACTUAL acceptance clock,
                 // before any zero-TTL consideration: an answer whose expiry
                 // equals the acceptance time is expired and must not be
@@ -377,7 +394,7 @@ fn agree(
                 if ttl_secs == 0 {
                     return None;
                 }
-                shared.cache.insert(name, address, ttl_secs, accepted_at);
+                cache.insert(name, address, ttl_secs, accepted_at);
                 Some(VerifiedAddress { address, ttl_secs })
             });
             match agreed {

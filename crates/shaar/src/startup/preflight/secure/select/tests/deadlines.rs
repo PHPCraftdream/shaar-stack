@@ -93,7 +93,7 @@ async fn permit_waiting_is_inside_attempt_window() {
     let budget = shared_process_budget();
     let (first, client, clock) =
         make_selector_with_budget(endpoints.clone(), scripts.clone(), budget.clone());
-    let (second, client2, _clock2) = make_selector_with_budget(endpoints, scripts, budget);
+    let (second, client2, clock2) = make_selector_with_budget(endpoints, scripts, budget);
     client.arm();
     client2.arm();
     let a = tokio::spawn({
@@ -118,7 +118,11 @@ async fn permit_waiting_is_inside_attempt_window() {
     settle().await;
     assert_eq!(client.call_count(), 2);
     assert_eq!(client2.call_count(), 2);
+    // BOTH injected clocks must advance: each selector carries its own
+    // clock, and the parked second pair's fixed windows elapse on clock2,
+    // not on clock1.
     clock.advance(1_500);
+    clock2.advance(1_500);
     assert_eq!(queued.await.expect("queued join"), Outcome::Deadline);
     assert_eq!(client.call_count(), 2);
     assert_eq!(client2.call_count(), 2);

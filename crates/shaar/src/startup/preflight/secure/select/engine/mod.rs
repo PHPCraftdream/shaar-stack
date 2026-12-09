@@ -382,6 +382,34 @@ impl Selector {
         }
         if let Some(existing) = shared.flights.get(name) {
             if let Some(flight) = existing.upgrade() {
+                // Never join a flight pinned to a stale epoch: a peer
+                // `reset_generation` advanced the process health epoch, so
+                // the pre-reset flight can only ever publish `Closed`.
+                // The revalidation runs INSIDE one `Health::if_epoch`
+                // critical section over a cloned handle: comparing against
+                // a separately-read `generation()` would let a reset (its
+                // own selector mutex, then this same health mutex)
+                // linearize between the comparison and the return of the
+                // waiter, parking a fresh resolve on a flight that is
+                // already stale. Residual race: a reset landing strictly
+                // AFTER this decision still hands back a pre-reset waiter —
+                // unavoidable linearization — but that flight's own
+                // publication gate (and the drive's every epoch check)
+                // closes it, so the waiter observes `Closed`, never a
+                // stale result.
+                let health = shared.health.clone();
+                if health.if_epoch(flight.generation, |_state| ()).is_none() {
+                    // Removing the registry's Weak entry is safe under the
+                    // lock: a Weak drop can never release the last strong
+                    // `Arc`. The strong clone held by `flight` is dropped
+                    // only AFTER the shared guard is released below — if it
+                    // were the flight's last strong reference, `Flight::drop`
+                    // would re-lock this same mutex re-entrantly.
+                    shared.flights.remove(name);
+                    drop(shared);
+                    drop(flight);
+                    return Registration::Closed;
+                }
                 return Registration::Waiter { flight };
             }
             shared.flights.remove(name);
@@ -548,7 +576,7 @@ mod gated_first_poll_tests {
         }
     }
 
-    fn poll_once(fut: &mut Pin<Box<impl Future<Output = Step> + '_>>) -> Option<Step> {
+    fn poll_once<'a>(fut: &mut Pin<Box<impl Future<Output = Step> + 'a>>) -> Option<Step> {
         struct NoopWake;
         impl std::task::Wake for NoopWake {
             fn wake(self: Arc<Self>) {}

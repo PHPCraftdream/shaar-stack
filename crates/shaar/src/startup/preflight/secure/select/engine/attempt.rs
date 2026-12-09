@@ -12,6 +12,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -213,6 +214,13 @@ pub(super) async fn run_attempt(
     }
     let mut gated_ask: Option<Pin<Box<dyn Future<Output = Result<AnswerSet, WireError>> + Send>>> =
         None;
+    // Whether the gate has constructed and polled the ask future at least
+    // once. An `AtomicBool` (not the `Option` itself) is read by the timer
+    // branch's wake-time classifier: the poll_fn future holds
+    // `&mut gated_ask` for the whole `select!`, so the timer handler could
+    // not borrow it directly — and the flag must stay `Send` because the
+    // drive future is boxed `+ Send`.
+    let ask_started = AtomicBool::new(false);
     let gated = tokio::select! {
         biased;
         _ = closed.changed() => return Step::Halted(Outcome::Closed),
@@ -221,7 +229,7 @@ pub(super) async fn run_attempt(
             // any client future exists a firing timer is a pre-network halt
             // (batch expiry first, then admission timeout); after a client
             // future started it is an endpoint (attempt) timeout.
-            if gated_ask.is_none() {
+            if !ask_started.load(Ordering::SeqCst) {
                 if selector.clock.now_ms() >= batch_deadline {
                     Gated::BatchDeadline
                 } else {
@@ -256,21 +264,40 @@ pub(super) async fn run_attempt(
                     return Poll::Ready(Gated::BatchDeadline);
                 }
                 if gate_now >= attempt_deadline {
+                    // Attempt deadline observed after locking the shared
+                    // mutex: classify by whether the network attempt has
+                    // already started. A started ask is an endpoint
+                    // (attempt) timeout — delivered as a `Deadline` wire
+                    // error so it is charged against upstream health and
+                    // reports `Step::AttemptTimeout`; before any start it
+                    // is a pre-network admission timeout with no health
+                    // charge. (The timer branch classifies identically via
+                    // the `ask_started` flag.)
+                    if ask_started.load(Ordering::SeqCst) {
+                        return Poll::Ready(Gated::Answer(Err(WireError::Deadline)));
+                    }
                     return Poll::Ready(Gated::AdmissionTimeout);
                 }
                 if gated_ask.is_none() {
                     gated_ask = Some(selector.client.ask(endpoint, name, limits.clone()));
+                    ask_started.store(true, Ordering::SeqCst);
                 }
-                gated_ask
+                // The closure's return type is the whole `Poll<Gated>`: map
+                // the inner ask poll into `Answer`/`Pending` HERE, so the
+                // `if_epoch` result and the outer match share one type.
+                match gated_ask
                     .as_mut()
                     .expect("gate constructed the ask future")
                     .as_mut()
                     .poll(cx)
+                {
+                    Poll::Ready(result) => Poll::Ready(Gated::Answer(result)),
+                    Poll::Pending => Poll::Pending,
+                }
             });
             match polled {
                 None => Poll::Ready(Gated::Closed),
-                Some(Poll::Ready(result)) => Poll::Ready(Gated::Answer(result)),
-                Some(Poll::Pending) => Poll::Pending,
+                Some(gated) => gated,
             }
         }) => gated,
     };

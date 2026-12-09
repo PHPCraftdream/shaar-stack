@@ -69,47 +69,71 @@ pub(super) struct OwnedCandidate {
 /// Rank eligible endpoints by recent success and deterministic rotation.
 /// Caller holds the shared selector mutex; the returned snapshot is owned so
 /// planning can continue after the lock is released.
+///
+/// `None` means the pinned generation is stale: `availability` mutates
+/// health state (record insertion, eviction, pruning), so the epoch
+/// revalidation and the whole candidate snapshot run inside ONE
+/// `Health::if_epoch` critical section over a cloned `Health` handle — a
+/// peer selector's `reset_generation` (its own selector mutex, then this
+/// same health mutex) can never linearize between the epoch check and the
+/// snapshot, so stale work can never mutate fresh-epoch health. On a stale
+/// epoch nothing is mutated (rotation included) and the caller must treat
+/// the whole pre-reset drive as dead.
 pub(super) fn snapshot_candidates(
     shared: &mut Shared,
     endpoints: &[EndpointDesc],
     now: u64,
-) -> Vec<OwnedCandidate> {
-    let mut picked: Vec<(usize, bool)> = Vec::new();
-    for (index, endpoint) in endpoints.iter().enumerate() {
-        let key = endpoint.endpoint_key();
-        match shared.health.availability(key, endpoint.operator, now) {
-            Availability::Usable => picked.push((index, false)),
-            Availability::ProbeReady => picked.push((index, true)),
-            _ => {}
-        }
-    }
-    let last_success = |index: usize| {
-        shared
-            .health
-            .last_success_ms(endpoints[index].endpoint_key())
-    };
-    let mut ranked: Vec<(usize, bool, Option<u64>)> = picked
-        .into_iter()
-        .map(|(index, probe)| (index, probe, last_success(index)))
-        .collect();
-    ranked.sort_by_key(|&(_, _, success)| std::cmp::Reverse(success));
+    generation: u64,
+) -> Option<Vec<OwnedCandidate>> {
+    // Clone the `Health` handle out of `shared` before the `if_epoch` call:
+    // `if_epoch` takes the whole `Health` receiver by reference, so borrowing
+    // `shared.health` directly would pin a borrow of `*shared` across the
+    // call while the closure mutably borrows `shared.rotation` (E0502). The
+    // cloned handle owns its own `Arc`, so the method borrow no longer
+    // aliases `*shared`.
+    let health = shared.health.clone();
     let rotation = shared.rotation;
-    // Saturating rotation counter: monotonic even after absurd elapsed time.
-    shared.rotation = rotation.saturating_add(1);
-    if let Some(lead) = ranked.first().map(|&(_, _, success)| success) {
-        let group_len = ranked
-            .iter()
-            .take_while(|&&(_, _, success)| success == lead)
-            .count();
-        if group_len > 1 {
-            let offset = rotate_offset(shared.seed, rotation, group_len);
-            ranked[..group_len].rotate_left(offset);
-        }
-    }
-    ranked
-        .into_iter()
-        .map(|(index, probe, _)| OwnedCandidate { index, probe })
-        .collect()
+    health
+        .if_epoch(generation, |state| {
+            let mut picked: Vec<(usize, bool)> = Vec::new();
+            for (index, endpoint) in endpoints.iter().enumerate() {
+                let key = endpoint.endpoint_key();
+                match state.availability(key, endpoint.operator, now) {
+                    Availability::Usable => picked.push((index, false)),
+                    Availability::ProbeReady => picked.push((index, true)),
+                    _ => {}
+                }
+            }
+            let last_success =
+                |index: usize| state.last_success_ms(endpoints[index].endpoint_key());
+            let mut ranked: Vec<(usize, bool, Option<u64>)> = picked
+                .into_iter()
+                .map(|(index, probe)| (index, probe, last_success(index)))
+                .collect();
+            ranked.sort_by_key(|&(_, _, success)| std::cmp::Reverse(success));
+            // Saturating rotation counter: monotonic even after absurd elapsed
+            // time. Advanced inside the same critical section, so a stale epoch
+            // never consumes a rotation step.
+            let advanced = rotation.saturating_add(1);
+            shared.rotation = advanced;
+            if let Some(lead) = ranked.first().map(|&(_, _, success)| success) {
+                let group_len = ranked
+                    .iter()
+                    .take_while(|&&(_, _, success)| success == lead)
+                    .count();
+                if group_len > 1 {
+                    let offset = rotate_offset(shared.seed, rotation, group_len);
+                    ranked[..group_len].rotate_left(offset);
+                }
+            }
+            ranked
+        })
+        .map(|ranked| {
+            ranked
+                .into_iter()
+                .map(|(index, probe, _)| OwnedCandidate { index, probe })
+                .collect()
+        })
 }
 
 /// The initial independent endpoint pair or a bounded no-work outcome.
