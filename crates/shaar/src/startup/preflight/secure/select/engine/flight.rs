@@ -17,9 +17,9 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, Wake, Waker};
 
+use super::super::outcome::Outcome;
 use super::NamePermit;
 use super::Shared;
-use super::outcome::Outcome;
 
 /// The single in-flight resolve future shared by every caller of one name.
 type Drive = Pin<Box<dyn Future<Output = Outcome> + Send>>;
@@ -126,7 +126,7 @@ impl Flight {
         if let Some(done) = state.done {
             return Poll::Ready(done);
         }
-        register_waiter(&mut state, cx.waker());
+        Self::register_waiter(&mut state, cx.waker());
         let Some(mut fut) = state.fut.take() else {
             // Another caller on another thread is mid-poll: the waker is
             // already parked above; the drive future's wake reaches this
@@ -170,7 +170,7 @@ impl Flight {
                     }
                     state.fut = Some(fut);
                     state.polling = false;
-                    register_waiter(&mut state, cx.waker());
+                    Self::register_waiter(&mut state, cx.waker());
                     let wake_pending = std::mem::take(&mut state.wake_pending);
                     let waiters = if wake_pending {
                         std::mem::take(&mut state.waiters)
@@ -206,7 +206,7 @@ impl Flight {
                         // Shared then flight state, BOTH held across the
                         // gate and the `done` transition (see lock
                         // discipline above); both released before waking.
-                        let published = gate(&mut shared, self, outcome);
+                        let published = Self::gate(&mut shared, self, outcome);
                         Self::record_done(&mut state, published);
                         state.fut = None;
                         state.polling = false;
@@ -374,6 +374,7 @@ impl Wake for FlightWake {
 /// empty), so no wallclock or sockets are involved.
 #[cfg(test)]
 mod tests {
+    use super::super::super::outcome::VerifiedAddress;
     use super::*;
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::{AtomicUsize, Ordering};

@@ -28,11 +28,11 @@ use tokio::time::Instant;
 
 use self::flight::Flight;
 use self::plan::{Plan, Step, Witness, build_plan, common, independent, snapshot_candidates};
+use super::super::transport::{AnswerSet, Limits, WireError, ask_a};
 use super::cache::{AnswerCache, MAX_TTL_SECS};
 use super::descriptor::EndpointDesc;
 use super::health::{Availability, Health};
 use super::outcome::{Outcome, VerifiedAddress};
-use super::transport::{AnswerSet, Limits, WireError, ask_a};
 
 mod flight;
 mod plan;

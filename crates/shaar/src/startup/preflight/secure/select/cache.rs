@@ -62,14 +62,13 @@ impl AnswerCache {
 
     /// Drop the entry expiring soonest, ties broken arbitrarily by the map.
     fn evict_one(&mut self) {
-        let mut soonest: Option<(&String, u64)> = None;
-        for (name, entry) in &self.entries {
-            if soonest.is_none_or(|(_, at)| entry.expires_ms < at) {
-                soonest = Some((name, entry.expires_ms));
-            }
-        }
-        if let Some((name, _)) = soonest {
-            self.entries.remove(name);
+        let soonest = self
+            .entries
+            .iter()
+            .min_by_key(|(_, entry)| entry.expires_ms)
+            .map(|(name, _)| name.clone());
+        if let Some(name) = soonest {
+            self.entries.remove(&name);
         }
     }
 

@@ -91,7 +91,7 @@ pub(super) fn snapshot_candidates<'a>(
     }
     ranked
         .into_iter()
-        .map(|(index, probe, _)| (index, probe))
+        .map(|(index, probe, _)| (&selector.endpoints[index], probe))
         .collect()
 }
 
@@ -101,7 +101,7 @@ pub(super) enum Plan<'a> {
     Nothing(Outcome),
 }
 
-pub(super) fn build_plan(ordered: &[Candidate<'_>]) -> Plan<'_> {
+pub(super) fn build_plan<'a>(ordered: &[Candidate<'a>]) -> Plan<'a> {
     if ordered.is_empty() {
         return Plan::Nothing(Outcome::NoEligibleOperators);
     }
@@ -115,7 +115,7 @@ pub(super) fn build_plan(ordered: &[Candidate<'_>]) -> Plan<'_> {
     // loss only when no independent pair exists anywhere in the list.
     for i in 0..ordered.len() {
         for j in (i + 1)..ordered.len() {
-            let (first, second) = (&ordered[i].0, &ordered[j].0);
+            let (first, second) = (ordered[i].0, ordered[j].0);
             if first.operator != second.operator && first.provider != second.provider {
                 return Plan::Pair(first, second);
             }

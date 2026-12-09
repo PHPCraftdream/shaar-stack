@@ -15,10 +15,10 @@ use std::sync::atomic::Ordering;
 use tokio::sync::Notify;
 use tokio::sync::watch;
 
+use super::super::transport::{AnswerSet, Limits, WireError};
 use super::descriptor::{EndpointDesc, EndpointKind, OperatorId, ProviderId};
 use super::engine::{AttemptClient, Clock, Selector};
 use super::outcome::{Outcome, VerifiedAddress};
-use super::transport::{AnswerSet, Limits, WireError};
 
 mod cache;
 mod deadlines;
@@ -28,7 +28,7 @@ mod quorum;
 mod rotation;
 
 /// The fixed rotation and jitter seed of every test selector.
-const SEED: u64 = 0xA11CE_5EED;
+const SEED: u64 = 0x000A_11CE_5EED;
 /// Fake monotonic clock advanced explicitly by the tests; its watch also
 /// drives absolute attempt-deadline waits without any wall-clock sleep.
 struct FakeClock {

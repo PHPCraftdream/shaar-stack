@@ -8,8 +8,8 @@
 
 use std::collections::HashMap;
 
+use super::super::transport::WireError;
 use super::descriptor::{EndpointKey, OperatorId};
-use super::transport::WireError;
 
 /// First backoff step.
 const BASE_BACKOFF_MS: u64 = 30_000;
@@ -71,6 +71,7 @@ struct Record {
 }
 
 /// Availability of one endpoint right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Availability {
     Usable,
     /// Cooldown active until this millisecond.

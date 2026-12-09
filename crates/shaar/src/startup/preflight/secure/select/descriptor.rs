@@ -2,7 +2,7 @@
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 
-use super::transport::{Kind, Resolver};
+use super::super::transport::{Kind, Resolver};
 
 /// Stable provider identity of one catalog endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
