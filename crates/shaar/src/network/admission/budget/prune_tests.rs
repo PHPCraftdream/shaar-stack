@@ -132,7 +132,13 @@ fn stale_guard_cycle_for_order(budget: &Budget, drop_stale_first: bool) {
     let (first_counted_guard, admission) = budget
         .try_charge_counted(k)
         .expect("full quota available again");
-    assert_eq!(admission, Admission { before: 0, quota: 8 });
+    assert_eq!(
+        admission,
+        Admission {
+            before: 0,
+            quota: 8
+        }
+    );
     let mut retained_guards = Vec::new();
     retained_guards.push(first_counted_guard);
     for i in 0..7u32 {

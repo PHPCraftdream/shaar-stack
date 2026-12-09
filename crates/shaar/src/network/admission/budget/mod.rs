@@ -78,6 +78,11 @@ impl Account {
     fn is_active(&self) -> bool {
         self.activations > 0
     }
+
+    /// No registration, activation or guard refers to the account: it can be removed.
+    fn is_dead(&self) -> bool {
+        self.registrations == 0 && self.activations == 0 && self.outstanding == 0
+    }
 }
 
 struct Inner {
@@ -445,10 +450,7 @@ impl Drop for Registration {
                 inner.registered_weight_sum -= u64::from(account.weight);
                 account.reserved = false;
             }
-            if account.registrations == 0
-                && account.activations == 0
-                && account.outstanding == 0
-            {
+            if account.is_dead() {
                 inner.accounts.remove(&self.key);
             }
         }
@@ -487,7 +489,7 @@ impl Drop for Activation {
                     account.reserved = false;
                 }
                 deactivated = true;
-                prune = account.registrations == 0 && account.outstanding == 0;
+                prune = account.is_dead();
             }
         }
         if deactivated {
@@ -519,10 +521,7 @@ impl Drop for ChargeGuard {
             if account.generation == self.generation {
                 account.charges = account.charges.saturating_sub(1);
             }
-            if account.registrations == 0
-                && account.activations == 0
-                && account.outstanding == 0
-            {
+            if account.is_dead() {
                 inner.accounts.remove(&self.key);
             }
         }
