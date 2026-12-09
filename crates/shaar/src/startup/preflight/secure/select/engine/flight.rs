@@ -172,12 +172,11 @@ impl Flight {
                     state.polling = false;
                     Self::register_waiter(&mut state, cx.waker());
                     let wake_pending = std::mem::take(&mut state.wake_pending);
-                    let waiters = if wake_pending {
+                    if wake_pending {
                         std::mem::take(&mut state.waiters)
                     } else {
                         Vec::new()
-                    };
-                    waiters
+                    }
                 };
                 for waker in waiters {
                     waker.wake();
@@ -319,15 +318,15 @@ impl Drop for Flight {
         // instead of finding a dead one. The guard is released before the
         // struct fields drop, so `NamePermit::drop` never locks the shared
         // mutex re-entrantly.
-        if let Some(shared) = self.shared.upgrade() {
-            if let Ok(mut shared) = shared.lock() {
-                let ours = shared
-                    .flights
-                    .get(&self.name)
-                    .is_some_and(|entry| Weak::ptr_eq(entry, &self.self_weak));
-                if ours {
-                    shared.flights.remove(&self.name);
-                }
+        if let Some(shared) = self.shared.upgrade()
+            && let Ok(mut shared) = shared.lock()
+        {
+            let ours = shared
+                .flights
+                .get(&self.name)
+                .is_some_and(|entry| Weak::ptr_eq(entry, &self.self_weak));
+            if ours {
+                shared.flights.remove(&self.name);
             }
         }
     }
@@ -640,10 +639,7 @@ mod tests {
         // The leader's poll parks the waiter, fires the fanout wake mid-poll,
         // returns Pending — and must re-wake the parked waiter on restore.
         assert!(matches!(flight.poll(&mut leader_cx), Poll::Pending));
-        assert_eq!(
-            flight.state.lock().expect("flight mutex poisoned").polling,
-            false
-        );
+        assert!(!flight.state.lock().expect("flight mutex poisoned").polling);
         assert!(
             waiter_counter.wakes.load(Ordering::SeqCst) >= 1,
             "wake delivered during poll must be replayed once the future is restored"

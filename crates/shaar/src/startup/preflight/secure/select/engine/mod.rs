@@ -162,15 +162,15 @@ impl Drop for NamePermit {
         // Only the entry this budget installed, matched by pointer identity:
         // a successor budget for the same name (installed after this one's
         // weak entry was already replaced) must never be deleted here.
-        if let Some(shared) = self.shared.upgrade() {
-            if let Ok(mut shared) = shared.lock() {
-                let ours = shared
-                    .name_permits
-                    .get(&self.name)
-                    .is_some_and(|entry| Weak::ptr_eq(entry, &self.self_weak));
-                if ours {
-                    shared.name_permits.remove(&self.name);
-                }
+        if let Some(shared) = self.shared.upgrade()
+            && let Ok(mut shared) = shared.lock()
+        {
+            let ours = shared
+                .name_permits
+                .get(&self.name)
+                .is_some_and(|entry| Weak::ptr_eq(entry, &self.self_weak));
+            if ours {
+                shared.name_permits.remove(&self.name);
             }
         }
     }
@@ -432,7 +432,7 @@ async fn drive(
         Plan::Pair(first, second) => (first, second),
         Plan::Nothing(outcome) => return outcome,
     };
-    let used_keys = vec![first.endpoint_key(), second.endpoint_key()];
+    let used_keys = [first.endpoint_key(), second.endpoint_key()];
     let mut witnesses: Vec<Witness> = Vec::new();
     let (step_first, step_second) = tokio::join!(
         run_attempt(
@@ -682,12 +682,12 @@ async fn run_attempt(
             })
         }
         Err(error) => {
-            if let Ok(mut shared) = selector.shared.lock() {
-                if shared.generation == generation {
-                    shared
-                        .health
-                        .record_failure(key, endpoint.operator, finished, error);
-                }
+            if let Ok(mut shared) = selector.shared.lock()
+                && shared.generation == generation
+            {
+                shared
+                    .health
+                    .record_failure(key, endpoint.operator, finished, error);
             }
             drop(probe_guard);
             Step::Failed

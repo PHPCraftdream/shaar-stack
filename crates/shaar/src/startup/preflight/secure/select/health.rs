@@ -242,8 +242,7 @@ impl Health {
             let evict = self
                 .operator_cooldown
                 .iter()
-                .filter(|(_, at)| **at <= now_ms)
-                .next()
+                .find(|(_, at)| **at <= now_ms)
                 .or_else(|| self.operator_cooldown.iter().min_by_key(|(_, at)| **at))
                 .map(|(op, _)| *op);
             if let Some(op) = evict {
