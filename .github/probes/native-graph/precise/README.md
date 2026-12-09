@@ -12,7 +12,7 @@ and the exact provenance receipt. A retained codec package reached normally by
 Mainline does not permit retaining a direct SDK dev edge in the normal consumer.
 No normal/build edge, arbitrary registry replacement or unbound archive is allowed.
 
-`fixture/baseline/` separates baseline materialization from this projection check
+`../fixture/baseline/` separates baseline materialization from this projection check
 without adding a CI segment or changing the historical BASE. The graph module
 keeps its existing entry point and delegates the proof to `baseline.projection`.
 Tests use isolated copies of the already prepared CI source, never alter the
@@ -73,7 +73,7 @@ The projection evidence binds both Cargo metadata JSON payloads to SHA-256 diges
 
 ## Source-bound three-proof contract
 
-`fixture/baseline/__init__.py` extracts the baseline only from pinned commit `516b023ad13e7f389a4dfa8051baf26072dfb308` via `git archive`, checks the resolved commit, and records archive and input hashes. `prepare_sources` invokes the fixed preparation scripts with supplied local archives. The baseline and approved-route roots are separate extractions; only the approved-route root receives the exact manifest edits in `apply_route`. The candidate is the committed checkout at its recorded `HEAD`; its generated sources are verified, not edited by the route step.
+`../fixture/baseline/__init__.py` extracts the baseline only from pinned commit `516b023ad13e7f389a4dfa8051baf26072dfb308` via `git archive`, checks the resolved commit, and records archive and input hashes. `prepare_sources` invokes the fixed preparation scripts with supplied local archives. The baseline and approved-route roots are separate extractions; only the approved-route root receives the exact manifest edits in `apply_route`. The candidate is the committed checkout at its recorded `HEAD`; its generated sources are verified, not edited by the route step.
 
 The comparison requires exactly three distinct normal-consumer proofs: `baseline` and `approved_route` at the pinned base, plus `candidate` at the recorded candidate revision. Each includes locked metadata, normal-feature cargo tree, and library build artifacts with command records and hashes. `expected_control` binds the route to the baseline root-manifest hash and exact route-receipt hash. Comparison checks the observed package and feature delta against the approved-route control and requires candidate features to match that route; it does not presume a successful result. Independent reference-263 and legal gates are not waived.
 
@@ -130,7 +130,7 @@ This replaces the earlier per-tree transition tuples, which needed fresh CI evid
 operating systems after every edit of a workspace crate. Prepared and registry packages keep
 their exact archive, tree, recipe and checksum identities.
 
-`fixture/baseline/ygg_closure.py` records the exact identities from Linux and Windows graph
+`../fixture/baseline/ygg_closure.py` records the exact identities from Linux and Windows graph
 CI run `42068466717`: locked checksums (30 registry crates, prepared `ironwood` and `yggdrasil`
 from one pinned archive/recipe, and workspace `shaar-ygg-core`), feature growth, shared metadata
 and unit edges, first compiler units, and new units of existing packages. It also records four

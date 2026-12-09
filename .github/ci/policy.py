@@ -111,6 +111,7 @@ RULES = (
     ("crates/shaar/src/path/", ("sdk-path",)),
     ("crates/shaar/src/startup/preflight/secure/select/", ("sdk-startup",)),
     ("crates/shaar/src/startup/preflight/secure/", ("sdk-startup",)),
+    ("crates/shaar/src/startup/facade/tests/direct/reaping.rs", ("sdk-startup",)),
     ("crates/shaar/src/startup/facade/tests/direct/", ("sdk-startup",)),
     ("crates/shaar/src/startup/facade/tests/composed/weighted.rs", ("sdk-startup",)),
     ("crates/shaar/src/startup/facade/tests/composed/", ("sdk-startup",)),
@@ -229,10 +230,13 @@ def select(paths, *, full=False):
         owned = []
         if not path or path.startswith("/") or ".." in path.split("/"):
             raise ValueError("Invalid changed path")
-        if path.endswith(".md") or path in {".gitignore", ".gitattributes", ".github/.gitattributes"}:
-            owned = ["documentation"]
-        elif full:
+        if full:
             owned = ["full"]
+        elif path.startswith("crates/shaar/resolver-catalog/"):
+            flags["resolver"] = True
+            owned = ["resolver"]
+        elif path.endswith(".md") or path in {".gitignore", ".gitattributes", ".github/.gitattributes"}:
+            owned = ["documentation"]
         elif path.startswith(".github/actions/prepare-sources/sdk-consumer/"):
             flags["sdk"] = True
             owned = ["sdk-consumer"]
