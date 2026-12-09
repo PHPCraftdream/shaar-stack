@@ -12,7 +12,7 @@ use std::process::{Command, Stdio};
 use tokio::time::timeout;
 
 use super::super::{FixtureDir, identity};
-use super::{WAIT, client_of, echo_target, exchange, key};
+use super::{WAIT, client_of, echo_target, exchange, key, loopback};
 use crate::config::{ServerConfig, ServerOverrides};
 use crate::identity::Identity;
 use crate::startup::facade::{
@@ -365,6 +365,7 @@ async fn slow_policy_ktav_and_builder_gates_agree_child() {
     let builder_server = builder()
         .allow(AllowList::new([key(2)]).expect("allowlist"))
         .forward_to(target)
+        .bind(loopback())
         .slow(
             NonZeroU32::new(1).expect("positive soft_streams"),
             NonZeroU64::new(20_000).expect("positive slow_bytes_per_second"),
