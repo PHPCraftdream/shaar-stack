@@ -52,6 +52,9 @@ pub enum RoutePath {
     Native,
     YggSignal,
     YggStandby,
+    /// A generic backup bearer that is not the Yggdrasil standby; no carrier
+    /// materializes one yet.
+    Backup,
 }
 
 impl RoutePath {
@@ -60,6 +63,7 @@ impl RoutePath {
             Self::Native => "native",
             Self::YggSignal => "ygg-signal",
             Self::YggStandby => "ygg-standby",
+            Self::Backup => "backup",
         }
     }
 
@@ -68,6 +72,8 @@ impl RoutePath {
             PathKind::Native => Self::Native,
             // A Yggdrasil payload lease always means standby today.
             PathKind::Yggdrasil => Self::YggStandby,
+            // Future backups are labeled honestly as generic, never as Ygg.
+            PathKind::Backup(_) => Self::Backup,
         }
     }
 }
@@ -392,6 +398,7 @@ mod tests {
             RoutePath::Native,
             RoutePath::YggSignal,
             RoutePath::YggStandby,
+            RoutePath::Backup,
         ] {
             assert_eq!(
                 server_route(path),

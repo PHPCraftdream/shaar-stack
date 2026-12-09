@@ -153,7 +153,8 @@ where
     }
 
     /// A lease on the link of the active path, if one is designated and held. It is
-    /// `None` while that path's link is gone, for example during loss grace.
+    /// `None` while that path's link is gone, for example during loss grace. Only
+    /// the Yggdrasil standby has a side here; other backups have no carrier yet.
     pub(crate) fn route(&self) -> Option<Route<D::Link, F::Link>> {
         match self.policy.active()? {
             PathKind::Native => self
@@ -166,6 +167,7 @@ where
                 .link
                 .as_ref()
                 .map(|l| Route::Yggdrasil(Arc::clone(l))),
+            PathKind::Backup(_) => None,
         }
     }
 

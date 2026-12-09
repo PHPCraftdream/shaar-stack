@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use tokio::time::{Instant, sleep_until};
 
-use super::super::model::{Decision, Event, PathKind};
+use super::super::model::{BackupId, Decision, Event, PathKind};
 use super::super::owner::Dialer;
 #[cfg(test)]
 use super::NativeObservation;
@@ -55,6 +55,8 @@ where
                 .link
                 .as_ref()
                 .map(|_| (PathKind::Yggdrasil, self.fallback.generation)),
+            // No other backup has a carrier side in this owner yet.
+            PathKind::Backup(_) => None,
         }
     }
 
@@ -192,7 +194,10 @@ where
                 let generation = self.fallback.install(link);
                 *failed_seen = false;
                 self.fallback.pause_until = None;
-                Event::YggdrasilReady { generation }
+                Event::BackupReady {
+                    backup: BackupId::YGGDRASIL,
+                    generation,
+                }
             }
             Outcome::Dialed(Err(_)) => {
                 *failed_seen = true;
@@ -202,7 +207,8 @@ where
             Outcome::Lost => {
                 self.fallback.link = None;
                 self.fallback.pause_until = Some(Instant::now() + pause);
-                Event::YggdrasilDown {
+                Event::BackupDown {
+                    backup: BackupId::YGGDRASIL,
                     generation: self.fallback.generation,
                 }
             }

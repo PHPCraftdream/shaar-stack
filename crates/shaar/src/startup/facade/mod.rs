@@ -399,6 +399,9 @@ pub enum StreamPath {
     Native,
     /// The key-derived Yggdrasil standby path.
     YggdrasilStandby,
+    /// A generic backup bearer that is not the Yggdrasil standby; no carrier
+    /// materializes one yet.
+    GenericBackup,
 }
 
 impl StreamPath {
@@ -407,13 +410,17 @@ impl StreamPath {
         match self {
             Self::Native => "native",
             Self::YggdrasilStandby => "ygg-standby",
+            Self::GenericBackup => "backup",
         }
     }
 
     const fn from_kind(kind: PathKind) -> Self {
         match kind {
             PathKind::Native => Self::Native,
+            // The Yggdrasil standby keeps its historical label.
             PathKind::Yggdrasil => Self::YggdrasilStandby,
+            // Future backups are labeled honestly as generic, never as Ygg.
+            PathKind::Backup(_) => Self::GenericBackup,
         }
     }
 }
