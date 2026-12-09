@@ -285,7 +285,6 @@ def _validate_n0future(proof, parsed, require_route=False):
 def _candidate_matches_control(parsed, unitsets):
     """Admit only the approved multibase transition and the declared Yggdrasil closure."""
     from baseline import backend_sources, ygg_closure
-    diagnostic = backend_sources.binding_diagnostic(parsed)
     parsed, unitsets = backend_sources.comparison_inputs(parsed, unitsets)
     ygg_closure.check_edges(parsed["approved_route"], parsed["candidate"])
     parsed, unitsets = ygg_closure.comparison_inputs(parsed, unitsets)
@@ -300,8 +299,7 @@ def _candidate_matches_control(parsed, unitsets):
                   and k[2] == _REVIEWED_SOURCE + ":" + _EMOJI_DROPS[k[0]][1]}
     present = any(k[0] in _EMOJI_DROPS for k in cf)
     if registry_key is None and not present:
-        _need(xf == cf, "candidate package features differ from approved route" +
-              (diagnostic if set(xf) != set(cf) else ""))
+        _need(xf == cf, "candidate package features differ from approved route")
         if closure:
             ygg_closure.check_units(unitsets["approved_route"], unitsets["candidate"])
         else:
@@ -311,7 +309,7 @@ def _candidate_matches_control(parsed, unitsets):
     _need(registry_key is not None and present and len(chain_keys) == len(_EMOJI_DROPS),
           "approved multibase transition control state mismatch")
     _need(set(cf) - set(xf) == chain_keys | {registry_key},
-          "unapproved control-to-candidate package removal" + diagnostic)
+          "unapproved control-to-candidate package removal")
     _need(len(set(xf) - set(cf)) == 1, "unapproved control-to-candidate package addition")
     prepared_key = next(iter(set(xf) - set(cf)))
     _need(prepared_key[:2] == _MULTIBASE_IDENTITY and prepared_key[2].startswith(
