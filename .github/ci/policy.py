@@ -101,6 +101,7 @@ RULES = (
      ("native-discovery", "startup-dht-contract")),
     ("crates/shaar/src/native_discovery/", ("native-discovery",)),
     ("crates/shaar/src/path/", ("sdk-path",)),
+    ("crates/shaar/src/startup/preflight/secure/", ("sdk-startup",)),
     ("crates/shaar/src/startup/facade/tests/direct/", ("sdk-startup",)),
     ("crates/shaar/src/startup/facade/tests/composed/weighted.rs", ("sdk-startup",)),
     ("crates/shaar/src/startup/facade/tests/composed/", ("sdk-startup",)),
@@ -116,6 +117,8 @@ RULES = (
     ("crates/shaar/src/network/signaling/", ("sdk-signaling",)),
     ("crates/shaar/src/network/admission/budget/", ("sdk-admission",)),
     ("crates/shaar/src/network/admission/", ("sdk-admission",)),
+    ("crates/shaar/src/network/forwarding/lifecycle_tests/rate_policy.rs", ("sdk-forwarding",)),
+    ("crates/shaar/src/network/forwarding/pump/rate_tests.rs", ("sdk-forwarding",)),
     ("crates/shaar/src/network/forwarding/", ("sdk-forwarding",)),
 )
 PROOFS = (
