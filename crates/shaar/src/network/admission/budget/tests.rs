@@ -222,9 +222,17 @@ fn duplicate_activations_share_one_account_and_late_guards_release_only_the_glob
     assert_eq!(budget.total_charges(), 1);
     drop(restarted_guard);
     drop(restarted);
-    drop(registration);
-    assert_eq!(budget.total_charges(), 0);
+    // The registration still holds the account: per-key usage reads zero while the
+    // identity stays live.
     assert_eq!(budget.charges(shared), Some(0));
+    drop(registration);
+    // Final teardown: the account is pruned, not merely reset to zero usage.
+    assert_eq!(budget.total_charges(), 0);
+    assert_eq!(budget.charges(shared), None);
+    assert!(matches!(
+        budget.try_charge(shared),
+        Err(BudgetError::NotRegistered)
+    ));
 }
 
 #[test]
