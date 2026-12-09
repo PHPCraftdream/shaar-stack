@@ -66,6 +66,8 @@ def compare_versions(left, right):
     right_core = right.core
     if left_core != right_core:
         return (left_core > right_core) - (left_core < right_core)
+    if not left.prerelease and not right.prerelease:
+        return 0
     if not left.prerelease:
         return 1
     if not right.prerelease:
