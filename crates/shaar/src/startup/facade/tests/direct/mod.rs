@@ -138,4 +138,5 @@ fn pong_handler(
 mod exchange;
 mod install;
 mod lifecycle;
+mod reaping;
 mod targets;
