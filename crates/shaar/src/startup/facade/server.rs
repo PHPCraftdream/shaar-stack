@@ -4,6 +4,7 @@
 
 use std::future::Future;
 use std::net::SocketAddr;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -12,7 +13,7 @@ use tokio::task::JoinSet;
 
 use super::runtime::{self, Ready, Running};
 use super::text::{Network, Text};
-use super::{AllowList, PeerKey, ProgramBudget, SdkError, ServerBudget};
+use super::{AllowList, PeerKey, ProgramBudget, SdkError, ServerBudget, Service};
 use crate::config::{Fallback, PublishAddress, ServerConfig, ServerOverrides, load_server};
 use crate::identity::{AddressKey, Identity};
 use crate::network::observe::{LogSink, SinkHandle};
@@ -53,24 +54,6 @@ where
     }
 }
 
-/// What the Server does with an admitted stream.
-#[derive(Clone)]
-pub enum Service {
-    /// Connect to one fixed loopback TCP service and copy bytes both ways.
-    Target(SocketAddr),
-    /// Hand the stream to application code.
-    Handler(Arc<dyn Handler>),
-}
-
-impl std::fmt::Debug for Service {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Target(target) => f.debug_tuple("Target").field(target).finish(),
-            Self::Handler(_) => f.write_str("Handler(..)"),
-        }
-    }
-}
-
 /// Collects the settings of a [`Server`]; every value is validated by
 /// [`ServerBuilder::build`] with the same rules as a configuration file.
 #[derive(Debug)]
@@ -86,6 +69,8 @@ pub struct ServerBuilder {
     bind: Option<SocketAddr>,
     log_sink: Option<SinkHandle>,
     budget: Option<(ProgramBudget, u32)>,
+    /// Optional slowdown applied to this Server's per-session gates.
+    slow: Option<(NonZeroU32, NonZeroU64)>,
 }
 
 impl ServerBuilder {
@@ -102,6 +87,7 @@ impl ServerBuilder {
             bind: None,
             log_sink: None,
             budget: None,
+            slow: None,
         }
     }
 
@@ -182,6 +168,17 @@ impl ServerBuilder {
         self
     }
 
+    /// Sets the optional slowdown of this Server's budget gate:
+    /// `soft_streams` is the unpaced running-stream share, and
+    /// `slow_bytes_per_second` is the paced band's aggregate byte rate.
+    /// Needs a process stream budget at build time; absent, every admitted
+    /// stream runs unpaced. The ktav pair `soft_streams` and
+    /// `slow_bytes_per_second` produces the same gate policy.
+    pub fn slow(mut self, soft_streams: NonZeroU32, slow_bytes_per_second: NonZeroU64) -> Self {
+        self.slow = Some((soft_streams, slow_bytes_per_second));
+        self
+    }
+
     /// Validates everything and builds the Server; nothing is bound or contacted yet.
     pub fn build(self) -> Result<Server, SdkError> {
         if self.address_key.is_some() && self.address_key_file.is_some() {
@@ -232,9 +229,11 @@ impl ServerBuilder {
         if encrypted_in_memory {
             config.set_in_memory_address_publish();
         }
-        let selected = self
-            .budget
-            .or_else(|| ProgramBudget::for_new_server().map(|budget| (budget, 1)));
+        let selected = match self.budget {
+            Some((budget, weight)) => Some((budget, weight)),
+            None if self.slow.is_some() => ProgramBudget::installed_budget().map(|b| (b, 1)),
+            None => ProgramBudget::for_new_server().map(|budget| (budget, 1)),
+        };
         let server_budget = match selected {
             Some((budget, weight)) => {
                 ServerBudget::register(&budget, &PeerKey::of(&self.identity), weight)
@@ -242,6 +241,7 @@ impl ServerBuilder {
             }
             None => None,
         };
+        let server_budget = super::attach_builder_slow(server_budget, self.slow)?;
         Ok(Server {
             config,
             identity: self.identity,
@@ -434,7 +434,8 @@ impl Server {
             budget,
         } = self;
         // Encrypted publication needs a key from the builder or from the configuration's key
-        // file; a rebuilt in-memory configuration carries neither. Refuse it before any shape binds.
+        // file; a rebuilt in-memory configuration carries neither.
+        // Refuse it before any shape binds.
         if config.publish_address() == PublishAddress::Encrypted
             && address_key.is_none()
             && config.address_key_file().is_none()

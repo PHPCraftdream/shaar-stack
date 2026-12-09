@@ -247,9 +247,8 @@ impl StreamGate {
         }
     }
 
-    /// Configures the soft threshold and aggregate byte rate; None preserves existing behavior.
-    /// Kept for tests until wiring leaves C/D consume it.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Configures the soft threshold and the aggregate paced-band byte rate;
+    /// absent keeps every admitted stream unpaced.
     pub(crate) fn with_slow_policy(
         mut self,
         soft_threshold: u32,

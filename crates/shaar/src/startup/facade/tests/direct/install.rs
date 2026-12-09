@@ -3,7 +3,8 @@
 //! case runs in its own child process and the parent test process must never hold it.
 //! Seed cohort: builder 0x4B, configuration cases 0x4C, 0x4D, 0x4F, 0x50,
 //! 0x52-0x54 plus free bytes 0x3B and 0x1B (the 0x4E and 0x51 slots moved off
-//! the role-tests cohort); race case 0xBC/0xBE; unique across the test binary.
+//! the role-tests cohort); race case 0xBC/0xBE; slowdown cases 0x56-0x58;
+//! settled-state case 0xD0; unique across the test binary.
 
 use std::num::NonZeroU32;
 use std::process::{Command, Stdio};
@@ -46,9 +47,9 @@ const SERIALIZE_CHILD: &str =
     "startup::facade::tests::direct::install::serialized_mark_blocks_install_until_released_child";
 
 /// Marks the child role so an ignored child test never runs by accident in the parent.
-const CHILD_ENV: &str = "SHAAR_PROGRAM_BUDGET_CHILD";
+pub(super) const CHILD_ENV: &str = "SHAAR_PROGRAM_BUDGET_CHILD";
 
-fn builder() -> ServerBuilder {
+pub(super) fn builder() -> ServerBuilder {
     Server::builder(identity(0x4B))
         .allow(AllowList::default())
         .forward_to("127.0.0.1:9".parse().unwrap())
@@ -64,7 +65,7 @@ fn config_with(extra: &str) -> ServerConfig {
     .expect("a valid server configuration")
 }
 
-fn from_config(seed: u8, extra: &str) -> Result<Server, SdkError> {
+pub(super) fn from_config(seed: u8, extra: &str) -> Result<Server, SdkError> {
     Server::from_config(config_with(extra), identity(seed), AllowList::default())
 }
 
@@ -82,7 +83,7 @@ async fn write_server_files(dir: &std::path::Path, extra: &str) -> std::path::Pa
     dir.join("server.ktav")
 }
 
-fn run_child(name: &str, marker: &str) {
+pub(super) fn run_child(name: &str, marker: &str) {
     let executable = std::env::current_exe().expect("locate the test harness executable");
     let mut command = Command::new(executable);
     command
@@ -95,7 +96,7 @@ fn run_child(name: &str, marker: &str) {
 }
 
 /// Hard bound for one spawned child test process.
-const CHILD_DEADLINE: std::time::Duration = std::time::Duration::from_secs(90);
+pub(super) const CHILD_DEADLINE: std::time::Duration = std::time::Duration::from_secs(90);
 
 #[test]
 fn installing_shares_equal_totals_refuses_others_and_attaches_new_servers() {

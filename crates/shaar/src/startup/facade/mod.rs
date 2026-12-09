@@ -25,8 +25,8 @@ mod tests;
 
 use std::fmt;
 use std::net::SocketAddr;
-use std::num::NonZeroU32;
-use std::sync::{Mutex, OnceLock};
+use std::num::{NonZeroU32, NonZeroU64};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::network::{
     Activation, ForwardError, Registration, RegistryBudget, RegistryBudgetError, ServeReport,
@@ -41,7 +41,25 @@ pub use client::{Client, ClientBuilder, RunningClient};
 #[doc(hidden)]
 pub use peers::{AllowAction, allowlist_command};
 pub use peers::{AllowList, AllowListError};
-pub use server::{Handler, RunningServer, Server, ServerBuilder, Service};
+pub use server::{Handler, RunningServer, Server, ServerBuilder};
+
+/// What the Server does with an admitted stream.
+#[derive(Clone)]
+pub enum Service {
+    /// Connect to one fixed loopback TCP service and copy bytes both ways.
+    Target(SocketAddr),
+    /// Hand the stream to application code.
+    Handler(Arc<dyn Handler>),
+}
+
+impl std::fmt::Debug for Service {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Target(target) => f.debug_tuple("Target").field(target).finish(),
+            Self::Handler(_) => f.write_str("Handler(..)"),
+        }
+    }
+}
 pub use text::{Network, NetworkSpec};
 
 /// Program-wide concurrent admitted-stream total; `None` disables budgeting.
@@ -78,6 +96,9 @@ pub enum BudgetError {
     ProgramThreadsRefused,
     /// The registry rejected registration or activation.
     Registry,
+    /// A slowdown (`soft_streams`/`slow_bytes_per_second`) was configured
+    /// but no budget account exists, so no gate could apply it.
+    SlowPolicyNeedsBudget,
     /// The budget registration was made for a different identity than the
     /// Server it was attached to.
     IdentityMismatch,
@@ -102,6 +123,9 @@ impl fmt::Display for BudgetError {
             }
             Self::ProgramThreadsRefused => "program_threads is not enforced in this version",
             Self::Registry => "program budget operation failed",
+            Self::SlowPolicyNeedsBudget => {
+                "slow_bytes_per_second needs an installed nonzero program_streams budget"
+            }
             Self::IdentityMismatch => {
                 "the stream budget identity does not match the Server identity"
             }
@@ -214,6 +238,18 @@ impl ProgramBudget {
         None
     }
 
+    /// The installed budget a new Server that requires a budget joins, under
+    /// the same lock as [`ProgramBudget::install`] but WITHOUT the
+    /// unbudgeted mark: a refused build (e.g. a slowdown with no budget)
+    /// must not poison a later [`ProgramBudget::install`]. This snapshots the
+    /// installed budget under the same mutex as install; `None` is treated as
+    /// a refusal at that read's linearization point without marking
+    /// `unbudgeted_server`, so a later install is not retroactively joined.
+    fn installed_budget() -> Option<Self> {
+        let state = BudgetState::lock();
+        state.budget.clone()
+    }
+
     #[cfg(test)]
     pub(crate) fn isolated(total: Option<NonZeroU32>) -> Result<Self, BudgetError> {
         let totals = ProgramTotals { streams: total };
@@ -256,6 +292,8 @@ pub struct ServerBudget {
     budget: RegistryBudget,
     key: PeerKey,
     registration: Registration,
+    /// Optional slowdown policy applied by every gate this budget builds.
+    slow: Option<(NonZeroU32, NonZeroU64)>,
 }
 
 impl fmt::Debug for ServerBudget {
@@ -284,11 +322,29 @@ impl ServerBudget {
             budget: budget.budget.clone(),
             key: *key,
             registration,
+            slow: None,
         }))
     }
 
+    /// Attaches the optional slowdown policy (soft unpaced share, paced-band
+    /// byte rate) to this registration; [`ServerBudget::gate`] applies it to
+    /// every gate it builds, so the SDK builder and the ktav configuration
+    /// produce equal gate policies.
+    pub(crate) fn with_slow_policy(
+        mut self,
+        soft_streams: NonZeroU32,
+        slow_bytes_per_second: NonZeroU64,
+    ) -> Self {
+        self.slow = Some((soft_streams, slow_bytes_per_second));
+        self
+    }
+
     pub(crate) fn gate(&self) -> StreamGate {
-        StreamGate::new(self.budget.clone(), &self.key)
+        let gate = StreamGate::new(self.budget.clone(), &self.key);
+        match self.slow {
+            Some((soft, rate)) => gate.with_slow_policy(soft.get(), rate),
+            None => gate,
+        }
     }
 
     /// The identity this registration was made for; the role compares it
@@ -355,6 +411,10 @@ impl fmt::Debug for ServerActivation {
 ///   with neither an install nor a declaration the Server stays uncapped.
 /// - A configured `program_threads` is refused with
 ///   [`BudgetError::ProgramThreadsRefused`] before anything is installed.
+/// - A configured `soft_streams`/`slow_bytes_per_second` pair rides on the
+///   registration (`ServerBudget::with_slow_policy`); without an account it
+///   fails with [`BudgetError::SlowPolicyNeedsBudget`] instead of serving
+///   unpaced.
 pub(crate) fn attach_config_budget(
     config: &ServerConfig,
     identity: &Identity,
@@ -362,6 +422,12 @@ pub(crate) fn attach_config_budget(
     if config.program_threads().is_some() {
         return Err(SdkError::Budget(BudgetError::ProgramThreadsRefused));
     }
+    let slow = match (config.soft_streams(), config.slow_bytes_per_second()) {
+        (Some(soft), Some(rate)) => Some((soft, rate)),
+        (None, None) => None,
+        // Unreachable through the parser, which refuses a lone field.
+        _ => return Err(SdkError::Budget(BudgetError::SlowPolicyNeedsBudget)),
+    };
     let budget = match config.program_streams() {
         Some(streams) => ProgramBudget::install(ProgramTotals::new(Some(streams)))
             .map_err(|error| match error {
@@ -370,16 +436,52 @@ pub(crate) fn attach_config_budget(
             })
             .map(Some)
             .map_err(SdkError::Budget)?,
+        // No declaration: inherit the installed budget, if any. A configured
+        // slowdown needs a budget, so its refusal must stay side-effect-free:
+        // read the installed budget without the unbudgeted mark.
+        None if slow.is_some() => ProgramBudget::installed_budget(),
         // No declaration: inherit the installed budget, if any.
         None => ProgramBudget::for_new_server(),
     };
     match budget {
         Some(budget) => {
             let weight = config.weight().get();
-            ServerBudget::register(&budget, &PeerKey::of(identity), weight)
-                .map_err(SdkError::Budget)
+            let registered = ServerBudget::register(&budget, &PeerKey::of(identity), weight)
+                .map_err(SdkError::Budget)?;
+            match (registered, slow) {
+                (Some(registered), None) => Ok(Some(registered)),
+                (Some(registered), Some((soft, rate))) => {
+                    Ok(Some(registered.with_slow_policy(soft, rate)))
+                }
+                // No account exists, so a configured slowdown would serve
+                // unpaced; refuse naming the field instead.
+                (None, Some(_)) => Err(SdkError::Budget(BudgetError::SlowPolicyNeedsBudget)),
+                (None, None) => Ok(None),
+            }
         }
-        None => Ok(None),
+        None => {
+            if slow.is_some() {
+                return Err(SdkError::Budget(BudgetError::SlowPolicyNeedsBudget));
+            }
+            Ok(None)
+        }
+    }
+}
+
+/// Applies the SDK builder's optional slowdown (`ServerBuilder::slow`) to
+/// the builder's budget registration. A slowdown without a registration is
+/// refused before anything runs, naming the field. The ktav configuration
+/// path applies the same policy through `attach_config_budget`, so both
+/// sources produce equivalent gate policies.
+pub(crate) fn attach_builder_slow(
+    budget: Option<ServerBudget>,
+    slow: Option<(NonZeroU32, NonZeroU64)>,
+) -> Result<Option<ServerBudget>, SdkError> {
+    match (budget, slow) {
+        (Some(budget), None) => Ok(Some(budget)),
+        (Some(budget), Some((soft, rate))) => Ok(Some(budget.with_slow_policy(soft, rate))),
+        (None, None) => Ok(None),
+        (None, Some(_)) => Err(SdkError::Budget(BudgetError::SlowPolicyNeedsBudget)),
     }
 }
 
