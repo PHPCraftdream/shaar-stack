@@ -562,7 +562,7 @@ async fn open_consumes_one_byte_and_preserves_first_payload_byte() {
 #[tokio::test(flavor = "multi_thread")]
 async fn cancel_after_charge_before_setup_releases_once() {
     tokio::time::timeout(Duration::from_secs(30), async {
-        let (server, client, mut accepted, connected) = sessions().await;
+        let (server, client, accepted, connected) = sessions().await;
         let (gate, budget, _registration, _activation) = quota_one_gate();
         let gate = Arc::new(gate);
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
