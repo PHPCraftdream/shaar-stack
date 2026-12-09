@@ -185,31 +185,47 @@ impl HitEndpoint {
     /// Accepts the next handshake that arrives from the hit peer.
     /// cancel-safe: NO — a received Initial may be consumed before cancellation; it is not replayed.
     pub(crate) async fn accept(&self) -> Result<Session, NetworkError> {
+        self.accept_inner(None).await
+    }
+
+    /// [`Self::accept`] for a peer bound by key: the TLS `remote_id` must equal `expected` even
+    /// when another allowed key would also pass the allowlist.
+    /// cancel-safe: NO — a received Initial may be consumed before cancellation; it is not replayed.
+    pub(crate) async fn accept_expected(&self, expected: PeerKey) -> Result<Session, NetworkError> {
+        self.accept_inner(Some(expected)).await
+    }
+
+    /// The shared accept path: the source is checked, then the handshake is awaited under the
+    /// deadline, then the allowlist and the optional expected key are verified — and only then is
+    /// a session permit taken, so a parked handshake holds none.
+    async fn accept_inner(&self, expected: Option<PeerKey>) -> Result<Session, NetworkError> {
         let incoming = self.inner.accept().await.ok_or(NetworkError::Closed)?;
         if !self.is_peer(&incoming.remote_addr()) {
             incoming.refuse();
             return Err(NetworkError::PeerMismatch);
         }
-        let admission = match self.admit() {
-            Ok(admission) => admission,
-            Err(error) => {
-                incoming.refuse();
-                return Err(error);
-            }
-        };
         let connection = tokio::time::timeout(HANDSHAKE_TIMEOUT, incoming)
             .await
             .map_err(|_| NetworkError::Deadline)?
             .map_err(|error| NetworkError::Handshake {
                 kind: FailureKind::from_connecting(&error),
             })?;
-        if !self
-            .allowlist
-            .contains(&PeerKey::from_iroh(connection.remote_id()))
-        {
+        let remote = PeerKey::from_iroh(connection.remote_id());
+        if expected.is_some_and(|key| key != remote) {
+            connection.close(VarInt::from_u32(ACCESS_DENIED), b"");
+            return Err(NetworkError::PeerMismatch);
+        }
+        if !self.allowlist.contains(&remote) {
             connection.close(VarInt::from_u32(ACCESS_DENIED), b"");
             return Err(NetworkError::AccessDenied);
         }
+        let admission = match self.admit() {
+            Ok(admission) => admission,
+            Err(error) => {
+                connection.close(VarInt::from_u32(ACCESS_DENIED), b"");
+                return Err(error);
+            }
+        };
         Self::session(connection, admission)
     }
 

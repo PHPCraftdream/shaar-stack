@@ -236,6 +236,12 @@ fn answered_address(connection: &iroh::endpoint::Connection) -> Option<SocketAdd
 }
 
 impl Endpoint {
+    /// Narrow crate-private view of the already-bound admission pool, so
+    /// other components can share it instead of building a second pool.
+    pub(crate) fn admission_slots(&self) -> Arc<Semaphore> {
+        self.slots.clone()
+    }
+
     /// Slotless NAT-punch probe capability over the same native socket: no
     /// admission slot, no allowlist consult, no `Session` is built.
     pub(in crate::network) fn probe_handle(&self) -> ProbeHandle {

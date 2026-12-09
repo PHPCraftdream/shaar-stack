@@ -1,6 +1,7 @@
 //! Fixture seed sets are unique per test because identity claims are process-wide:
-//! e2e 0xA1-0xA3, cap 0xA4-0xA6, absent 0xA7-0xA9, closed 0xAA-0xAC, resume 0xAD-0xAF,
-//! shared budget 0xB1-0xB3.
+//! e2e 0xA1-0xA3, cap 0xA4-0xA6, absent 0xA7-0xA9, closed 0xAA-0xAC, resume 0xAD-0xAF;
+//! queued slot 0x30/0x2F/0x40; held-slot 0x6E/0x45/0x6D (in `hit_budget_cases`, 0xB* is the 5b
+//! suites').
 
 use std::net::{SocketAddr, SocketAddrV4};
 use std::num::NonZeroU32;
@@ -14,7 +15,7 @@ use tokio::sync::{Semaphore, oneshot};
 
 use crate::config::ServerConfig;
 use crate::identity::{Identity, PeerKey};
-use crate::network::{Allowlist, Handover, HitDirection, HitSink, Limits};
+use crate::network::{Allowlist, Handover, HitDirection, HitSink, Limits, NetworkError};
 use crate::path::{PathKind, PolicyConfig};
 use crate::startup::facade::{ProgramBudget, ServerBudget};
 use crate::startup::role::{RoleEvent, RoleEventLog, RoleOptions, ServerRole};
@@ -123,13 +124,17 @@ async fn hit_receiver_loop_serves_native_session_and_returns_exact_target_answer
         });
         let (mut server, log, server_identity, client_identity, transit) =
             server(target_address, 0xA1, 0xA2, 0xA3, false, None).await;
+        // The Server handover shares the role's actual production admission pool (B1).
+        let server_slots = server
+            .admission_slots_for_tests()
+            .expect("the live role exposes its production admission pool");
         let client_key = key(&client_identity);
         let limits = Limits::new(1).unwrap();
         let (sink, hit_rx) = HitSink::channel(Handover::new(
             &server_identity,
             &[client_key],
             limits,
-            Arc::new(Semaphore::new(1)),
+            server_slots,
         ));
         server.install_hit_receiver_for_tests(hit_rx).unwrap();
         let (client_socket, client_address) = socket().await;
@@ -141,7 +146,11 @@ async fn hit_receiver_loop_serves_native_session_and_returns_exact_target_answer
             Arc::new(Semaphore::new(1)),
         );
         let (delivered, dialed) = tokio::join!(
-            sink.deliver(server_socket, client_address, HitDirection::Accept),
+            sink.deliver(
+                server_socket,
+                client_address,
+                HitDirection::AcceptExpected(client_key)
+            ),
             client_handover.open(
                 client_socket,
                 server_address,
@@ -196,36 +205,46 @@ async fn hit_receiver_loop_serves_native_session_and_returns_exact_target_answer
     .expect("hit receiver integration deadline");
 }
 
-/// A queued hit remains unadmitted while one live session already occupies the cap.
+/// At the cap of one, the production shared pool refuses a second hit before any delivery, and
+/// the admitted session still carries an exact exchange.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hit_receiver_never_exceeds_session_cap() {
     let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target_address = target_listener.local_addr().unwrap();
     let (target_tx, mut target_rx) = tokio::sync::mpsc::channel(2);
     let target = tokio::spawn(async move {
-        let mut held = Vec::new();
         loop {
-            let (stream, _) = target_listener.accept().await.unwrap();
+            let (mut stream, _) = target_listener.accept().await.unwrap();
             target_tx.send(()).await.unwrap();
-            held.push(stream);
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                if stream.read_to_end(&mut request).await.is_ok() {
+                    let _ = stream.write_all(&request).await;
+                }
+            });
         }
     });
     let (mut server, log, server_identity, client_identity, transit) =
         server(target_address, 0xA4, 0xA5, 0xA6, false, None).await;
+    // The Server handover shares the role's actual one-permit production admission pool (B1); the
+    // client keeps its own pool.
+    let slots = server
+        .admission_slots_for_tests()
+        .expect("the live role exposes its production admission pool");
+    assert_eq!(
+        slots.available_permits(),
+        1,
+        "the live role starts at one free slot"
+    );
     let limits = Limits::new(1).unwrap();
     let server_key = key(&server_identity);
     let client_key = key(&client_identity);
-    let server_handover = Handover::new(
-        &server_identity,
-        &[client_key],
-        limits,
-        Arc::new(Semaphore::new(2)),
-    );
+    let server_handover = Handover::new(&server_identity, &[client_key], limits, slots.clone());
     let client_handover = Handover::new(
         &client_identity,
         &[server_key],
         limits,
-        Arc::new(Semaphore::new(2)),
+        Arc::new(Semaphore::new(1)),
     );
     let (first_client_socket, first_client_address) = socket().await;
     let (first_server_socket, first_server_address) = socket().await;
@@ -233,7 +252,7 @@ async fn hit_receiver_never_exceeds_session_cap() {
         server_handover.open(
             first_server_socket,
             first_client_address,
-            HitDirection::Accept,
+            HitDirection::AcceptExpected(client_key),
             Duration::from_secs(15),
         ),
         client_handover.open(
@@ -245,12 +264,17 @@ async fn hit_receiver_never_exceeds_session_cap() {
     );
     let first_server = first_server.expect("first Server hit session");
     let first_client = first_client.expect("first client hit session");
+    assert_eq!(
+        slots.available_permits(),
+        0,
+        "the accepted hit holds the production pool's one permit"
+    );
     let (sender, receiver) = tokio::sync::mpsc::channel(2);
     sender.send(first_server).await.unwrap();
     server.install_hit_receiver_for_tests(receiver).unwrap();
 
     let (stop, stop_rx) = oneshot::channel();
-    let second_client = {
+    {
         let mut shutdown = std::pin::pin!(async move {
             let _ = stop_rx.await;
         });
@@ -268,13 +292,13 @@ async fn hit_receiver_never_exceeds_session_cap() {
             } => result,
         };
         assert_eq!(first_target_event, Some(()), "first session reaches target");
-        let (second_client_socket, second_client_address) = socket().await;
         let (second_server_socket, second_server_address) = socket().await;
+        let (second_client_socket, second_client_address) = socket().await;
         let (second_server, second_client) = tokio::join!(
             server_handover.open(
                 second_server_socket,
                 second_client_address,
-                HitDirection::Accept,
+                HitDirection::AcceptExpected(client_key),
                 Duration::from_secs(15),
             ),
             client_handover.open(
@@ -284,22 +308,20 @@ async fn hit_receiver_never_exceeds_session_cap() {
                 Duration::from_secs(15),
             ),
         );
-        let second_server = second_server.expect("second hit is queued at the receiver");
-        let second_client = second_client.expect("second client hit session");
-        sender.send(second_server).await.unwrap();
-        let blocked_result = {
-            let blocked =
-                tokio::time::timeout(Duration::from_millis(250), second_client.open_stream());
-            tokio::pin!(blocked);
-            tokio::select! {
-                result = &mut run => panic!("Server loop ended while checking cap: {result:?}"),
-                result = &mut blocked => result,
-            }
-        };
         assert!(
-            blocked_result.is_err(),
-            "second client does not receive READY at cap=1"
+            matches!(second_server, Err(NetworkError::Capacity)),
+            "the cap-one pool refuses the second hit before delivery"
         );
+        match second_client {
+            Err(_) => {}
+            Ok(session) => {
+                let closed = tokio::time::timeout(Duration::from_secs(5), session.closed()).await;
+                assert!(
+                    matches!(closed, Ok(NetworkError::AccessDenied)),
+                    "the refused dial ends terminal: {closed:?}"
+                );
+            }
+        }
         assert!(target_rx.try_recv().is_err(), "no second target connection");
         assert_eq!(
             log.snapshot()
@@ -309,16 +331,34 @@ async fn hit_receiver_never_exceeds_session_cap() {
             1,
             "only the first session was admitted at cap=1"
         );
+        drop(held_stream);
+        // The negative case ends with a subsequent allowed exact-byte exchange.
+        let payload = b"cap-one-exact-echo";
+        let answer = tokio::select! {
+            result = &mut run => panic!("Server loop ended during exchange: {result:?}"),
+            answer = tokio::time::timeout(Duration::from_secs(10), async {
+                let mut stream = first_client.open_stream().await.unwrap();
+                stream.write_all(payload).await.unwrap();
+                stream.shutdown().await.unwrap();
+                let mut answer = Vec::new();
+                stream.read_to_end(&mut answer).await.unwrap();
+                answer
+            }) => answer.unwrap(),
+        };
+        assert_eq!(answer.as_slice(), payload);
+        assert_eq!(
+            target_rx.recv().await,
+            Some(()),
+            "the exchange reaches target"
+        );
         let _ = stop.send(());
         tokio::time::timeout(Duration::from_secs(10), &mut run)
             .await
             .expect("run exits after shutdown")
             .expect("run succeeds");
-        drop((held_stream, first_client, transit));
-        second_client
-    };
+        drop((first_client, transit));
+    }
     server.shutdown().await.unwrap();
-    drop(second_client);
     target.abort();
 }
 

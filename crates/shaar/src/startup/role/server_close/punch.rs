@@ -69,8 +69,8 @@ pub(super) fn candidate_provider(
 
 /// Starts the responder of the composition (Yggdrasil without a pinned relay, the carrier with one)
 /// together with the channel on which the sessions of birthday-trial hits reach the accept loop
-/// (leaf BDAY-2c-2). The pool of those sessions is its own, as the pool of any endpoint that does
-/// not share one. Without a responder the sink is dropped and the loop disables its hit arm.
+/// (leaf BDAY-2c-2). The pool of those sessions is the already-bound pool of the live native
+/// endpoint (B1). Without a responder the sink is dropped and the loop disables its hit arm.
 pub(in crate::startup::role) fn spawn_responders(
     parts: &mut ServerParts,
     identity: &Identity,
@@ -78,7 +78,14 @@ pub(in crate::startup::role) fn spawn_responders(
     limits: Limits,
 ) {
     let keys: Vec<PublicKey> = allowlist.keys().map(PeerKey::to_iroh).collect();
-    let pool = std::sync::Arc::new(tokio::sync::Semaphore::new(limits.sessions));
+    // Live-role invariant (B1): the hit sessions of the composition share the already-bound
+    // admission pool of the live native endpoint. A second pool here would let hits through past
+    // the role's real capacity, so a live server without its endpoint fails loudly instead.
+    let pool = parts
+        .endpoint
+        .as_ref()
+        .expect("the live server holds its native endpoint in its parts")
+        .admission_slots();
     let (sink, hits) = HitSink::channel(Handover::new(identity, &keys, limits, pool));
     parts.hits = Some(hits);
     parts.hits_down = false;
@@ -174,11 +181,17 @@ pub(super) async fn drive_links<L, P>(
     // batch sender).
     let mut items: Vec<Pin<Box<dyn std::future::Future<Output = ()> + Send>>> = channels
         .into_iter()
-        .map(|(peer, channel)| {
+        .filter_map(|(peer, channel)| {
             let provider = provider.clone();
             let resources = resources.clone();
             let nodes = nodes.clone();
-            Box::pin(serve_peer_with(
+            // Fail closed (B1): a channel whose bytes are not a valid key serves punches but no
+            // birthday trial, so the easy side can never accept an unbound identity.
+            let key = match PublicKey::from_bytes(&peer) {
+                Ok(key) => key,
+                Err(_) => return None,
+            };
+            Some(Box::pin(serve_peer_with(
                 peer,
                 provider,
                 batches.clone(),
@@ -187,8 +200,10 @@ pub(super) async fn drive_links<L, P>(
                     sink: sink.clone(),
                     resources,
                     nodes,
+                    peer: key,
                 })),
-            )) as Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+            ))
+                as Pin<Box<dyn std::future::Future<Output = ()> + Send>>)
         })
         .collect();
     items.push(Box::pin(run_batches(batch_rx, burst)));

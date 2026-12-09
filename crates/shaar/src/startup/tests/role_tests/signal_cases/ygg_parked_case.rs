@@ -6,32 +6,36 @@ use super::super::fixtures::{
     ROLE_BUDGET, bootstrap_v4, echo_target, identity, probe_claim_free, role_logs,
     server_role_config_without_relay, start_listener, tuned_policy,
 };
+use super::hit_cases::{BUDGET, key, server, socket};
 use crate::identity::{Identity, PeerKey};
 use crate::native_discovery::runtime::owner::LoopbackPeer;
-use crate::network::{Allowlist, Handover, HitDirection, Limits, YggEndpoint};
+use crate::network::{
+    Allowlist, Handover, HitDirection, Limits, NetworkError, Session, YggEndpoint,
+};
 use crate::path::PathKind;
-use crate::startup::role::{RoleEvent, ServerRole};
+use crate::startup::role::{RoleEvent, RoleEventLog, ServerRole};
 use iroh_base::PublicKey;
 use shaar_ygg::{YggBridge, YggConfig, YggTransport};
 use std::net::SocketAddr;
 use std::net::SocketAddrV4;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::oneshot;
+use tokio::sync::{Semaphore, oneshot};
 
 // ---------------------------------------------------------------------------
 // Case (d) — YGG-ACCEPT-WRITE: a real hit Session is admitted through the
 // UNCHANGED accept loop (drive_loop) while a Yggdrasil handshake is parked,
 // then the same Ygg dial completes with a byte-exact stream echo. Cohort
 // (seed discipline): server 0x41, transit 0x42, Ygg dial client 0x43, hit
-// dial side 0x44, hit accept side 0x45.
+// dial side 0x44. The hit accept side is the ACTUAL Server identity above,
+// so no separate accept-side seed exists.
 // ---------------------------------------------------------------------------
 const HIT_YGG_SERVER: u8 = 0x41;
 const HIT_YGG_TRANSIT: u8 = 0x42;
 const HIT_YGG_CLIENT: u8 = 0x43;
 const HIT_DIAL: u8 = 0x44;
-const HIT_ACCEPT: u8 = 0x45;
 const HIT_YGG_BUDGET: Duration = Duration::from_secs(120);
 
 fn hit_key(seed: u8) -> PublicKey {
@@ -83,7 +87,10 @@ async fn hit_session_is_admitted_while_ygg_handshake_parks_then_the_ygg_dial_ech
             server_config,
             server_identity,
             allowlist,
-            Limits::new(4).expect("fixture limits"),
+            // One permit: the real Server role keeps its production limit of 1
+            // on the shared native/Ygg admission pool, so the hit session must
+            // release its slot before the parked Ygg handshake can be admitted.
+            Limits::new(1).expect("fixture limits"),
             tuned_policy(),
             server_log.clone(),
         )
@@ -159,49 +166,57 @@ async fn hit_session_is_admitted_while_ygg_handshake_parks_then_the_ygg_dial_ech
         .await
         .expect("the server parks the Ygg handshake");
         assert_eq!(*parked.borrow(), 1, "one Ygg handshake is parked");
-        // Real hit pair over loopback UDP; the accept-side session is
-        // delivered through the seam into the unchanged loop.
+        // Real hit pair over loopback UDP; the accept side is the ACTUAL Server identity bound to
+        // the role's production admission pool (B1), so the ingress checks are the production
+        // ones — no weakened allowlist keeps a wrong local identity.
         let (accept_socket, accept_address) = hit_socket().await;
         let (dial_socket, dial_address) = hit_socket().await;
-        let hit_pair = |dial_side: u8, accept_side: u8| {
-            Handover::new(
-                &identity(dial_side),
-                &[hit_key(accept_side)],
-                Limits::new(2).unwrap(),
-                Arc::new(tokio::sync::Semaphore::new(2)),
-            )
-        };
+        let server_slots = role
+            .admission_slots_for_tests()
+            .expect("the live role exposes its production admission pool");
+        let accept_handover = Handover::new(
+            server_identity,
+            &[hit_key(HIT_DIAL)],
+            Limits::new(1).unwrap(),
+            server_slots,
+        );
+        let dial_handover = Handover::new(
+            &identity(HIT_DIAL),
+            &[server_transport_key],
+            Limits::new(1).unwrap(),
+            Arc::new(tokio::sync::Semaphore::new(1)),
+        );
         let (hit_session, hit_dial_session) =
             tokio::time::timeout(Duration::from_secs(30), async {
-                let accept = hit_pair(HIT_ACCEPT, HIT_DIAL);
-                let dial = hit_pair(HIT_DIAL, HIT_ACCEPT);
                 let (accepted, dialed) = tokio::join!(
                     async {
-                        accept
+                        accept_handover
                             .open(
                                 accept_socket,
                                 dial_address,
-                                HitDirection::Accept,
+                                HitDirection::AcceptExpected(hit_key(HIT_DIAL)),
                                 Duration::from_secs(15),
                             )
                             .await
                             .expect("the hit accept side opens")
                     },
                     async {
-                        dial.open(
-                            dial_socket,
-                            accept_address,
-                            HitDirection::Dial(hit_key(HIT_ACCEPT)),
-                            Duration::from_secs(15),
-                        )
-                        .await
-                        .expect("the hit dial side opens")
+                        dial_handover
+                            .open(
+                                dial_socket,
+                                accept_address,
+                                HitDirection::Dial(PeerKey::from_iroh(server_transport_key)),
+                                Duration::from_secs(15),
+                            )
+                            .await
+                            .expect("the hit dial side opens")
                     }
                 );
-                // The real hit dial Session stays alive through the case: it is
-                // returned (not dropped here) so its Drop does not send a QUIC
-                // close that could tear down the server-side hit Session before
-                // the role admits it.
+                // The real hit dial Session stays alive until AFTER the hit is
+                // admitted: dropping it earlier would send a QUIC close that
+                // could tear down the server-side hit Session before the role
+                // admits it. It is released right after the observed admission
+                // (the shared pool has limit 1).
                 (accepted, dialed)
             })
             .await
@@ -237,8 +252,29 @@ async fn hit_session_is_admitted_while_ygg_handshake_parks_then_the_ygg_dial_ech
             "the Ygg handshake stayed parked through the hit admission"
         );
 
-        // Only after the observed Native hit event: release the Ygg gate so
-        // the SAME parked handshake can complete on the same dial.
+        // The shared production pool has limit 1, and the admitted hit Session
+        // holds its permit: release the hit-side session (its close sends the
+        // QUIC close that retires the server-side Session) BEFORE the Ygg gate
+        // opens, so the SAME permit is what the parked handshake then takes.
+        hit_dial_session.close();
+        // Yield-driven progress only (no wall-clock sleep): keep driving
+        // `role.run` until the shared pool reports its freed permit.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while server_slots.available_permits() != 1 {
+                tokio::select! {
+                    biased;
+                    () = tokio::task::yield_now() => {}
+                    result = async { role.run(&mut stop.as_mut()).await } => {
+                        panic!("the role ended while the hit slot drains: {result:?}")
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the released hit frees the shared admission permit");
+
+        // Only after the observed Native hit event AND the freed permit: release
+        // the Ygg gate so the SAME parked handshake can complete on the same dial.
         gate_tx.send_replace(true);
 
         // The SAME dial then completes against the parked accept, and the Ygg
@@ -324,11 +360,6 @@ async fn hit_session_is_admitted_while_ygg_handshake_parks_then_the_ygg_dial_ech
             "one echo-target connection served the Ygg stream"
         );
 
-        // The exact Ygg echo is done: now release the dial-side hit Session
-        // (kept alive through the case) so its Drop sends the QUIC close
-        // before the role shutdowns below.
-        hit_dial_session.close();
-
         // Joined, truthful shutdowns; the hit channel sender drops first, so
         // the loop's hit arm ends with the production close.
         drop(hits);
@@ -357,4 +388,241 @@ async fn hit_session_is_admitted_while_ygg_handshake_parks_then_the_ygg_dial_ech
     })
     .await
     .expect("case (d) completes within the hit-ygg budget");
+}
+
+/// The admitted count of `Native` sessions in the log so far.
+fn admitted_native(log: &RoleEventLog) -> usize {
+    log.snapshot()
+        .iter()
+        .filter(|event| **event == RoleEvent::SessionAdmitted(PathKind::Native))
+        .count()
+}
+
+/// One real hit handshake pair: the Server side accepts over its socket, the client dials the
+/// Server key over its own.
+async fn open_hit_pair(
+    server_handover: &Handover,
+    client_handover: &Handover,
+    server_key: PublicKey,
+    expected_client: PublicKey,
+) -> (Result<Session, NetworkError>, Result<Session, NetworkError>) {
+    let (server_socket, server_address) = socket().await;
+    let (client_socket, client_address) = socket().await;
+    tokio::join!(
+        server_handover.open(
+            server_socket,
+            client_address,
+            HitDirection::AcceptExpected(expected_client),
+            Duration::from_secs(15),
+        ),
+        client_handover.open(
+            client_socket,
+            server_address,
+            HitDirection::Dial(server_key),
+            Duration::from_secs(15),
+        ),
+    )
+}
+
+/// B1 shared capacity at cap one, forward order: the queued hit consumes the role's actual
+/// production admission pool before `run` even admits it, a second hit is refused before
+/// delivery, and the released slot serves the next properly bound peer with an exact echo.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_hit_occupies_the_roles_last_live_slot() {
+    tokio::time::timeout(BUDGET, async {
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_address = target_listener.local_addr().unwrap();
+        let (target_tx, mut target_rx) = tokio::sync::mpsc::channel(2);
+        let target = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = target_listener.accept().await.unwrap();
+                target_tx.send(()).await.unwrap();
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    if stream.read_to_end(&mut request).await.is_ok() {
+                        let _ = stream.write_all(&request).await;
+                    }
+                });
+            }
+        });
+        let (mut server, log, server_identity, client_identity, transit) =
+            server(target_address, 0x30, 0x2F, 0x40, false, None).await;
+        let slots = server
+            .admission_slots_for_tests()
+            .expect("the live role exposes its production admission pool");
+        assert_eq!(
+            slots.available_permits(),
+            1,
+            "the live role starts at one free slot"
+        );
+        let limits = Limits::new(1).unwrap();
+        let server_key = key(&server_identity);
+        let client_key = key(&client_identity);
+        let server_handover = Handover::new(&server_identity, &[client_key], limits, slots.clone());
+        let client_handover = Handover::new(
+            &client_identity,
+            &[server_key],
+            limits,
+            Arc::new(Semaphore::new(1)),
+        );
+        let (first_server, first_client) =
+            open_hit_pair(&server_handover, &client_handover, server_key, client_key).await;
+        let first_server = first_server.expect("first Server hit session");
+        let first_client = first_client.expect("first client hit session");
+        assert_eq!(
+            slots.available_permits(),
+            0,
+            "the queued hit occupies the role's last live slot before `run` admits it"
+        );
+        let (sender, receiver) = tokio::sync::mpsc::channel(2);
+        sender.send(first_server).await.unwrap();
+        server.install_hit_receiver_for_tests(receiver).unwrap();
+        // Real shared-pool cross-carrier check while the hit is QUEUED, before the loop is
+        // ever polled: a real client endpoint dials the role's OWN native address while the
+        // SEAM (`native_accept_for_tests`) awaits the production endpoint's accept. That
+        // accept arm must refuse the genuine native client with `NetworkError::Capacity`
+        // while the queued hit holds the last slot, and the refused client ends terminal.
+        let native_address = server.native_addr().expect("server native address");
+        let native_client = crate::network::SignaledEndpoint::bind(
+            &client_identity,
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            &[server_key],
+            Limits::new(1).unwrap(),
+        )
+        .await
+        .expect("the native client endpoint binds");
+        let (accept_outcome, connect_outcome) = tokio::time::timeout(
+            Duration::from_secs(20),
+            tokio::join!(
+                server.native_accept_for_tests(),
+                native_client.connect(server_key, native_address),
+            ),
+        )
+        .await
+        .expect("the queued-slot native refusal completes within the deadline");
+        assert!(
+            matches!(accept_outcome, Err(NetworkError::Capacity)),
+            "the production endpoint refuses the native accept while the hit is \
+             queued: {accept_outcome:?}"
+        );
+        match connect_outcome {
+            Err(_) => {}
+            Ok(session) => {
+                let closed = tokio::time::timeout(Duration::from_secs(5), session.closed()).await;
+                assert!(
+                    matches!(closed, Ok(NetworkError::AccessDenied)),
+                    "the refused native client ends terminal: {closed:?}"
+                );
+            }
+        }
+        assert!(
+            target_rx.try_recv().is_err(),
+            "the queued-slot refusal reaches no target"
+        );
+        assert_eq!(
+            slots.available_permits(),
+            0,
+            "the queued hit still holds the role's pool"
+        );
+        // The refused native client endpoint is released before the queued hit is ever
+        // admitted by `run`; the role's OWN endpoint (and its shared pool) stays untouched.
+        native_client
+            .close()
+            .await
+            .expect("the native client endpoint closes");
+        let (stop, stop_rx) = oneshot::channel();
+        {
+            let mut shutdown = std::pin::pin!(async move {
+                let _ = stop_rx.await;
+            });
+            let mut run = std::pin::pin!(server.run(&mut shutdown));
+            let first_request = async {
+                let mut stream = first_client.open_stream().await.unwrap();
+                stream.write_all(b"hold-cap").await.unwrap();
+                stream
+            };
+            let (held_stream, first_target_event) = tokio::select! {
+                result = &mut run => panic!("Server loop ended before first target: {result:?}"),
+                result = async {
+                    let (stream, target_event) = tokio::join!(first_request, target_rx.recv());
+                    (stream, target_event)
+                } => result,
+            };
+            assert_eq!(
+                first_target_event,
+                Some(()),
+                "the queued hit was handled by a real listener accept"
+            );
+            assert_eq!(
+                admitted_native(&log),
+                1,
+                "the queued hit was admitted with the slot it already held"
+            );
+            let (second_server, second_client) =
+                open_hit_pair(&server_handover, &client_handover, server_key, client_key).await;
+            assert!(
+                matches!(second_server, Err(NetworkError::Capacity)),
+                "the cap-one pool refuses the second hit before delivery"
+            );
+            match second_client {
+                Err(_) => {}
+                Ok(session) => {
+                    let closed =
+                        tokio::time::timeout(Duration::from_secs(5), session.closed()).await;
+                    assert!(
+                        matches!(closed, Ok(NetworkError::AccessDenied)),
+                        "the refused dial ends terminal: {closed:?}"
+                    );
+                }
+            }
+            assert!(target_rx.try_recv().is_err(), "no second target connection");
+            assert_eq!(admitted_native(&log), 1, "no second admission at cap=1");
+            // Release: end the held session and watch the slot return while the loop is driven.
+            drop(held_stream);
+            drop(first_client);
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while slots.available_permits() == 0 {
+                    tokio::select! {
+                        result = &mut run => panic!("release loop ended: {result:?}"),
+                        _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+                    }
+                }
+            })
+            .await
+            .expect("the ended hit session returns its slot");
+            // The released slot serves the next properly bound peer, not another.
+            let (third_server, third_client) =
+                open_hit_pair(&server_handover, &client_handover, server_key, client_key).await;
+            let third_server = third_server.expect("the released slot serves the next peer");
+            let third_client = third_client.expect("the next peer's hit session");
+            sender.send(third_server).await.unwrap();
+            let payload = b"released-slot-exact-echo";
+            let answer = tokio::select! {
+                result = &mut run => panic!("Server loop ended during echo: {result:?}"),
+                answer = tokio::time::timeout(Duration::from_secs(10), async {
+                    let mut stream = third_client.open_stream().await.unwrap();
+                    stream.write_all(payload).await.unwrap();
+                    stream.shutdown().await.unwrap();
+                    let mut answer = Vec::new();
+                    stream.read_to_end(&mut answer).await.unwrap();
+                    answer
+                }) => answer.unwrap(),
+            };
+            assert_eq!(answer.as_slice(), payload, "the replacement echoes exactly");
+            assert_eq!(target_rx.recv().await, Some(()), "the echo reaches target");
+            assert_eq!(admitted_native(&log), 2, "the replacement was admitted");
+            let _ = stop.send(());
+            tokio::time::timeout(Duration::from_secs(10), &mut run)
+                .await
+                .expect("run exits after shutdown")
+                .expect("run succeeds");
+            drop(third_client);
+        }
+        server.shutdown().await.unwrap();
+        drop(transit);
+        target.abort();
+    })
+    .await
+    .expect("queued-slot deadline");
 }
