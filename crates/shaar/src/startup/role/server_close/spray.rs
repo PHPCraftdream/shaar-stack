@@ -65,6 +65,9 @@ pub(super) struct Real {
     pub(super) resources: SharedResources,
     /// Configured bootstrap hosts for this Server identity's spray endpoint discovery.
     pub(super) nodes: spray::KnownNodes,
+    /// The authenticated signaling key of the one peer this responder serves: the easy side's
+    /// accept is bound to it, so a hit cannot hand over another allowlisted identity.
+    pub(super) peer: PublicKey,
 }
 
 impl Ground for Real {
@@ -84,6 +87,8 @@ impl Ground for Real {
         mut port: UdpSocket,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
         let sink = self.sink.clone();
+        // The peer of the channel this responder was built for: the accept only admits it.
+        let expected = self.peer;
         Box::pin(async move {
             // The task is aborted to cancel; the sender stays alive for the whole run.
             let (_keep, cancel) = watch::channel(false);
@@ -91,8 +96,11 @@ impl Ground for Real {
                 spray::run_easy_agreed(&mut port, &agreement, &mut Rng::from_os(), cancel).await;
             observe::emit(done.line(Role::Easy));
             // The endpoint heard is the hard side's, and the spray socket is the one it heard us on.
-            if let (Some(sink), Some(peer)) = (sink, done.found) {
-                sink.deliver(port, peer, HitDirection::Accept).await;
+            if let Some(sink) = sink
+                && let Some(peer) = done.found
+            {
+                sink.deliver(port, peer, HitDirection::AcceptExpected(expected))
+                    .await;
             }
         })
     }

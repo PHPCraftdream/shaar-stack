@@ -16,6 +16,8 @@ use iroh::{
 use shaar_p2p::{
     HitCounts, HitHandle, HitSilence, HitTransport, Reject, hit_custom_addr, hit_endpoint,
 };
+#[cfg(test)]
+use tokio::sync::Notify;
 use tokio::{
     net::UdpSocket,
     sync::{OwnedSemaphorePermit, Semaphore},
@@ -35,6 +37,36 @@ mod tests;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Test-only pause between the accept's peer checks and its `admit()` (finding 2 regression):
+/// one gate per endpoint, so parallel tests never share it. The test arms it, waits for the
+/// accept side to signal arrival, saturates the pool, then releases.
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+#[derive(Clone)]
+struct AcceptGate {
+    armed: Arc<AtomicBool>,
+    arrived: Arc<Notify>,
+    release: Arc<Notify>,
+}
+#[cfg(test)]
+impl AcceptGate {
+    fn armed() -> Self {
+        Self {
+            armed: Arc::new(AtomicBool::new(true)),
+            arrived: Arc::new(Notify::new()),
+            release: Arc::new(Notify::new()),
+        }
+    }
+
+    /// Lets the parked accept continue. `notify_one` stores a permit, so the release is never
+    /// lost even if the accept side has not polled `notified` yet.
+    fn release(&self) {
+        self.armed.store(false, Ordering::Release);
+        self.release.notify_one();
+    }
+}
+
 /// What a hit session leaves for a resume (leaf RESUME-1): the socket that holds the NAT mapping,
 /// and the endpoint of the peer on it. The socket is shared, so it outlives the endpoint of the
 /// session; a later endpoint is attached over it with [`HitEndpoint::attach_shared`].
@@ -53,6 +85,8 @@ pub(crate) struct HitEndpoint {
     peer: Option<SocketAddrV4>,
     allowlist: Allowlist,
     slots: Arc<Semaphore>,
+    #[cfg(test)]
+    gate: Option<AcceptGate>,
 }
 
 impl HitEndpoint {
@@ -83,6 +117,8 @@ impl HitEndpoint {
             peer: None,
             allowlist,
             slots,
+            #[cfg(test)]
+            gate: None,
         })
     }
 
@@ -100,8 +136,8 @@ impl HitEndpoint {
         self.handle.silence()
     }
 
-    /// What a resume keeps of this endpoint (leaf RESUME-1): the socket and the peer's endpoint that
-    /// the transport serves now; `None` without a socket.
+    /// What a resume keeps of this endpoint (leaf RESUME-1): the socket and the peer's endpoint
+    /// that the transport serves now; `None` without a socket.
     pub(crate) fn resume(&self, handover: Arc<handover::Handover>) -> Option<HitResume> {
         Some(HitResume {
             socket: self.handle.socket()?,
@@ -122,8 +158,8 @@ impl HitEndpoint {
         self.attach_shared(Arc::new(socket), peer, reject)
     }
 
-    /// [`Self::attach`] for a shared socket (leaf RESUME-1): the socket of a lost hit session, which
-    /// still holds the NAT mapping.
+    /// [`Self::attach`] for a shared socket (leaf RESUME-1): the socket of a lost hit session,
+    /// which still holds the NAT mapping.
     pub(crate) fn attach_shared(
         &mut self,
         socket: Arc<UdpSocket>,
@@ -152,6 +188,11 @@ impl HitEndpoint {
             .clone()
             .try_acquire_owned()
             .map_err(|_| NetworkError::Capacity)
+    }
+
+    /// Read-only saturation probe for preflight: it takes and drops no permit.
+    fn has_capacity(&self) -> bool {
+        !self.inner.is_closed() && self.slots.available_permits() > 0
     }
 
     /// Dials the hit peer, which must hold `peer` as its key.
@@ -183,33 +224,66 @@ impl HitEndpoint {
     }
 
     /// Accepts the next handshake that arrives from the hit peer.
-    /// cancel-safe: NO — a received Initial may be consumed before cancellation; it is not replayed.
+    /// cancel-safe: NO — a received Initial may be consumed before cancellation;
+    /// it is not replayed.
     pub(crate) async fn accept(&self) -> Result<Session, NetworkError> {
+        self.accept_inner(None).await
+    }
+
+    /// [`Self::accept`] for a peer bound by key: the TLS `remote_id` must equal `expected` even
+    /// when another allowed key would also pass the allowlist.
+    /// cancel-safe: NO — a received Initial may be consumed before cancellation;
+    /// it is not replayed.
+    pub(crate) async fn accept_expected(&self, expected: PeerKey) -> Result<Session, NetworkError> {
+        self.accept_inner(Some(expected)).await
+    }
+
+    /// The shared accept path: the source is checked, a saturated pool is refused read-only
+    /// before any TLS work, then the handshake is awaited under the deadline, then the allowlist
+    /// and the optional expected key are verified — and only then is a session permit taken, so a
+    /// parked handshake holds none.
+    async fn accept_inner(&self, expected: Option<PeerKey>) -> Result<Session, NetworkError> {
         let incoming = self.inner.accept().await.ok_or(NetworkError::Closed)?;
         if !self.is_peer(&incoming.remote_addr()) {
             incoming.refuse();
             return Err(NetworkError::PeerMismatch);
         }
-        let admission = match self.admit() {
-            Ok(admission) => admission,
-            Err(error) => {
-                incoming.refuse();
-                return Err(error);
-            }
-        };
+        if !self.has_capacity() {
+            incoming.refuse();
+            return Err(NetworkError::Capacity);
+        }
         let connection = tokio::time::timeout(HANDSHAKE_TIMEOUT, incoming)
             .await
             .map_err(|_| NetworkError::Deadline)?
             .map_err(|error| NetworkError::Handshake {
                 kind: FailureKind::from_connecting(&error),
             })?;
-        if !self
-            .allowlist
-            .contains(&PeerKey::from_iroh(connection.remote_id()))
-        {
+        let remote = PeerKey::from_iroh(connection.remote_id());
+        if expected.is_some_and(|key| key != remote) {
+            connection.close(VarInt::from_u32(ACCESS_DENIED), b"");
+            return Err(NetworkError::PeerMismatch);
+        }
+        if !self.allowlist.contains(&remote) {
             connection.close(VarInt::from_u32(ACCESS_DENIED), b"");
             return Err(NetworkError::AccessDenied);
         }
+        // Test seam: pause here, authenticated and allowlisted, but holding no permit yet.
+        #[cfg(test)]
+        if let Some(gate) = &self.gate
+            && gate.armed.load(Ordering::Acquire)
+        {
+            gate.arrived.notify_one();
+            while gate.armed.load(Ordering::Acquire) {
+                gate.release.notified().await;
+            }
+        }
+        let admission = match self.admit() {
+            Ok(admission) => admission,
+            Err(error) => {
+                connection.close(VarInt::from_u32(2), b"");
+                return Err(error);
+            }
+        };
         Self::session(connection, admission)
     }
 

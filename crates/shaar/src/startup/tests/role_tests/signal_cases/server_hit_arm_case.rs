@@ -106,23 +106,43 @@ async fn the_hit_accept_arm_admits_serves_and_joins_a_delivered_hit_session() {
         let client_key = client_identity.transport_key().public();
         let server_key = identity.transport_key().public();
         // A real hit handshake on loopback: the Server's sink accepts over its hit socket and
-        // delivers the accepted session, as the punch responder does into the hit channel.
-        let (sink, hit_rx) = HitSink::channel(Handover::new(
-            &identity,
-            &[client_key],
-            Limits::default(),
-            Arc::new(Semaphore::new(2)),
-        ));
+        // delivers the accepted session, as the punch responder does into the hit channel. The
+        // sink is created after the endpoint below, because its Server handover must share the
+        // endpoint's already-bound admission pool (B1) — never an artificial one.
         let client_handover = Handover::new(
             &client_identity,
             &[server_key],
             Limits::default(),
             Arc::new(Semaphore::new(2)),
         );
+        // A separate real native endpoint satisfies the other accept arm of the loop.
+        let endpoint = SignaledEndpoint::bind(
+            &identity,
+            loopback(),
+            loopback(),
+            &[client_key],
+            Limits::default(),
+        )
+        .await
+        .expect("hit-arm endpoint binds");
+        // The Server handover shares the live `SignaledEndpoint`'s already-bound admission pool
+        // (B1): the pool is taken BEFORE the endpoint moves into `parts`, so the artificial
+        // `Semaphore(2)` is gone and the loop's hit arm sees the endpoint's real capacity.
+        let server_slots = endpoint.admission_slots();
+        let (sink, hit_rx) = HitSink::channel(Handover::new(
+            &identity,
+            &[client_key],
+            Limits::default(),
+            server_slots,
+        ));
         let (server_socket, server_address) = socket().await;
         let (client_socket, client_address) = socket().await;
         let (delivered, opened) = tokio::join!(
-            sink.deliver(server_socket, client_address, Direction::Accept),
+            sink.deliver(
+                server_socket,
+                client_address,
+                Direction::AcceptExpected(client_key)
+            ),
             client_handover.open(
                 client_socket,
                 server_address,
@@ -137,16 +157,6 @@ async fn the_hit_accept_arm_admits_serves_and_joins_a_delivered_hit_session() {
         // loop serves it; its identity is the oracle for the far end.
         let opened = opened.expect("the hit handshake completes");
         assert_eq!(opened.peer_id(), PeerKey::from_iroh(server_key));
-        // A separate real native endpoint satisfies the other accept arm of the loop.
-        let endpoint = SignaledEndpoint::bind(
-            &identity,
-            loopback(),
-            loopback(),
-            &[client_key],
-            Limits::default(),
-        )
-        .await
-        .expect("hit-arm endpoint binds");
         let config = config();
         let events = RoleEventLog::new();
         let (stop_tx, stop_rx) = watch::channel(false);

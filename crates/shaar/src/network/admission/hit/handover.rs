@@ -26,6 +26,19 @@ pub(crate) enum Direction {
     Dial(PublicKey),
     /// The easy side waits for the handshake of an allowed peer on its spray socket.
     Accept,
+    /// The easy side waits for the handshake of one bound peer: TLS `remote_id` must equal the
+    /// key, even when another allowed key would also pass the allowlist.
+    AcceptExpected(PublicKey),
+}
+
+impl Direction {
+    /// The accept binding a hit resume must use (leaf RESUME-1): exactly the session's own
+    /// authenticated peer, never another allowlisted one. The production resume path and its
+    /// test both go through this constructor, so the test exercises the selection production
+    /// makes.
+    pub(crate) fn resume_of(peer: PeerKey) -> Self {
+        Self::AcceptExpected(peer.to_iroh())
+    }
 }
 
 /// What a role gives the handover once: its identity, whom it lets in, its limits and the
@@ -80,8 +93,9 @@ impl Handover {
             .await
     }
 
-    /// [`Self::open_counted`] over a shared socket (leaf RESUME-1): the socket of a lost hit session,
-    /// whose NAT mapping may still be alive, for a dial or an accept of the same peer.
+    /// [`Self::open_counted`] over a shared socket (leaf RESUME-1): the socket
+    /// of a lost hit session, whose NAT mapping may still be alive, for a dial
+    /// or an accept of the same peer.
     /// cancel-safe: NO — cancellation drops a bound endpoint without a drain.
     pub(crate) async fn open_shared(
         &self,
@@ -137,6 +151,11 @@ impl Handover {
                 Direction::Accept => {
                     endpoint.follow_first_source();
                     tokio::time::timeout(window, endpoint.accept()).await
+                }
+                Direction::AcceptExpected(key) => {
+                    endpoint.follow_first_source();
+                    let key = PeerKey::from_iroh(key);
+                    tokio::time::timeout(window, endpoint.accept_expected(key)).await
                 }
             }
             .unwrap_or(Err(NetworkError::Deadline))
@@ -353,7 +372,7 @@ impl HitResume {
 fn direction_word(direction: &Direction) -> &'static str {
     match direction {
         Direction::Dial(_) => "dial",
-        Direction::Accept => "accept",
+        Direction::Accept | Direction::AcceptExpected(_) => "accept",
     }
 }
 

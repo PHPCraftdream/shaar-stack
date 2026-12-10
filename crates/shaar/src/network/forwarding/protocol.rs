@@ -52,9 +52,8 @@ pub(super) async fn open(connection: &Connection) -> Result<Stream, ForwardError
 }
 
 /// Reads the one request byte; anything but OPEN is answered with BAD_REQUEST.
-/// Shared by the ungated setup stages and the gated worker, which must decide
-/// the budget charge only after a valid OPEN so a malformed request keeps
-/// answering `2` at any quota.
+/// Every worker shape calls this before budget admission, so a malformed
+/// request keeps answering `2` at any quota.
 /// cancel-safe: NO — consumed request bytes are not replayed.
 pub(super) async fn read_request(stream: &mut Stream) -> Result<(), ForwardError> {
     let mut request = [0];
@@ -68,24 +67,9 @@ pub(super) async fn read_request(stream: &mut Stream) -> Result<(), ForwardError
     Ok(())
 }
 
-/// cancel-safe: NO — consumed request bytes are not replayed; the caller owns
-/// and resets this stream on timeout/cancellation. The target is never peer supplied.
-pub(super) async fn target(
-    stream: &mut Stream,
-    target: SocketAddr,
-) -> Result<TcpStream, ForwardError> {
-    tokio::time::timeout(SETUP_TIMEOUT, async {
-        read_request(stream).await?;
-        connect_admitted(stream, target).await
-    })
-    .await
-    .map_err(|_| ForwardError::Deadline)?
-}
-
-/// The connect-and-acknowledge half of [`target`] without the request read:
-/// the gated worker has already read and charged the request under its own
-/// single setup deadline. A refused open never dials; a failed connect after
-/// admission still answers `TARGET_FAILED`.
+/// The setup half of the fixed-target worker after its OPEN read: dials the
+/// configured (never peer-supplied) target and sends READY. A failed connect
+/// after admission still answers `TARGET_FAILED`.
 pub(super) async fn connect_admitted(
     stream: &mut Stream,
     target: SocketAddr,
@@ -103,20 +87,9 @@ pub(super) async fn connect_admitted(
     Ok(tcp)
 }
 
-/// In-process serving: answers a valid request with READY and opens no TCP
-/// connection; the stream then belongs to the application handler.
-/// cancel-safe: NO — same as [`target`].
-pub(super) async fn admit(stream: &mut Stream) -> Result<(), ForwardError> {
-    tokio::time::timeout(SETUP_TIMEOUT, async {
-        read_request(stream).await?;
-        send_ready(stream).await
-    })
-    .await
-    .map_err(|_| ForwardError::Deadline)?
-}
-
-/// The acknowledge half of [`admit`] without the request read: the gated
-/// worker has already read and charged the request.
+/// The handler setup half after the worker's OPEN read: answers with READY
+/// and opens no TCP connection; the stream then belongs to the application
+/// handler.
 pub(super) async fn send_ready(stream: &mut Stream) -> Result<(), ForwardError> {
     AsyncWriteExt::write_all(&mut stream.send, &[READY])
         .await

@@ -277,7 +277,8 @@ impl ServerRole {
                     parts.payload = payload;
                     let outcome = match transferred {
                         Some((endpoint, relay_ops)) => {
-                            // Starting the keeper does not wait, so the phase below stays cancel-safe.
+                            // Starting the keeper does not wait, so the phase
+                            // below stays cancel-safe.
                             parts.mapping =
                                 self.options.router_mapping.start(endpoint.local_addr());
                             parts.endpoint = Some(endpoint);
@@ -505,6 +506,22 @@ impl ServerRole {
     async fn begin_close(&mut self, parts: Box<ServerParts>) -> Result<(), StartupError> {
         self.phase = ServerPhase::Closing(Box::pin(server_close::close_parts(*parts)));
         self.shutdown().await
+    }
+}
+
+#[cfg(test)]
+impl ServerRole {
+    /// Test-only observation of the parked hit-resume count (leaf RESUME-1):
+    /// the counter the resume reservation bounds; `None` while not live.
+    pub(crate) fn hit_parked_for_tests(
+        &self,
+    ) -> Option<std::sync::Arc<std::sync::atomic::AtomicUsize>> {
+        match &self.phase {
+            ServerPhase::Admitted(parts) | ServerPhase::Live(parts) => {
+                Some(parts.hit_parked.clone())
+            }
+            _ => None,
+        }
     }
 }
 

@@ -189,18 +189,18 @@ impl Drop for CloseOnExit<'_> {
     }
 }
 
-/// Setup future of one gated or ungated worker: consumes the stream, performs
-/// the shape-specific setup (target connect or admission ack; the request read
-/// unless the gate already did it) and returns the stream with its artifact.
+/// Setup future of one gated or ungated worker: consumes the stream with the
+/// OPEN already read, performs the shape-specific setup (target connect or
+/// admission ack) and returns the stream with its artifact.
 type SetupFut<S> = Pin<Box<dyn Future<Output = Result<(pump::Stream, S), ForwardError>> + Send>>;
 
 /// Long-lived body of one worker after a successful setup (pump or handler).
 type RunFut = Pin<Box<dyn Future<Output = WorkerResult> + Send>>;
 
-/// Builds one worker's setup stage; `read` says the gated worker already read
-/// the request. The factory aliases keep the function signatures simple and
-/// carry the `Send + Sync` bounds `JoinSet::spawn` needs.
-type SetupFactory<S> = Arc<dyn Fn(pump::Stream, bool) -> SetupFut<S> + Send + Sync>;
+/// Builds one worker's setup stage; the worker itself always reads the OPEN.
+/// The factory aliases keep the function signatures simple and carry the
+/// `Send + Sync` bounds `JoinSet::spawn` needs.
+type SetupFactory<S> = Arc<dyn Fn(pump::Stream) -> SetupFut<S> + Send + Sync>;
 /// Builds one worker's long-lived body after a successful setup.
 type RunFactory<S> = Arc<dyn Fn(pump::Stream, S) -> RunFut + Send + Sync>;
 
@@ -360,13 +360,31 @@ impl Drop for ExtraFlag {
     }
 }
 
+/// Fixed-target setup shared by `serve` and `serve_gated`: connects the
+/// configured address and sends READY; the OPEN read belongs to the worker.
+fn target_setup(target: SocketAddr) -> SetupFactory<TcpStream> {
+    Arc::new(move |mut stream: pump::Stream| {
+        Box::pin(async move {
+            let tcp = protocol::connect_admitted(&mut stream, target).await?;
+            Ok((stream, tcp))
+        })
+    })
+}
+
+/// Fixed-target run body shared by both serving shapes: the copy loop.
+fn pump_run() -> RunFactory<TcpStream> {
+    Arc::new(|stream: pump::Stream, tcp: TcpStream| {
+        Box::pin(async move { pump::pump(stream, tcp).await })
+    })
+}
+
 /// Builds one worker task: read the request, charge and take a slot when
-/// gated, run the shape-specific setup, then the long-lived body. `extra`
-/// marks the single bounded setup-only worker spawned while all service slots
-/// are busy: it frees the extra flag as soon as it owns a service slot (or on
-/// any other end), so the next excess OPEN is answered too. A gated worker
-/// holds its service slot until its body ends, whether or not the stream
-/// handle outlives the body.
+/// gated, run the shape-specific setup, then the long-lived body — all under
+/// one total setup deadline. `extra` marks the single bounded setup-only
+/// worker spawned while all service slots are busy: it frees the extra flag
+/// as soon as it owns a service slot (or on any other end), so the next
+/// excess OPEN is answered too. A gated worker holds its service slot until
+/// its body ends, whether or not the stream handle outlives the body.
 fn spawn_worker<S: Send + 'static>(
     pair: (SendStream, RecvStream),
     gate: Option<Arc<StreamGate>>,
@@ -378,28 +396,23 @@ fn spawn_worker<S: Send + 'static>(
     Box::pin(async move {
         let mut extra_flag = ExtraFlag(extra.then(|| Arc::clone(&extra_busy)));
         let mut stream = pump::Stream::new(pair);
-        let (stream, artifact, _slot) = match &gate {
-            None => {
-                // Unchanged behavior: the ungated setup stages (request read,
-                // target connect or admission ack) carry the single
-                // ten-second deadline themselves; no second deadline here.
-                let (stream, artifact) = setup(stream, false).await?;
-                (stream, artifact, None)
-            }
-            Some(gate) => {
-                // The one ten-second deadline over read, charge, slot wait and
-                // ack; the gated setup halves carry no deadline of their own.
-                tokio::time::timeout(protocol::SETUP_TIMEOUT, async {
-                    protocol::read_request(&mut stream).await?;
+        let (stream, artifact, _slot) = tokio::time::timeout(protocol::SETUP_TIMEOUT, async {
+            // The one-byte OPEN is read exactly once, before any budget
+            // admission, so a malformed request keeps answering 2 at any quota.
+            protocol::read_request(&mut stream).await?;
+            let slot = match &gate {
+                None => None,
+                Some(gate) => {
                     let slot = admit_to_service(gate, &mut stream).await?;
                     extra_flag.clear();
-                    let (stream, artifact) = setup(stream, true).await?;
-                    Ok::<_, ForwardError>((stream, artifact, Some(slot)))
-                })
-                .await
-                .map_err(|_| ForwardError::Deadline)??
-            }
-        };
+                    Some(slot)
+                }
+            };
+            let (stream, artifact) = setup(stream).await?;
+            Ok::<_, ForwardError>((stream, artifact, slot))
+        })
+        .await
+        .map_err(|_| ForwardError::Deadline)??;
         run(stream, artifact).await
     })
 }
@@ -530,24 +543,8 @@ impl Session {
         if !target.ip().to_canonical().is_loopback() || target.port() == 0 {
             return Err(ForwardError::InvalidTarget);
         }
-        self.serve_loop(
-            stop,
-            None,
-            Arc::new(move |mut stream: pump::Stream, read: bool| {
-                Box::pin(async move {
-                    let tcp = if read {
-                        protocol::connect_admitted(&mut stream, target).await?
-                    } else {
-                        protocol::target(&mut stream, target).await?
-                    };
-                    Ok((stream, tcp))
-                })
-            }),
-            Arc::new(|stream: pump::Stream, tcp: TcpStream| {
-                Box::pin(async move { pump::pump(stream, tcp).await })
-            }),
-        )
-        .await
+        self.serve_loop(stop, None, target_setup(target), pump_run())
+            .await
     }
 
     /// Fixed-target serving under a stream gate: the authenticated Server key
@@ -562,24 +559,8 @@ impl Session {
         if !target.ip().to_canonical().is_loopback() || target.port() == 0 {
             return Err(ForwardError::InvalidTarget);
         }
-        self.serve_loop(
-            stop,
-            Some(&gate),
-            Arc::new(move |mut stream: pump::Stream, read: bool| {
-                Box::pin(async move {
-                    let tcp = if read {
-                        protocol::connect_admitted(&mut stream, target).await?
-                    } else {
-                        protocol::target(&mut stream, target).await?
-                    };
-                    Ok((stream, tcp))
-                })
-            }),
-            Arc::new(|stream: pump::Stream, tcp: TcpStream| {
-                Box::pin(async move { pump::pump(stream, tcp).await })
-            }),
-        )
-        .await
+        self.serve_loop(stop, Some(&gate), target_setup(target), pump_run())
+            .await
     }
 
     /// Accept loop shared by the fixed-target and the in-process serving: at most

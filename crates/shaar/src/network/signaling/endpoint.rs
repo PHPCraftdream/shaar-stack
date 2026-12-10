@@ -383,6 +383,11 @@ impl SignaledEndpoint {
         self.endpoint.accept().await
     }
 
+    /// Narrow crate-private view of the already-bound native/Ygg admission pool.
+    pub(crate) fn admission_slots(&self) -> std::sync::Arc<Semaphore> {
+        self.endpoint.admission_slots()
+    }
+
     /// Slotless NAT-punch probe capability over the same native socket (no
     /// admission slot, no allowlist, no `Session`).
     pub(crate) fn probe_handle(&self) -> crate::network::admission::ProbeHandle {

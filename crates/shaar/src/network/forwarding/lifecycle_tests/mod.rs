@@ -3,6 +3,8 @@
 use iroh::endpoint::{ConnectionError, ReadError, VarInt, WriteError};
 use std::error::Error;
 use std::io;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -125,21 +127,30 @@ async fn server_greeting_deadline_opens_no_target_and_resets_the_stream() {
         // Make the real stream visible, then consume this fixture-only marker.
         // The production greeting reader starts with no queued bytes and no FIN.
         peer_send.write_all(&[0x7f]).await.unwrap();
-        let mut stream = super::pump::Stream::new(
-            accepted.connection.accept_bi().await.unwrap(),
-        );
+        let (send, mut recv) = accepted.connection.accept_bi().await.unwrap();
         let mut marker = [0];
-        stream.recv.read_exact(&mut marker).await.unwrap();
+        recv.read_exact(&mut marker).await.unwrap();
         assert_eq!(marker, [0x7f]);
         let started = tokio::time::Instant::now();
+        // The production ungated worker: it reads the OPEN, dials the target
+        // and pumps, under its own total setup deadline.
+        let worker = super::spawn_worker(
+            (send, recv),
+            None,
+            false,
+            Arc::new(AtomicBool::new(false)),
+            super::target_setup(address),
+            super::pump_run(),
+        );
         let result = tokio::select! {
             biased;
-            connection = target.accept() => panic!("silent greeting opened the target: {connection:?}"),
-            result = super::protocol::target(&mut stream, address) => result,
+            connection = target.accept() => panic!(
+                "silent greeting opened the target: {connection:?}"
+            ),
+            result = worker => result,
         };
         assert!(matches!(result, Err(ForwardError::Deadline)));
         assert!(started.elapsed() >= Duration::from_secs(10));
-        drop(stream);
         assert!(matches!(
             peer_recv.read_to_end(16).await,
             Err(iroh::endpoint::ReadToEndError::Read(ReadError::Reset(code)))
@@ -219,10 +230,16 @@ async fn the_same_copy_loop_propagates_quic_backpressure_and_resumes_exactly_onc
         let application = async {
             let mut pending = Box::pin(app.write_all(&payload));
             tokio::select! {
-                result = &mut pending => panic!("write exceeded bounded queues before peer read: {result:?}"),
+                result = &mut pending => panic!(
+                    "write exceeded bounded queues before peer read: {result:?}"
+                ),
                 result = observed => result.unwrap(),
             }
-            assert!(tokio::time::timeout(Duration::from_millis(100), &mut pending).await.is_err());
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), &mut pending)
+                    .await
+                    .is_err()
+            );
             release.send(()).unwrap();
             pending.await.unwrap();
             app.shutdown().await.unwrap();
@@ -235,9 +252,17 @@ async fn the_same_copy_loop_propagates_quic_backpressure_and_resumes_exactly_onc
             super::pump::copy_halves(stream, read, write).await.unwrap()
         };
         let (stats, (), ()) = tokio::join!(forwarding, application, peer);
-        assert_eq!(stats, super::ForwardStats { to_peer: 2 * 1024 * 1024, from_peer: 0 });
+        assert_eq!(
+            stats,
+            super::ForwardStats {
+                to_peer: 2 * 1024 * 1024,
+                from_peer: 0
+            }
+        );
         tokio::join!(server.close(), client.close());
-    }).await.expect("bounded pump backpressure/release deadline");
+    })
+    .await
+    .expect("bounded pump backpressure/release deadline");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -327,10 +352,16 @@ async fn cancelling_a_blocked_copy_resets_partial_data_instead_of_finishing_it()
         let application = async {
             let mut pending = Box::pin(app.write_all(&payload));
             tokio::select! {
-                result = &mut pending => panic!("copy was not backpressured before cancellation: {result:?}"),
+                result = &mut pending => panic!(
+                    "copy was not backpressured before cancellation: {result:?}"
+                ),
                 result = observed => result.unwrap(),
             }
-            assert!(tokio::time::timeout(Duration::from_millis(100), &mut pending).await.is_err());
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), &mut pending)
+                    .await
+                    .is_err()
+            );
             cancel.send(()).unwrap();
             release.send(()).unwrap();
             assert!(pending.await.is_err());
@@ -340,13 +371,17 @@ async fn cancelling_a_blocked_copy_resets_partial_data_instead_of_finishing_it()
             let copy = super::pump::copy_halves(stream, read, write);
             tokio::pin!(copy);
             tokio::select! {
-                result = &mut copy => panic!("copy ended before requested cancellation: {result:?}"),
+                result = &mut copy => panic!(
+                    "copy ended before requested cancellation: {result:?}"
+                ),
                 result = cancelled => result.unwrap(),
             }
         };
         tokio::join!(forwarding, application, peer);
         tokio::join!(server.close(), client.close());
-    }).await.expect("blocked-copy cancellation/reset deadline");
+    })
+    .await
+    .expect("blocked-copy cancellation/reset deadline");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -366,9 +401,16 @@ async fn truncated_request_or_status_is_protocol_failure_not_generic_io() {
                 };
                 let handler = async {
                     let pair = accepted.connection.accept_bi().await.unwrap();
-                    let mut stream = super::pump::Stream::new(pair);
                     assert!(matches!(
-                        super::protocol::target(&mut stream, address).await,
+                        super::spawn_worker(
+                            pair,
+                            None,
+                            false,
+                            Arc::new(AtomicBool::new(false)),
+                            super::target_setup(address),
+                            super::pump_run(),
+                        )
+                        .await,
                         Err(ForwardError::Protocol)
                     ));
                     assert!(
