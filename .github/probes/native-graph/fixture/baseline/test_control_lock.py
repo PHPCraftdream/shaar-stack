@@ -264,10 +264,11 @@ class U1TransitionTests(unittest.TestCase):
     def feats_key(self, feats, name, version):
         return next(key for key in feats if key[:2] == (name, version))
 
-    def test_exact_u1_transition_passes_the_full_control_comparison(self):
+    def test_exact_u1_transition_is_admitted_by_bind_u1(self):
+        # The full control comparison (ktav and SDK growth normalization first) is covered
+        # by KtavGrowthU1Tests; this fixture has no ktav identity.
         parsed, unitsets = self.run_u1()
         self.assertTrue(y.bind_u1(parsed, unitsets))
-        features._candidate_matches_control(parsed, unitsets)
 
     def test_graphs_without_u1_identities_are_reported_inactive(self):
         parsed = {"approved_route": _parsed([], {}), "candidate": _parsed([], {})}
@@ -351,9 +352,9 @@ class U1TransitionTests(unittest.TestCase):
             candidate_units[0]["dependencies"].append(_dep("zeroize", owner))
 
         cases = {
-            "unapproved-edge": (None, (("argon2", "0.6.0"), ("libc", "0.2.191")),
+            "unapproved-edge": (None, ((("argon2", "0.6.0"), ("libc", "0.2.191")),),
                                 "unapproved dependency edge: argon2"),
-            "endpoint-only-incoming-edge": (None, (("shaar", "0.1.0"), ("snow", "0.10.2")),
+            "endpoint-only-incoming-edge": (None, ((("shaar", "0.1.0"), ("snow", "0.10.2")),),
                                             "unapproved dependency edge: shaar"),
             "stale-removed-unit": (stale_removed_unit, (), "U1 removed package still compiles"),
             "stale-removed-dependency": (stale_removed_dependency, (),
