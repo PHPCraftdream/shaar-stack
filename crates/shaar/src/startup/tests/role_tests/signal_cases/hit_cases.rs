@@ -353,7 +353,7 @@ async fn hit_receiver_never_exceeds_session_cap() {
             result = async {
                 let (stream, target_event) = tokio::time::timeout(
                     Duration::from_secs(10),
-                    tokio::join!(first_request, target_rx.recv()),
+                    async { tokio::join!(first_request, target_rx.recv()) },
                 )
                 .await
                 .expect("the first session reaches the target in time");

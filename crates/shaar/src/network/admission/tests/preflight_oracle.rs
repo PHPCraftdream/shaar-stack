@@ -33,7 +33,7 @@ pub(super) fn arm_preflight_oracle_for_tests(
         .lock()
         .expect("preflight oracle lock") = Some(PreflightOracle {
         address,
-        probe_entered,
+        probe_entered: Some(probe_entered),
         admit_calls,
     });
 }

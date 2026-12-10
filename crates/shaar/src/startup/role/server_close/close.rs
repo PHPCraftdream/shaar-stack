@@ -456,7 +456,7 @@ fn reserve_parked_resume(parked: &std::sync::atomic::AtomicUsize, cap: usize) ->
             std::sync::atomic::Ordering::Relaxed,
             std::sync::atomic::Ordering::Relaxed,
         ) {
-            Ok(()) => return true,
+            Ok(_) => return true,
             Err(seen) => observed = seen,
         }
     }

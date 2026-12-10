@@ -25,11 +25,8 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Semaphore, oneshot};
 
-// Case (d) — YGG-ACCEPT-WRITE: a real hit Session is admitted through the
-// UNCHANGED accept loop (drive_loop) while a Yggdrasil handshake is parked,
-// then the same Ygg dial completes with a byte-exact stream echo. Cohort
-// (seed discipline): server 0x41, transit 0x42, Ygg dial client 0x43, hit
-// dial side 0x44; the hit accept side is the ACTUAL Server identity above.
+// Seed cohort: server 0x41, transit 0x42, Ygg dial client 0x43, hit dial side 0x44; the hit
+// accept side is the ACTUAL Server identity.
 const HIT_YGG_SERVER: u8 = 0x41;
 const HIT_YGG_TRANSIT: u8 = 0x42;
 const HIT_YGG_CLIENT: u8 = 0x43;
@@ -313,7 +310,8 @@ async fn hit_session_is_admitted_while_ygg_handshake_parks_then_the_ygg_dial_ech
             );
             let (contention_delivered, contention_client) = tokio::time::timeout(
                 Duration::from_secs(30),
-                tokio::join!(
+                async {
+                    tokio::join!(
                     sink.deliver(
                         contention_accept_socket,
                         contention_dial_address,
@@ -325,7 +323,8 @@ async fn hit_session_is_admitted_while_ygg_handshake_parks_then_the_ygg_dial_ech
                         HitDirection::Dial(server_transport_key),
                         Duration::from_secs(15),
                     ),
-                ),
+                    )
+                },
             )
             .await
             .expect("the contending hit attempt completes within the deadline");
@@ -496,7 +495,7 @@ async fn queued_hit_occupies_the_roles_last_live_slot() {
                 let _ = target_stop_rx.await;
             });
             loop {
-                let (stream, _) = tokio::select! {
+                let (mut stream, _) = tokio::select! {
                     _ = &mut stop => break,
                     accepted = target_listener.accept() => accepted.unwrap(),
                 };
