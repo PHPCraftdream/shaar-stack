@@ -457,7 +457,7 @@ class U1TransitionTests(unittest.TestCase):
 
         parsed, unitsets = self.run_u1(mutate_units=mutate_units)
         with self.assertRaisesRegex(AuditError,
-                                    "U1 added unit dependency set mismatch: aes@0\.9\.4"):
+                                    r"U1 added unit dependency set mismatch: aes@0\.9\.4"):
             y.bind_u1(parsed, unitsets)
 
     def test_cpubits_none_dependency_record_admits_only_the_empty_unit(self):
@@ -474,7 +474,7 @@ class U1TransitionTests(unittest.TestCase):
         parsed, unitsets = self.run_u1()
         self.assertTrue(y.bind_u1(parsed, unitsets))
         with self.assertRaisesRegex(AuditError,
-                                    "U1 added unit dependency set mismatch: cpubits@0\.1\.1"):
+                                    r"U1 added unit dependency set mismatch: cpubits@0\.1\.1"):
             parsed, unitsets = self.run_u1(mutate_units=add_dependency)
             y.bind_u1(parsed, unitsets)
 
