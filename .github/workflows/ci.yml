@@ -567,8 +567,8 @@ jobs:
           set -euo pipefail
           for trial in {1..3}; do
             printf 'Parallel SDK lifecycle trial %s/3\n' "$trial"
-            log="$RUNNER_TEMP/shaar-sdk-lifecycle-$trial.log"
-            bash .github/scripts/p2p/discovery/owned_dns/cargo.sh '' "sdk-lifecycle-$trial" "$log" shaar crates/shaar/src/lib.rs target show-output -p shaar --lib --locked
+            log="$RUNNER_TEMP/shaar-sdk-lifecycle-$trial.log"; cargo test -p shaar --lib --locked -- --color never >"$log" 2>&1 || { tail -n 40 "$log"; exit 1; }
+            python -I -X utf8 .github/scripts/scan_identity_output.py "$log"
           done
       - name: cargo test
         if: fromJSON(needs.plan.outputs.selection).full
