@@ -70,6 +70,21 @@ async fn ask_doh(
     ask_a(&resolver, NAME, limits).await
 }
 
+/// One DoH GET attempt against a running fixture with the supplied path.
+async fn ask_doh_get(
+    server: &fixtures::FixtureServer,
+    path: &str,
+    limits: &Limits,
+) -> Result<super::super::wire::AnswerSet, WireError> {
+    let resolver = make_resolver(
+        server,
+        Kind::DohGet {
+            path: path.to_owned(),
+        },
+    );
+    ask_a(&resolver, NAME, limits).await
+}
+
 /// The expected single answer address of the fixtures: public, non-special.
 const FIXTURE_ADDRESS: [u8; 4] = [1, 2, 3, 4];
 
@@ -105,6 +120,10 @@ async fn doh_answers_exact_question_and_address() {
     // The recorded question bytes are exactly the intended question: its id,
     // flags, QDCOUNT, name, QTYPE (A), and QCLASS (IN) all match.
     assert_eq!(recorded[0], expected_question());
+    let details = server.request_details.lock().expect("fixture lock").clone();
+    assert_eq!(details.len(), 1);
+    assert_eq!(details[0].method, "POST");
+    assert_eq!(details[0].body, expected_question());
     // The h2 request carried the catalog name as authority over the fixed path,
     // and the loopback server validated the same name at TLS handshake.
     assert_eq!(
@@ -119,6 +138,49 @@ async fn doh_answers_exact_question_and_address() {
         server.sni.lock().expect("fixture lock").as_slice(),
         &[fixtures::TLS_NAME.to_owned()]
     );
+    expect_all_closed(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn doh_get_answers_exact_question_and_address() {
+    let server = fixtures::start_doh(DohMode::GetAnswer).await;
+    let limits = limits_with_roots(&server);
+    let set = ask_doh_get(&server, fixtures::DOH_PATH, &limits)
+        .await
+        .expect("doh GET answer");
+    assert_eq!(set.addresses.len(), 1);
+    assert_eq!(set.addresses[0], Ipv4Addr::from(FIXTURE_ADDRESS));
+    assert_eq!(set.min_ttl, 120);
+    let recorded = server.questions.lock().expect("fixture lock").clone();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0], expected_question());
+    let details = server.request_details.lock().expect("fixture lock").clone();
+    assert_eq!(details.len(), 1);
+    assert_eq!(details[0].method, "GET");
+    let fixed_uri = format!("https://{}{}", fixtures::TLS_NAME, fixtures::DOH_PATH);
+    assert_eq!(details[0].uri.split('?').next(), Some(fixed_uri.as_str()));
+    assert!(details[0].uri.contains("?dns="));
+    assert_eq!(details[0].accept, vec![b"application/dns-message".to_vec()]);
+    assert!(details[0].body.is_empty());
+    assert!(details[0].ended_at_headers);
+    assert_eq!(
+        server.sni.lock().expect("fixture lock").as_slice(),
+        &[fixtures::TLS_NAME.to_owned()]
+    );
+    expect_all_closed(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn doh_get_method_rejection_is_typed_http() {
+    let server = fixtures::start_doh(DohMode::ExpectPost).await;
+    let limits = limits_with_roots(&server);
+    let error = ask_doh_get(&server, fixtures::DOH_PATH, &limits)
+        .await
+        .expect_err("GET rejected by POST-only peer");
+    assert_eq!(error, WireError::Http);
+    let details = server.request_details.lock().expect("fixture lock").clone();
+    assert_eq!(details.len(), 1);
+    assert_eq!(details[0].method, "GET");
     expect_all_closed(&server).await;
 }
 

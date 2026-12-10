@@ -133,6 +133,7 @@ class ValidationTests(unittest.TestCase):
             {"protocol": "doh", "port": True, "path": "/", "method": "GET"},
             {"protocol": "doh", "port": 444, "path": "/", "method": "GET"},
             {"protocol": "doh", "port": 443, "path": "/", "method": None},
+            {"protocol": "doh", "port": 443, "path": "/", "method": "PUT"},
             {"protocol": "dot", "port": 443, "path": None, "method": None},
             {"protocol": "doh", "port": 443, "path": "/?utm_source=x", "method": "GET"},
             {"protocol": "doh", "port": 443, "path": "https://evil.example/x", "method": "GET"},

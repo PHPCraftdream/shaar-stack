@@ -104,6 +104,8 @@ pub(super) struct Resolver {
 pub(super) enum Kind {
     /// DNS over HTTP/2 `POST` to the configured fixed path.
     Doh { path: String },
+    /// DNS over HTTP/2 `GET` to the configured fixed path.
+    DohGet { path: String },
     /// DNS over TLS with RFC 7858 length frames.
     Dot,
 }
@@ -318,6 +320,7 @@ pub(super) async fn ask_a(
     let deadline = Instant::now() + limits.attempt;
     match &resolver.kind {
         Kind::Doh { path } => doh::fetch(resolver, path, &question, limits, deadline).await,
+        Kind::DohGet { path } => doh::fetch_get(resolver, path, &question, limits, deadline).await,
         Kind::Dot => dot::fetch(resolver, &question, limits, deadline).await,
     }
 }
