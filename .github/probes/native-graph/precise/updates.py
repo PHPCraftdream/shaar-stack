@@ -316,6 +316,37 @@ U1_EDGE_RECORDS = {
 }
 
 
+# Real graph facts of the U1 transition, read from the consumer graphs of CI run
+# 48464781201 (cargo metadata is platform independent; the compiled units are the Linux
+# ones). Names are (package, version) of the control identity.
+# Features the transition removes from retained identities (the old snow, blake2 and
+# rustix chains enabled them) and features it adds beyond the Yggdrasil closure growth.
+U1_FEATURE_DROPS = {
+    ("digest", "0.10.7"): frozenset({"mac", "subtle"}),
+    ("getrandom", "0.3.4"): frozenset({"std"}),
+    ("ring", "0.17.14"): frozenset({"std"}),
+    ("subtle", "2.6.1"): frozenset({"std"}),
+    ("windows-sys", "0.61.2"): frozenset({"Win32_System_Diagnostics",
+                                          "Win32_System_Diagnostics_Debug"}),
+}
+U1_FEATURE_ADDS = {
+    ("chacha20", "0.10.2"): frozenset({"cipher", "xchacha"}),
+    ("windows-sys", "0.52.0"): frozenset({
+        "Win32_Networking", "Win32_Networking_WinSock", "Win32_Security",
+        "Win32_Security_Cryptography", "Win32_Storage", "Win32_Storage_FileSystem",
+        "Win32_System_Console", "Win32_System_Diagnostics",
+        "Win32_System_Diagnostics_Debug", "Win32_System_IO",
+        "Win32_System_SystemInformation"}),
+}
+# Compiled units that vanish while their package stays in the lock, and the owner edges
+# that vanish from retained units with them.
+U1_UNIT_DROPS = frozenset({("getrandom", "0.3.4")})
+U1_UNIT_EDGE_DROPS = {("digest", "0.10.7"): frozenset({("subtle", "2.6.1")})}
+# The added snow no longer enables the blake2, getrandom, sha2 and std chains: its
+# compiled units carry exactly these features (keyed by the removed control identity).
+U1_REPLACEMENT_FEATURES = {("snow", "0.10.0"): frozenset({"ring", "ring-resolver"})}
+
+
 def request_entries() -> list[dict]:
     """Parsed dispatch entries; empty input means the legacy root-only route."""
     text = os.environ.get("PRECISE_UPDATES", "")

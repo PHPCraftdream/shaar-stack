@@ -7,8 +7,13 @@ additions awaiting CI evidence. The closure is all or nothing.
 """
 import json
 
-from precise.updates import (U1_ADDED_PACKAGES, U1_EDGE_CHECKSUMS, U1_EDGE_CHANGES,
-                             U1_REMOVED_PACKAGES)
+from precise.u1_edges import (U1_ADDED_KEYS, U1_NOISE_EDGE_NEW, U1_NOISE_EDGE_OLD,
+                              U1_REMOVED_KEYS, _U1_ADDED_BY_KEY, _u1_edge_added,
+                              _u1_edge_removed, _u1_name_edge_added, _u1_spec_matches,
+                              _u1_specs)
+from precise.updates import (U1_ADDED_PACKAGES, U1_EDGE_CHECKSUMS, U1_FEATURE_ADDS,
+                             U1_FEATURE_DROPS, U1_REMOVED_PACKAGES, U1_REPLACEMENT_FEATURES,
+                             U1_UNIT_DROPS, U1_UNIT_EDGE_DROPS)
 
 _REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 # Edge-removal tolerances of the approved multibase transition. The Yggdrasil
@@ -233,96 +238,14 @@ _KTAV_OLD_EDGES = frozenset({(("shaar", "0.1.0"), KTAV_OLD[:2])}
 _KTAV_NEW_EDGES = frozenset({(("shaar", "0.1.0"), KTAV_NEW[:2])}
                             | {(KTAV_NEW[:2], dep) for dep in KTAV_DEPS})
 
-# Task #530 U1: the reviewed root lock transition, re-bound at metadata and unit
-# level. Identities, edges and checksums come only from the precise-update
-# tables; the guards below admit nothing outside those exact declarations.
-U1_ADDED_KEYS = frozenset((name, version) for name, version, _ in U1_ADDED_PACKAGES)
-U1_REMOVED_KEYS = frozenset((name, version) for name, version, _ in U1_REMOVED_PACKAGES)
-_U1_ADDED_BY_KEY = {key[:2]: record for key, record in U1_ADDED_PACKAGES.items()}
-_U1_REMOVED_BY_KEY = {key[:2]: record for key, record in U1_REMOVED_PACKAGES.items()}
-
-# Task #534: the Cargo.lock delta proves libp2p-noise 0.47.0 unchanged while its
-# snow resolver bumps 0.10.0 -> 0.10.2. The exact incoming edge pair is admitted
-# only as a matched old/new transition in check_edges; Cargo.lock carries no
-# feature data, so no feature facts are admitted for these edges.
-U1_NOISE = ("libp2p-noise", "0.47.0")
-U1_NOISE_EDGE_OLD = (U1_NOISE, ("snow", "0.10.0"))
-U1_NOISE_EDGE_NEW = (U1_NOISE, ("snow", "0.10.2"))
-
-
-def _u1_specs(deps):
-    return tuple((dep.partition(" ")[0], dep.partition(" ")[2] or None) for dep in deps)
-
-
-# Only the DELTA of a retained owner is admitted: its whole dependency list would
-# excuse every unrelated edge of that owner.
-_U1_OLD_SPECS = {key[:2]: tuple(spec for spec in _u1_specs(old) if spec not in _u1_specs(new))
-                 for key, (old, new) in U1_EDGE_CHANGES.items()}
-_U1_NEW_SPECS = {key[:2]: tuple(spec for spec in _u1_specs(new) if spec not in _u1_specs(old))
-                 for key, (old, new) in U1_EDGE_CHANGES.items()}
-
-
-def _u1_spec_matches(spec, target):
-    """A versionless lock dependency matches by name; a pinned spec needs the exact version."""
-    name, version = spec
-    return name == target[0] and (version is None or version == target[1])
-
-
-def _u1_owner_edge(source, target, specs):
-    return specs is not None and any(_u1_spec_matches(spec, target) for spec in specs)
-
-
-def _u1_record_edge(source, target, records):
-    record = records.get(source)
-    if record is None or record["dependencies"] is None:
-        return False
-    return _u1_owner_edge(source, target, _u1_specs(record["dependencies"]))
-
-
-def _u1_edge_added(edge):
-    """Admit only an added package's declared dependency or a retained owner's exact new spec."""
-    source, target = edge
-    if _u1_owner_edge(source, target, _U1_NEW_SPECS.get(source)):
-        return True
-    return _u1_record_edge(source, target, _U1_ADDED_BY_KEY)
-
-
-def _u1_edge_removed(edge):
-    """Admit only a removed package's declared dependency or a retained owner's exact old spec."""
-    source, target = edge
-    if _u1_owner_edge(source, target, _U1_OLD_SPECS.get(source)):
-        return True
-    return _u1_record_edge(source, target, _U1_REMOVED_BY_KEY)
-
-
-def _u1_name_edge_added(source, target):
-    """Exact-record admission that resolves a replaced source version by name."""
-    if _u1_edge_added((source, target)):
-        return True
-    return any(_u1_record_edge((source[0], version), target, _U1_ADDED_BY_KEY)
-               for version in {key[1] for key in U1_ADDED_KEYS if key[0] == source[0]})
-
-
 def _u1_added_unit_edges(unit, problems):
-    """A U1 added unit's dependency targets must equal its declared lock record."""
-    declared = list(_u1_specs(_U1_ADDED_BY_KEY[tuple(unit["package"][:2])]
-                              .get("dependencies") or ()))
-    owners = [dep["unit"]["package"][:2] for dep in unit.get("dependencies", [])]
-    if len(owners) != len(declared):
-        problems.append("U1 added unit dependency set mismatch: "
-                        + unit["package"][0] + "@" + unit["package"][1])
-        return
+    """A U1 added unit compiles only dependencies its lock record declares (optional ones may be off)."""
+    declared = _u1_specs(_U1_ADDED_BY_KEY[tuple(unit["package"][:2])].get("dependencies") or ())
     for dep in unit.get("dependencies", []):
         owner = dep["unit"]["package"][:2]
-        match = next((spec for spec in declared if _u1_spec_matches(spec, owner)), None)
-        if match is None:
+        if not any(_u1_spec_matches(spec, owner) for spec in declared):
             problems.append("unapproved U1 added unit dependency: " + _label(unit)
                             + " -> " + owner[0])
-            return
-        declared.remove(match)
-    for spec in declared:
-        problems.append("U1 added unit missing declared dependency: " + _label(unit)
-                        + " -> " + spec[0])
 
 
 def _need(ok, message):
@@ -353,8 +276,10 @@ def present(features):
     return any(key[:2] in CLOSURE for key in features)
 
 
-def reduce_metadata(control, candidate):
-    """Return the candidate package features without the declared closure and feature growth."""
+def reduce_metadata(control, candidate, u1=False):
+    """Return the candidate package features without the declared closure and feature growth.
+
+    With u1 the feature drops and adds of the reviewed U1 transition are admitted too."""
     added = {key for key in candidate if key[:2] in CLOSURE}
     if not added:
         return candidate
@@ -371,9 +296,15 @@ def reduce_metadata(control, candidate):
         if base is None:
             reduced[key] = features
             continue
-        extra = set(features) - set(base)
-        if not (set(base) <= set(features) and extra <= FEATURE_ADDS.get(key[:2], frozenset())):
-            problems.append("unapproved feature change: " + key[0] + " +" + ",".join(sorted(extra)))
+        extra, lost = set(features) - set(base), set(base) - set(features)
+        allowed = FEATURE_ADDS.get(key[:2], frozenset())
+        dropped = frozenset()
+        if u1:
+            allowed = allowed | U1_FEATURE_ADDS.get(key[:2], frozenset())
+            dropped = U1_FEATURE_DROPS.get(key[:2], frozenset())
+        if not (lost <= dropped and extra <= allowed):
+            problems.append("unapproved feature change: " + key[0] + " +" + ",".join(sorted(extra))
+                            + " -" + ",".join(sorted(lost)))
         reduced[key] = base
     _need_all(problems)
     return reduced
@@ -462,18 +393,21 @@ def comparison_inputs(parsed, unitsets):
 
 def bind_u1(parsed, unitsets, raw=None):
     """Admit only the exact checksum-bound U1 transition; False when it is absent.
+    When admitted it returns the inputs with the transition undone (see undo_u1).
 
     Rejects a wrong checksum, a missing or partial delta, an unrelated package
     addition or removal, any feature drift, any unapproved metadata edge, any
-    unit that still compiles a removed identity, and any unapproved unit.
+    unit that still compiles a removed identity, and any unapproved unit. Every
+    stage runs and one error names all problems.
     When raw is given (the pre-normalization comparison inputs from
     features._candidate_matches_control), the raw edge sets are validated
     first, so a ktav or SDK transition hidden by the comparison normalization
     cannot slip past check_edges. Direct callers that pass no raw inputs
     self-check their own edge sets.
     """
+    from features import AuditError
     control, candidate = parsed["approved_route"], parsed["candidate"]
-    cf, xf = control[4], candidate[4]
+    cf, raw_xf = control[4], candidate[4]
     if raw is not None:
         # Never let a caller claim the ktav/SDK comparison normalization:
         # the inputs must be exactly what comparison_inputs derives from raw.
@@ -481,56 +415,83 @@ def bind_u1(parsed, unitsets, raw=None):
         _need(parsed == proven and unitsets == proven_units,
               "comparison inputs do not match the raw normalization")
     removed = {k for k in cf if k[:2] in U1_REMOVED_KEYS}
-    added = {k for k in xf if k[:2] in U1_ADDED_KEYS}
-    if not removed and not added:
+    added = {k for k in raw_xf if k[:2] in U1_ADDED_KEYS}
+    if not added and removed == {k for k in raw_xf if k[:2] in U1_REMOVED_KEYS}:
+        # No transition: nothing added and every control removal identity is still
+        # in the candidate. A partial delta (removals without additions) falls through.
         return False
+    problems = []
+
+    def need(ok, message):
+        if not ok:
+            problems.append(message)
+
+    def attempt(check, *args, **kwargs):
+        try:
+            return check(*args, **kwargs)
+        except AuditError as error:
+            problems.append(str(error))
+            return None
+
+    # The control lock predates the Yggdrasil closure, so closure identities exist only
+    # in the candidate; the feature comparison runs on the reduced candidate map.
+    closure = present(raw_xf)
+    xf = attempt(reduce_metadata, cf, raw_xf, True) if closure else raw_xf
+    if xf is None:
+        xf = {k: v for k, v in raw_xf.items() if k[:2] not in CLOSURE}
     expected_removed = {(n, v, _REGISTRY + ":" + rec["checksum"])
                         for (n, v, _), rec in U1_REMOVED_PACKAGES.items()}
     expected_added = {(n, v, _REGISTRY + ":" + rec["checksum"])
                       for (n, v, _), rec in U1_ADDED_PACKAGES.items()}
-    _need(removed == expected_removed, "U1 removed control identities mismatch: "
-          + ",".join(sorted(k[0] for k in removed ^ expected_removed)))
-    _need(added == expected_added, "U1 added candidate identities mismatch: "
-          + ",".join(sorted(k[0] for k in added ^ expected_added)))
+    need(removed == expected_removed, "U1 removed control identities mismatch: "
+         + ",".join(sorted(k[0] for k in removed ^ expected_removed)))
+    need(added == expected_added, "U1 added candidate identities mismatch: "
+         + ",".join(sorted(k[0] for k in added ^ expected_added)))
     stale = sorted({k[0] for k in xf if k[:2] in U1_REMOVED_KEYS})
-    _need(not stale, "U1 removed identity still in candidate features: " + ",".join(stale))
+    need(not stale, "U1 removed identity still in candidate features: " + ",".join(stale))
     premature = sorted({k[0] for k in cf if k[:2] in U1_ADDED_KEYS})
-    _need(not premature, "U1 added identity already in control features: " + ",".join(premature))
+    need(not premature, "U1 added identity already in control features: " + ",".join(premature))
     for key, checksum in U1_EDGE_CHECKSUMS.items():
-        if raw is not None and key[:2] in SDK_GROWTH and not any(k[:2] == key[:2] for k in cf) \
-                and not any(k[:2] == key[:2] for k in xf):
-            # A known SDK_GROWTH identity absent from both normalized maps
-            # (comparison_inputs already proved any present copy exact) is
-            # excused; presence on one side only still fails below.
-            continue
         bound = None if checksum is None else _REGISTRY + ":" + checksum
-        for label, feats in (("control", cf), ("candidate", xf)):
-            keys = [k for k in feats if k[:2] == key[:2]]
-            _need(len(keys) == 1, "U1 retained identity missing or duplicated: " + key[0])
-            _need(bound is None or keys[0][2] == bound,
-                  "U1 retained " + label + " checksum mismatch: " + key[0])
+        sides = (("control", [k for k in cf if k[:2] == key[:2]]),
+                 ("candidate", [k for k in raw_xf if k[:2] == key[:2]]))
+        if key[:2] in CLOSURE:
+            # Retained across the lock delta, but the control predates the closure.
+            ok = not sides[0][1] and len(sides[1][1]) == (1 if closure else 0)
+        else:
+            # Identities outside the normal graph (and SDK growth) are absent from both maps.
+            ok = len(sides[0][1]) == len(sides[1][1]) <= 1
+        need(ok, "U1 retained identity missing or duplicated: " + key[0] + " (control "
+             + str(len(sides[0][1])) + ", candidate " + str(len(sides[1][1])) + ")")
+        for label, found in sides:
+            for item in found[:1]:
+                need(bound is None or item[2] == bound,
+                     "U1 retained " + label + " checksum mismatch: " + key[0])
 
     def _retained(feats):
         return {k: v for k, v in feats.items()
                 if k[:2] not in U1_ADDED_KEYS and k[:2] not in U1_REMOVED_KEYS}
-    _need(_retained(xf) == _retained(cf),
-          "candidate package features differ across the U1 transition")
+    kept_c, kept_x = _retained(cf), _retained(xf)
+    need(kept_x == kept_c, "candidate package features differ across the U1 transition: "
+         + ",".join(sorted({k[0] for k in kept_c.keys() ^ kept_x.keys()}
+                           | {k[0] for k in kept_c.keys() & kept_x.keys()
+                              if kept_c[k] != kept_x[k]})))
     raw_parsed = raw[0] if raw is not None else parsed
-    check_edges(raw_parsed["approved_route"], raw_parsed["candidate"])
+    attempt(check_edges, raw_parsed["approved_route"], raw_parsed["candidate"])
     # The noise resolver edge is mandatory, not merely optional: if both exact
     # edges are absent, no noise edge delta exists and check_edges passes
     # silently, so bind_u1 itself must require each side to carry its edge.
-    _need(U1_NOISE_EDGE_OLD in _normal_edges(raw_parsed["approved_route"]),
-          "U1 transition missing the exact libp2p-noise -> snow 0.10.0 edge")
-    _need(U1_NOISE_EDGE_NEW in _normal_edges(raw_parsed["candidate"]),
-          "U1 transition missing the exact libp2p-noise -> snow 0.10.2 edge")
+    need(U1_NOISE_EDGE_OLD in _normal_edges(raw_parsed["approved_route"]),
+         "U1 transition missing the exact libp2p-noise -> snow 0.10.0 edge")
+    need(U1_NOISE_EDGE_NEW in _normal_edges(raw_parsed["candidate"]),
+         "U1 transition missing the exact libp2p-noise -> snow 0.10.2 edge")
     units = unitsets["candidate"]
     stale = sorted({u["package"][0] for u in units if u["package"][:2] in U1_REMOVED_KEYS})
-    _need(not stale, "U1 removed package still compiles: " + ",".join(stale))
+    need(not stale, "U1 removed package still compiles: " + ",".join(stale))
     stale = sorted({dep["unit"]["package"][0] for unit in units
                     for dep in unit.get("dependencies", [])
                     if dep["unit"]["package"][:2] in U1_REMOVED_KEYS})
-    _need(not stale, "U1 retained unit still depends on a removed package: " + ",".join(stale))
+    need(not stale, "U1 retained unit still depends on a removed package: " + ",".join(stale))
     for name, old_version in U1_REMOVED_KEYS:
         if not any(u["package"][:2] == (name, old_version)
                    for u in unitsets["approved_route"]):
@@ -542,33 +503,54 @@ def bind_u1(parsed, unitsets, raw=None):
         # The replacement unit must actually compile under its added identity:
         # a removed control unit alone is excused, so the added package being
         # merely present must never silence the compiler-unit comparison.
-        _need(any(u["package"][0] == name and u["package"][:2] in U1_ADDED_KEYS
-                  for u in units),
-              "U1 removed identity's replacement unit is missing: " + name)
-    exact = []
+        need(any(u["package"][0] == name and u["package"][:2] in U1_ADDED_KEYS
+                 for u in units),
+             "U1 removed identity's replacement unit is missing: " + name)
     for unit in units:
         if tuple(unit["package"][:2]) in U1_ADDED_KEYS:
-            _u1_added_unit_edges(unit, exact)
-    _need_all(exact)
+            _u1_added_unit_edges(unit, problems)
+    attempt(check_units, unitsets["approved_route"], _u1_retarget(cf, xf, units), u1=True)
+    _need_all(problems)
+    return undo_u1(parsed, unitsets)
+
+
+def _u1_retarget(cf, xf, units):
+    """The units with every added identity mapped back onto the removed one it replaces."""
     remap = {}
     for name, old_version in U1_REMOVED_KEYS:
         control_key = next((k for k in cf if k[:2] == (name, old_version)), None)
         candidate_key = next((k for k in xf if k[0] == name and k[:2] in U1_ADDED_KEYS), None)
         if control_key is not None and candidate_key is not None:
             remap[candidate_key] = control_key
-
-    def _target(triple):
-        return remap.get(triple, triple)
-
-    normalized = []
+    forms = []
     for unit in units:
-        form = dict(unit, package=_target(unit["package"]))
-        form["dependencies"] = [dict(dep, unit=dict(dep["unit"],
-                                package=_target(dep["unit"]["package"])))
-                                for dep in unit.get("dependencies", [])]
-        normalized.append(form)
-    check_units(unitsets["approved_route"], normalized, u1=True)
-    return True
+        form = dict(unit, package=remap.get(unit["package"], unit["package"]))
+        form["dependencies"] = [
+            dict(dep, unit=dict(dep["unit"], package=remap.get(dep["unit"]["package"],
+                                                               dep["unit"]["package"])))
+            for dep in unit.get("dependencies", [])]
+        forms.append(form)
+    return forms
+
+
+_U1_TABLE_IDENTS = frozenset(U1_FEATURE_DROPS) | frozenset(U1_FEATURE_ADDS) | frozenset(U1_UNIT_EDGE_DROPS)
+
+
+def undo_u1(parsed, unitsets):
+    """The inputs as if the proven U1 transition had not happened, so that the rest of the
+    comparison (Yggdrasil closure, multibase) runs as before. Only for inputs bind_u1 accepted."""
+    control, candidate = parsed["approved_route"], parsed["candidate"]
+    cf, xf = control[4], candidate[4]
+    features = {key: cf[key] if key in cf and key[:2] in _U1_TABLE_IDENTS else feats
+                for key, feats in xf.items() if key[:2] not in U1_ADDED_KEYS}
+    features.update({key: feats for key, feats in cf.items() if key[:2] in U1_REMOVED_KEYS})
+    touched = U1_ADDED_KEYS | U1_REMOVED_KEYS | U1_UNIT_DROPS | _U1_TABLE_IDENTS
+    kept = [unit for unit in _u1_retarget(cf, xf, unitsets["candidate"])
+            if tuple(unit["package"][:2]) not in touched]
+    kept += [unit for unit in unitsets["approved_route"] if tuple(unit["package"][:2]) in touched]
+    fields = list(candidate)
+    fields[4] = features
+    return dict(parsed, candidate=tuple(fields)), dict(unitsets, candidate=kept)
 
 
 def _label(form):
@@ -598,13 +580,24 @@ def check_units(control, candidate, u1=False):
     for key, old in before.items():
         new = after.get(key)
         if new is None:
-            if not (u1 and tuple(old["package"][:2]) in U1_REMOVED_KEYS):
+            if not (u1 and tuple(old["package"][:2]) in U1_REMOVED_KEYS | U1_UNIT_DROPS):
                 problems.append("control unit missing from candidate: " + _label(old))
             continue
         ident = tuple(old["package"][:2])
         extra = set(new["features"]) - set(old["features"])
-        if not (set(old["features"]) <= set(new["features"]) and extra <= FEATURE_ADDS.get(ident, frozenset())):
-            problems.append("unapproved unit feature change: " + _label(old) + " +" + ",".join(sorted(extra)))
+        lost = set(old["features"]) - set(new["features"])
+        allowed, dropped = FEATURE_ADDS.get(ident, frozenset()), frozenset()
+        if u1:
+            allowed = allowed | U1_FEATURE_ADDS.get(ident, frozenset())
+            dropped = U1_FEATURE_DROPS.get(ident, frozenset())
+        pinned = U1_REPLACEMENT_FEATURES.get(ident) if u1 else None
+        if pinned is not None:
+            feature_ok = set(new["features"]) == pinned
+        else:
+            feature_ok = lost <= dropped and extra <= allowed
+        if not feature_ok:
+            problems.append("unapproved unit feature change: " + _label(old) + " +"
+                            + ",".join(sorted(extra)) + " -" + ",".join(sorted(lost)))
         # U1 remaps a removed identity onto an added same-name one (e.g. old
         # snow 0.10.0 -> candidate snow 0.10.2), so the old control unit's
         # outgoing dependency edges (aes-gcm 0.10.3, blake2 0.10.6, ...) cannot
@@ -625,7 +618,8 @@ def check_units(control, candidate, u1=False):
         paired_replacement = (u1 and ident in U1_REMOVED_KEYS
                               and any(key[0] == ident[0] for key in U1_ADDED_KEYS))
         had, has = _edges(old), _edges(new)
-        if not paired_replacement and not had <= has:
+        gone = U1_UNIT_EDGE_DROPS.get(ident, frozenset()) if u1 else frozenset()
+        if not paired_replacement and any(edge[2] not in gone for edge in had - has):
             problems.append("control dependency missing from candidate: " + _label(old))
         if not paired_replacement:
             for _, _, owner, _ in has - had:

@@ -130,13 +130,31 @@ def _u1_key(name, version, checksum):
     return (name, version, "path:u1:" + name)
 
 
+def _closure_feats():
+    """The declared Yggdrasil closure with its approved sources."""
+    keys = {(n, v, _U1_REG + ":" + c): () for (n, v), c in y.REG.items()}
+    for name, version in y.PREPARED.items():
+        keys[(name, version, f"path:prepared:{name}@{version}:archive={y.PREPARED_ARCHIVE}"
+                             f":tree={'t' * 64}:recipe={y.PREPARED_RECIPE}")] = ()
+    keys[(*y.WORKSPACE, "path:workspace:shaar-ygg-core@0.1.0")] = ()
+    return keys
+
+
 def _u1_feats(side):
-    """Retained changed U1 identities plus the exact removed (control) or added (candidate) set."""
+    """Retained changed U1 identities plus the exact removed (control) or added (candidate) set.
+
+    The pinned control lock predates the Yggdrasil closure, so the closure identities
+    exist on the candidate side only, exactly as in the real three-role graphs."""
     feats = {_u1_key(name, version, checksum): ()
-             for (name, version, _), checksum in updates.U1_EDGE_CHECKSUMS.items()}
+             for (name, version, _), checksum in updates.U1_EDGE_CHECKSUMS.items()
+             if (name, version) not in y.CLOSURE}
     records = updates.U1_REMOVED_PACKAGES if side == "control" else updates.U1_ADDED_PACKAGES
     for (name, version, _), record in records.items():
         feats[_u1_key(name, version, record["checksum"])] = ()
+    digest = next(key for key in feats if key[:2] == ("digest", "0.10.7"))
+    feats[digest] = ("mac", "subtle") if side == "control" else ()
+    if side == "candidate":
+        feats.update(_closure_feats())
     return feats
 
 
@@ -148,21 +166,10 @@ _U1_BASE_EDGES = (
     (("argon2", "0.6.0"), ("blake2", "0.11.0")),
 )
 
-# Old/new snow children mirror the exact dependency targets of the removed
-# snow 0.10.0 and added snow 0.10.2 lock records. Versions pinned in those lock
-# specs (aes-gcm, blake2, chacha20poly1305, curve25519-dalek, getrandom, sha2)
-# are copied exactly; the retained registry records for aes-gcm 0.10.3,
-# blake2 0.11.0 and chacha20poly1305 0.10.1 also appear in the committed root
-# lock. ring, rustc_version and subtle are unversioned lock dependency strings,
-# so the versions below (0.17.14 / 0.4.1 / 2.6.1) are only the resolved
-# identities observed in the local root Cargo.lock, not lock-spec versions;
-# binding the resolved identity requires real CI metadata and unit receipts.
-# Cargo.lock carries no feature data: the synthetic units below deliberately
-# carry no activated-feature facts. The guard proves only that the replacement
-# snow 0.10.2 compiler unit cannot drift its feature vector from the approved
-# control snow 0.10.0 unit and cannot be silently excluded because the package
-# identity changed; exact activated-feature facts for the Linux and Windows
-# graphs still require the real CI metadata and unit receipts.
+# Old/new snow children mirror the lock records of the removed snow 0.10.0 and the added
+# snow 0.10.2. Pinned lock specs are copied exactly; unversioned ones (ring, rustc_version,
+# subtle) carry the identities resolved in the local root Cargo.lock. The real compiled
+# snow 0.10.2 unit uses only ring and subtle, which the subset rule admits.
 _U1_OLD_SNOW_CHILDREN = (
     ("aes-gcm", "0.10.3"), ("blake2", "0.10.6"), ("chacha20poly1305", "0.10.1"),
     ("curve25519-dalek", "4.1.3"), ("getrandom", "0.3.4"), ("ring", "0.17.14"),
@@ -173,12 +180,8 @@ _U1_NEW_SNOW_CHILDREN = (
     ("curve25519-dalek", "5.1.0"), ("getrandom", "0.4.3"), ("ring", "0.17.14"),
     ("rustc_version", "0.4.1"), ("sha2", "0.11.1"), ("subtle", "2.6.1"),
 )
-# Curve 5.0.0 and 5.1.0 share the same ten lock-record dependency targets.
-# Pinned specs (cpufeatures, digest, fiat-crypto, rand_core) are copied exactly;
-# the unversioned lock strings (cfg-if, curve25519-dalek-derive, rustc_version,
-# serde, subtle, zeroize) carry only the resolved identities observed in the
-# local root Cargo.lock (1.0.5 / 0.1.1 / 0.4.1 / 1.0.229 / 2.6.1 / 1.9.1),
-# since unversioned specs match by name. No feature facts are asserted.
+# Curve 5.0.0 and 5.1.0 share the same ten lock-record dependency targets; unversioned
+# specs carry the identities resolved in the local root Cargo.lock.
 _U1_NEW_CURVE_CHILDREN = (
     ("cfg-if", "1.0.5"), ("cpufeatures", "0.3.1"), ("curve25519-dalek-derive", "0.1.1"),
     ("digest", "0.11.3"), ("fiat-crypto", "0.3.0"), ("rand_core", "0.10.1"),
@@ -220,18 +223,27 @@ def _u1_units():
 
     old_curve = owned("curve25519-dalek", "5.0.0", control_feats)
     old_snow = owned("snow", "0.10.0", control_feats)
+    old_snow["features"] = ["blake2", "getrandom", "ring", "ring-resolver", "sha2", "std"]
     old_snow["dependencies"] = [_dep(name, _form(name, version))
                                 for name, version in _U1_OLD_SNOW_CHILDREN]
     ironwood = _form("ironwood", "0.2.1", deps=(_dep("curve25519-dalek", old_curve),))
-    ironwood["package"] = next(key for key in control_feats if key[0] == "ironwood")
+    ironwood["package"] = next(key for key in candidate_feats if key[0] == "ironwood")
     shaar = _form("shaar", "0.1.0", deps=(_dep("ironwood", ironwood),))
     shaar["package"] = next(key for key in control_feats if key[0] == "shaar")
-    control = [shaar, ironwood, old_curve, old_snow, owned("blake2", "0.10.6", control_feats)]
-    dropped = (("blake2", "0.10.6"), ("curve25519-dalek", "5.0.0"), ("snow", "0.10.0"))
+    subtle = _form("subtle", "2.6.1")
+    digest = owned("digest", "0.10.7", control_feats)
+    digest.update(features=["mac", "subtle"], dependencies=[_dep("subtle", subtle)])
+    getrandom = _form("getrandom", "0.3.4")
+    control = [shaar, ironwood, old_curve, old_snow, owned("blake2", "0.10.6", control_feats),
+               digest, getrandom]
+    dropped = (("blake2", "0.10.6"), ("curve25519-dalek", "5.0.0"), ("snow", "0.10.0"),
+               ("getrandom", "0.3.4"))
     candidate = [copy.deepcopy(unit) for unit in control if unit["package"][:2] not in dropped]
+    candidate[-1].update(features=[], dependencies=[])
     candidate[1]["dependencies"] = [_dep("curve25519-dalek",
                                          owned("curve25519-dalek", "5.1.0", candidate_feats))]
     snow = owned("snow", "0.10.2", candidate_feats)
+    snow["features"] = ["ring", "ring-resolver"]
     snow["dependencies"] = [_dep(name, _form(name, version))
                             for name, version in _U1_NEW_SNOW_CHILDREN]
     aes = owned("aes", "0.9.4", candidate_feats)
@@ -275,6 +287,59 @@ class U1TransitionTests(unittest.TestCase):
         unitsets = {"approved_route": [], "candidate": []}
         self.assertFalse(y.bind_u1(parsed, unitsets))
 
+    def test_unchanged_graphs_keep_the_transition_inactive_and_partial_deltas_fail(self):
+        """No lock change is inactive; dropping a removed identity without an addition is partial."""
+        units, _ = _u1_units()
+        unitsets = {"approved_route": units, "candidate": units}
+        unchanged = {"approved_route": _u1_parsed("control"), "candidate": _u1_parsed("control")}
+        self.assertFalse(y.bind_u1(unchanged, unitsets))
+        record = updates.U1_REMOVED_PACKAGES[("snow", "0.10.0", graph.REGISTRY)]
+        del unchanged["candidate"][4][_u1_key("snow", "0.10.0", record["checksum"])]
+        with self.assertRaisesRegex(AuditError, "U1 added candidate identities mismatch"):
+            y.bind_u1(unchanged, unitsets)
+
+    def test_retained_identity_changes_are_limited_to_the_proven_facts(self):
+        digest = self.feats_key(_u1_feats("candidate"), "digest", "0.10.7")
+
+        def metadata_extra(parsed):
+            parsed["candidate"][4][digest] = ("x",)
+
+        def unit_extra(candidate_units):
+            unit = next(u for u in candidate_units if u["package"][:2] == ("digest", "0.10.7"))
+            unit["features"] = ["x"]
+
+        for label, kwargs, message in (
+                ("metadata", {"mutate": metadata_extra}, "unapproved feature change: digest"),
+                ("unit", {"mutate_units": unit_extra}, "unapproved unit feature change: digest")):
+            with self.subTest(case=label):
+                parsed, unitsets = self.run_u1(**kwargs)
+                with self.assertRaisesRegex(AuditError, message):
+                    y.bind_u1(parsed, unitsets)
+
+    def test_accepted_transition_returns_inputs_with_it_undone(self):
+        parsed, unitsets = self.run_u1()
+        undone_parsed, undone_units = y.bind_u1(parsed, unitsets)
+        features = {k: v for k, v in undone_parsed["candidate"][4].items()
+                    if k[:2] not in y.CLOSURE}
+        self.assertEqual(features, parsed["approved_route"][4])
+        self.assertEqual(sorted(u["package"] for u in undone_units),
+                         sorted(u["package"] for u in unitsets["approved_route"]))
+
+    def test_closure_identities_exist_only_in_the_candidate(self):
+        """The control predates the closure: one in the control or a partial one is rejected."""
+        key = next(k for k in _closure_feats() if k[0] == "crypto_box")
+        cases = {
+            "closure-in-control": (lambda parsed: parsed["approved_route"][4].__setitem__(key, ()),
+                                   "yggdrasil closure already present in the control"),
+            "closure-incomplete": (lambda parsed: parsed["candidate"][4].pop(key),
+                                   "yggdrasil closure identities differ from the declaration"),
+        }
+        for label, (mutate, message) in cases.items():
+            with self.subTest(case=label):
+                parsed, unitsets = self.run_u1(mutate=mutate)
+                with self.assertRaisesRegex(AuditError, message):
+                    y.bind_u1(parsed, unitsets)
+
     def test_wrong_checksums_and_missing_unrelated_or_drifted_deltas_fail(self):
         added = self.feats_key(_u1_feats("candidate"), "snow", "0.10.2")
         retained = self.feats_key(_u1_feats("candidate"), "aes-gcm", "0.10.3")
@@ -302,7 +367,7 @@ class U1TransitionTests(unittest.TestCase):
                 drift),
             "unapproved-feature-drift": (
                 lambda parsed: parsed["candidate"][4].__setitem__(shaar, ("x",)),
-                drift),
+                "unapproved feature change: shaar"),
         }
         for label, (mutate, message) in cases.items():
             with self.subTest(case=label):
@@ -432,8 +497,10 @@ class U1TransitionTests(unittest.TestCase):
         def snow_unit(candidate_units):
             return next(unit for unit in candidate_units if unit["package"][0] == "snow")
 
-        def drop_subtle(candidate_units):
-            snow_unit(candidate_units)["dependencies"].pop()
+        def drop_optional(candidate_units):
+            unit = snow_unit(candidate_units)
+            unit["dependencies"] = [dep for dep in unit["dependencies"]
+                                    if dep["unit"]["package"][0] in ("ring", "subtle")]
 
         def swap_getrandom(candidate_units):
             snow_unit(candidate_units)["dependencies"][4]["unit"]["package"] = \
@@ -443,22 +510,29 @@ class U1TransitionTests(unittest.TestCase):
             snow_unit(candidate_units)["dependencies"].append(
                 _dep("zeroize", _form("zeroize", "1.9.1")))
 
-        cases = {"dropped-child": drop_subtle, "wrong-pinned-version": swap_getrandom,
-                 "extra-child": add_zeroize}
+        cases = {"wrong-pinned-version": swap_getrandom, "extra-child": add_zeroize}
         for label, mutate_units in cases.items():
             with self.subTest(case=label):
                 parsed, unitsets = self.run_u1(mutate_units=mutate_units)
                 with self.assertRaisesRegex(AuditError, "snow"):
                     y.bind_u1(parsed, unitsets)
+        parsed, unitsets = self.run_u1(mutate_units=drop_optional)
+        self.assertTrue(y.bind_u1(parsed, unitsets))
 
-    def test_aes_added_unit_dependency_mutations_fail(self):
-        def mutate_units(candidate_units):
+    def test_added_units_may_leave_declared_dependencies_off_but_not_add_others(self):
+        def leave_off(candidate_units):
             aes = next(unit for unit in candidate_units if unit["package"][0] == "aes")
             aes["dependencies"] = aes["dependencies"][:2]
 
-        parsed, unitsets = self.run_u1(mutate_units=mutate_units)
+        def add_undeclared(candidate_units):
+            aes = next(unit for unit in candidate_units if unit["package"][0] == "aes")
+            aes["dependencies"].append(_dep("zeroize", _form("zeroize", "1.9.1")))
+
+        parsed, unitsets = self.run_u1(mutate_units=leave_off)
+        self.assertTrue(y.bind_u1(parsed, unitsets))
+        parsed, unitsets = self.run_u1(mutate_units=add_undeclared)
         with self.assertRaisesRegex(AuditError,
-                                    r"U1 added unit dependency set mismatch: aes@0\.9\.4"):
+                                    r"unapproved U1 added unit dependency: aes@0\.9\.4"):
             y.bind_u1(parsed, unitsets)
 
     def test_cpubits_none_dependency_record_admits_only_the_empty_unit(self):
@@ -475,7 +549,7 @@ class U1TransitionTests(unittest.TestCase):
         parsed, unitsets = self.run_u1()
         self.assertTrue(y.bind_u1(parsed, unitsets))
         with self.assertRaisesRegex(AuditError,
-                                    r"U1 added unit dependency set mismatch: cpubits@0\.1\.1"):
+                                    r"unapproved U1 added unit dependency: cpubits@0\.1\.1"):
             parsed, unitsets = self.run_u1(mutate_units=add_dependency)
             y.bind_u1(parsed, unitsets)
 
