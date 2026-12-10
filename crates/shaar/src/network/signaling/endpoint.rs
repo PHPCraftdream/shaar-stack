@@ -105,6 +105,7 @@ impl SignaledEndpoint {
 
     /// Binds composed native IPv4 plus optional IPv6, preserving one admission pool.
     /// cancel-safe: NO — cancellation does not prove joined destruction.
+    #[cfg(test)]
     pub(crate) async fn bind_composed(
         identity: &Identity,
         signaling: SocketAddr,
@@ -226,6 +227,10 @@ impl SignaledEndpoint {
     }
 
     /// cancel-safe: NO — cancellation does not prove completed backend startup.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "every public binder is a thin shape over this one constructor"
+    )]
     async fn bind_configured(
         identity: &Identity,
         native: NativeBind,

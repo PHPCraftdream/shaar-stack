@@ -7,7 +7,7 @@ use std::future::Future;
 use std::num::NonZeroU32;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -51,6 +51,7 @@ fn escaping_handler(
         let held = Arc::clone(&held);
         let release = Arc::clone(&release);
         let escaped = Arc::clone(&escaped);
+        let hold = Arc::clone(&hold);
         let detached_release = Arc::clone(&detached_release);
         let detached_end = Arc::clone(&detached_end);
         Box::pin(async move {
@@ -67,6 +68,8 @@ fn escaping_handler(
                 // nobody joins this task.
                 detached_release.notified().await;
                 let _ = stream.shutdown().await;
+                // The handle is gone, and its charge with it, before the signal.
+                drop(stream);
             });
             escaped.notify_one();
             hold.notified().await;
@@ -92,7 +95,7 @@ async fn close_during_dispatch_joins_workers_but_not_an_escaped_handle() {
     let limits = Limits::new(4).expect("limits build");
     let mut server_endpoint = bound(&server, &[client_key], limits).await;
     let client_endpoint = bound(&client, &[server_key], limits).await;
-    let (mut client_session, server_session) =
+    let (client_session, server_session) =
         dialed(&mut server_endpoint, &client_endpoint, server_key).await;
     let held = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
@@ -213,7 +216,7 @@ async fn close_joins_the_worker_and_releases_an_ordinary_charged_stream() {
     let limits = Limits::new(4).expect("limits build");
     let mut server_endpoint = bound(&server, &[client_key], limits).await;
     let client_endpoint = bound(&client, &[server_key], limits).await;
-    let (mut client_session, server_session) =
+    let (client_session, server_session) =
         dialed(&mut server_endpoint, &client_endpoint, server_key).await;
     let entered = Arc::new(Notify::new());
     let block = Arc::new(Notify::new());

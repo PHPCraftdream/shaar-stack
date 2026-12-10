@@ -244,14 +244,12 @@ async fn run_native_and_hit_race() {
         let (native_opened, hit_opened) = driven(&mut run, async {
             tokio::join!(
                 {
-                    let start = Arc::clone(&start);
                     async {
                         start.wait().await;
                         native_client.open_stream().await
                     }
                 },
                 {
-                    let start = Arc::clone(&start);
                     async {
                         start.wait().await;
                         hit_client.open_stream().await
@@ -358,13 +356,10 @@ async fn run_native_and_hit_race() {
             .await
             .expect("native client endpoint closes");
         let _ = stop_tx.send(());
-        tokio::select! {
-            result = &mut run => panic!("Server loop ended before shutdown: {result:?}"),
-            result = timeout(RACE_BOUND, &mut run) => {
-                result.expect("ServerRole::run exits after shutdown")
-                    .expect("ServerRole::run succeeds");
-            }
-        }
+        timeout(RACE_BOUND, &mut run)
+            .await
+            .expect("ServerRole::run exits after shutdown")
+            .expect("ServerRole::run succeeds");
     }
     role.shutdown().await.expect("ServerRole shuts down cleanly");
     transit.close().await.expect("loopback transit closes");

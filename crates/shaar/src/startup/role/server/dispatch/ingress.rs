@@ -121,6 +121,10 @@ impl Ingress {
     /// Makes the [`AdmittedSession`] only after the check passes; a refused
     /// session comes back owned, and dropping it is the terminal reject: the
     /// connection closes, no service and no admitted event is reached.
+    #[expect(
+        clippy::result_large_err,
+        reason = "a refused session comes back owned for its terminal reject"
+    )]
     pub(in crate::startup) fn admit(
         &self,
         session: Session,
@@ -135,6 +139,10 @@ impl Ingress {
     /// [`Self::admit`] for a resumed hit session of a parked arm: the same
     /// checks without the loop's live-count argument (see
     /// [`Self::decision_resumed`]).
+    #[expect(
+        clippy::result_large_err,
+        reason = "a refused session comes back owned for its terminal reject"
+    )]
     pub(in crate::startup) fn admit_resumed(
         &self,
         session: Session,
@@ -155,11 +163,6 @@ pub(in crate::startup) struct AdmittedSession {
 }
 
 impl AdmittedSession {
-    /// The authenticated peer of the validated session.
-    pub(in crate::startup) fn peer_id(&self) -> PeerKey {
-        self.session.peer_id()
-    }
-
     /// Hands the validated session to the serving implementation.
     pub(in crate::startup) fn into_inner(self) -> Session {
         self.session

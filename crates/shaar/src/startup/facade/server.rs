@@ -593,8 +593,7 @@ async fn accept_loop(
             }
             accepted = endpoint.accept(), if sessions.len() < MAX_SESSIONS => match accepted {
                 Ok(session) => {
-                    // The single accept-side ingress of both Server shapes; a
-                    // refusal is dropped terminally inside it.
+                    // The shared ingress of both Server shapes drops a refusal itself.
                     if let Some(admitted) =
                         admit_or_reject(dispatcher, session, sessions.len())
                     {

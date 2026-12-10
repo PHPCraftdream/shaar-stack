@@ -69,6 +69,10 @@ impl Dispatcher {
     /// validated session is wrapped as an [`AdmittedSession`]; a refused
     /// session is returned owned for the terminal reject (drop closes the
     /// connection; no service and no admitted event is reached).
+    #[expect(
+        clippy::result_large_err,
+        reason = "a refused session comes back owned for its terminal reject"
+    )]
     pub(in crate::startup) fn admit(
         &self,
         session: Session,
@@ -86,6 +90,10 @@ impl Dispatcher {
     /// provenance, local-key and allowed-key checks (see
     /// [`ingress::Ingress::decision_resumed`]); a refused session is returned
     /// owned for the terminal reject.
+    #[expect(
+        clippy::result_large_err,
+        reason = "a refused session comes back owned for its terminal reject"
+    )]
     pub(in crate::startup) fn admit_resumed(
         &self,
         session: Session,

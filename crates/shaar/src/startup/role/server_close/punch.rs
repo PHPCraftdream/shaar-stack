@@ -14,7 +14,7 @@ use iroh_base::PublicKey;
 use tokio::sync::mpsc;
 
 use super::spray::{Ground, Real, Spray};
-use crate::identity::{Identity, PeerKey};
+use crate::identity::Identity;
 use crate::network::observe;
 use crate::network::signaling::punch::{
     self, Kind, OfferBatch, PunchChannel, PunchLink, PunchMessage, SendError,

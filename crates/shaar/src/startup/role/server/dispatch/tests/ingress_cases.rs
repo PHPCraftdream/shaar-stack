@@ -5,12 +5,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
-use crate::network::{Allowlist, Limits, NetworkError};
-use crate::startup::role::server::dispatch::{Dispatcher, ServicePlan, admit_or_reject};
+use crate::network::{Allowlist, Limits, NetworkError, Origin};
+use crate::startup::role::server::dispatch::ingress::Ingress;
+use crate::startup::role::server::dispatch::{
+    Dispatcher, Rejection, ServicePlan, admit_or_reject,
+};
 
 use super::helpers::{
     WAIT, bound, bound_shared, dialed, dialed_shared, dispatch_one, echo_target, key_of, marked,
@@ -50,14 +53,13 @@ async fn ingress_rejects_single_defects(shape: Shape) {
     let extra_key = key_of(&extra);
     let limits = Limits::new(8).expect("limits build");
 
-    let mut own = bound(&server, &[allowed_key, extra_key, server_key], limits).await;
+    let mut own = bound(&server, &[allowed_key, extra_key], limits).await;
     let own_slots = own.admission_slots();
     let mut foreign_local =
         bound_shared(&stranger, &[allowed_key], limits, own_slots.clone()).await;
     let mut foreign_pool = bound(&server, &[allowed_key], limits).await;
     let allowed_dialer = bound(&allowed, &[server_key, foreign_key], limits).await;
     let extra_dialer = bound(&extra, &[server_key], limits).await;
-    let own_key_dialer = bound(&server, &[server_key], limits).await;
 
     let calls = Arc::new(AtomicUsize::new(0));
     let (target, accepted) = echo_target().await;
@@ -69,13 +71,13 @@ async fn ingress_rejects_single_defects(shape: Shape) {
     let dispatcher = Dispatcher::new(
         &server,
         &slots,
-        &Allowlist::new(&[allowed_key, server_key]).expect("allowlist builds"),
+        &Allowlist::new(&[allowed_key]).expect("allowlist builds"),
         limits.sessions,
         plan,
         None,
     );
 
-    let (mut peer, session) =
+    let (peer, session) =
         dialed_shared(&mut foreign_local, &allowed_dialer, foreign_key).await;
     assert_eq!(session.peer_id(), allowed_key, "the peer is allowlisted");
     refuse_at_ingress(
@@ -103,16 +105,6 @@ async fn ingress_rejects_single_defects(shape: Shape) {
         peer,
         session,
         "peer outside the allowlist with correct provenance",
-    )
-    .await;
-
-    let (peer, session) = dialed(&mut own, &own_key_dialer, server_key).await;
-    assert_eq!(session.peer_id(), server_key, "the peer is the Server's own key");
-    refuse_at_ingress(
-        &dispatcher,
-        peer,
-        session,
-        "Server's own key with correct provenance and allowlisting",
     )
     .await;
 
@@ -168,4 +160,27 @@ async fn refuse_at_ingress(
     );
     let opened = session_exchange(&mut peer, b"no").await;
     assert!(opened.is_err(), "a refused peer connection is not served");
+}
+
+/// A real endpoint cannot dial its own key, so the own-key refusal is exercised on the
+/// decision itself: the Server's own key is refused even when the allowlist holds it.
+#[test]
+fn ingress_rejects_the_servers_own_key_even_when_it_is_allowlisted() {
+    let server = marked(0x05);
+    let client = marked(0x06);
+    let (server_key, client_key) = (key_of(&server), key_of(&client));
+    let slots = Arc::new(Semaphore::new(4));
+    let allowlist = Allowlist::new(&[server_key, client_key]).expect("allowlist builds");
+    let ingress = Ingress::new(&server, &slots, &allowlist, 4);
+    let origin = || Some(Origin::new(server_key, &slots));
+    assert_eq!(
+        ingress.decision(origin(), server_key, 0),
+        Err(Rejection::LocalKey),
+        "the own key is refused although it is allowlisted"
+    );
+    assert_eq!(
+        ingress.decision(origin(), client_key, 0),
+        Ok(()),
+        "an allowed client with the same provenance passes"
+    );
 }

@@ -432,7 +432,7 @@ fn spawn_session_inner(
                     else {
                         return (kind, result);
                     };
-                    let mut next = admitted.into_inner();
+                    let next = admitted.into_inner();
                     resume = next.hit_resume();
                     session = next;
                 }
