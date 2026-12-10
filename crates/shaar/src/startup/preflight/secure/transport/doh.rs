@@ -107,6 +107,9 @@ async fn bounded_exchange(
         }
     };
     let (parts, mut body) = response.into_parts();
+    if parts.status == http::StatusCode::TOO_MANY_REQUESTS {
+        return Err(WireError::RateLimited);
+    }
     if parts.status != http::StatusCode::OK {
         return Err(WireError::Http);
     }

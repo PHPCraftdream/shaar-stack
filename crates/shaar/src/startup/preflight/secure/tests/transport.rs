@@ -152,7 +152,7 @@ async fn dot_split_frames_still_answer() {
 async fn doh_typed_http_failures() {
     let cases = [
         (DohMode::Redirect, WireError::Http),
-        (DohMode::RateLimited, WireError::Http),
+        (DohMode::RateLimited, WireError::RateLimited),
         (DohMode::WrongContentType, WireError::Http),
         (DohMode::HugeHeaders, WireError::Http),
         (DohMode::HugeBody, WireError::Oversize),

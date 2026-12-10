@@ -279,3 +279,131 @@ class LineageContractTests(unittest.TestCase):
             path.write_bytes(core.canonical_json(baseline))
             with self.assertRaisesRegex(core.CatalogError, "baseline-schema-mismatch"):
                 catalog._baseline_profiles(path)
+
+    def test_changed_prior_mass_change_held_rows_stay_unaccepted(self):
+        # Six prior mass-change-held rows, two with changed IPv4 facts, plus one fresh
+        # eligible profile, at the growth floor of five. All six prior rows must stay
+        # unaccepted (the changed ones carried as baseline-change-held), the pool of
+        # seven exceeds the threshold, and the receipt count is five: the four matching
+        # prior rows plus the fresh row, never the two baseline-change-held rows. Under
+        # the old logic only four matching rows plus the fresh row reach the pool of
+        # five, so nothing is held and the fresh row stays eligible.
+        source_digests = {name: "e" * 64 for name in
+                          ("dnscrypt", "curlwiki", "adguard", "dnsprivacy")}
+
+        def candidate(name):
+            return {"name": name, "ipv4": ["8.8.8.8"],
+                    "transports": [{"protocol": "doh", "port": 443,
+                                    "path": "/dns-query", "method": "GET"}],
+                    "filtering": "unfiltered", "logging": "unknown",
+                    "provider": "Owner", "source_id": "curlwiki",
+                    "lineage_group": "curlwiki"}
+
+        rows, _ = catalog._assemble([candidate("held" + str(index) + ".example")
+                                     for index in range(6)], source_digests, AS_OF)
+        baseline = []
+        for index, row in enumerate(rows):
+            prior = dict(row)
+            prior["eligibility"] = {"state": "held", "reason": "mass-change-held"}
+            if index < 2:
+                prior["ipv4"] = ["8.8.4.4"]
+            baseline.append(prior)
+        fresh, _ = catalog._assemble([candidate("fresh.example")],
+                                     source_digests, AS_OF)
+        carried, exclusions, unaccepted = catalog._carry_baseline(
+            rows + fresh, baseline)
+        prior_ids = {row["provider_id"] for row in baseline}
+        self.assertEqual(unaccepted, prior_ids)
+        self.assertEqual(len(unaccepted), 6)
+        self.assertEqual(exclusions.get("baseline-change-held"), 2)
+        growth = catalog._hold_mass_growth(carried, prior_ids, 1,
+                                           baseline_present=True,
+                                           unaccepted=unaccepted)
+        self.assertEqual(growth, 5)
+        # Snapshot only after the growth call: dict values must reference the
+        # resulting production eligibility, not the pre-hold dicts.
+        states = {row["name"]: row["eligibility"] for row in carried}
+        target = {"state": "held", "reason": "baseline-change-held"}
+        changed = [name for name, eligibility in states.items()
+                   if eligibility == target]
+        self.assertEqual(len(changed), 2)
+        self.assertEqual(states["fresh.example"],
+                         {"state": "held", "reason": "mass-change-held"})
+
+    def test_rerun_with_risen_threshold_keeps_mass_change_held_exclusion(self):
+        # Real two-run build_catalog regression. Run one: a baseline of 30 ineligible
+        # rows (facts otherwise identical to the feeds) plus six fresh eligible rows,
+        # at the growth floor of five, holds all six as mass change. Run two over the
+        # same feeds with run one as the baseline raises the threshold from five to six, so
+        # no new holds fire — but the six still-mass-change-held rows must stay held
+        # and still be counted, so catalog and receipt bytes match run one exactly.
+        source_files = {identity: relative for identity, (relative, _) in
+                        catalog.SOURCE_FILES.items()}
+
+        def synthetic(count):
+            return [{"name": "resolver" + str(index) + ".example",
+                     "ipv4": ["8.8.8.8"],
+                     "transports": [{"protocol": "doh", "port": 443,
+                                     "path": "/dns-query", "method": "GET"}],
+                     "filtering": "unfiltered", "logging": "unknown",
+                     "provider": "Owner" + str(index), "source_id": "curlwiki",
+                     "lineage_group": "curlwiki"} for index in range(count)]
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            input_root = root / "input"
+            for relative in set(source_files.values()):
+                path = input_root / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"unused: _collect is patched\n")
+            baseline_path = root / "baseline.json"
+            baseline_two_path = root / "baseline-two.json"
+            original_collect = catalog._collect
+            try:
+                catalog._collect = lambda data, trusted_key=None: synthetic(
+                    candidate_count)
+
+                def build(baseline_file):
+                    return catalog.build_catalog(input_root, AS_OF,
+                                                 baseline_path=baseline_file)
+
+                # Baseline of 30 rows marked ineligible while every other fact equals
+                # what the feeds assemble: a matching rerun may re-admit them, and the
+                # zero eligible count keeps run one at the growth floor of five.
+                candidate_count = 30
+                rows, _ = catalog._assemble(synthetic(candidate_count),
+                                            {name: "e" * 64 for name in
+                                             ("dnscrypt", "curlwiki", "adguard",
+                                              "dnsprivacy")}, AS_OF)
+                for row in rows:
+                    row["eligibility"] = {"state": "ineligible",
+                                          "reason": "conflicting-facts"}
+                baseline_path.write_bytes(core.canonical_json(
+                    {"catalog_version": 1, "as_of": AS_OF, "profiles": rows}))
+
+                candidate_count = 36
+                first, receipt_one = build(baseline_path)
+                self.assertEqual(receipt_one["exclusions"], {"mass-change-held": 6})
+                self.assertEqual(receipt_one["eligible_count"], 30)
+                self.assertEqual(receipt_one["held_count"], 6)
+                held_one = {row["provider_id"] for row in first["profiles"]
+                            if row["eligibility"] == {"state": "held",
+                                                      "reason": "mass-change-held"}}
+                self.assertEqual(len(held_one), 6)
+                baseline_two_path.write_bytes(core.canonical_json(first))
+
+                first_bytes = core.canonical_json(first)
+                first_receipt_bytes = core.canonical_json(receipt_one)
+                second, receipt_two = build(baseline_two_path)
+                self.assertEqual(receipt_two["exclusions"], {"mass-change-held": 6})
+                target = {"state": "held", "reason": "mass-change-held"}
+                states_two = {row["provider_id"]: row["eligibility"]
+                              for row in second["profiles"]}
+                self.assertTrue(all(states_two[provider_id] == target
+                                    for provider_id in held_one))
+                self.assertEqual(receipt_two["held_count"], 6)
+                self.assertEqual(receipt_two, receipt_one)
+                self.assertEqual(core.canonical_json(second), first_bytes)
+                self.assertEqual(core.canonical_json(receipt_two), first_receipt_bytes)
+            finally:
+                catalog._collect = original_collect
