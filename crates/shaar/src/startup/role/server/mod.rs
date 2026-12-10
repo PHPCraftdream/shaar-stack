@@ -460,12 +460,8 @@ impl ServerRole {
             Some(handler) => dispatch::ServicePlan::of_handler(handler),
             None => dispatch::ServicePlan::of_target(self.config.target()),
         };
-        let dispatcher = dispatch::Dispatcher::new(
-            &self.identity,
-            &slots,
-            &self.allowlist,
-            plan,
-            budget);
+        let dispatcher =
+            dispatch::Dispatcher::new(&self.identity, &slots, &self.allowlist, plan, budget);
         let outcome = serve::drive_loop(parts, self.limits, &dispatcher, shutdown).await;
         let parts = match std::mem::replace(&mut self.phase, ServerPhase::Done(Ok(()))) {
             ServerPhase::Live(parts) => parts,

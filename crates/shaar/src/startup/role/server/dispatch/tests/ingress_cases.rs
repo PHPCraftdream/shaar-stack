@@ -71,7 +71,8 @@ async fn ingress_rejects_single_defects(shape: Shape) {
         &slots,
         &Allowlist::new(&[allowed_key]).expect("allowlist builds"),
         plan,
-        None);
+        None,
+    );
 
     let (peer, session) = dialed_shared(&mut foreign_local, &allowed_dialer, foreign_key).await;
     assert_eq!(session.peer_id(), allowed_key, "the peer is allowlisted");

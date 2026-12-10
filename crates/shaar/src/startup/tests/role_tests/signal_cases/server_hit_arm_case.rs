@@ -173,7 +173,8 @@ async fn the_hit_accept_arm_admits_serves_and_joins_a_delivered_hit_session() {
             &server_slots,
             &Allowlist::new(&[PeerKey::from_iroh(client_key)]).expect("fixture allowlist"),
             ServicePlan::of_handler(handler),
-            None);
+            None,
+        );
         let mut parts = ServerParts::new(
             SharedResources::detached_start_for_tests(),
             SharedResources::detached_for_tests(),

@@ -550,7 +550,8 @@ async fn direct(
         &slots,
         &allow_network,
         ServicePlan::of_facade(&service),
-        budget.clone());
+        budget.clone(),
+    );
     let activation = budget
         .as_ref()
         .map(ServerBudget::activate)

@@ -72,7 +72,8 @@ async fn handler_panic_case(mode: PanicMode) {
             &server_endpoint.admission_slots(),
             &Allowlist::new(&[client_key]).expect("allowlist builds"),
             ServicePlan::of_handler(handler),
-            None)
+            None,
+        )
     };
     let (stop_tx, stop_rx) = watch::channel(false);
     let mut serving = JoinSet::new();
