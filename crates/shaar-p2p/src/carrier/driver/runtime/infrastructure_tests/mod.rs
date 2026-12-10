@@ -230,11 +230,15 @@ async fn shutdown(mut source: Carrier, handle: &CarrierHandle) {
     })
     .await
     .unwrap();
-    let listening = (*handle.listening.borrow()).unwrap();
     source.run(async {}).await.unwrap();
     assert!(handle.links().borrow().is_empty());
-    let listener = tokio::net::TcpListener::bind(listening).await.unwrap();
-    drop(listener);
+    // This Carrier is closed: its handle no longer answers. Rebinding the released address would
+    // race with every other test of the process that takes an ephemeral port; the release of the
+    // socket itself is proven by the dedicated release tests.
+    assert_eq!(
+        handle.local_addr().await.unwrap_err().kind(),
+        std::io::ErrorKind::BrokenPipe
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
