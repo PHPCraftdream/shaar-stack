@@ -6,7 +6,7 @@ use super::super::fixtures::{
     ROLE_BUDGET, bootstrap_v4, echo_target, identity, probe_claim_free, role_logs,
     server_role_config_without_relay, start_listener, tuned_policy,
 };
-use super::hit_cases::{BUDGET, key, production_sink_while_running, server, socket};
+use super::hit_cases::{BUDGET, driven, key, production_sink_while_running, server, socket};
 use crate::identity::{Identity, PeerKey};
 use crate::native_discovery::runtime::owner::LoopbackPeer;
 use crate::network::{
@@ -79,9 +79,8 @@ async fn hit_session_is_admitted_while_ygg_handshake_parks_then_the_ygg_dial_ech
             server_config,
             server_identity,
             allowlist,
-            // One permit: the real Server role keeps its production limit of 1
-            // on the shared native/Ygg admission pool, so the hit session must
-            // release its slot before the parked Ygg handshake can be admitted.
+            // One permit: the production limit of 1 on the shared native/Ygg pool, so the hit
+            // session must release its slot before the parked Ygg handshake is admitted.
             Limits::new(1).expect("fixture limits"),
             tuned_policy(),
             server_log.clone(),
@@ -92,8 +91,8 @@ async fn hit_session_is_admitted_while_ygg_handshake_parks_then_the_ygg_dial_ech
             .expect("server startup deadline")
             .expect("the relay-less composition goes live");
 
-        // Finding 4: NO test receiver is installed — `run` keeps its production
-        // hit receiver; the test drives the captured PRODUCTION `HitSink`.
+        // No test receiver is installed: `run` keeps its production hit receiver and the test
+        // drives the captured PRODUCTION `HitSink`.
         let mut parked = role
             .ygg_parked_for_tests()
             .expect("the live role holds the Ygg payload pair");
@@ -142,8 +141,7 @@ async fn hit_session_is_admitted_while_ygg_handshake_parks_then_the_ygg_dial_ech
         // handshake reports, then the release gate keeps it gated through the
         // hit phase; the client answers nothing, so parked == 1 is pending.
         let mut connect = Box::pin(client.connect(server_transport_key));
-        // ONE pinned `run` future for the whole case (Finding 6): every phase selects
-        // the SAME future, so responders spawn once; it lives in a scoped block.
+        // ONE pinned `run` future for the whole case: every phase selects the SAME future.
         {
             let mut stop = std::pin::pin!(async move {
                 let _ = stop_rx.await;
@@ -198,10 +196,8 @@ async fn hit_session_is_admitted_while_ygg_handshake_parks_then_the_ygg_dial_ech
                                 .expect("the hit dial side opens")
                         }
                     );
-                    // The real hit dial Session stays alive until AFTER the hit is
-                    // admitted: dropping it earlier would send a QUIC close that
-                    // could tear down the server-side hit Session before the role
-                    // admits it (shared pool limit 1; released after admission).
+                    // The hit dial Session stays alive until AFTER the hit is admitted: an earlier
+                    // drop sends a QUIC close that could tear down the server-side Session first.
                     (accepted, dialed)
                 })
                 .await
@@ -283,6 +279,10 @@ async fn hit_session_is_admitted_while_ygg_handshake_parks_then_the_ygg_dial_ech
                 }
             };
             let connected = outcome.expect("the parked Ygg handshake completes on the same dial");
+            // The slot is held only once the Server's admission event is observed.
+            if !admitted_seen {
+                driven(&mut run, server_log.wait(&ygg_admitted)).await;
+            }
             assert_eq!(
                 connected.peer_id(),
                 PeerKey::from_iroh(server_transport_key),
