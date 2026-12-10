@@ -269,12 +269,12 @@ impl HitEndpoint {
         }
         // Test seam: pause here, authenticated and allowlisted, but holding no permit yet.
         #[cfg(test)]
-        if let Some(gate) = &self.gate {
-            if gate.armed.load(Ordering::Acquire) {
-                gate.arrived.notify_one();
-                while gate.armed.load(Ordering::Acquire) {
-                    gate.release.notified().await;
-                }
+        if let Some(gate) = &self.gate
+            && gate.armed.load(Ordering::Acquire)
+        {
+            gate.arrived.notify_one();
+            while gate.armed.load(Ordering::Acquire) {
+                gate.release.notified().await;
             }
         }
         let admission = match self.admit() {

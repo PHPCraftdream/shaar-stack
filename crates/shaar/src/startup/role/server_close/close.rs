@@ -305,6 +305,10 @@ pub(in crate::startup::role) async fn close_parts(
 /// `join_next` arm keeps the set within `limits.sessions`. A `gate` charges every admitted
 /// stream against the Server key's account of the program budget; the gate is kept across
 /// the resumed sessions of one hit.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the spawner carries the shared resume bookkeeping beside the session"
+)]
 pub(in crate::startup::role) fn spawn_session(
     sessions: &mut JoinSet<(PathKind, Result<ServeReport, ForwardError>)>,
     kind: PathKind,
@@ -324,6 +328,10 @@ pub(in crate::startup::role) fn spawn_session(
 
 /// [`spawn_session`] whose first serve ends as a lost path, so the real resume handshake runs.
 #[cfg(test)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the spawner carries the shared resume bookkeeping beside the session"
+)]
 pub(in crate::startup::role) fn spawn_session_forced_path_loss_for_tests(
     sessions: &mut JoinSet<(PathKind, Result<ServeReport, ForwardError>)>,
     kind: PathKind,

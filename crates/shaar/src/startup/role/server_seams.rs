@@ -197,33 +197,6 @@ impl ServerRole {
         }
     }
 
-    /// Test-only replacement of the hit-session receiver: installs a channel
-    /// whose sender the test holds, so a real hit `Session` built by the
-    /// `Handover` fixture pattern reaches the UNCHANGED accept loop. The
-    /// responder slot is pre-claimed with an already-finished task, so
-    /// [`ServerRole::run`] skips `spawn_responders` entirely: no production
-    /// responder runs (no duplicate hit sender, no punch task of its own),
-    /// and the pre-claimed handle is aborted AND joined by the production
-    /// close like any responder handle. The dropped production receiver has
-    /// no sender to fail. `Err(())` before the role is live.
-    #[cfg(test)]
-    pub(crate) fn install_test_hits_for_tests(
-        &mut self,
-    ) -> Result<tokio::sync::mpsc::Sender<Session>, ()> {
-        match &mut self.phase {
-            ServerPhase::Live(parts) => {
-                let (sender, receiver) = tokio::sync::mpsc::channel(4);
-                parts.hits = Some(receiver);
-                parts.hits_down = false;
-                if parts.punch_task.is_none() {
-                    parts.punch_task = Some(tokio::spawn(async {}));
-                }
-                Ok(sender)
-            }
-            _ => Err(()),
-        }
-    }
-
     /// Test-only clone of THIS role's native Endpoint admission semaphore —
     /// the pool the hit handover shares since B1 — for fixtures and oracles.
     /// `Err(())` outside Live or without the owned endpoint.

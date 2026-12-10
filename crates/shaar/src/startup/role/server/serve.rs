@@ -228,11 +228,9 @@ pub(super) async fn drive_loop(
             // A session task parked or released a resume: the parked count
             // changed, so recompute the guards. The arm stays unconditional;
             // the loop's top re-snapshot is the single source of truth.
-            woken = async {
+            _ = async {
                 let _ = parked_wake.changed().await;
-            } => {
-                let _ = woken;
-            },
+            } => {},
             driven = async {
                 pump.as_mut()
                     .expect("pump arm is guarded")

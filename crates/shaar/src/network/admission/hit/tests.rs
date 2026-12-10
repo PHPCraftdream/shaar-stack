@@ -645,7 +645,7 @@ async fn late_saturation_after_authentication_closes_with_the_closed_code() {
         let dialing = tokio::spawn(async move {
             let dialed = client.connect(key(0xC2)).await;
             ready_tx
-                .send(matches!(&dialed, Ok(_)))
+                .send(dialed.is_ok())
                 .expect("the readiness signal is awaited");
             (dialed, client)
         });
