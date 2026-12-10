@@ -171,6 +171,8 @@ PROOFS = (
     (".github/probes/iroh-paths/ci/protocol_close.sh", "ci_policy"),
     (".github/probes/iroh-paths/ci/windows_native_lifecycle.sh", "ci_policy"),
     (".github/scripts/backend/", "backend"),
+    # The backend source preparation reads this lock (`prepare.py --lock`).
+    (".github/probes/iroh-paths/Cargo.lock", "backend"),
     (".github/scripts/tests/noq_driver/", "backend"),
     (".github/actions/dependency-license/", "license"),
     (".github/scripts/dependency_licenses.py", "license"),
