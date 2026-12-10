@@ -573,18 +573,20 @@ async fn the_catcher_probes_until_it_catches_a_sweep_datagram_and_then_sends_c()
     let (length, catcher_at) = phone.recv_from(&mut buffer).await.expect("the first probe");
     assert_eq!(parse(&buffer[..length]), Some((b'A', 1)));
     // The sweep hits the port the catcher's NAT uses: it arrives from the listener's endpoint.
-    phone
+    let sent = phone
         .send_to(&datagram(b'S', catcher_at.port()), catcher_at)
         .await
         .expect("a sweep datagram");
 
-    let mut labels = Vec::new();
-    let end = Instant::now() + Duration::from_millis(1100);
+    // Failure-only diagnostics: arrival time of every probe and the sweep's send result.
+    let (mut labels, mut trace) = (Vec::new(), Vec::new());
+    let (begun, end) = (Instant::now(), Instant::now() + Duration::from_millis(1100));
     while let Ok(Ok((length, from))) =
         tokio::time::timeout_at(end, phone.recv_from(&mut buffer)).await
     {
         assert_eq!(from, catcher_at, "every probe leaves the same socket");
         labels.push(parse(&buffer[..length]).expect("a probe"));
+        trace.push((begun.elapsed().as_millis(), labels[labels.len() - 1]));
     }
     catcher.await.expect("joined").expect("caught");
 
@@ -592,9 +594,12 @@ async fn the_catcher_probes_until_it_catches_a_sweep_datagram_and_then_sends_c()
     let expected: Vec<(u8, u16)> = (1..=u16::try_from(labels.len()).expect("few probes"))
         .map(|seq| (b'C', seq))
         .collect();
-    assert_eq!(labels, expected, "after the catch only C probes follow");
     let mut all = Vec::new();
     drain(&mut lines, &mut all);
+    assert_eq!(
+        labels, expected,
+        "after the catch only C probes follow: sweep sent {sent} bytes, arrivals {trace:?}, {all:?}"
+    );
     assert_eq!(all.len(), 2, "{all:?}");
     assert!(all[0].starts_with("nat-filter catch caught "), "{all:?}");
     assert_eq!(
