@@ -141,28 +141,42 @@ def _markdown_tables(text):
 NEGATIONS = (r"no[- ]filtering|without[- ]filtering|unfiltered\b|non-?filtering|"
              r"no intentional filtering|no[- ]filters?\b|no ad[- ]blocking|"
              r"does(?: not|n't) (?:block|filter|rewrite)")
-# Narrow caveats declare nothing on their own.
-NARROW = (r"does(?: not|n't) (?:block|filter)[^.\n]{0,60}adult|"
+# Narrow caveats declare nothing on their own; the filler stops at clause breaks so a
+# caveat never swallows a later clause such as "; blocks adult content".
+NARROW = (r"does(?: not|n't) (?:block|filter)"
+          r"(?:(?!\b(?:but|however)\b)[^.\n;:!?]){0,60}adult|"
           r"without adult[- ]content filtering")
-# Filtering/blocking/redirecting/rewriting terms recognized as positive declarations.
-POSITIVE_TERMS = (r"\b(?:blocks?|blocked|blocking|blockers?|filtering|filtered|filter|"
-                  r"redirects?|redirected|redirecting|rewrites?|rewriting|rewritten)\b")
-POSITIVE_FILTERING = POSITIVE_TERMS + "|ad-?blocking|adblock|noads|no-ads"
+# One shared term list drives positive detection and coordinated negation alike, so
+# every term either check can see the other check can negate. Longer terms are ordered
+# before their prefixes.
+POSITIVE_TERM_LIST = ("filter", "filtering", "filtered", "block", "blocking",
+                      "blocks", "adblock", "adblocking", "ad-blocking",
+                      "blocker", "redirect", "redirecting", "rewrite",
+                      "rewriting", "censor", "censorship", "malware",
+                      "tracker", "tracking protection")
+POSITIVE_TERMS = r"\b(?:" + "|".join(re.escape(term) for term in
+                                     sorted(POSITIVE_TERM_LIST, key=len,
+                                            reverse=True)) + r")\b"
+# Declarations outside the shared list that still count as positive.
+POSITIVE_FILTERING = POSITIVE_TERMS + "|noads|no-ads"
 # A negation cue: these words put every coordinated positive term that follows under
 # negation.
 NEGATION_CUE = (r"(?:does(?: not|n't)|\b(?:no|not|without|never)\b|non-|"
                 r"free of)")
 # Filler between a cue (or a coordination separator) and a positive term. It stops at
-# clause breaks — period, semicolon, newline (a new sentence) — and at "but"/"however".
-NEGATED_FILLER = r"(?:(?!\b(?:but|however)\b)[^.\n;,])*?"
+# clause breaks — period, semicolon, colon, exclamation or question mark, newline (a
+# new sentence) — and at "but"/"however".
+NEGATED_FILLER = r"(?:(?!\b(?:but|however)\b)[^.\n;,:!?])*?"
 # Coordinated terms are separated by comma, or, and, or nor.
 COORD_SEPARATOR = r"(?:\s*,\s*|\s+(?:or|and|nor)\s+)"
 # One negated span: a cue, the first coordinated positive term, then any number of
 # further comma/or/and/nor-coordinated positive terms, none of them crossing a clause
 # break. Every matched span is removed from the positive check, while a positive term
 # after a clause break (for example "but blocks malware") stays visible.
-NEGATED_SPAN = (NEGATION_CUE + NEGATED_FILLER + POSITIVE_TERMS +
-                "(?:" + COORD_SEPARATOR + NEGATED_FILLER + POSITIVE_TERMS + ")*")
+# A coordinated item may itself be a run of terms ("malware blocking").
+TERM_RUN = POSITIVE_TERMS + r"(?:\s+" + POSITIVE_TERMS + ")*"
+NEGATED_SPAN = (NEGATION_CUE + NEGATED_FILLER + TERM_RUN +
+                "(?:" + COORD_SEPARATOR + NEGATED_FILLER + TERM_RUN + ")*")
 
 
 def _section_filtering(text):

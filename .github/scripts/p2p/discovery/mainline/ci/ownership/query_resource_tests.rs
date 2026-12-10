@@ -236,11 +236,7 @@ async fn owned_get_deadline_stops_next_round_before_emitting_request() {
         .expect("register expired deadline");
     let destination = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9);
     query.add_candidate(Node::new(Id::from([9_u8; 20]), destination));
-    let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
-    tracing::subscriber::with_default(EventCapture(Arc::clone(&lines)), || {
-        query.visit_closest_at(&mut socket, deadline);
-    });
-    let lines = lines.lock().unwrap();
+    let lines = capture_events(|| query.visit_closest_at(&mut socket, deadline));
     assert!(lines.iter().any(|line| line.starts_with("Owned GET deadline")
         && line.contains(" round=0") && line.contains(" candidates=1")
         && line.contains(" inflight=0")), "{lines:?}");
@@ -257,11 +253,7 @@ async fn an_admitted_owned_round_is_traced_with_its_candidates_and_room() {
     let mut query = query(&mut socket, &budget);
     let destination = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9);
     query.add_candidate(Node::new(Id::from([2_u8; 20]), destination));
-    let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
-    tracing::subscriber::with_default(EventCapture(Arc::clone(&lines)), || {
-        query.visit_closest_at(&mut socket, tokio::time::Instant::now());
-    });
-    let lines = lines.lock().unwrap();
+    let lines = capture_events(|| query.visit_closest_at(&mut socket, tokio::time::Instant::now()));
     assert!(lines.iter().any(|line| line.starts_with("Owned GET round")
         && line.contains(" round=1") && line.contains(" candidates=1")
         && line.contains(" room=") && line.contains(" timeout_ms=500")), "{lines:?}");
@@ -639,15 +631,27 @@ impl tracing::Subscriber for EventCapture {
     fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
     fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
     fn event(&self, event: &tracing::Event<'_>) {
-        let mut line = EventLine::default();
-        event.record(&mut line);
-        self.0
-            .lock()
-            .unwrap()
-            .push(format!("{}{}", line.message, line.fields));
+        if Arc::strong_count(&self.0) > 1 {
+            let mut line = EventLine::default();
+            event.record(&mut line);
+            self.0.lock().unwrap().push(format!("{}{}", line.message, line.fields));
+        }
     }
     fn enter(&self, _: &tracing::span::Id) {}
     fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// Runs `run` under an `EventCapture`. The process-wide default (a capture nobody else owns,
+/// so it records nothing) keeps a callsite first hit by a subscriber-less thread from
+/// caching `never`, which would hide the event from this capture.
+fn capture_events<R>(run: impl FnOnce() -> R) -> Vec<String> {
+    static SINK: std::sync::Once = std::sync::Once::new();
+    SINK.call_once(|| {
+        let _ = tracing::subscriber::set_global_default(EventCapture(Arc::default()));
+    });
+    let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+    tracing::subscriber::with_default(EventCapture(Arc::clone(&lines)), run);
+    std::mem::take(&mut *lines.lock().unwrap())
 }
 
 /// Regression (live attempts 9 and 10): the `Done query` event printed `visited=0` for every
@@ -680,11 +684,7 @@ async fn the_done_query_event_counts_owned_visited_nodes_and_the_address_votes()
     query.add_address_vote(seen);
     query.add_address_vote(other_port);
 
-    let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
-    tracing::subscriber::with_default(EventCapture(Arc::clone(&lines)), || {
-        assert!(query.is_done(&socket));
-    });
-    let lines = lines.lock().unwrap();
+    let lines = capture_events(|| assert!(query.is_done(&socket)));
     let done = lines
         .iter()
         .find(|line| line.starts_with("Done query"))

@@ -13,8 +13,7 @@ use tokio::task::JoinHandle;
 use crate::config::PublishAddress;
 use crate::native_discovery::compose_published;
 use crate::native_discovery::runtime::owner::{
-    LOOKUP_BOUND, PublicationHandle, ResolvedAddresses, RuntimeError, RuntimeOwner, current_vote,
-    vote_changed,
+    PublicationHandle, ResolvedAddresses, RuntimeError, RuntimeOwner, current_vote, vote_changed,
 };
 use crate::native_discovery::runtime::publisher::PublicationStatus;
 use crate::network::observe::{emit, server_publication, server_publication_queued};
@@ -52,7 +51,9 @@ pub(crate) enum MaintenanceCommand {
         expect(dead_code, reason = "Retained readiness query contract")
     )]
     Status(oneshot::Sender<Option<PublicationStatus>>),
-    Resolve(EndpointId, bool, ResolveReply),
+    /// The deadline is the absolute cutoff the caller chose; the owner caps it by its own
+    /// lookup bound.
+    Resolve(EndpointId, bool, tokio::time::Instant, ResolveReply),
     #[cfg(test)]
     Submit(EndpointAddr, oneshot::Sender<Result<(), RuntimeError>>),
     #[cfg(test)]
@@ -163,15 +164,17 @@ impl Maintenance {
         response.await.ok().flatten()
     }
 
-    /// Resolves through the real Mainline owner; delivery retains query charges.
-    pub(crate) async fn resolve(
+    /// Resolves with an explicit absolute deadline (leaf LOOKUP-RETRY-1): the walk stops at
+    /// the caller's cutoff, capped by the owner's own per-walk lookup bound.
+    pub(crate) async fn resolve_until(
         commands: &mpsc::Sender<MaintenanceCommand>,
         key: EndpointId,
         fresh: bool,
+        deadline: tokio::time::Instant,
     ) -> Result<ResolvedAddresses, RuntimeError> {
         let (reply, response) = oneshot::channel();
         commands
-            .send(MaintenanceCommand::Resolve(key, fresh, reply))
+            .send(MaintenanceCommand::Resolve(key, fresh, deadline, reply))
             .await
             .map_err(|_| RuntimeError::Closed)?;
         response.await.map_err(|_| RuntimeError::Closed)?
@@ -375,14 +378,16 @@ async fn maintain(
                     status_query = status_future(publisher.clone(), None);
                 }
             }
-            Event::Command(Some(MaintenanceCommand::Resolve(key, fresh, reply))) => {
+            Event::Command(Some(MaintenanceCommand::Resolve(key, fresh, deadline, reply))) => {
                 // The lease move is the only way to obtain the exclusive
                 // reference: while a resolver future is active the slot is
                 // empty, so a concurrent resolve answers ResolveBusy.
                 if resolve.is_some() || owner_lease.is_none() {
                     let _ = reply.send(Err(RuntimeError::ResolveBusy));
                 } else {
-                    let deadline = tokio::time::Instant::now() + LOOKUP_BOUND;
+                    // The caller's cutoff (already capped by the owner below), so a walk
+                    // started near the caller's deadline stops at that deadline, not at a
+                    // fresh per-walk one.
                     let (cancel, canceled) = oneshot::channel();
                     let leased = owner_lease
                         .take()
@@ -664,5 +669,9 @@ fn snapshot(address: EndpointAddr) -> Vec<TransportAddr> {
     candidates
 }
 
+#[cfg(test)]
+mod held_lookup_retry_deadline_tests;
+#[cfg(test)]
+mod held_lookup_retry_tests;
 #[cfg(test)]
 mod tests;

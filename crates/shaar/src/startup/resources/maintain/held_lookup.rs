@@ -3,11 +3,21 @@
 //! The lookup task owns its own report. When the dial's budget ends before the answer arrives,
 //! the dial only marks the held lookup late and keeps it; the very task that runs the lookup
 //! emits the one existing-format line as soon as it finishes — even without another dial — and
-//! hands the answer over for the next dial to reuse (no second walk, no second line). The
-//! lateness and the single-report verdict are decided under one lock, so exactly one side
-//! reports, and the elapsed time is measured from the original lookup start. Aborting the held
-//! lookup aborts that same task, so an aborted lookup emits nothing and no logger survives it.
+//! hands the answer over for the next dial to reuse (no second line). The lateness and the
+//! single-report verdict are decided under one lock, so exactly one side reports, and the
+//! elapsed time is measured from the original lookup start. Aborting the held lookup aborts
+//! that same task, so an aborted lookup emits nothing and no logger survives it.
+//!
+//! A production lookup (`start`) re-walks only after an exact typed cache miss: at most three
+//! further walks, one per five-second pause, never past sixty seconds from the first walk.
+//! Every completed walk emits its own line, a pending interim miss is retracted before the
+//! next walk or finalized on the deadline, and the last walk's terminal answer is what a
+//! later dial collects. The generic `spawn` seam keeps its one-shot, no-retry semantics; the
+//! retry task itself lives in the child module `retry` (`held_lookup_retry.rs`), extracted
+//! only to keep this file within its line bound.
 
+/// The one-shot `spawn` seam (test-only) is the sole remaining `Future` user in this file.
+#[cfg(test)]
 use std::future::Future;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -21,6 +31,19 @@ use crate::native_discovery::runtime::owner::{ResolvedAddresses, RuntimeError};
 use crate::network::observe::{client_lookup, duration_ms, emit};
 use crate::startup::resources::{MAX_SNAPSHOT_ADDRESSES, SharedResources};
 
+#[path = "held_lookup_retry.rs"]
+mod retry;
+
+/// A typed cache miss may still resolve once the late publication lands, so a held lookup may
+/// start at most this many further walks after the first one.
+const CACHE_MISS_RETRIES: usize = 3;
+/// Between cache-miss walks the lookup pauses, so a late publication can land without a
+/// continuous request storm.
+const CACHE_MISS_RETRY_PAUSE: Duration = Duration::from_secs(5);
+/// No retry may start and no walk may continue past this age of the lookup, so one missing
+/// record cannot walk forever.
+const CACHE_MISS_DEADLINE: Duration = Duration::from_secs(60);
+
 /// The answer of one finished lookup: how long it took (from the original start) and what it
 /// found.
 pub(crate) type LookupAnswer<T> = (Duration, Result<T, RuntimeError>);
@@ -28,7 +51,8 @@ pub(crate) type LookupAnswer<T> = (Duration, Result<T, RuntimeError>);
 /// Renders a finished lookup into the line's outcome token and record count.
 pub(crate) type Describe<T> = fn(&Result<T, RuntimeError>) -> (String, usize);
 
-/// What the lookup task does after it holds its answer.
+/// What the lookup task does after it holds its answer (one-shot `spawn`, test-only).
+#[cfg(test)]
 enum Verdict {
     /// Someone else already reported the line.
     Done,
@@ -46,6 +70,9 @@ struct HeldState<T> {
     late: bool,
     /// The one line has been emitted, by whichever side got there first.
     reported: bool,
+    /// The stored answer's line was already emitted by an interim late report, so a later
+    /// collector must take it silently (no duplicate line).
+    line_done: bool,
 }
 
 /// The state and its change signal, shared by the dial and the lookup task.
@@ -56,6 +83,13 @@ struct Shared<T> {
     /// Test-only per-instance line sink, so parallel cases never share lines.
     #[cfg(test)]
     lines: Mutex<Vec<String>>,
+    /// Test-only signal that a line was emitted, so a case can synchronize on the report.
+    #[cfg(test)]
+    line_signal: tokio::sync::Notify,
+    /// Test-only signal that a completed walk's answer was stored uncollected, so a case can
+    /// synchronize on the store without taking the answer.
+    #[cfg(test)]
+    stored_signal: tokio::sync::Notify,
 }
 
 /// One lookup at a time, on an abortable task of its own. An attempt that gives up waiting
@@ -79,6 +113,34 @@ fn held<T>(shared: &Shared<T>) -> MutexGuard<'_, HeldState<T>> {
     shared.state.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Marks the current wait abandoned (not collected) and the lookup late: its own task reports
+/// the line when it finishes, and a pending miss is retried after the pause instead of
+/// parking until the deadline.
+fn mark_abandoned<T>(shared: &Shared<T>) {
+    let mut state = held(shared);
+    state.late = true;
+    state.version += 1;
+    let version = state.version;
+    drop(state);
+    let _ = shared.changed.send(version);
+}
+
+/// Drop guard of one `wait`: a `wait` future cancelled before a result or its normal timeout
+/// is treated as not collected, so a cancelled dial cannot park a miss until the deadline.
+/// Normal completion disarms it, so the mark happens exactly once.
+struct WaitGuard<T> {
+    shared: std::sync::Arc<Shared<T>>,
+    armed: bool,
+}
+
+impl<T> Drop for WaitGuard<T> {
+    fn drop(&mut self) {
+        if self.armed {
+            mark_abandoned(&self.shared);
+        }
+    }
+}
+
 /// Emits the one existing-format lookup line. In test builds the line is also kept in the
 /// lookup's own sink, so the regression cases assert the actual line-producing path instead
 /// of a fake of it.
@@ -92,6 +154,8 @@ fn report_line<T>(shared: &Shared<T>, outcome: &str, record: usize, late: bool, 
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .push(line.clone());
+    #[cfg(test)]
+    shared.line_signal.notify_one();
     emit(line);
 }
 
@@ -122,24 +186,28 @@ fn render_resolved(answer: &Result<ResolvedAddresses, RuntimeError>) -> (String,
 }
 
 impl HeldLookup<ResolvedAddresses> {
-    /// Starts the dialer's real Mainline resolve — cached, or fresh after a loss.
+    /// Starts the dialer's real Mainline resolve — cached, or fresh after a loss — with the
+    /// bounded cache-miss retry of this leaf; the miss re-walks stay inside the constants
+    /// above and stop on any other outcome, a found record, the deadline or a close.
     pub(crate) fn start(resources: SharedResources, key: EndpointId, fresh: bool) -> Self {
-        Self::spawn(
-            async move {
-                if fresh {
-                    resources.resolve_fresh(key).await
-                } else {
-                    resources.resolve(key).await
-                }
+        let status = resources.status_receiver();
+        Self::spawn_retrying(
+            // Each walk gets its own deadline: the caller's remaining budget capped by the
+            // maintenance lookup bound, so the backend walk itself stops at the cutoff.
+            move |walk_deadline| {
+                let resources = resources.clone();
+                async move { resources.resolve_until(key, fresh, walk_deadline).await }
             },
             render_resolved,
+            status,
         )
     }
 }
 
 impl<T: Send + 'static> HeldLookup<T> {
     /// The seam: the work future is injected, so the regression cases drive a lookup to its
-    /// answer by handshake instead of a sleep.
+    /// answer by handshake instead of a sleep. One-shot, no retry; test-only.
+    #[cfg(test)]
     pub(crate) fn spawn(
         work: impl Future<Output = Result<T, RuntimeError>> + Send + 'static,
         describe: Describe<T>,
@@ -151,11 +219,16 @@ impl<T: Send + 'static> HeldLookup<T> {
                 version: 0,
                 late: false,
                 reported: false,
+                line_done: false,
             }),
             changed,
             describe,
             #[cfg(test)]
             lines: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            line_signal: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            stored_signal: tokio::sync::Notify::new(),
         });
         let state = std::sync::Arc::clone(&shared);
         let task = tokio::spawn(async move {
@@ -166,10 +239,10 @@ impl<T: Send + 'static> HeldLookup<T> {
             let took = begun.elapsed();
             let (outcome, record) = (state.describe)(&answer);
             {
-                let mut held = held(&state);
-                held.answer = Some((took, answer));
-                held.version += 1;
-                let _ = state.changed.send(held.version);
+                let mut state_guard = held(&state);
+                state_guard.answer = Some((took, answer));
+                state_guard.version += 1;
+                let _ = state.changed.send(state_guard.version);
             }
             // Exactly one report, decided under one lock: this task owns it only when the
             // dial has stopped waiting and no side has claimed the line yet. No await
@@ -177,11 +250,11 @@ impl<T: Send + 'static> HeldLookup<T> {
             loop {
                 // The guard lives only inside this block, so none is held across the await.
                 let verdict = {
-                    let mut held = held(&state);
-                    if held.reported {
+                    let mut state_guard = held(&state);
+                    if state_guard.reported {
                         Verdict::Done
-                    } else if held.late {
-                        held.reported = true;
+                    } else if state_guard.late {
+                        state_guard.reported = true;
                         Verdict::Report
                     } else {
                         Verdict::Wait
@@ -209,28 +282,67 @@ impl<T: Send + 'static> HeldLookup<T> {
     /// marked late — its own task reports the one line when it finishes. An answer that no side
     /// has reported yet is reported here with the shared lateness (a dial that never gave up
     /// waiting reports `late=no`); an answer the task already reported late is collected
-    /// silently for reuse.
-    /// cancel-safe: yes — a dropped wait leaves the lookup, its answer and the single report
-    /// intact, and the next call re-checks the shared state first.
+    /// silently for reuse. A `wait` whose future is dropped before a result or its normal
+    /// timeout is treated as not collected: the drop guard marks the lookup abandoned (late)
+    /// atomically, so a pending miss is still retried after the pause instead of parking.
+    /// cancel-safe: a dropped wait leaves the lookup's answer and single report intact, and
+    /// the next call re-checks the shared state first.
     pub(crate) async fn wait(&mut self, until: Instant) -> Option<LookupAnswer<T>> {
         let mut seen = self.shared.changed.subscribe();
+        let mut guard = WaitGuard {
+            shared: std::sync::Arc::clone(&self.shared),
+            armed: true,
+        };
         loop {
             // A stored answer is collected first, even when the budget is already spent, as a
             // finished lookup always was; only then does an expired budget mark the lookup
-            // late. No lock is held across the await below.
-            if let Some(answer) = self.take_answer() {
-                return answer;
-            }
-            if self.task.as_ref().is_none_or(JoinHandle::is_finished) {
-                self.task = None;
-                return None;
+            // late. The answer and the finished flag are read under one lock, so a task that
+            // commits its answer and exits can never be reported as empty after the fact.
+            if let Some(step) = self.collect_step() {
+                guard.armed = false;
+                return step;
             }
             if Instant::now() >= until {
+                guard.armed = false;
                 self.mark_late();
                 return None;
             }
             let _ = timeout_at(until, seen.changed()).await;
         }
+    }
+
+    /// One atomic wait step under the `HeldState` lock: takes a stored answer (reporting the
+    /// one line if neither side has) and, in the same critical section, checks whether the
+    /// task already finished. Returns `Some(Some(answer))` on collection, `Some(None)` when
+    /// the task ended without an answer, `None` to keep waiting. The answer and the finished
+    /// flag are decided in one synchronous critical section, so a task that commits its
+    /// answer and exits can never be reported as empty after the fact, and a collected
+    /// answer is never reported twice. The guard is dropped before any side effect runs.
+    fn collect_step(&mut self) -> Option<Option<LookupAnswer<T>>> {
+        let mut state_guard = held(&self.shared);
+        let answer = state_guard.answer.take();
+        let finished = self.task.as_ref().is_none_or(JoinHandle::is_finished);
+        if let Some((took, result)) = answer {
+            let fresh = !state_guard.reported && !state_guard.line_done;
+            let late = state_guard.late;
+            state_guard.reported = true;
+            state_guard.version += 1;
+            let version = state_guard.version;
+            drop(state_guard);
+            // Wake the task so it exits without a second report.
+            let _ = self.shared.changed.send(version);
+            if fresh {
+                let (outcome, record) = (self.shared.describe)(&result);
+                report_line(&self.shared, &outcome, record, late, took);
+            }
+            return Some(Some((took, result)));
+        }
+        if finished {
+            drop(state_guard);
+            self.task = None;
+            return Some(None);
+        }
+        None
     }
 
     /// Whether the lookup ended without an answer to collect (its task is gone), so the holder
@@ -239,34 +351,18 @@ impl<T: Send + 'static> HeldLookup<T> {
         self.task.is_none()
     }
 
-    /// Takes the stored answer if one arrived, reporting the one line if neither side has.
-    /// `None` — outer — keeps waiting.
-    fn take_answer(&mut self) -> Option<Option<LookupAnswer<T>>> {
-        let mut held = held(&self.shared);
-        let answer = held.answer.take()?;
-        let fresh = !held.reported;
-        let late = held.late;
-        held.reported = true;
-        held.version += 1;
-        let version = held.version;
-        drop(held);
-        // Wake the task so it exits without a second report.
-        let _ = self.shared.changed.send(version);
-        if fresh {
-            let (outcome, record) = (self.shared.describe)(&answer.1);
-            report_line(&self.shared, &outcome, record, late, answer.0);
-        }
-        Some(Some(answer))
+    /// Marks the held lookup late and its current wait abandoned (not collected): its own
+    /// task reports the line when it finishes.
+    fn mark_late(&mut self) {
+        mark_abandoned(&self.shared);
     }
 
-    /// Marks the held lookup late: its own task reports the line when it finishes.
-    fn mark_late(&mut self) {
-        let mut held = held(&self.shared);
-        held.late = true;
-        held.version += 1;
-        let version = held.version;
-        drop(held);
-        let _ = self.shared.changed.send(version);
+    /// Test-only: performs the same `mark_late` a timed-out dial does, without a collection,
+    /// so a case can reach the state of a dial that stops waiting while a completed miss
+    /// still sits uncollected (`wait` itself would collect a pending miss first).
+    #[cfg(test)]
+    pub(crate) fn mark_late_for_tests(&mut self) {
+        self.mark_late();
     }
 
     /// Aborts the held lookup task and joins it: nothing is reported and no logger task
@@ -287,6 +383,20 @@ impl<T: Send + 'static> HeldLookup<T> {
     #[cfg(test)]
     pub(crate) fn has_task(&self) -> bool {
         self.task.is_some()
+    }
+
+    /// Whether the lookup task has emitted its first line, so a case can abort only after
+    /// the report it asserts on is out.
+    #[cfg(test)]
+    pub(crate) async fn first_line(&self) {
+        self.shared.line_signal.notified().await;
+    }
+
+    /// Whether a completed walk's answer has been stored for the dial while still uncollected,
+    /// so a case can synchronize on the store without collecting the answer.
+    #[cfg(test)]
+    pub(crate) async fn first_stored_answer(&self) {
+        self.shared.stored_signal.notified().await;
     }
 
     /// Drains this lookup's own test line sink, so parallel cases never share lines.
