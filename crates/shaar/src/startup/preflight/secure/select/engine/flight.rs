@@ -572,8 +572,7 @@ impl Wake for FlightWake {
     }
 }
 
-/// Deterministic unit tests for the publication-time stale cutoff in
-/// [`Flight::gate`]: a controllable fake clock drives the age computation.
+/// Unit tests for the publication-time stale cutoff in [`Flight::gate`] with a fake clock.
 #[cfg(test)]
 mod stale_gate_tests {
     use std::net::Ipv4Addr;
@@ -584,7 +583,7 @@ mod stale_gate_tests {
     use super::super::Health;
     use super::*;
 
-    /// A test clock whose `now_ms` the test sets directly; `gate` never sleeps.
+    /// A clock whose `now_ms` the test sets; `gate` never sleeps.
     struct GateClock {
         now_ms: AtomicU64,
     }
@@ -602,9 +601,8 @@ mod stale_gate_tests {
         }
     }
 
-    /// A flight of `syncwake.test` whose gate clock reads `now_ms`, plus a
-    /// shared state whose cache holds that name's entry (address accepted at
-    /// `agreed_at_ms` with a 60-second DNS TTL).
+    /// A `syncwake.test` flight whose gate clock reads `now_ms`, plus a shared state whose cache
+    /// holds that name's entry (accepted at `agreed_at_ms`, 60-second DNS TTL).
     fn gated(
         now_ms: u64,
         address: Ipv4Addr,
