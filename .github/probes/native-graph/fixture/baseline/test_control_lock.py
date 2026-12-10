@@ -254,8 +254,7 @@ def _u1_units():
     curve["dependencies"] = [_dep(name, _form(name, version))
                              for name, version in _U1_NEW_CURVE_CHILDREN]
     candidate.extend((snow, aes, curve))
-    # cpubits 0.1.1 is the one exact added U1 record whose lock dependencies
-    # entry is None: its candidate unit must carry no dependency targets.
+    # cpubits 0.1.1 has no lock dependencies: its unit carries no dependency targets.
     candidate.append(owned("cpubits", "0.1.1", candidate_feats))
     return control, candidate
 
@@ -317,7 +316,8 @@ class U1TransitionTests(unittest.TestCase):
                     y.bind_u1(parsed, unitsets)
 
     def test_accepted_transition_returns_inputs_with_it_undone(self):
-        parsed, unitsets = self.run_u1()
+        windows = _form("windows-sys", "0.52.0")  # first compiled by the Windows graph
+        parsed, unitsets = self.run_u1(mutate_units=lambda units: units.append(windows))
         undone_parsed, undone_units = y.bind_u1(parsed, unitsets)
         features = {k: v for k, v in undone_parsed["candidate"][4].items()
                     if k[:2] not in y.CLOSURE}
@@ -328,12 +328,10 @@ class U1TransitionTests(unittest.TestCase):
     def test_closure_identities_exist_only_in_the_candidate(self):
         """The control predates the closure: one in the control or a partial one is rejected."""
         key = next(k for k in _closure_feats() if k[0] == "crypto_box")
-        cases = {
-            "closure-in-control": (lambda parsed: parsed["approved_route"][4].__setitem__(key, ()),
-                                   "yggdrasil closure already present in the control"),
-            "closure-incomplete": (lambda parsed: parsed["candidate"][4].pop(key),
-                                   "yggdrasil closure identities differ from the declaration"),
-        }
+        cases = {"in-control": (lambda parsed: parsed["approved_route"][4].__setitem__(key, ()),
+                                "yggdrasil closure already present in the control"),
+                 "incomplete": (lambda parsed: parsed["candidate"][4].pop(key),
+                                "yggdrasil closure identities differ from the declaration")}
         for label, (mutate, message) in cases.items():
             with self.subTest(case=label):
                 parsed, unitsets = self.run_u1(mutate=mutate)

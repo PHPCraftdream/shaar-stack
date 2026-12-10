@@ -13,7 +13,7 @@ from precise.u1_edges import (U1_ADDED_KEYS, U1_NOISE_EDGE_NEW, U1_NOISE_EDGE_OL
                               _u1_specs)
 from precise.updates import (U1_ADDED_PACKAGES, U1_EDGE_CHECKSUMS, U1_FEATURE_ADDS,
                              U1_FEATURE_DROPS, U1_REMOVED_PACKAGES, U1_REPLACEMENT_FEATURES,
-                             U1_UNIT_DROPS, U1_UNIT_EDGE_DROPS)
+                             U1_UNIT_ADDS, U1_UNIT_DROPS, U1_UNIT_EDGE_DROPS)
 
 _REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 # Edge-removal tolerances of the approved multibase transition. The Yggdrasil
@@ -544,7 +544,7 @@ def undo_u1(parsed, unitsets):
     features = {key: cf[key] if key in cf and key[:2] in _U1_TABLE_IDENTS else feats
                 for key, feats in xf.items() if key[:2] not in U1_ADDED_KEYS}
     features.update({key: feats for key, feats in cf.items() if key[:2] in U1_REMOVED_KEYS})
-    touched = U1_ADDED_KEYS | U1_REMOVED_KEYS | U1_UNIT_DROPS | _U1_TABLE_IDENTS
+    touched = U1_ADDED_KEYS | U1_REMOVED_KEYS | U1_UNIT_DROPS | U1_UNIT_ADDS | _U1_TABLE_IDENTS
     kept = [unit for unit in _u1_retarget(cf, xf, unitsets["candidate"])
             if tuple(unit["package"][:2]) not in touched]
     kept += [unit for unit in unitsets["approved_route"] if tuple(unit["package"][:2]) in touched]
@@ -632,7 +632,7 @@ def check_units(control, candidate, u1=False):
             ident = tuple(unit["package"][:2])
             if not (ident in NEW_UNIT_PACKAGES or ident in SDK_FIRST_UNITS
                     or ident + (unit.get("context"),) in NEW_SHARED_UNITS
-                    or (u1 and ident in U1_ADDED_KEYS)):
+                    or (u1 and ident in U1_ADDED_KEYS | U1_UNIT_ADDS)):
                 problems.append("unapproved candidate unit: " + _label(unit))
             elif u1 and ident in U1_ADDED_KEYS:
                 _u1_added_unit_edges(unit, problems)

@@ -326,7 +326,8 @@ U1_FEATURE_DROPS = {
     ("getrandom", "0.3.4"): frozenset({"std"}),
     ("ring", "0.17.14"): frozenset({"std"}),
     ("subtle", "2.6.1"): frozenset({"std"}),
-    ("windows-sys", "0.61.2"): frozenset({"Win32_System_Diagnostics",
+    ("windows-sys", "0.61.2"): frozenset({"Win32_Security_Cryptography",
+                                          "Win32_System_Diagnostics",
                                           "Win32_System_Diagnostics_Debug"}),
 }
 U1_FEATURE_ADDS = {
@@ -338,9 +339,12 @@ U1_FEATURE_ADDS = {
         "Win32_System_Diagnostics_Debug", "Win32_System_IO",
         "Win32_System_SystemInformation"}),
 }
-# Compiled units that vanish while their package stays in the lock, and the owner edges
-# that vanish from retained units with them.
+# Compiled units that vanish while their package stays in the lock, units the Windows
+# graph compiles for the first time (windows-sys 0.52 and its target crates), and the
+# owner edges that vanish from retained units with them.
 U1_UNIT_DROPS = frozenset({("getrandom", "0.3.4")})
+U1_UNIT_ADDS = frozenset({("windows-sys", "0.52.0"), ("windows-targets", "0.52.6"),
+                          ("windows_x86_64_msvc", "0.52.6")})
 U1_UNIT_EDGE_DROPS = {("digest", "0.10.7"): frozenset({("subtle", "2.6.1")})}
 # The added snow no longer enables the blake2, getrandom, sha2 and std chains: its
 # compiled units carry exactly these features (keyed by the removed control identity).
