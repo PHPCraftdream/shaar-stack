@@ -491,18 +491,18 @@
     "historical_pre_n1": true
   },
   "counts": {
-    "registry_identity_count": 539,
-    "root_registry": 519,
+    "registry_identity_count": 549,
+    "root_registry": 530,
     "nested_registry": 215,
-    "exact_root_nested_intersection": 195,
-    "root_only": 324,
-    "nested_only": 20,
-    "exact_archive_matched_identities": 539,
-    "retired_identity_count": 2,
+    "exact_root_nested_intersection": 196,
+    "root_only": 334,
+    "nested_only": 19,
+    "exact_archive_matched_identities": 549,
+    "retired_identity_count": 7,
     "missing_archive_identities": 0,
     "current_registry_classification_counts": {
       "missing": 2,
-      "package-complete": 511,
+      "package-complete": 521,
       "preserved_complete_text": 15,
       "reference-only": 11
     },
@@ -516,7 +516,7 @@
     "current_pass_material_bytes": 4421514,
     "current_pass_complete_text_rows": 501,
     "current_pass_missing_evidence_rows": 2,
-    "registry_text_available_identities": 526
+    "registry_text_available_identities": 536
   },
   "extra_local_data_candidates": [
     {
@@ -733,6 +733,119 @@
     {
       "archive_data": [
         {
+          "url": "https://static.crates.io/crates/aead/aead-0.6.1.crate",
+          "path": null,
+          "bytes": 18672,
+          "sha256": "1973cfbc1a2daf9cf550e74e1f088c28e7f7d8c1e1418fb6c9dc5184b7e84c99",
+          "acquisition": "owner decision 2026-12-09 (RustSec upgrade U1: packages updated on the owner's word); one GET, checksum equals the Cargo.lock entry and the crates.io index"
+        }
+      ],
+      "checksum": "1973cfbc1a2daf9cf550e74e1f088c28e7f7d8c1e1418fb6c9dc5184b7e84c99",
+      "classification": "package-complete",
+      "declared_license": "MIT OR Apache-2.0",
+      "materials": [
+        {
+          "archive_member": "aead-0.6.1/LICENSE-APACHE",
+          "member_bytes": 10850,
+          "member_sha256": "b1cf9a3333ca78152b859012cd4a804156e5243e9ca20ad1df7327ba5ea7405c",
+          "byte_range": [
+            0,
+            10850
+          ],
+          "material_path": "packages/added-1209/part-1/aead-0.6.1/terms/LICENSE-APACHE",
+          "material_bytes": 10850,
+          "material_sha256": "b1cf9a3333ca78152b859012cd4a804156e5243e9ca20ad1df7327ba5ea7405c",
+          "slice_sha256": "b1cf9a3333ca78152b859012cd4a804156e5243e9ca20ad1df7327ba5ea7405c",
+          "role": "package_terms",
+          "kind": "package_terms",
+          "archive_index": 0,
+          "source_relative_path": "LICENSE-APACHE"
+        },
+        {
+          "archive_member": "aead-0.6.1/LICENSE-MIT",
+          "member_bytes": 1117,
+          "member_sha256": "33b32a251d445c5c03a634e64c53314c55540fc367fabdd45d9b6c8f260c028c",
+          "byte_range": [
+            0,
+            1117
+          ],
+          "material_path": "packages/added-1209/part-1/aead-0.6.1/terms/LICENSE-MIT",
+          "material_bytes": 1117,
+          "material_sha256": "33b32a251d445c5c03a634e64c53314c55540fc367fabdd45d9b6c8f260c028c",
+          "slice_sha256": "33b32a251d445c5c03a634e64c53314c55540fc367fabdd45d9b6c8f260c028c",
+          "role": "package_terms",
+          "kind": "package_terms",
+          "archive_index": 0,
+          "source_relative_path": "LICENSE-MIT"
+        }
+      ],
+      "name": "aead",
+      "nested_lock": false,
+      "proposed_url": "https://static.crates.io/crates/aead/aead-0.6.1.crate",
+      "root_lock": true,
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.6.1",
+      "manifest_evidence": [
+        {
+          "archive_member": "aead-0.6.1/Cargo.toml",
+          "bytes": 2790,
+          "sha256": "cda27d7960de6273a9969330ad54e6b87fbbf18e582da44d05ac2f2f972d0952",
+          "license": "MIT OR Apache-2.0",
+          "license_file": null
+        }
+      ],
+      "archive_member_count": 15,
+      "decoded_tar_bytes": 77312,
+      "review_note": "Authentic package-scope text supplies at least one complete alternative per declared expression group. This is not legal clearance, distribution sufficiency, or an OR-choice conclusion.",
+      "terms_evidence": {
+        "scope_note": "Authentic text availability only; not a legal choice/election, clearance, or sufficiency determination.",
+        "declared_expression": "MIT OR Apache-2.0",
+        "groups": [
+          {
+            "expression_group": "MIT OR Apache-2.0",
+            "alternatives": [
+              {
+                "expression": "MIT",
+                "identifiers": [
+                  "MIT"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "archive_member": "aead-0.6.1/LICENSE-MIT",
+                    "material_path": "packages/added-1209/part-1/aead-0.6.1/terms/LICENSE-MIT",
+                    "role": "package_terms",
+                    "sha256": "33b32a251d445c5c03a634e64c53314c55540fc367fabdd45d9b6c8f260c028c"
+                  }
+                ],
+                "unestablished_reason": null
+              },
+              {
+                "expression": "Apache-2.0",
+                "identifiers": [
+                  "Apache-2.0"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "archive_member": "aead-0.6.1/LICENSE-APACHE",
+                    "material_path": "packages/added-1209/part-1/aead-0.6.1/terms/LICENSE-APACHE",
+                    "role": "package_terms",
+                    "sha256": "b1cf9a3333ca78152b859012cd4a804156e5243e9ca20ad1df7327ba5ea7405c"
+                  }
+                ],
+                "unestablished_reason": null
+              }
+            ],
+            "satisfied_by_available_text": true
+          }
+        ],
+        "component_scoped_text": []
+      }
+    },
+    {
+      "archive_data": [
+        {
           "receipt_index": 1,
           "url": "https://static.crates.io/crates/aes/aes-0.8.4.crate",
           "path": "notices-registry-authorized-1109/0001.crate",
@@ -830,6 +943,119 @@
                   {
                     "archive_member": "aes-0.8.4/LICENSE-APACHE",
                     "material_path": "packages/a-f/registry-supplement/a/range-e-to-t/e/s/package/0.8.4/terms/LICENSE-APACHE",
+                    "role": "package_terms",
+                    "sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
+                  }
+                ],
+                "unestablished_reason": null
+              }
+            ],
+            "satisfied_by_available_text": true
+          }
+        ],
+        "component_scoped_text": []
+      }
+    },
+    {
+      "archive_data": [
+        {
+          "url": "https://static.crates.io/crates/aes/aes-0.9.4.crate",
+          "path": null,
+          "bytes": 113378,
+          "sha256": "fc0fc36d7440d015b45468ba08a21e80e056ebbd014c611c6298bb7503e04bd1",
+          "acquisition": "owner decision 2026-12-09 (RustSec upgrade U1: packages updated on the owner's word); one GET, checksum equals the Cargo.lock entry and the crates.io index"
+        }
+      ],
+      "checksum": "fc0fc36d7440d015b45468ba08a21e80e056ebbd014c611c6298bb7503e04bd1",
+      "classification": "package-complete",
+      "declared_license": "MIT OR Apache-2.0",
+      "materials": [
+        {
+          "archive_member": "aes-0.9.4/LICENSE-APACHE",
+          "member_bytes": 10849,
+          "member_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
+          "byte_range": [
+            0,
+            10849
+          ],
+          "material_path": "packages/added-1209/part-1/aes-0.9.4/terms/LICENSE-APACHE",
+          "material_bytes": 10849,
+          "material_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
+          "slice_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
+          "role": "package_terms",
+          "kind": "package_terms",
+          "archive_index": 1,
+          "source_relative_path": "LICENSE-APACHE"
+        },
+        {
+          "archive_member": "aes-0.9.4/LICENSE-MIT",
+          "member_bytes": 1115,
+          "member_sha256": "25f77efa393854f7c15eaf6a2589a2071db2d7337642742763adb12bdecf0445",
+          "byte_range": [
+            0,
+            1115
+          ],
+          "material_path": "packages/added-1209/part-1/aes-0.9.4/terms/LICENSE-MIT",
+          "material_bytes": 1115,
+          "material_sha256": "25f77efa393854f7c15eaf6a2589a2071db2d7337642742763adb12bdecf0445",
+          "slice_sha256": "25f77efa393854f7c15eaf6a2589a2071db2d7337642742763adb12bdecf0445",
+          "role": "package_terms",
+          "kind": "package_terms",
+          "archive_index": 1,
+          "source_relative_path": "LICENSE-MIT"
+        }
+      ],
+      "name": "aes",
+      "nested_lock": false,
+      "proposed_url": "https://static.crates.io/crates/aes/aes-0.9.4.crate",
+      "root_lock": true,
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.9.4",
+      "manifest_evidence": [
+        {
+          "archive_member": "aes-0.9.4/Cargo.toml",
+          "bytes": 1909,
+          "sha256": "e86bb894a251c40d159a67543498c823a86d0f56c56d1afc3fab4cf7f37542ed",
+          "license": "MIT OR Apache-2.0",
+          "license_file": null
+        }
+      ],
+      "archive_member_count": 41,
+      "decoded_tar_bytes": 325120,
+      "review_note": "Authentic package-scope text supplies at least one complete alternative per declared expression group. This is not legal clearance, distribution sufficiency, or an OR-choice conclusion.",
+      "terms_evidence": {
+        "scope_note": "Authentic text availability only; not a legal choice/election, clearance, or sufficiency determination.",
+        "declared_expression": "MIT OR Apache-2.0",
+        "groups": [
+          {
+            "expression_group": "MIT OR Apache-2.0",
+            "alternatives": [
+              {
+                "expression": "MIT",
+                "identifiers": [
+                  "MIT"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "archive_member": "aes-0.9.4/LICENSE-MIT",
+                    "material_path": "packages/added-1209/part-1/aes-0.9.4/terms/LICENSE-MIT",
+                    "role": "package_terms",
+                    "sha256": "25f77efa393854f7c15eaf6a2589a2071db2d7337642742763adb12bdecf0445"
+                  }
+                ],
+                "unestablished_reason": null
+              },
+              {
+                "expression": "Apache-2.0",
+                "identifiers": [
+                  "Apache-2.0"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "archive_member": "aes-0.9.4/LICENSE-APACHE",
+                    "material_path": "packages/added-1209/part-1/aes-0.9.4/terms/LICENSE-APACHE",
                     "role": "package_terms",
                     "sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
                   }
@@ -945,6 +1171,119 @@
                     "material_path": "packages/a-f/registry-supplement/a/range-e-to-t/e/s/hyphen/g/c/m/package/0.10.3/terms/LICENSE-MIT",
                     "role": "package_terms",
                     "sha256": "3c0dfa33fd2e6976038555b52095699452653b1fcabe113074f14e0848a6b11e"
+                  }
+                ],
+                "unestablished_reason": null
+              }
+            ],
+            "satisfied_by_available_text": true
+          }
+        ],
+        "component_scoped_text": []
+      }
+    },
+    {
+      "archive_data": [
+        {
+          "url": "https://static.crates.io/crates/aes-gcm/aes-gcm-0.11.1.crate",
+          "path": null,
+          "bytes": 155976,
+          "sha256": "7f2b8006a0c83f52b62ba44a97b58bf76fe2f70a329e588f67f89691d93d498f",
+          "acquisition": "owner decision 2026-12-09 (RustSec upgrade U1: packages updated on the owner's word); one GET, checksum equals the Cargo.lock entry and the crates.io index"
+        }
+      ],
+      "checksum": "7f2b8006a0c83f52b62ba44a97b58bf76fe2f70a329e588f67f89691d93d498f",
+      "classification": "package-complete",
+      "declared_license": "Apache-2.0 OR MIT",
+      "materials": [
+        {
+          "archive_member": "aes-gcm-0.11.1/LICENSE-APACHE",
+          "member_bytes": 10849,
+          "member_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
+          "byte_range": [
+            0,
+            10849
+          ],
+          "material_path": "packages/added-1209/part-1/aes-gcm-0.11.1/terms/LICENSE-APACHE",
+          "material_bytes": 10849,
+          "material_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
+          "slice_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
+          "role": "package_terms",
+          "kind": "package_terms",
+          "archive_index": 2,
+          "source_relative_path": "LICENSE-APACHE"
+        },
+        {
+          "archive_member": "aes-gcm-0.11.1/LICENSE-MIT",
+          "member_bytes": 1082,
+          "member_sha256": "b8c6939380a400f53e11923d50fcc4dd2fa1ba8339fd9d04cda38a0251b6c9b0",
+          "byte_range": [
+            0,
+            1082
+          ],
+          "material_path": "packages/added-1209/part-1/aes-gcm-0.11.1/terms/LICENSE-MIT",
+          "material_bytes": 1082,
+          "material_sha256": "b8c6939380a400f53e11923d50fcc4dd2fa1ba8339fd9d04cda38a0251b6c9b0",
+          "slice_sha256": "b8c6939380a400f53e11923d50fcc4dd2fa1ba8339fd9d04cda38a0251b6c9b0",
+          "role": "package_terms",
+          "kind": "package_terms",
+          "archive_index": 2,
+          "source_relative_path": "LICENSE-MIT"
+        }
+      ],
+      "name": "aes-gcm",
+      "nested_lock": false,
+      "proposed_url": "https://static.crates.io/crates/aes-gcm/aes-gcm-0.11.1.crate",
+      "root_lock": true,
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.11.1",
+      "manifest_evidence": [
+        {
+          "archive_member": "aes-gcm-0.11.1/Cargo.toml",
+          "bytes": 3330,
+          "sha256": "cd890dd38daf60de22ecc095b470af6a93dfa2962499aa1fefe0c030c7dcdccb",
+          "license": "Apache-2.0 OR MIT",
+          "license_file": null
+        }
+      ],
+      "archive_member_count": 17,
+      "decoded_tar_bytes": 420864,
+      "review_note": "Authentic package-scope text supplies at least one complete alternative per declared expression group. This is not legal clearance, distribution sufficiency, or an OR-choice conclusion.",
+      "terms_evidence": {
+        "scope_note": "Authentic text availability only; not a legal choice/election, clearance, or sufficiency determination.",
+        "declared_expression": "Apache-2.0 OR MIT",
+        "groups": [
+          {
+            "expression_group": "Apache-2.0 OR MIT",
+            "alternatives": [
+              {
+                "expression": "Apache-2.0",
+                "identifiers": [
+                  "Apache-2.0"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "archive_member": "aes-gcm-0.11.1/LICENSE-APACHE",
+                    "material_path": "packages/added-1209/part-1/aes-gcm-0.11.1/terms/LICENSE-APACHE",
+                    "role": "package_terms",
+                    "sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
+                  }
+                ],
+                "unestablished_reason": null
+              },
+              {
+                "expression": "MIT",
+                "identifiers": [
+                  "MIT"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "archive_member": "aes-gcm-0.11.1/LICENSE-MIT",
+                    "material_path": "packages/added-1209/part-1/aes-gcm-0.11.1/terms/LICENSE-MIT",
+                    "role": "package_terms",
+                    "sha256": "b8c6939380a400f53e11923d50fcc4dd2fa1ba8339fd9d04cda38a0251b6c9b0"
                   }
                 ],
                 "unestablished_reason": null
@@ -3944,119 +4283,6 @@
     {
       "archive_data": [
         {
-          "receipt_index": 26,
-          "url": "https://static.crates.io/crates/blake2/blake2-0.10.6.crate",
-          "path": "notices-registry-authorized-1109/0026.crate",
-          "bytes": 47234,
-          "sha256": "46502ad458c9a52b69d4d4d32775c788b7a1b85e8bc9d482d92250fc0e3f8efe"
-        }
-      ],
-      "checksum": "46502ad458c9a52b69d4d4d32775c788b7a1b85e8bc9d482d92250fc0e3f8efe",
-      "classification": "package-complete",
-      "declared_license": "MIT OR Apache-2.0",
-      "materials": [
-        {
-          "archive_member": "blake2-0.10.6/LICENSE-APACHE",
-          "member_bytes": 10849,
-          "member_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
-          "byte_range": [
-            0,
-            10849
-          ],
-          "material_path": "packages/a-f/registry-supplement/b/l/a/k/e/2/package/0.10.6/terms/LICENSE-APACHE",
-          "material_bytes": 10849,
-          "material_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
-          "slice_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
-          "role": "package_terms",
-          "kind": "package_terms",
-          "archive_index": 26,
-          "source_relative_path": "LICENSE-APACHE"
-        },
-        {
-          "archive_member": "blake2-0.10.6/LICENSE-MIT",
-          "member_bytes": 1121,
-          "member_sha256": "9c768944eb4a0422ca2efc25ea9fb2fb9e7fbd3fdb04e86b87366339cb7466db",
-          "byte_range": [
-            0,
-            1121
-          ],
-          "material_path": "packages/a-f/registry-supplement/b/l/a/k/e/2/package/0.10.6/terms/LICENSE-MIT",
-          "material_bytes": 1121,
-          "material_sha256": "9c768944eb4a0422ca2efc25ea9fb2fb9e7fbd3fdb04e86b87366339cb7466db",
-          "slice_sha256": "9c768944eb4a0422ca2efc25ea9fb2fb9e7fbd3fdb04e86b87366339cb7466db",
-          "role": "package_terms",
-          "kind": "package_terms",
-          "archive_index": 26,
-          "source_relative_path": "LICENSE-MIT"
-        }
-      ],
-      "name": "blake2",
-      "nested_lock": false,
-      "proposed_url": "https://static.crates.io/crates/blake2/blake2-0.10.6.crate",
-      "root_lock": true,
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "version": "0.10.6",
-      "manifest_evidence": [
-        {
-          "archive_member": "blake2-0.10.6/Cargo.toml",
-          "bytes": 1173,
-          "sha256": "44e9d8775828733264ddd041abf6faab096ddc25b4d6138c0274a5c98b000bda",
-          "license": "MIT OR Apache-2.0",
-          "license_file": null
-        }
-      ],
-      "archive_member_count": 27,
-      "decoded_tar_bytes": 179712,
-      "review_note": "Authentic package-scope text supplies at least one complete alternative per declared expression group. This is not legal clearance, distribution sufficiency, or an OR-choice conclusion.",
-      "terms_evidence": {
-        "scope_note": "Authentic text availability only; not a legal choice/election, clearance, or sufficiency determination.",
-        "declared_expression": "MIT OR Apache-2.0",
-        "groups": [
-          {
-            "expression_group": "MIT OR Apache-2.0",
-            "alternatives": [
-              {
-                "expression": "MIT",
-                "identifiers": [
-                  "MIT"
-                ],
-                "availability": "available",
-                "evidence": [
-                  {
-                    "archive_member": "blake2-0.10.6/LICENSE-MIT",
-                    "material_path": "packages/a-f/registry-supplement/b/l/a/k/e/2/package/0.10.6/terms/LICENSE-MIT",
-                    "role": "package_terms",
-                    "sha256": "9c768944eb4a0422ca2efc25ea9fb2fb9e7fbd3fdb04e86b87366339cb7466db"
-                  }
-                ],
-                "unestablished_reason": null
-              },
-              {
-                "expression": "Apache-2.0",
-                "identifiers": [
-                  "Apache-2.0"
-                ],
-                "availability": "available",
-                "evidence": [
-                  {
-                    "archive_member": "blake2-0.10.6/LICENSE-APACHE",
-                    "material_path": "packages/a-f/registry-supplement/b/l/a/k/e/2/package/0.10.6/terms/LICENSE-APACHE",
-                    "role": "package_terms",
-                    "sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
-                  }
-                ],
-                "unestablished_reason": null
-              }
-            ],
-            "satisfied_by_available_text": true
-          }
-        ],
-        "component_scoped_text": []
-      }
-    },
-    {
-      "archive_data": [
-        {
           "receipt_index": 27,
           "url": "https://static.crates.io/crates/blake2/blake2-0.11.0.crate",
           "path": "notices-registry-authorized-1109/0027.crate",
@@ -5994,6 +6220,119 @@
     {
       "archive_data": [
         {
+          "url": "https://static.crates.io/crates/chacha20poly1305/chacha20poly1305-0.11.0.crate",
+          "path": null,
+          "bytes": 71012,
+          "sha256": "9b89e1c441e926b9c82a8d023f6e1b7ae0adcfaa7d621814e4d60789bac751cb",
+          "acquisition": "owner decision 2026-12-09 (RustSec upgrade U1: packages updated on the owner's word); one GET, checksum equals the Cargo.lock entry and the crates.io index"
+        }
+      ],
+      "checksum": "9b89e1c441e926b9c82a8d023f6e1b7ae0adcfaa7d621814e4d60789bac751cb",
+      "classification": "package-complete",
+      "declared_license": "Apache-2.0 OR MIT",
+      "materials": [
+        {
+          "archive_member": "chacha20poly1305-0.11.0/LICENSE-APACHE",
+          "member_bytes": 10849,
+          "member_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
+          "byte_range": [
+            0,
+            10849
+          ],
+          "material_path": "packages/added-1209/part-1/chacha20poly1305-0.11.0/terms/LICENSE-APACHE",
+          "material_bytes": 10849,
+          "material_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
+          "slice_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
+          "role": "package_terms",
+          "kind": "package_terms",
+          "archive_index": 44,
+          "source_relative_path": "LICENSE-APACHE"
+        },
+        {
+          "archive_member": "chacha20poly1305-0.11.0/LICENSE-MIT",
+          "member_bytes": 1082,
+          "member_sha256": "b8c6939380a400f53e11923d50fcc4dd2fa1ba8339fd9d04cda38a0251b6c9b0",
+          "byte_range": [
+            0,
+            1082
+          ],
+          "material_path": "packages/added-1209/part-1/chacha20poly1305-0.11.0/terms/LICENSE-MIT",
+          "material_bytes": 1082,
+          "material_sha256": "b8c6939380a400f53e11923d50fcc4dd2fa1ba8339fd9d04cda38a0251b6c9b0",
+          "slice_sha256": "b8c6939380a400f53e11923d50fcc4dd2fa1ba8339fd9d04cda38a0251b6c9b0",
+          "role": "package_terms",
+          "kind": "package_terms",
+          "archive_index": 44,
+          "source_relative_path": "LICENSE-MIT"
+        }
+      ],
+      "name": "chacha20poly1305",
+      "nested_lock": false,
+      "proposed_url": "https://static.crates.io/crates/chacha20poly1305/chacha20poly1305-0.11.0.crate",
+      "root_lock": true,
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.11.0",
+      "manifest_evidence": [
+        {
+          "archive_member": "chacha20poly1305-0.11.0/Cargo.toml",
+          "bytes": 3352,
+          "sha256": "7ec6e52abfdaf2440a83823ab022b76c366319bc4c610dd51e8b9d0b533b12dc",
+          "license": "Apache-2.0 OR MIT",
+          "license_file": null
+        }
+      ],
+      "archive_member_count": 15,
+      "decoded_tar_bytes": 145408,
+      "review_note": "Authentic package-scope text supplies at least one complete alternative per declared expression group. This is not legal clearance, distribution sufficiency, or an OR-choice conclusion.",
+      "terms_evidence": {
+        "scope_note": "Authentic text availability only; not a legal choice/election, clearance, or sufficiency determination.",
+        "declared_expression": "Apache-2.0 OR MIT",
+        "groups": [
+          {
+            "expression_group": "Apache-2.0 OR MIT",
+            "alternatives": [
+              {
+                "expression": "Apache-2.0",
+                "identifiers": [
+                  "Apache-2.0"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "archive_member": "chacha20poly1305-0.11.0/LICENSE-APACHE",
+                    "material_path": "packages/added-1209/part-1/chacha20poly1305-0.11.0/terms/LICENSE-APACHE",
+                    "role": "package_terms",
+                    "sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
+                  }
+                ],
+                "unestablished_reason": null
+              },
+              {
+                "expression": "MIT",
+                "identifiers": [
+                  "MIT"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "archive_member": "chacha20poly1305-0.11.0/LICENSE-MIT",
+                    "material_path": "packages/added-1209/part-1/chacha20poly1305-0.11.0/terms/LICENSE-MIT",
+                    "role": "package_terms",
+                    "sha256": "b8c6939380a400f53e11923d50fcc4dd2fa1ba8339fd9d04cda38a0251b6c9b0"
+                  }
+                ],
+                "unestablished_reason": null
+              }
+            ],
+            "satisfied_by_available_text": true
+          }
+        ],
+        "component_scoped_text": []
+      }
+    },
+    {
+      "archive_data": [
+        {
           "receipt_index": 45,
           "url": "https://static.crates.io/crates/chrono/chrono-0.4.45.crate",
           "path": "notices-registry-authorized-1109/0045.crate",
@@ -6187,6 +6526,119 @@
                   {
                     "archive_member": "cipher-0.4.4/LICENSE-APACHE",
                     "material_path": "packages/a-f/registry-supplement/c/range-a-to-i/i/p/h/e/r/package/0.4.4/terms/LICENSE-APACHE",
+                    "role": "package_terms",
+                    "sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
+                  }
+                ],
+                "unestablished_reason": null
+              }
+            ],
+            "satisfied_by_available_text": true
+          }
+        ],
+        "component_scoped_text": []
+      }
+    },
+    {
+      "archive_data": [
+        {
+          "url": "https://static.crates.io/crates/cipher/cipher-0.5.2.crate",
+          "path": null,
+          "bytes": 28177,
+          "sha256": "e8cf2a2c93cd704877c0858356ed03480ff301ee950b43f1cbe4573b088bfa6c",
+          "acquisition": "owner decision 2026-12-09 (RustSec upgrade U1: packages updated on the owner's word); one GET, checksum equals the Cargo.lock entry and the crates.io index"
+        }
+      ],
+      "checksum": "e8cf2a2c93cd704877c0858356ed03480ff301ee950b43f1cbe4573b088bfa6c",
+      "classification": "package-complete",
+      "declared_license": "MIT OR Apache-2.0",
+      "materials": [
+        {
+          "archive_member": "cipher-0.5.2/LICENSE-APACHE",
+          "member_bytes": 10849,
+          "member_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
+          "byte_range": [
+            0,
+            10849
+          ],
+          "material_path": "packages/added-1209/part-1/cipher-0.5.2/terms/LICENSE-APACHE",
+          "material_bytes": 10849,
+          "material_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
+          "slice_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
+          "role": "package_terms",
+          "kind": "package_terms",
+          "archive_index": 46,
+          "source_relative_path": "LICENSE-APACHE"
+        },
+        {
+          "archive_member": "cipher-0.5.2/LICENSE-MIT",
+          "member_bytes": 1070,
+          "member_sha256": "950d712c518a02fcb7cff96950aee304a1cc5283361712c980ea21e8d6d669a5",
+          "byte_range": [
+            0,
+            1070
+          ],
+          "material_path": "packages/added-1209/part-1/cipher-0.5.2/terms/LICENSE-MIT",
+          "material_bytes": 1070,
+          "material_sha256": "950d712c518a02fcb7cff96950aee304a1cc5283361712c980ea21e8d6d669a5",
+          "slice_sha256": "950d712c518a02fcb7cff96950aee304a1cc5283361712c980ea21e8d6d669a5",
+          "role": "package_terms",
+          "kind": "package_terms",
+          "archive_index": 46,
+          "source_relative_path": "LICENSE-MIT"
+        }
+      ],
+      "name": "cipher",
+      "nested_lock": false,
+      "proposed_url": "https://static.crates.io/crates/cipher/cipher-0.5.2.crate",
+      "root_lock": true,
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.5.2",
+      "manifest_evidence": [
+        {
+          "archive_member": "cipher-0.5.2/Cargo.toml",
+          "bytes": 2856,
+          "sha256": "8685a3b996d8d12e00d51d882425a409101d344f7efac1a48cf37a7509847c7f",
+          "license": "MIT OR Apache-2.0",
+          "license_file": null
+        }
+      ],
+      "archive_member_count": 26,
+      "decoded_tar_bytes": 150016,
+      "review_note": "Authentic package-scope text supplies at least one complete alternative per declared expression group. This is not legal clearance, distribution sufficiency, or an OR-choice conclusion.",
+      "terms_evidence": {
+        "scope_note": "Authentic text availability only; not a legal choice/election, clearance, or sufficiency determination.",
+        "declared_expression": "MIT OR Apache-2.0",
+        "groups": [
+          {
+            "expression_group": "MIT OR Apache-2.0",
+            "alternatives": [
+              {
+                "expression": "MIT",
+                "identifiers": [
+                  "MIT"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "archive_member": "cipher-0.5.2/LICENSE-MIT",
+                    "material_path": "packages/added-1209/part-1/cipher-0.5.2/terms/LICENSE-MIT",
+                    "role": "package_terms",
+                    "sha256": "950d712c518a02fcb7cff96950aee304a1cc5283361712c980ea21e8d6d669a5"
+                  }
+                ],
+                "unestablished_reason": null
+              },
+              {
+                "expression": "Apache-2.0",
+                "identifiers": [
+                  "Apache-2.0"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "archive_member": "cipher-0.5.2/LICENSE-APACHE",
+                    "material_path": "packages/added-1209/part-1/cipher-0.5.2/terms/LICENSE-APACHE",
                     "role": "package_terms",
                     "sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
                   }
@@ -8006,6 +8458,117 @@
     {
       "archive_data": [
         {
+          "url": "https://static.crates.io/crates/cpubits/cpubits-0.1.1.crate",
+          "path": null,
+          "bytes": 10261,
+          "sha256": "15b85f9c39137c3a891689859392b1bd49812121d0d61c9caf00d46ed5ce06ae",
+          "acquisition": "owner decision 2026-12-09 (RustSec upgrade U1: packages updated on the owner's word); one GET, checksum equals the Cargo.lock entry and the crates.io index"
+        }
+      ],
+      "checksum": "15b85f9c39137c3a891689859392b1bd49812121d0d61c9caf00d46ed5ce06ae",
+      "classification": "package-complete",
+      "declared_license": "MIT OR Apache-2.0",
+      "materials": [
+        {
+          "archive_member": "cpubits-0.1.1/LICENSE-APACHE",
+          "member_bytes": 10849,
+          "member_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
+          "byte_range": [
+            0,
+            10849
+          ],
+          "material_path": "packages/added-1209/part-1/cpubits-0.1.1/terms/LICENSE-APACHE",
+          "material_bytes": 10849,
+          "material_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
+          "slice_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
+          "role": "package_terms",
+          "kind": "package_terms",
+          "source_relative_path": "LICENSE-APACHE"
+        },
+        {
+          "archive_member": "cpubits-0.1.1/LICENSE-MIT",
+          "member_bytes": 1082,
+          "member_sha256": "003736bc98408b53511b9cc8ff5d1af3bf0a8f17d53841cc39d8ab1b96a195b0",
+          "byte_range": [
+            0,
+            1082
+          ],
+          "material_path": "packages/added-1209/part-1/cpubits-0.1.1/terms/LICENSE-MIT",
+          "material_bytes": 1082,
+          "material_sha256": "003736bc98408b53511b9cc8ff5d1af3bf0a8f17d53841cc39d8ab1b96a195b0",
+          "slice_sha256": "003736bc98408b53511b9cc8ff5d1af3bf0a8f17d53841cc39d8ab1b96a195b0",
+          "role": "package_terms",
+          "kind": "package_terms",
+          "source_relative_path": "LICENSE-MIT"
+        }
+      ],
+      "name": "cpubits",
+      "nested_lock": false,
+      "proposed_url": "https://static.crates.io/crates/cpubits/cpubits-0.1.1.crate",
+      "root_lock": true,
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.1.1",
+      "manifest_evidence": [
+        {
+          "archive_member": "cpubits-0.1.1/Cargo.toml",
+          "bytes": 1233,
+          "sha256": "356af6c2a43e0cae4c7d49193903c64b1d82383b4e5ee5b28b39976f15160bfb",
+          "license": "MIT OR Apache-2.0",
+          "license_file": null
+        }
+      ],
+      "archive_member_count": 9,
+      "decoded_tar_bytes": 39424,
+      "review_note": "Authentic package-scope text supplies at least one complete alternative per declared expression group. This is not legal clearance, distribution sufficiency, or an OR-choice conclusion.",
+      "terms_evidence": {
+        "scope_note": "Authentic text availability only; not a legal choice/election, clearance, or sufficiency determination.",
+        "declared_expression": "MIT OR Apache-2.0",
+        "groups": [
+          {
+            "expression_group": "MIT OR Apache-2.0",
+            "alternatives": [
+              {
+                "expression": "MIT",
+                "identifiers": [
+                  "MIT"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "archive_member": "cpubits-0.1.1/LICENSE-MIT",
+                    "material_path": "packages/added-1209/part-1/cpubits-0.1.1/terms/LICENSE-MIT",
+                    "role": "package_terms",
+                    "sha256": "003736bc98408b53511b9cc8ff5d1af3bf0a8f17d53841cc39d8ab1b96a195b0"
+                  }
+                ],
+                "unestablished_reason": null
+              },
+              {
+                "expression": "Apache-2.0",
+                "identifiers": [
+                  "Apache-2.0"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "archive_member": "cpubits-0.1.1/LICENSE-APACHE",
+                    "material_path": "packages/added-1209/part-1/cpubits-0.1.1/terms/LICENSE-APACHE",
+                    "role": "package_terms",
+                    "sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
+                  }
+                ],
+                "unestablished_reason": null
+              }
+            ],
+            "satisfied_by_available_text": true
+          }
+        ],
+        "component_scoped_text": []
+      }
+    },
+    {
+      "archive_data": [
+        {
           "receipt_index": 61,
           "url": "https://static.crates.io/crates/cpufeatures/cpufeatures-0.2.17.crate",
           "path": "notices-registry-authorized-1109/0061.crate",
@@ -9466,6 +10029,119 @@
     {
       "archive_data": [
         {
+          "url": "https://static.crates.io/crates/ctr/ctr-0.10.1.crate",
+          "path": null,
+          "bytes": 20379,
+          "sha256": "baaca1c4b237092596f64d571e9db6ce4109c4ef9742e27590f1709594461f21",
+          "acquisition": "owner decision 2026-12-09 (RustSec upgrade U1: packages updated on the owner's word); one GET, checksum equals the Cargo.lock entry and the crates.io index"
+        }
+      ],
+      "checksum": "baaca1c4b237092596f64d571e9db6ce4109c4ef9742e27590f1709594461f21",
+      "classification": "package-complete",
+      "declared_license": "MIT OR Apache-2.0",
+      "materials": [
+        {
+          "archive_member": "ctr-0.10.1/LICENSE-APACHE",
+          "member_bytes": 10849,
+          "member_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
+          "byte_range": [
+            0,
+            10849
+          ],
+          "material_path": "packages/added-1209/part-1/ctr-0.10.1/terms/LICENSE-APACHE",
+          "material_bytes": 10849,
+          "material_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
+          "slice_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
+          "role": "package_terms",
+          "kind": "package_terms",
+          "archive_index": 74,
+          "source_relative_path": "LICENSE-APACHE"
+        },
+        {
+          "archive_member": "ctr-0.10.1/LICENSE-MIT",
+          "member_bytes": 1103,
+          "member_sha256": "63af4bea227c94d021e99427f6ca3a4b8efddadcca93ab6130f708cf6138cf68",
+          "byte_range": [
+            0,
+            1103
+          ],
+          "material_path": "packages/added-1209/part-1/ctr-0.10.1/terms/LICENSE-MIT",
+          "material_bytes": 1103,
+          "material_sha256": "63af4bea227c94d021e99427f6ca3a4b8efddadcca93ab6130f708cf6138cf68",
+          "slice_sha256": "63af4bea227c94d021e99427f6ca3a4b8efddadcca93ab6130f708cf6138cf68",
+          "role": "package_terms",
+          "kind": "package_terms",
+          "archive_index": 74,
+          "source_relative_path": "LICENSE-MIT"
+        }
+      ],
+      "name": "ctr",
+      "nested_lock": false,
+      "proposed_url": "https://static.crates.io/crates/ctr/ctr-0.10.1.crate",
+      "root_lock": true,
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.10.1",
+      "manifest_evidence": [
+        {
+          "archive_member": "ctr-0.10.1/Cargo.toml",
+          "bytes": 2701,
+          "sha256": "b778af44205c3650154c6373e02d71d8d5f9acaa4c4544dbfbf3211e3f755391",
+          "license": "MIT OR Apache-2.0",
+          "license_file": null
+        }
+      ],
+      "archive_member_count": 23,
+      "decoded_tar_bytes": 81408,
+      "review_note": "Authentic package-scope text supplies at least one complete alternative per declared expression group. This is not legal clearance, distribution sufficiency, or an OR-choice conclusion.",
+      "terms_evidence": {
+        "scope_note": "Authentic text availability only; not a legal choice/election, clearance, or sufficiency determination.",
+        "declared_expression": "MIT OR Apache-2.0",
+        "groups": [
+          {
+            "expression_group": "MIT OR Apache-2.0",
+            "alternatives": [
+              {
+                "expression": "MIT",
+                "identifiers": [
+                  "MIT"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "archive_member": "ctr-0.10.1/LICENSE-MIT",
+                    "material_path": "packages/added-1209/part-1/ctr-0.10.1/terms/LICENSE-MIT",
+                    "role": "package_terms",
+                    "sha256": "63af4bea227c94d021e99427f6ca3a4b8efddadcca93ab6130f708cf6138cf68"
+                  }
+                ],
+                "unestablished_reason": null
+              },
+              {
+                "expression": "Apache-2.0",
+                "identifiers": [
+                  "Apache-2.0"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "archive_member": "ctr-0.10.1/LICENSE-APACHE",
+                    "material_path": "packages/added-1209/part-1/ctr-0.10.1/terms/LICENSE-APACHE",
+                    "role": "package_terms",
+                    "sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
+                  }
+                ],
+                "unestablished_reason": null
+              }
+            ],
+            "satisfied_by_available_text": true
+          }
+        ],
+        "component_scoped_text": []
+      }
+    },
+    {
+      "archive_data": [
+        {
           "receipt_index": 74,
           "url": "https://static.crates.io/crates/ctr/ctr-0.9.2.crate",
           "path": "notices-registry-authorized-1109/0074.crate",
@@ -9579,119 +10255,6 @@
     {
       "archive_data": [
         {
-          "receipt_index": 75,
-          "url": "https://static.crates.io/crates/ctutils/ctutils-0.4.3.crate",
-          "path": "notices-registry-authorized-1109/0075.crate",
-          "bytes": 30825,
-          "sha256": "03bb0e1cc970d482d121d9a1744999169b69a07470b3d644a7894e53fcaf4574"
-        }
-      ],
-      "checksum": "03bb0e1cc970d482d121d9a1744999169b69a07470b3d644a7894e53fcaf4574",
-      "classification": "package-complete",
-      "declared_license": "Apache-2.0 OR MIT",
-      "materials": [
-        {
-          "archive_member": "ctutils-0.4.3/LICENSE-APACHE",
-          "member_bytes": 11358,
-          "member_sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
-          "byte_range": [
-            0,
-            11358
-          ],
-          "material_path": "packages/a-f/registry-supplement/c/range-m-to-u/t/u/t/i/l/s/package/0.4.3/terms/LICENSE-APACHE",
-          "material_bytes": 11358,
-          "material_sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
-          "slice_sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
-          "role": "package_terms",
-          "kind": "package_terms",
-          "archive_index": 75,
-          "source_relative_path": "LICENSE-APACHE"
-        },
-        {
-          "archive_member": "ctutils-0.4.3/LICENSE-MIT",
-          "member_bytes": 1082,
-          "member_sha256": "91585c36e4fb9ab4ca0d3dfac5d66d3c0c62cc51f640a0e1196542daf2267eae",
-          "byte_range": [
-            0,
-            1082
-          ],
-          "material_path": "packages/a-f/registry-supplement/c/range-m-to-u/t/u/t/i/l/s/package/0.4.3/terms/LICENSE-MIT",
-          "material_bytes": 1082,
-          "material_sha256": "91585c36e4fb9ab4ca0d3dfac5d66d3c0c62cc51f640a0e1196542daf2267eae",
-          "slice_sha256": "91585c36e4fb9ab4ca0d3dfac5d66d3c0c62cc51f640a0e1196542daf2267eae",
-          "role": "package_terms",
-          "kind": "package_terms",
-          "archive_index": 75,
-          "source_relative_path": "LICENSE-MIT"
-        }
-      ],
-      "name": "ctutils",
-      "nested_lock": false,
-      "proposed_url": "https://static.crates.io/crates/ctutils/ctutils-0.4.3.crate",
-      "root_lock": true,
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "version": "0.4.3",
-      "manifest_evidence": [
-        {
-          "archive_member": "ctutils-0.4.3/Cargo.toml",
-          "bytes": 2686,
-          "sha256": "141cb7768da2ffe20ddb677b7e05957495c90008ca7b4418f14c2708bdafb6d9",
-          "license": "Apache-2.0 OR MIT",
-          "license_file": null
-        }
-      ],
-      "archive_member_count": 21,
-      "decoded_tar_bytes": 156672,
-      "review_note": "Authentic package-scope text supplies at least one complete alternative per declared expression group. This is not legal clearance, distribution sufficiency, or an OR-choice conclusion.",
-      "terms_evidence": {
-        "scope_note": "Authentic text availability only; not a legal choice/election, clearance, or sufficiency determination.",
-        "declared_expression": "Apache-2.0 OR MIT",
-        "groups": [
-          {
-            "expression_group": "Apache-2.0 OR MIT",
-            "alternatives": [
-              {
-                "expression": "Apache-2.0",
-                "identifiers": [
-                  "Apache-2.0"
-                ],
-                "availability": "available",
-                "evidence": [
-                  {
-                    "archive_member": "ctutils-0.4.3/LICENSE-APACHE",
-                    "material_path": "packages/a-f/registry-supplement/c/range-m-to-u/t/u/t/i/l/s/package/0.4.3/terms/LICENSE-APACHE",
-                    "role": "package_terms",
-                    "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
-                  }
-                ],
-                "unestablished_reason": null
-              },
-              {
-                "expression": "MIT",
-                "identifiers": [
-                  "MIT"
-                ],
-                "availability": "available",
-                "evidence": [
-                  {
-                    "archive_member": "ctutils-0.4.3/LICENSE-MIT",
-                    "material_path": "packages/a-f/registry-supplement/c/range-m-to-u/t/u/t/i/l/s/package/0.4.3/terms/LICENSE-MIT",
-                    "role": "package_terms",
-                    "sha256": "91585c36e4fb9ab4ca0d3dfac5d66d3c0c62cc51f640a0e1196542daf2267eae"
-                  }
-                ],
-                "unestablished_reason": null
-              }
-            ],
-            "satisfied_by_available_text": true
-          }
-        ],
-        "component_scoped_text": []
-      }
-    },
-    {
-      "archive_data": [
-        {
           "receipt_index": 76,
           "url": "https://static.crates.io/crates/ctutils/ctutils-0.4.8.crate",
           "path": "notices-registry-authorized-1109/0076.crate",
@@ -9741,7 +10304,7 @@
       "name": "ctutils",
       "nested_lock": true,
       "proposed_url": "https://static.crates.io/crates/ctutils/ctutils-0.4.8.crate",
-      "root_lock": false,
+      "root_lock": true,
       "source": "registry+https://github.com/rust-lang/crates.io-index",
       "version": "0.4.8",
       "manifest_evidence": [
@@ -9885,29 +10448,29 @@
     {
       "archive_data": [
         {
-          "receipt_index": 78,
-          "url": "https://static.crates.io/crates/curve25519-dalek/curve25519-dalek-5.0.0.crate",
-          "path": "notices-registry-authorized-1109/0078.crate",
-          "bytes": 350408,
-          "sha256": "b5eed333089e2e1c1ac8c6c0398e5e2497b4c9926ca6d0365ed1e099afa5bc23"
+          "url": "https://static.crates.io/crates/curve25519-dalek/curve25519-dalek-5.1.0.crate",
+          "path": null,
+          "bytes": 366637,
+          "sha256": "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f",
+          "acquisition": "owner decision 2026-12-09 (RustSec upgrade U1: packages updated on the owner's word); one GET, checksum equals the Cargo.lock entry and the crates.io index"
         }
       ],
-      "checksum": "b5eed333089e2e1c1ac8c6c0398e5e2497b4c9926ca6d0365ed1e099afa5bc23",
+      "checksum": "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f",
       "classification": "package-complete",
       "declared_license": "BSD-3-Clause",
       "materials": [
         {
-          "archive_member": "curve25519-dalek-5.0.0/LICENSE",
-          "member_bytes": 1559,
-          "member_sha256": "403c53069750101aeb9df7e15f127056ceaf7e4e92d0b919a1f4c084afd5f1d4",
+          "archive_member": "curve25519-dalek-5.1.0/LICENSE",
+          "member_bytes": 1634,
+          "member_sha256": "9a4eec2812a40c48df5d728f1829c7ca081178ff4baad9ba2c5ff424bf656077",
           "byte_range": [
             0,
-            1559
+            1634
           ],
-          "material_path": "packages/a-f/registry-supplement/c/range-m-to-u/u/r/v/e/2/5/5/1/9/hyphen/d/a/l/e/k/package/5.0.0/terms/LICENSE",
-          "material_bytes": 1559,
-          "material_sha256": "403c53069750101aeb9df7e15f127056ceaf7e4e92d0b919a1f4c084afd5f1d4",
-          "slice_sha256": "403c53069750101aeb9df7e15f127056ceaf7e4e92d0b919a1f4c084afd5f1d4",
+          "material_path": "packages/added-1209/part-2/curve25519-dalek-5.1.0/terms/LICENSE",
+          "material_bytes": 1634,
+          "material_sha256": "9a4eec2812a40c48df5d728f1829c7ca081178ff4baad9ba2c5ff424bf656077",
+          "slice_sha256": "9a4eec2812a40c48df5d728f1829c7ca081178ff4baad9ba2c5ff424bf656077",
           "role": "package_terms",
           "kind": "package_terms",
           "archive_index": 78,
@@ -9916,21 +10479,21 @@
       ],
       "name": "curve25519-dalek",
       "nested_lock": true,
-      "proposed_url": "https://static.crates.io/crates/curve25519-dalek/curve25519-dalek-5.0.0.crate",
+      "proposed_url": "https://static.crates.io/crates/curve25519-dalek/curve25519-dalek-5.1.0.crate",
       "root_lock": true,
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "version": "5.0.0",
+      "version": "5.1.0",
       "manifest_evidence": [
         {
-          "archive_member": "curve25519-dalek-5.0.0/Cargo.toml",
-          "bytes": 3816,
-          "sha256": "a11061e5d76b2a9696bbd5eb3ef4002fe3d1a402db82100c729bb75fb2bd4367",
+          "archive_member": "curve25519-dalek-5.1.0/Cargo.toml",
+          "bytes": 3875,
+          "sha256": "b9ffc2227204d95c4c217e2b5c1de6daca08911a9676fcc382a6ceea6da4f877",
           "license": "BSD-3-Clause",
           "license_file": null
         }
       ],
-      "archive_member_count": 74,
-      "decoded_tar_bytes": 1493504,
+      "archive_member_count": 78,
+      "decoded_tar_bytes": 1564160,
       "review_note": "Authentic package-scope text supplies at least one complete alternative per declared expression group. This is not legal clearance, distribution sufficiency, or an OR-choice conclusion.",
       "terms_evidence": {
         "scope_note": "Authentic text availability only; not a legal choice/election, clearance, or sufficiency determination.",
@@ -9947,10 +10510,10 @@
                 "availability": "available",
                 "evidence": [
                   {
-                    "archive_member": "curve25519-dalek-5.0.0/LICENSE",
-                    "material_path": "packages/a-f/registry-supplement/c/range-m-to-u/u/r/v/e/2/5/5/1/9/hyphen/d/a/l/e/k/package/5.0.0/terms/LICENSE",
+                    "archive_member": "curve25519-dalek-5.1.0/LICENSE",
+                    "material_path": "packages/added-1209/part-2/curve25519-dalek-5.1.0/terms/LICENSE",
                     "role": "package_terms",
-                    "sha256": "403c53069750101aeb9df7e15f127056ceaf7e4e92d0b919a1f4c084afd5f1d4"
+                    "sha256": "9a4eec2812a40c48df5d728f1829c7ca081178ff4baad9ba2c5ff424bf656077"
                   }
                 ],
                 "unestablished_reason": null
@@ -16451,6 +17014,119 @@
     {
       "archive_data": [
         {
+          "url": "https://static.crates.io/crates/ghash/ghash-0.6.0.crate",
+          "path": null,
+          "bytes": 10780,
+          "sha256": "2eecf2d5dc9b66b732b97707a0210906b1d30523eb773193ab777c0c84b3e8d5",
+          "acquisition": "owner decision 2026-12-09 (RustSec upgrade U1: packages updated on the owner's word); one GET, checksum equals the Cargo.lock entry and the crates.io index"
+        }
+      ],
+      "checksum": "2eecf2d5dc9b66b732b97707a0210906b1d30523eb773193ab777c0c84b3e8d5",
+      "classification": "package-complete",
+      "declared_license": "Apache-2.0 OR MIT",
+      "materials": [
+        {
+          "archive_member": "ghash-0.6.0/LICENSE-APACHE",
+          "member_bytes": 10849,
+          "member_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
+          "byte_range": [
+            0,
+            10849
+          ],
+          "material_path": "packages/added-1209/part-2/ghash-0.6.0/terms/LICENSE-APACHE",
+          "material_bytes": 10849,
+          "material_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
+          "slice_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
+          "role": "package_terms",
+          "kind": "package_terms",
+          "archive_index": 138,
+          "source_relative_path": "LICENSE-APACHE"
+        },
+        {
+          "archive_member": "ghash-0.6.0/LICENSE-MIT",
+          "member_bytes": 1082,
+          "member_sha256": "b8c6939380a400f53e11923d50fcc4dd2fa1ba8339fd9d04cda38a0251b6c9b0",
+          "byte_range": [
+            0,
+            1082
+          ],
+          "material_path": "packages/added-1209/part-2/ghash-0.6.0/terms/LICENSE-MIT",
+          "material_bytes": 1082,
+          "material_sha256": "b8c6939380a400f53e11923d50fcc4dd2fa1ba8339fd9d04cda38a0251b6c9b0",
+          "slice_sha256": "b8c6939380a400f53e11923d50fcc4dd2fa1ba8339fd9d04cda38a0251b6c9b0",
+          "role": "package_terms",
+          "kind": "package_terms",
+          "archive_index": 138,
+          "source_relative_path": "LICENSE-MIT"
+        }
+      ],
+      "name": "ghash",
+      "nested_lock": false,
+      "proposed_url": "https://static.crates.io/crates/ghash/ghash-0.6.0.crate",
+      "root_lock": true,
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.6.0",
+      "manifest_evidence": [
+        {
+          "archive_member": "ghash-0.6.0/Cargo.toml",
+          "bytes": 1522,
+          "sha256": "075d4228787cf0d1b38ba0d4d9794714623d660bb8947da4e19ebc955e07f51f",
+          "license": "Apache-2.0 OR MIT",
+          "license_file": null
+        }
+      ],
+      "archive_member_count": 11,
+      "decoded_tar_bytes": 38912,
+      "review_note": "Authentic package-scope text supplies at least one complete alternative per declared expression group. This is not legal clearance, distribution sufficiency, or an OR-choice conclusion.",
+      "terms_evidence": {
+        "scope_note": "Authentic text availability only; not a legal choice/election, clearance, or sufficiency determination.",
+        "declared_expression": "Apache-2.0 OR MIT",
+        "groups": [
+          {
+            "expression_group": "Apache-2.0 OR MIT",
+            "alternatives": [
+              {
+                "expression": "Apache-2.0",
+                "identifiers": [
+                  "Apache-2.0"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "archive_member": "ghash-0.6.0/LICENSE-APACHE",
+                    "material_path": "packages/added-1209/part-2/ghash-0.6.0/terms/LICENSE-APACHE",
+                    "role": "package_terms",
+                    "sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
+                  }
+                ],
+                "unestablished_reason": null
+              },
+              {
+                "expression": "MIT",
+                "identifiers": [
+                  "MIT"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "archive_member": "ghash-0.6.0/LICENSE-MIT",
+                    "material_path": "packages/added-1209/part-2/ghash-0.6.0/terms/LICENSE-MIT",
+                    "role": "package_terms",
+                    "sha256": "b8c6939380a400f53e11923d50fcc4dd2fa1ba8339fd9d04cda38a0251b6c9b0"
+                  }
+                ],
+                "unestablished_reason": null
+              }
+            ],
+            "satisfied_by_available_text": true
+          }
+        ],
+        "component_scoped_text": []
+      }
+    },
+    {
+      "archive_data": [
+        {
           "receipt_index": 139,
           "url": "https://static.crates.io/crates/glob-match/glob-match-0.2.1.crate",
           "path": "notices-registry-authorized-1109/0139.crate",
@@ -20855,6 +21531,119 @@
                   {
                     "archive_member": "inout-0.1.4/LICENSE-APACHE",
                     "material_path": "packages/g-i/registry-supplement/i/range-a-to-n/n/o/u/t/package/0.1.4/terms/LICENSE-APACHE",
+                    "role": "package_terms",
+                    "sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
+                  }
+                ],
+                "unestablished_reason": null
+              }
+            ],
+            "satisfied_by_available_text": true
+          }
+        ],
+        "component_scoped_text": []
+      }
+    },
+    {
+      "archive_data": [
+        {
+          "url": "https://static.crates.io/crates/inout/inout-0.2.6.crate",
+          "path": null,
+          "bytes": 14064,
+          "sha256": "3a580c13f0ffc335ef42dd3f6b1a41b726051c5e1656d9a3aa6fddb3c5dfbbf9",
+          "acquisition": "owner decision 2026-12-09 (RustSec upgrade U1: packages updated on the owner's word); one GET, checksum equals the Cargo.lock entry and the crates.io index"
+        }
+      ],
+      "checksum": "3a580c13f0ffc335ef42dd3f6b1a41b726051c5e1656d9a3aa6fddb3c5dfbbf9",
+      "classification": "package-complete",
+      "declared_license": "MIT OR Apache-2.0",
+      "materials": [
+        {
+          "archive_member": "inout-0.2.6/LICENSE-APACHE",
+          "member_bytes": 10849,
+          "member_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
+          "byte_range": [
+            0,
+            10849
+          ],
+          "material_path": "packages/added-1209/part-2/inout-0.2.6/terms/LICENSE-APACHE",
+          "material_bytes": 10849,
+          "material_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
+          "slice_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
+          "role": "package_terms",
+          "kind": "package_terms",
+          "archive_index": 182,
+          "source_relative_path": "LICENSE-APACHE"
+        },
+        {
+          "archive_member": "inout-0.2.6/LICENSE-MIT",
+          "member_bytes": 1115,
+          "member_sha256": "a07fcacc3c60de4dc0fab10ac9d6aaba7379974e28451c99da7f7df09c25b28c",
+          "byte_range": [
+            0,
+            1115
+          ],
+          "material_path": "packages/added-1209/part-2/inout-0.2.6/terms/LICENSE-MIT",
+          "material_bytes": 1115,
+          "material_sha256": "a07fcacc3c60de4dc0fab10ac9d6aaba7379974e28451c99da7f7df09c25b28c",
+          "slice_sha256": "a07fcacc3c60de4dc0fab10ac9d6aaba7379974e28451c99da7f7df09c25b28c",
+          "role": "package_terms",
+          "kind": "package_terms",
+          "archive_index": 182,
+          "source_relative_path": "LICENSE-MIT"
+        }
+      ],
+      "name": "inout",
+      "nested_lock": false,
+      "proposed_url": "https://static.crates.io/crates/inout/inout-0.2.6.crate",
+      "root_lock": true,
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.2.6",
+      "manifest_evidence": [
+        {
+          "archive_member": "inout-0.2.6/Cargo.toml",
+          "bytes": 2357,
+          "sha256": "bae85c084014897f29bbccfd580d0e3880cdab32c103da3c072c55cee3b51ce3",
+          "license": "MIT OR Apache-2.0",
+          "license_file": null
+        }
+      ],
+      "archive_member_count": 15,
+      "decoded_tar_bytes": 66048,
+      "review_note": "Authentic package-scope text supplies at least one complete alternative per declared expression group. This is not legal clearance, distribution sufficiency, or an OR-choice conclusion.",
+      "terms_evidence": {
+        "scope_note": "Authentic text availability only; not a legal choice/election, clearance, or sufficiency determination.",
+        "declared_expression": "MIT OR Apache-2.0",
+        "groups": [
+          {
+            "expression_group": "MIT OR Apache-2.0",
+            "alternatives": [
+              {
+                "expression": "MIT",
+                "identifiers": [
+                  "MIT"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "archive_member": "inout-0.2.6/LICENSE-MIT",
+                    "material_path": "packages/added-1209/part-2/inout-0.2.6/terms/LICENSE-MIT",
+                    "role": "package_terms",
+                    "sha256": "a07fcacc3c60de4dc0fab10ac9d6aaba7379974e28451c99da7f7df09c25b28c"
+                  }
+                ],
+                "unestablished_reason": null
+              },
+              {
+                "expression": "Apache-2.0",
+                "identifiers": [
+                  "Apache-2.0"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "archive_member": "inout-0.2.6/LICENSE-APACHE",
+                    "material_path": "packages/added-1209/part-2/inout-0.2.6/terms/LICENSE-APACHE",
                     "role": "package_terms",
                     "sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
                   }
@@ -31965,6 +32754,119 @@
     {
       "archive_data": [
         {
+          "url": "https://static.crates.io/crates/poly1305/poly1305-0.9.1.crate",
+          "path": null,
+          "bytes": 33625,
+          "sha256": "6e2d0073b297041425c7c3df6eb4792d598a15323fe63346852b092eca02904c",
+          "acquisition": "owner decision 2026-12-09 (RustSec upgrade U1: packages updated on the owner's word); one GET, checksum equals the Cargo.lock entry and the crates.io index"
+        }
+      ],
+      "checksum": "6e2d0073b297041425c7c3df6eb4792d598a15323fe63346852b092eca02904c",
+      "classification": "package-complete",
+      "declared_license": "Apache-2.0 OR MIT",
+      "materials": [
+        {
+          "archive_member": "poly1305-0.9.1/LICENSE-APACHE",
+          "member_bytes": 10849,
+          "member_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
+          "byte_range": [
+            0,
+            10849
+          ],
+          "material_path": "packages/added-1209/part-2/poly1305-0.9.1/terms/LICENSE-APACHE",
+          "material_bytes": 10849,
+          "material_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
+          "slice_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
+          "role": "package_terms",
+          "kind": "package_terms",
+          "archive_index": 285,
+          "source_relative_path": "LICENSE-APACHE"
+        },
+        {
+          "archive_member": "poly1305-0.9.1/LICENSE-MIT",
+          "member_bytes": 1082,
+          "member_sha256": "b67acfaaf787b346e1d3bf7654b4fabfd20360fdeb4351cc5e9d624147824527",
+          "byte_range": [
+            0,
+            1082
+          ],
+          "material_path": "packages/added-1209/part-2/poly1305-0.9.1/terms/LICENSE-MIT",
+          "material_bytes": 1082,
+          "material_sha256": "b67acfaaf787b346e1d3bf7654b4fabfd20360fdeb4351cc5e9d624147824527",
+          "slice_sha256": "b67acfaaf787b346e1d3bf7654b4fabfd20360fdeb4351cc5e9d624147824527",
+          "role": "package_terms",
+          "kind": "package_terms",
+          "archive_index": 285,
+          "source_relative_path": "LICENSE-MIT"
+        }
+      ],
+      "name": "poly1305",
+      "nested_lock": false,
+      "proposed_url": "https://static.crates.io/crates/poly1305/poly1305-0.9.1.crate",
+      "root_lock": true,
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.9.1",
+      "manifest_evidence": [
+        {
+          "archive_member": "poly1305-0.9.1/Cargo.toml",
+          "bytes": 2708,
+          "sha256": "bd40211f26290e368265bbe25a76783023b61cddcb2cec6a017210ef212c4ce5",
+          "license": "Apache-2.0 OR MIT",
+          "license_file": null
+        }
+      ],
+      "archive_member_count": 27,
+      "decoded_tar_bytes": 197632,
+      "review_note": "Authentic package-scope text supplies at least one complete alternative per declared expression group. This is not legal clearance, distribution sufficiency, or an OR-choice conclusion.",
+      "terms_evidence": {
+        "scope_note": "Authentic text availability only; not a legal choice/election, clearance, or sufficiency determination.",
+        "declared_expression": "Apache-2.0 OR MIT",
+        "groups": [
+          {
+            "expression_group": "Apache-2.0 OR MIT",
+            "alternatives": [
+              {
+                "expression": "Apache-2.0",
+                "identifiers": [
+                  "Apache-2.0"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "archive_member": "poly1305-0.9.1/LICENSE-APACHE",
+                    "material_path": "packages/added-1209/part-2/poly1305-0.9.1/terms/LICENSE-APACHE",
+                    "role": "package_terms",
+                    "sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
+                  }
+                ],
+                "unestablished_reason": null
+              },
+              {
+                "expression": "MIT",
+                "identifiers": [
+                  "MIT"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "archive_member": "poly1305-0.9.1/LICENSE-MIT",
+                    "material_path": "packages/added-1209/part-2/poly1305-0.9.1/terms/LICENSE-MIT",
+                    "role": "package_terms",
+                    "sha256": "b67acfaaf787b346e1d3bf7654b4fabfd20360fdeb4351cc5e9d624147824527"
+                  }
+                ],
+                "unestablished_reason": null
+              }
+            ],
+            "satisfied_by_available_text": true
+          }
+        ],
+        "component_scoped_text": []
+      }
+    },
+    {
+      "archive_data": [
+        {
           "receipt_index": 286,
           "url": "https://static.crates.io/crates/polyval/polyval-0.6.2.crate",
           "path": "notices-registry-authorized-1109/0286.crate",
@@ -32064,6 +32966,119 @@
                     "material_path": "packages/m-r/registry-supplement/p/range-o-to-r/o/l/y/v/a/l/package/0.6.2/terms/LICENSE-MIT",
                     "role": "package_terms",
                     "sha256": "a291b6910744d262a9e953c3b5868d74510e20161359f649a11e1791fde84fcd"
+                  }
+                ],
+                "unestablished_reason": null
+              }
+            ],
+            "satisfied_by_available_text": true
+          }
+        ],
+        "component_scoped_text": []
+      }
+    },
+    {
+      "archive_data": [
+        {
+          "url": "https://static.crates.io/crates/polyval/polyval-0.7.3.crate",
+          "path": null,
+          "bytes": 26284,
+          "sha256": "f0fa31d631f2b2cb2a544d0aa321ce847a94764d701ca2becc411138b93d49cd",
+          "acquisition": "owner decision 2026-12-09 (RustSec upgrade U1: packages updated on the owner's word); one GET, checksum equals the Cargo.lock entry and the crates.io index"
+        }
+      ],
+      "checksum": "f0fa31d631f2b2cb2a544d0aa321ce847a94764d701ca2becc411138b93d49cd",
+      "classification": "package-complete",
+      "declared_license": "Apache-2.0 OR MIT",
+      "materials": [
+        {
+          "archive_member": "polyval-0.7.3/LICENSE-APACHE",
+          "member_bytes": 10849,
+          "member_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
+          "byte_range": [
+            0,
+            10849
+          ],
+          "material_path": "packages/added-1209/part-2/polyval-0.7.3/terms/LICENSE-APACHE",
+          "material_bytes": 10849,
+          "material_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
+          "slice_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
+          "role": "package_terms",
+          "kind": "package_terms",
+          "archive_index": 286,
+          "source_relative_path": "LICENSE-APACHE"
+        },
+        {
+          "archive_member": "polyval-0.7.3/LICENSE-MIT",
+          "member_bytes": 1082,
+          "member_sha256": "b8c6939380a400f53e11923d50fcc4dd2fa1ba8339fd9d04cda38a0251b6c9b0",
+          "byte_range": [
+            0,
+            1082
+          ],
+          "material_path": "packages/added-1209/part-2/polyval-0.7.3/terms/LICENSE-MIT",
+          "material_bytes": 1082,
+          "material_sha256": "b8c6939380a400f53e11923d50fcc4dd2fa1ba8339fd9d04cda38a0251b6c9b0",
+          "slice_sha256": "b8c6939380a400f53e11923d50fcc4dd2fa1ba8339fd9d04cda38a0251b6c9b0",
+          "role": "package_terms",
+          "kind": "package_terms",
+          "archive_index": 286,
+          "source_relative_path": "LICENSE-MIT"
+        }
+      ],
+      "name": "polyval",
+      "nested_lock": false,
+      "proposed_url": "https://static.crates.io/crates/polyval/polyval-0.7.3.crate",
+      "root_lock": true,
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.7.3",
+      "manifest_evidence": [
+        {
+          "archive_member": "polyval-0.7.3/Cargo.toml",
+          "bytes": 3130,
+          "sha256": "e8dc04416390a2788d2a3846c0c4d33a579d2c651f07ecd982a90940c78de858",
+          "license": "Apache-2.0 OR MIT",
+          "license_file": null
+        }
+      ],
+      "archive_member_count": 22,
+      "decoded_tar_bytes": 109568,
+      "review_note": "Authentic package-scope text supplies at least one complete alternative per declared expression group. This is not legal clearance, distribution sufficiency, or an OR-choice conclusion.",
+      "terms_evidence": {
+        "scope_note": "Authentic text availability only; not a legal choice/election, clearance, or sufficiency determination.",
+        "declared_expression": "Apache-2.0 OR MIT",
+        "groups": [
+          {
+            "expression_group": "Apache-2.0 OR MIT",
+            "alternatives": [
+              {
+                "expression": "Apache-2.0",
+                "identifiers": [
+                  "Apache-2.0"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "archive_member": "polyval-0.7.3/LICENSE-APACHE",
+                    "material_path": "packages/added-1209/part-2/polyval-0.7.3/terms/LICENSE-APACHE",
+                    "role": "package_terms",
+                    "sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
+                  }
+                ],
+                "unestablished_reason": null
+              },
+              {
+                "expression": "MIT",
+                "identifiers": [
+                  "MIT"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "archive_member": "polyval-0.7.3/LICENSE-MIT",
+                    "material_path": "packages/added-1209/part-2/polyval-0.7.3/terms/LICENSE-MIT",
+                    "role": "package_terms",
+                    "sha256": "b8c6939380a400f53e11923d50fcc4dd2fa1ba8339fd9d04cda38a0251b6c9b0"
                   }
                 ],
                 "unestablished_reason": null
@@ -36553,26 +37568,26 @@
     {
       "archive_data": [
         {
-          "receipt_index": 324,
-          "url": "https://static.crates.io/crates/rustix/rustix-1.1.5.crate",
-          "path": "notices-registry-authorized-1109/0324.crate",
-          "bytes": 425681,
-          "sha256": "891efababe418670775f199f0d233d84843c227a0949a883ce15b37c78d6629d"
+          "url": "https://static.crates.io/crates/rustix/rustix-1.1.6.crate",
+          "path": null,
+          "bytes": 426484,
+          "sha256": "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa",
+          "acquisition": "owner decision 2026-12-09 (RustSec upgrade U1: packages updated on the owner's word); one GET, checksum equals the Cargo.lock entry and the crates.io index"
         }
       ],
-      "checksum": "891efababe418670775f199f0d233d84843c227a0949a883ce15b37c78d6629d",
+      "checksum": "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa",
       "classification": "package-complete",
       "declared_license": "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT",
       "materials": [
         {
-          "archive_member": "rustix-1.1.5/COPYRIGHT",
+          "archive_member": "rustix-1.1.6/COPYRIGHT",
           "member_bytes": 853,
           "member_sha256": "377c2e7c53250cc5905c0b0532d35973392af16ffb9596a41d99d202cf3617c9",
           "byte_range": [
             0,
             853
           ],
-          "material_path": "packages/m-r/registry-supplement/r/range-u-to-y/u/s/t/i/x/package/1.1.5/terms/COPYRIGHT",
+          "material_path": "packages/added-1209/part-2/rustix-1.1.6/terms/COPYRIGHT",
           "material_bytes": 853,
           "material_sha256": "377c2e7c53250cc5905c0b0532d35973392af16ffb9596a41d99d202cf3617c9",
           "slice_sha256": "377c2e7c53250cc5905c0b0532d35973392af16ffb9596a41d99d202cf3617c9",
@@ -36582,14 +37597,14 @@
           "source_relative_path": "COPYRIGHT"
         },
         {
-          "archive_member": "rustix-1.1.5/LICENSE-APACHE",
+          "archive_member": "rustix-1.1.6/LICENSE-APACHE",
           "member_bytes": 10847,
           "member_sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
           "byte_range": [
             0,
             10847
           ],
-          "material_path": "packages/m-r/registry-supplement/r/range-u-to-y/u/s/t/i/x/package/1.1.5/terms/LICENSE-APACHE",
+          "material_path": "packages/added-1209/part-2/rustix-1.1.6/terms/LICENSE-APACHE",
           "material_bytes": 10847,
           "material_sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
           "slice_sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
@@ -36599,14 +37614,14 @@
           "source_relative_path": "LICENSE-APACHE"
         },
         {
-          "archive_member": "rustix-1.1.5/LICENSE-Apache-2.0_WITH_LLVM-exception",
+          "archive_member": "rustix-1.1.6/LICENSE-Apache-2.0_WITH_LLVM-exception",
           "member_bytes": 12243,
           "member_sha256": "268872b9816f90fd8e85db5a28d33f8150ebb8dd016653fb39ef1f94f2686bc5",
           "byte_range": [
             0,
             12243
           ],
-          "material_path": "packages/m-r/registry-supplement/r/range-u-to-y/u/s/t/i/x/package/1.1.5/terms/LICENSE-Apache-2.0_WITH_LLVM-exception",
+          "material_path": "packages/added-1209/part-2/rustix-1.1.6/terms/LICENSE-Apache-2.0_WITH_LLVM-exception",
           "material_bytes": 12243,
           "material_sha256": "268872b9816f90fd8e85db5a28d33f8150ebb8dd016653fb39ef1f94f2686bc5",
           "slice_sha256": "268872b9816f90fd8e85db5a28d33f8150ebb8dd016653fb39ef1f94f2686bc5",
@@ -36616,14 +37631,14 @@
           "source_relative_path": "LICENSE-Apache-2.0_WITH_LLVM-exception"
         },
         {
-          "archive_member": "rustix-1.1.5/LICENSE-MIT",
+          "archive_member": "rustix-1.1.6/LICENSE-MIT",
           "member_bytes": 1023,
           "member_sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
           "byte_range": [
             0,
             1023
           ],
-          "material_path": "packages/m-r/registry-supplement/r/range-u-to-y/u/s/t/i/x/package/1.1.5/terms/LICENSE-MIT",
+          "material_path": "packages/added-1209/part-2/rustix-1.1.6/terms/LICENSE-MIT",
           "material_bytes": 1023,
           "material_sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
           "slice_sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
@@ -36635,21 +37650,21 @@
       ],
       "name": "rustix",
       "nested_lock": false,
-      "proposed_url": "https://static.crates.io/crates/rustix/rustix-1.1.5.crate",
+      "proposed_url": "https://static.crates.io/crates/rustix/rustix-1.1.6.crate",
       "root_lock": true,
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "version": "1.1.5",
+      "version": "1.1.6",
       "manifest_evidence": [
         {
-          "archive_member": "rustix-1.1.5/Cargo.toml",
-          "bytes": 10296,
-          "sha256": "f57824af546c008210d8d6d63bc0fe866a3887d06100469448de3432ffa108ec",
+          "archive_member": "rustix-1.1.6/Cargo.toml",
+          "bytes": 10263,
+          "sha256": "43d4bcaf19bf857aaa17ada056e7561a50abdcb3201a1722770948ce050c77cb",
           "license": "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT",
           "license_file": null
         }
       ],
-      "archive_member_count": 331,
-      "decoded_tar_bytes": 2628096,
+      "archive_member_count": 332,
+      "decoded_tar_bytes": 2638336,
       "review_note": "complete MIT/Apache alternatives and LLVM exception applicability described in COPYRIGHT; Authentic package-scope text supplies at least one complete alternative per declared expression group. This is not legal clearance, distribution sufficiency, or an OR-choice conclusion.",
       "terms_evidence": {
         "scope_note": "Authentic text availability only; not a legal choice/election, clearance, or sufficiency determination.",
@@ -36666,8 +37681,8 @@
                 "availability": "available",
                 "evidence": [
                   {
-                    "archive_member": "rustix-1.1.5/LICENSE-Apache-2.0_WITH_LLVM-exception",
-                    "material_path": "packages/m-r/registry-supplement/r/range-u-to-y/u/s/t/i/x/package/1.1.5/terms/LICENSE-Apache-2.0_WITH_LLVM-exception",
+                    "archive_member": "rustix-1.1.6/LICENSE-Apache-2.0_WITH_LLVM-exception",
+                    "material_path": "packages/added-1209/part-2/rustix-1.1.6/terms/LICENSE-Apache-2.0_WITH_LLVM-exception",
                     "role": "package_terms",
                     "sha256": "268872b9816f90fd8e85db5a28d33f8150ebb8dd016653fb39ef1f94f2686bc5"
                   }
@@ -36682,8 +37697,8 @@
                 "availability": "available",
                 "evidence": [
                   {
-                    "archive_member": "rustix-1.1.5/LICENSE-APACHE",
-                    "material_path": "packages/m-r/registry-supplement/r/range-u-to-y/u/s/t/i/x/package/1.1.5/terms/LICENSE-APACHE",
+                    "archive_member": "rustix-1.1.6/LICENSE-APACHE",
+                    "material_path": "packages/added-1209/part-2/rustix-1.1.6/terms/LICENSE-APACHE",
                     "role": "package_terms",
                     "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
                   }
@@ -36698,8 +37713,8 @@
                 "availability": "available",
                 "evidence": [
                   {
-                    "archive_member": "rustix-1.1.5/LICENSE-MIT",
-                    "material_path": "packages/m-r/registry-supplement/r/range-u-to-y/u/s/t/i/x/package/1.1.5/terms/LICENSE-MIT",
+                    "archive_member": "rustix-1.1.6/LICENSE-MIT",
+                    "material_path": "packages/added-1209/part-2/rustix-1.1.6/terms/LICENSE-MIT",
                     "role": "package_terms",
                     "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
                   }
@@ -41121,26 +42136,26 @@
     {
       "archive_data": [
         {
-          "receipt_index": 365,
-          "url": "https://static.crates.io/crates/snow/snow-0.10.0.crate",
-          "path": "notices-registry-authorized-1109/0365.crate",
-          "bytes": 899770,
-          "sha256": "599b506ccc4aff8cf7844bc42cf783009a434c1e26c964432560fb6d6ad02d82"
+          "url": "https://static.crates.io/crates/snow/snow-0.10.2.crate",
+          "path": null,
+          "bytes": 912867,
+          "sha256": "dd7f01aca7063954ab1efe91709da064b8f069ca38324e163472b29c6a2ea445",
+          "acquisition": "owner decision 2026-12-09 (RustSec upgrade U1: packages updated on the owner's word); one GET, checksum equals the Cargo.lock entry and the crates.io index"
         }
       ],
-      "checksum": "599b506ccc4aff8cf7844bc42cf783009a434c1e26c964432560fb6d6ad02d82",
+      "checksum": "dd7f01aca7063954ab1efe91709da064b8f069ca38324e163472b29c6a2ea445",
       "classification": "package-complete",
       "declared_license": "Apache-2.0 OR MIT",
       "materials": [
         {
-          "archive_member": "snow-0.10.0/LICENSE-APACHE",
+          "archive_member": "snow-0.10.2/LICENSE-APACHE",
           "member_bytes": 9725,
           "member_sha256": "25a9014ab0838dec94e22f7598e115e9e55b8360044ef6e30dcda5679d268275",
           "byte_range": [
             0,
             9725
           ],
-          "material_path": "packages/s-z/registry-supplement/range-s-to-x/s/range-m-to-u/n/o/w/package/0.10.0/terms/LICENSE-APACHE",
+          "material_path": "packages/added-1209/part-2/snow-0.10.2/terms/LICENSE-APACHE",
           "material_bytes": 9725,
           "material_sha256": "25a9014ab0838dec94e22f7598e115e9e55b8360044ef6e30dcda5679d268275",
           "slice_sha256": "25a9014ab0838dec94e22f7598e115e9e55b8360044ef6e30dcda5679d268275",
@@ -41150,14 +42165,14 @@
           "source_relative_path": "LICENSE-APACHE"
         },
         {
-          "archive_member": "snow-0.10.0/LICENSE-MIT",
+          "archive_member": "snow-0.10.2/LICENSE-MIT",
           "member_bytes": 1069,
           "member_sha256": "dd6a6177e441f98b36c8e0e92e399a90e94fe09c3fed92d8bf21fe00a840a6ed",
           "byte_range": [
             0,
             1069
           ],
-          "material_path": "packages/s-z/registry-supplement/range-s-to-x/s/range-m-to-u/n/o/w/package/0.10.0/terms/LICENSE-MIT",
+          "material_path": "packages/added-1209/part-2/snow-0.10.2/terms/LICENSE-MIT",
           "material_bytes": 1069,
           "material_sha256": "dd6a6177e441f98b36c8e0e92e399a90e94fe09c3fed92d8bf21fe00a840a6ed",
           "slice_sha256": "dd6a6177e441f98b36c8e0e92e399a90e94fe09c3fed92d8bf21fe00a840a6ed",
@@ -41169,21 +42184,21 @@
       ],
       "name": "snow",
       "nested_lock": false,
-      "proposed_url": "https://static.crates.io/crates/snow/snow-0.10.0.crate",
+      "proposed_url": "https://static.crates.io/crates/snow/snow-0.10.2.crate",
       "root_lock": true,
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "version": "0.10.0",
+      "version": "0.10.2",
       "manifest_evidence": [
         {
-          "archive_member": "snow-0.10.0/Cargo.toml",
-          "bytes": 4457,
-          "sha256": "009db034d0fb0866cd4147340e2866aabe8c965160536b575d1e7d6dd0e721fa",
+          "archive_member": "snow-0.10.2/Cargo.toml",
+          "bytes": 4476,
+          "sha256": "b7b12ebd40a929234eb963025ec4a949d697a7edc4a13859d9058177d4898896",
           "license": "Apache-2.0 OR MIT",
           "license_file": null
         }
       ],
-      "archive_member_count": 41,
-      "decoded_tar_bytes": 3402752,
+      "archive_member_count": 42,
+      "decoded_tar_bytes": 3424256,
       "review_note": "Authentic package-scope text supplies at least one complete alternative per declared expression group. This is not legal clearance, distribution sufficiency, or an OR-choice conclusion.",
       "terms_evidence": {
         "scope_note": "Authentic text availability only; not a legal choice/election, clearance, or sufficiency determination.",
@@ -41200,8 +42215,8 @@
                 "availability": "available",
                 "evidence": [
                   {
-                    "archive_member": "snow-0.10.0/LICENSE-APACHE",
-                    "material_path": "packages/s-z/registry-supplement/range-s-to-x/s/range-m-to-u/n/o/w/package/0.10.0/terms/LICENSE-APACHE",
+                    "archive_member": "snow-0.10.2/LICENSE-APACHE",
+                    "material_path": "packages/added-1209/part-2/snow-0.10.2/terms/LICENSE-APACHE",
                     "role": "package_terms",
                     "sha256": "25a9014ab0838dec94e22f7598e115e9e55b8360044ef6e30dcda5679d268275"
                   }
@@ -41216,8 +42231,8 @@
                 "availability": "available",
                 "evidence": [
                   {
-                    "archive_member": "snow-0.10.0/LICENSE-MIT",
-                    "material_path": "packages/s-z/registry-supplement/range-s-to-x/s/range-m-to-u/n/o/w/package/0.10.0/terms/LICENSE-MIT",
+                    "archive_member": "snow-0.10.2/LICENSE-MIT",
+                    "material_path": "packages/added-1209/part-2/snow-0.10.2/terms/LICENSE-MIT",
                     "role": "package_terms",
                     "sha256": "dd6a6177e441f98b36c8e0e92e399a90e94fe09c3fed92d8bf21fe00a840a6ed"
                   }
@@ -47369,6 +48384,119 @@
                   {
                     "archive_member": "universal-hash-0.5.1/LICENSE-APACHE",
                     "material_path": "packages/s-z/registry-supplement/range-s-to-x/u/n/i/v/e/r/s/a/l/hyphen/h/a/s/h/package/0.5.1/terms/LICENSE-APACHE",
+                    "role": "package_terms",
+                    "sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
+                  }
+                ],
+                "unestablished_reason": null
+              }
+            ],
+            "satisfied_by_available_text": true
+          }
+        ],
+        "component_scoped_text": []
+      }
+    },
+    {
+      "archive_data": [
+        {
+          "url": "https://static.crates.io/crates/universal-hash/universal-hash-0.6.1.crate",
+          "path": null,
+          "bytes": 9478,
+          "sha256": "f4987bdc12753382e0bec4a65c50738ffaabc998b9cdd1f952fb5f39b0048a96",
+          "acquisition": "owner decision 2026-12-09 (RustSec upgrade U1: packages updated on the owner's word); one GET, checksum equals the Cargo.lock entry and the crates.io index"
+        }
+      ],
+      "checksum": "f4987bdc12753382e0bec4a65c50738ffaabc998b9cdd1f952fb5f39b0048a96",
+      "classification": "package-complete",
+      "declared_license": "MIT OR Apache-2.0",
+      "materials": [
+        {
+          "archive_member": "universal-hash-0.6.1/LICENSE-APACHE",
+          "member_bytes": 10849,
+          "member_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
+          "byte_range": [
+            0,
+            10849
+          ],
+          "material_path": "packages/added-1209/part-3/universal-hash-0.6.1/terms/LICENSE-APACHE",
+          "material_bytes": 10849,
+          "material_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
+          "slice_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
+          "role": "package_terms",
+          "kind": "package_terms",
+          "archive_index": 425,
+          "source_relative_path": "LICENSE-APACHE"
+        },
+        {
+          "archive_member": "universal-hash-0.6.1/LICENSE-MIT",
+          "member_bytes": 1070,
+          "member_sha256": "efa52eb70a774b62c50cf50f5e57e2625c29d375d09b91132f4f020e47b9944e",
+          "byte_range": [
+            0,
+            1070
+          ],
+          "material_path": "packages/added-1209/part-3/universal-hash-0.6.1/terms/LICENSE-MIT",
+          "material_bytes": 1070,
+          "material_sha256": "efa52eb70a774b62c50cf50f5e57e2625c29d375d09b91132f4f020e47b9944e",
+          "slice_sha256": "efa52eb70a774b62c50cf50f5e57e2625c29d375d09b91132f4f020e47b9944e",
+          "role": "package_terms",
+          "kind": "package_terms",
+          "archive_index": 425,
+          "source_relative_path": "LICENSE-MIT"
+        }
+      ],
+      "name": "universal-hash",
+      "nested_lock": false,
+      "proposed_url": "https://static.crates.io/crates/universal-hash/universal-hash-0.6.1.crate",
+      "root_lock": true,
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.6.1",
+      "manifest_evidence": [
+        {
+          "archive_member": "universal-hash-0.6.1/Cargo.toml",
+          "bytes": 2296,
+          "sha256": "61fa1dc4e3e5ae5ff7463a2f4852f080510c15e19c51ead403528c0a1c94f12c",
+          "license": "MIT OR Apache-2.0",
+          "license_file": null
+        }
+      ],
+      "archive_member_count": 9,
+      "decoded_tar_bytes": 34304,
+      "review_note": "Authentic package-scope text supplies at least one complete alternative per declared expression group. This is not legal clearance, distribution sufficiency, or an OR-choice conclusion.",
+      "terms_evidence": {
+        "scope_note": "Authentic text availability only; not a legal choice/election, clearance, or sufficiency determination.",
+        "declared_expression": "MIT OR Apache-2.0",
+        "groups": [
+          {
+            "expression_group": "MIT OR Apache-2.0",
+            "alternatives": [
+              {
+                "expression": "MIT",
+                "identifiers": [
+                  "MIT"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "archive_member": "universal-hash-0.6.1/LICENSE-MIT",
+                    "material_path": "packages/added-1209/part-3/universal-hash-0.6.1/terms/LICENSE-MIT",
+                    "role": "package_terms",
+                    "sha256": "efa52eb70a774b62c50cf50f5e57e2625c29d375d09b91132f4f020e47b9944e"
+                  }
+                ],
+                "unestablished_reason": null
+              },
+              {
+                "expression": "Apache-2.0",
+                "identifiers": [
+                  "Apache-2.0"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "archive_member": "universal-hash-0.6.1/LICENSE-APACHE",
+                    "material_path": "packages/added-1209/part-3/universal-hash-0.6.1/terms/LICENSE-APACHE",
                     "role": "package_terms",
                     "sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
                   }
@@ -57010,6 +58138,593 @@
         ],
         "component_scoped_text": []
       }
+    },
+    {
+      "archive_data": [
+        {
+          "receipt_index": 26,
+          "url": "https://static.crates.io/crates/blake2/blake2-0.10.6.crate",
+          "path": "notices-registry-authorized-1109/0026.crate",
+          "bytes": 47234,
+          "sha256": "46502ad458c9a52b69d4d4d32775c788b7a1b85e8bc9d482d92250fc0e3f8efe"
+        }
+      ],
+      "checksum": "46502ad458c9a52b69d4d4d32775c788b7a1b85e8bc9d482d92250fc0e3f8efe",
+      "classification": "package-complete",
+      "declared_license": "MIT OR Apache-2.0",
+      "materials": [
+        {
+          "archive_member": "blake2-0.10.6/LICENSE-APACHE",
+          "member_bytes": 10849,
+          "member_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
+          "byte_range": [
+            0,
+            10849
+          ],
+          "material_path": "packages/a-f/registry-supplement/b/l/a/k/e/2/package/0.10.6/terms/LICENSE-APACHE",
+          "material_bytes": 10849,
+          "material_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
+          "slice_sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
+          "role": "package_terms",
+          "kind": "package_terms",
+          "archive_index": 26,
+          "source_relative_path": "LICENSE-APACHE"
+        },
+        {
+          "archive_member": "blake2-0.10.6/LICENSE-MIT",
+          "member_bytes": 1121,
+          "member_sha256": "9c768944eb4a0422ca2efc25ea9fb2fb9e7fbd3fdb04e86b87366339cb7466db",
+          "byte_range": [
+            0,
+            1121
+          ],
+          "material_path": "packages/a-f/registry-supplement/b/l/a/k/e/2/package/0.10.6/terms/LICENSE-MIT",
+          "material_bytes": 1121,
+          "material_sha256": "9c768944eb4a0422ca2efc25ea9fb2fb9e7fbd3fdb04e86b87366339cb7466db",
+          "slice_sha256": "9c768944eb4a0422ca2efc25ea9fb2fb9e7fbd3fdb04e86b87366339cb7466db",
+          "role": "package_terms",
+          "kind": "package_terms",
+          "archive_index": 26,
+          "source_relative_path": "LICENSE-MIT"
+        }
+      ],
+      "name": "blake2",
+      "nested_lock": false,
+      "proposed_url": "https://static.crates.io/crates/blake2/blake2-0.10.6.crate",
+      "root_lock": false,
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.10.6",
+      "manifest_evidence": [
+        {
+          "archive_member": "blake2-0.10.6/Cargo.toml",
+          "bytes": 1173,
+          "sha256": "44e9d8775828733264ddd041abf6faab096ddc25b4d6138c0274a5c98b000bda",
+          "license": "MIT OR Apache-2.0",
+          "license_file": null
+        }
+      ],
+      "archive_member_count": 27,
+      "decoded_tar_bytes": 179712,
+      "review_note": "Authentic package-scope text supplies at least one complete alternative per declared expression group. This is not legal clearance, distribution sufficiency, or an OR-choice conclusion.",
+      "terms_evidence": {
+        "scope_note": "Authentic text availability only; not a legal choice/election, clearance, or sufficiency determination.",
+        "declared_expression": "MIT OR Apache-2.0",
+        "groups": [
+          {
+            "expression_group": "MIT OR Apache-2.0",
+            "alternatives": [
+              {
+                "expression": "MIT",
+                "identifiers": [
+                  "MIT"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "archive_member": "blake2-0.10.6/LICENSE-MIT",
+                    "material_path": "packages/a-f/registry-supplement/b/l/a/k/e/2/package/0.10.6/terms/LICENSE-MIT",
+                    "role": "package_terms",
+                    "sha256": "9c768944eb4a0422ca2efc25ea9fb2fb9e7fbd3fdb04e86b87366339cb7466db"
+                  }
+                ],
+                "unestablished_reason": null
+              },
+              {
+                "expression": "Apache-2.0",
+                "identifiers": [
+                  "Apache-2.0"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "archive_member": "blake2-0.10.6/LICENSE-APACHE",
+                    "material_path": "packages/a-f/registry-supplement/b/l/a/k/e/2/package/0.10.6/terms/LICENSE-APACHE",
+                    "role": "package_terms",
+                    "sha256": "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5"
+                  }
+                ],
+                "unestablished_reason": null
+              }
+            ],
+            "satisfied_by_available_text": true
+          }
+        ],
+        "component_scoped_text": []
+      },
+      "retired_reason": "Left the resolved graph in the RustSec upgrade U1 (2026-12-09): the lock no longer resolves blake2 0.10.6; the held archive evidence stays bound to receipt index 26."
+    },
+    {
+      "archive_data": [
+        {
+          "receipt_index": 75,
+          "url": "https://static.crates.io/crates/ctutils/ctutils-0.4.3.crate",
+          "path": "notices-registry-authorized-1109/0075.crate",
+          "bytes": 30825,
+          "sha256": "03bb0e1cc970d482d121d9a1744999169b69a07470b3d644a7894e53fcaf4574"
+        }
+      ],
+      "checksum": "03bb0e1cc970d482d121d9a1744999169b69a07470b3d644a7894e53fcaf4574",
+      "classification": "package-complete",
+      "declared_license": "Apache-2.0 OR MIT",
+      "materials": [
+        {
+          "archive_member": "ctutils-0.4.3/LICENSE-APACHE",
+          "member_bytes": 11358,
+          "member_sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "byte_range": [
+            0,
+            11358
+          ],
+          "material_path": "packages/a-f/registry-supplement/c/range-m-to-u/t/u/t/i/l/s/package/0.4.3/terms/LICENSE-APACHE",
+          "material_bytes": 11358,
+          "material_sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "slice_sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "role": "package_terms",
+          "kind": "package_terms",
+          "archive_index": 75,
+          "source_relative_path": "LICENSE-APACHE"
+        },
+        {
+          "archive_member": "ctutils-0.4.3/LICENSE-MIT",
+          "member_bytes": 1082,
+          "member_sha256": "91585c36e4fb9ab4ca0d3dfac5d66d3c0c62cc51f640a0e1196542daf2267eae",
+          "byte_range": [
+            0,
+            1082
+          ],
+          "material_path": "packages/a-f/registry-supplement/c/range-m-to-u/t/u/t/i/l/s/package/0.4.3/terms/LICENSE-MIT",
+          "material_bytes": 1082,
+          "material_sha256": "91585c36e4fb9ab4ca0d3dfac5d66d3c0c62cc51f640a0e1196542daf2267eae",
+          "slice_sha256": "91585c36e4fb9ab4ca0d3dfac5d66d3c0c62cc51f640a0e1196542daf2267eae",
+          "role": "package_terms",
+          "kind": "package_terms",
+          "archive_index": 75,
+          "source_relative_path": "LICENSE-MIT"
+        }
+      ],
+      "name": "ctutils",
+      "nested_lock": false,
+      "proposed_url": "https://static.crates.io/crates/ctutils/ctutils-0.4.3.crate",
+      "root_lock": false,
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.4.3",
+      "manifest_evidence": [
+        {
+          "archive_member": "ctutils-0.4.3/Cargo.toml",
+          "bytes": 2686,
+          "sha256": "141cb7768da2ffe20ddb677b7e05957495c90008ca7b4418f14c2708bdafb6d9",
+          "license": "Apache-2.0 OR MIT",
+          "license_file": null
+        }
+      ],
+      "archive_member_count": 21,
+      "decoded_tar_bytes": 156672,
+      "review_note": "Authentic package-scope text supplies at least one complete alternative per declared expression group. This is not legal clearance, distribution sufficiency, or an OR-choice conclusion.",
+      "terms_evidence": {
+        "scope_note": "Authentic text availability only; not a legal choice/election, clearance, or sufficiency determination.",
+        "declared_expression": "Apache-2.0 OR MIT",
+        "groups": [
+          {
+            "expression_group": "Apache-2.0 OR MIT",
+            "alternatives": [
+              {
+                "expression": "Apache-2.0",
+                "identifiers": [
+                  "Apache-2.0"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "archive_member": "ctutils-0.4.3/LICENSE-APACHE",
+                    "material_path": "packages/a-f/registry-supplement/c/range-m-to-u/t/u/t/i/l/s/package/0.4.3/terms/LICENSE-APACHE",
+                    "role": "package_terms",
+                    "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+                  }
+                ],
+                "unestablished_reason": null
+              },
+              {
+                "expression": "MIT",
+                "identifiers": [
+                  "MIT"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "archive_member": "ctutils-0.4.3/LICENSE-MIT",
+                    "material_path": "packages/a-f/registry-supplement/c/range-m-to-u/t/u/t/i/l/s/package/0.4.3/terms/LICENSE-MIT",
+                    "role": "package_terms",
+                    "sha256": "91585c36e4fb9ab4ca0d3dfac5d66d3c0c62cc51f640a0e1196542daf2267eae"
+                  }
+                ],
+                "unestablished_reason": null
+              }
+            ],
+            "satisfied_by_available_text": true
+          }
+        ],
+        "component_scoped_text": []
+      },
+      "retired_reason": "Left the resolved graph in the RustSec upgrade U1 (2026-12-09): the lock no longer resolves ctutils 0.4.3; the held archive evidence stays bound to receipt index 75."
+    },
+    {
+      "archive_data": [
+        {
+          "receipt_index": 78,
+          "url": "https://static.crates.io/crates/curve25519-dalek/curve25519-dalek-5.0.0.crate",
+          "path": "notices-registry-authorized-1109/0078.crate",
+          "bytes": 350408,
+          "sha256": "b5eed333089e2e1c1ac8c6c0398e5e2497b4c9926ca6d0365ed1e099afa5bc23"
+        }
+      ],
+      "checksum": "b5eed333089e2e1c1ac8c6c0398e5e2497b4c9926ca6d0365ed1e099afa5bc23",
+      "classification": "package-complete",
+      "declared_license": "BSD-3-Clause",
+      "materials": [
+        {
+          "archive_member": "curve25519-dalek-5.0.0/LICENSE",
+          "member_bytes": 1559,
+          "member_sha256": "403c53069750101aeb9df7e15f127056ceaf7e4e92d0b919a1f4c084afd5f1d4",
+          "byte_range": [
+            0,
+            1559
+          ],
+          "material_path": "packages/a-f/registry-supplement/c/range-m-to-u/u/r/v/e/2/5/5/1/9/hyphen/d/a/l/e/k/package/5.0.0/terms/LICENSE",
+          "material_bytes": 1559,
+          "material_sha256": "403c53069750101aeb9df7e15f127056ceaf7e4e92d0b919a1f4c084afd5f1d4",
+          "slice_sha256": "403c53069750101aeb9df7e15f127056ceaf7e4e92d0b919a1f4c084afd5f1d4",
+          "role": "package_terms",
+          "kind": "package_terms",
+          "archive_index": 78,
+          "source_relative_path": "LICENSE"
+        }
+      ],
+      "name": "curve25519-dalek",
+      "nested_lock": false,
+      "proposed_url": "https://static.crates.io/crates/curve25519-dalek/curve25519-dalek-5.0.0.crate",
+      "root_lock": false,
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "5.0.0",
+      "manifest_evidence": [
+        {
+          "archive_member": "curve25519-dalek-5.0.0/Cargo.toml",
+          "bytes": 3816,
+          "sha256": "a11061e5d76b2a9696bbd5eb3ef4002fe3d1a402db82100c729bb75fb2bd4367",
+          "license": "BSD-3-Clause",
+          "license_file": null
+        }
+      ],
+      "archive_member_count": 74,
+      "decoded_tar_bytes": 1493504,
+      "review_note": "Authentic package-scope text supplies at least one complete alternative per declared expression group. This is not legal clearance, distribution sufficiency, or an OR-choice conclusion.",
+      "terms_evidence": {
+        "scope_note": "Authentic text availability only; not a legal choice/election, clearance, or sufficiency determination.",
+        "declared_expression": "BSD-3-Clause",
+        "groups": [
+          {
+            "expression_group": "BSD-3-Clause",
+            "alternatives": [
+              {
+                "expression": "BSD-3-Clause",
+                "identifiers": [
+                  "BSD-3-Clause"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "archive_member": "curve25519-dalek-5.0.0/LICENSE",
+                    "material_path": "packages/a-f/registry-supplement/c/range-m-to-u/u/r/v/e/2/5/5/1/9/hyphen/d/a/l/e/k/package/5.0.0/terms/LICENSE",
+                    "role": "package_terms",
+                    "sha256": "403c53069750101aeb9df7e15f127056ceaf7e4e92d0b919a1f4c084afd5f1d4"
+                  }
+                ],
+                "unestablished_reason": null
+              }
+            ],
+            "satisfied_by_available_text": true
+          }
+        ],
+        "component_scoped_text": []
+      },
+      "retired_reason": "Left the resolved graph in the RustSec upgrade U1 (2026-12-09): the lock no longer resolves curve25519-dalek 5.0.0; the held archive evidence stays bound to receipt index 78."
+    },
+    {
+      "archive_data": [
+        {
+          "receipt_index": 324,
+          "url": "https://static.crates.io/crates/rustix/rustix-1.1.5.crate",
+          "path": "notices-registry-authorized-1109/0324.crate",
+          "bytes": 425681,
+          "sha256": "891efababe418670775f199f0d233d84843c227a0949a883ce15b37c78d6629d"
+        }
+      ],
+      "checksum": "891efababe418670775f199f0d233d84843c227a0949a883ce15b37c78d6629d",
+      "classification": "package-complete",
+      "declared_license": "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT",
+      "materials": [
+        {
+          "archive_member": "rustix-1.1.5/COPYRIGHT",
+          "member_bytes": 853,
+          "member_sha256": "377c2e7c53250cc5905c0b0532d35973392af16ffb9596a41d99d202cf3617c9",
+          "byte_range": [
+            0,
+            853
+          ],
+          "material_path": "packages/m-r/registry-supplement/r/range-u-to-y/u/s/t/i/x/package/1.1.5/terms/COPYRIGHT",
+          "material_bytes": 853,
+          "material_sha256": "377c2e7c53250cc5905c0b0532d35973392af16ffb9596a41d99d202cf3617c9",
+          "slice_sha256": "377c2e7c53250cc5905c0b0532d35973392af16ffb9596a41d99d202cf3617c9",
+          "role": "legal_context",
+          "kind": "legal_context",
+          "archive_index": 324,
+          "source_relative_path": "COPYRIGHT"
+        },
+        {
+          "archive_member": "rustix-1.1.5/LICENSE-APACHE",
+          "member_bytes": 10847,
+          "member_sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+          "byte_range": [
+            0,
+            10847
+          ],
+          "material_path": "packages/m-r/registry-supplement/r/range-u-to-y/u/s/t/i/x/package/1.1.5/terms/LICENSE-APACHE",
+          "material_bytes": 10847,
+          "material_sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+          "slice_sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+          "role": "package_terms",
+          "kind": "package_terms",
+          "archive_index": 324,
+          "source_relative_path": "LICENSE-APACHE"
+        },
+        {
+          "archive_member": "rustix-1.1.5/LICENSE-Apache-2.0_WITH_LLVM-exception",
+          "member_bytes": 12243,
+          "member_sha256": "268872b9816f90fd8e85db5a28d33f8150ebb8dd016653fb39ef1f94f2686bc5",
+          "byte_range": [
+            0,
+            12243
+          ],
+          "material_path": "packages/m-r/registry-supplement/r/range-u-to-y/u/s/t/i/x/package/1.1.5/terms/LICENSE-Apache-2.0_WITH_LLVM-exception",
+          "material_bytes": 12243,
+          "material_sha256": "268872b9816f90fd8e85db5a28d33f8150ebb8dd016653fb39ef1f94f2686bc5",
+          "slice_sha256": "268872b9816f90fd8e85db5a28d33f8150ebb8dd016653fb39ef1f94f2686bc5",
+          "role": "package_terms",
+          "kind": "package_terms",
+          "archive_index": 324,
+          "source_relative_path": "LICENSE-Apache-2.0_WITH_LLVM-exception"
+        },
+        {
+          "archive_member": "rustix-1.1.5/LICENSE-MIT",
+          "member_bytes": 1023,
+          "member_sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+          "byte_range": [
+            0,
+            1023
+          ],
+          "material_path": "packages/m-r/registry-supplement/r/range-u-to-y/u/s/t/i/x/package/1.1.5/terms/LICENSE-MIT",
+          "material_bytes": 1023,
+          "material_sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+          "slice_sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+          "role": "package_terms",
+          "kind": "package_terms",
+          "archive_index": 324,
+          "source_relative_path": "LICENSE-MIT"
+        }
+      ],
+      "name": "rustix",
+      "nested_lock": false,
+      "proposed_url": "https://static.crates.io/crates/rustix/rustix-1.1.5.crate",
+      "root_lock": false,
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "1.1.5",
+      "manifest_evidence": [
+        {
+          "archive_member": "rustix-1.1.5/Cargo.toml",
+          "bytes": 10296,
+          "sha256": "f57824af546c008210d8d6d63bc0fe866a3887d06100469448de3432ffa108ec",
+          "license": "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT",
+          "license_file": null
+        }
+      ],
+      "archive_member_count": 331,
+      "decoded_tar_bytes": 2628096,
+      "review_note": "complete MIT/Apache alternatives and LLVM exception applicability described in COPYRIGHT; Authentic package-scope text supplies at least one complete alternative per declared expression group. This is not legal clearance, distribution sufficiency, or an OR-choice conclusion.",
+      "terms_evidence": {
+        "scope_note": "Authentic text availability only; not a legal choice/election, clearance, or sufficiency determination.",
+        "declared_expression": "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT",
+        "groups": [
+          {
+            "expression_group": "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT",
+            "alternatives": [
+              {
+                "expression": "Apache-2.0 WITH LLVM-exception",
+                "identifiers": [
+                  "Apache-2.0 WITH LLVM-exception"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "archive_member": "rustix-1.1.5/LICENSE-Apache-2.0_WITH_LLVM-exception",
+                    "material_path": "packages/m-r/registry-supplement/r/range-u-to-y/u/s/t/i/x/package/1.1.5/terms/LICENSE-Apache-2.0_WITH_LLVM-exception",
+                    "role": "package_terms",
+                    "sha256": "268872b9816f90fd8e85db5a28d33f8150ebb8dd016653fb39ef1f94f2686bc5"
+                  }
+                ],
+                "unestablished_reason": null
+              },
+              {
+                "expression": "Apache-2.0",
+                "identifiers": [
+                  "Apache-2.0"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "archive_member": "rustix-1.1.5/LICENSE-APACHE",
+                    "material_path": "packages/m-r/registry-supplement/r/range-u-to-y/u/s/t/i/x/package/1.1.5/terms/LICENSE-APACHE",
+                    "role": "package_terms",
+                    "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+                  }
+                ],
+                "unestablished_reason": null
+              },
+              {
+                "expression": "MIT",
+                "identifiers": [
+                  "MIT"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "archive_member": "rustix-1.1.5/LICENSE-MIT",
+                    "material_path": "packages/m-r/registry-supplement/r/range-u-to-y/u/s/t/i/x/package/1.1.5/terms/LICENSE-MIT",
+                    "role": "package_terms",
+                    "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
+                  }
+                ],
+                "unestablished_reason": null
+              }
+            ],
+            "satisfied_by_available_text": true
+          }
+        ],
+        "component_scoped_text": []
+      },
+      "retired_reason": "Left the resolved graph in the RustSec upgrade U1 (2026-12-09): the lock no longer resolves rustix 1.1.5; the held archive evidence stays bound to receipt index 324."
+    },
+    {
+      "archive_data": [
+        {
+          "receipt_index": 365,
+          "url": "https://static.crates.io/crates/snow/snow-0.10.0.crate",
+          "path": "notices-registry-authorized-1109/0365.crate",
+          "bytes": 899770,
+          "sha256": "599b506ccc4aff8cf7844bc42cf783009a434c1e26c964432560fb6d6ad02d82"
+        }
+      ],
+      "checksum": "599b506ccc4aff8cf7844bc42cf783009a434c1e26c964432560fb6d6ad02d82",
+      "classification": "package-complete",
+      "declared_license": "Apache-2.0 OR MIT",
+      "materials": [
+        {
+          "archive_member": "snow-0.10.0/LICENSE-APACHE",
+          "member_bytes": 9725,
+          "member_sha256": "25a9014ab0838dec94e22f7598e115e9e55b8360044ef6e30dcda5679d268275",
+          "byte_range": [
+            0,
+            9725
+          ],
+          "material_path": "packages/s-z/registry-supplement/range-s-to-x/s/range-m-to-u/n/o/w/package/0.10.0/terms/LICENSE-APACHE",
+          "material_bytes": 9725,
+          "material_sha256": "25a9014ab0838dec94e22f7598e115e9e55b8360044ef6e30dcda5679d268275",
+          "slice_sha256": "25a9014ab0838dec94e22f7598e115e9e55b8360044ef6e30dcda5679d268275",
+          "role": "package_terms",
+          "kind": "package_terms",
+          "archive_index": 365,
+          "source_relative_path": "LICENSE-APACHE"
+        },
+        {
+          "archive_member": "snow-0.10.0/LICENSE-MIT",
+          "member_bytes": 1069,
+          "member_sha256": "dd6a6177e441f98b36c8e0e92e399a90e94fe09c3fed92d8bf21fe00a840a6ed",
+          "byte_range": [
+            0,
+            1069
+          ],
+          "material_path": "packages/s-z/registry-supplement/range-s-to-x/s/range-m-to-u/n/o/w/package/0.10.0/terms/LICENSE-MIT",
+          "material_bytes": 1069,
+          "material_sha256": "dd6a6177e441f98b36c8e0e92e399a90e94fe09c3fed92d8bf21fe00a840a6ed",
+          "slice_sha256": "dd6a6177e441f98b36c8e0e92e399a90e94fe09c3fed92d8bf21fe00a840a6ed",
+          "role": "package_terms",
+          "kind": "package_terms",
+          "archive_index": 365,
+          "source_relative_path": "LICENSE-MIT"
+        }
+      ],
+      "name": "snow",
+      "nested_lock": false,
+      "proposed_url": "https://static.crates.io/crates/snow/snow-0.10.0.crate",
+      "root_lock": false,
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.10.0",
+      "manifest_evidence": [
+        {
+          "archive_member": "snow-0.10.0/Cargo.toml",
+          "bytes": 4457,
+          "sha256": "009db034d0fb0866cd4147340e2866aabe8c965160536b575d1e7d6dd0e721fa",
+          "license": "Apache-2.0 OR MIT",
+          "license_file": null
+        }
+      ],
+      "archive_member_count": 41,
+      "decoded_tar_bytes": 3402752,
+      "review_note": "Authentic package-scope text supplies at least one complete alternative per declared expression group. This is not legal clearance, distribution sufficiency, or an OR-choice conclusion.",
+      "terms_evidence": {
+        "scope_note": "Authentic text availability only; not a legal choice/election, clearance, or sufficiency determination.",
+        "declared_expression": "Apache-2.0 OR MIT",
+        "groups": [
+          {
+            "expression_group": "Apache-2.0 OR MIT",
+            "alternatives": [
+              {
+                "expression": "Apache-2.0",
+                "identifiers": [
+                  "Apache-2.0"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "archive_member": "snow-0.10.0/LICENSE-APACHE",
+                    "material_path": "packages/s-z/registry-supplement/range-s-to-x/s/range-m-to-u/n/o/w/package/0.10.0/terms/LICENSE-APACHE",
+                    "role": "package_terms",
+                    "sha256": "25a9014ab0838dec94e22f7598e115e9e55b8360044ef6e30dcda5679d268275"
+                  }
+                ],
+                "unestablished_reason": null
+              },
+              {
+                "expression": "MIT",
+                "identifiers": [
+                  "MIT"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "archive_member": "snow-0.10.0/LICENSE-MIT",
+                    "material_path": "packages/s-z/registry-supplement/range-s-to-x/s/range-m-to-u/n/o/w/package/0.10.0/terms/LICENSE-MIT",
+                    "role": "package_terms",
+                    "sha256": "dd6a6177e441f98b36c8e0e92e399a90e94fe09c3fed92d8bf21fe00a840a6ed"
+                  }
+                ],
+                "unestablished_reason": null
+              }
+            ],
+            "satisfied_by_available_text": true
+          }
+        ],
+        "component_scoped_text": []
+      },
+      "retired_reason": "Left the resolved graph in the RustSec upgrade U1 (2026-12-09): the lock no longer resolves snow 0.10.0; the held archive evidence stays bound to receipt index 365."
     }
   ],
   "identity_fields": [

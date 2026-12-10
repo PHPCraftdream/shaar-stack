@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 from pathlib import Path
 import tomllib
@@ -256,6 +257,15 @@ def lock_packages(lock: dict) -> dict[tuple[str, str, str], dict]:
     return packages
 
 
+def _load_updates() -> dict:
+    """Load the sibling precise/updates.py by path, without sys.path mutation."""
+    path = Path(__file__).resolve().parent / "precise" / "updates.py"
+    spec = importlib.util.spec_from_file_location("publisher_lock_updates", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def audit_lock_delta(before_bytes: bytes, after_bytes: bytes) -> dict[str, list[tuple]]:
     before = lock_packages(tomllib.loads(before_bytes.decode("utf-8")))
     after = lock_packages(tomllib.loads(after_bytes.decode("utf-8")))
@@ -291,11 +301,58 @@ def audit_lock_delta(before_bytes: bytes, after_bytes: bytes) -> dict[str, list[
             key = (name, version, REGISTRY)
             if key not in before or before[key].get("checksum") != checksum:
                 raise ValueError("multibase drop registry identity mismatch before removal: " + name)
+    updates = _load_updates()
+    U1_ADDED_PACKAGES = updates.U1_ADDED_PACKAGES
+    U1_EDGE_CHANGES = updates.U1_EDGE_CHANGES
+    U1_EDGE_RECORDS = updates.U1_EDGE_RECORDS
+    U1_REMOVED_PACKAGES = updates.U1_REMOVED_PACKAGES
+    u1_removed_keys = set(U1_REMOVED_PACKAGES)
+    u1_added_keys = set(U1_ADDED_PACKAGES)
+    u1_edge_changes = {key: (list(old_dependencies), list(new_dependencies))
+                       for key, (old_dependencies, new_dependencies) in U1_EDGE_CHANGES.items()}
+    u1_active = bool((added | removed) & (u1_added_keys | u1_removed_keys))
+    if u1_active:
+        if added != u1_added_keys:
+            raise ValueError("U1 lock delta must add exactly the reviewed set, got: "
+                             f"{sorted(added ^ u1_added_keys)}")
+        if removed != u1_removed_keys:
+            raise ValueError("U1 lock delta must remove exactly the reviewed set, got: "
+                             f"{sorted(removed ^ u1_removed_keys)}")
+        for key, expected in U1_ADDED_PACKAGES.items():
+            if after[key] != expected:
+                raise ValueError(f"U1 added lock package fields mismatch: {key}")
+        # Full exact record commitment: checksum, dependency list, and every
+        # other field must match the reviewed removed record with nothing
+        # extra or missing.
+        for key, expected in U1_REMOVED_PACKAGES.items():
+            if before[key] != expected:
+                raise ValueError(f"U1 removed lock identity mismatch before removal: {key}")
+        retained_changed = {key for key in set(before) & set(after)
+                            if before[key] != after[key]}
+        if retained_changed != set(u1_edge_changes):
+            raise ValueError("U1 retained lock changes must match the reviewed edge set, got: "
+                             f"{sorted(retained_changed ^ set(u1_edge_changes))}")
+        # Exact before/after record commitment per retained changed identity:
+        # binds the committed checksum on both sides plus the full record.
+        for key, (before_commit, after_commit) in U1_EDGE_RECORDS.items():
+            if before[key] != before_commit or after[key] != after_commit:
+                raise ValueError(f"U1 retained lock record commitment mismatch: {key}")
+        for key, (old_dependencies, new_dependencies) in u1_edge_changes.items():
+            old_record, new_record = before[key], after[key]
+            if (old_record.get("dependencies") != old_dependencies
+                    or new_record.get("dependencies") != new_dependencies):
+                raise ValueError(f"U1 reviewed dependency-edge change mismatch: {key}")
+            for field in set(old_record) | set(new_record):
+                if field != "dependencies" and old_record.get(field) != new_record.get(field):
+                    raise ValueError(f"U1 retained lock fields changed beyond dependency "
+                                     f"edges: {key}: {field}")
     permitted_removed = ({dns_old} if dns_old in before and dns_new in after else set())
     if n0_new in after and n0_old in before and before[n0_old].get("checksum") == "e2ab99dfb861450e68853d34ae665243a88b8c493d01ba957321a1e9b2312bbe":
         permitted_removed.add(n0_old)
     if multibase_switch:
         permitted_removed |= multibase_drop_keys | {multibase_old}
+    if u1_active:
+        permitted_removed |= u1_removed_keys
     # Already-adopted prepared multibase (path package): the base45 edge and package leave.
     base45_key = ("base45", "3.2.0", REGISTRY)
     multibase_prune = (not multibase_switch and multibase_new in before and multibase_new in after
@@ -313,6 +370,8 @@ def audit_lock_delta(before_bytes: bytes, after_bytes: bytes) -> dict[str, list[
     permitted_added = ALLOWED_ADDITIONS | set(REVIEWED_TRANSITIVES)
     if multibase_switch:
         permitted_added.add(multibase_new)
+    if u1_active:
+        permitted_added |= u1_added_keys
     unexpected_removed = removed - permitted_removed
     unexpected_added = added - permitted_added
     if unexpected_removed or unexpected_added:
@@ -341,7 +400,9 @@ def audit_lock_delta(before_bytes: bytes, after_bytes: bytes) -> dict[str, list[
     for key in set(before) | set(after):
         old = before.get(key)
         new = after.get(key)
-        if key == shaar_key or key in {dns_old, dns_new} or (multibase_prune and key == multibase_new):
+        if key == shaar_key or key in {dns_old, dns_new} \
+                or (multibase_prune and key == multibase_new) \
+                or (u1_active and key in u1_edge_changes):
             continue
         if old is not None and new is not None and old != new:
             raise ValueError(f"unchanged lock identity changed fields: {key}")
@@ -359,7 +420,7 @@ def audit_lock_delta(before_bytes: bytes, after_bytes: bytes) -> dict[str, list[
             elif old.get("checksum") != checksum or "checksum" in new:
                 raise ValueError("n0-future registry checksum replacement mismatch")
             source_changes.append((old_key, new_key))
-    if shaar_changed:
+    if shaar_changed and not u1_active:
         shaar_old, shaar_new = before[shaar_key], after[shaar_key]
         old_deps = set(shaar_old.get("dependencies", []))
         new_deps = set(shaar_new.get("dependencies", []))
