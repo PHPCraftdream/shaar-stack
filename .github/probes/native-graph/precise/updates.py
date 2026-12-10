@@ -29,6 +29,340 @@ PRECISE_VERSION = re.compile(
     r"(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?")
 
 
+# Reviewed U1 precise-update root lock delta, bound to the exact lock records
+# and checksums from the reviewed candidate receipt (native-graph ci-receipt.json).
+def _lock_record(key, checksum, dependencies):
+    record = {"name": key[0], "version": key[1], "source": key[2], "checksum": checksum}
+    if dependencies is not None:
+        record["dependencies"] = list(dependencies)
+    return record
+
+
+U1_ADDED_PACKAGES = {
+    key: _lock_record(key, checksum, deps)
+    for key, checksum, deps in (
+        (("aead", "0.6.1", graph.REGISTRY),
+         "1973cfbc1a2daf9cf550e74e1f088c28e7f7d8c1e1418fb6c9dc5184b7e84c99",
+         ("crypto-common 0.2.2", "inout 0.2.6")),
+        (("aes", "0.9.4", graph.REGISTRY),
+         "fc0fc36d7440d015b45468ba08a21e80e056ebbd014c611c6298bb7503e04bd1",
+         ("cipher 0.5.2", "cpubits", "cpufeatures 0.3.1")),
+        (("aes-gcm", "0.11.1", graph.REGISTRY),
+         "7f2b8006a0c83f52b62ba44a97b58bf76fe2f70a329e588f67f89691d93d498f",
+         ("aead 0.6.1", "aes 0.9.4", "cipher 0.5.2", "ctr 0.10.1", "ctutils",
+          "ghash 0.6.0")),
+        (("chacha20poly1305", "0.11.0", graph.REGISTRY),
+         "9b89e1c441e926b9c82a8d023f6e1b7ae0adcfaa7d621814e4d60789bac751cb",
+         ("aead 0.6.1", "chacha20 0.10.2", "cipher 0.5.2", "poly1305 0.9.1")),
+        (("cipher", "0.5.2", graph.REGISTRY),
+         "e8cf2a2c93cd704877c0858356ed03480ff301ee950b43f1cbe4573b088bfa6c",
+         ("block-buffer 0.12.1", "crypto-common 0.2.2", "inout 0.2.6")),
+        (("cpubits", "0.1.1", graph.REGISTRY),
+         "15b85f9c39137c3a891689859392b1bd49812121d0d61c9caf00d46ed5ce06ae", None),
+        (("ctr", "0.10.1", graph.REGISTRY),
+         "baaca1c4b237092596f64d571e9db6ce4109c4ef9742e27590f1709594461f21",
+         ("cipher 0.5.2",)),
+        (("ctutils", "0.4.8", graph.REGISTRY),
+         "261af4dc7a06ea8a527a8717d8cbba3417530d6ea14e1edb3de6b67806be474f",
+         ("cmov",)),
+        (("curve25519-dalek", "5.1.0", graph.REGISTRY),
+         "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f",
+         ("cfg-if", "cpufeatures 0.3.1", "curve25519-dalek-derive", "digest 0.11.3",
+          "fiat-crypto 0.3.0", "rand_core 0.10.1", "rustc_version", "serde", "subtle",
+          "zeroize")),
+        (("ghash", "0.6.0", graph.REGISTRY),
+         "2eecf2d5dc9b66b732b97707a0210906b1d30523eb773193ab777c0c84b3e8d5",
+         ("polyval 0.7.3",)),
+        (("inout", "0.2.6", graph.REGISTRY),
+         "3a580c13f0ffc335ef42dd3f6b1a41b726051c5e1656d9a3aa6fddb3c5dfbbf9",
+         ("hybrid-array",)),
+        (("poly1305", "0.9.1", graph.REGISTRY),
+         "6e2d0073b297041425c7c3df6eb4792d598a15323fe63346852b092eca02904c",
+         ("cpufeatures 0.3.1", "universal-hash 0.6.1")),
+        (("polyval", "0.7.3", graph.REGISTRY),
+         "f0fa31d631f2b2cb2a544d0aa321ce847a94764d701ca2becc411138b93d49cd",
+         ("cpubits", "cpufeatures 0.3.1", "universal-hash 0.6.1")),
+        (("rustix", "1.1.6", graph.REGISTRY),
+         "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa",
+         ("bitflags", "errno", "libc", "linux-raw-sys", "windows-sys 0.52.0")),
+        (("snow", "0.10.2", graph.REGISTRY),
+         "dd7f01aca7063954ab1efe91709da064b8f069ca38324e163472b29c6a2ea445",
+         ("aes-gcm 0.11.1", "blake2", "chacha20poly1305 0.11.0", "curve25519-dalek 5.1.0",
+          "getrandom 0.4.3", "ring", "rustc_version", "sha2 0.11.1", "subtle")),
+        (("universal-hash", "0.6.1", graph.REGISTRY),
+         "f4987bdc12753382e0bec4a65c50738ffaabc998b9cdd1f952fb5f39b0048a96",
+         ("crypto-common 0.2.2", "ctutils")),
+    )
+}
+
+
+U1_REMOVED_PACKAGES = {
+    key: _lock_record(key, checksum, deps)
+    for key, checksum, deps in (
+        (("blake2", "0.10.6", graph.REGISTRY),
+         "46502ad458c9a52b69d4d4d32775c788b7a1b85e8bc9d482d92250fc0e3f8efe",
+         ("digest 0.10.7",)),
+        (("ctutils", "0.4.3", graph.REGISTRY),
+         "03bb0e1cc970d482d121d9a1744999169b69a07470b3d644a7894e53fcaf4574", ("cmov",)),
+        (("curve25519-dalek", "5.0.0", graph.REGISTRY),
+         "b5eed333089e2e1c1ac8c6c0398e5e2497b4c9926ca6d0365ed1e099afa5bc23",
+         ("cfg-if", "cpufeatures 0.3.1", "curve25519-dalek-derive", "digest 0.11.3",
+          "fiat-crypto 0.3.0", "rand_core 0.10.1", "rustc_version", "serde", "subtle",
+          "zeroize")),
+        (("rustix", "1.1.5", graph.REGISTRY),
+         "891efababe418670775f199f0d233d84843c227a0949a883ce15b37c78d6629d",
+         ("bitflags", "errno", "libc", "linux-raw-sys", "windows-sys 0.61.2")),
+        (("snow", "0.10.0", graph.REGISTRY),
+         "599b506ccc4aff8cf7844bc42cf783009a434c1e26c964432560fb6d6ad02d82",
+         ("aes-gcm", "blake2 0.10.6", "chacha20poly1305", "curve25519-dalek 4.1.3",
+          "getrandom 0.3.4", "ring", "rustc_version", "sha2 0.10.9", "subtle")),
+    )
+}
+
+
+U1_EDGE_CHANGES = {
+    ("aes", "0.8.4", graph.REGISTRY): (
+        ("cfg-if", "cipher", "cpufeatures 0.2.17"),
+        ("cfg-if", "cipher 0.4.4", "cpufeatures 0.2.17")),
+    ("aes-gcm", "0.10.3", graph.REGISTRY): (
+        ("aead", "aes", "cipher", "ctr", "ghash", "subtle"),
+        ("aead 0.5.2", "aes 0.8.4", "cipher 0.4.4", "ctr 0.9.2", "ghash 0.5.1", "subtle")),
+    ("argon2", "0.6.0", graph.REGISTRY): (
+        ("base64ct", "blake2 0.11.0", "cpufeatures 0.3.1", "zeroize"),
+        ("base64ct", "blake2", "cpufeatures 0.3.1", "zeroize")),
+    ("chacha20", "0.9.1", graph.REGISTRY): (
+        ("cfg-if", "cipher", "cpufeatures 0.2.17"),
+        ("cfg-if", "cipher 0.4.4", "cpufeatures 0.2.17")),
+    ("chacha20", "0.10.2", graph.REGISTRY): (
+        ("cfg-if", "cpufeatures 0.3.1", "rand_core 0.10.1"),
+        ("cfg-if", "cipher 0.5.2", "cpufeatures 0.3.1", "rand_core 0.10.1")),
+    ("chacha20poly1305", "0.10.1", graph.REGISTRY): (
+        ("aead", "chacha20 0.9.1", "cipher", "poly1305", "zeroize"),
+        ("aead 0.5.2", "chacha20 0.9.1", "cipher 0.4.4", "poly1305 0.8.0", "zeroize")),
+    ("cipher", "0.4.4", graph.REGISTRY): (
+        ("crypto-common 0.1.7", "inout", "zeroize"),
+        ("crypto-common 0.1.7", "inout 0.1.4", "zeroize")),
+    ("crypto_box", "0.9.1", graph.REGISTRY): (
+        ("aead", "crypto_secretbox", "curve25519-dalek 4.1.3", "salsa20", "subtle", "zeroize"),
+        ("aead 0.5.2", "crypto_secretbox", "curve25519-dalek 4.1.3", "salsa20", "subtle",
+         "zeroize")),
+    ("crypto_secretbox", "0.1.1", graph.REGISTRY): (
+        ("aead", "cipher", "generic-array", "poly1305", "salsa20", "subtle", "zeroize"),
+        ("aead 0.5.2", "cipher 0.4.4", "generic-array", "poly1305 0.8.0", "salsa20", "subtle",
+         "zeroize")),
+    ("ctr", "0.9.2", graph.REGISTRY): (("cipher",), ("cipher 0.4.4",)),
+    ("digest", "0.10.7", graph.REGISTRY): (
+        ("block-buffer 0.10.4", "crypto-common 0.1.7", "subtle"),
+        ("block-buffer 0.10.4", "crypto-common 0.1.7")),
+    ("ed25519-dalek", "3.0.0", graph.REGISTRY): (
+        ("curve25519-dalek 5.0.0", "ed25519 3.0.0", "rand_core 0.10.1", "serde",
+         "sha2 0.11.1", "signature 3.0.0", "subtle", "zeroize"),
+        ("curve25519-dalek 5.1.0", "ed25519 3.0.0", "rand_core 0.10.1", "serde",
+         "sha2 0.11.1", "signature 3.0.0", "subtle", "zeroize")),
+    ("errno", "0.3.14", graph.REGISTRY): (
+        ("libc", "windows-sys 0.61.2"), ("libc", "windows-sys 0.52.0")),
+    ("ghash", "0.5.1", graph.REGISTRY): (
+        ("opaque-debug", "polyval"), ("opaque-debug", "polyval 0.6.2")),
+    ("iroh-base", "1.3.0", graph.REGISTRY): (
+        ("curve25519-dalek 5.0.0", "data-encoding", "data-encoding-macro", "derive_more",
+         "ed25519-dalek 3.0.0", "getrandom 0.4.3", "n0-error", "rand 0.10.3", "serde", "url",
+         "zeroize"),
+        ("curve25519-dalek 5.1.0", "data-encoding", "data-encoding-macro", "derive_more",
+         "ed25519-dalek 3.0.0", "getrandom 0.4.3", "n0-error", "rand 0.10.3", "serde", "url",
+         "zeroize")),
+    ("ironwood", "0.2.1", "path"): (
+        ("async-trait", "bytes", "crypto_box", "curve25519-dalek 5.0.0",
+         "ed25519-dalek 2.2.0", "hex", "murmur3", "rand 0.8.8", "rustc-hash", "sha2 0.11.1",
+         "thiserror 2.0.21", "tokio", "tokio-util", "tracing"),
+        ("async-trait", "bytes", "crypto_box", "curve25519-dalek 5.1.0",
+         "ed25519-dalek 2.2.0", "hex", "murmur3", "rand 0.8.8", "rustc-hash", "sha2 0.11.1",
+         "thiserror 2.0.21", "tokio", "tokio-util", "tracing")),
+    ("noq-proto", "1.3.0", "path"): (
+        ("aes-gcm", "bytes", "derive_more", "enum-assoc", "getrandom 0.4.3", "identity-hash",
+         "lru-slab", "rand 0.10.3", "rand_pcg", "ring", "rustc-hash", "rustls",
+         "rustls-pki-types", "slab", "sorted-index-buffer", "thiserror 2.0.21", "tinyvec",
+         "tracing", "web-time"),
+        ("aes-gcm 0.10.3", "bytes", "derive_more", "enum-assoc", "getrandom 0.4.3",
+         "identity-hash", "lru-slab", "rand 0.10.3", "rand_pcg", "ring", "rustc-hash",
+         "rustls", "rustls-pki-types", "slab", "sorted-index-buffer", "thiserror 2.0.21",
+         "tinyvec", "tracing", "web-time")),
+    ("poly1305", "0.8.0", graph.REGISTRY): (
+        ("cpufeatures 0.2.17", "opaque-debug", "universal-hash"),
+        ("cpufeatures 0.2.17", "opaque-debug", "universal-hash 0.5.1")),
+    ("polyval", "0.6.2", graph.REGISTRY): (
+        ("cfg-if", "cpufeatures 0.2.17", "opaque-debug", "universal-hash"),
+        ("cfg-if", "cpufeatures 0.2.17", "opaque-debug", "universal-hash 0.5.1")),
+    ("quinn-udp", "0.5.16", graph.REGISTRY): (
+        ("cfg_aliases", "libc", "once_cell", "socket2", "tracing", "windows-sys 0.61.2"),
+        ("cfg_aliases", "libc", "once_cell", "socket2", "tracing", "windows-sys 0.52.0")),
+    ("rustls-platform-verifier", "0.7.1", graph.REGISTRY): (
+        ("core-foundation 0.10.1", "core-foundation-sys", "jni 0.22.4", "log", "once_cell",
+         "rustls", "rustls-native-certs", "rustls-platform-verifier-android",
+         "rustls-webpki", "security-framework", "security-framework-sys",
+         "webpki-root-certs", "windows-sys 0.61.2"),
+        ("core-foundation 0.10.1", "core-foundation-sys", "jni 0.22.4", "log", "once_cell",
+         "rustls", "rustls-native-certs", "rustls-platform-verifier-android",
+         "rustls-webpki", "security-framework", "security-framework-sys",
+         "webpki-root-certs", "windows-sys 0.52.0")),
+    ("salsa20", "0.10.2", graph.REGISTRY): (("cipher",), ("cipher 0.4.4",)),
+    ("shaar", "0.1.0", "path"): (
+        ("argon2", "bs58", "chacha20poly1305", "futures", "h2", "hkdf", "http", "iroh",
+         "iroh-base", "iroh-dns", "iroh-mainline-address-lookup", "ktav", "libp2p",
+         "libp2p-identity", "n0-future", "n0-mainline", "netwatch", "rcgen 0.13.2",
+         "reqwest", "rpassword", "rustls", "serde", "serde_bencode", "sha2 0.11.1",
+         "shaar-p2p", "shaar-platform", "shaar-ygg", "simple-dns", "tokio", "tokio-rustls",
+         "tokio-util", "tracing", "tracing-subscriber", "url", "webpki-roots", "zeroize"),
+        ("argon2", "bs58", "chacha20poly1305 0.10.1", "futures", "h2", "hkdf", "http",
+         "iroh", "iroh-base", "iroh-dns", "iroh-mainline-address-lookup", "ktav", "libp2p",
+         "libp2p-identity", "n0-future", "n0-mainline", "netwatch", "rcgen 0.13.2",
+         "reqwest", "rpassword", "rustls", "serde", "serde_bencode", "sha2 0.11.1",
+         "shaar-p2p", "shaar-platform", "shaar-ygg", "simple-dns", "tokio", "tokio-rustls",
+         "tokio-util", "tracing", "tracing-subscriber", "url", "webpki-roots", "zeroize")),
+    ("winapi-util", "0.1.11", graph.REGISTRY): (
+        ("windows-sys 0.61.2",), ("windows-sys 0.52.0",)),
+    ("x25519-dalek", "3.0.0", graph.REGISTRY): (
+        ("curve25519-dalek 5.0.0", "rand_core 0.10.1", "zeroize"),
+        ("curve25519-dalek 5.1.0", "rand_core 0.10.1", "zeroize")),
+    ("yggdrasil", "0.3.1", "path"): (
+        ("arc-swap", "blake2 0.11.0", "ed25519-dalek 2.2.0", "getifaddrs", "getopts",
+         "glob-match", "hex", "ipnet", "ironwood", "libc", "rand 0.8.8", "rcgen 0.14.10",
+         "rustc-hash", "rustls", "salsa20", "serde", "serde_json", "socket2",
+         "thiserror 2.0.21", "time", "tokio", "tokio-rustls", "tokio-util", "toml",
+         "toml_edit", "tracing", "tracing-subscriber", "url", "windows", "windows-service",
+         "x509-parser"),
+        ("arc-swap", "blake2", "ed25519-dalek 2.2.0", "getifaddrs", "getopts",
+         "glob-match", "hex", "ipnet", "ironwood", "libc", "rand 0.8.8", "rcgen 0.14.10",
+         "rustc-hash", "rustls", "salsa20", "serde", "serde_json", "socket2",
+         "thiserror 2.0.21", "time", "tokio", "tokio-rustls", "tokio-util", "toml",
+         "toml_edit", "tracing", "tracing-subscriber", "url", "windows", "windows-service",
+         "x509-parser")),
+}
+
+
+# Checksum commitment for every retained changed U1 identity, copied from the
+# exact root Cargo.lock bytes (before: `git show origin/main:Cargo.lock`,
+# after: the working-tree Cargo.lock). Path packages carry no checksum field
+# in either lock file, so their entry is None and the full-record commitment
+# below pins name/version/dependencies instead.
+U1_EDGE_CHECKSUMS = {
+    ("aes", "0.8.4", graph.REGISTRY):
+        "b169f7a6d4742236a0a00c541b845991d0ac43e546831af1249753ab4c3aa3a0",
+    ("aes-gcm", "0.10.3", graph.REGISTRY):
+        "831010a0f742e1209b3bcea8fab6a8e149051ba6099432c8cb2cc117dec3ead1",
+    ("argon2", "0.6.0", graph.REGISTRY):
+        "134c52ddac6d63c576bef8168db10c83c49c26444ecbc68060fef078925a901c",
+    ("chacha20", "0.9.1", graph.REGISTRY):
+        "c3613f74bd2eac03dad61bd53dbe620703d4371614fe0bc3b9f04dd36fe4e818",
+    ("chacha20", "0.10.2", graph.REGISTRY):
+        "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06",
+    ("chacha20poly1305", "0.10.1", graph.REGISTRY):
+        "10cd79432192d1c0f4e1a0fef9527696cc039165d729fb41b3f4f4f354c2dc35",
+    ("cipher", "0.4.4", graph.REGISTRY):
+        "773f3b9af64447d2ce9850330c473515014aa235e6a783b02db81ff39e4a3dad",
+    ("crypto_box", "0.9.1", graph.REGISTRY):
+        "16182b4f39a82ec8a6851155cc4c0cda3065bb1db33651726a29e1951de0f009",
+    ("crypto_secretbox", "0.1.1", graph.REGISTRY):
+        "b9d6cf87adf719ddf43a805e92c6870a531aedda35ff640442cbaf8674e141e1",
+    ("ctr", "0.9.2", graph.REGISTRY):
+        "0369ee1ad671834580515889b80f2ea915f23b8be8d0daa4bbaf2ac5c7590835",
+    ("digest", "0.10.7", graph.REGISTRY):
+        "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292",
+    ("ed25519-dalek", "3.0.0", graph.REGISTRY):
+        "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de",
+    ("errno", "0.3.14", graph.REGISTRY):
+        "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb",
+    ("ghash", "0.5.1", graph.REGISTRY):
+        "f0d8a4362ccb29cb0b265253fb0a2728f592895ee6854fd9bc13f2ffda266ff1",
+    ("iroh-base", "1.3.0", graph.REGISTRY):
+        "6ae9092be76c9f5429776ab3394f5a5a78dc19dc2524267e884a5b9781546c3f",
+    ("ironwood", "0.2.1", "path"): None,
+    ("noq-proto", "1.3.0", "path"): None,
+    ("poly1305", "0.8.0", graph.REGISTRY):
+        "8159bd90725d2df49889a078b54f4f79e87f1f8a8444194cdca81d38f5393abf",
+    ("polyval", "0.6.2", graph.REGISTRY):
+        "9d1fe60d06143b2430aa532c94cfe9e29783047f06c0d7fd359a9a51b729fa25",
+    ("quinn-udp", "0.5.16", graph.REGISTRY):
+        "af66907df18639dcf4db56ca65490cabc4b27a97dbadd96f2926cca73298f016",
+    ("rustls-platform-verifier", "0.7.1", graph.REGISTRY):
+        "1167586491e2b18b8bfbb293e8180ec17c201c4f076d7cb3070ca964e7598f98",
+    ("salsa20", "0.10.2", graph.REGISTRY):
+        "97a22f5af31f73a954c10289c93e8a50cc23d971e80ee446f1f6f7137a088213",
+    ("shaar", "0.1.0", "path"): None,
+    ("winapi-util", "0.1.11", graph.REGISTRY):
+        "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22",
+    ("x25519-dalek", "3.0.0", graph.REGISTRY):
+        "e7e8131a03190127fb2263afc72b322ecadae46b6ff8c6f399ff5d02f5559af6",
+    ("yggdrasil", "0.3.1", "path"): None,
+}
+
+
+def _edge_record(key, checksum, dependencies):
+    """Exact lock record for a retained identity, as parsed from lock bytes."""
+    record = {"name": key[0], "version": key[1]}
+    if checksum is not None:
+        record["source"] = graph.REGISTRY
+        record["checksum"] = checksum
+    record["dependencies"] = list(dependencies)
+    return record
+
+
+# Full before/after record commitment per retained changed identity: pins the
+# committed checksum in both locks plus the exact dependency arrays, and
+# forbids any extra or missing field on either side.
+U1_EDGE_RECORDS = {
+    key: (_edge_record(key, U1_EDGE_CHECKSUMS[key], old_deps),
+          _edge_record(key, U1_EDGE_CHECKSUMS[key], new_deps))
+    for key, (old_deps, new_deps) in U1_EDGE_CHANGES.items()
+}
+
+
+# Real graph facts of the U1 transition, read from the consumer graphs of CI run
+# 48464781201 (cargo metadata is platform independent; the compiled units are the Linux
+# ones). Names are (package, version) of the control identity.
+# Features the transition removes from retained identities (the old snow, blake2 and
+# rustix chains enabled them) and features it adds beyond the Yggdrasil closure growth.
+U1_FEATURE_DROPS = {
+    ("digest", "0.10.7"): frozenset({"mac", "subtle"}),
+    ("getrandom", "0.3.4"): frozenset({"std"}),
+    ("ring", "0.17.14"): frozenset({"std"}),
+    ("subtle", "2.6.1"): frozenset({"std"}),
+    ("windows-sys", "0.61.2"): frozenset({"Win32_Security_Cryptography",
+                                          "Win32_System_Diagnostics",
+                                          "Win32_System_Diagnostics_Debug"}),
+}
+U1_FEATURE_ADDS = {
+    ("chacha20", "0.10.2"): frozenset({"cipher", "xchacha"}),
+    ("windows-sys", "0.52.0"): frozenset({
+        "Win32_Networking", "Win32_Networking_WinSock", "Win32_Security",
+        "Win32_Security_Cryptography", "Win32_Storage", "Win32_Storage_FileSystem",
+        "Win32_System_Console", "Win32_System_Diagnostics",
+        "Win32_System_Diagnostics_Debug", "Win32_System_IO",
+        "Win32_System_SystemInformation"}),
+}
+# Compiled units that vanish while their package stays in the lock, units the Windows
+# graph compiles for the first time (windows-sys 0.52 and its target crates), and the
+# owner edges that vanish from retained units with them.
+U1_UNIT_DROPS = frozenset({("getrandom", "0.3.4")})
+U1_UNIT_ADDS = frozenset({("windows-sys", "0.52.0"), ("windows-targets", "0.52.6"),
+                          ("windows_x86_64_msvc", "0.52.6")})
+U1_UNIT_EDGE_DROPS = {
+    ("digest", "0.10.7"): frozenset({("subtle", "2.6.1")}),
+    # Windows: the verifier moves to windows-sys 0.52 (its new edge is a lock spec delta).
+    ("rustls-platform-verifier", "0.7.1"): frozenset({("windows-sys", "0.61.2")}),
+}
+# Retained owners whose resolved target moves although their lock spec text does not change
+# (an unversioned `rustix` or `ctutils`): owner -> (old target, new target), both exact.
+U1_EDGE_RETARGETS = {
+    ("async-io", "2.6.0"): (("rustix", "1.1.5"), ("rustix", "1.1.6")),
+    ("polling", "3.11.0"): (("rustix", "1.1.5"), ("rustix", "1.1.6")),
+    ("digest", "0.11.3"): (("ctutils", "0.4.3"), ("ctutils", "0.4.8")),
+    ("iroh", "1.3.0"): (("ctutils", "0.4.3"), ("ctutils", "0.4.8")),
+}
+# The added snow no longer enables the blake2, getrandom, sha2 and std chains: its
+# compiled units carry exactly these features (keyed by the removed control identity).
+U1_REPLACEMENT_FEATURES = {("snow", "0.10.0"): frozenset({"ring", "ring-resolver"})}
+
+
 def request_entries() -> list[dict]:
     """Parsed dispatch entries; empty input means the legacy root-only route."""
     text = os.environ.get("PRECISE_UPDATES", "")
