@@ -70,10 +70,8 @@ async fn ingress_rejects_single_defects(shape: Shape) {
         &server,
         &slots,
         &Allowlist::new(&[allowed_key]).expect("allowlist builds"),
-        limits.sessions,
         plan,
-        None,
-    );
+        None);
 
     let (peer, session) = dialed_shared(&mut foreign_local, &allowed_dialer, foreign_key).await;
     assert_eq!(session.peer_id(), allowed_key, "the peer is allowlisted");
@@ -148,7 +146,7 @@ async fn refuse_at_ingress(
     session: crate::network::Session,
     defect: &str,
 ) {
-    let admitted = admit_or_reject(dispatcher, session, 0);
+    let admitted = admit_or_reject(dispatcher, session);
     assert!(admitted.is_none(), "the ingress refuses {defect}");
     let closed = timeout(WAIT, peer.closed())
         .await
@@ -170,15 +168,15 @@ fn ingress_rejects_the_servers_own_key_even_when_it_is_allowlisted() {
     let (server_key, client_key) = (key_of(&server), key_of(&client));
     let slots = Arc::new(Semaphore::new(4));
     let allowlist = Allowlist::new(&[server_key, client_key]).expect("allowlist builds");
-    let ingress = Ingress::new(&server, &slots, &allowlist, 4);
+    let ingress = Ingress::new(&server, &slots, &allowlist);
     let origin = || Some(Origin::new(server_key, &slots));
     assert_eq!(
-        ingress.decision(origin(), server_key, 0),
+        ingress.decision(origin(), server_key),
         Err(Rejection::LocalKey),
         "the own key is refused although it is allowlisted"
     );
     assert_eq!(
-        ingress.decision(origin(), client_key, 0),
+        ingress.decision(origin(), client_key),
         Ok(()),
         "an allowed client with the same provenance passes"
     );

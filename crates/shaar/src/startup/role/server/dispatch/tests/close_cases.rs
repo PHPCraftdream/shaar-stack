@@ -122,10 +122,8 @@ async fn close_during_dispatch_joins_workers_but_not_an_escaped_handle() {
             &server,
             &server_endpoint.admission_slots(),
             &Allowlist::new(&[client_key]).expect("allowlist builds"),
-            limits.sessions,
             ServicePlan::of_handler(handler),
-            Some(registration),
-        )
+            Some(registration))
     };
     let (stop_tx, stop_rx) = watch::channel(false);
     let mut serving = JoinSet::new();
@@ -240,10 +238,8 @@ async fn close_joins_the_worker_and_releases_an_ordinary_charged_stream() {
             &server,
             &server_endpoint.admission_slots(),
             &Allowlist::new(&[client_key]).expect("allowlist builds"),
-            limits.sessions,
             ServicePlan::of_handler(handler),
-            Some(registration),
-        )
+            Some(registration))
     };
     let (stop_tx, stop_rx) = watch::channel(false);
     let mut serving = JoinSet::new();
@@ -361,10 +357,8 @@ async fn hit_resume_rejects_foreign_server_provenance_before_service() {
         &server_b,
         &server_slots,
         &Allowlist::new(&[client_key]).expect("allowlist builds"),
-        limits.sessions,
         ServicePlan::of_handler(super::helpers::pong_handler(Arc::clone(&entries))),
-        Some(registration),
-    );
+        Some(registration));
     let (stop_tx, stop_rx) = watch::channel(false);
     let mut serving = JoinSet::new();
     let parked = Arc::new(std::sync::atomic::AtomicUsize::new(0));

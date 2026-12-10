@@ -93,7 +93,7 @@ pub(super) async fn drive_loop(
                         events.capture_native(&session);
                     }
                     if let Some(admitted) =
-                        admit_or_reject(dispatcher, session, live_sessions)
+                        admit_or_reject(dispatcher, session)
                     {
                         #[cfg(test)]
                         emit(
@@ -146,7 +146,7 @@ pub(super) async fn drive_loop(
                 Ok(session) => {
                     observe::emit(observe::server_route(observe::RoutePath::YggStandby));
                     if let Some(admitted) =
-                        admit_or_reject(dispatcher, session, live_sessions)
+                        admit_or_reject(dispatcher, session)
                     {
                         #[cfg(test)]
                         emit(
@@ -191,7 +191,7 @@ pub(super) async fn drive_loop(
                 Some(session) => {
                     observe::emit(observe::server_route(observe::RoutePath::Native));
                     if let Some(admitted) =
-                        admit_or_reject(dispatcher, session, live_sessions)
+                        admit_or_reject(dispatcher, session)
                     {
                         // Exactly one admitted event after ingress, as on the
                         // native and Yggdrasil arms: the hit session counts

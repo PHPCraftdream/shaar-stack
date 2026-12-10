@@ -188,7 +188,7 @@ pub(super) fn dispatch_one(
     stop: watch::Receiver<bool>,
 ) {
     let admitted =
-        admit_or_reject(dispatcher, session, 0).expect("the ingress admits the allowed session");
+        admit_or_reject(dispatcher, session).expect("the ingress admits the allowed session");
     let plan = dispatcher.plan().clone();
     let gate = dispatcher.gate();
     let mut session = admitted.into_inner();

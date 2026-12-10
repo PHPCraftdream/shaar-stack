@@ -464,10 +464,8 @@ impl ServerRole {
             &self.identity,
             &slots,
             &self.allowlist,
-            self.limits.sessions,
             plan,
-            budget,
-        );
+            budget);
         let outcome = serve::drive_loop(parts, self.limits, &dispatcher, shutdown).await;
         let parts = match std::mem::replace(&mut self.phase, ServerPhase::Done(Ok(()))) {
             ServerPhase::Live(parts) => parts,

@@ -117,9 +117,9 @@ async fn transit_listener() -> (YggTransport, u16) {
 fn server_config(transit_port: u16, bootstrap: SocketAddrV4) -> ServerConfig {
     let text = format!(
         "target: 127.0.0.1:9\nfallback: signal\nprogram_streams: 1\n\
-         network: {{\n    mainline: {{\n        bind: 127.0.0.1:0\n        \\
-         bootstrap: [\n            {bootstrap}\n        ]\n    }}\n    \\
-         signaling: {{\n        bind: 127.0.0.1:0\n    }}\n    ygg: {{\n        \\
+         network: {{\n    mainline: {{\n        bind: 127.0.0.1:0\n        \
+         bootstrap: [\n            {bootstrap}\n        ]\n    }}\n    \
+         signaling: {{\n        bind: 127.0.0.1:0\n    }}\n    ygg: {{\n        \
          peers: [\n            tcp://127.0.0.1:{transit_port}\n        ]\n    }}\n}}\n"
     );
     ServerConfig::from_text(&text, &ServerOverrides::default())

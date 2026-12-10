@@ -426,7 +426,7 @@ fn spawn_session_inner(
                     // taken at the resume open: parked, this task held no
                     // session and no live count; unparked, it counts once.
                     let Some(admitted) =
-                        crate::startup::role::server::dispatch::admit_or_reject_resumed(
+                        crate::startup::role::server::dispatch::admit_or_reject(
                             &dispatcher,
                             next,
                         )

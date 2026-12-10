@@ -23,8 +23,6 @@ pub(in crate::startup) enum Rejection {
     LocalKey,
     /// The authenticated peer key is not in the immutable allowed-key storage.
     NotAllowlisted,
-    /// The live-session pool has no free slot.
-    PoolFull,
 }
 
 impl Rejection {
@@ -36,21 +34,19 @@ impl Rejection {
             Self::ForeignPool => "shaar: ingress rejected a session of another admission pool",
             Self::LocalKey => "shaar: ingress rejected a session of this Server's own key",
             Self::NotAllowlisted => "shaar: ingress rejected a session outside the allowlist",
-            Self::PoolFull => "shaar: ingress rejected a session on a full session pool",
         }
     }
 }
 
 /// The ingress provenance of one Server: its local key, the token of the one
 /// admission pool it serves through, a clone of the immutable allowed-key
-/// backing (the same allocation the endpoints authenticate against), and the
-/// live-session pool bound.
+/// backing (the same allocation the endpoints authenticate against). The
+/// live-session bound is the permit each session owns from that pool.
 #[derive(Clone)]
 pub(in crate::startup) struct Ingress {
     local: PeerKey,
     pool: usize,
     allowed: Arc<[PeerKey]>,
-    capacity: usize,
 }
 
 impl Ingress {
@@ -62,40 +58,19 @@ impl Ingress {
         identity: &Identity,
         slots: &std::sync::Arc<tokio::sync::Semaphore>,
         allowlist: &Allowlist,
-        capacity: usize,
     ) -> Self {
         Self {
             local: PeerKey::of(identity),
             pool: Origin::pool_token(slots),
             allowed: allowlist.backing().clone(),
-            capacity,
         }
     }
 
-    /// The decision for one accepted session: it must carry the provenance of
-    /// this Server's own key and this Server's one admission pool, its peer
-    /// must be an allowed key other than this Server's own key, and the pool
-    /// must have a free slot while `live_sessions` sessions are served.
+    /// The decision for one accepted or resumed session: it must carry the provenance of
+    /// this Server's own key and this Server's one admission pool, and its peer must be an
+    /// allowed key other than this Server's own key. The live-session bound is the permit
+    /// the session owns from that pool, so no count is compared here.
     pub(in crate::startup) fn decision(
-        &self,
-        origin: Option<Origin>,
-        peer: PeerKey,
-        live_sessions: usize,
-    ) -> Result<(), Rejection> {
-        self.decision_resumed(origin, peer)?;
-        if live_sessions >= self.capacity {
-            return Err(Rejection::PoolFull);
-        }
-        Ok(())
-    }
-
-    /// The decision for a RESUMED session of one parked hit arm: the same
-    /// provenance, local-key and allowed-key checks, while the pool bound is
-    /// carried by the permit the hit endpoint already took at the resume open
-    /// (a parked arm holds no live count, so the `JoinSet`-derived
-    /// `live_sessions` argument does not exist at this point; the permit is
-    /// this task's only count and it is counted once, unparked, by the loop).
-    pub(in crate::startup) fn decision_resumed(
         &self,
         origin: Option<Origin>,
         peer: PeerKey,
@@ -128,26 +103,8 @@ impl Ingress {
     pub(in crate::startup) fn admit(
         &self,
         session: Session,
-        live_sessions: usize,
     ) -> Result<AdmittedSession, (Session, Rejection)> {
-        match self.decision(session.accepted_by(), session.peer_id(), live_sessions) {
-            Ok(()) => Ok(AdmittedSession { session }),
-            Err(rejection) => Err((session, rejection)),
-        }
-    }
-
-    /// [`Self::admit`] for a resumed hit session of a parked arm: the same
-    /// checks without the loop's live-count argument (see
-    /// [`Self::decision_resumed`]).
-    #[expect(
-        clippy::result_large_err,
-        reason = "a refused session comes back owned for its terminal reject"
-    )]
-    pub(in crate::startup) fn admit_resumed(
-        &self,
-        session: Session,
-    ) -> Result<AdmittedSession, (Session, Rejection)> {
-        match self.decision_resumed(session.accepted_by(), session.peer_id()) {
+        match self.decision(session.accepted_by(), session.peer_id()) {
             Ok(()) => Ok(AdmittedSession { session }),
             Err(rejection) => Err((session, rejection)),
         }

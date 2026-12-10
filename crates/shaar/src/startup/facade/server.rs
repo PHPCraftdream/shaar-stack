@@ -549,10 +549,8 @@ async fn direct(
         identity,
         &slots,
         &allow_network,
-        MAX_SESSIONS,
         ServicePlan::of_facade(&service),
-        budget.clone(),
-    );
+        budget.clone());
     let activation = budget
         .as_ref()
         .map(ServerBudget::activate)
@@ -593,7 +591,7 @@ async fn accept_loop(
                 Ok(session) => {
                     // The shared ingress of both Server shapes drops a refusal itself.
                     if let Some(admitted) =
-                        admit_or_reject(dispatcher, session, sessions.len())
+                        admit_or_reject(dispatcher, session)
                     {
                         spawn_admitted(&mut sessions, admitted, dispatcher, &stop_rx)
                     }

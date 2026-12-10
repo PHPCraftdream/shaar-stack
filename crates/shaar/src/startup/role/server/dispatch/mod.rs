@@ -5,15 +5,14 @@
 //! key, the exact admission pool it serves through (the pool's Arc allocation
 //! is the token every Session records at its constructor), the immutable
 //! allowed-key storage cloned (shared backing) from the same allowlist the
-//! endpoints authenticate against, and the live-session pool bound — plus the
+//! endpoints authenticate against, — plus the
 //! configured service selection (exactly one fixed TCP target or one
 //! application handler) and this Server's stream-budget registration. Every
 //! accepted Session of the composed role and of the direct SDK Server passes
-//! through [`Dispatcher::admit`] (a resumed hit session through
-//! [`Dispatcher::admit_resumed`]): only a session whose recorded provenance
+//! through [`Dispatcher::admit`] (a resumed hit session again): only a session whose
+//! recorded provenance
 //! names this Server and this pool, whose authenticated peer is an allowed
-//! key other than this Server's own key, and whose admission keeps the pool
-//! within its bound becomes an [`ingress::AdmittedSession`]; the admitted
+//! key other than this Server's own key becomes an [`ingress::AdmittedSession`]; the admitted
 //! event is only emitted after that check, and a refused session is rejected
 //! terminally by dropping it, so no service is reached.
 
@@ -52,12 +51,11 @@ impl Dispatcher {
         identity: &Identity,
         slots: &std::sync::Arc<tokio::sync::Semaphore>,
         allowlist: &Allowlist,
-        capacity: usize,
         plan: ServicePlan,
         budget: Option<ServerBudget>,
     ) -> Self {
         Self {
-            ingress: Ingress::new(identity, slots, allowlist, capacity),
+            ingress: Ingress::new(identity, slots, allowlist),
             plan,
             budget,
         }
@@ -65,7 +63,7 @@ impl Dispatcher {
 
     /// Validates one accepted Session against its recorded local provenance
     /// (this Server's key and this Server's one admission pool), the
-    /// immutable allowed-key storage and the live-session pool. Only a
+    /// immutable allowed-key storage. Only a
     /// validated session is wrapped as an [`AdmittedSession`]; a refused
     /// session is returned owned for the terminal reject (drop closes the
     /// connection; no service and no admitted event is reached).
@@ -76,29 +74,13 @@ impl Dispatcher {
     pub(in crate::startup) fn admit(
         &self,
         session: Session,
-        live_sessions: usize,
     ) -> Result<AdmittedSession, (Session, Rejection)> {
-        self.ingress.admit(session, live_sessions)
+        self.ingress.admit(session)
     }
 
     /// The configured service selection, shared by both Server shapes.
     pub(in crate::startup) fn plan(&self) -> &ServicePlan {
         &self.plan
-    }
-
-    /// Validates one RESUMED session of a parked hit arm against the same
-    /// provenance, local-key and allowed-key checks (see
-    /// [`ingress::Ingress::decision_resumed`]); a refused session is returned
-    /// owned for the terminal reject.
-    #[expect(
-        clippy::result_large_err,
-        reason = "a refused session comes back owned for its terminal reject"
-    )]
-    pub(in crate::startup) fn admit_resumed(
-        &self,
-        session: Session,
-    ) -> Result<AdmittedSession, (Session, Rejection)> {
-        self.ingress.admit_resumed(session)
     }
 
     /// The stream gate of one served session: charges every admitted stream
@@ -119,26 +101,8 @@ impl Dispatcher {
 pub(in crate::startup) fn admit_or_reject(
     dispatcher: &Dispatcher,
     session: Session,
-    live_sessions: usize,
 ) -> Option<AdmittedSession> {
-    match dispatcher.admit(session, live_sessions) {
-        Ok(admitted) => Some(admitted),
-        Err((session, rejection)) => {
-            drop(session);
-            crate::network::observe::emit_str(rejection.line());
-            None
-        }
-    }
-}
-
-/// [`admit_or_reject`] for a RESUMED session of a parked hit arm: the same
-/// terminal reject on refusal, which ends that arm exactly like a failed
-/// resume open.
-pub(in crate::startup) fn admit_or_reject_resumed(
-    dispatcher: &Dispatcher,
-    session: Session,
-) -> Option<AdmittedSession> {
-    match dispatcher.admit_resumed(session) {
+    match dispatcher.admit(session) {
         Ok(admitted) => Some(admitted),
         Err((session, rejection)) => {
             drop(session);
