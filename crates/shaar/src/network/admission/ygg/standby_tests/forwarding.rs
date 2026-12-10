@@ -10,7 +10,7 @@
 
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -509,12 +509,62 @@ async fn silent_native_packet_loss_measures_twenty_first_byte_failovers() {
     }).await.expect("fixed-size packet-loss campaign stays bounded");
 }
 
+/// Failure-only timeline of a functional positive: the marks (time since the start) and the
+/// worst lateness of a 50 ms runtime timer are printed only when the test panics, so that a
+/// connection lost to idle time under load names its stall. Holds no waits of its own.
+struct FailureTimeline {
+    start: Instant,
+    marks: Vec<(&'static str, Duration)>,
+    worst_lag_ms: Arc<AtomicU64>,
+    meter: tokio::task::JoinHandle<()>,
+}
+
+impl FailureTimeline {
+    fn start() -> Self {
+        let worst_lag_ms = Arc::new(AtomicU64::new(0));
+        let seen = Arc::clone(&worst_lag_ms);
+        let meter = tokio::spawn(async move {
+            loop {
+                let due = Instant::now() + Duration::from_millis(50);
+                tokio::time::sleep_until(due).await;
+                let late = Instant::now().saturating_duration_since(due).as_millis();
+                seen.fetch_max(u64::try_from(late).unwrap_or(u64::MAX), Ordering::Relaxed);
+            }
+        });
+        Self {
+            start: Instant::now(),
+            marks: Vec::new(),
+            worst_lag_ms,
+            meter,
+        }
+    }
+
+    fn mark(&mut self, label: &'static str) {
+        self.marks.push((label, self.start.elapsed()));
+    }
+}
+
+impl Drop for FailureTimeline {
+    fn drop(&mut self) {
+        self.meter.abort();
+        if std::thread::panicking() {
+            eprintln!(
+                "PARTIAL-PROXY-TRACE total={:?} worst_runtime_lag_ms={} marks={:?}",
+                self.start.elapsed(),
+                self.worst_lag_ms.load(Ordering::Relaxed),
+                self.marks
+            );
+        }
+    }
+}
+
 /// A one-address proxy is deliberately NOT an endpoint-wide network block.
 /// The alternate path is validated before loss; this is not cold route discovery.
 /// This functional positive is outside the performance cohort; excluding two
 /// healthy Native forwards cannot inflate the campaign's Native share.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn partial_proxy_loss_preserves_an_independently_reachable_native_address() {
+    let mut trace = FailureTimeline::start();
     timeout(Duration::from_secs(30), async {
         let server_id = Identity::generate();
         let client_id = Identity::generate();
@@ -537,23 +587,30 @@ async fn partial_proxy_loss_preserves_an_independently_reachable_native_address(
         .expect("native client binds");
         let client_address = client.local_addr();
         let proxy = super::super::NativeGate::start(address).await;
+        trace.mark("endpoints-bound");
         let initial = client
             .connect(PeerKey::from_iroh(server_key), proxy.address)
             .await
             .expect("proxied Native authenticates");
+        trace.mark("initial-authenticated");
         forward_exact(&initial, b"proxied-native").await;
+        trace.mark("initial-forwarded");
         let direct = client
             .connect(PeerKey::from_iroh(server_key), address)
             .await
             .expect("second Native connection authenticates before disruption");
+        trace.mark("direct-authenticated");
         // An address hint alone is not a validated alternate path.
         direct
             .connection
             .ensure_native_path(address)
             .await
             .expect("independent Native address validates before proxy loss");
+        trace.mark("direct-path-validated");
         let _blocked_at = proxy.block();
+        trace.mark("proxy-blocked");
         forward_exact(&direct, b"independent-direct-native").await;
+        trace.mark("direct-forwarded");
         assert!(direct.connection.paths().iter().any(|path|
             matches!(path.remote_addr(), iroh_base::TransportAddr::Ip(remote) if *remote == address)
         ));
