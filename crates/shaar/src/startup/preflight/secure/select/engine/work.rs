@@ -71,14 +71,13 @@ pub(super) fn timeout_outcome(selector: &Selector) -> Outcome {
 /// The one shared drive future of a flight: fixed batch window, initial
 /// concurrent pair, hot-hedged third attempt, and witness agreement.
 /// Fresh cache hits are valid for seven days from live pair acceptance.
-pub(super) fn drive(
+pub(super) async fn drive(
     selector: Selector,
     name: CanonicalName,
     permits: Arc<super::NamePermit>,
     closed: watch::Receiver<bool>,
     generation: u64,
-) -> impl Future<Output = Outcome> + Send + 'static {
-    async move {
+) -> Outcome {
         let selector_ref = &selector;
         if !selector_ref.endpoints_valid {
             return Outcome::NoEligibleOperators;
@@ -141,7 +140,6 @@ pub(super) fn drive(
             agreed_at_ms,
             cause,
         }
-    }
 }
 
 async fn drive_inner(
