@@ -1,8 +1,9 @@
 //! The third accept arm of the real drive loop (leaf BDAY-2c-2): the hit receiver admits a real
-//! hit session — a loopback birthday handshake that the Server's `HitSink` accepted and delivered,
+//! hit session — a loopback birthday handshake that the Server's `HitSink` accepted and
+//! delivered,
 //! exactly what the punch responder leaves in the hit channel — as `PathKind::Native`, spawned
 //! through `spawn_session` with a real stream handler, served, and joined. The parts are the real
-//! ones: a real native endpoint for the other accept arm, a real `ServerConfig`, and the detached
+//! ones: a real native endpoint for the other accept arm, and the detached
 //! composition construction (the loop itself touches no retained operation). The module stays a
 //! child of `server_seams`, so the private `drive_loop` and `ServerParts` of `server.rs` stay
 //! reachable.
@@ -22,9 +23,9 @@ use tokio::{
 };
 
 use super::*;
-use crate::config::ServerOverrides;
 use crate::identity::PeerKey;
-use crate::network::{Handover, HitDirection as Direction, HitSink};
+use crate::network::{Allowlist, Handover, HitDirection as Direction, HitSink};
+use crate::startup::role::server::dispatch::{Dispatcher, ServicePlan};
 use crate::startup::role::server::serve::drive_loop;
 
 /// Seeds of this file only: 0xE8/0xE9 are unused by any other suite in the crate (0xD8/0xD9
@@ -46,13 +47,6 @@ async fn socket() -> (UdpSocket, SocketAddrV4) {
         unreachable!("bound to an IPv4 address");
     };
     (socket, address)
-}
-
-/// The relay-optional server config of the fixture shape; the target and every peer address
-/// are loopback, so the spawned session reaches only this host.
-fn config() -> ServerConfig {
-    let text = "target: 127.0.0.1:9\nnetwork: {\n    mainline: {\n        bind: 127.0.0.1:0\n        bootstrap: [\n            127.0.0.1:9\n        ]\n    }\n    signaling: {\n        bind: 127.0.0.1:0\n    }\n    ygg: {\n        peers: [\n            tcp://127.0.0.1:9\n        ]\n    }\n}\n";
-    ServerConfig::from_text(text, &ServerOverrides::default()).expect("hit-arm config parses")
 }
 
 /// A real stream handler: reads the known payload of one service stream, echoes it and shuts
@@ -133,7 +127,8 @@ async fn the_hit_accept_arm_admits_serves_and_joins_a_delivered_hit_session() {
             &identity,
             &[client_key],
             Limits::default(),
-            server_slots,
+            // Cloned, not moved: the dispatcher below borrows the same pool.
+            Arc::clone(&server_slots),
         ));
         let (server_socket, server_address) = socket().await;
         let (client_socket, client_address) = socket().await;
@@ -157,7 +152,6 @@ async fn the_hit_accept_arm_admits_serves_and_joins_a_delivered_hit_session() {
         // loop serves it; its identity is the oracle for the far end.
         let opened = opened.expect("the hit handshake completes");
         assert_eq!(opened.peer_id(), PeerKey::from_iroh(server_key));
-        let config = config();
         let events = RoleEventLog::new();
         let (stop_tx, stop_rx) = watch::channel(false);
         let stop_for_test = stop_tx.clone();
@@ -169,6 +163,18 @@ async fn the_hit_accept_arm_admits_serves_and_joins_a_delivered_hit_session() {
             Arc::clone(&release),
             Arc::clone(&done),
             PeerKey::of(&client_identity),
+        );
+        // The loop now dispatches through the single Server ingress: this
+        // fixture's provenance is the real server identity, the endpoint's
+        // real bound admission pool, the one allowed client key, the loop's
+        // own session bound, and the handler plan.
+        let dispatcher = Dispatcher::new(
+            &identity,
+            &server_slots,
+            &Allowlist::new(&[PeerKey::from_iroh(client_key)]).expect("fixture allowlist"),
+            Limits::default().sessions,
+            ServicePlan::of_handler(handler),
+            None,
         );
         let mut parts = ServerParts::new(
             SharedResources::detached_start_for_tests(),
@@ -191,14 +197,7 @@ async fn the_hit_accept_arm_admits_serves_and_joins_a_delivered_hit_session() {
                 let _ = shutdown_rx.await;
             };
             tokio::pin!(shutdown);
-            let loop_fut = drive_loop(
-                &mut parts,
-                Limits::default(),
-                &config,
-                Some(&handler),
-                None,
-                &mut shutdown,
-            );
+            let loop_fut = drive_loop(&mut parts, Limits::default(), &dispatcher, &mut shutdown);
             tokio::pin!(loop_fut);
             let admitted = tokio::time::timeout(BUDGET, async {
                 tokio::select! {

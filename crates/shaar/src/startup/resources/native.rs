@@ -4,14 +4,12 @@
 
 use std::{net::SocketAddr, path::Path, path::PathBuf, sync::Arc};
 
-use iroh_base::PublicKey;
 use tokio::sync::Semaphore;
 
 use crate::{
     identity::Identity,
-    identity::PeerKey,
     identity::address_key::AddressKey,
-    network::{Limits, NetworkError, SignaledEndpoint},
+    network::{Allowlist, Limits, NetworkError, SignaledEndpoint},
 };
 
 /// Where the composed startup takes the address key from: the facade
@@ -63,22 +61,23 @@ pub(crate) async fn load_address_key(source: AddressKeySource) -> Result<Option<
 pub(super) async fn bind(
     identity: &Identity,
     signaling: SocketAddr,
-    peers: &[PeerKey],
+    allowlist: Allowlist,
     limits: Limits,
     slots: Option<Arc<Semaphore>>,
     #[cfg(test)] native: Option<SocketAddr>,
 ) -> Result<SignaledEndpoint, NetworkError> {
-    // The signaling admission keeps its backend key type; conversion at the edge.
-    let peers: Vec<PublicKey> = peers.iter().map(|key| key.to_iroh()).collect();
-    let peers = &peers;
+    // Signaling and native authentication derive from the exact supplied list.
     #[cfg(test)]
     if let Some(native) = native {
-        return SignaledEndpoint::bind_native_for_tests(
-            identity, native, signaling, peers, limits, slots,
+        return SignaledEndpoint::bind_native_for_tests_with_allowlist(
+            identity, native, signaling, allowlist, limits, slots,
         )
         .await;
     }
-    SignaledEndpoint::bind_composed(identity, signaling, peers, limits, slots).await
+    SignaledEndpoint::bind_composed_with_allowlist(
+        identity, signaling, allowlist, limits, slots,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -96,6 +95,7 @@ impl super::SharedResourcesStart {
             false,
             false,
             shared_admission,
+            None,
             Some(super::test_access::StageGates {
                 after_bridge: None,
                 after_native_close: None,

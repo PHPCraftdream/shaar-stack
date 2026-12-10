@@ -1,4 +1,7 @@
-use std::net::{IpAddr, SocketAddr};
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+};
 
 use crate::identity::PeerKey;
 
@@ -6,9 +9,13 @@ use super::NetworkError;
 
 /// Immutable allowlist. At most 256 input entries, including duplicates.
 /// Construction costs O(n log n); each authenticated lookup costs O(log n).
-#[derive(Debug, Default)]
+/// Every clone shares this ONE immutable backing allocation, so every
+/// consumer holding a clone (the Server ingress, the hit handover, the direct
+/// SDK endpoint and its dispatcher) authenticates against the same storage
+/// instance, never a per-consumer copy.
+#[derive(Clone, Debug, Default)]
 pub struct Allowlist {
-    keys: Box<[PeerKey]>,
+    keys: Arc<[PeerKey]>,
 }
 
 impl Allowlist {
@@ -20,12 +27,18 @@ impl Allowlist {
         keys.sort_unstable();
         keys.dedup();
         Ok(Self {
-            keys: keys.into_boxed_slice(),
+            keys: Arc::from(keys),
         })
     }
 
     pub(crate) fn contains(&self, key: &PeerKey) -> bool {
         self.keys.binary_search(key).is_ok()
+    }
+
+    /// The shared immutable backing of this allowlist: clones of the
+    /// allowlist and ingress storages built from it hold this one allocation.
+    pub(crate) fn backing(&self) -> &Arc<[PeerKey]> {
+        &self.keys
     }
 
     /// Crate-visible key iteration for the composed role loops; the

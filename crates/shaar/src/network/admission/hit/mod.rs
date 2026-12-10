@@ -216,7 +216,7 @@ impl HitEndpoint {
                 connection.close(VarInt::from_u32(2), b"");
                 return Err(NetworkError::PeerMismatch);
             }
-            Self::session(connection, admission)
+            Self::session(self.origin(), connection, admission)
         };
         tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake)
             .await
@@ -284,7 +284,7 @@ impl HitEndpoint {
                 return Err(error);
             }
         };
-        Self::session(connection, admission)
+        Self::session(self.origin(), connection, admission)
     }
 
     /// Lets the transport follow the source of the first QUIC datagram when the hit peer has said
@@ -302,12 +302,22 @@ impl HitEndpoint {
         }
     }
 
+    /// The local provenance recorded in every session this endpoint admits:
+    /// the hit endpoint's own key and the shared admission pool it binds.
+    fn origin(&self) -> super::super::session::Origin {
+        super::super::session::Origin::new(
+            PeerKey::from_iroh(self.inner.id()),
+            &self.slots,
+        )
+    }
+
     /// The session of this endpoint counts its custom path as the direct path.
     fn session(
+        origin: super::super::session::Origin,
         connection: iroh::endpoint::Connection,
         admission: OwnedSemaphorePermit,
     ) -> Result<Session, NetworkError> {
-        let mut session = super::Endpoint::session(connection, admission)?;
+        let mut session = super::Endpoint::session(origin, connection, admission)?;
         session.direct_custom = true;
         session.established = Some(std::time::Instant::now());
         Ok(session)

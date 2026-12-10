@@ -1,23 +1,20 @@
 // The live accept loop, split out of the role module body to keep
-// each file within its size limit.
+// each file within its size limit. Every accepted Session of every arm
+// passes through the single dispatcher ingress before it is served.
 
 use super::server_close;
 use super::*;
-use crate::config::ServerConfig;
 use crate::network::{Limits, NetworkError, observe};
 use crate::path::PathKind;
 use crate::startup::StartupError;
-use crate::startup::facade::ServerBudget;
-use crate::startup::role::StreamHandler;
+use crate::startup::role::server::dispatch::{Dispatcher, admit_or_reject};
 #[cfg(test)]
 use crate::startup::role::{RoleEvent, emit};
 
 pub(super) async fn drive_loop(
     parts: &mut ServerParts,
     limits: Limits,
-    config: &ServerConfig,
-    handler: Option<&StreamHandler>,
-    budget: Option<&ServerBudget>,
+    dispatcher: &Dispatcher,
     shutdown: &mut std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
 ) -> Option<StartupError> {
     if let Some(error) = parts.outcome.clone() {
@@ -95,23 +92,23 @@ pub(super) async fn drive_loop(
                     if let Some(events) = &parts.events {
                         events.capture_native(&session);
                     }
-                    #[cfg(test)]
-                    emit(
-                        parts.events.as_ref(),
-                        RoleEvent::SessionAdmitted(PathKind::Native),
-                    );
-                    server_close::spawn_session(
-                        &mut parts.sessions,
-                        PathKind::Native,
-                        session,
-                        config,
-                        &parts.stop.as_ref().expect("server holds the stop watch").1,
-                        handler,
-                        budget.map(ServerBudget::gate),
-                        limits.sessions,
-                        parts.hit_parked.clone(),
-                        parts.parked_notify.clone(),
-                    );
+                    if let Some(admitted) =
+                        admit_or_reject(dispatcher, session, live_sessions)
+                    {
+                        #[cfg(test)]
+                        emit(
+                            parts.events.as_ref(),
+                            RoleEvent::SessionAdmitted(PathKind::Native),
+                        );
+                        spawn_admitted(
+                            parts,
+                            dispatcher,
+                            PathKind::Native,
+                            admitted,
+                            limits.sessions,
+                            false,
+                        );
+                    }
                 }
                 // Endpoint closed: serving cannot continue truthfully.
                 Err(NetworkError::Closed) => {
@@ -148,23 +145,23 @@ pub(super) async fn drive_loop(
             }, if ygg_endpoint.is_some() && !parts.ygg_down => match accepted {
                 Ok(session) => {
                     observe::emit(observe::server_route(observe::RoutePath::YggStandby));
-                    #[cfg(test)]
-                    emit(
-                        parts.events.as_ref(),
-                        RoleEvent::SessionAdmitted(PathKind::Yggdrasil),
-                    );
-                    server_close::spawn_session(
-                        &mut parts.sessions,
-                        PathKind::Yggdrasil,
-                        session,
-                        config,
-                        &parts.stop.as_ref().expect("server holds the stop watch").1,
-                        handler,
-                        budget.map(ServerBudget::gate),
-                        limits.sessions,
-                        parts.hit_parked.clone(),
-                        parts.parked_notify.clone(),
-                    );
+                    if let Some(admitted) =
+                        admit_or_reject(dispatcher, session, live_sessions)
+                    {
+                        #[cfg(test)]
+                        emit(
+                            parts.events.as_ref(),
+                            RoleEvent::SessionAdmitted(PathKind::Yggdrasil),
+                        );
+                        spawn_admitted(
+                            parts,
+                            dispatcher,
+                            PathKind::Yggdrasil,
+                            admitted,
+                            limits.sessions,
+                            false,
+                        );
+                    }
                 }
                 Err(NetworkError::Closed) => parts.ygg_down = true,
                 Err(NetworkError::Capacity) => {
@@ -193,31 +190,38 @@ pub(super) async fn drive_loop(
             match hit {
                 Some(session) => {
                     observe::emit(observe::server_route(observe::RoutePath::Native));
-                    #[cfg(test)]
-                    emit(
-                        parts.events.as_ref(),
-                        RoleEvent::SessionAdmitted(PathKind::Native),
-                    );
-                    #[cfg(test)]
-                    let spawn = if std::mem::take(&mut parts.force_next_hit_path_loss) {
-                        server_close::spawn_session_forced_path_loss_for_tests
-                    } else {
-                        server_close::spawn_session
-                    };
-                    #[cfg(not(test))]
-                    let spawn = server_close::spawn_session;
-                    spawn(
-                        &mut parts.sessions,
-                        PathKind::Native,
-                        session,
-                        config,
-                        &parts.stop.as_ref().expect("server holds the stop watch").1,
-                        handler,
-                        budget.map(ServerBudget::gate),
-                        limits.sessions,
-                        parts.hit_parked.clone(),
-                        parts.parked_notify.clone(),
-                    );
+                    if let Some(admitted) =
+                        admit_or_reject(dispatcher, session, live_sessions)
+                    {
+                        // Exactly one admitted event after ingress, as on the
+                        // native and Yggdrasil arms: the hit session counts
+                        // as a Native-path session.
+                        #[cfg(test)]
+                        emit(
+                            parts.events.as_ref(),
+                            RoleEvent::SessionAdmitted(PathKind::Native),
+                        );
+                        #[cfg(test)]
+                        let forced = std::mem::take(&mut parts.force_next_hit_path_loss);
+                        #[cfg(test)]
+                        spawn_admitted(
+                            parts,
+                            dispatcher,
+                            PathKind::Native,
+                            admitted,
+                            limits.sessions,
+                            forced,
+                        );
+                        #[cfg(not(test))]
+                        spawn_admitted(
+                            parts,
+                            dispatcher,
+                            PathKind::Native,
+                            admitted,
+                            limits.sessions,
+                            false,
+                        );
+                    }
                 }
                 None => {
                     #[cfg(test)]
@@ -245,4 +249,37 @@ pub(super) async fn drive_loop(
         }
     }
     parts.outcome.clone()
+}
+
+/// Spawns one admitted session into the bounded session set through the
+/// dispatcher's plan and gate. The hit arm of a controlled fixture may force
+/// the first serve of a session into a lost path, so the real resume
+/// handshake runs.
+fn spawn_admitted(
+    parts: &mut ServerParts,
+    dispatcher: &Dispatcher,
+    kind: PathKind,
+    admitted: crate::startup::role::server::dispatch::ingress::AdmittedSession,
+    resume_cap: usize,
+    #[cfg(test)] forced_first_path_loss: bool,
+    #[cfg(not(test))] _forced_first_path_loss: bool,
+) {
+    #[cfg(test)]
+    let spawn = if forced_first_path_loss {
+        server_close::spawn_session_forced_path_loss_for_tests
+    } else {
+        server_close::spawn_session
+    };
+    #[cfg(not(test))]
+    let spawn = server_close::spawn_session;
+    spawn(
+        &mut parts.sessions,
+        kind,
+        admitted.into_inner(),
+        dispatcher.clone(),
+        &parts.stop.as_ref().expect("server holds the stop watch").1,
+        resume_cap,
+        parts.hit_parked.clone(),
+        parts.parked_notify.clone(),
+    );
 }

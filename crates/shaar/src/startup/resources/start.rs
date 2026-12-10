@@ -28,21 +28,18 @@ use super::{
 
 type OwnerCommands = mpsc::Sender<OwnerRequest>;
 
-/// The Mainline part of the settings: the socket, the bootstrap nodes and the pkarr relays the
-/// Server's signed record is mirrored to (empty: none).
 struct MainlineStart {
     bind: std::net::SocketAddrV4,
     bootstrap: Vec<std::net::SocketAddrV4>,
     relays: Vec<RelayUrl>,
 }
 
-/// Plan-derived startup inputs, owned so the spawned owner task can take
-/// them by value after `start_seamed` resolves the borrowed plan.
 struct StartupSettings {
     signaling_bind: Option<SocketAddr>,
     mainline: Option<MainlineStart>,
     ygg_peers: Option<Vec<String>>,
     app_peers: Vec<PeerKey>,
+    allowlist: Option<Allowlist>,
     mode: Fallback,
     publish: PublishAddress,
     address_key: super::native::AddressKeySource,
@@ -51,7 +48,6 @@ struct StartupSettings {
     shared_admission: bool,
 }
 
-/// Retained construction owner. Waiter cancellation never owns partial resources.
 pub(crate) struct SharedResourcesStart {
     pub(super) shared: Arc<SharedState>,
     pub(super) owner_commands: Option<OwnerCommands>,
@@ -67,7 +63,6 @@ impl fmt::Debug for SharedResourcesStart {
 
 impl Drop for SharedResourcesStart {
     fn drop(&mut self) {
-        // Best-effort signal only; explicit shutdown is the joined path.
         self.owner_commands = None;
     }
 }
@@ -85,8 +80,6 @@ impl SharedResourcesStart {
         Self::start_shared(identity, plan, limits, false)
     }
 
-    /// When `shared_admission` is true, the native/signaling endpoint and the
-    /// Yggdrasil payload endpoint are built over ONE shared admission pool.
     pub(crate) fn start_shared(
         identity: &Identity,
         plan: &ComposedStartupPlan<'_>,
@@ -100,29 +93,48 @@ impl SharedResourcesStart {
             false,
             false,
             shared_admission,
+            None,
             #[cfg(test)]
             None,
         )
     }
 
+    /// Carries the caller's exact immutable allowlist storage through startup.
+    pub(crate) fn start_shared_with_allowlist(
+        identity: &Identity,
+        plan: &ComposedStartupPlan<'_>,
+        limits: Limits,
+        shared_admission: bool,
+        allowlist: Allowlist,
+    ) -> Self {
+        Self::start_seamed(
+            identity,
+            plan,
+            limits,
+            false,
+            false,
+            shared_admission,
+            Some(allowlist),
+            #[cfg(test)]
+            None,
+        )
+    }
     #[cfg(test)]
     pub(crate) fn start_with_payload_fault_for_tests(
         identity: &Identity,
         plan: &ComposedStartupPlan<'_>,
         limits: Limits,
     ) -> Self {
-        Self::start_seamed(identity, plan, limits, true, false, false, None)
+        Self::start_seamed(identity, plan, limits, true, false, false, None, None)
     }
-
     #[cfg(test)]
     pub(crate) fn start_with_cleanup_hold_for_tests(
         identity: &Identity,
         plan: &ComposedStartupPlan<'_>,
         limits: Limits,
     ) -> Self {
-        Self::start_seamed(identity, plan, limits, false, true, false, None)
+        Self::start_seamed(identity, plan, limits, false, true, false, None, None)
     }
-
     #[cfg(test)]
     pub(crate) fn start_paused_for_tests(
         identity: &Identity,
@@ -153,11 +165,10 @@ impl SharedResourcesStart {
             after_native_close,
         };
         (
-            Self::start_seamed(identity, plan, limits, false, false, false, Some(gates)),
+            Self::start_seamed(identity, plan, limits, false, false, false, None, Some(gates)),
             controls,
         )
     }
-
     #[cfg(test)]
     pub(crate) fn start_shared_seamed_for_tests(
         identity: &Identity,
@@ -185,6 +196,7 @@ impl SharedResourcesStart {
                 false,
                 cleanup_hold,
                 shared_admission,
+                None,
                 Some(StageGates {
                     after_bridge: after_bridge_gate,
                     after_native_close: None,
@@ -194,7 +206,6 @@ impl SharedResourcesStart {
             controls,
         )
     }
-
     pub(super) fn start_seamed(
         identity: &Identity,
         plan: &ComposedStartupPlan<'_>,
@@ -202,6 +213,7 @@ impl SharedResourcesStart {
         #[cfg_attr(not(test), allow(unused_variables))] payload_fault: bool,
         #[cfg_attr(not(test), allow(unused_variables))] cleanup_hold: bool,
         shared_admission: bool,
+        allowlist: Option<Allowlist>,
         #[cfg(test)] controls: Option<StageGates>,
     ) -> Self {
         let network = plan.network();
@@ -225,6 +237,7 @@ impl SharedResourcesStart {
             mainline,
             ygg_peers,
             app_peers,
+            allowlist,
             mode,
             publish: plan.publish_address(),
             address_key: super::native::AddressKeySource::from_parts(
@@ -287,7 +300,6 @@ impl SharedResourcesStart {
         }
     }
 
-    /// cancel-safe: YES — the owner task retains construction and publishes status.
     pub(crate) async fn wait(&mut self) -> Result<SharedResources, StartupError> {
         let mut status = self.shared.status_rx.clone();
         loop {
@@ -320,9 +332,6 @@ impl SharedResourcesStart {
         self.shared.completion_tx.subscribe()
     }
 
-    /// Executes one bounded cleanup attempt. If Mainline retains cleanup,
-    /// returns its first error and keeps the command/join route for repetition.
-    /// A canceled caller keeps both routes and can call shutdown again.
     pub(crate) async fn shutdown(&mut self) -> Result<(), StartupError> {
         if let Some(outcome) = &self.outcome {
             return outcome.clone();
@@ -361,9 +370,6 @@ impl SharedResourcesStart {
         result
     }
 
-    /// True while a previous shutdown returned an incomplete-close error and
-    /// the command/join routes are retained for repetition. Callers must keep
-    /// their operation resumable instead of caching a terminal result.
     pub(crate) fn shutdown_pending(&self) -> bool {
         self.outcome.is_none()
     }
@@ -382,6 +388,7 @@ async fn run_startup(
         mainline,
         ygg_peers,
         app_peers,
+        allowlist,
         mode,
         publish,
         address_key,
@@ -416,7 +423,6 @@ async fn run_startup(
         relays: mainline_relays,
     } = mainline;
 
-    // The address key is read before anything binds, so a bad key fails the start cleanly.
     let address_key = match super::native::load_address_key(address_key).await {
         Ok(key) => key,
         Err(()) => return finish_fatal(shared, StartupError::AddressKey, owner_requests).await,
@@ -425,17 +431,22 @@ async fn run_startup(
         return finish_fatal(shared, StartupError::AddressKey, owner_requests).await;
     }
 
-    // One shared admission pool when requested, created BEFORE the signaling
-    // endpoint bind; otherwise each endpoint keeps a fresh per-endpoint pool.
     let shared_slots = if shared_admission {
         Some(Arc::new(tokio::sync::Semaphore::new(limits.sessions)))
     } else {
         None
     };
+    let allowlist = match allowlist {
+        Some(allowlist) => allowlist,
+        None => match Allowlist::new(&app_peers) {
+            Ok(allowlist) => allowlist,
+            Err(_) => return finish_fatal(shared, StartupError::NativeBind, owner_requests).await,
+        },
+    };
     let endpoint_result = super::native::bind(
         identity,
         signaling_bind,
-        &app_peers,
+        allowlist.clone(),
         limits,
         shared_slots.as_ref().map(Arc::clone),
         #[cfg(test)]
@@ -568,10 +579,6 @@ async fn run_startup(
         {
             return finish_fatal(shared, StartupError::YggPayload, owner_requests).await;
         }
-        let allowlist = match Allowlist::new(&app_peers) {
-            Ok(allowlist) => allowlist,
-            Err(_) => return finish_fatal(shared, StartupError::YggPayload, owner_requests).await,
-        };
         let bind_result = match shared_slots.as_ref() {
             // Shared admission pool with the native/signaling endpoint.
             Some(slots) => {
@@ -623,9 +630,6 @@ async fn finish_fatal(
         None,
     )
     .await;
-    // Publish failure only after the acquired prefix has received its first
-    // ordered rollback attempt. If cleanup remains pending, later shutdown
-    // commands repeat it while waiters can observe the original fatal error.
     shared.set_status(Status::Failed(fatal.clone()));
     service_cleanup(
         shared,

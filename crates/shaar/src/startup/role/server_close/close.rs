@@ -6,17 +6,16 @@ use shaar_ygg::YggPump;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
-use crate::config::ServerConfig;
 use crate::network::observe;
 use crate::network::signaling::RelayOperations;
 use crate::network::{
     Activation, ForwardError, HitDirection, RESUME_WINDOW, ServeReport, Session, SignaledEndpoint,
-    StreamGate, YggEndpoint, may_resume,
+    YggEndpoint, may_resume,
 };
 use crate::path::PathKind;
 use crate::startup::StartupError;
-use crate::startup::StreamHandler;
 use crate::startup::facade::ServerBudget;
+use crate::startup::role::server::dispatch::{serve::serve_streams_of, Dispatcher};
 use crate::startup::resources::{SharedResources, SharedResourcesStart};
 #[cfg(test)]
 use crate::startup::role::RoleEventLog;
@@ -301,8 +300,8 @@ pub(in crate::startup::role) async fn close_parts(
     }
 }
 
-/// Spawns one accepted session against the fixed loopback target; the gated
-/// `join_next` arm keeps the set within `limits.sessions`. A `gate` charges every admitted
+/// Spawns one admitted session against the configured service plan; the gated
+/// `join_next` arm keeps the set within the session bound. A `gate` charges every admitted
 /// stream against the Server key's account of the program budget; the gate is kept across
 /// the resumed sessions of one hit.
 #[expect(
@@ -313,16 +312,14 @@ pub(in crate::startup::role) fn spawn_session(
     sessions: &mut JoinSet<(PathKind, Result<ServeReport, ForwardError>)>,
     kind: PathKind,
     session: Session,
-    config: &ServerConfig,
+    dispatcher: Dispatcher,
     stop_rx: &watch::Receiver<bool>,
-    handler: Option<&StreamHandler>,
-    gate: Option<StreamGate>,
     resume_cap: usize,
     parked: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     notify: watch::Sender<usize>,
 ) {
     spawn_session_inner(
-        sessions, kind, session, config, stop_rx, handler, gate, false, resume_cap, parked, notify,
+        sessions, kind, session, dispatcher, stop_rx, false, resume_cap, parked, notify,
     );
 }
 
@@ -336,16 +333,14 @@ pub(in crate::startup::role) fn spawn_session_forced_path_loss_for_tests(
     sessions: &mut JoinSet<(PathKind, Result<ServeReport, ForwardError>)>,
     kind: PathKind,
     session: Session,
-    config: &ServerConfig,
+    dispatcher: Dispatcher,
     stop_rx: &watch::Receiver<bool>,
-    handler: Option<&StreamHandler>,
-    gate: Option<StreamGate>,
     resume_cap: usize,
     parked: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     notify: watch::Sender<usize>,
 ) {
     spawn_session_inner(
-        sessions, kind, session, config, stop_rx, handler, gate, true, resume_cap, parked, notify,
+        sessions, kind, session, dispatcher, stop_rx, true, resume_cap, parked, notify,
     );
 }
 
@@ -357,20 +352,17 @@ fn spawn_session_inner(
     sessions: &mut JoinSet<(PathKind, Result<ServeReport, ForwardError>)>,
     kind: PathKind,
     mut session: Session,
-    config: &ServerConfig,
+    dispatcher: Dispatcher,
     stop_rx: &watch::Receiver<bool>,
-    handler: Option<&StreamHandler>,
-    gate: Option<StreamGate>,
     mut forced_path_loss: bool,
     resume_cap: usize,
     parked: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     notify: watch::Sender<usize>,
 ) {
-    let target = config.target();
-    let handler = handler.cloned();
     let stop_rx = stop_rx.clone();
     sessions.spawn(async move {
         let mut resume = session.hit_resume();
+        let gate = dispatcher.gate();
         let mut resumes = 0_u8;
         loop {
             // The authenticated peer of the live session, bound before the session can drop:
@@ -383,25 +375,9 @@ fn spawn_session_inner(
             } else {
                 let stop = stopped(stop_rx.clone());
                 // `serve` enforces the fixed loopback target and pre-admitted peer; a handler
-                // replaces the target and sees only admitted peers.
-                match (handler.clone(), gate.clone()) {
-                    (Some(handler), Some(gate)) => {
-                        session
-                            .serve_streams_gated(
-                                gate,
-                                move |peer, stream| handler(peer, stream),
-                                stop,
-                            )
-                            .await
-                    }
-                    (Some(handler), None) => {
-                        session
-                            .serve_streams(move |peer, stream| handler(peer, stream), stop)
-                            .await
-                    }
-                    (None, Some(gate)) => session.serve_gated(gate, target, stop).await,
-                    (None, None) => session.serve(target, stop).await,
-                }
+                // replaces the target and sees only admitted peers. Both service shapes share
+                // the one dispatch serving implementation, plan and gate of the dispatcher.
+                serve_streams_of(&mut session, dispatcher.plan(), gate.clone(), stop).await
             };
             // A hit session that the path lost (leaf RESUME-1) is accepted again over its own
             // socket for a while: the mapping may be alive. Anything else ends the task.
@@ -441,6 +417,22 @@ fn spawn_session_inner(
             ));
             match opened {
                 Ok(next) => {
+                    // The SAME ingress as every accepted session: the resumed
+                    // session must carry this Server's provenance (its own
+                    // recorded local key and the exact shared pool the
+                    // constructor recorded), and its peer must stay
+                    // allowlisted. A refusal ends the arm exactly like a
+                    // failed resume open. The new session's pool permit was
+                    // taken at the resume open: parked, this task held no
+                    // session and no live count; unparked, it counts once.
+                    let Some(admitted) =
+                        crate::startup::role::server::dispatch::admit_or_reject_resumed(
+                            &dispatcher, next,
+                        )
+                    else {
+                        return (kind, result);
+                    };
+                    let mut next = admitted.into_inner();
                     resume = next.hit_resume();
                     session = next;
                 }
