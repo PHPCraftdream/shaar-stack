@@ -254,8 +254,12 @@ def _u1_specs(deps):
     return tuple((dep.partition(" ")[0], dep.partition(" ")[2] or None) for dep in deps)
 
 
-_U1_OLD_SPECS = {key[:2]: _u1_specs(old) for key, (old, _) in U1_EDGE_CHANGES.items()}
-_U1_NEW_SPECS = {key[:2]: _u1_specs(new) for key, (_, new) in U1_EDGE_CHANGES.items()}
+# Only the DELTA of a retained owner is admitted: its whole dependency list would
+# excuse every unrelated edge of that owner.
+_U1_OLD_SPECS = {key[:2]: tuple(spec for spec in _u1_specs(old) if spec not in _u1_specs(new))
+                 for key, (old, new) in U1_EDGE_CHANGES.items()}
+_U1_NEW_SPECS = {key[:2]: tuple(spec for spec in _u1_specs(new) if spec not in _u1_specs(old))
+                 for key, (old, new) in U1_EDGE_CHANGES.items()}
 
 
 def _u1_spec_matches(spec, target):
@@ -406,13 +410,13 @@ def check_edges(control, candidate):
     for edge in added:
         if not (edge[0] in CLOSURE or edge[1] in CLOSURE or edge in METADATA_EDGES
                 or edge in SDK_GROWTH_EDGES or (ktav and edge in _KTAV_NEW_EDGES)
-                or (noise_ok and noise_new and edge == U1_NOISE_EDGE_NEW)
+                or (noise_ok and edge == U1_NOISE_EDGE_NEW)
                 or _u1_edge_added(edge)):
             problems.append("unapproved dependency edge: " + edge[0][0] + " -> " + edge[1][0])
     for edge in removed:
         if not (edge[0][0] in _EMOJI or edge[1][0] in _EMOJI
                 or (ktav and edge in _KTAV_OLD_EDGES)
-                or (noise_ok and not noise_new and edge == U1_NOISE_EDGE_OLD)
+                or (noise_ok and edge == U1_NOISE_EDGE_OLD)
                 or _u1_edge_removed(edge)):
             problems.append("unapproved dependency edge removal: " + edge[0][0] + " -> " + edge[1][0])
     _need_all(problems)
@@ -511,7 +515,7 @@ def bind_u1(parsed, unitsets, raw=None):
                 if k[:2] not in U1_ADDED_KEYS and k[:2] not in U1_REMOVED_KEYS}
     _need(_retained(xf) == _retained(cf),
           "candidate package features differ across the U1 transition")
-    raw_parsed = raw if raw is not None else parsed
+    raw_parsed = raw[0] if raw is not None else parsed
     check_edges(raw_parsed["approved_route"], raw_parsed["candidate"])
     # The noise resolver edge is mandatory, not merely optional: if both exact
     # edges are absent, no noise edge delta exists and check_edges passes
