@@ -18,6 +18,12 @@ async fn the_catcher_probes_until_it_catches_a_sweep_datagram_and_then_sends_c()
     // The sweep hits the port the catcher's NAT uses. A sweep is many datagrams and UDP may drop
     // one, so it goes out again with every probe still labelled A: the first to arrive counts.
     let sweep = datagram(b'S', catcher_at.port());
+    // Failure-only evidence: whether this platform lets a second socket share the catcher's
+    // port (a sibling test could then take the sweep). The probe socket is gone before the send.
+    let shared_bind = UdpSocket::bind((Ipv4Addr::LOCALHOST, catcher_at.port()))
+        .await
+        .map(drop)
+        .map_err(|error| error.kind());
     phone
         .send_to(&sweep, catcher_at)
         .await
@@ -46,15 +52,27 @@ async fn the_catcher_probes_until_it_catches_a_sweep_datagram_and_then_sends_c()
     }
     catcher.await.expect("joined").expect("caught");
 
-    assert!(labels.len() >= 3, "{labels:?}");
     let expected: Vec<(u8, u16)> = (1..=u16::try_from(labels.len()).expect("few probes"))
         .map(|seq| (b'C', seq))
         .collect();
     let mut all = Vec::new();
     drain(&mut lines, &mut all);
-    assert_eq!(
-        labels, expected,
-        "after the catch only C probes follow: {sweeps} sweeps sent, arrivals {trace:?}, {all:?}"
+    let caught = labels.len() >= 3 && labels == expected;
+    // Failure-only control: do fresh catchers still catch a sweep on this platform right now?
+    let controls = if caught {
+        Vec::new()
+    } else {
+        vec![
+            control_catch().await,
+            control_catch().await,
+            control_catch().await,
+        ]
+    };
+    assert!(
+        caught,
+        "after the catch at least three C probes and no other follow: {labels:?}; {sweeps} sweeps \
+         sent, same-port bind {shared_bind:?}, fresh catchers caught {controls:?}, arrivals \
+         {trace:?}, {all:?}"
     );
     assert_eq!(all.len(), 2, "{all:?}");
     assert!(all[0].starts_with("nat-filter catch caught "), "{all:?}");
@@ -152,4 +170,27 @@ async fn the_catcher_refuses_targets_and_windows_that_cannot_work() {
         assert!(printed.is_empty(), "{printed:?}");
     }
     drop(sink);
+}
+
+/// Failure-only control of the first case: a fresh catcher that gets a sweep right after its
+/// first probe, true when it caught it.
+async fn control_catch() -> bool {
+    let (phone, target) = loopback_socket().await;
+    let options = Catch {
+        target,
+        window: Duration::from_millis(600),
+        every: Duration::from_millis(100),
+    };
+    let (mut lines, catcher) = spawn_catcher(options);
+    let mut buffer = [0_u8; 64];
+    let Ok((_, catcher_at)) = phone.recv_from(&mut buffer).await else {
+        return false;
+    };
+    let _ = phone
+        .send_to(&datagram(b'S', catcher_at.port()), catcher_at)
+        .await;
+    let _ = catcher.await;
+    let mut all = Vec::new();
+    drain(&mut lines, &mut all);
+    all.iter().any(|line| line.contains("caught=true"))
 }
