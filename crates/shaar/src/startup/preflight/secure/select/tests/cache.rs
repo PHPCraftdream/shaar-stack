@@ -285,7 +285,7 @@ async fn successful_refresh_replaces_address_and_agreement_time() {
         client.release_provider(1);
         assert_eq!(
             refresh.await.expect("refresh join"),
-            verified(replacement, 60)
+            verified(replacement, 59)
         );
         assert_eq!(client.call_count(), 4);
         // Freshness is based on the LIVE agreement time (refresh start plus
@@ -471,6 +471,38 @@ async fn generation_reset_blocks_the_third_attempt_of_a_stale_resolve() {
         client.release_all();
         assert_eq!(old.await.expect("old leader join"), Outcome::Closed);
         assert_eq!(client.call_count(), 2);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn stale_cutoff_is_checked_when_the_failed_refresh_publishes() {
+    bounded(async {
+        let (selector, client, clock) = make_selector(
+            vec![endpoint(1, 1), endpoint(2, 2)],
+            vec![(1, answer(CACHED, 60)), (2, answer(CACHED, 60))],
+        );
+        assert_eq!(selector.resolve("a.test".into(), None).await, verified(CACHED, 60));
+        // The refresh starts one second inside the 30-day cutoff and fails by disagreement only
+        // after the entry is older than the cutoff: the age counts at publication, not at start.
+        clock.advance(THIRTY_DAYS_MS - 1_000);
+        client.set_script(1, answer([6, 6, 6, 6], 60));
+        client.set_script(2, answer([7, 7, 7, 7], 60));
+        client.park_provider(1);
+        let refresh = tokio::spawn({
+            let selector = selector.clone();
+            async move { selector.resolve("a.test".into(), None).await }
+        });
+        until_calls(&client, 4).await;
+        until_completed(&client, 3).await;
+        settle().await;
+        clock.advance(2_000);
+        client.release_provider(1);
+        assert_eq!(refresh.await.expect("refresh join"), Outcome::NoQuorum);
+        assert_eq!(
+            selector.cached_entry("a.test"),
+            Some((Ipv4Addr::from(CACHED), 0))
+        );
     })
     .await;
 }

@@ -585,7 +585,9 @@ mod stale_gate_tests {
     use super::*;
 
     /// A test clock whose `now_ms` the test sets directly; `gate` never sleeps.
-    struct GateClock { now_ms: AtomicU64 }
+    struct GateClock {
+        now_ms: AtomicU64,
+    }
 
     impl super::super::Clock for GateClock {
         fn now_ms(&self) -> u64 {
@@ -610,7 +612,7 @@ mod stale_gate_tests {
         closed: bool,
         epoch: u64,
     ) -> (Arc<Flight>, Shared) {
-        let mut health = Health::new(0);
+        let health = Health::new(0);
         (0..epoch).for_each(|_| health.clear());
         let mut cache = AnswerCache::new();
         cache.insert("syncwake.test", address, 60, agreed_at_ms);
