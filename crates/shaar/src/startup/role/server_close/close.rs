@@ -68,6 +68,17 @@ pub(in crate::startup::role) struct ServerParts {
     pub(in crate::startup::role) punch_task: Option<tokio::task::JoinHandle<()>>,
     /// Birthday-trial hit sessions (leaf BDAY-2c-2); the responder holds the sender side.
     pub(in crate::startup::role) hits: Option<tokio::sync::mpsc::Receiver<Session>>,
+    /// Hit session tasks parked on a resume wait after their session dropped (leaf RESUME-1).
+    /// Such a task holds no admission slot and no live session, so the accept loop subtracts it
+    /// from `JoinSet::len` when it counts live sessions; the parked count is bounded at the
+    /// resume reservation point below, never at the accept loop.
+    pub(in crate::startup::role) hit_parked: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Wake source for the accept loop (finding 1 lost-wakeup fix): every
+    /// bounded park reservation and release publishes the current parked
+    /// count here, so `drive_loop` returns from its `select!` and recomputes
+    /// the live-session guards instead of sleeping through a concurrent
+    /// decrement that no pending arm would observe.
+    pub(in crate::startup::role) parked_notify: watch::Sender<usize>,
     /// Set once every sender is gone, which disables the hit arm of the accept loop.
     pub(in crate::startup::role) hits_down: bool,
     /// The keeper of the router mapping of the endpoint's port (leaf PORT-1, step 3c); stopped,
@@ -116,6 +127,8 @@ impl ServerParts {
             punch_task: None,
             hits: None,
             hits_down: false,
+            hit_parked: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            parked_notify: watch::channel(0).0,
             mapping: None,
             #[cfg(test)]
             force_next_hit_path_loss: false,
@@ -300,9 +313,12 @@ pub(in crate::startup::role) fn spawn_session(
     stop_rx: &watch::Receiver<bool>,
     handler: Option<&StreamHandler>,
     gate: Option<StreamGate>,
+    resume_cap: usize,
+    parked: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    notify: watch::Sender<usize>,
 ) {
     spawn_session_inner(
-        sessions, kind, session, config, stop_rx, handler, gate, false,
+        sessions, kind, session, config, stop_rx, handler, gate, false, resume_cap, parked, notify,
     );
 }
 
@@ -316,9 +332,12 @@ pub(in crate::startup::role) fn spawn_session_forced_path_loss_for_tests(
     stop_rx: &watch::Receiver<bool>,
     handler: Option<&StreamHandler>,
     gate: Option<StreamGate>,
+    resume_cap: usize,
+    parked: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    notify: watch::Sender<usize>,
 ) {
     spawn_session_inner(
-        sessions, kind, session, config, stop_rx, handler, gate, true,
+        sessions, kind, session, config, stop_rx, handler, gate, true, resume_cap, parked, notify,
     );
 }
 
@@ -335,6 +354,9 @@ fn spawn_session_inner(
     handler: Option<&StreamHandler>,
     gate: Option<StreamGate>,
     mut forced_path_loss: bool,
+    resume_cap: usize,
+    parked: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    notify: watch::Sender<usize>,
 ) {
     let target = config.target();
     let handler = handler.cloned();
@@ -342,8 +364,8 @@ fn spawn_session_inner(
     sessions.spawn(async move {
         // The authenticated peer of the hit, bound before the session can drop: every resume of
         // this socket may only be accepted from the SAME identity (B1), never another allowlisted
-        // one.
-        let expected = session.peer_id().to_iroh();
+        // one. The binding is built by the shared constructor the resume test also exercises.
+        let expected = HitDirection::resume_of(session.peer_id());
         let mut resume = session.hit_resume();
         let mut resumes = 0_u8;
         loop {
@@ -385,14 +407,25 @@ fn spawn_session_inner(
                 return (kind, result);
             };
             resumes += 1;
+            // Bounded parked resumes (leaf RESUME-1): an atomic bounded reservation.
+            // Park only while the parked count is below the resume cap (the session
+            // cap); with no resume capacity the resume is DROPPED instead of parked,
+            // so parked resumes can never pile up unbounded nor gate live admissions.
+            let reserved = reserve_parked_resume(&parked, resume_cap);
+            if !reserved {
+                return (kind, result);
+            }
+            // The increment happened after the loop's last snapshot; publish
+            // the new count so it wakes and recomputes the guards.
+            notify.send_replace(parked.load(std::sync::atomic::Ordering::Relaxed));
             let began = std::time::Instant::now();
             let opened = kept
-                .open_until(
-                    HitDirection::AcceptExpected(expected),
-                    RESUME_WINDOW,
-                    stopped(stop_rx.clone()),
-                )
+                .open_until(expected, RESUME_WINDOW, stopped(stop_rx.clone()))
                 .await;
+            parked.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            // Publish the current count on release too: the loop's guards
+            // depend on the parked count, never on a stale snapshot.
+            notify.send_replace(parked.load(std::sync::atomic::Ordering::Relaxed));
             observe::emit(observe::native_resume_line(
                 opened.as_ref().map(|_| ()).map_err(|token| *token),
                 observe::elapsed_ms(began),
@@ -406,4 +439,43 @@ fn spawn_session_inner(
             }
         }
     });
+}
+
+/// Atomically reserve one bounded parked-resume slot: increments `parked` only
+/// while it stays below `cap`, retrying on concurrent updates (leaf RESUME-1).
+fn reserve_parked_resume(parked: &std::sync::atomic::AtomicUsize, cap: usize) -> bool {
+    let mut observed = parked.load(std::sync::atomic::Ordering::Relaxed);
+    loop {
+        if observed >= cap {
+            return false;
+        }
+        match parked.compare_exchange(
+            observed,
+            observed + 1,
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+        ) {
+            Ok(()) => return true,
+            Err(seen) => observed = seen,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use super::reserve_parked_resume;
+
+    #[test]
+    fn cap_one_allows_single_parked_resume_then_blocks_until_release() {
+        let parked = AtomicUsize::new(0);
+        assert!(reserve_parked_resume(&parked, 1));
+        assert_eq!(parked.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(!reserve_parked_resume(&parked, 1));
+        assert_eq!(parked.load(std::sync::atomic::Ordering::Relaxed), 1);
+        parked.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        assert!(reserve_parked_resume(&parked, 1));
+        assert_eq!(parked.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
 }

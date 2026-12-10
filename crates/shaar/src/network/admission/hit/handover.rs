@@ -31,6 +31,16 @@ pub(crate) enum Direction {
     AcceptExpected(PublicKey),
 }
 
+impl Direction {
+    /// The accept binding a hit resume must use (leaf RESUME-1): exactly the session's own
+    /// authenticated peer, never another allowlisted one. The production resume path and its
+    /// test both go through this constructor, so the test exercises the selection production
+    /// makes.
+    pub(crate) fn resume_of(peer: PeerKey) -> Self {
+        Self::AcceptExpected(peer.to_iroh())
+    }
+}
+
 /// What a role gives the handover once: its identity, whom it lets in, its limits and the
 /// admission pool it shares with its main endpoints.
 pub(crate) struct Handover {
@@ -83,8 +93,9 @@ impl Handover {
             .await
     }
 
-    /// [`Self::open_counted`] over a shared socket (leaf RESUME-1): the socket of a lost hit session,
-    /// whose NAT mapping may still be alive, for a dial or an accept of the same peer.
+    /// [`Self::open_counted`] over a shared socket (leaf RESUME-1): the socket
+    /// of a lost hit session, whose NAT mapping may still be alive, for a dial
+    /// or an accept of the same peer.
     /// cancel-safe: NO — cancellation drops a bound endpoint without a drain.
     pub(crate) async fn open_shared(
         &self,
@@ -395,7 +406,10 @@ pub(super) fn outcome_line(
         Err(token) => format!("failed:{token}"),
     };
     format!(
-        "shaar: spray handover outcome={outcome} elapsed_ms={} quic_tx={} quic_rx={} quic_dropped={} quic_foreign={} foreign_sources={} quic_follow={} dir={direction}",
+        concat!(
+            "shaar: spray handover outcome={outcome} elapsed_ms={} quic_tx={} quic_rx={} ",
+            "quic_dropped={} quic_foreign={} foreign_sources={} quic_follow={} dir={direction}"
+        ),
         elapsed.as_millis(),
         counts.sent,
         counts.received,

@@ -53,6 +53,48 @@ fn punch_candidates_for_tests(port: u16) -> Option<Vec<SocketAddr>> {
         .map(|(_, candidates)| candidates.clone())
 }
 
+/// Test seam (Finding 4): opt-in, per-port capture registry for the
+/// production `HitSink` clones that `spawn_responders` builds. A test requests
+/// its server's native port BEFORE the first `ServerRole::run` poll; only
+/// requested ports are captured, a port holds at most one entry, and
+/// `take_production_hit_sink_for_tests` removes the captured item. Parallel
+/// tests therefore never overwrite each other and unrelated role tests never
+/// retain a closed role's channel sender. The production receiver stays
+/// installed in `ServerParts::hits`.
+#[cfg(test)]
+static CAPTURED_HIT_SINKS_FOR_TESTS: std::sync::Mutex<Vec<(u16, Option<HitSink>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Test seam: opts the server native `port` into capture of the production
+/// `HitSink` that `spawn_responders` will build; idempotent, and capture never
+/// happens without this request.
+#[cfg(test)]
+pub(crate) fn request_production_hit_sink_capture_for_tests(port: u16) {
+    let mut captures = CAPTURED_HIT_SINKS_FOR_TESTS
+        .lock()
+        .expect("production hit sink capture lock");
+    if !captures.iter().any(|(bound, _)| *bound == port) {
+        captures.push((port, None));
+    }
+}
+
+/// Test seam: takes (and removes) the production `HitSink` that
+/// `spawn_responders` built for the server bound to `port`; `None` before the
+/// responders of that server ran. Driving THIS sink drives the real
+/// production receiver; a local `Handover` never takes its place.
+#[cfg(test)]
+pub(crate) fn take_production_hit_sink_for_tests(port: u16) -> Option<HitSink> {
+    let mut captures = CAPTURED_HIT_SINKS_FOR_TESTS
+        .lock()
+        .expect("production hit sink capture lock");
+    let index = captures.iter().position(|(bound, _)| *bound == port)?;
+    let captured = captures[index].1.take();
+    if captured.is_some() {
+        captures.remove(index);
+    }
+    captured
+}
+
 /// Builds the per-call candidate provider for the spawned responder.
 pub(super) fn candidate_provider(
     local: SocketAddr,
@@ -89,6 +131,23 @@ pub(in crate::startup::role) fn spawn_responders(
     let (sink, hits) = HitSink::channel(Handover::new(identity, &keys, limits, pool));
     parts.hits = Some(hits);
     parts.hits_down = false;
+    #[cfg(test)]
+    {
+        let port = parts
+            .endpoint
+            .as_ref()
+            .expect("the live server holds its native endpoint in its parts")
+            .local_addr()
+            .port();
+        // Only requested ports are captured (Finding 4); an unrequested sink
+        // is never retained and simply moves into the responder.
+        let mut captures = CAPTURED_HIT_SINKS_FOR_TESTS
+            .lock()
+            .expect("production hit sink capture lock");
+        if let Some(entry) = captures.iter_mut().find(|(bound, _)| *bound == port) {
+            entry.1 = Some(sink.clone());
+        }
+    }
     if parts.relay_addr.is_none() {
         spawn_responder(parts, allowlist, Some(sink));
     } else {
@@ -261,8 +320,9 @@ async fn serve_peer_with<L, P, G>(
     // Per-peer burst rate limit (Finding 1a), on the tokio (pausable)
     // monotonic clock.
     let mut last_batch: Option<tokio::time::Instant> = None;
-    // Walk budget of this peer (leaf BURST-1): a walk of the next slice of the peer's port set costs
-    // megabytes of uplink, so it runs once per `punch::WALK_MIN_INTERVAL` and at most
+    // Walk budget of this peer (leaf BURST-1): a walk of the next slice of the
+    // peer's port set costs megabytes of uplink, so it runs once per
+    // `punch::WALK_MIN_INTERVAL` and at most
     // `punch::WALKS_PER_RUN` times; the bursts in between probe the offered candidates only.
     let mut walks: u32 = 0;
     let mut last_walk: Option<tokio::time::Instant> = None;

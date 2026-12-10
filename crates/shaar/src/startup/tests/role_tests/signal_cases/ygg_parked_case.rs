@@ -6,13 +6,14 @@ use super::super::fixtures::{
     ROLE_BUDGET, bootstrap_v4, echo_target, identity, probe_claim_free, role_logs,
     server_role_config_without_relay, start_listener, tuned_policy,
 };
-use super::hit_cases::{BUDGET, key, server, socket};
+use super::hit_cases::{BUDGET, key, production_sink_while_running, server, socket};
 use crate::identity::{Identity, PeerKey};
 use crate::native_discovery::runtime::owner::LoopbackPeer;
 use crate::network::{
     Allowlist, Handover, HitDirection, Limits, NetworkError, Session, YggEndpoint,
 };
 use crate::path::PathKind;
+use crate::startup::role::server_close;
 use crate::startup::role::{RoleEvent, RoleEventLog, ServerRole};
 use iroh_base::PublicKey;
 use shaar_ygg::{YggBridge, YggConfig, YggTransport};
@@ -24,14 +25,11 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Semaphore, oneshot};
 
-// ---------------------------------------------------------------------------
 // Case (d) — YGG-ACCEPT-WRITE: a real hit Session is admitted through the
 // UNCHANGED accept loop (drive_loop) while a Yggdrasil handshake is parked,
 // then the same Ygg dial completes with a byte-exact stream echo. Cohort
 // (seed discipline): server 0x41, transit 0x42, Ygg dial client 0x43, hit
-// dial side 0x44. The hit accept side is the ACTUAL Server identity above,
-// so no separate accept-side seed exists.
-// ---------------------------------------------------------------------------
+// dial side 0x44; the hit accept side is the ACTUAL Server identity above.
 const HIT_YGG_SERVER: u8 = 0x41;
 const HIT_YGG_TRANSIT: u8 = 0x42;
 const HIT_YGG_CLIENT: u8 = 0x43;
@@ -42,8 +40,7 @@ fn hit_key(seed: u8) -> PublicKey {
     identity(seed).transport_key().public()
 }
 
-/// One loopback UDP socket for the real hit trial (`hit/handover_tests.rs`
-/// fixture pattern; no fake sessions).
+/// One loopback UDP socket for the real hit trial (`hit/handover_tests.rs` pattern).
 async fn hit_socket() -> (UdpSocket, SocketAddrV4) {
     let socket = UdpSocket::bind("127.0.0.1:0")
         .await
@@ -75,9 +72,7 @@ async fn hit_session_is_admitted_while_ygg_handshake_parks_then_the_ygg_dial_ech
         // Retained relay-less server role over the real transit.
         let (server_log, _drain) = role_logs();
         let (stop_tx, stop_rx) = oneshot::channel();
-        // The server allowlist admits the Ygg client AND the hit dial peer,
-        // so the injected, real authenticated hit session comes from an
-        // allowlisted peer.
+        // The server allowlist admits the Ygg client AND the hit dial peer.
         let allowlist = Allowlist::new(&[
             PeerKey::from_iroh(ygg_key),
             PeerKey::from_iroh(hit_key(HIT_DIAL)),
@@ -100,23 +95,30 @@ async fn hit_session_is_admitted_while_ygg_handshake_parks_then_the_ygg_dial_ech
             .expect("server startup deadline")
             .expect("the relay-less composition goes live");
 
-        // SEAM (`server_seams.rs`): the accept loop stays unchanged — only
-        // the hit channel's sender is put under test control, and the
-        // responder slot is pre-claimed so `run` spawns no second responder.
-        let hits = role
-            .install_test_hits_for_tests()
-            .expect("the live role installs test-controlled hits");
+        // Finding 4: NO test receiver is installed — `run` keeps its production
+        // hit receiver; the test drives the captured PRODUCTION `HitSink`.
         let mut parked = role
             .ygg_parked_for_tests()
             .expect("the live role holds the Ygg payload pair");
 
-        // Deterministic case gate: handshakes parked AFTER this installation
-        // await the release before their completion is polled, so the Native
-        // hit admission below is observed BEFORE the same Ygg accept can
-        // complete — the gate, not polling discipline, provides the ordering.
+        // Deterministic case gate: handshakes parked AFTER this installation await the
+        // release before completion is polled, so the ordering is the gate's, not polling's.
         let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
         role.ygg_install_release_gate_for_tests(gate_rx)
             .expect("the live role installs the Ygg release gate");
+
+        // The role's production admission pool and native port, captured
+        // before the single pinned `run` future borrows the role (Finding 6).
+        let server_slots = role
+            .admission_slots_for_tests()
+            .expect("the live role exposes its production admission pool");
+        let native_port = role
+            .native_addr()
+            .expect("the live role holds its native endpoint")
+            .port();
+        // Request the Finding 4 capture BEFORE the first `run` poll (this case polls
+        // `run` before waiting for the sink).
+        server_close::request_production_hit_sink_capture_for_tests(native_port);
 
         // Real Yggdrasil client endpoint over the same real transit.
         let client_transport = YggTransport::start(YggConfig {
@@ -140,151 +142,137 @@ async fn hit_session_is_admitted_while_ygg_handshake_parks_then_the_ygg_dial_ech
         .await
         .expect("fixture Ygg client endpoint");
 
-        // Ygg PENDING gate: the dial and the client pump run only until the
-        // server's parked mirror reports the parked handshake; the release
-        // gate (installed above) then keeps the parked handshake gated
-        // through the hit phase regardless of polling. The client answers
-        // nothing, so the parked attempt cannot complete: parked == 1 is
-        // pending.
+        // Ygg PENDING gate: the dial and client pump run only until the parked
+        // handshake reports, then the release gate keeps it gated through the
+        // hit phase; the client answers nothing, so parked == 1 is pending.
         let mut connect = Box::pin(client.connect(server_transport_key));
-        let mut stop = Box::pin(async move {
-            let _ = stop_rx.await;
-        });
-        tokio::time::timeout(Duration::from_secs(30), async {
-            tokio::select! {
-                biased;
-                () = async { let _ = parked.wait_for(|count| *count >= 1).await; } => {}
-                result = &mut connect => {
-                    panic!("the dial completed before the server parked it: {result:?}")
-                }
-                result = client_pump.run() => panic!("client writer stopped: {result:?}"),
-                result = async { role.run(&mut stop.as_mut()).await } => {
-                    panic!("the role ended while parking the Ygg handshake: {result:?}")
-                }
-            }
-        })
-        .await
-        .expect("the server parks the Ygg handshake");
-        assert_eq!(*parked.borrow(), 1, "one Ygg handshake is parked");
-        // Real hit pair over loopback UDP; the accept side is the ACTUAL Server identity bound to
-        // the role's production admission pool (B1), so the ingress checks are the production
-        // ones — no weakened allowlist keeps a wrong local identity.
-        let (accept_socket, accept_address) = hit_socket().await;
-        let (dial_socket, dial_address) = hit_socket().await;
-        let server_slots = role
-            .admission_slots_for_tests()
-            .expect("the live role exposes its production admission pool");
-        let accept_handover = Handover::new(
-            server_identity,
-            &[hit_key(HIT_DIAL)],
-            Limits::new(1).unwrap(),
-            Arc::clone(&server_slots),
-        );
-        let dial_handover = Handover::new(
-            &identity(HIT_DIAL),
-            &[server_transport_key],
-            Limits::new(1).unwrap(),
-            Arc::new(tokio::sync::Semaphore::new(1)),
-        );
-        let (hit_session, hit_dial_session) =
+        // ONE pinned `run` future for the whole case (Finding 6): every phase selects
+        // the SAME future, so responders spawn once; it lives in a scoped block.
+        {
+            let mut stop = std::pin::pin!(async move {
+                let _ = stop_rx.await;
+            });
+            let mut run = std::pin::pin!(role.run(&mut stop));
             tokio::time::timeout(Duration::from_secs(30), async {
-                let (accepted, dialed) = tokio::join!(
-                    async {
-                        accept_handover
-                            .open(
-                                accept_socket,
-                                dial_address,
-                                HitDirection::AcceptExpected(hit_key(HIT_DIAL)),
-                                Duration::from_secs(15),
-                            )
-                            .await
-                            .expect("the hit accept side opens")
-                    },
-                    async {
-                        dial_handover
-                            .open(
-                                dial_socket,
-                                accept_address,
-                                HitDirection::Dial(server_transport_key),
-                                Duration::from_secs(15),
-                            )
-                            .await
-                            .expect("the hit dial side opens")
-                    }
-                );
-                // The real hit dial Session stays alive until AFTER the hit is
-                // admitted: dropping it earlier would send a QUIC close that
-                // could tear down the server-side hit Session before the role
-                // admits it. It is released right after the observed admission
-                // (the shared pool has limit 1).
-                (accepted, dialed)
-            })
-            .await
-            .expect("the real hit pair opens within the deadline");
-        assert_eq!(
-            hit_session.peer_id(),
-            PeerKey::from_iroh(hit_key(HIT_DIAL)),
-            "real hit peer"
-        );
-        assert_eq!(*parked.borrow(), 1, "still parked while the hit opens");
-        hits.send(hit_session)
-            .await
-            .expect("the unchanged accept loop takes the hit session");
-
-        // The Native hit is admitted THROUGH drive_loop while the Ygg
-        // handshake stays parked (the role is the only thing driven here).
-        let native_admitted =
-            |event: &RoleEvent| matches!(event, RoleEvent::SessionAdmitted(PathKind::Native));
-        let event = tokio::time::timeout(Duration::from_secs(30), async {
-            tokio::select! {
-                event = server_log.wait(&native_admitted) => event,
-                result = async { role.run(&mut stop.as_mut()).await } => {
-                    panic!("the role ended while admitting the hit: {result:?}")
-                }
-            }
-        })
-        .await
-        .expect("the hit session is admitted within the deadline");
-        assert_eq!(event, RoleEvent::SessionAdmitted(PathKind::Native));
-        assert_eq!(
-            *parked.borrow(),
-            1,
-            "the Ygg handshake stayed parked through the hit admission"
-        );
-
-        // The shared production pool has limit 1, and the admitted hit Session
-        // holds its permit: release the hit-side session (its close sends the
-        // QUIC close that retires the server-side Session) BEFORE the Ygg gate
-        // opens, so the SAME permit is what the parked handshake then takes.
-        hit_dial_session.close();
-        // Yield-driven progress only (no wall-clock sleep): keep driving
-        // `role.run` until the shared pool reports its freed permit.
-        tokio::time::timeout(Duration::from_secs(30), async {
-            while server_slots.available_permits() != 1 {
                 tokio::select! {
                     biased;
-                    () = tokio::task::yield_now() => {}
-                    result = async { role.run(&mut stop.as_mut()).await } => {
-                        panic!("the role ended while the hit slot drains: {result:?}")
+                    () = async { let _ = parked.wait_for(|count| *count >= 1).await; } => {}
+                    result = &mut connect => {
+                        panic!("the dial completed before the server parked it: {result:?}")
+                    }
+                    result = client_pump.run() => panic!("client writer stopped: {result:?}"),
+                    result = &mut run => {
+                        panic!("the role ended while parking the Ygg handshake: {result:?}")
                     }
                 }
-            }
-        })
-        .await
-        .expect("the released hit frees the shared admission permit");
+            })
+            .await
+            .expect("the server parks the Ygg handshake");
+            assert_eq!(*parked.borrow(), 1, "one Ygg handshake is parked");
+            // The PRODUCTION `HitSink` that `spawn_responders` built on `run`'s
+            // first poll, taken from the cfg(test) capture seam (Finding 4).
+            let sink = production_sink_while_running(&mut run, native_port).await;
+            // Real hit pair over loopback UDP; the accept side is the ACTUAL Server
+            // identity via the PRODUCTION `HitSink` bound to the role's shared pool (B1).
+            let (accept_socket, accept_address) = hit_socket().await;
+            let (dial_socket, dial_address) = hit_socket().await;
+            let dial_handover = Handover::new(
+                &identity(HIT_DIAL),
+                &[server_transport_key],
+                Limits::new(1).unwrap(),
+                Arc::new(tokio::sync::Semaphore::new(1)),
+            );
+            let (accepted, hit_dial_session) =
+                tokio::time::timeout(Duration::from_secs(30), async {
+                    let (accepted, dialed) = tokio::join!(
+                        sink.deliver(
+                            accept_socket,
+                            dial_address,
+                            HitDirection::AcceptExpected(hit_key(HIT_DIAL)),
+                        ),
+                        async {
+                            dial_handover
+                                .open(
+                                    dial_socket,
+                                    accept_address,
+                                    HitDirection::Dial(server_transport_key),
+                                    Duration::from_secs(15),
+                                )
+                                .await
+                                .expect("the hit dial side opens")
+                        }
+                    );
+                    // The real hit dial Session stays alive until AFTER the hit is
+                    // admitted: dropping it earlier would send a QUIC close that
+                    // could tear down the server-side hit Session before the role
+                    // admits it (shared pool limit 1; released after admission).
+                    (accepted, dialed)
+                })
+                .await
+                .expect("the real hit pair opens within the deadline");
+            assert!(
+                accepted,
+                "the hit was delivered through the PRODUCTION sink into the production receiver"
+            );
+            assert_eq!(
+                hit_dial_session.peer_id(),
+                PeerKey::from_iroh(server_transport_key),
+                "real hit peer"
+            );
+            assert_eq!(*parked.borrow(), 1, "still parked while the hit opens");
 
-        // Only after the observed Native hit event AND the freed permit: release
-        // the Ygg gate so the SAME parked handshake can complete on the same dial.
-        gate_tx.send_replace(true);
+            // The Native hit is admitted THROUGH drive_loop while the Ygg
+            // handshake stays parked (the role is the only thing driven here).
+            let native_admitted =
+                |event: &RoleEvent| matches!(event, RoleEvent::SessionAdmitted(PathKind::Native));
+            let event = tokio::time::timeout(Duration::from_secs(30), async {
+                tokio::select! {
+                    event = server_log.wait(&native_admitted) => event,
+                    result = &mut run => {
+                        panic!("the role ended while admitting the hit: {result:?}")
+                    }
+                }
+            })
+            .await
+            .expect("the hit session is admitted within the deadline");
+            assert_eq!(event, RoleEvent::SessionAdmitted(PathKind::Native));
+            assert_eq!(
+                *parked.borrow(),
+                1,
+                "the Ygg handshake stayed parked through the hit admission"
+            );
 
-        // The SAME dial then completes against the parked accept, and the Ygg
-        // session carries an exact stream echo through the role's real target.
-        let ygg_admitted =
-            |event: &RoleEvent| matches!(event, RoleEvent::SessionAdmitted(PathKind::Yggdrasil));
-        let payload: Vec<u8> = (0..64 * 1024)
-            .map(|i| u8::try_from(i % 251).unwrap())
-            .collect();
-        tokio::time::timeout(Duration::from_secs(45), async {
+            // The shared production pool has limit 1 and the admitted hit Session holds
+            // its permit: release it BEFORE the Ygg gate opens so the SAME permit is taken.
+            hit_dial_session.close();
+            // Bounded, observable slot-return wait (Finding 6).
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while server_slots.available_permits() != 1 {
+                    tokio::select! {
+                        biased;
+                        result = &mut run => {
+                            panic!("the role ended while the hit slot drains: {result:?}")
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+                    }
+                }
+            })
+            .await
+            .expect("the released hit frees the shared admission permit");
+
+            // Only after the observed Native hit event AND the freed permit: release
+            // the Ygg gate so the SAME parked handshake can complete on the same dial.
+            gate_tx.send_replace(true);
+
+            // The SAME dial then completes against the parked accept, and the Ygg
+            // session carries an exact stream echo through the role's real target.
+            let ygg_admitted = |event: &RoleEvent| {
+                matches!(event, RoleEvent::SessionAdmitted(PathKind::Yggdrasil))
+            };
+            let payload: Vec<u8> = (0..64 * 1024)
+                .map(|i| u8::try_from(i % 251).unwrap())
+                .collect();
+            tokio::time::timeout(Duration::from_secs(45), async {
             use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
             let mut admitted_seen = false;
             let outcome = loop {
@@ -293,7 +281,7 @@ async fn hit_session_is_admitted_while_ygg_handshake_parks_then_the_ygg_dial_ech
                     result = &mut connect => break result,
                     result = client_pump.run() => panic!("client writer stopped: {result:?}"),
                     _ = server_log.wait(&ygg_admitted), if !admitted_seen => admitted_seen = true,
-                    result = async { role.run(&mut stop.as_mut()).await } => {
+                    result = &mut run => {
                         panic!("the role ended during the Ygg exchange: {result:?}")
                     }
                 }
@@ -304,14 +292,81 @@ async fn hit_session_is_admitted_while_ygg_handshake_parks_then_the_ygg_dial_ech
                 PeerKey::from_iroh(server_transport_key),
                 "Ygg dial peer"
             );
+            // The SAME production pool has limit 1: the admitted, still-alive
+            // Ygg session now HOLDS the last slot (Finding 4 oracle).
+            assert_eq!(
+                server_slots.available_permits(),
+                0,
+                "the admitted real Ygg session holds the production pool's last slot"
+            );
+            // Finding 4: cross-carrier contention while the REAL Ygg session
+            // owns the last slot — a real hit attempt through the SAME
+            // production `HitSink` must fail as a capacity delivery, not steal
+            // the Ygg permit into a Native admission (production sink handover).
+            let native_admissions_before = admitted_native(&server_log);
+            let (contention_accept_socket, contention_accept_address) = hit_socket().await;
+            let (contention_dial_socket, contention_dial_address) = hit_socket().await;
+            let contention_handover = Handover::new(
+                &identity(HIT_DIAL),
+                &[server_transport_key],
+                Limits::new(1).unwrap(),
+                Arc::new(tokio::sync::Semaphore::new(1)),
+            );
+            let (contention_delivered, contention_client) = tokio::time::timeout(
+                Duration::from_secs(30),
+                tokio::join!(
+                    sink.deliver(
+                        contention_accept_socket,
+                        contention_dial_address,
+                        HitDirection::AcceptExpected(hit_key(HIT_DIAL)),
+                    ),
+                    contention_handover.open(
+                        contention_dial_socket,
+                        contention_accept_address,
+                        HitDirection::Dial(server_transport_key),
+                        Duration::from_secs(15),
+                    ),
+                ),
+            )
+            .await
+            .expect("the contending hit attempt completes within the deadline");
+            assert!(
+                !contention_delivered,
+                "the production sink refuses the hit while the Ygg session holds \
+                 the last slot"
+            );
+            // The client side ends robustly whatever the server's refusal shape.
+            match contention_client {
+                Err(_) => {}
+                Ok(session) => {
+                    let closed = tokio::time::timeout(Duration::from_secs(10), session.closed())
+                        .await
+                        .expect("the contending client session ends within the deadline");
+                    assert!(
+                        matches!(closed, NetworkError::Closed),
+                        "the contending client session is closed: {closed:?}"
+                    );
+                }
+            }
+            assert_eq!(
+                server_slots.available_permits(),
+                0,
+                "the Ygg session still holds the production pool's last slot after \
+                 the refused hit"
+            );
+            assert_eq!(
+                admitted_native(&server_log),
+                native_admissions_before,
+                "the contending hit admitted no additional Native session while \
+                 Ygg holds the last slot"
+            );
             // The pinned connect holds a shared borrow of the client
             // endpoint; release it before the mutable client close below.
             drop(connect);
             // Real loopback app/bridge pair: the app half of the pair writes
             // the payload and half-closes, while `forward` drives the session's
-            // public forwarding API against the bridge half — no raw QUIC
-            // field access (Session.connection is pub(super) to
-            // crate::network::session, not visible to sibling test modules).
+            // public forwarding API against the bridge half — no raw QUIC field
+            // access (Session.connection is pub(super) to crate::network::session).
             let app_listener = TcpListener::bind("127.0.0.1:0")
                 .await
                 .expect("case (d) app listener binds loopback");
@@ -338,7 +393,7 @@ async fn hit_session_is_admitted_while_ygg_handshake_parks_then_the_ygg_dial_ech
             let forwarded = tokio::select! {
                 forwarded = exchange => forwarded,
                 result = client_pump.run() => panic!("client writer stopped: {result:?}"),
-                result = async { role.run(&mut stop.as_mut()).await } => {
+                result = &mut run => {
                     panic!("the role ended during the echo: {result:?}")
                 }
             };
@@ -350,19 +405,19 @@ async fn hit_session_is_admitted_while_ygg_handshake_parks_then_the_ygg_dial_ech
         })
         .await
         .expect("the Ygg admission and echo complete within the deadline");
-        assert!(
-            server_log.find(&ygg_admitted).is_some(),
-            "the parked handshake was admitted as Yggdrasil"
-        );
-        assert_eq!(
-            echo.count(),
-            1,
-            "one echo-target connection served the Ygg stream"
-        );
+            assert!(
+                server_log.find(&ygg_admitted).is_some(),
+                "the parked handshake was admitted as Yggdrasil"
+            );
+            assert_eq!(
+                echo.count(),
+                1,
+                "one echo-target connection served the Ygg stream"
+            );
+            // The test's sink clone dies with the scoped block; the responder holds its own.
+        }
 
-        // Joined, truthful shutdowns; the hit channel sender drops first, so
-        // the loop's hit arm ends with the production close.
-        drop(hits);
+        // Joined, truthful shutdowns; the production close aborts and joins the responder.
         let _ = stop_tx.send(());
         tokio::time::timeout(ROLE_BUDGET, async {
             let client_close = async {
@@ -433,20 +488,33 @@ async fn queued_hit_occupies_the_roles_last_live_slot() {
         let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target_address = target_listener.local_addr().unwrap();
         let (target_tx, mut target_rx) = tokio::sync::mpsc::channel(2);
+        // The echo children are OWNED by the target task's JoinSet, never detached
+        // (Finding 5): the stop oneshot ends the loop; the task aborts and joins them.
+        let (target_stop, target_stop_rx) = oneshot::channel::<()>();
         let target = tokio::spawn(async move {
+            let mut children = tokio::task::JoinSet::new();
+            let mut stop = std::pin::pin!(async move {
+                let _ = target_stop_rx.await;
+            });
             loop {
-                let (mut stream, _) = target_listener.accept().await.unwrap();
+                let (stream, _) = tokio::select! {
+                    _ = &mut stop => break,
+                    accepted = target_listener.accept() => accepted.unwrap(),
+                };
                 target_tx.send(()).await.unwrap();
-                tokio::spawn(async move {
+                children.spawn(async move {
                     let mut request = Vec::new();
                     if stream.read_to_end(&mut request).await.is_ok() {
                         let _ = stream.write_all(&request).await;
                     }
                 });
             }
+            // Graceful stop: every owned child is aborted and joined.
+            children.abort_all();
+            while children.join_next().await.is_some() {}
         });
         let (mut server, log, server_identity, client_identity, transit) =
-            server(target_address, 0x30, 0x2F, 0x40, false, None).await;
+            server(target_address, 0x30, 0xF5, 0x40, false, None).await;
         let slots = server
             .admission_slots_for_tests()
             .expect("the live role exposes its production admission pool");
@@ -477,11 +545,11 @@ async fn queued_hit_occupies_the_roles_last_live_slot() {
         let (sender, receiver) = tokio::sync::mpsc::channel(2);
         sender.send(first_server).await.unwrap();
         server.install_hit_receiver_for_tests(receiver).unwrap();
-        // Real shared-pool cross-carrier check while the hit is QUEUED, before the loop is
-        // ever polled: a real client endpoint dials the role's OWN native address while the
-        // SEAM (`native_accept_for_tests`) awaits the production endpoint's accept. That
-        // accept arm must refuse the genuine native client with `NetworkError::Capacity`
-        // while the queued hit holds the last slot, and the refused client ends terminal.
+        // Real shared-pool cross-carrier check while the hit is QUEUED, before the
+        // loop is ever polled: a real client endpoint dials the role's OWN native
+        // address while the SEAM (`native_accept_for_tests`) awaits the production
+        // endpoint's accept, which must refuse the genuine native client with
+        // `NetworkError::Capacity`; the refused client ends terminal.
         let native_address = SocketAddr::from((
             [127, 0, 0, 1],
             server.native_addr().expect("server native address").port(),
@@ -522,8 +590,8 @@ async fn queued_hit_occupies_the_roles_last_live_slot() {
             0,
             "the queued hit still holds the role's pool"
         );
-        // The refused native client endpoint is released before the queued hit is ever
-        // admitted by `run`; the role's OWN endpoint (and its shared pool) stays untouched.
+        // The refused native client endpoint is released before `run` admits
+        // the queued hit; the role's OWN endpoint (and shared pool) is untouched.
         native_client
             .close()
             .await
@@ -568,9 +636,11 @@ async fn queued_hit_occupies_the_roles_last_live_slot() {
             }
             assert!(target_rx.try_recv().is_err(), "no second target connection");
             assert_eq!(admitted_native(&log), 1, "no second admission at cap=1");
-            // Release: end the held session and watch the slot return while the loop is driven.
+            // Release: close the held stream, request the peer close while the
+            // client's socket is still attached, and watch the slot return
+            // while the loop is driven.
             drop(held_stream);
-            drop(first_client);
+            first_client.close();
             tokio::time::timeout(Duration::from_secs(10), async {
                 while slots.available_permits() == 0 {
                     tokio::select! {
@@ -600,18 +670,31 @@ async fn queued_hit_occupies_the_roles_last_live_slot() {
                 }) => answer.unwrap(),
             };
             assert_eq!(answer.as_slice(), payload, "the replacement echoes exactly");
-            assert_eq!(target_rx.recv().await, Some(()), "the echo reaches target");
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(10), target_rx.recv())
+                    .await
+                    .expect("the target event arrives within the deadline"),
+                Some(()),
+                "the echo reaches target"
+            );
             assert_eq!(admitted_native(&log), 2, "the replacement was admitted");
             let _ = stop.send(());
             tokio::time::timeout(Duration::from_secs(10), &mut run)
                 .await
                 .expect("run exits after shutdown")
                 .expect("run succeeds");
-            drop(third_client);
+            third_client.close();
         }
         server.shutdown().await.unwrap();
-        drop(transit);
-        target.abort();
+        transit
+            .close()
+            .await
+            .expect("the owned transit closes explicitly");
+        let _ = target_stop.send(());
+        tokio::time::timeout(Duration::from_secs(10), target)
+            .await
+            .expect("the target listener stops and joins its children in time")
+            .expect("the target loop task");
     })
     .await
     .expect("queued-slot deadline");

@@ -18,8 +18,7 @@ use crate::{
 };
 
 /// A quota-one gate over a fresh budget with the served key registered and
-/// active. The returned registration and activation must outlive the whole
-/// test: the gate's charge account exists only while they are held.
+/// active; the registration and activation must outlive the whole test.
 fn quota_one_gate() -> (StreamGate, Budget, Registration, Activation) {
     let key = PeerKey::from_bytes(Identity::from_seed([71; 32]).public_key_bytes()).unwrap();
     let budget = Budget::new(Some(1)).expect("quota-one budget");
@@ -35,19 +34,34 @@ fn quota_one_gate() -> (StreamGate, Budget, Registration, Activation) {
     )
 }
 
-/// Waits until the live charges settle at `expected`; release is observed,
-/// never timed, and the outer test timeout bounds the wait.
+/// A quota-two gate: the same shape as [`quota_one_gate`] with room for a
+/// second, independently held charge beside the one the canceled worker owns.
+fn quota_two_gate() -> (StreamGate, Budget, Registration, Activation) {
+    let key = PeerKey::from_bytes(Identity::from_seed([71; 32]).public_key_bytes()).unwrap();
+    let budget = Budget::new(Some(2)).expect("quota-two budget");
+    let registration = budget
+        .register(*key.as_bytes(), 2)
+        .expect("server key registration");
+    let activation = registration.activate().expect("server key activation");
+    (
+        StreamGate::new(budget.clone(), &key),
+        budget,
+        registration,
+        activation,
+    )
+}
+
+/// Waits until the live charges settle at `expected`; the outer timeout bounds the wait.
 async fn wait_charges(budget: &Budget, expected: u64) {
     while budget.total_charges() != expected {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
 
-/// Gate wire behavior at quota, over the real target path of
-/// `Session::serve_gated`: a valid raw OPEN is refused with exactly status 3
-/// then EOF, a malformed request still answers 2, the target is never dialed
-/// for a refused or malformed open, and a released charge admits a fresh
-/// stream that carries exact payload bytes.
+/// Gate wire behavior at quota over the real target path of `Session::serve_gated`:
+/// a valid raw OPEN is refused with exactly status 3 then EOF, a malformed request
+/// still answers 2, the target is never dialed for either, and a released charge
+/// admits a fresh stream that carries exact payload bytes.
 #[tokio::test(flavor = "multi_thread")]
 async fn gated_target_serve_refuses_3_and_2_at_quota_then_admits_after_release() {
     tokio::time::timeout(Duration::from_secs(30), async {
@@ -61,14 +75,11 @@ async fn gated_target_serve_refuses_3_and_2_at_quota_then_admits_after_release()
         let (refusals_done_send, refusals_done) = oneshot::channel();
         let (second_read_send, second_read) = oneshot::channel();
         let (stop, stopped) = oneshot::channel();
-        // Target side: exactly two connections, with the exact payload bytes;
-        // between them, no dial may arrive for the refused/malformed opens.
         let target_io = async {
             let (mut tcp, _) = target.accept().await.unwrap();
             let mut received = [0u8; 19];
             tcp.read_exact(&mut received).await.unwrap();
             assert_eq!(received, PAYLOAD);
-            // Probe only after the driver saw every refusal answered.
             refusals_done.await.unwrap();
             assert!(
                 tokio::time::timeout(Duration::from_millis(200), target.accept())
@@ -84,7 +95,6 @@ async fn gated_target_serve_refuses_3_and_2_at_quota_then_admits_after_release()
             assert_eq!(received, PAYLOAD_2);
             second_read_send.send(()).unwrap();
         };
-        // Client side: raw opens with exact request/status bytes.
         let driver = async {
             let (mut send, mut recv) = connected.connection.open_bi().await.unwrap();
             send.write_all(&[1]).await.unwrap();
@@ -92,7 +102,6 @@ async fn gated_target_serve_refuses_3_and_2_at_quota_then_admits_after_release()
             recv.read_exact(&mut status).await.unwrap();
             assert_eq!(status, [0], "first open admitted with READY");
             send.write_all(&PAYLOAD).await.unwrap();
-            // Quota occupied: a valid OPEN is refused with exactly [3], then EOF.
             let (mut extra, mut extra_recv) = connected.connection.open_bi().await.unwrap();
             extra.write_all(&[1]).await.unwrap();
             let mut status = [0];
@@ -129,7 +138,6 @@ async fn gated_target_serve_refuses_3_and_2_at_quota_then_admits_after_release()
             send.write_all(&PAYLOAD_2).await.unwrap();
             send.finish().unwrap();
             drop(recv);
-            // Stopping aborts the pump: wait until the target has the bytes.
             second_read.await.unwrap();
             stop.send(()).unwrap();
         };
@@ -154,8 +162,7 @@ async fn gated_target_serve_refuses_3_and_2_at_quota_then_admits_after_release()
 
 /// Handler gate: the charge is owned by the `ServiceStream` handed to the
 /// handler, so it survives the callback's return and a half-close, keeps
-/// `open_stream` refused with the exact typed `LimitReached`, and releases on
-/// drop; a refusal never calls the handler.
+/// `open_stream` refused with `LimitReached`, and releases on drop.
 #[tokio::test(flavor = "multi_thread")]
 async fn gated_handler_stream_charges_until_dropped_and_refusal_is_typed() {
     tokio::time::timeout(Duration::from_secs(30), async {
@@ -175,8 +182,6 @@ async fn gated_handler_stream_charges_until_dropped_and_refusal_is_typed() {
         let (stop, stopped) = oneshot::channel();
         let client_side = async {
             let client_stream = connected.open_stream().await.expect("first open admitted");
-            // Take the handler's handle out of the callback via the bounded
-            // channel: the callback has returned, the stream is held here.
             let mut held = rx.recv().await.expect("handler delivered the stream");
             assert_eq!(calls.load(Ordering::SeqCst), 1);
             assert_eq!(budget.total_charges(), 1, "admitted stream is charged");
@@ -299,15 +304,14 @@ async fn malformed_open_at_quota_never_enters_either_service() {
                 let mut got = [0u8; 12];
                 tcp.read_exact(&mut got).await.unwrap();
                 assert_eq!(got, PAYLOAD_2);
-                // Round trip: reply with the same bytes, then half-close.
+                // Round trip: reply with the same bytes, then close cleanly
+                // so the second worker completes before stop.
                 tcp.write_all(&PAYLOAD_2).await.unwrap();
-                // Close cleanly so the second worker completes before stop.
                 tcp.shutdown().await.unwrap();
                 let mut rest = Vec::new();
                 let _ = tcp.read_to_end(&mut rest).await;
                 second_read_send.send(()).unwrap();
-                // The serving worker has fully shut down; with the listener
-                // still alive, no queued or unexpected connection may remain.
+                // With the listener still alive, no extra connection may remain.
                 serve_done.await.unwrap();
                 assert!(
                     tokio::time::timeout(Duration::from_millis(200), target.accept())
@@ -371,7 +375,6 @@ async fn malformed_open_at_quota_never_enters_either_service() {
                             stopped.await.unwrap();
                         })
                         .await;
-                    // Signal done only after the serving worker has returned.
                     let _ = serve_done_send.send(());
                     report
                 },
@@ -407,9 +410,8 @@ async fn malformed_open_at_quota_never_enters_either_service() {
                     stream.read_exact(&mut byte).await.unwrap();
                     stream.write_all(&byte).await.unwrap();
                     stream.shutdown().await.unwrap();
-                    // The first entry keeps holding its stream — and the charge
-                    // inside it — until the driver has driven every rejection
-                    // probe and explicitly releases it.
+                    // The first entry holds its stream — and the charge inside
+                    // it — until the driver releases it explicitly.
                     if entries.load(Ordering::SeqCst) == 1 {
                         release.notified().await;
                     }
@@ -444,8 +446,7 @@ async fn malformed_open_at_quota_never_enters_either_service() {
                     1,
                     "no rejected or truncated open entered the handler"
                 );
-                // The callback has returned but still holds the stream/charge;
-                // release it explicitly, then wait for quota zero.
+                // Release the held callback stream, then wait for quota zero.
                 drop(first);
                 release.notify_one();
                 wait_charges(&budget, 0).await;
@@ -557,17 +558,29 @@ async fn open_consumes_one_byte_and_preserves_first_payload_byte() {
 }
 
 /// Cancellation of the production worker AFTER the successful debit but
-/// BEFORE the target connect releases its single charge exactly once; the
-/// quota-one account then admits a fresh stream through the same gate.
+/// BEFORE the target connect releases its own charge exactly once — and only
+/// its own: a second, independently held quota charge survives the cancel
+/// untouched, proving the release was the canceled worker's, exactly one.
+/// The independent charge is then released and the quota-one-per-worker gate
+/// admits a fresh stream through the same gate.
 #[tokio::test(flavor = "multi_thread")]
 async fn cancel_after_charge_before_setup_releases_once() {
     tokio::time::timeout(Duration::from_secs(30), async {
         let (server, client, accepted, connected) = sessions().await;
-        let (gate, budget, _registration, _activation) = quota_one_gate();
+        let (gate, budget, _registration, _activation) = quota_two_gate();
         let gate = Arc::new(gate);
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = target.local_addr().unwrap();
         const PAYLOAD: [u8; 12] = *b"after-cancel";
+        // A second charge held by THIS test, independently of the worker: the
+        // gate's own admission constructor, the one production charges through.
+        let (independent_guard, _independent_admission) =
+            gate.charge().expect("the independent charge is admitted");
+        assert_eq!(
+            budget.total_charges(),
+            1,
+            "only the independent charge is live before the worker"
+        );
         let (_park_send, park) = oneshot::channel::<()>();
         let (entered_send, entered) = oneshot::channel::<()>();
         // Sequencing: `reopen` accepts the next OPEN only after the driver has
@@ -613,8 +626,8 @@ async fn cancel_after_charge_before_setup_releases_once() {
             entered.await.unwrap();
             assert_eq!(
                 budget.total_charges(),
-                1,
-                "the charge exists at the parked setup point"
+                2,
+                "both charges stay live at the parked setup point"
             );
             // Cancel and join before any setup progress.
             worker.abort();
@@ -627,8 +640,8 @@ async fn cancel_after_charge_before_setup_releases_once() {
             );
             assert_eq!(
                 budget.total_charges(),
-                0,
-                "the single charge released exactly once on cancellation"
+                1,
+                "the worker's charge releases; the independent charge is still held"
             );
             cancel_done_send.send(()).unwrap();
             // Reopen through the same gate at quota one, full production setup.
@@ -668,7 +681,15 @@ async fn cancel_after_charge_before_setup_releases_once() {
             tcp.shutdown().await.unwrap();
         };
         tokio::join!(driver, reopen, target_io);
-        assert_eq!(budget.total_charges(), 0);
+        // Cleanup: release the independently held charge and observe the
+        // exact-zero settle before the endpoints close.
+        drop(independent_guard);
+        wait_charges(&budget, 0).await;
+        assert_eq!(
+            budget.total_charges(),
+            0,
+            "every charge, the canceled worker's and the independent one, released exactly once"
+        );
         tokio::join!(server.close(), client.close());
     })
     .await
