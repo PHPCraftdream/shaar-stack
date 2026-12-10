@@ -130,6 +130,8 @@ pub(super) enum WireError {
     /// The upstream reported REFUSED; other non-`NOERROR` codes are
     /// `Protocol`.
     Refused,
+    /// The DoH exchange answered HTTP 429; the caller rate-limits by operator.
+    RateLimited,
     /// The response carried the truncation flag.
     Truncated,
     /// The response did not parse as a DNS message.
@@ -147,6 +149,7 @@ impl std::fmt::Display for WireError {
             WireError::Deadline => "attempt deadline elapsed",
             WireError::Oversize => "wire bound exceeded",
             WireError::Refused => "upstream refused query",
+            WireError::RateLimited => "upstream rate limited",
             WireError::Truncated => "response truncated",
             WireError::Malformed => "response malformed",
         };

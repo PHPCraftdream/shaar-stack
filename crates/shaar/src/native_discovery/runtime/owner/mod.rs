@@ -13,8 +13,10 @@ use n0_mainline::{MutableItem, OwnedDht, OwnedPutAdmissionError, OwnedPutError};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
+/// Widen for the held lookup's typed cache-miss classification; no behavior change.
+pub(crate) use self::resolver::ResolveError;
+use self::resolver::ResolverState;
 pub(crate) use self::resolver::{ReflexiveTally, ResolvedAddresses};
-use self::resolver::{ResolveError, ResolverState};
 use super::super::address::SnapshotError;
 #[cfg(test)]
 use super::clock::TestClock;
