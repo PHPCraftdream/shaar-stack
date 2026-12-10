@@ -16,7 +16,7 @@ use super::super::wire::AnswerSet;
 use super::descriptor::{EndpointDesc, EndpointKind, OperatorId, ProviderId};
 use super::engine::{AttemptClient, Clock, ProcessBudget, Selector};
 use super::health::MAX_ENDPOINTS;
-use super::outcome::{Outcome, VerifiedAddress};
+use super::outcome::{Outcome, StaleCause, VerifiedAddress};
 
 mod cache;
 mod deadlines;
@@ -149,6 +149,13 @@ impl FakeClient {
             provider_gates: Mutex::new(HashMap::new()),
             completed: Arc::new(AtomicUsize::new(0)),
         })
+    }
+
+    fn set_script(&self, provider: u64, script: Script) {
+        self.scripts
+            .lock()
+            .expect("script lock")
+            .insert(provider, script);
     }
 
     fn arm(&self) {
@@ -370,6 +377,16 @@ async fn until_completed(client: &Arc<FakeClient>, target: usize) {
         tokio::task::yield_now().await;
     }
     panic!("fake client never completed {target} responses");
+}
+
+fn stale(address: [u8; 4], age_secs: u64, cause: StaleCause) -> Outcome {
+    // Build the expected value DIRECTLY so assertions pin each typed field
+    // independently of the production `Outcome::stale_if_error` constructor.
+    Outcome::StaleIfError {
+        address: Ipv4Addr::from(address),
+        age_secs,
+        cause,
+    }
 }
 
 fn verified(address: [u8; 4], ttl: u32) -> Outcome {

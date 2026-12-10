@@ -20,7 +20,7 @@ use tokio::sync::watch;
 
 use super::super::cache::MAX_TTL_SECS;
 use super::super::descriptor::CanonicalName;
-use super::super::outcome::{Outcome, VerifiedAddress};
+use super::super::outcome::{Outcome, StaleCause, VerifiedAddress};
 use super::attempt::run_attempt;
 use super::plan::{Plan, Step, Witness, build_plan, common, independent, snapshot_candidates};
 use super::{BATCH_MS, MAX_NAME_ATTEMPTS, MAX_TOTAL_NAME_ATTEMPTS, Selector};
@@ -70,21 +70,96 @@ pub(super) fn timeout_outcome(selector: &Selector) -> Outcome {
 
 /// The one shared drive future of a flight: fixed batch window, initial
 /// concurrent pair, hot-hedged third attempt, and witness agreement.
-pub(super) async fn drive(
+/// Fresh cache hits are valid for seven days from live pair acceptance.
+pub(super) fn drive(
     selector: Selector,
     name: CanonicalName,
     permits: Arc<super::NamePermit>,
     closed: watch::Receiver<bool>,
     generation: u64,
+) -> impl Future<Output = Outcome> + Send + 'static {
+    async move {
+        let selector_ref = &selector;
+        if !selector_ref.endpoints_valid {
+            return Outcome::NoEligibleOperators;
+        }
+        enum CacheCheck {
+            Fresh(VerifiedAddress),
+            Miss(Option<(std::net::Ipv4Addr, u64)>),
+        }
+        let (candidate, batch_deadline) = {
+            let shared = selector_ref.shared.lock().expect("selector mutex poisoned");
+            if shared.closed {
+                return Outcome::Closed;
+            }
+            let now = selector_ref.clock.now_ms();
+            let batch_deadline = now.saturating_add(BATCH_MS);
+            if now >= batch_deadline {
+                return Outcome::Deadline;
+            }
+            let health = shared.health.clone();
+            let candidate = match health.if_epoch(generation, |_health| {
+                if let Some((address, ttl_secs)) = shared.cache.get(name.as_str(), now) {
+                    CacheCheck::Fresh(VerifiedAddress { address, ttl_secs })
+                } else {
+                    CacheCheck::Miss(shared.cache.snapshot(name.as_str()))
+                }
+            }) {
+                None => return Outcome::Closed,
+                Some(CacheCheck::Fresh(verified)) => return Outcome::Verified(verified),
+                Some(CacheCheck::Miss(candidate)) => candidate,
+            };
+            (candidate, batch_deadline)
+        };
+        let outcome = drive_inner(
+            selector.clone(),
+            name.clone(),
+            permits,
+            closed,
+            generation,
+            batch_deadline,
+        )
+        .await;
+        let cause = match outcome {
+            Outcome::Deadline => Some(StaleCause::Deadline),
+            Outcome::NoQuorum => Some(StaleCause::NoQuorum),
+            Outcome::NoEligibleOperators => Some(StaleCause::NoEligibleOperators),
+            _ => None,
+        };
+        let Some((address, agreed_at_ms)) = candidate else {
+            return outcome;
+        };
+        let Some(cause) = cause else {
+            return outcome;
+        };
+        // The stale decision is NOT made here: the pending candidate travels
+        // to the flight publication gate, which computes the age while the
+        // selector shared lock is held and applies the `MAX_STALE_MS` cutoff
+        // atomically with close and generation gating (see `Flight::gate`).
+        Outcome::PendingStale {
+            address,
+            agreed_at_ms,
+            cause,
+        }
+    }
+}
+
+async fn drive_inner(
+    selector: Selector,
+    name: CanonicalName,
+    permits: Arc<super::NamePermit>,
+    closed: watch::Receiver<bool>,
+    generation: u64,
+    batch_deadline: u64,
 ) -> Outcome {
     let selector = &selector;
     if !selector.endpoints_valid {
         return Outcome::NoEligibleOperators;
     }
-    // The batch deadline is FIXED at leader drive start: saturating add on
-    // the injected clock, never clipped to any subscriber's caller deadline.
-    let now = selector.clock.now_ms();
-    let batch_deadline = now.saturating_add(BATCH_MS);
+    // The batch deadline is FIXED at leader drive start: it is captured ONCE
+    // in the leader's cache-lookup critical section above and passed in here
+    // — this flight never measures a second deadline of its own, and it is
+    // never clipped to any subscriber's caller deadline.
     if let Some(outcome) = stop_reason(selector, batch_deadline, generation) {
         return outcome;
     }
@@ -424,4 +499,18 @@ fn agree(
         witnesses.push(witness);
     }
     None
+}
+
+/// Test-only view of a cached entry: its address and ORIGINAL agreement time,
+/// exactly as `AnswerCache::snapshot` reports them — the timestamp both the
+/// one-week freshness and the stale cutoff are measured from.
+#[cfg(test)]
+impl Selector {
+    // `pub(crate)` only because `select::tests` is a sibling of `engine`, so
+    // `pub(super)` would hide this test-only accessor from it; the enclosing
+    // `#[cfg(test)]` impl keeps production visibility unchanged.
+    pub(crate) fn cached_entry(&self, name: &str) -> Option<(std::net::Ipv4Addr, u64)> {
+        let shared = self.shared.lock().expect("selector mutex poisoned");
+        shared.cache.snapshot(name)
+    }
 }

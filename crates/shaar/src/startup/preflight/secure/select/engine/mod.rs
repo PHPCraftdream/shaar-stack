@@ -453,6 +453,7 @@ impl Selector {
             generation,
             Arc::clone(&permits),
             Some(flight_permit),
+            Arc::clone(&self.clock),
         );
         shared
             .flights
