@@ -6,7 +6,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use crate::network::{ForwardError, ServeReport, ServiceStream, Session, StreamGate};
+use crate::network::{ForwardError, ServeReport, Session, StreamGate};
 use crate::startup::role::StreamHandler;
 
 /// What the Server does with an admitted stream: exactly one fixed loopback

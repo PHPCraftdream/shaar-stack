@@ -23,7 +23,9 @@ use crate::startup::role::StreamHandler;
 use crate::startup::role::server::dispatch::{Dispatcher, ServicePlan};
 use crate::startup::role::server_close::spawn_session_forced_path_loss_for_tests;
 
-use super::helpers::{WAIT, bound, dialed, dispatch_one, marked, udp_socket, wait_until};
+use super::helpers::{
+    WAIT, bound, dialed, dispatch_one, marked, session_exchange, udp_socket, wait_until,
+};
 
 /// Signals its flag once when dropped, so destruction can be observed without
 /// joining the task or future.
