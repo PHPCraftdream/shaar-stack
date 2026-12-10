@@ -74,10 +74,8 @@ pub(super) async fn bind(
         )
         .await;
     }
-    SignaledEndpoint::bind_composed_with_allowlist(
-        identity, signaling, allowlist, limits, slots,
-    )
-    .await
+    SignaledEndpoint::bind_composed_with_allowlist(identity, signaling, allowlist, limits, slots)
+        .await
 }
 
 #[cfg(test)]

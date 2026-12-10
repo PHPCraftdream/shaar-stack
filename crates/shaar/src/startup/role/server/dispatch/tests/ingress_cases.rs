@@ -11,9 +11,7 @@ use tokio::time::timeout;
 
 use crate::network::{Allowlist, Limits, NetworkError, Origin};
 use crate::startup::role::server::dispatch::ingress::Ingress;
-use crate::startup::role::server::dispatch::{
-    Dispatcher, Rejection, ServicePlan, admit_or_reject,
-};
+use crate::startup::role::server::dispatch::{Dispatcher, Rejection, ServicePlan, admit_or_reject};
 
 use super::helpers::{
     WAIT, bound, bound_shared, dialed, dialed_shared, dispatch_one, echo_target, key_of, marked,
@@ -77,8 +75,7 @@ async fn ingress_rejects_single_defects(shape: Shape) {
         None,
     );
 
-    let (peer, session) =
-        dialed_shared(&mut foreign_local, &allowed_dialer, foreign_key).await;
+    let (peer, session) = dialed_shared(&mut foreign_local, &allowed_dialer, foreign_key).await;
     assert_eq!(session.peer_id(), allowed_key, "the peer is allowlisted");
     refuse_at_ingress(
         &dispatcher,
@@ -127,7 +124,9 @@ async fn ingress_rejects_single_defects(shape: Shape) {
         .expect("one session task was dispatched");
     let report = joined.expect("the session worker did not fail");
     assert_eq!(
-        report.expect("the session ended without a forward error").completed,
+        report
+            .expect("the session ended without a forward error")
+            .completed,
         1,
         "the allowed session completed its stream"
     );

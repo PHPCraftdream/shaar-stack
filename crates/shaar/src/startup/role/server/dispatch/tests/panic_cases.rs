@@ -42,7 +42,10 @@ fn panic_then_echo_handler(mode: PanicMode, calls: Arc<AtomicUsize>) -> StreamHa
                 panic!("handler panicked while polled");
             }
             let mut request = Vec::new();
-            stream.read_to_end(&mut request).await.expect("handler reads");
+            stream
+                .read_to_end(&mut request)
+                .await
+                .expect("handler reads");
             let mut reply = b"echo:".to_vec();
             reply.extend(request);
             stream.write_all(&reply).await.expect("handler writes");

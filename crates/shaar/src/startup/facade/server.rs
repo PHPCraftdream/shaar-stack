@@ -17,13 +17,11 @@ use super::{AllowList, PeerKey, ProgramBudget, SdkError, ServerBudget, Service};
 use crate::config::{Fallback, PublishAddress, ServerConfig, ServerOverrides, load_server};
 use crate::identity::{AddressKey, Identity};
 use crate::network::observe::{LogSink, SinkHandle};
-use crate::network::{
-    Endpoint, ForwardError, Limits, NetworkError, ServeReport, ServiceStream,
-};
-use crate::startup::{RoleOptions, ServerRole, StartupError, StreamHandler};
+use crate::network::{Endpoint, ForwardError, Limits, NetworkError, ServeReport, ServiceStream};
 use crate::startup::role::server::dispatch::{
     AdmittedSession, Dispatcher, ServicePlan, admit_or_reject,
 };
+use crate::startup::{RoleOptions, ServerRole, StartupError, StreamHandler};
 
 /// Most sessions a Server serves at once (the same bound as the binary).
 const MAX_SESSIONS: usize = 32;
@@ -643,7 +641,10 @@ fn spawn_admitted(
             }
         };
         crate::startup::role::server::dispatch::serve::serve_streams_of(
-            &mut session, &plan, gate, stop,
+            &mut session,
+            &plan,
+            gate,
+            stop,
         )
         .await
     });

@@ -107,9 +107,7 @@ async fn transit_listener() -> (YggTransport, u16) {
         };
         match YggTransport::start(config).await {
             Ok(transport) => return (transport, port),
-            Err(YggError::Start { .. }) => {
-                tokio::time::sleep(Duration::from_millis(20)).await
-            }
+            Err(YggError::Start { .. }) => tokio::time::sleep(Duration::from_millis(20)).await,
             Err(error) => panic!("transit listener failed: {error}"),
         }
     }
@@ -316,10 +314,7 @@ async fn run_native_and_hit_race() {
                 .write_all(b"loser")
                 .await
                 .expect("loser writes");
-            loser_stream
-                .shutdown()
-                .await
-                .expect("loser half-closes");
+            loser_stream.shutdown().await.expect("loser half-closes");
         })
         .await;
         driven(
@@ -361,7 +356,9 @@ async fn run_native_and_hit_race() {
             .expect("ServerRole::run exits after shutdown")
             .expect("ServerRole::run succeeds");
     }
-    role.shutdown().await.expect("ServerRole shuts down cleanly");
+    role.shutdown()
+        .await
+        .expect("ServerRole shuts down cleanly");
     transit.close().await.expect("loopback transit closes");
     drop(bootstrap);
 }

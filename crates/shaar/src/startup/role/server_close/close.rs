@@ -15,10 +15,10 @@ use crate::network::{
 use crate::path::PathKind;
 use crate::startup::StartupError;
 use crate::startup::facade::ServerBudget;
-use crate::startup::role::server::dispatch::{serve::serve_streams_of, Dispatcher};
 use crate::startup::resources::{SharedResources, SharedResourcesStart};
 #[cfg(test)]
 use crate::startup::role::RoleEventLog;
+use crate::startup::role::server::dispatch::{Dispatcher, serve::serve_streams_of};
 
 /// Watch sender/receiver pair that stops the accept loop's session arms.
 type StopWatch = (
@@ -427,7 +427,8 @@ fn spawn_session_inner(
                     // session and no live count; unparked, it counts once.
                     let Some(admitted) =
                         crate::startup::role::server::dispatch::admit_or_reject_resumed(
-                            &dispatcher, next,
+                            &dispatcher,
+                            next,
                         )
                     else {
                         return (kind, result);

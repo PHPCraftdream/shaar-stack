@@ -38,8 +38,8 @@ use crate::startup::role::{RoleOptions, StreamHandler, server_close};
 #[path = "../server_seams.rs"]
 mod test_seams;
 
-mod serve;
 pub(in crate::startup) mod dispatch;
+mod serve;
 
 /// Retained server phase; owners live in the phase, so cancellation loses nothing.
 enum ServerPhase {

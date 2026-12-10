@@ -27,8 +27,8 @@ mod dispatch_tests;
 use crate::identity::Identity;
 use crate::network::{Allowlist, Session, StreamGate};
 use crate::startup::facade::ServerBudget;
-pub(in crate::startup) use ingress::{AdmittedSession, Rejection};
 use ingress::Ingress;
+pub(in crate::startup) use ingress::{AdmittedSession, Rejection};
 pub(in crate::startup) use serve::ServicePlan;
 
 /// Validates every accepted Session of one Server and dispatches the admitted

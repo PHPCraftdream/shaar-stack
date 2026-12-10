@@ -57,7 +57,10 @@ fn escaping_handler(
         Box::pin(async move {
             assert_eq!(peer, expected_peer, "the served peer is the allowed key");
             let mut request = Vec::new();
-            stream.read_to_end(&mut request).await.expect("handler reads");
+            stream
+                .read_to_end(&mut request)
+                .await
+                .expect("handler reads");
             held.notify_one();
             release.notified().await;
             let end = DropSignal(Arc::clone(&detached_end));
@@ -188,7 +191,10 @@ fn ordinary_handler(
             let _drop_signal = DropSignal(destroyed);
             assert_eq!(peer, expected_peer, "the served peer is the allowed key");
             let mut request = Vec::new();
-            stream.read_to_end(&mut request).await.expect("handler reads");
+            stream
+                .read_to_end(&mut request)
+                .await
+                .expect("handler reads");
             entered.notify_one();
             block.notified().await;
             let _ = stream.write_all(&request).await;
@@ -241,7 +247,10 @@ async fn close_joins_the_worker_and_releases_an_ordinary_charged_stream() {
     let mut serving = JoinSet::new();
     dispatch_one(&mut serving, &dispatcher, server_session, stop_rx.clone());
     let mut stream = client_session.open_stream().await.expect("stream opens");
-    stream.write_all(b"charge").await.expect("the client writes");
+    stream
+        .write_all(b"charge")
+        .await
+        .expect("the client writes");
     stream.shutdown().await.expect("the client half-closes");
     timeout(WAIT, entered.notified())
         .await
@@ -284,7 +293,10 @@ async fn hit_resume_rejects_foreign_server_provenance_before_service() {
     let server_a_key = PeerKey::of(&server_a);
     let server_b_key = PeerKey::of(&server_b);
     let client_key = PeerKey::of(&client);
-    assert_ne!(server_a_key, server_b_key, "the two Server identities differ");
+    assert_ne!(
+        server_a_key, server_b_key,
+        "the two Server identities differ"
+    );
     let limits = Limits::new(4).expect("limits build");
     let server_slots = Arc::new(Semaphore::new(limits.sessions));
     let (server_sink, mut accepted) = HitSink::channel(Handover::new(
@@ -318,13 +330,18 @@ async fn hit_resume_rejects_foreign_server_provenance_before_service() {
         delivered && client_delivered,
         "both real HitSinks complete and deliver the handshake",
     );
-    let client_session = client_sessions.recv().await.expect("the client hit arrives");
+    let client_session = client_sessions
+        .recv()
+        .await
+        .expect("the client hit arrives");
     let client_resume = client_session
         .hit_resume()
         .expect("the client keeps its hit socket for resume");
     client_session.close();
     let server_session = accepted.recv().await.expect("the hit session is delivered");
-    let origin = server_session.accepted_by().expect("hit records its origin");
+    let origin = server_session
+        .accepted_by()
+        .expect("hit records its origin");
     assert_eq!(origin.local, server_a_key, "the hit belongs to Server A");
     assert_eq!(
         origin.pool,
@@ -361,25 +378,30 @@ async fn hit_resume_rejects_foreign_server_provenance_before_service() {
         Arc::clone(&parked),
         notify,
     );
-    timeout(WAIT, wait_until(WAIT, || parked.load(Ordering::Relaxed) == 1))
-        .await
-        .expect("the real session task parks before resume");
+    timeout(
+        WAIT,
+        wait_until(WAIT, || parked.load(Ordering::Relaxed) == 1),
+    )
+    .await
+    .expect("the real session task parks before resume");
     tokio::task::yield_now().await;
     let mut resumed_client = timeout(
         WAIT,
-        client_resume.open(
-            HitDirection::Dial(server_a_key.to_iroh()),
-            WAIT,
-        ),
+        client_resume.open(HitDirection::Dial(server_a_key.to_iroh()), WAIT),
     )
     .await
     .expect("the client resume handshake completes in time")
     .expect("the client completes the real resume handshake");
-    let attempted =
-        timeout(WAIT, session_exchange(&mut resumed_client, b"must-not-serve"))
-            .await
-            .expect("the resumed OPEN reaches a terminal result");
-    assert!(attempted.is_err(), "the foreign-local-key resume is rejected");
+    let attempted = timeout(
+        WAIT,
+        session_exchange(&mut resumed_client, b"must-not-serve"),
+    )
+    .await
+    .expect("the resumed OPEN reaches a terminal result");
+    assert!(
+        attempted.is_err(),
+        "the foreign-local-key resume is rejected"
+    );
     let joined = timeout(WAIT, serving.join_next())
         .await
         .expect("the rejected session task terminates")
@@ -391,7 +413,11 @@ async fn hit_resume_rejects_foreign_server_provenance_before_service() {
         "the task ends with its original forced path loss: {:?}",
         joined.1
     );
-    assert_eq!(entries.load(Ordering::SeqCst), 0, "the handler never starts");
+    assert_eq!(
+        entries.load(Ordering::SeqCst),
+        0,
+        "the handler never starts"
+    );
     assert!(serving.is_empty(), "the rejected session task is joined");
     let _ = stop_tx.send(true);
 }

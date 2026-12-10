@@ -56,11 +56,7 @@ pub(super) async fn udp_socket() -> (UdpSocket, SocketAddrV4) {
 }
 
 /// One real native endpoint bound for `identity`, allowing `allowed`.
-pub(super) async fn bound(
-    identity: &Identity,
-    allowed: &[PeerKey],
-    limits: Limits,
-) -> Endpoint {
+pub(super) async fn bound(identity: &Identity, allowed: &[PeerKey], limits: Limits) -> Endpoint {
     Endpoint::bind(
         identity,
         loopback(),
@@ -97,8 +93,10 @@ pub(super) async fn dialed(
     client: &Endpoint,
     server_key: PeerKey,
 ) -> (Session, Session) {
-    let (client_session, server_session) =
-        tokio::join!(client.connect(server_key, server.local_addr()), server.accept());
+    let (client_session, server_session) = tokio::join!(
+        client.connect(server_key, server.local_addr()),
+        server.accept()
+    );
     (
         client_session.expect("the client session opens"),
         server_session.expect("the server session is accepted"),
@@ -110,8 +108,10 @@ pub(super) async fn dialed_shared(
     client: &Endpoint,
     server_key: PeerKey,
 ) -> (Session, Session) {
-    let (client_session, server_session) =
-        tokio::join!(client.connect(server_key, server.local_addr()), server.accept());
+    let (client_session, server_session) = tokio::join!(
+        client.connect(server_key, server.local_addr()),
+        server.accept()
+    );
     (
         client_session.expect("the client session opens"),
         server_session.expect("the shared server session is accepted"),
@@ -144,7 +144,10 @@ pub(super) fn pong_handler(calls: Arc<AtomicUsize>) -> StreamHandler {
         Box::pin(async move {
             calls.fetch_add(1, Ordering::SeqCst);
             let mut request = Vec::new();
-            stream.read_to_end(&mut request).await.expect("handler reads");
+            stream
+                .read_to_end(&mut request)
+                .await
+                .expect("handler reads");
             let mut reply = b"pong:".to_vec();
             reply.extend(request);
             stream.write_all(&reply).await.expect("handler writes");
@@ -189,9 +192,8 @@ pub(super) fn dispatch_one(
     let plan = dispatcher.plan().clone();
     let gate = dispatcher.gate();
     let mut session = admitted.into_inner();
-    serving.spawn(async move {
-        serve_streams_of(&mut session, &plan, gate, stop_watch(stop)).await
-    });
+    serving
+        .spawn(async move { serve_streams_of(&mut session, &plan, gate, stop_watch(stop)).await });
 }
 
 /// Polls `condition` on a fixed cadence until it holds or `bound` elapses.

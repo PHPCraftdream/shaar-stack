@@ -305,10 +305,7 @@ impl HitEndpoint {
     /// The local provenance recorded in every session this endpoint admits:
     /// the hit endpoint's own key and the shared admission pool it binds.
     fn origin(&self) -> super::super::session::Origin {
-        super::super::session::Origin::new(
-            PeerKey::from_iroh(self.inner.id()),
-            &self.slots,
-        )
+        super::super::session::Origin::new(PeerKey::from_iroh(self.inner.id()), &self.slots)
     }
 
     /// The session of this endpoint counts its custom path as the direct path.

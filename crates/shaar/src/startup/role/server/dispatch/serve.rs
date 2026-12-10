@@ -64,9 +64,7 @@ pub(in crate::startup) async fn serve_streams_of(
                 .serve_streams(move |peer, stream| handler(peer, stream), stop)
                 .await
         }
-        (ServicePlan::Target(target), Some(gate)) => {
-            session.serve_gated(gate, *target, stop).await
-        }
+        (ServicePlan::Target(target), Some(gate)) => session.serve_gated(gate, *target, stop).await,
         (ServicePlan::Target(target), None) => session.serve(*target, stop).await,
     }
 }
