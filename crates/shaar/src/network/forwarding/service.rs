@@ -240,13 +240,10 @@ impl Session {
         self.serve_loop(
             stop,
             gate,
-            Arc::new(|mut stream: Stream, read: bool| {
+            // The OPEN read belongs to the worker; this half only acknowledges.
+            Arc::new(|mut stream: Stream| {
                 Box::pin(async move {
-                    if read {
-                        protocol::send_ready(&mut stream).await?;
-                    } else {
-                        protocol::admit(&mut stream).await?;
-                    }
+                    protocol::send_ready(&mut stream).await?;
                     Ok((stream, ()))
                 })
             }),

@@ -23,6 +23,10 @@ pub(super) async fn drive_loop(
     if let Some(error) = parts.outcome.clone() {
         return Some(error);
     }
+    // Owned receiver, initialized before the first `select!`: every parked
+    // count change below arrives through it, so a select that recomputes its
+    // guards never sleeps through a concurrent park or release.
+    let mut parked_wake = parts.parked_notify.subscribe();
     #[cfg(test)]
     super::super::emit_server_admission(parts);
     loop {
@@ -54,11 +58,17 @@ pub(super) async fn drive_loop(
             None => (None, None),
         };
         let mut hits = parts.hits.as_mut();
+        // Parked hit resumes stay in the set without a live session or a slot: count live
+        // sessions without them; parked resumes are bounded independently at the resume
+        // reservation point in `server_close`, never here. A concurrent park or release
+        // publishes through `parked_wake`, whose select arm below forces a recompute.
+        let parked = parts.hit_parked.load(std::sync::atomic::Ordering::Relaxed);
+        let live_sessions = parts.sessions.len().saturating_sub(parked);
         tokio::select! {
             biased;
             () = &mut *shutdown => break,
             // Bounded gate: sessions are reaped before admitting more.
-            result = parts.sessions.join_next(), if parts.sessions.len() >= limits.sessions => {
+            result = parts.sessions.join_next(), if live_sessions >= limits.sessions => {
                 match result {
                     Some(Ok(outcome)) => {
                         if server_close::reap_session(&outcome) {
@@ -98,6 +108,9 @@ pub(super) async fn drive_loop(
                         &parts.stop.as_ref().expect("server holds the stop watch").1,
                         handler,
                         budget.map(ServerBudget::gate),
+                        limits.sessions,
+                        parts.hit_parked.clone(),
+                        parts.parked_notify.clone(),
                     );
                 }
                 // Endpoint closed: serving cannot continue truthfully.
@@ -148,6 +161,9 @@ pub(super) async fn drive_loop(
                         &parts.stop.as_ref().expect("server holds the stop watch").1,
                         handler,
                         budget.map(ServerBudget::gate),
+                        limits.sessions,
+                        parts.hit_parked.clone(),
+                        parts.parked_notify.clone(),
                     );
                 }
                 Err(NetworkError::Closed) => parts.ygg_down = true,
@@ -163,6 +179,9 @@ pub(super) async fn drive_loop(
             },
             // A session that a birthday-trial hit made (leaf BDAY-2c-2): direct, so Native, and
             // counted by the same session cap as any other.
+            // A hit is admitted whenever live sessions are below the cap; the
+            // parked-resume count never gates an admission (at cap one, a
+            // parked resume must not disable dequeueing the freed slot).
             hit = async {
                 hits.as_mut()
                     .expect("hit arm is guarded")
@@ -170,7 +189,7 @@ pub(super) async fn drive_loop(
                     .await
             }, if hits.is_some()
                 && !parts.hits_down
-                && parts.sessions.len() < limits.sessions =>
+                && live_sessions < limits.sessions =>
             match hit {
                 Some(session) => {
                     observe::emit(observe::server_route(observe::RoutePath::Native));
@@ -195,6 +214,9 @@ pub(super) async fn drive_loop(
                         &parts.stop.as_ref().expect("server holds the stop watch").1,
                         handler,
                         budget.map(ServerBudget::gate),
+                        limits.sessions,
+                        parts.hit_parked.clone(),
+                        parts.parked_notify.clone(),
                     );
                 }
                 None => {
@@ -203,6 +225,12 @@ pub(super) async fn drive_loop(
                     parts.hits_down = true;
                 }
             },
+            // A session task parked or released a resume: the parked count
+            // changed, so recompute the guards. The arm stays unconditional;
+            // the loop's top re-snapshot is the single source of truth.
+            _ = async {
+                let _ = parked_wake.changed().await;
+            } => {},
             driven = async {
                 pump.as_mut()
                     .expect("pump arm is guarded")

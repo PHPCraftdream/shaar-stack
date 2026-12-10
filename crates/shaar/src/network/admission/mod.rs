@@ -235,7 +235,22 @@ fn answered_address(connection: &iroh::endpoint::Connection) -> Option<SocketAdd
     first
 }
 
+/// Test oracle for the native saturation preflight (Finding 3), in
+/// `tests/preflight_oracle.rs`: armed by `tests/base.rs`, it signals the
+/// read-only probe and counts successful `admit()` calls while armed.
+#[cfg(test)]
+#[path = "tests/preflight_oracle.rs"]
+mod preflight_oracle;
+#[cfg(test)]
+use preflight_oracle::{count_admit_for_tests, signal_preflight_probe_for_tests};
+
 impl Endpoint {
+    /// Narrow crate-private view of the already-bound admission pool, so
+    /// other components can share it instead of building a second pool.
+    pub(crate) fn admission_slots(&self) -> Arc<Semaphore> {
+        self.slots.clone()
+    }
+
     /// Slotless NAT-punch probe capability over the same native socket: no
     /// admission slot, no allowlist consult, no `Session` is built.
     pub(in crate::network) fn probe_handle(&self) -> ProbeHandle {
@@ -424,10 +439,20 @@ impl Endpoint {
             return Err(NetworkError::Closed);
         }
         // Non-queued acquisition: callers cannot create an unbounded waiter queue.
-        self.slots
+        let permit = self
+            .slots
             .clone()
             .try_acquire_owned()
-            .map_err(|_| NetworkError::Capacity)
+            .map_err(|_| NetworkError::Capacity)?;
+        #[cfg(test)]
+        count_admit_for_tests(self.address);
+        Ok(permit)
+    }
+
+    /// Read-only saturation probe for preflight: it takes and drops no permit, so a
+    /// refused attempt cannot perturb the pool nor race a peer's admission.
+    fn has_capacity(&self) -> bool {
+        !self.inner.is_closed() && self.slots.available_permits() > 0
     }
 
     /// Pins the exact TLS identity at a native address; does not enable early data.
@@ -549,11 +574,14 @@ impl Endpoint {
                 incoming = self.inner.accept() => match incoming {
                     Some(incoming) => {
                         // A saturated pool refuses before any handshake work, as before;
-                        // the check takes no slot, so parked handshakes still hold none.
-                        if let Err(error) = self.admit() {
+                        // the check is read-only, so it takes and drops no permit and
+                        // parked handshakes still hold none.
+                        if !self.has_capacity() {
                             incoming.refuse();
-                            return Err(error);
+                            return Err(NetworkError::Capacity);
                         }
+                        #[cfg(test)]
+                        signal_preflight_probe_for_tests(self.address);
                         if self.pending.len() >= self.pending_cap {
                             incoming.refuse();
                             continue;

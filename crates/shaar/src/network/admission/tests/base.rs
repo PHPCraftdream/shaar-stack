@@ -14,7 +14,6 @@ fn key(seed: u8) -> PeerKey {
     PeerKey::from_bytes(identity(seed).public_key_bytes()).expect("public fixture key")
 }
 
-/// cancel-safe: NO — terminal test deadline, not a startup retry mechanism.
 async fn bind(seed: u8, allowed: &[PeerKey], sessions: usize) -> Endpoint {
     Endpoint::bind(
         &identity(seed),
@@ -26,7 +25,6 @@ async fn bind(seed: u8, allowed: &[PeerKey], sessions: usize) -> Endpoint {
     .expect("bind SDK endpoint")
 }
 
-/// The pending set must keep the endpoint Send and Sync: callers share it across tasks.
 #[test]
 fn endpoint_stays_send_and_sync() {
     fn assert_send_sync<T: Send + Sync>() {}
@@ -240,8 +238,104 @@ async fn saturated_inbound_is_refused_and_dropped_sessions_allow_a_new_peer() {
     .expect("SDK inbound saturation/reuse deadline");
 }
 
-/// Covers the documented cancel-safe contract of `accept`: a dropped accept
-/// future parks the attempt and a later call completes the same handshake.
+/// Finding 3 regression: the native saturation preflight (`has_capacity`) refuses a connection
+/// without charging or dropping a permit; only the first session's close returns the slot.
+#[tokio::test(flavor = "multi_thread")]
+async fn saturated_native_preflight_never_charges_or_drops_a_real_permit() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let mut server = bind(76, &[key(77), key(78)], 1).await;
+        let first = bind(77, &[], 1).await;
+        let second = bind(78, &[], 1).await;
+        let address = server.local_addr();
+        let (accepted, connected) = tokio::join!(server.accept(), first.connect(key(76), address));
+        let accepted = accepted.unwrap();
+        let connected = connected.unwrap();
+        assert_eq!(server.slots.available_permits(), 0);
+        let (rejected, refused) = tokio::join!(server.accept(), second.connect(key(76), address));
+        assert!(
+            matches!(rejected, Err(NetworkError::Capacity)),
+            "the saturated pool refuses the second native connection"
+        );
+        assert!(refused.is_err());
+        assert_eq!(second.slots.available_permits(), 1);
+        for _ in 0..10 {
+            assert_eq!(server.slots.available_permits(), 0);
+            tokio::task::yield_now().await;
+        }
+        accepted.close();
+        connected.close();
+        assert_eq!(server.slots.available_permits(), 1);
+        let (accepted, connected) = tokio::join!(server.accept(), second.connect(key(76), address));
+        let accepted = accepted.unwrap();
+        let connected = connected.unwrap();
+        assert_eq!(accepted.peer_id(), key(78));
+        drop((accepted, connected));
+        tokio::join!(server.close(), first.close(), second.close());
+    })
+    .await
+    .expect("saturated native preflight deadline");
+}
+
+/// Finding 3 oracle complement: the preflight must not even TRANSIENTLY call `admit()` (each
+/// successful `admit()` counts while armed); the read-only probe leaves the count at zero.
+#[tokio::test(flavor = "multi_thread")]
+async fn preflight_probe_is_read_only_and_never_holds_a_permit() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let mut server = bind(79, &[key(80)], 2).await;
+        let first = bind(80, &[], 1).await;
+        let address = server.local_addr();
+        let (accepted, connected) = tokio::join!(server.accept(), first.connect(key(79), address));
+        let accepted = accepted.unwrap();
+        let connected = connected.unwrap();
+        assert_eq!(server.slots.available_permits(), 1);
+        // A silent second peer: its Initial reaches the server through a one-way proxy.
+        let second = bind(81, &[], 1).await;
+        let proxy = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut packet = [0u8; 2048];
+        let mut attempt = Box::pin(second.connect(key(79), proxy.local_addr().unwrap()));
+        let size = tokio::select! {
+            result = &mut attempt => panic!("completed before any peer response: {result:?}"),
+            packet = proxy.recv_from(&mut packet) => packet.unwrap().0,
+        };
+        proxy.send_to(&packet[..size], address).await.unwrap();
+        let (probe_tx, probe_rx) = tokio::sync::oneshot::channel();
+        let admit_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        super::preflight_oracle::arm_preflight_oracle_for_tests(
+            address,
+            probe_tx,
+            Arc::clone(&admit_calls),
+        );
+        let slots = server.slots.clone();
+        let handle = tokio::spawn(async move {
+            // The silent peer answers nothing: the parked handshake ends at the deadline.
+            let outcome = server.accept().await;
+            let counted = admit_calls.load(std::sync::atomic::Ordering::SeqCst);
+            super::preflight_oracle::disarm_preflight_oracle_for_tests();
+            assert_eq!(counted, 0, "the preflight called admit() while armed");
+            assert_eq!(slots.available_permits(), 1);
+            assert!(
+                matches!(outcome, Err(NetworkError::Deadline)),
+                "the silent peer ends at the handshake deadline: {outcome:?}"
+            );
+            drop((accepted, connected));
+            server.close().await;
+        });
+        // Bounded probe observation: the accept loop reaches the read-only probe.
+        tokio::time::timeout(Duration::from_secs(10), probe_rx)
+            .await
+            .expect("the preflight probe signal arrives")
+            .expect("the probe sender lives");
+        // Await the deadline naturally: dropping `attempt` first turns it into a handshake error.
+        handle.await.expect("the oracle accept task joins");
+        drop(attempt);
+        second.close().await;
+        first.close().await;
+    })
+    .await
+    .expect("read-only preflight oracle deadline");
+}
+
+/// A dropped accept future parks the attempt; a later call completes the same handshake.
 #[tokio::test(flavor = "multi_thread")]
 async fn dropped_accept_retains_the_in_flight_handshake() {
     tokio::time::timeout(Duration::from_secs(30), async {
@@ -255,7 +349,6 @@ async fn dropped_accept_retains_the_in_flight_handshake() {
             result = &mut attempt => panic!("completed before any peer response: {result:?}"),
             packet = proxy.recv_from(&mut packet) => packet.unwrap(),
         };
-        // One-way relay: the Initial reaches the server, its response dies here.
         proxy.send_to(&packet[..size], address).await.unwrap();
         let slots = server.slots.clone();
         let mut accept = Box::pin(server.accept());
@@ -268,14 +361,9 @@ async fn dropped_accept_retains_the_in_flight_handshake() {
                 }
             } => {}
         }
-        // A parked handshake holds no session slot; slots are charged only
-        // after authentication.
         assert_eq!(slots.available_permits(), 1);
-        // Dropping the accept future parks the handshake in the endpoint: it is
-        // neither abandoned nor replayed, just retained for the next accept.
         drop(accept);
         assert_eq!(server.slots.available_permits(), 1);
-        // The relay turns transparent again and the SAME handshake completes.
         let relay = tokio::spawn(async move {
             let mut packet = [0u8; 2048];
             loop {
@@ -296,7 +384,6 @@ async fn dropped_accept_retains_the_in_flight_handshake() {
         let accepted = accepted.unwrap();
         let connected = connected.unwrap();
         assert_eq!(accepted.peer_id(), key(68));
-        // The slot is charged only now, at authentication.
         assert_eq!(server.slots.available_permits(), 0);
         relay.abort();
         drop((accepted, connected, attempt));
@@ -312,8 +399,6 @@ async fn silent_initial_does_not_stall_a_second_peer() {
         let mut server = bind(67, &[key(68)], 2).await;
         let legit = bind(68, &[], 1).await;
         let address = server.local_addr();
-        // A silent peer: its Initial reaches the server, every response dies at
-        // the proxy, so the handshake stays parked without a session slot.
         let silent = bind(69, &[], 1).await;
         let proxy = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut packet = [0u8; 2048];
@@ -324,9 +409,6 @@ async fn silent_initial_does_not_stall_a_second_peer() {
         };
         proxy.send_to(&packet[..size], address).await.unwrap();
         assert_eq!(server.slots.available_permits(), 2);
-        // The legitimate peer is admitted while the silent handshake is parked,
-        // far below the 10 s handshake deadline; the serial accept first awaited
-        // the silent handshake's Deadline and failed this bound.
         let (accepted, connected) = tokio::time::timeout(Duration::from_secs(5), async {
             tokio::join!(server.accept(), legit.connect(key(67), address))
         })
@@ -336,7 +418,6 @@ async fn silent_initial_does_not_stall_a_second_peer() {
         let connected = connected.unwrap();
         assert_eq!(accepted.peer_id(), key(68));
         assert_eq!(accepted.connection.alpn(), ALPN);
-        // One slot for the admitted peer; the parked silent attempt holds none.
         assert_eq!(server.slots.available_permits(), 1);
         drop((accepted, connected, attempt));
         tokio::join!(server.close(), legit.close(), silent.close());
@@ -352,7 +433,6 @@ async fn pending_handshake_cap_bounds_silent_initials() {
         let mut server = bind(67, &[key(68)], 8).await;
         let address = server.local_addr();
         let cap = server.pending_cap;
-        // One silent peer per one-way relay: Initial in, every response dies.
         let count = cap + EXCESS;
         let mut silent_peers = Vec::new();
         for seed in 70..(70 + count as u8) {
@@ -360,25 +440,20 @@ async fn pending_handshake_cap_bounds_silent_initials() {
             let proxy = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let mut packet = [0u8; 2048];
             {
-                // The Initial is out once it is relayed; the dropped attempt sends
-                // nothing the server could see, because the proxy relays no more.
-                let mut attempt =
-                    Box::pin(client.connect(key(67), proxy.local_addr().unwrap()));
+                let mut attempt = Box::pin(client.connect(key(67), proxy.local_addr().unwrap()));
                 let size = tokio::select! {
-                    result = &mut attempt => panic!("completed before any peer response: {result:?}"),
+                    result = &mut attempt => {
+                        panic!("completed before any peer response: {result:?}")
+                    }
                     packet = proxy.recv_from(&mut packet) => packet.unwrap().0,
                 };
                 proxy.send_to(&packet[..size], address).await.unwrap();
             }
             silent_peers.push((client, proxy));
         }
-        // The accept loop parks up to the cap and refuses the excess instead of
-        // queueing memory.
         let _ = tokio::time::timeout(Duration::from_secs(2), server.accept()).await;
         assert_eq!(server.pending.len(), cap);
-        // Silent peers hold no session slots.
         assert_eq!(server.slots.available_permits(), 8);
-        // At the cap a new attempt is refused promptly while accept is polled, not parked.
         let direct = bind(68, &[], 1).await;
         let refused = tokio::time::timeout(Duration::from_secs(3), async {
             tokio::select! {
@@ -417,9 +492,7 @@ async fn an_unoffered_alpn_cannot_produce_an_sdk_session() {
         let (accepted, connected) =
             tokio::join!(server.accept(), raw.connect(remote, b"shaar/tcp/1"));
         assert!(accepted.is_err());
-        // The server only offers `shaar/tcp/2`: the dial fails while connecting
-        // (the handshake alert reaches the dialer either as a transport error or
-        // as the peer's close, which is the backend's choice, not the contract).
+        // The server only offers `shaar/tcp/2`: the dial fails while connecting.
         assert!(matches!(
             &connected,
             Err(iroh::endpoint::ConnectError::Connecting { .. })
@@ -456,7 +529,6 @@ async fn invalid_addresses_fail_before_admission_or_socket_binding() {
 #[tokio::test(flavor = "multi_thread")]
 async fn backend_metadata_exhaustion_is_capacity_not_a_generic_connect_failure() {
     tokio::time::timeout(Duration::from_secs(15), async {
-        // Force the actual lower-layer boundary while one SDK slot is available.
         let inner = iroh::Endpoint::builder(presets::Minimal)
             .secret_key(identity(68).transport_key())
             .clear_ip_transports()
@@ -548,9 +620,7 @@ fn the_key_of_the_order_is_the_key_the_peers_dial() {
 async fn a_zero_port_takes_a_port_this_case_does_not_hold_or_the_fallback() {
     let who = identity(72);
     let order = ports::order(&who.public_key_bytes());
-    // Hold every port of the set this test can take, so the assertions rest on ports the
-    // case itself owns. Sibling tests may hold the rest, and a port lost to them is not
-    // probed again later: such a probe would describe the present, not the bind time.
+    // Hold every port of the set this test can take (a port lost to a sibling is not probed again).
     let mut held = Vec::new();
     for &port in &order {
         if let Ok(socket) = UdpSocket::bind(any_ip(port)).await {
@@ -564,7 +634,6 @@ async fn a_zero_port_takes_a_port_this_case_does_not_hold_or_the_fallback() {
         "the endpoint took port {port}, which this test holds"
     );
     if held.len() == ports::PORT_COUNT {
-        // Every port of the set was held, so only the documented ephemeral fallback remains.
         assert!(!ports::PORTS.contains(&port), "took held port {port}");
     }
     endpoint.close().await;
@@ -575,19 +644,12 @@ async fn a_zero_port_takes_a_port_this_case_does_not_hold_or_the_fallback() {
 async fn a_busy_first_port_is_skipped_for_the_next_of_the_order() {
     let who = identity(73);
     let order = ports::order(&who.public_key_bytes());
-    // Hold the first port when this case can; a failed attempt only proves it was busy
-    // then, so when the bind fails the case owns nothing and must not claim the port
-    // stayed busy. Either way, the endpoint cannot take a port this case holds.
     let blocker = UdpSocket::bind(any_ip(order[0])).await.ok();
     let endpoint = bind_unspecified(73).await;
     let port = endpoint.local_addr().port();
     if blocker.is_some() {
         assert_ne!(port, order[0], "the endpoint took the port this test holds");
     }
-    // The endpoint skips the busy first port (when this case holds it), takes a later port of
-    // the order, or takes the documented ephemeral fallback when every remaining port of the
-    // set is taken. When the hold failed, nothing is owned and no order position is asserted:
-    // a position of 0 only proves the first port was released before the endpoint bound.
     let at = order.iter().position(|&candidate| candidate == port);
     if blocker.is_some() {
         assert!(
@@ -614,10 +676,8 @@ async fn an_explicit_port_is_kept_and_a_full_set_falls_back_to_an_ephemeral_port
     assert_eq!(kept.local_addr().port(), explicit);
     kept.close().await;
 
-    // With every port of the set held, the endpoint takes an ephemeral port. The other tests of
-    // this process bind and close endpoints on the same set at any time, so a port that this test
-    // could not take (`busy`) may be free again by the time of the fallback; the endpoint may
-    // then legitimately take that one, and no other port of the set.
+    // With every port of the set held, the endpoint takes an ephemeral port: a
+    // port this test could not hold may be free again by the fallback.
     let mut held = Vec::new();
     let mut busy = Vec::new();
     for &port in &ports::PORTS {
@@ -630,7 +690,8 @@ async fn an_explicit_port_is_kept_and_a_full_set_falls_back_to_an_ephemeral_port
     let port = fallback.local_addr().port();
     assert!(
         !ports::PORTS.contains(&port) || busy.contains(&port),
-        "port {port} is in the set, was held by this test ({} held, {} busy), and the endpoint took it",
+        "port {port} is in the set, was held by this test \
+         ({} held, {} busy), and the endpoint took it",
         held.len(),
         busy.len()
     );
