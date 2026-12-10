@@ -241,7 +241,7 @@ def _u1_units():
     curve = owned("curve25519-dalek", "5.1.0", candidate_feats)
     curve["dependencies"] = [_dep(name, _form(name, version))
                              for name, version in _U1_NEW_CURVE_CHILDREN]
-    candidate.extend((snow, aes))
+    candidate.extend((snow, aes, curve))
     # cpubits 0.1.1 is the one exact added U1 record whose lock dependencies
     # entry is None: its candidate unit must carry no dependency targets.
     candidate.append(owned("cpubits", "0.1.1", candidate_feats))
@@ -558,6 +558,7 @@ def _ktav_growth_parsed(side):
         packages[target] = {"name": target[0], "version": target[1]}
         nodes.setdefault(source, {"deps": []})["deps"].append(
             {"pkg": target, "dep_kinds": [{"kind": None}]})
+        nodes.setdefault(target, {"deps": []})
     return (parsed[0], packages, nodes, parsed[3], feats,
             parsed[5], parsed[6], parsed[7])
 
