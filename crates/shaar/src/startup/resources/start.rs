@@ -129,6 +129,13 @@ impl SharedResourcesStart {
         )
     }
 
+    #[cfg_attr(
+        test,
+        expect(
+            clippy::too_many_arguments,
+            reason = "the test build adds the stage gates to the public startup shape"
+        )
+    )]
     pub(super) fn start_seamed(
         identity: &Identity,
         plan: &ComposedStartupPlan<'_>,
