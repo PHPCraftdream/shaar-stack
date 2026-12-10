@@ -318,11 +318,11 @@ class U1TransitionTests(unittest.TestCase):
     def test_accepted_transition_returns_inputs_with_it_undone(self):
         windows = _form("windows-sys", "0.52.0")  # first compiled by the Windows graph
         parsed, unitsets = self.run_u1(mutate_units=lambda units: units.append(windows))
-        undone_parsed, undone_units = y.bind_u1(parsed, unitsets)
+        undone_parsed, undone = y.bind_u1(parsed, unitsets)
         features = {k: v for k, v in undone_parsed["candidate"][4].items()
                     if k[:2] not in y.CLOSURE}
         self.assertEqual(features, parsed["approved_route"][4])
-        self.assertEqual(sorted(u["package"] for u in undone_units),
+        self.assertEqual(sorted(u["package"] for u in undone["candidate"]),
                          sorted(u["package"] for u in unitsets["approved_route"]))
 
     def test_closure_identities_exist_only_in_the_candidate(self):
