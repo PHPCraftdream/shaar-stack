@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 from pathlib import Path
 import tomllib
@@ -256,6 +257,15 @@ def lock_packages(lock: dict) -> dict[tuple[str, str, str], dict]:
     return packages
 
 
+def _load_updates() -> dict:
+    """Load the sibling precise/updates.py by path, without sys.path mutation."""
+    path = Path(__file__).resolve().parent / "precise" / "updates.py"
+    spec = importlib.util.spec_from_file_location("publisher_lock_updates", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def audit_lock_delta(before_bytes: bytes, after_bytes: bytes) -> dict[str, list[tuple]]:
     before = lock_packages(tomllib.loads(before_bytes.decode("utf-8")))
     after = lock_packages(tomllib.loads(after_bytes.decode("utf-8")))
@@ -291,8 +301,11 @@ def audit_lock_delta(before_bytes: bytes, after_bytes: bytes) -> dict[str, list[
             key = (name, version, REGISTRY)
             if key not in before or before[key].get("checksum") != checksum:
                 raise ValueError("multibase drop registry identity mismatch before removal: " + name)
-    from precise.updates import (U1_ADDED_PACKAGES, U1_EDGE_CHANGES,
-                                 U1_EDGE_RECORDS, U1_REMOVED_PACKAGES)
+    updates = _load_updates()
+    U1_ADDED_PACKAGES = updates.U1_ADDED_PACKAGES
+    U1_EDGE_CHANGES = updates.U1_EDGE_CHANGES
+    U1_EDGE_RECORDS = updates.U1_EDGE_RECORDS
+    U1_REMOVED_PACKAGES = updates.U1_REMOVED_PACKAGES
     u1_removed_keys = set(U1_REMOVED_PACKAGES)
     u1_added_keys = set(U1_ADDED_PACKAGES)
     u1_edge_changes = {key: (list(old_dependencies), list(new_dependencies))

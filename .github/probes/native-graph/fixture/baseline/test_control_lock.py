@@ -4,15 +4,14 @@ import copy
 import hashlib
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
 import unittest
 
 import baseline
 
 ROOT = Path(__file__).resolve().parents[5]
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+# No sys.path insertion here: baseline inserts its own sibling native-graph
+# path from baseline/__init__.py, so isolated imports stay unmasked.
 import features
 import graph
 from baseline import ygg_closure as y
@@ -149,18 +148,60 @@ _U1_BASE_EDGES = (
     (("argon2", "0.6.0"), ("blake2", "0.11.0")),
 )
 
+# Old/new snow children mirror the exact dependency targets of the removed
+# snow 0.10.0 and added snow 0.10.2 lock records. Versions pinned in those lock
+# specs (aes-gcm, blake2, chacha20poly1305, curve25519-dalek, getrandom, sha2)
+# are copied exactly; the retained registry records for aes-gcm 0.10.3,
+# blake2 0.11.0 and chacha20poly1305 0.10.1 also appear in the committed root
+# lock. ring, rustc_version and subtle are unversioned lock dependency strings,
+# so the versions below (0.17.14 / 0.4.1 / 2.6.1) are only the resolved
+# identities observed in the local root Cargo.lock, not lock-spec versions;
+# binding the resolved identity requires real CI metadata and unit receipts.
+# Cargo.lock carries no feature data: the synthetic units below deliberately
+# carry no activated-feature facts. The guard proves only that the replacement
+# snow 0.10.2 compiler unit cannot drift its feature vector from the approved
+# control snow 0.10.0 unit and cannot be silently excluded because the package
+# identity changed; exact activated-feature facts for the Linux and Windows
+# graphs still require the real CI metadata and unit receipts.
+_U1_OLD_SNOW_CHILDREN = (
+    ("aes-gcm", "0.10.3"), ("blake2", "0.10.6"), ("chacha20poly1305", "0.10.1"),
+    ("curve25519-dalek", "4.1.3"), ("getrandom", "0.3.4"), ("ring", "0.17.14"),
+    ("rustc_version", "0.4.1"), ("sha2", "0.10.9"), ("subtle", "2.6.1"),
+)
+_U1_NEW_SNOW_CHILDREN = (
+    ("aes-gcm", "0.11.1"), ("blake2", "0.11.0"), ("chacha20poly1305", "0.11.0"),
+    ("curve25519-dalek", "5.1.0"), ("getrandom", "0.4.3"), ("ring", "0.17.14"),
+    ("rustc_version", "0.4.1"), ("sha2", "0.11.1"), ("subtle", "2.6.1"),
+)
+# Curve 5.0.0 and 5.1.0 share the same ten lock-record dependency targets.
+# Pinned specs (cpufeatures, digest, fiat-crypto, rand_core) are copied exactly;
+# the unversioned lock strings (cfg-if, curve25519-dalek-derive, rustc_version,
+# serde, subtle, zeroize) carry only the resolved identities observed in the
+# local root Cargo.lock (1.0.5 / 0.1.1 / 0.4.1 / 1.0.229 / 2.6.1 / 1.9.1),
+# since unversioned specs match by name. No feature facts are asserted.
+_U1_NEW_CURVE_CHILDREN = (
+    ("cfg-if", "1.0.5"), ("cpufeatures", "0.3.1"), ("curve25519-dalek-derive", "0.1.1"),
+    ("digest", "0.11.3"), ("fiat-crypto", "0.3.0"), ("rand_core", "0.10.1"),
+    ("rustc_version", "0.4.1"), ("serde", "1.0.229"), ("subtle", "2.6.1"),
+    ("zeroize", "1.9.1"),
+)
+
 
 def _u1_parsed(side, extra=()):
     """Synthetic metadata graph whose edge deltas use only U1 table-backed edges."""
     old = side == "control"
+    snow = ("snow", "0.10.0") if old else ("snow", "0.10.2")
+    children = _U1_OLD_SNOW_CHILDREN if old else _U1_NEW_SNOW_CHILDREN
     edges = list(_U1_BASE_EDGES)
-    edges.append((("noq-proto", "1.3.0"), ("aes-gcm", "0.10.3" if old else "0.11.1")))
+    edges.append((("noq-proto", "1.3.0"), ("aes-gcm", "0.10.3")))
+    edges.append((("aes-gcm", "0.10.3"), ("ghash", "0.5.1")))
     edges.append((("ironwood", "0.2.1"), ("curve25519-dalek", "5.0.0" if old else "5.1.0")))
-    edges.append((("aes-gcm", "0.10.3" if old else "0.11.1"),
-                  ("ghash", "0.5.1" if old else "0.6.0")))
+    edges.append((("shaar", "0.1.0"), ("libp2p", "0.1.0")))
+    edges.append((("libp2p", "0.1.0"), ("libp2p-noise", "0.47.0")))
+    edges.append((("libp2p-noise", "0.47.0"), snow))
+    edges.extend((snow, child) for child in children)
     if old:
         edges.append((("ctutils", "0.4.3"), ("cmov", "1.0.0")))
-        edges.append((("snow", "0.10.0"), ("blake2", "0.10.6")))
     else:
         edges.append((("ctutils", "0.4.8"), ("cmov", "1.0.0")))
         edges.append((("aes", "0.9.4"), ("cipher", "0.5.2")))
@@ -168,27 +209,42 @@ def _u1_parsed(side, extra=()):
 
 
 def _u1_units():
-    """Control units plus the exact candidate replacement for the removed curve25519-dalek."""
-    feats = _u1_feats("control")
-    old_curve = _form("curve25519-dalek", "5.0.0")
-    old_curve["package"] = next(key for key in feats if key[:2] == ("curve25519-dalek", "5.0.0"))
-    ironwood = _form("ironwood", "0.2.1", deps=(_dep("curve25519-dalek", old_curve),))
-    ironwood["package"] = next(key for key in feats if key[0] == "ironwood")
-    blake2 = _form("blake2", "0.10.6")
-    blake2["package"] = next(key for key in feats if key[:2] == ("blake2", "0.10.6"))
-    shaar = _form("shaar", "0.1.0", deps=(_dep("ironwood", ironwood),))
-    shaar["package"] = next(key for key in feats if key[0] == "shaar")
-    control = [shaar, ironwood, old_curve, blake2]
+    """Control units plus the exact candidate replacements for removed identities."""
+    control_feats = _u1_feats("control")
     candidate_feats = _u1_feats("candidate")
-    dropped = (("blake2", "0.10.6"), ("curve25519-dalek", "5.0.0"))
-    candidate = [copy.deepcopy(unit) for unit in control if unit["package"][:2] not in dropped]
-    candidate[1]["dependencies"] = [_dep("curve25519-dalek", dict(
-        old_curve, package=next(key for key in candidate_feats
-                                if key[:2] == ("curve25519-dalek", "5.1.0"))))]
-    for name, version in (("snow", "0.10.2"), ("aes", "0.9.4")):
+
+    def owned(name, version, feats):
         unit = _form(name, version)
-        unit["package"] = next(key for key in candidate_feats if key[:2] == (name, version))
-        candidate.append(unit)
+        unit["package"] = next(key for key in feats if key[:2] == (name, version))
+        return unit
+
+    old_curve = owned("curve25519-dalek", "5.0.0", control_feats)
+    old_snow = owned("snow", "0.10.0", control_feats)
+    old_snow["dependencies"] = [_dep(name, _form(name, version))
+                                for name, version in _U1_OLD_SNOW_CHILDREN]
+    ironwood = _form("ironwood", "0.2.1", deps=(_dep("curve25519-dalek", old_curve),))
+    ironwood["package"] = next(key for key in control_feats if key[0] == "ironwood")
+    shaar = _form("shaar", "0.1.0", deps=(_dep("ironwood", ironwood),))
+    shaar["package"] = next(key for key in control_feats if key[0] == "shaar")
+    control = [shaar, ironwood, old_curve, old_snow, owned("blake2", "0.10.6", control_feats)]
+    dropped = (("blake2", "0.10.6"), ("curve25519-dalek", "5.0.0"), ("snow", "0.10.0"))
+    candidate = [copy.deepcopy(unit) for unit in control if unit["package"][:2] not in dropped]
+    candidate[1]["dependencies"] = [_dep("curve25519-dalek",
+                                         owned("curve25519-dalek", "5.1.0", candidate_feats))]
+    snow = owned("snow", "0.10.2", candidate_feats)
+    snow["dependencies"] = [_dep(name, _form(name, version))
+                            for name, version in _U1_NEW_SNOW_CHILDREN]
+    aes = owned("aes", "0.9.4", candidate_feats)
+    aes["dependencies"] = [_dep("cipher", _form("cipher", "0.5.2")),
+                           _dep("cpubits", _form("cpubits", "0.1.1")),
+                           _dep("cpufeatures", _form("cpufeatures", "0.3.1"))]
+    curve = owned("curve25519-dalek", "5.1.0", candidate_feats)
+    curve["dependencies"] = [_dep(name, _form(name, version))
+                             for name, version in _U1_NEW_CURVE_CHILDREN]
+    candidate.extend((snow, aes))
+    # cpubits 0.1.1 is the one exact added U1 record whose lock dependencies
+    # entry is None: its candidate unit must carry no dependency targets.
+    candidate.append(owned("cpubits", "0.1.1", candidate_feats))
     return control, candidate
 
 
@@ -311,6 +367,257 @@ class U1TransitionTests(unittest.TestCase):
                 parsed, unitsets = self.run_u1(mutate_units=mutate_units, extra=extra)
                 with self.assertRaisesRegex(AuditError, message):
                     y.bind_u1(parsed, unitsets)
+
+    def test_noise_incoming_edge_must_transition_exactly(self):
+        """The libp2p-noise -> snow resolver edge is admitted only as old/new pair."""
+
+        def drop_edge(parsed):
+            node = parsed["candidate"][2][("libp2p-noise", "0.47.0")]
+            node["deps"] = [dep for dep in node["deps"] if dep["pkg"] != ("snow", "0.10.2")]
+
+        def retarget_edge(parsed):
+            # Retarget to an already-existing graph target: a nonexistent node
+            # would fail graph traversal with KeyError instead of producing
+            # the expected guard AuditError.
+            node = parsed["candidate"][2][("libp2p-noise", "0.47.0")]
+            node["deps"][0]["pkg"] = ("libp2p", "0.1.0")
+
+        cases = {"missing": drop_edge, "wrong-target": retarget_edge}
+        for label, mutate in cases.items():
+            with self.subTest(case=label):
+                parsed, unitsets = self.run_u1(mutate=mutate)
+                with self.assertRaisesRegex(AuditError, "libp2p-noise"):
+                    y.bind_u1(parsed, unitsets)
+
+    def test_noise_edge_absent_on_both_sides_fails_specifically(self):
+        """The noise edge is mandatory: if neither graph carries its exact
+        libp2p-noise -> snow edge, no noise edge delta exists and check_edges
+        passes silently, so bind_u1 itself must reject it by naming
+        libp2p-noise."""
+
+        def drop_both(parsed):
+            for side, snow in (("approved_route", ("snow", "0.10.0")),
+                               ("candidate", ("snow", "0.10.2"))):
+                node = parsed[side][2][("libp2p-noise", "0.47.0")]
+                node["deps"] = [dep for dep in node["deps"] if dep["pkg"] != snow]
+
+        parsed, unitsets = self.run_u1(mutate=drop_both)
+        with self.assertRaisesRegex(AuditError, "libp2p-noise"):
+            y.bind_u1(parsed, unitsets)
+
+    def test_extra_incoming_snow_edge_from_other_owner_fails(self):
+        def extra_owner(parsed):
+            node = parsed["candidate"][2][("shaar", "0.1.0")]
+            node["deps"].append({"pkg": ("snow", "0.10.2"), "dep_kinds": [{"kind": None}]})
+
+        parsed, unitsets = self.run_u1(mutate=extra_owner)
+        with self.assertRaisesRegex(AuditError,
+                                    "unapproved dependency edge: shaar -> snow"):
+            y.bind_u1(parsed, unitsets)
+
+    def test_wrong_snow_metadata_child_edge_fails(self):
+        def wrong_child(parsed):
+            # An existing graph target that is not already a snow child: a
+            # package absent from the graph would fail traversal with KeyError,
+            # not with the expected guard AuditError.
+            parsed["candidate"][2][("snow", "0.10.2")]["deps"].append(
+                {"pkg": ("shaar", "0.1.0"), "dep_kinds": [{"kind": None}]})
+
+        parsed, unitsets = self.run_u1(mutate=wrong_child)
+        with self.assertRaisesRegex(AuditError, "unapproved dependency edge: snow"):
+            y.bind_u1(parsed, unitsets)
+
+    def test_snow_resolver_unit_dependency_mutations_fail(self):
+        def snow_unit(candidate_units):
+            return next(unit for unit in candidate_units if unit["package"][0] == "snow")
+
+        def drop_subtle(candidate_units):
+            snow_unit(candidate_units)["dependencies"].pop()
+
+        def swap_getrandom(candidate_units):
+            snow_unit(candidate_units)["dependencies"][4]["unit"]["package"] = \
+                ("getrandom", "0.3.4", _U1_REG + ":" + "0" * 64)
+
+        def add_zeroize(candidate_units):
+            snow_unit(candidate_units)["dependencies"].append(
+                _dep("zeroize", _form("zeroize", "1.9.1")))
+
+        cases = {"dropped-child": drop_subtle, "wrong-pinned-version": swap_getrandom,
+                 "extra-child": add_zeroize}
+        for label, mutate_units in cases.items():
+            with self.subTest(case=label):
+                parsed, unitsets = self.run_u1(mutate_units=mutate_units)
+                with self.assertRaisesRegex(AuditError, "snow"):
+                    y.bind_u1(parsed, unitsets)
+
+    def test_aes_added_unit_dependency_mutations_fail(self):
+        def mutate_units(candidate_units):
+            aes = next(unit for unit in candidate_units if unit["package"][0] == "aes")
+            aes["dependencies"] = aes["dependencies"][:2]
+
+        parsed, unitsets = self.run_u1(mutate_units=mutate_units)
+        with self.assertRaisesRegex(AuditError,
+                                    "U1 added unit dependency set mismatch: aes@0\.9\.4"):
+            y.bind_u1(parsed, unitsets)
+
+    def test_cpubits_none_dependency_record_admits_only_the_empty_unit(self):
+        """cpubits 0.1.1 has dependencies=None in the exact lock record: the
+        guard must treat that as an empty declared set, so the unit compiles
+        only when it declares no dependency targets."""
+
+        def add_dependency(candidate_units):
+            cpubits = next(u for u in candidate_units
+                           if u["package"][:2] == ("cpubits", "0.1.1"))
+            cpubits["dependencies"].append(
+                _dep("cpufeatures", _form("cpufeatures", "0.3.1")))
+
+        parsed, unitsets = self.run_u1()
+        self.assertTrue(y.bind_u1(parsed, unitsets))
+        with self.assertRaisesRegex(AuditError,
+                                    "U1 added unit dependency set mismatch: cpubits@0\.1\.1"):
+            parsed, unitsets = self.run_u1(mutate_units=add_dependency)
+            y.bind_u1(parsed, unitsets)
+
+    def test_unpaired_removed_blake2_needs_no_added_replacement_unit(self):
+        """blake2 0.10.6 is removed without an added blake2 identity (0.11.0 is
+        already retained), so dropping its control unit alone must be excused,
+        while snow still requires its added replacement unit."""
+
+        def drop_blake2(candidate_units):
+            candidate_units[:] = [u for u in candidate_units
+                                  if u["package"][:2] != ("blake2", "0.10.6")]
+
+        parsed, unitsets = self.run_u1(mutate_units=drop_blake2)
+        self.assertTrue(y.bind_u1(parsed, unitsets))
+
+        def drop_blake2_and_snow(candidate_units):
+            drop_blake2(candidate_units)
+            candidate_units[:] = [u for u in candidate_units
+                                  if u["package"][:2] != ("snow", "0.10.2")]
+
+        parsed, unitsets = self.run_u1(mutate_units=drop_blake2_and_snow)
+        with self.assertRaisesRegex(AuditError,
+                                    "replacement unit is missing: snow"):
+            y.bind_u1(parsed, unitsets)
+
+    def test_snow_replacement_unit_feature_drift_fails(self):
+        """The snow 0.10.2 compiler feature vector cannot drift from 0.10.0."""
+
+        def add_feature(candidate_units):
+            snow = next(u for u in candidate_units
+                        if u["package"][:2] == ("snow", "0.10.2"))
+            snow["features"] = list(snow["features"]) + ["std"]
+
+        parsed, unitsets = self.run_u1(mutate_units=add_feature)
+        with self.assertRaisesRegex(AuditError, "unapproved unit feature change: snow"):
+            y.bind_u1(parsed, unitsets)
+
+    def test_missing_snow_replacement_unit_fails(self):
+        """The added snow identity must still compile: dropping its unit alone
+        must not be excused by the removed control snow 0.10.0 identity."""
+
+        def drop_snow(candidate_units):
+            candidate_units[:] = [u for u in candidate_units
+                                  if u["package"][:2] != ("snow", "0.10.2")]
+
+        parsed, unitsets = self.run_u1(mutate_units=drop_snow)
+        with self.assertRaisesRegex(AuditError,
+                                    "replacement unit is missing: snow"):
+            y.bind_u1(parsed, unitsets)
+
+
+def _ktav_growth_parsed(side):
+    """The U1 synthetic graph extended with the checksum-bound ktav transition
+    and, on the candidate only, the exact SDK-growth lane of
+    ygg_closure.comparison_inputs. No SDK-growth identity appears in the
+    control, mirroring the historical ktav 0.8.0 route. The retained argon2
+    identity and its synthetic base edges are stripped on both sides: the
+    pinned b2f1d5f control carries no argon2 at all, so bind_u1 must excuse
+    that known SDK_GROWTH identity when it is absent from both sides."""
+    old = side == "control"
+    parsed = _u1_parsed(side)
+    ktav = y.KTAV_OLD if old else y.KTAV_NEW
+    feats = {key: v for key, v in parsed[4].items()
+             if key[:2] != ("argon2", "0.6.0")}
+    feats[ktav] = ()
+    edges = [(("shaar", "0.1.0"), ktav[:2])]
+    edges.extend((ktav[:2], dep) for dep in y.KTAV_DEPS)
+    if not old:
+        edges.extend(sorted(y.SDK_GROWTH_EDGES,
+                            key=lambda edge: edge[0][0] + " " + edge[1][0]))
+        for (name, version), checksum in y.SDK_GROWTH.items():
+            feats[(name, version, _U1_REG + ":" + checksum)] = ()
+    packages, nodes = parsed[1], parsed[2]
+    packages.pop(("argon2", "0.6.0"), None)
+    nodes.pop(("argon2", "0.6.0"), None)
+    for node in nodes.values():
+        node["deps"] = [dep for dep in node["deps"]
+                        if dep["pkg"] != ("argon2", "0.6.0")]
+    for source, target in edges:
+        packages[source] = {"name": source[0], "version": source[1]}
+        packages[target] = {"name": target[0], "version": target[1]}
+        nodes.setdefault(source, {"deps": []})["deps"].append(
+            {"pkg": target, "dep_kinds": [{"kind": None}]})
+    return (parsed[0], packages, nodes, parsed[3], feats,
+            parsed[5], parsed[6], parsed[7])
+
+
+class KtavGrowthU1Tests(unittest.TestCase):
+    """The ktav transition plus SDK growth must still be bound on the raw
+    graphs before the comparison normalization remaps the ktav identity."""
+
+    def parsed(self):
+        return {"approved_route": _ktav_growth_parsed("control"),
+                "candidate": _ktav_growth_parsed("candidate")}
+
+    def unitsets(self):
+        control_units, candidate_units = _u1_units()
+        return {"approved_route": control_units, "candidate": candidate_units}
+
+    def test_candidate_matches_control_accepts_ktav_growth_over_u1(self):
+        features._candidate_matches_control(self.parsed(), self.unitsets())
+
+    def test_mutated_ktav_edge_fails_on_raw_edges(self):
+        parsed = self.parsed()
+        node = parsed["candidate"][2][y.KTAV_NEW[:2]]
+        node["deps"] = [dep for dep in node["deps"] if dep["pkg"] != ("itoa", "1.0.18")]
+        # Swap to an existing graph target that is not already a ktav child, so
+        # a guard-generated unapproved-edge AuditError is the failure reason,
+        # not a malformed graph (added package with no metadata node).
+        node["deps"].append({"pkg": ("shaar", "0.1.0"), "dep_kinds": [{"kind": None}]})
+        with self.assertRaisesRegex(AuditError, "unapproved dependency edge"):
+            features._candidate_matches_control(parsed, self.unitsets())
+
+    def test_wrong_sdk_growth_identity_fails(self):
+        parsed = self.parsed()
+        feats = parsed["candidate"][4]
+        key = ("rtoolbox", "0.0.6", _U1_REG + ":" + y.SDK_GROWTH[("rtoolbox", "0.0.6")])
+        feats[key[:2] + (_U1_REG + ":" + "1" * 64,)] = feats.pop(key)
+        with self.assertRaisesRegex(AuditError, "unapproved SDK growth registry identity"):
+            features._candidate_matches_control(parsed, self.unitsets())
+
+    def test_bind_u1_proves_the_raw_normalization_and_excuses_absent_argon2(self):
+        """The normalized inputs are admitted only when they are exactly what
+        comparison_inputs derives from raw; the argon2 identity, absent from
+        both sides like in the pinned b2f1d5f control, is excused."""
+        raw_parsed, raw_units = self.parsed(), self.unitsets()
+        bound, bound_units = y.comparison_inputs(raw_parsed, raw_units)
+        self.assertTrue(y.bind_u1(bound, bound_units, raw=(raw_parsed, raw_units)))
+
+        tampered = {"approved_route": bound["approved_route"],
+                    "candidate": bound["candidate"][:4]
+                    + (dict(bound["candidate"][4]),) + bound["candidate"][5:]}
+        tampered["candidate"][4][("evil", "1.0.0", _U1_REG + ":" + "9" * 64)] = ()
+        with self.assertRaisesRegex(AuditError, "comparison inputs do not match"):
+            y.bind_u1(tampered, bound_units, raw=(raw_parsed, raw_units))
+
+    def test_sdk_growth_identity_present_on_one_side_only_fails(self):
+        bound, bound_units = y.comparison_inputs(self.parsed(), self.unitsets())
+        checksum = y.SDK_GROWTH[("argon2", "0.6.0")]
+        bound["candidate"][4][("argon2", "0.6.0", _U1_REG + ":" + checksum)] = ()
+        with self.assertRaisesRegex(AuditError,
+                                    "U1 retained identity missing or duplicated: argon2"):
+            y.bind_u1(bound, bound_units)
 
 
 if __name__ == "__main__":

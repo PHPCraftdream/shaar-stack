@@ -6,6 +6,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import hashlib
+import importlib.util
 import json
 import os
 import sys
@@ -16,9 +17,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import graph
 from precise import updates
+import graph
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[4]
 ACTION_FILE = REPOSITORY_ROOT / ".github/actions/prepare-sources/action.yml"
@@ -435,6 +435,54 @@ class U1RootLockDeltaGuardTests(unittest.TestCase):
                                     "U1 retained lock record commitment mismatch"):
             graph.audit_lock_delta(self._lock_bytes(changed_before),
                                    self._lock_bytes(changed_after))
+
+
+class IsolatedLoaderTests(unittest.TestCase):
+    """graph.py loaded by file path must audit the U1 delta without sys.path help."""
+
+    _records = staticmethod(U1RootLockDeltaGuardTests._records)
+    _lock_bytes = staticmethod(U1RootLockDeltaGuardTests._lock_bytes)
+
+    @staticmethod
+    def _load_graph_by_path():
+        path = Path(__file__).resolve().parents[1] / "graph.py"
+        spec = importlib.util.spec_from_file_location("publisher_lock_graph", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_file_loaded_graph_audits_lock_delta_and_rejects_mutation(self):
+        # Emulate .github/ci/test_workflow.py's isolated caller without path masking:
+        # strip any pre-seeded path/module state (including the native-graph directory
+        # that precise/updates.py inserts and the cached `precise.updates`), then load
+        # graph.py by file path and audit while still isolated.
+        saved_path = list(sys.path)
+        module_names = ("graph", "precise", "precise.updates")
+        saved_modules = {name: sys.modules[name]
+                         for name in module_names if name in sys.modules}
+        for name in module_names:
+            sys.modules.pop(name, None)
+        native_graph = Path(__file__).resolve().parents[1]
+        try:
+            sys.path[:] = [entry for entry in sys.path
+                           if Path(entry).resolve() != native_graph]
+            module = self._load_graph_by_path()
+            before, after = self._records()
+            report = module.audit_lock_delta(self._lock_bytes(before),
+                                             self._lock_bytes(after))
+            self.assertEqual(len(report["added"]), 16)
+            self.assertEqual(len(report["removed"]), 5)
+            mutated = copy.deepcopy(after)
+            next(p for p in mutated if p["name"] == "snow")["dependencies"].append("zeroize")
+            with self.assertRaises(ValueError):
+                module.audit_lock_delta(self._lock_bytes(before), self._lock_bytes(mutated))
+        finally:
+            # Drop test-created entries (including publisher_lock_* and any modules
+            # re-imported during the call), then restore only names actually present.
+            for name in module_names:
+                sys.modules.pop(name, None)
+            sys.modules.update(saved_modules)
+            sys.path[:] = saved_path
 
 
 if __name__ == "__main__":
