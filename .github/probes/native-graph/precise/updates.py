@@ -345,7 +345,19 @@ U1_FEATURE_ADDS = {
 U1_UNIT_DROPS = frozenset({("getrandom", "0.3.4")})
 U1_UNIT_ADDS = frozenset({("windows-sys", "0.52.0"), ("windows-targets", "0.52.6"),
                           ("windows_x86_64_msvc", "0.52.6")})
-U1_UNIT_EDGE_DROPS = {("digest", "0.10.7"): frozenset({("subtle", "2.6.1")})}
+U1_UNIT_EDGE_DROPS = {
+    ("digest", "0.10.7"): frozenset({("subtle", "2.6.1")}),
+    # Windows: the verifier moves to windows-sys 0.52 (its new edge is a lock spec delta).
+    ("rustls-platform-verifier", "0.7.1"): frozenset({("windows-sys", "0.61.2")}),
+}
+# Retained owners whose resolved target moves although their lock spec text does not change
+# (an unversioned `rustix` or `ctutils`): owner -> (old target, new target), both exact.
+U1_EDGE_RETARGETS = {
+    ("async-io", "2.6.0"): (("rustix", "1.1.5"), ("rustix", "1.1.6")),
+    ("polling", "3.11.0"): (("rustix", "1.1.5"), ("rustix", "1.1.6")),
+    ("digest", "0.11.3"): (("ctutils", "0.4.3"), ("ctutils", "0.4.8")),
+    ("iroh", "1.3.0"): (("ctutils", "0.4.3"), ("ctutils", "0.4.8")),
+}
 # The added snow no longer enables the blake2, getrandom, sha2 and std chains: its
 # compiled units carry exactly these features (keyed by the removed control identity).
 U1_REPLACEMENT_FEATURES = {("snow", "0.10.0"): frozenset({"ring", "ring-resolver"})}

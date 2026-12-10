@@ -3,7 +3,8 @@
 
 Everything derives from the precise-update tables; nothing outside those exact
 declarations is admitted."""
-from precise.updates import (U1_ADDED_PACKAGES, U1_EDGE_CHANGES, U1_REMOVED_PACKAGES)
+from precise.updates import (U1_ADDED_PACKAGES, U1_EDGE_CHANGES, U1_EDGE_RETARGETS,
+                             U1_REMOVED_PACKAGES)
 
 # Task #530 U1: the reviewed root lock transition, re-bound at metadata and unit
 # level. Identities, edges and checksums come only from the precise-update
@@ -56,6 +57,8 @@ def _u1_edge_added(edge):
     source, target = edge
     if _u1_owner_edge(source, target, _U1_NEW_SPECS.get(source)):
         return True
+    if U1_EDGE_RETARGETS.get(source, (None, None))[1] == target:
+        return True
     return _u1_record_edge(source, target, _U1_ADDED_BY_KEY)
 
 
@@ -63,6 +66,8 @@ def _u1_edge_removed(edge):
     """Admit only a removed package's declared dependency or a retained owner's exact old spec."""
     source, target = edge
     if _u1_owner_edge(source, target, _U1_OLD_SPECS.get(source)):
+        return True
+    if U1_EDGE_RETARGETS.get(source, (None, None))[0] == target:
         return True
     return _u1_record_edge(source, target, _U1_REMOVED_BY_KEY)
 

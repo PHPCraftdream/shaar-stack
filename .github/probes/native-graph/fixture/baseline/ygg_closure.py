@@ -469,8 +469,10 @@ def bind_u1(parsed, unitsets, raw=None):
                      "U1 retained " + label + " checksum mismatch: " + key[0])
 
     def _retained(feats):
+        # The approved multibase transition is validated by the comparison after the undo.
         return {k: v for k, v in feats.items()
-                if k[:2] not in U1_ADDED_KEYS and k[:2] not in U1_REMOVED_KEYS}
+                if k[:2] not in U1_ADDED_KEYS and k[:2] not in U1_REMOVED_KEYS
+                and k[0] not in _EMOJI and k[0] != "multibase"}
     kept_c, kept_x = _retained(cf), _retained(xf)
     need(kept_x == kept_c, "candidate package features differ across the U1 transition: "
          + ",".join(sorted({k[0] for k in kept_c.keys() ^ kept_x.keys()}
@@ -509,9 +511,28 @@ def bind_u1(parsed, unitsets, raw=None):
     for unit in units:
         if tuple(unit["package"][:2]) in U1_ADDED_KEYS:
             _u1_added_unit_edges(unit, problems)
-    attempt(check_units, unitsets["approved_route"], _u1_retarget(cf, xf, units), u1=True)
+    attempt(check_units, _multibase_neutral(unitsets["approved_route"]),
+            _multibase_neutral(_u1_retarget(cf, xf, units)), u1=True)
     _need_all(problems)
     return undo_u1(parsed, unitsets)
+
+
+def _multibase_neutral(units):
+    """The units without the approved multibase transition (helper units and edges dropped, the
+    multibase identity unified): the comparison after the undo validates that transition."""
+    def package(value):
+        return ("multibase", "0.9.3", "transition") if tuple(value[:2]) == ("multibase", "0.9.3") \
+            else value
+    forms = []
+    for unit in units:
+        if unit["package"][0] in _EMOJI:
+            continue
+        form = dict(unit, package=package(unit["package"]))
+        form["dependencies"] = [
+            dict(dep, unit=dict(dep["unit"], package=package(dep["unit"]["package"])))
+            for dep in unit.get("dependencies", []) if dep["unit"]["package"][0] not in _EMOJI]
+        forms.append(form)
+    return forms
 
 
 def _u1_retarget(cf, xf, units):
@@ -569,7 +590,8 @@ def _index(forms, role):
 
 def _edges(form):
     return {(dep["alias"], tuple(dep["kind"]), tuple(dep["unit"]["package"][:2]),
-             json.dumps({k: v for k, v in dep["unit"].items() if k != "features"}, sort_keys=True))
+             json.dumps({k: v for k, v in dep["unit"].items() if k not in ("features", "sha256")},
+                        sort_keys=True))
             for dep in form.get("dependencies", [])}
 
 

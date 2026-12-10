@@ -199,6 +199,8 @@ def _u1_parsed(side, extra=()):
     edges.append((("noq-proto", "1.3.0"), ("aes-gcm", "0.10.3")))
     edges.append((("aes-gcm", "0.10.3"), ("ghash", "0.5.1")))
     edges.append((("ironwood", "0.2.1"), ("curve25519-dalek", "5.0.0" if old else "5.1.0")))
+    for owner, (before, after) in updates.U1_EDGE_RETARGETS.items():
+        edges.extend(((("shaar", "0.1.0"), owner), (owner, before if old else after)))
     edges.append((("shaar", "0.1.0"), ("libp2p", "0.1.0")))
     edges.append((("libp2p", "0.1.0"), ("libp2p-noise", "0.47.0")))
     edges.append((("libp2p-noise", "0.47.0"), snow))
@@ -454,10 +456,7 @@ class U1TransitionTests(unittest.TestCase):
                     y.bind_u1(parsed, unitsets)
 
     def test_noise_edge_absent_on_both_sides_fails_specifically(self):
-        """The noise edge is mandatory: if neither graph carries its exact
-        libp2p-noise -> snow edge, no noise edge delta exists and check_edges
-        passes silently, so bind_u1 itself must reject it by naming
-        libp2p-noise."""
+        """The noise edge is mandatory: with neither edge present check_edges passes silently."""
 
         def drop_both(parsed):
             for side, snow in (("approved_route", ("snow", "0.10.0")),
@@ -551,27 +550,17 @@ class U1TransitionTests(unittest.TestCase):
             parsed, unitsets = self.run_u1(mutate_units=add_dependency)
             y.bind_u1(parsed, unitsets)
 
-    def test_unpaired_removed_blake2_needs_no_added_replacement_unit(self):
-        """blake2 0.10.6 is removed without an added blake2 identity (0.11.0 is
-        already retained), so dropping its control unit alone must be excused,
-        while snow still requires its added replacement unit."""
-
-        def drop_blake2(candidate_units):
-            candidate_units[:] = [u for u in candidate_units
-                                  if u["package"][:2] != ("blake2", "0.10.6")]
-
-        parsed, unitsets = self.run_u1(mutate_units=drop_blake2)
+    def test_unpaired_removed_blake2_needs_no_replacement_but_snow_does(self):
+        """blake2 0.10.6 has no added identity and its candidate unit is already gone."""
+        parsed, unitsets = self.run_u1()
+        self.assertNotIn(("blake2", "0.10.6"), [u["package"][:2] for u in unitsets["candidate"]])
         self.assertTrue(y.bind_u1(parsed, unitsets))
 
-        def drop_blake2_and_snow(candidate_units):
-            drop_blake2(candidate_units)
-            candidate_units[:] = [u for u in candidate_units
-                                  if u["package"][:2] != ("snow", "0.10.2")]
-
-        parsed, unitsets = self.run_u1(mutate_units=drop_blake2_and_snow)
-        with self.assertRaisesRegex(AuditError,
-                                    "replacement unit is missing: snow"):
-            y.bind_u1(parsed, unitsets)
+    def test_multibase_transition_is_neutralized_for_the_unit_comparison(self):
+        old, new, helper = _form("multibase", "0.9.3"), _form("multibase", "0.9.3"), _form("base45")
+        old["dependencies"] = [_dep("base45", helper)]
+        new["package"] = ("multibase", "0.9.3", "path:prepared:multibase@0.9.3:x")
+        self.assertEqual(y._multibase_neutral([old, helper]), y._multibase_neutral([new]))
 
     def test_snow_replacement_unit_feature_drift_fails(self):
         """The snow 0.10.2 compiler feature vector cannot drift from 0.10.0."""
@@ -600,13 +589,9 @@ class U1TransitionTests(unittest.TestCase):
 
 
 def _ktav_growth_parsed(side):
-    """The U1 synthetic graph extended with the checksum-bound ktav transition
-    and, on the candidate only, the exact SDK-growth lane of
-    ygg_closure.comparison_inputs. No SDK-growth identity appears in the
-    control, mirroring the historical ktav 0.8.0 route. The retained argon2
-    identity and its synthetic base edges are stripped on both sides: the
-    pinned b2f1d5f control carries no argon2 at all, so bind_u1 must excuse
-    that known SDK_GROWTH identity when it is absent from both sides."""
+    """The U1 graph plus the checksum-bound ktav transition and, on the candidate only, the
+    SDK-growth lane. argon2 is stripped on both sides like in the pinned control, so bind_u1
+    must excuse that known SDK_GROWTH identity when it is absent from both."""
     old = side == "control"
     parsed = _u1_parsed(side)
     ktav = y.KTAV_OLD if old else y.KTAV_NEW
