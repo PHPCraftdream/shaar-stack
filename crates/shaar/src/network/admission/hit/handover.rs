@@ -406,10 +406,7 @@ pub(super) fn outcome_line(
         Err(token) => format!("failed:{token}"),
     };
     format!(
-        concat!(
-            "shaar: spray handover outcome={outcome} elapsed_ms={} quic_tx={} quic_rx={} ",
-            "quic_dropped={} quic_foreign={} foreign_sources={} quic_follow={} dir={direction}"
-        ),
+        "shaar: spray handover outcome={outcome} elapsed_ms={} quic_tx={} quic_rx={} quic_dropped={} quic_foreign={} foreign_sources={} quic_follow={} dir={direction}",
         elapsed.as_millis(),
         counts.sent,
         counts.received,

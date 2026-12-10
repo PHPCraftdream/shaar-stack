@@ -48,7 +48,7 @@ pub(super) fn disarm_preflight_oracle_for_tests() {
 /// Test seam: signals that the accept loop of `address` reached the
 /// saturation probe; calls from other endpoints are ignored.
 pub(super) fn signal_preflight_probe_for_tests(address: SocketAddr) {
-    let probe = PREFLIGHT_ORACLE_FOR_TESTS
+    let mut probe = PREFLIGHT_ORACLE_FOR_TESTS
         .lock()
         .expect("preflight oracle lock");
     let probe = match probe.as_mut() {

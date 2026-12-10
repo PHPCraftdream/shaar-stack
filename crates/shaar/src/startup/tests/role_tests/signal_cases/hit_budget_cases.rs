@@ -40,7 +40,7 @@ async fn hit_sessions_share_stream_budget_and_reopening_releases_charge() {
             let _ = target_stop_rx.await;
         });
         loop {
-            let (stream, _) = tokio::select! {
+            let (mut stream, _) = tokio::select! {
                 _ = &mut stop => break,
                 accepted = target_listener.accept() => accepted.unwrap(),
             };

@@ -1,7 +1,7 @@
-//! Fixture seed sets are unique per test because identity claims are process-wide:
-//! e2e 0x96-0x98, cap 0x99/0xA5/0xA6, absent 0xA7/0x9F/0xA0, closed 0xAA/0xC0/0xCF;
-//! queued slot 0x30/0xF5/0x40, parked-resume regression 0x12/0x13/0x14. (The held-slot
-//! 0x94/0x45/0x95 and resume 0xAD-0xAF cohorts live in `hit_budget_cases`; 0xB* is the 5b suites'.)
+//! Fixture seed sets are unique per test because identity claims are process-wide: e2e
+//! 0x96-0x98, cap 0x99/0xA5/0xA6, absent 0xA7/0x9F/0xA0, closed 0xAA/0xC0/0xCF, queued slot
+//! 0x30/0xF5/0x40, parked resume 0x12-0x14. (Held-slot 0x94/0x45/0x95 and resume 0xAD-0xAF live
+//! in `hit_budget_cases`; 0xB* is the 5b suites'.)
 
 use std::net::{SocketAddr, SocketAddrV4};
 use std::num::NonZeroU32;
@@ -50,10 +50,8 @@ pub(super) async fn socket() -> (UdpSocket, SocketAddrV4) {
     (socket, address)
 }
 
-/// Bounded, observable wait for the cfg(test) capture of the PRODUCTION `HitSink`
-/// that `spawn_responders` builds on `run`'s first poll (Finding 4): the port is
-/// requested into the per-port registry first (idempotent). Callers that poll `run`
-/// before this helper must request the port themselves (see `ygg_parked_case`).
+/// Bounded wait for the cfg(test) capture of the PRODUCTION `HitSink` built on `run`'s first
+/// poll; callers that poll `run` earlier must request the port themselves (`ygg_parked_case`).
 pub(super) async fn production_sink_while_running(
     run: &mut (impl std::future::Future<Output = Result<(), crate::startup::StartupError>> + Unpin),
     native_port: u16,
@@ -74,6 +72,20 @@ pub(super) async fn production_sink_while_running(
     })
     .await
     .expect("the production HitSink is captured while the role runs")
+}
+
+/// A loopback target that echoes one connection and returns the bytes it received.
+async fn echo_once() -> (SocketAddr, tokio::task::JoinHandle<Vec<u8>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        stream.read_to_end(&mut request).await.unwrap();
+        stream.write_all(&request).await.unwrap();
+        request
+    });
+    (address, task)
 }
 
 /// Awaits `future` while the Server loop keeps running; the loop ending early fails the test.
@@ -147,20 +159,11 @@ pub(super) async fn server(
     (role, log, server_identity, allowed_identity, transit)
 }
 
-/// The delivered hit is consumed by `ServerRole::run`'s actual hit select arm
-/// through the PRODUCTION `HitSink` that `spawn_responders` built (Finding 4).
+/// The delivered hit is consumed by `ServerRole::run`'s hit arm through the PRODUCTION `HitSink`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hit_receiver_loop_serves_native_session_and_returns_exact_target_answer() {
     tokio::time::timeout(BUDGET, async {
-        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let target_address = target_listener.local_addr().unwrap();
-        let target = tokio::spawn(async move {
-            let (mut stream, _) = target_listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            stream.read_to_end(&mut request).await.unwrap();
-            stream.write_all(&request).await.unwrap();
-            request
-        });
+        let (target_address, target) = echo_once().await;
         let (mut server, log, server_identity, client_identity, transit) =
             server(target_address, 0x96, 0x97, 0x98, false, None).await;
         let native_port = server.native_addr().expect("server native address").port();
@@ -177,7 +180,6 @@ async fn hit_receiver_loop_serves_native_session_and_returns_exact_target_answer
             let mut shutdown = std::pin::pin!(async move {
                 let _ = stop_rx.await;
             });
-            // ONE pinned `run` future, selected against repeatedly (Finding 6).
             let mut run = std::pin::pin!(server.run(&mut shutdown));
             let sink = production_sink_while_running(&mut run, native_port).await;
             let (client_socket, client_address) = socket().await;
@@ -232,6 +234,7 @@ async fn hit_receiver_loop_serves_native_session_and_returns_exact_target_answer
                 .filter(|event| **event == RoleEvent::SessionAdmitted(PathKind::Native))
                 .count();
             assert_eq!(native_admissions, 1, "admission stays at the cap of one");
+            client.close();
             let _ = stop.send(());
             tokio::time::timeout(Duration::from_secs(10), &mut run)
                 .await
@@ -243,7 +246,6 @@ async fn hit_receiver_loop_serves_native_session_and_returns_exact_target_answer
             );
         }
         server.shutdown().await.unwrap();
-        client.close();
         transit
             .close()
             .await
@@ -253,23 +255,22 @@ async fn hit_receiver_loop_serves_native_session_and_returns_exact_target_answer
     .expect("hit receiver integration deadline");
 }
 
-/// At the cap of one, the production shared pool refuses a second hit before any delivery, and
-/// the admitted session still carries an exact exchange through the PRODUCTION `HitSink`.
+/// At cap one the production shared pool refuses a second hit; the admitted session still
+/// carries an exact exchange through the PRODUCTION `HitSink`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hit_receiver_never_exceeds_session_cap() {
     let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target_address = target_listener.local_addr().unwrap();
     let (target_tx, mut target_rx) = tokio::sync::mpsc::channel(2);
     let (target_stop, target_stop_rx) = oneshot::channel::<()>();
-    // The echo children are OWNED by the target task's JoinSet, never detached:
-    // the graceful stop lets the listener task abort and JOIN every child itself.
+    // The echo children are owned by the target task's JoinSet; the graceful stop joins them.
     let target = tokio::spawn(async move {
         let mut children = tokio::task::JoinSet::new();
         let mut stop = std::pin::pin!(async move {
             let _ = target_stop_rx.await;
         });
         loop {
-            let (stream, _) = tokio::select! {
+            let (mut stream, _) = tokio::select! {
                 _ = &mut stop => break,
                 accepted = target_listener.accept() => accepted.unwrap(),
             };
@@ -312,7 +313,6 @@ async fn hit_receiver_never_exceeds_session_cap() {
         let mut shutdown = std::pin::pin!(async move {
             let _ = stop_rx.await;
         });
-        // ONE pinned `run` future, selected against repeatedly (Finding 6).
         let mut run = std::pin::pin!(server.run(&mut shutdown));
         let sink = production_sink_while_running(&mut run, native_port).await;
         let (first_client_socket, first_client_address) = socket().await;
@@ -361,8 +361,7 @@ async fn hit_receiver_never_exceeds_session_cap() {
             } => result,
         };
         assert_eq!(first_target_event, Some(()), "first session reaches target");
-        // The refusal attempt stays a typed `Handover::open` so the
-        // `NetworkError::Capacity` oracle survives (decided at the shared pool).
+        // The refusal stays a typed `Handover::open` so the `Capacity` oracle survives.
         let (second_server_socket, second_server_address) = socket().await;
         let (second_client_socket, second_client_address) = socket().await;
         let (second_server, second_client) = tokio::join!(
@@ -436,25 +435,14 @@ async fn hit_receiver_never_exceeds_session_cap() {
         .expect("the owned transit closes explicitly");
 }
 
-/// Regression (Task #533, finding 1): at cap one, ONE parked hit resume must not disable
-/// dequeueing a new hit that owns the freed last slot; the parked resumes are bounded
-/// independently at the resume reservation point, never at the accept loop.
-/// Seeds of this test only: server 0x12, client 0x13, transit 0x14.
+/// Regression (finding 1): at cap one a parked hit resume must not block a new hit that owns
+/// the freed last slot; parked resumes are bounded at the reservation point. Seeds 0x12-0x14.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn parked_resume_does_not_block_the_next_hit_at_cap_one() {
     tokio::time::timeout(BUDGET, async {
-        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let target_address = target_listener.local_addr().unwrap();
-        let target = tokio::spawn(async move {
-            let (mut stream, _) = target_listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            stream.read_to_end(&mut request).await.unwrap();
-            stream.write_all(&request).await.unwrap();
-            request
-        });
+        let (target_address, target) = echo_once().await;
         let (mut server, _log, server_identity, client_identity, transit) =
             server(target_address, 0x12, 0x13, 0x14, false, None).await;
-        // The parked-resume counter, observed through the smallest cfg(test) accessor.
         let parked = server
             .hit_parked_for_tests()
             .expect("the live role exposes its parked-resume counter");
@@ -463,8 +451,7 @@ async fn parked_resume_does_not_block_the_next_hit_at_cap_one() {
             0,
             "no resume parked yet"
         );
-        // The next admitted hit's first serve ends as a path loss: its task drops
-        // the live session (releasing the last slot) and parks on its resume wait.
+        // The next hit's first serve ends as a path loss: it frees the slot and parks.
         server
             .force_next_hit_path_loss_for_tests()
             .expect("the live role forces the next hit's first serve into a path loss");
@@ -483,7 +470,6 @@ async fn parked_resume_does_not_block_the_next_hit_at_cap_one() {
             let mut shutdown = std::pin::pin!(async move {
                 let _ = stop_rx.await;
             });
-            // ONE pinned `run` future, selected against repeatedly (Finding 6).
             let mut run = std::pin::pin!(server.run(&mut shutdown));
             let sink = production_sink_while_running(&mut run, native_port).await;
             // FIRST hit: admitted via the production sink, then forced into a path loss to park.
@@ -528,8 +514,7 @@ async fn parked_resume_does_not_block_the_next_hit_at_cap_one() {
                 1,
                 "one resume parked"
             );
-            // SECOND hit: it owns the freed last slot; the old `parked < limits.sessions`
-            // gate left the hit arm disabled here, timing this test out.
+            // SECOND hit: it owns the freed last slot (the old `parked < sessions` gate blocked it).
             let (second_server_socket, second_server_address) = socket().await;
             let (second_client_socket, second_client_address) = socket().await;
             let (second_delivered, second_client) = driven(&mut run, async {

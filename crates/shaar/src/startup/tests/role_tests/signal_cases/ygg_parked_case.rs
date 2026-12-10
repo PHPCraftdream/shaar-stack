@@ -116,8 +116,7 @@ async fn hit_session_is_admitted_while_ygg_handshake_parks_then_the_ygg_dial_ech
             .native_addr()
             .expect("the live role holds its native endpoint")
             .port();
-        // Request the Finding 4 capture BEFORE the first `run` poll (this case polls
-        // `run` before waiting for the sink).
+        // Request the sink capture BEFORE the first `run` poll (this case polls `run` first).
         server_close::request_production_hit_sink_capture_for_tests(native_port);
 
         // Real Yggdrasil client endpoint over the same real transit.

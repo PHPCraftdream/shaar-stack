@@ -362,13 +362,14 @@ fn spawn_session_inner(
     let handler = handler.cloned();
     let stop_rx = stop_rx.clone();
     sessions.spawn(async move {
-        // The authenticated peer of the hit, bound before the session can drop: every resume of
-        // this socket may only be accepted from the SAME identity (B1), never another allowlisted
-        // one. The binding is built by the shared constructor the resume test also exercises.
-        let expected = HitDirection::resume_of(session.peer_id());
         let mut resume = session.hit_resume();
         let mut resumes = 0_u8;
         loop {
+            // The authenticated peer of the live session, bound before the session can drop:
+            // every resume of this socket may only be accepted from the SAME identity (B1),
+            // never another allowlisted one. The shared constructor is the one the resume test
+            // also exercises.
+            let expected = HitDirection::resume_of(session.peer_id());
             let result = if std::mem::take(&mut forced_path_loss) {
                 Err(ForwardError::PathUnavailable)
             } else {

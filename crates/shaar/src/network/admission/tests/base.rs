@@ -276,9 +276,8 @@ async fn saturated_native_preflight_never_charges_or_drops_a_real_permit() {
     .expect("saturated native preflight deadline");
 }
 
-/// Finding 3 oracle complement: the preflight must not even TRANSIENTLY call
-/// `admit()`; while armed, every successful `admit()` increments synchronously;
-/// the read-only probe leaves the count at zero.
+/// Finding 3 oracle complement: the preflight must not even TRANSIENTLY call `admit()` (each
+/// successful `admit()` counts while armed); the read-only probe leaves the count at zero.
 #[tokio::test(flavor = "multi_thread")]
 async fn preflight_probe_is_read_only_and_never_holds_a_permit() {
     tokio::time::timeout(Duration::from_secs(30), async {
@@ -326,8 +325,7 @@ async fn preflight_probe_is_read_only_and_never_holds_a_permit() {
             .await
             .expect("the preflight probe signal arrives")
             .expect("the probe sender lives");
-        // Await the deadline naturally: dropping `attempt` first cancels the
-        // connect and can turn the Deadline outcome into a handshake error.
+        // Await the deadline naturally: dropping `attempt` first turns it into a handshake error.
         handle.await.expect("the oracle accept task joins");
         drop(attempt);
         second.close().await;
