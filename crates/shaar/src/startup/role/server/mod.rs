@@ -38,6 +38,7 @@ use crate::startup::role::{RoleOptions, StreamHandler, server_close};
 #[path = "../server_seams.rs"]
 mod test_seams;
 
+pub(in crate::startup) mod dispatch;
 mod serve;
 
 /// Retained server phase; owners live in the phase, so cancellation loses nothing.
@@ -217,12 +218,13 @@ impl ServerRole {
                     let keys: Vec<PeerKey> = self.allowlist.keys().collect();
                     let mut plan = preflight_server(&self.config, &self.identity, &keys)?;
                     plan.install_in_memory_address_key(self.address_key.as_ref());
-                    // The server contract: ONE shared bounded admission pool.
-                    let start = SharedResourcesStart::start_shared(
+                    // The Server shares its pool and exact immutable allowlist across endpoints.
+                    let start = SharedResourcesStart::start_shared_with_allowlist(
                         &self.identity,
                         &plan,
                         self.limits,
                         true,
+                        self.allowlist.clone(),
                     );
                     self.phase = ServerPhase::Starting(start);
                 }
@@ -445,15 +447,22 @@ impl ServerRole {
             server_close::spawn_responders(parts, &self.identity, &self.allowlist, self.limits);
         }
         let budget = parts.budget.clone();
-        let outcome = serve::drive_loop(
-            parts,
-            self.limits,
-            &self.config,
-            self.handler.as_ref(),
-            budget.as_ref(),
-            shutdown,
-        )
-        .await;
+        // The single ingress provenance of this Server: its local key, the
+        // exact bound pool the sessions are served through, the immutable
+        // allowed-key storage and the live-session pool bound, with the
+        // configured Target-or-Handler selection and the budget gate.
+        let slots = parts
+            .endpoint
+            .as_ref()
+            .expect("server holds the native endpoint while live")
+            .admission_slots();
+        let plan = match self.handler.clone() {
+            Some(handler) => dispatch::ServicePlan::of_handler(handler),
+            None => dispatch::ServicePlan::of_target(self.config.target()),
+        };
+        let dispatcher =
+            dispatch::Dispatcher::new(&self.identity, &slots, &self.allowlist, plan, budget);
+        let outcome = serve::drive_loop(parts, self.limits, &dispatcher, shutdown).await;
         let parts = match std::mem::replace(&mut self.phase, ServerPhase::Done(Ok(()))) {
             ServerPhase::Live(parts) => parts,
             _ => unreachable!("re-seated live phase"),

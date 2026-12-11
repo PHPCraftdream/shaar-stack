@@ -21,7 +21,7 @@ use crate::startup::ygg_start::start_ygg_same_identity;
 use super::close::{quiesce_native, run_ordered_close};
 use super::maintain::Maintenance;
 #[cfg(test)]
-use super::test_access::{StageControls, StageGates, stage_pair};
+use super::test_access::StageGates;
 use super::{
     OwnerRequest, SharedResources, SharedState, StartupResources, Status, YggResources, slot_lock,
 };
@@ -43,6 +43,8 @@ struct StartupSettings {
     mainline: Option<MainlineStart>,
     ygg_peers: Option<Vec<String>>,
     app_peers: Vec<PeerKey>,
+    /// The caller's exact immutable allowlist storage, when it supplies one.
+    allowlist: Option<Allowlist>,
     mode: Fallback,
     publish: PublishAddress,
     address_key: super::native::AddressKeySource,
@@ -100,101 +102,40 @@ impl SharedResourcesStart {
             false,
             false,
             shared_admission,
+            None,
             #[cfg(test)]
             None,
         )
     }
 
-    #[cfg(test)]
-    pub(crate) fn start_with_payload_fault_for_tests(
-        identity: &Identity,
-        plan: &ComposedStartupPlan<'_>,
-        limits: Limits,
-    ) -> Self {
-        Self::start_seamed(identity, plan, limits, true, false, false, None)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn start_with_cleanup_hold_for_tests(
-        identity: &Identity,
-        plan: &ComposedStartupPlan<'_>,
-        limits: Limits,
-    ) -> Self {
-        Self::start_seamed(identity, plan, limits, false, true, false, None)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn start_paused_for_tests(
-        identity: &Identity,
-        plan: &ComposedStartupPlan<'_>,
-        limits: Limits,
-        pause_after_bridge: bool,
-        pause_after_native_close: bool,
-    ) -> (Self, StageControls) {
-        let (after_bridge_gate, after_bridge) = if pause_after_bridge {
-            let (gate, control) = stage_pair();
-            (Some(gate), Some(control))
-        } else {
-            (None, None)
-        };
-        let (after_native_close_gate, after_native_close) = if pause_after_native_close {
-            let (gate, control) = stage_pair();
-            (Some(gate), Some(control))
-        } else {
-            (None, None)
-        };
-        let gates = StageGates {
-            after_bridge: after_bridge_gate,
-            after_native_close: after_native_close_gate,
-            native_bind: None,
-        };
-        let controls = StageControls {
-            after_bridge,
-            after_native_close,
-        };
-        (
-            Self::start_seamed(identity, plan, limits, false, false, false, Some(gates)),
-            controls,
-        )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn start_shared_seamed_for_tests(
+    /// Carries the caller's exact immutable allowlist storage through startup.
+    pub(crate) fn start_shared_with_allowlist(
         identity: &Identity,
         plan: &ComposedStartupPlan<'_>,
         limits: Limits,
         shared_admission: bool,
-        cleanup_hold: bool,
-        pause_after_bridge: bool,
-    ) -> (Self, StageControls) {
-        let (after_bridge_gate, after_bridge) = if pause_after_bridge {
-            let (gate, control) = stage_pair();
-            (Some(gate), Some(control))
-        } else {
-            (None, None)
-        };
-        let controls = StageControls {
-            after_bridge,
-            after_native_close: None,
-        };
-        (
-            Self::start_seamed(
-                identity,
-                plan,
-                limits,
-                false,
-                cleanup_hold,
-                shared_admission,
-                Some(StageGates {
-                    after_bridge: after_bridge_gate,
-                    after_native_close: None,
-                    native_bind: None,
-                }),
-            ),
-            controls,
+        allowlist: Allowlist,
+    ) -> Self {
+        Self::start_seamed(
+            identity,
+            plan,
+            limits,
+            false,
+            false,
+            shared_admission,
+            Some(allowlist),
+            #[cfg(test)]
+            None,
         )
     }
 
+    #[cfg_attr(
+        test,
+        expect(
+            clippy::too_many_arguments,
+            reason = "the test build adds the stage gates to the public startup shape"
+        )
+    )]
     pub(super) fn start_seamed(
         identity: &Identity,
         plan: &ComposedStartupPlan<'_>,
@@ -202,6 +143,7 @@ impl SharedResourcesStart {
         #[cfg_attr(not(test), allow(unused_variables))] payload_fault: bool,
         #[cfg_attr(not(test), allow(unused_variables))] cleanup_hold: bool,
         shared_admission: bool,
+        allowlist: Option<Allowlist>,
         #[cfg(test)] controls: Option<StageGates>,
     ) -> Self {
         let network = plan.network();
@@ -225,6 +167,7 @@ impl SharedResourcesStart {
             mainline,
             ygg_peers,
             app_peers,
+            allowlist,
             mode,
             publish: plan.publish_address(),
             address_key: super::native::AddressKeySource::from_parts(
@@ -382,6 +325,7 @@ async fn run_startup(
         mainline,
         ygg_peers,
         app_peers,
+        allowlist,
         mode,
         publish,
         address_key,
@@ -432,10 +376,19 @@ async fn run_startup(
     } else {
         None
     };
+    // One immutable allowlist storage for the native endpoint and the Ygg payload endpoint:
+    // the caller's own, or one built from the plan's peers.
+    let allowlist = match allowlist {
+        Some(allowlist) => allowlist,
+        None => match Allowlist::new(&app_peers) {
+            Ok(allowlist) => allowlist,
+            Err(_) => return finish_fatal(shared, StartupError::NativeBind, owner_requests).await,
+        },
+    };
     let endpoint_result = super::native::bind(
         identity,
         signaling_bind,
-        &app_peers,
+        allowlist.clone(),
         limits,
         shared_slots.as_ref().map(Arc::clone),
         #[cfg(test)]
@@ -568,10 +521,6 @@ async fn run_startup(
         {
             return finish_fatal(shared, StartupError::YggPayload, owner_requests).await;
         }
-        let allowlist = match Allowlist::new(&app_peers) {
-            Ok(allowlist) => allowlist,
-            Err(_) => return finish_fatal(shared, StartupError::YggPayload, owner_requests).await,
-        };
         let bind_result = match shared_slots.as_ref() {
             // Shared admission pool with the native/signaling endpoint.
             Some(slots) => {

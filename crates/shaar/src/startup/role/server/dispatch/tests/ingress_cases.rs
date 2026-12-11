@@ -1,0 +1,184 @@
+//! Boundary cases for the single private Server ingress, exercised through both
+//! configured service shapes.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use tokio::sync::{Semaphore, watch};
+use tokio::task::JoinSet;
+use tokio::time::timeout;
+
+use crate::network::{Allowlist, Limits, NetworkError, Origin};
+use crate::startup::role::server::dispatch::ingress::Ingress;
+use crate::startup::role::server::dispatch::{Dispatcher, Rejection, ServicePlan, admit_or_reject};
+
+use super::helpers::{
+    WAIT, bound, bound_shared, dialed, dialed_shared, dispatch_one, echo_target, key_of, marked,
+    pong_handler, session_exchange,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    Target,
+    Handler,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ingress_rejects_each_single_defect_for_both_service_shapes() {
+    timeout(
+        Duration::from_secs(90),
+        ingress_rejects_single_defects(Shape::Target),
+    )
+    .await
+    .expect("the target-shape case finishes in time");
+    timeout(
+        Duration::from_secs(90),
+        ingress_rejects_single_defects(Shape::Handler),
+    )
+    .await
+    .expect("the handler-shape case finishes in time");
+}
+
+async fn ingress_rejects_single_defects(shape: Shape) {
+    let server = marked(0x01);
+    let stranger = marked(0x02);
+    let allowed = marked(0x03);
+    let extra = marked(0x04);
+    let server_key = key_of(&server);
+    let foreign_key = key_of(&stranger);
+    let allowed_key = key_of(&allowed);
+    let extra_key = key_of(&extra);
+    let limits = Limits::new(8).expect("limits build");
+
+    let mut own = bound(&server, &[allowed_key, extra_key], limits).await;
+    let own_slots = own.admission_slots();
+    let mut foreign_local =
+        bound_shared(&stranger, &[allowed_key], limits, own_slots.clone()).await;
+    let mut foreign_pool = bound(&server, &[allowed_key], limits).await;
+    let allowed_dialer = bound(&allowed, &[server_key, foreign_key], limits).await;
+    let extra_dialer = bound(&extra, &[server_key], limits).await;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (target, accepted) = echo_target().await;
+    let plan = match shape {
+        Shape::Target => ServicePlan::of_target(target),
+        Shape::Handler => ServicePlan::of_handler(pong_handler(Arc::clone(&calls))),
+    };
+    let slots = own.admission_slots();
+    let dispatcher = Dispatcher::new(
+        &server,
+        &slots,
+        &Allowlist::new(&[allowed_key]).expect("allowlist builds"),
+        plan,
+        None,
+    );
+
+    let (peer, session) = dialed_shared(&mut foreign_local, &allowed_dialer, foreign_key).await;
+    assert_eq!(session.peer_id(), allowed_key, "the peer is allowlisted");
+    refuse_at_ingress(
+        &dispatcher,
+        peer,
+        session,
+        "foreign local key with allowed peer and shared pool",
+    )
+    .await;
+
+    let (peer, session) = dialed(&mut foreign_pool, &allowed_dialer, server_key).await;
+    assert_eq!(session.peer_id(), allowed_key, "the peer is allowlisted");
+    refuse_at_ingress(
+        &dispatcher,
+        peer,
+        session,
+        "foreign pool with correct local key and allowed peer",
+    )
+    .await;
+
+    let (peer, session) = dialed(&mut own, &extra_dialer, server_key).await;
+    assert_eq!(session.peer_id(), extra_key, "the peer is not allowlisted");
+    refuse_at_ingress(
+        &dispatcher,
+        peer,
+        session,
+        "peer outside the allowlist with correct provenance",
+    )
+    .await;
+
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "no handler entry ran");
+    assert_eq!(accepted.load(Ordering::SeqCst), 0, "no target accept ran");
+
+    let (mut allowed_peer, session) = dialed(&mut own, &allowed_dialer, server_key).await;
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let mut serving = JoinSet::new();
+    dispatch_one(&mut serving, &dispatcher, session, stop_rx.clone());
+    let reply = session_exchange(&mut allowed_peer, b"ok").await;
+    match shape {
+        Shape::Target => assert_eq!(reply.expect("the target exchange"), b"ok"),
+        Shape::Handler => assert_eq!(reply.expect("the handler exchange"), b"pong:ok"),
+    }
+    let _ = stop_tx.send(true);
+    let joined = timeout(WAIT, serving.join_next())
+        .await
+        .expect("the session worker joins in time")
+        .expect("one session task was dispatched");
+    let report = joined.expect("the session worker did not fail");
+    assert_eq!(
+        report
+            .expect("the session ended without a forward error")
+            .completed,
+        1,
+        "the allowed session completed its stream"
+    );
+    match shape {
+        Shape::Target => {
+            assert_eq!(accepted.load(Ordering::SeqCst), 1, "one target accept");
+            assert_eq!(calls.load(Ordering::SeqCst), 0, "no handler entry");
+        }
+        Shape::Handler => {
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "one handler entry");
+            assert_eq!(accepted.load(Ordering::SeqCst), 0, "no target accept");
+        }
+    }
+}
+
+async fn refuse_at_ingress(
+    dispatcher: &Dispatcher,
+    mut peer: crate::network::Session,
+    session: crate::network::Session,
+    defect: &str,
+) {
+    let admitted = admit_or_reject(dispatcher, session);
+    assert!(admitted.is_none(), "the ingress refuses {defect}");
+    let closed = timeout(WAIT, peer.closed())
+        .await
+        .expect("the peer observes the terminal close in time");
+    assert!(
+        matches!(closed, NetworkError::Closed | NetworkError::AccessDenied),
+        "the peer session ends terminally, not served: {closed:?}"
+    );
+    let opened = session_exchange(&mut peer, b"no").await;
+    assert!(opened.is_err(), "a refused peer connection is not served");
+}
+
+/// A real endpoint cannot dial its own key, so the own-key refusal is exercised on the
+/// decision itself: the Server's own key is refused even when the allowlist holds it.
+#[test]
+fn ingress_rejects_the_servers_own_key_even_when_it_is_allowlisted() {
+    let server = marked(0x05);
+    let client = marked(0x06);
+    let (server_key, client_key) = (key_of(&server), key_of(&client));
+    let slots = Arc::new(Semaphore::new(4));
+    let allowlist = Allowlist::new(&[server_key, client_key]).expect("allowlist builds");
+    let ingress = Ingress::new(&server, &slots, &allowlist);
+    let origin = || Some(Origin::new(server_key, &slots));
+    assert_eq!(
+        ingress.decision(origin(), server_key),
+        Err(Rejection::LocalKey),
+        "the own key is refused although it is allowlisted"
+    );
+    assert_eq!(
+        ingress.decision(origin(), client_key),
+        Ok(()),
+        "an allowed client with the same provenance passes"
+    );
+}

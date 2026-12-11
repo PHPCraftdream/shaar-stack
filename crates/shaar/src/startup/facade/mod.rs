@@ -283,6 +283,15 @@ impl ProgramBudget {
         state.budget = Some(handle.clone());
         Ok(handle)
     }
+
+    /// Test-only oracle: the current charge count of one registered key's
+    /// account, exactly as the budget registry reports it. Used by the
+    /// dispatch fixtures to observe real charges through the SAME
+    /// [`ProgramBudget`] handle a real Server fixture registers with.
+    #[cfg(test)]
+    pub(crate) fn charges(&self, key: [u8; 32]) -> Option<u32> {
+        self.budget.charges(key)
+    }
 }
 
 /// Registered process budget binding for one Server identity. Opaque: the
