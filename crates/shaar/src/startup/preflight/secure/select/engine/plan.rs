@@ -8,7 +8,7 @@
 
 use std::net::Ipv4Addr;
 
-use super::super::descriptor::{EndpointDesc, OperatorId, ProviderId};
+use super::super::descriptor::{EndpointDesc, IndependenceKey};
 use super::super::health::Availability;
 use super::super::outcome::Outcome;
 use super::Shared;
@@ -16,18 +16,19 @@ use super::Shared;
 /// One useful answered attempt kept for independence and intersection checks.
 #[derive(Clone)]
 pub(super) struct Witness {
-    pub(super) operator: OperatorId,
-    pub(super) provider: ProviderId,
     pub(super) addresses: Vec<Ipv4Addr>,
+    pub(super) independence: IndependenceKey,
     /// Absolute expiry computed at answer receipt from the answer's own TTL,
     /// with saturating seconds-to-milliseconds arithmetic; never re-derived
     /// later (agreement does not restart the TTL clock).
     pub(super) expires_at_ms: u64,
 }
 
-/// Two witnesses are independent only when both operator and provider differ.
-pub(super) fn independent(left: &Witness, right: &Witness) -> bool {
-    left.operator != right.operator && left.provider != right.provider
+/// Two witnesses are independent only when both their registrable names and
+/// IPv4 /24 networks differ. IDs are deliberately not part of this decision.
+pub(super) fn independent(left: &IndependenceKey, right: &IndependenceKey) -> bool {
+    left.registrable_name != right.registrable_name
+        && left.ipv4_network != right.ipv4_network
 }
 
 /// The first shared address of two sorted, deduplicated answer sets.
@@ -64,6 +65,7 @@ pub(super) enum Step {
 pub(super) struct OwnedCandidate {
     pub(super) index: usize,
     pub(super) probe: bool,
+    pub(super) independence: IndependenceKey,
 }
 
 /// Rank eligible endpoints by recent success and deterministic rotation.
@@ -131,7 +133,11 @@ pub(super) fn snapshot_candidates(
         .map(|ranked| {
             ranked
                 .into_iter()
-                .map(|(index, probe, _)| OwnedCandidate { index, probe })
+                .map(|(index, probe, _)| OwnedCandidate {
+                    index,
+                    probe,
+                    independence: endpoints[index].independence_key(),
+                })
                 .collect()
         })
 }
@@ -153,7 +159,7 @@ pub(super) fn build_plan<'a>(endpoints: &'a [EndpointDesc], ranked: &[OwnedCandi
     for i in 0..ranked.len() {
         for j in (i + 1)..ranked.len() {
             let (first, second) = (&endpoints[ranked[i].index], &endpoints[ranked[j].index]);
-            if first.operator != second.operator && first.provider != second.provider {
+            if independent(&ranked[i].independence, &ranked[j].independence) {
                 return Plan::Pair(first, second);
             }
         }

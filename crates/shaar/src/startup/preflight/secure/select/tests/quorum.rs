@@ -8,14 +8,26 @@ fn doh_endpoint(provider: u64, operator: u64) -> EndpointDesc {
     EndpointDesc {
         provider: ProviderId(provider),
         operator: OperatorId(operator),
-        tls_name: format!("p{provider}.example.test"),
-        ip: Ipv4Addr::new(10, 0, 0, provider as u8),
+        tls_name: format!("p{provider}.test"),
+        ip: Ipv4Addr::new(10, (provider >> 8) as u8, provider as u8, 0),
         port: 443,
         kind: EndpointKind::Doh {
             path: "/dns-query".into(),
         },
         region: None,
     }
+}
+
+fn named_endpoint(
+    provider: u64,
+    operator: u64,
+    tls_name: &str,
+    ip: [u8; 4],
+) -> EndpointDesc {
+    let mut endpoint = endpoint(provider, operator);
+    endpoint.tls_name = tls_name.to_owned();
+    endpoint.ip = Ipv4Addr::from(ip);
+    endpoint
 }
 
 #[tokio::test]
@@ -91,11 +103,9 @@ async fn disagreeing_pair_verifies_via_a_third_witness() {
 }
 
 #[tokio::test]
-async fn same_provider_aliases_are_not_independent() {
-    // Same provider across TRANSPORT ALIASES (one DoT, one DoH): the two
-    // descriptors have distinct endpoint keys and distinct operators, yet
-    // independence also requires distinct PROVIDERS, so no independent pair
-    // can ever be planned — regardless of how the endpoint key collapses.
+async fn same_domain_and_subnet_transport_aliases_are_not_independent() {
+    // Transport aliases have distinct endpoint keys, but identical DNS and
+    // IPv4 network keys cannot form an independent pair.
     let (selector, client, _clock) = make_selector(
         vec![endpoint(1, 1), doh_endpoint(1, 2)],
         vec![(1, answer([5, 5, 5, 5], 60))],
@@ -106,16 +116,49 @@ async fn same_provider_aliases_are_not_independent() {
 }
 
 #[tokio::test]
-async fn same_operator_is_not_independent() {
+async fn different_names_in_the_same_ipv4_subnet_are_not_independent() {
+    let first = named_endpoint(1, 1, "one.alpha.example", [10, 2, 0, 1]);
+    let second = named_endpoint(2, 2, "two.beta.example", [10, 2, 0, 254]);
+    assert_ne!(
+        first.independence_key().registrable_name,
+        second.independence_key().registrable_name
+    );
+    assert_eq!(
+        first.independence_key().ipv4_network,
+        second.independence_key().ipv4_network
+    );
     let (selector, client, _clock) = make_selector(
-        vec![endpoint(1, 1), endpoint(2, 1)],
+        vec![first, second],
         vec![(1, answer([5, 5, 5, 5], 60)), (2, answer([5, 5, 5, 5], 60))],
     );
-    let outcome = selector.resolve("a.test".into(), None).await;
-    assert_eq!(outcome, Outcome::NoQuorum);
-    // A shared operator can never form the independent pair, so nothing is
-    // planned and no attempt runs at all.
+    assert_eq!(
+        selector.resolve("a.test".into(), None).await,
+        Outcome::NoQuorum
+    );
     assert_eq!(client.call_count(), 0);
+}
+
+#[tokio::test]
+async fn distinct_names_and_ipv4_subnets_reach_quorum() {
+    let first = named_endpoint(1, 1, "one.alpha.example", [10, 2, 0, 1]);
+    let second = named_endpoint(2, 2, "two.beta.example", [10, 2, 1, 1]);
+    assert_ne!(
+        first.independence_key().registrable_name,
+        second.independence_key().registrable_name
+    );
+    assert_ne!(
+        first.independence_key().ipv4_network,
+        second.independence_key().ipv4_network
+    );
+    let (selector, client, _clock) = make_selector(
+        vec![first, second],
+        vec![(1, answer([5, 5, 5, 5], 60)), (2, answer([5, 5, 5, 5], 60))],
+    );
+    assert_eq!(
+        selector.resolve("a.test".into(), None).await,
+        verified([5, 5, 5, 5], 60)
+    );
+    assert_eq!(client.call_count(), 2);
 }
 
 #[tokio::test]
@@ -138,47 +181,199 @@ async fn all_failures_stop_at_the_bounded_attempt_count() {
 }
 
 #[tokio::test]
-async fn one_witness_and_no_compatible_third_yields_no_quorum_without_address() {
-    // Endpoints 1 and 3 share operator 1: whichever of them succeeds is the
-    // only witness, and the other same-operator endpoint can never be an
-    // independent third witness, so quorum is impossible and no address is
-    // ever verified — the third slot is not spent.
+async fn same_registrable_domain_different_ipv4_subnets_are_not_independent() {
+    let first = named_endpoint(1, 1, "dns.example.org", [10, 3, 0, 1]);
+    let second = named_endpoint(2, 2, "doh.example.org", [10, 3, 1, 1]);
+    assert_eq!(
+        first.independence_key().registrable_name,
+        second.independence_key().registrable_name
+    );
+    assert_ne!(
+        first.independence_key().ipv4_network,
+        second.independence_key().ipv4_network
+    );
     let (selector, client, _clock) = make_selector(
-        vec![endpoint(1, 1), endpoint(2, 2), endpoint(3, 1)],
+        vec![first, second],
+        vec![(1, answer([5, 5, 5, 5], 60)), (2, answer([5, 5, 5, 5], 60))],
+    );
+    assert_eq!(
+        selector.resolve("a.test".into(), None).await,
+        Outcome::NoQuorum
+    );
+    assert_eq!(client.call_count(), 0);
+}
+
+#[tokio::test]
+async fn registrable_name_heuristic_handles_country_suffixes() {
+    let (same, same_client, _clock) = make_selector(
+        vec![
+            named_endpoint(1, 1, "a.example.co.uk", [10, 0, 0, 1]),
+            named_endpoint(2, 2, "b.example.co.uk", [10, 0, 1, 1]),
+        ],
+        vec![(1, answer([5, 5, 5, 5], 60)), (2, answer([5, 5, 5, 5], 60))],
+    );
+    assert_eq!(
+        same.resolve("a.test".into(), None).await,
+        Outcome::NoQuorum
+    );
+    assert_eq!(same_client.call_count(), 0);
+
+    let (different, different_client, _clock) = make_selector(
+        vec![
+            named_endpoint(3, 3, "a.one.co.uk", [10, 0, 2, 1]),
+            named_endpoint(4, 4, "b.two.co.uk", [10, 0, 3, 1]),
+        ],
+        vec![(3, answer([5, 5, 5, 5], 60)), (4, answer([5, 5, 5, 5], 60))],
+    );
+    assert_eq!(
+        different.resolve("a.test".into(), None).await,
+        verified([5, 5, 5, 5], 60)
+    );
+    assert_eq!(different_client.call_count(), 2);
+
+    // A digit label is not a letter suffix: both names reduce to `12.uk`.
+    let (digits, digits_client, _clock) = make_selector(
+        vec![
+            named_endpoint(5, 5, "a.one.12.uk", [10, 0, 4, 1]),
+            named_endpoint(6, 6, "b.two.12.uk", [10, 0, 5, 1]),
+        ],
+        vec![(5, answer([5, 5, 5, 5], 60)), (6, answer([5, 5, 5, 5], 60))],
+    );
+    assert_eq!(
+        digits.resolve("a.test".into(), None).await,
+        Outcome::NoQuorum
+    );
+    assert_eq!(digits_client.call_count(), 0);
+}
+
+#[tokio::test]
+async fn registrable_name_heuristic_normalizes_case_and_one_trailing_dot() {
+    let first = named_endpoint(1, 1, "DNS.Example.ORG.", [10, 0, 0, 1]);
+    let second = named_endpoint(2, 2, "doh.example.org", [10, 0, 1, 1]);
+    assert_eq!(
+        first.independence_key().registrable_name,
+        second.independence_key().registrable_name
+    );
+    let (selector, client, _clock) = make_selector(
+        vec![first, second],
+        vec![(1, answer([5, 5, 5, 5], 60)), (2, answer([5, 5, 5, 5], 60))],
+    );
+    assert_eq!(
+        selector.resolve("a.test".into(), None).await,
+        Outcome::NoQuorum
+    );
+    assert_eq!(client.call_count(), 0);
+}
+
+#[tokio::test]
+async fn independence_ignores_equal_and_different_ids() {
+    let first = named_endpoint(7, 7, "dns.alpha.example", [198, 51, 100, 1]);
+    let mut alias = doh_endpoint(7, 7);
+    alias.tls_name = "doh.beta.example".into();
+    alias.ip = Ipv4Addr::new(203, 0, 113, 1);
+    let (selector, client, _clock) = make_selector(
+        vec![first, alias],
+        vec![(7, answer([5, 5, 5, 5], 60))],
+    );
+    assert_eq!(
+        selector.resolve("a.test".into(), None).await,
+        verified([5, 5, 5, 5], 60)
+    );
+    assert_eq!(client.call_count(), 2);
+
+    let (selector, client, _clock) = make_selector(
+        vec![
+            named_endpoint(8, 8, "dns.shared.example", [192, 0, 2, 1]),
+            named_endpoint(9, 9, "doh.shared.example", [198, 51, 100, 1]),
+        ],
+        vec![(8, answer([5, 5, 5, 5], 60)), (9, answer([5, 5, 5, 5], 60))],
+    );
+    assert_eq!(
+        selector.resolve("a.test".into(), None).await,
+        Outcome::NoQuorum
+    );
+    assert_eq!(client.call_count(), 0);
+}
+
+#[tokio::test]
+async fn one_witness_and_no_compatible_third_yields_no_quorum_without_address() {
+    // The planned pair is provider 3 then 1. Provider 3 fails while provider
+    // 1 succeeds; provider 2 shares provider 1's registrable name, so it
+    // cannot be a third independent witness despite different IDs.
+    let mut same_domain = endpoint(2, 2);
+    same_domain.tls_name = "shared.alpha.example".to_owned();
+    same_domain.ip = Ipv4Addr::new(10, 0, 1, 1);
+    let mut first = endpoint(1, 1);
+    first.tls_name = "shared.alpha.example".to_owned();
+    first.ip = Ipv4Addr::new(10, 0, 0, 1);
+    let mut third = endpoint(3, 3);
+    third.ip = Ipv4Addr::new(10, 0, 3, 1);
+    let (selector, client, _clock) = make_selector(
+        vec![first, same_domain, third],
         vec![
             (1, answer([5, 5, 5, 5], 60)),
-            (2, Script::Fail(WireError::Connect)),
-            (3, answer([5, 5, 5, 5], 60)),
+            // Provider 2 would agree with provider 1, so a wrongly admitted third would verify.
+            (2, answer([5, 5, 5, 5], 60)),
+            (3, Script::Fail(WireError::Connect)),
         ],
     );
     let outcome = selector.resolve("a.test".into(), None).await;
     assert_eq!(outcome, Outcome::NoQuorum);
     assert!(!matches!(outcome, Outcome::Verified(_)));
-    // Only the planned independent pair ran; no third attempt happened.
-    assert_eq!(client.call_count(), 2);
+    // Only the planned independent pair (providers 3 and 1) ran; no third attempt happened.
+    let mut providers = client.call_providers();
+    providers.sort_unstable();
+    assert_eq!(providers, vec![1, 3]);
+}
+
+#[tokio::test]
+async fn a_third_witness_cannot_verify_by_agreeing_with_a_non_independent_witness() {
+    // Providers 1 and 2 are independent and disagree. Provider 3 shares provider 2's registrable
+    // name, so it is eligible as a third witness through provider 1, yet it agrees only with
+    // provider 2: that agreement must not make a quorum.
+    let a = named_endpoint(1, 1, "a.alpha.example", [10, 0, 0, 1]);
+    let b = named_endpoint(2, 2, "b.beta.example", [10, 0, 1, 1]);
+    let c = named_endpoint(3, 3, "c.beta.example", [10, 0, 2, 1]);
+    let (selector, client, _clock) = make_selector(
+        vec![b, c, a],
+        vec![
+            (1, answer([1, 1, 1, 1], 60)),
+            (2, answer([5, 5, 5, 5], 60)),
+            (3, answer([5, 5, 5, 5], 60)),
+        ],
+    );
+    assert_eq!(
+        selector.resolve("a.test".into(), None).await,
+        Outcome::NoQuorum
+    );
+    let mut providers = client.call_providers();
+    providers.sort_unstable();
+    assert_eq!(providers, vec![1, 2, 3], "the third witness was attempted");
 }
 
 #[tokio::test]
 async fn plan_finds_an_independent_pair_past_an_unpairable_leader() {
-    // The leader (provider 1, operator 1) shares its provider with endpoint
-    // B (provider 1, operator 2) and its operator with endpoint C (provider
-    // 2, operator 1), so it has NO independent partner and must never be
-    // attempted. The rotation is deterministic: rotation 0 over the three
-    // cold endpoints yields offset 2 (SEED*M mod 2^64 = 0x57E8_358F_1E4F_42C9,
-    // >> 33 = 737,417,927, % 3 = 2), so with the leader placed last in the
-    // catalog the ranked order is leader, B, C. The scan must cross the
-    // unpairable leader and plan the independent pair (B, C), which agrees
-    // on their one common address.
+    // The leader's domain matches B and its /24 matches C. B and C differ
+    // in both, so the scan must skip the leader and plan the useful pair.
+    let mut leader = endpoint(3, 1);
+    leader.tls_name = "shared.alpha.example".to_owned();
+    leader.ip = Ipv4Addr::new(10, 0, 0, 1);
+    let mut b = endpoint(1, 2);
+    b.tls_name = "shared.alpha.example".to_owned();
+    b.ip = Ipv4Addr::new(10, 0, 1, 1);
+    let mut c = endpoint(2, 1);
+    c.tls_name = "independent.beta.example".to_owned();
+    c.ip = Ipv4Addr::new(10, 0, 0, 2);
     let (selector, client, _clock) = make_selector(
-        vec![endpoint(1, 2), endpoint(2, 1), endpoint(1, 1)],
+        vec![b, c, leader],
         vec![(1, answer([5, 5, 5, 5], 60)), (2, answer([5, 5, 5, 5], 60))],
     );
     let outcome = selector.resolve("a.test".into(), None).await;
     // Only the common address of the planned independent pair is returned.
     assert_eq!(outcome, verified([5, 5, 5, 5], 60));
     // Exactly the (B, C) pair ran, identified by provider AND operator: the
-    // leader (provider 1, operator 1) was never invoked, only B
-    // (provider 1, operator 2) and C (provider 2, operator 1).
+    // unpairable leader was never invoked; B (provider 1, operator 2) and C
+    // (provider 2, operator 1) were.
     assert_eq!(client.call_count(), 2);
     let mut pairs = client.call_pairs();
     pairs.sort_unstable();
@@ -263,13 +458,14 @@ async fn identity_failure_is_permanently_ineligible() {
 #[tokio::test]
 async fn rate_limit_cools_operator_across_roles() {
     let limit = || Script::Fail(WireError::RateLimited);
+    let mut second = endpoint(2, 2);
+    let mut third = endpoint(3, 2);
+    let mut fourth = endpoint(4, 2);
+    second.tls_name = "shared.provider.example".to_owned();
+    third.tls_name = "shared.provider.example".to_owned();
+    fourth.tls_name = "shared.provider.example".to_owned();
     let (selector, client, _clock) = make_selector(
-        vec![
-            endpoint(1, 1),
-            endpoint(2, 2),
-            endpoint(3, 2),
-            endpoint(4, 2),
-        ],
+        vec![endpoint(1, 1), second, third, fourth],
         vec![(1, limit()), (2, limit()), (3, limit()), (4, limit())],
     );
     assert_eq!(
