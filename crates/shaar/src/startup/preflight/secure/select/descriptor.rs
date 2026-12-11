@@ -106,33 +106,21 @@ pub(super) struct IndependenceKey {
     pub(super) ipv4_network: [u8; 3],
 }
 
+/// The last two labels of the lowercase name without one final dot. A two-label public suffix
+/// such as `co.uk` makes unrelated names share a key, which only refuses a pair as not
+/// independent: ambiguity never makes two names look different.
 fn registrable_name(tls_name: &str) -> String {
     let mut normalized = tls_name.to_owned();
     normalized.make_ascii_lowercase();
     let normalized = normalized.strip_suffix('.').unwrap_or(&normalized);
     let labels: Vec<&str> = normalized.split('.').collect();
-    let country_code_suffix = labels.len() >= 3
-        && labels.last().is_some_and(|label| {
-            label.len() == 2 && label.bytes().all(|byte| byte.is_ascii_alphabetic())
-        })
-        && labels[labels.len() - 2].len() <= 3
-        && labels[labels.len() - 2]
-            .bytes()
-            .all(|byte| byte.is_ascii_alphabetic());
-    let count = if country_code_suffix {
-        3
-    } else {
-        labels.len().min(2)
-    };
-    labels[labels.len() - count..].join(".")
+    labels[labels.len().saturating_sub(2)..].join(".")
 }
 
 impl EndpointDesc {
     /// Derive the independence key once for this planning or witness event.
     /// The DNS name is an ASCII-lowercase heuristic, not a public-suffix list:
-    /// remove one final dot, then take the last two labels, or the last three
-    /// when the last label has exactly two ASCII letters and the preceding
-    /// label has at most three ASCII letters. Use all labels if fewer are available.
+    /// remove one final dot, then take the last two labels (all labels if fewer).
     pub(super) fn independence_key(&self) -> IndependenceKey {
         let octets = self.ip.octets();
         IndependenceKey {

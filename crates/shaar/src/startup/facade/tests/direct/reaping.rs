@@ -35,6 +35,8 @@ const CANCELLED_BOOT_CHILD: &str =
     "startup::facade::tests::direct::reaping::cancelled_boot_join_goes_to_the_supervisor_child";
 const PANIC_CHILD: &str =
     "startup::facade::tests::direct::reaping::panicking_role_join_reaches_the_supervisor_child";
+const FORCED_HELPER_CHILD: &str =
+    "startup::facade::tests::direct::reaping::a_failed_helper_spawn_never_blocks_another_role_child";
 const PANIC_OK_CHILD: &str =
     "startup::facade::tests::direct::reaping::post_outcome_panic_after_ok_child";
 const PANIC_ERR_CHILD: &str =
@@ -182,7 +184,31 @@ fn two_roles_share_one_supervisor() {
 #[ignore = "runs only as a spawned child process"]
 async fn two_roles_share_one_supervisor_child() {
     assert_eq!(std::env::var(CHILD_ENV).as_deref(), Ok("acceptance"));
+    shared_supervisor_scenario(0).await;
+}
+
+#[test]
+fn a_failed_helper_spawn_never_blocks_another_role() {
+    run_child(FORCED_HELPER_CHILD, "forced-helper-failure");
+}
+
+/// The acceptance scenario with the first two join-helper spawns refused, as under thread
+/// exhaustion: the stranded role A is retried on a tick and never joined in place, so B's
+/// wait completes while A is still held in its TLS destructor.
+/// Catches: a supervisor that falls back to joining a role itself when the helper cannot start.
+#[tokio::test]
+#[ignore = "runs only as a spawned child process"]
+async fn a_failed_helper_spawn_never_blocks_another_role_child() {
+    assert_eq!(
+        std::env::var(CHILD_ENV).as_deref(),
+        Ok("forced-helper-failure")
+    );
+    shared_supervisor_scenario(2).await;
+}
+
+async fn shared_supervisor_scenario(forced_helper_failures: usize) {
     assert_eq!(counters(), (0, 0, 0, 0), "the child starts fresh");
+    probe::force_helper_spawn_failures(forced_helper_failures);
     let (a_gate_open, a_gate) = std::sync::mpsc::channel::<()>();
     let (shutdown_open, shutdown_gate) = std::sync::mpsc::channel::<()>();
     let (shutdown_started_tx, shutdown_started_rx) = oneshot::channel::<()>();

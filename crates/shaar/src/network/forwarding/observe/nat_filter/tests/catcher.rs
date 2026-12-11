@@ -2,6 +2,22 @@
 
 use super::*;
 
+/// The catcher's first probe, bounded: a catcher that never sends fails the test with its own
+/// result instead of hanging it before any deadline starts.
+async fn first_probe(
+    phone: &UdpSocket,
+    catcher: &mut JoinHandle<Result<(), String>>,
+    buffer: &mut [u8],
+) -> (usize, std::net::SocketAddr) {
+    match tokio::time::timeout(Duration::from_secs(5), phone.recv_from(buffer)).await {
+        Ok(received) => received.expect("the first probe"),
+        Err(_) => {
+            let ended = tokio::time::timeout(Duration::from_millis(200), &mut *catcher).await;
+            panic!("no first probe within 5 s; the catcher: {ended:?}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn the_catcher_probes_until_it_catches_a_sweep_datagram_and_then_sends_c() {
     let (phone, target) = loopback_socket().await;
@@ -10,10 +26,10 @@ async fn the_catcher_probes_until_it_catches_a_sweep_datagram_and_then_sends_c()
         window: Duration::from_millis(900),
         every: Duration::from_millis(100),
     };
-    let (mut lines, catcher) = spawn_catcher(options);
+    let (mut lines, mut catcher) = spawn_catcher(options);
 
     let mut buffer = [0_u8; 64];
-    let (length, catcher_at) = phone.recv_from(&mut buffer).await.expect("the first probe");
+    let (length, catcher_at) = first_probe(&phone, &mut catcher, &mut buffer).await;
     assert_eq!(parse(&buffer[..length]), Some((b'A', 1)));
     // The sweep hits the port the catcher's NAT uses. A sweep is many datagrams and UDP may drop
     // one, so it goes out again with every probe still labelled A: the first to arrive counts.
@@ -107,9 +123,9 @@ async fn the_catcher_that_catches_nothing_keeps_sending_a_and_says_so() {
         window: Duration::from_millis(450),
         every: Duration::from_millis(100),
     };
-    let (mut lines, catcher) = spawn_catcher(options);
+    let (mut lines, mut catcher) = spawn_catcher(options);
     let mut buffer = [0_u8; 64];
-    let (_, catcher_at) = phone.recv_from(&mut buffer).await.expect("the first probe");
+    let (_, catcher_at) = first_probe(&phone, &mut catcher, &mut buffer).await;
     // Noise that is not a sweep datagram changes nothing.
     phone.send_to(b"hello", catcher_at).await.expect("noise");
     phone
