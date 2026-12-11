@@ -543,7 +543,9 @@ async fn stale_cutoff_is_checked_when_the_failed_refresh_publishes() {
         until_calls(&client, 4).await;
         until_completed(&client, 3).await;
         settle().await;
-        clock.advance(2_000);
+        // Past the cutoff (one second away) but inside the 1_500 ms attempt window, so the parked
+        // attempt still ends by disagreement and not by its own deadline.
+        clock.advance(1_200);
         client.release_provider(1);
         assert_eq!(refresh.await.expect("refresh join"), Outcome::NoQuorum);
         assert_eq!(
