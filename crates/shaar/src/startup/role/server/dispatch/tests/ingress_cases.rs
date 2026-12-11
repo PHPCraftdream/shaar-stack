@@ -122,13 +122,15 @@ async fn ingress_rejects_single_defects(shape: Shape) {
         .expect("the session worker joins in time")
         .expect("one session task was dispatched");
     let report = joined.expect("the session worker did not fail");
+    let report = report.expect("the session ended without a forward error");
+    // The stop may cancel a worker that has already answered; the exact reply above proves the
+    // stream was served, and no stream may have failed.
     assert_eq!(
-        report
-            .expect("the session ended without a forward error")
-            .completed,
+        report.completed + report.cancelled,
         1,
-        "the allowed session completed its stream"
+        "the allowed session served exactly one stream"
     );
+    assert_eq!(report.failed, 0, "no stream failed");
     match shape {
         Shape::Target => {
             assert_eq!(accepted.load(Ordering::SeqCst), 1, "one target accept");

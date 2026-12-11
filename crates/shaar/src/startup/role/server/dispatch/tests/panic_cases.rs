@@ -92,7 +92,12 @@ async fn handler_panic_case(mode: PanicMode) {
     let report = joined.expect("the session task did not fail");
     let report = report.expect("the session ended without a forward error");
     assert_eq!(report.failed, 1, "exactly one stream failed");
-    assert_eq!(report.completed, 1, "the other stream completed");
+    // The stop may cancel a worker that has already echoed; the exact echo above proves it.
+    assert_eq!(
+        report.completed + report.cancelled,
+        1,
+        "the other stream was served"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

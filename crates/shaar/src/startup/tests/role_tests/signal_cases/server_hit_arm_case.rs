@@ -253,7 +253,12 @@ async fn the_hit_accept_arm_admits_serves_and_joins_a_delivered_hit_session() {
         let (kind, report) = joined.expect("the session task did not panic");
         assert_eq!(kind, PathKind::Native);
         let report = report.expect("the served session ended without a forward error");
-        assert_eq!(report.completed, 1, "one stream was echoed and completed");
+        // The stop may cancel a worker that has already echoed; the exact echo proves the stream.
+        assert_eq!(
+            report.completed + report.cancelled,
+            1,
+            "one stream was echoed"
+        );
         assert_eq!(report.failed, 0);
         assert!(parts.sessions.is_empty(), "no session task was left queued");
         let admits = events
