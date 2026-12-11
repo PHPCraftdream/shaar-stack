@@ -584,6 +584,8 @@ pub enum SdkError {
     Setup(&'static str),
     /// The Server or Client has already ended.
     Closed,
+    /// The role thread panicked after reporting `Ok(())` as its outcome.
+    RolePanicked,
 }
 
 macro_rules! sdk_error_from {
@@ -619,6 +621,7 @@ impl fmt::Display for SdkError {
             Self::Io(error) => write!(f, "local I/O: {}", error.kind()),
             Self::Setup(message) => f.write_str(message),
             Self::Closed => f.write_str("the Server or Client has ended"),
+            Self::RolePanicked => f.write_str("role thread panicked after reporting Ok(())"),
         }
     }
 }
@@ -634,7 +637,7 @@ impl std::error::Error for SdkError {
             Self::Network(error) => Some(error),
             Self::Forward(error) => Some(error),
             Self::Io(error) => Some(error),
-            Self::Setup(_) | Self::Closed => None,
+            Self::Setup(_) | Self::Closed | Self::RolePanicked => None,
         }
     }
 }
