@@ -78,68 +78,68 @@ pub(super) async fn drive(
     closed: watch::Receiver<bool>,
     generation: u64,
 ) -> Outcome {
-        let selector_ref = &selector;
-        if !selector_ref.endpoints_valid {
-            return Outcome::NoEligibleOperators;
+    let selector_ref = &selector;
+    if !selector_ref.endpoints_valid {
+        return Outcome::NoEligibleOperators;
+    }
+    enum CacheCheck {
+        Fresh(VerifiedAddress),
+        Miss(Option<(std::net::Ipv4Addr, u64)>),
+    }
+    let (candidate, batch_deadline) = {
+        let shared = selector_ref.shared.lock().expect("selector mutex poisoned");
+        if shared.closed {
+            return Outcome::Closed;
         }
-        enum CacheCheck {
-            Fresh(VerifiedAddress),
-            Miss(Option<(std::net::Ipv4Addr, u64)>),
+        let now = selector_ref.clock.now_ms();
+        let batch_deadline = now.saturating_add(BATCH_MS);
+        if now >= batch_deadline {
+            return Outcome::Deadline;
         }
-        let (candidate, batch_deadline) = {
-            let shared = selector_ref.shared.lock().expect("selector mutex poisoned");
-            if shared.closed {
-                return Outcome::Closed;
+        let health = shared.health.clone();
+        let candidate = match health.if_epoch(generation, |_health| {
+            if let Some((address, ttl_secs)) = shared.cache.get(name.as_str(), now) {
+                CacheCheck::Fresh(VerifiedAddress { address, ttl_secs })
+            } else {
+                CacheCheck::Miss(shared.cache.snapshot(name.as_str()))
             }
-            let now = selector_ref.clock.now_ms();
-            let batch_deadline = now.saturating_add(BATCH_MS);
-            if now >= batch_deadline {
-                return Outcome::Deadline;
-            }
-            let health = shared.health.clone();
-            let candidate = match health.if_epoch(generation, |_health| {
-                if let Some((address, ttl_secs)) = shared.cache.get(name.as_str(), now) {
-                    CacheCheck::Fresh(VerifiedAddress { address, ttl_secs })
-                } else {
-                    CacheCheck::Miss(shared.cache.snapshot(name.as_str()))
-                }
-            }) {
-                None => return Outcome::Closed,
-                Some(CacheCheck::Fresh(verified)) => return Outcome::Verified(verified),
-                Some(CacheCheck::Miss(candidate)) => candidate,
-            };
-            (candidate, batch_deadline)
+        }) {
+            None => return Outcome::Closed,
+            Some(CacheCheck::Fresh(verified)) => return Outcome::Verified(verified),
+            Some(CacheCheck::Miss(candidate)) => candidate,
         };
-        let outcome = drive_inner(
-            selector.clone(),
-            name.clone(),
-            permits,
-            closed,
-            generation,
-            batch_deadline,
-        )
-        .await;
-        let cause = match outcome {
-            Outcome::Deadline => Some(StaleCause::Deadline),
-            Outcome::NoQuorum => Some(StaleCause::NoQuorum),
-            Outcome::NoEligibleOperators => Some(StaleCause::NoEligibleOperators),
-            _ => None,
-        };
-        let Some((address, agreed_at_ms)) = candidate else {
-            return outcome;
-        };
-        let Some(cause) = cause else {
-            return outcome;
-        };
-        // The stale decision is NOT made here: the pending candidate travels
-        // to the flight publication gate, which computes the age while the
-        // selector shared lock is held and applies the `MAX_STALE_MS` cutoff
-        // atomically with close and generation gating (see `Flight::gate`).
-        Outcome::PendingStale {
-            address,
-            agreed_at_ms,
-            cause,
-        }
+        (candidate, batch_deadline)
+    };
+    let outcome = drive_inner(
+        selector.clone(),
+        name.clone(),
+        permits,
+        closed,
+        generation,
+        batch_deadline,
+    )
+    .await;
+    let cause = match outcome {
+        Outcome::Deadline => Some(StaleCause::Deadline),
+        Outcome::NoQuorum => Some(StaleCause::NoQuorum),
+        Outcome::NoEligibleOperators => Some(StaleCause::NoEligibleOperators),
+        _ => None,
+    };
+    let Some((address, agreed_at_ms)) = candidate else {
+        return outcome;
+    };
+    let Some(cause) = cause else {
+        return outcome;
+    };
+    // The stale decision is NOT made here: the pending candidate travels
+    // to the flight publication gate, which computes the age while the
+    // selector shared lock is held and applies the `MAX_STALE_MS` cutoff
+    // atomically with close and generation gating (see `Flight::gate`).
+    Outcome::PendingStale {
+        address,
+        agreed_at_ms,
+        cause,
+    }
 }
 
 async fn drive_inner(

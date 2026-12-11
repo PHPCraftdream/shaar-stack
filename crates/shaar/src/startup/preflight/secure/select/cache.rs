@@ -67,9 +67,9 @@ impl AnswerCache {
         address: Ipv4Addr,
         agreed_at_ms: u64,
     ) -> bool {
-        self.entries.get(name).is_some_and(|entry| {
-            entry.address == address && entry.agreed_at_ms == agreed_at_ms
-        })
+        self.entries
+            .get(name)
+            .is_some_and(|entry| entry.address == address && entry.agreed_at_ms == agreed_at_ms)
     }
 
     /// Insert an agreed positive answer; a zero TTL is never cached.

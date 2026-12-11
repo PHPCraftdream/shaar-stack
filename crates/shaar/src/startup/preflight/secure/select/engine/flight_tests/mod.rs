@@ -9,6 +9,9 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+#[path = "gate.rs"]
+mod gate;
+
 /// A waker counting its wakes.
 struct CountingWaker {
     wakes: AtomicUsize,
@@ -68,10 +71,7 @@ impl super::super::Clock for FrozenClock {
         0
     }
 
-    fn sleep_until_ms(
-        &self,
-        _deadline_ms: u64,
-    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+    fn sleep_until_ms(&self, _deadline_ms: u64) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(std::future::pending())
     }
 }

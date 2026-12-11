@@ -30,7 +30,10 @@ impl Clock for ScriptedDeadlineClock {
         // The FIRST read of this instance returns 0 and every later read
         // returns 3500, regardless of how often the drive future is polled
         // or on which thread.
-        match self.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed) {
+        match self
+            .reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        {
             0 => 0,
             _ => 3_500,
         }
@@ -61,7 +64,10 @@ async fn drive_keeps_the_batch_deadline_fixed_at_its_first_clock_read() {
             clock,
             client.clone(),
         );
-        assert_eq!(selector.resolve("a.test".into(), None).await, Outcome::Deadline);
+        assert_eq!(
+            selector.resolve("a.test".into(), None).await,
+            Outcome::Deadline
+        );
         // Zero attempts: the elapsed fixed deadline stops the drive before
         // any endpoint is contacted.
         assert_eq!(client.call_count(), 0);
@@ -76,15 +82,24 @@ async fn cache_week_boundary_uses_original_agreement_time() {
             vec![endpoint(1, 1), endpoint(2, 2)],
             vec![(1, answer(CACHED, 60)), (2, answer(CACHED, 60))],
         );
-        assert_eq!(selector.resolve("a.test".into(), None).await, verified(CACHED, 60));
+        assert_eq!(
+            selector.resolve("a.test".into(), None).await,
+            verified(CACHED, 60)
+        );
         assert_eq!(client.call_count(), 2);
         clock.advance(WEEK_MS - 1_000);
         // Week-fresh hit; the agreed 60-second DNS TTL countdown has long
         // expired, so the hit reports TTL 0 rather than weekly freshness.
-        assert_eq!(selector.resolve("a.test".into(), None).await, verified(CACHED, 0));
+        assert_eq!(
+            selector.resolve("a.test".into(), None).await,
+            verified(CACHED, 0)
+        );
         assert_eq!(client.call_count(), 2);
         clock.advance(1_000);
-        assert_eq!(selector.resolve("a.test".into(), None).await, verified(CACHED, 60));
+        assert_eq!(
+            selector.resolve("a.test".into(), None).await,
+            verified(CACHED, 60)
+        );
         assert_eq!(client.call_count(), 4);
     })
     .await;
@@ -97,7 +112,10 @@ async fn stale_fallback_reports_no_quorum_and_no_eligible_causes() {
             vec![endpoint(1, 1), endpoint(2, 2)],
             vec![(1, answer(CACHED, 60)), (2, answer(CACHED, 60))],
         );
-        assert_eq!(selector.resolve("a.test".into(), None).await, verified(CACHED, 60));
+        assert_eq!(
+            selector.resolve("a.test".into(), None).await,
+            verified(CACHED, 60)
+        );
         client.set_script(2, answer([6, 6, 6, 6], 60));
         clock.advance(WEEK_MS);
         assert_eq!(
@@ -138,7 +156,10 @@ async fn stale_deadline_uses_original_age() {
             vec![endpoint(1, 1), endpoint(2, 2)],
             vec![(1, answer(CACHED, 60)), (2, answer(CACHED, 60))],
         );
-        assert_eq!(selector.resolve("a.test".into(), None).await, verified(CACHED, 60));
+        assert_eq!(
+            selector.resolve("a.test".into(), None).await,
+            verified(CACHED, 60)
+        );
         clock.advance(WEEK_MS);
         client.arm();
         let refresh = tokio::spawn({
@@ -164,8 +185,14 @@ async fn invalid_name_and_closed_selector_never_use_stale_data() {
             vec![endpoint(1, 1), endpoint(2, 2)],
             vec![(1, answer(CACHED, 60)), (2, answer(CACHED, 60))],
         );
-        assert_eq!(selector.resolve("a.test".into(), None).await, verified(CACHED, 60));
-        assert_eq!(selector.resolve("bad/name".into(), None).await, Outcome::InvalidName);
+        assert_eq!(
+            selector.resolve("a.test".into(), None).await,
+            verified(CACHED, 60)
+        );
+        assert_eq!(
+            selector.resolve("bad/name".into(), None).await,
+            Outcome::InvalidName
+        );
         assert_eq!(client.call_count(), 2);
         // Shut down DURING an actually running expired refresh: the refresh
         // must report plain `Closed` (never a stale address) and stop issuing
@@ -194,7 +221,10 @@ async fn canceling_expired_refresh_does_not_renew_agreement_time() {
             vec![endpoint(1, 1), endpoint(2, 2)],
             vec![(1, answer(CACHED, 60)), (2, answer(CACHED, 60))],
         );
-        assert_eq!(selector.resolve("a.test".into(), None).await, verified(CACHED, 60));
+        assert_eq!(
+            selector.resolve("a.test".into(), None).await,
+            verified(CACHED, 60)
+        );
         clock.advance(WEEK_MS);
         client.arm();
         let refresh = tokio::spawn({
@@ -204,10 +234,12 @@ async fn canceling_expired_refresh_does_not_renew_agreement_time() {
         until_calls(&client, 4).await;
         settle().await;
         refresh.abort();
-        assert!(refresh
-            .await
-            .expect_err("refresh must be cancelled")
-            .is_cancelled());
+        assert!(
+            refresh
+                .await
+                .expect_err("refresh must be cancelled")
+                .is_cancelled()
+        );
         client.release_all();
         client.set_script(2, answer([6, 6, 6, 6], 60));
         assert_eq!(
@@ -226,7 +258,10 @@ async fn stale_cutoff_is_inclusive_and_does_not_mask_older_failure() {
             vec![endpoint(1, 1), endpoint(2, 2)],
             vec![(1, answer(CACHED, 60)), (2, answer(CACHED, 60))],
         );
-        assert_eq!(selector.resolve("a.test".into(), None).await, verified(CACHED, 60));
+        assert_eq!(
+            selector.resolve("a.test".into(), None).await,
+            verified(CACHED, 60)
+        );
         assert_eq!(client.call_count(), 2);
         client.set_script(2, answer([6, 6, 6, 6], 60));
         clock.advance(THIRTY_DAYS_MS);
@@ -261,7 +296,10 @@ async fn successful_refresh_replaces_address_and_agreement_time() {
             vec![endpoint(1, 1), endpoint(2, 2)],
             vec![(1, answer(CACHED, 60)), (2, answer(CACHED, 60))],
         );
-        assert_eq!(selector.resolve("a.test".into(), None).await, verified(CACHED, 60));
+        assert_eq!(
+            selector.resolve("a.test".into(), None).await,
+            verified(CACHED, 60)
+        );
         clock.advance(WEEK_MS);
         let replacement = [7, 7, 7, 7];
         client.set_script(1, answer(replacement, 60));
@@ -292,10 +330,16 @@ async fn successful_refresh_replaces_address_and_agreement_time() {
         // the advance above), not on the refresh start: one week minus that
         // advance is still a fresh hit reporting the long-expired DNS TTL 0.
         clock.advance(WEEK_MS - 1_000);
-        assert_eq!(selector.resolve("a.test".into(), None).await, verified(replacement, 0));
+        assert_eq!(
+            selector.resolve("a.test".into(), None).await,
+            verified(replacement, 0)
+        );
         assert_eq!(client.call_count(), 4);
         clock.advance(1_000);
-        assert_eq!(selector.resolve("a.test".into(), None).await, verified(replacement, 60));
+        assert_eq!(
+            selector.resolve("a.test".into(), None).await,
+            verified(replacement, 60)
+        );
         assert_eq!(client.call_count(), 6);
     })
     .await;
@@ -482,7 +526,10 @@ async fn stale_cutoff_is_checked_when_the_failed_refresh_publishes() {
             vec![endpoint(1, 1), endpoint(2, 2)],
             vec![(1, answer(CACHED, 60)), (2, answer(CACHED, 60))],
         );
-        assert_eq!(selector.resolve("a.test".into(), None).await, verified(CACHED, 60));
+        assert_eq!(
+            selector.resolve("a.test".into(), None).await,
+            verified(CACHED, 60)
+        );
         // The refresh starts one second inside the 30-day cutoff and fails by disagreement only
         // after the entry is older than the cutoff: the age counts at publication, not at start.
         clock.advance(THIRTY_DAYS_MS - 1_000);
