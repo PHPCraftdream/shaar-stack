@@ -1,7 +1,8 @@
-//! The shared process-wide join supervisor: real thread starts, real joins and
-//! real role-thread exits, each scenario in its own child process so the
-//! process-global counters stay uncontaminated. Seed cohort 0xC1-0xC6 and
-//! marker bytes; unique across the test binary.
+//! The shared process-wide join supervisor: real thread starts and joins, with
+//! each scenario isolated in a child process so process-global counters stay
+//! uncontaminated. Seed cohort 0xC1-0xC6 and marker bytes remain unique.
+//! Counters mean real supervisor starts, role-thread starts, transient
+//! exit-time helper starts, and role-thread joins, respectively.
 
 use std::cell::RefCell;
 use std::future::Future;
@@ -34,6 +35,10 @@ const CANCELLED_BOOT_CHILD: &str =
     "startup::facade::tests::direct::reaping::cancelled_boot_join_goes_to_the_supervisor_child";
 const PANIC_CHILD: &str =
     "startup::facade::tests::direct::reaping::panicking_role_join_reaches_the_supervisor_child";
+const PANIC_OK_CHILD: &str =
+    "startup::facade::tests::direct::reaping::post_outcome_panic_after_ok_child";
+const PANIC_ERR_CHILD: &str =
+    "startup::facade::tests::direct::reaping::post_outcome_panic_after_err_child";
 const RACE_CHILD: &str =
     "startup::facade::tests::direct::reaping::concurrent_first_starts_create_one_supervisor_child";
 const THREADS_CHILD: &str =
@@ -65,6 +70,37 @@ impl Drop for ThreadEnd {
 
 thread_local! {
     static ROLE_THREAD_END: RefCell<Option<ThreadEnd>> = const { RefCell::new(None) };
+    static ROLE_THREAD_END_GATE: RefCell<Option<GatedThreadEnd>> = const { RefCell::new(None) };
+}
+
+struct GatedThreadEnd {
+    ended: Arc<AtomicBool>,
+    entered: Option<oneshot::Sender<()>>,
+    gate: std::sync::mpsc::Receiver<()>,
+}
+
+impl Drop for GatedThreadEnd {
+    fn drop(&mut self) {
+        if let Some(entered) = self.entered.take() {
+            let _ = entered.send(());
+        }
+        let _ = self.gate.recv();
+        self.ended.store(true, Ordering::SeqCst);
+    }
+}
+
+fn arm_gated_witness(
+    flag: &Arc<AtomicBool>,
+    entered: oneshot::Sender<()>,
+    gate: std::sync::mpsc::Receiver<()>,
+) {
+    ROLE_THREAD_END_GATE.with(|slot| {
+        *slot.borrow_mut() = Some(GatedThreadEnd {
+            ended: Arc::clone(flag),
+            entered: Some(entered),
+            gate,
+        });
+    });
 }
 
 fn arm_witness(flag: &Arc<AtomicBool>) {
@@ -101,7 +137,7 @@ async fn await_join_count(expected: usize) {
         }
     })
     .await
-    .expect("the supervisor joins the role thread");
+    .expect("a role thread is joined");
 }
 
 type RoleFuture = Pin<Box<dyn Future<Output = Result<(), SdkError>> + Send>>;
@@ -136,39 +172,37 @@ fn two_roles_share_one_supervisor() {
     run_child(ACCEPTANCE_CHILD, "acceptance");
 }
 
-/// The acceptance scenario: two concurrently booted roles on private runtimes
-/// use exactly one supervisor and no per-role joiner; A reports a distinctive
-/// error while an already-started gated blocking job holds its runtime open;
-/// B stops and joins; cancelling then resuming A's wait returns the original
-/// error only after gate release and the observed A-thread exit; the next
-/// wait is `Closed`.
-/// Catches: a per-role join helper (joiner counter), a second supervisor, a
-/// FIFO join of the still-running A (B could not join first), a join without
-/// the thread's own exit notification, and a lost or duplicated outcome
-/// across the cancelled wait.
+/// The acceptance scenario: two concurrently booted roles share one
+/// supervisor. A reports an error, then its TLS destructor is held at a gate;
+/// B's normal wait completes while A is still held, then A completes after
+/// release. The A wait is cancelled and resumed, preserving its outcome.
+/// Catches: a shared supervisor blocked in A's join, a helper created before
+/// exit, lost role exit, multiple supervisors, or a lost/corrupt outcome.
 #[tokio::test]
 #[ignore = "runs only as a spawned child process"]
 async fn two_roles_share_one_supervisor_child() {
     assert_eq!(std::env::var(CHILD_ENV).as_deref(), Ok("acceptance"));
     assert_eq!(counters(), (0, 0, 0, 0), "the child starts fresh");
     let (a_gate_open, a_gate) = std::sync::mpsc::channel::<()>();
-    let (a_started_tx, a_started_rx) = oneshot::channel::<()>();
+    let (shutdown_open, shutdown_gate) = std::sync::mpsc::channel::<()>();
+    let (shutdown_started_tx, shutdown_started_rx) = oneshot::channel::<()>();
+    let (a_entered_tx, a_entered_rx) = oneshot::channel::<()>();
     let a_end = Arc::new(AtomicBool::new(false));
     let b_end = Arc::new(AtomicBool::new(false));
     let a_end_for_role = Arc::clone(&a_end);
     let build_a = move |_stop: Stop, mut ready: Ready<()>| {
         let end_flag = Arc::clone(&a_end_for_role);
         let gate = a_gate;
-        let started_tx = a_started_tx;
+        let shutdown_gate = shutdown_gate;
+        let shutdown_started_tx = shutdown_started_tx;
         Box::pin(async move {
-            arm_witness(&end_flag);
-            // The runtime drop that ends A's role thread waits for this job,
-            // so the thread outlives A's reported error until the gate opens.
+            arm_gated_witness(&end_flag, a_entered_tx, gate);
             tokio::task::spawn_blocking(move || {
-                let _ = started_tx.send(());
-                let _ = gate.recv();
+                let _ = shutdown_started_tx.send(());
+                let _ = shutdown_gate.recv();
             });
-            a_started_rx.await.expect("the blocking job runs");
+            // Hold runtime teardown after the outcome, but before OS-thread exit.
+            shutdown_started_rx.await.expect("the blocking task starts");
             ready.announce(Ok(()));
             Err(SdkError::Setup("A distinctive reaping error"))
         })
@@ -183,7 +217,7 @@ async fn two_roles_share_one_supervisor_child() {
     let (supervisors, roles, joiners, joins) = counters();
     assert_eq!(supervisors, 1, "exactly one supervisor start");
     assert_eq!(roles, 2, "two role threads started");
-    assert_eq!(joiners, 0, "no per-role joiner threads");
+    assert_eq!(joiners, 0, "no helper starts before a role exits");
     assert_eq!(joins, 0, "no role has ended yet");
     let mut b = b.expect("role B starts");
     // A reports its distinctive error while the gate holds its runtime open.
@@ -198,21 +232,30 @@ async fn two_roles_share_one_supervisor_child() {
         poll_wait_once_and_drop(&mut a).is_pending(),
         "A's wait parks on the join"
     );
-    assert!(!a_end.load(Ordering::SeqCst), "A's thread is still held");
-    // B stops and joins while A remains held.
+    assert!(!a_end.load(Ordering::SeqCst), "A's destructor is not running");
+    assert_eq!(counters().2, 0, "no helper before A's TLS destructor starts");
+    assert_eq!(counters().3, 0, "A has not been joined");
+    shutdown_open.send(()).expect("runtime teardown proceeds");
+    timeout(WAIT, a_entered_rx)
+        .await
+        .expect("A's actual TLS destructor is entered")
+        .expect("the destructor signals its entry");
+    // B stops and joins normally while A's TLS destructor remains held.
     b.request_stop();
     let outcome_b = timeout(WAIT, b.wait())
         .await
         .expect("B's joined wait completes");
     assert!(outcome_b.is_ok(), "B ended cleanly: {outcome_b:?}");
     assert!(b_end.load(Ordering::SeqCst), "B's thread really ended");
+    assert!(!a_end.load(Ordering::SeqCst), "A remains held in its TLS destructor");
+    assert!(counters().2 >= 1, "A's helper started while B progressed");
     assert_eq!(counters().3, 1, "only B was joined while A is held");
     // Cancelling then resuming A's wait keeps the original error.
     assert!(
         poll_wait_once_and_drop(&mut a).is_pending(),
-        "the resumed wait parks again"
+        "A's resumed wait remains pending while its destructor is held"
     );
-    a_gate_open.send(()).expect("the gate opens");
+    a_gate_open.send(()).expect("the TLS destructor gate opens");
     let outcome_a = timeout(WAIT, a.wait()).await.expect("A's wait finishes");
     assert!(
         matches!(&outcome_a, Err(SdkError::Setup(text)) if text.contains("distinctive")),
@@ -220,10 +263,10 @@ async fn two_roles_share_one_supervisor_child() {
     );
     assert!(
         a_end.load(Ordering::SeqCst),
-        "A's wait returned only after its actual thread exit"
+        "A's wait returned only after its TLS destructor completed"
     );
     let (_, _, _, joins) = counters();
-    assert_eq!(joins, 2, "the supervisor joined both role threads");
+    assert_eq!(joins, 2, "both role threads were joined once");
     assert!(matches!(a.wait().await, Err(SdkError::Closed)));
 }
 
@@ -232,10 +275,8 @@ fn a_failed_boot_joins_its_thread() {
     run_child(FAILED_BOOT_CHILD, "failed-boot");
 }
 
-/// A boot that announces a startup error is joined by the supervisor before
-/// `spawn` returns the error.
-/// Catches: joining on the caller's runtime (the old `spawn_blocking` path),
-/// which the join counter never sees and a cancelled caller could drop.
+/// A boot that announces a startup error is joined after the boot thread exits
+/// and before `spawn` returns. The test checks real helper starts and joins.
 #[tokio::test]
 #[ignore = "runs only as a spawned child process"]
 async fn a_failed_boot_joins_its_thread_child() {
@@ -264,8 +305,8 @@ async fn a_failed_boot_joins_its_thread_child() {
     let (supervisors, roles, joiners, joins) = counters();
     assert_eq!(supervisors, 1, "one supervisor");
     assert_eq!(roles, 1, "one role thread started");
-    assert_eq!(joiners, 0, "no per-role joiner threads");
-    assert_eq!(joins, 1, "the supervisor joined the failed boot");
+    assert!(joiners <= joins, "helper starts do not exceed completed role joins");
+    assert_eq!(joins, 1, "the failed boot was joined");
 }
 
 #[test]
@@ -322,8 +363,8 @@ async fn cancelled_boot_join_goes_to_the_supervisor_child() {
     let (supervisors, roles, joiners, joins) = counters();
     assert_eq!(supervisors, 1, "one supervisor");
     assert_eq!(roles, 1, "one role thread started");
-    assert_eq!(joiners, 0, "no per-role joiner threads");
-    assert_eq!(joins, 1, "the supervisor joined the cancelled boot");
+    assert!(joiners <= joins, "helper starts do not exceed completed role joins");
+    assert_eq!(joins, 1, "one role thread was joined");
 }
 
 #[test]
@@ -331,10 +372,9 @@ fn a_panicking_role_thread_is_joined_by_the_supervisor() {
     run_child(PANIC_CHILD, "panic");
 }
 
-/// A role thread that unwinds after it is up still signals the supervisor, and
-/// the supervisor joins it.
-/// Catches: an exit notification implemented as plain code after the role
-/// future instead of a drop guard, which a panic would skip.
+/// The role thread panics before sending an outcome; `wait()` therefore keeps
+/// the existing `Closed` result while the acknowledgement records the panic.
+/// Catches: omitting the drop-guard exit notification or losing the join result.
 #[tokio::test]
 #[ignore = "runs only as a spawned child process"]
 async fn panicking_role_join_reaches_the_supervisor_child() {
@@ -360,12 +400,100 @@ async fn panicking_role_join_reaches_the_supervisor_child() {
     let outcome = timeout(WAIT, running.wait())
         .await
         .expect("the joined wait finishes");
-    assert!(matches!(outcome, Err(SdkError::Closed)), "{outcome:?}");
+    assert!(
+        matches!(&outcome, Err(SdkError::Closed)),
+        "no role outcome was sent: {outcome:?}"
+    );
     let (supervisors, roles, joiners, joins) = counters();
     assert_eq!(supervisors, 1, "one supervisor");
     assert_eq!(roles, 1, "one role thread started");
-    assert_eq!(joiners, 0, "no per-role joiner threads");
-    assert_eq!(joins, 1, "the supervisor joined the unwound thread");
+    assert!(joiners <= joins, "helper starts do not exceed completed role joins");
+    assert_eq!(joins, 1, "one panicking role thread was joined");
+}
+
+#[test]
+fn a_post_outcome_success_panic_is_typed() {
+    run_child(PANIC_OK_CHILD, "panic-ok");
+}
+
+/// A panic after publishing `Ok(())` is reported as the dedicated SDK error.
+/// Catches: dropping the join result or returning anything but `RolePanicked`.
+#[tokio::test]
+#[ignore = "runs only as a spawned child process"]
+async fn post_outcome_panic_after_ok_child() {
+    assert_eq!(std::env::var(CHILD_ENV).as_deref(), Ok("panic-ok"));
+    probe::arm_panic_after_outcome();
+    let mut running = spawn(
+        "reaping-panic-after-ok",
+        None,
+        move |_stop: Stop, mut ready: Ready<()>| async move {
+            ready.announce(Ok(()));
+            Ok(())
+        },
+    )
+    .await
+    .expect("the role starts");
+    let outcome = timeout(WAIT, running.wait())
+        .await
+        .expect("the joined wait completes");
+    assert!(
+        matches!(outcome, Err(SdkError::RolePanicked)),
+        "the successful outcome's join reports panic: {outcome:?}"
+    );
+    let (supervisors, roles, joiners, joins) = counters();
+    assert_eq!(supervisors, 1, "one supervisor starts");
+    assert_eq!(roles, 1, "one role thread starts");
+    assert!(joiners <= joins, "helper starts do not exceed completed role joins");
+    assert_eq!(joins, 1, "the role thread is joined once");
+    assert_eq!(
+        probe::POST_OUTCOME_PANICS.load(Ordering::SeqCst),
+        1,
+        "the post-outcome panic hook ran"
+    );
+}
+
+#[test]
+fn a_post_outcome_error_panic_preserves_the_error() {
+    run_child(PANIC_ERR_CHILD, "panic-err");
+}
+
+/// A panic after publishing an error does not replace that original error.
+/// Catches: a joined panic masking a role outcome that already failed.
+#[tokio::test]
+#[ignore = "runs only as a spawned child process"]
+async fn post_outcome_panic_after_err_child() {
+    assert_eq!(std::env::var(CHILD_ENV).as_deref(), Ok("panic-err"));
+    probe::arm_panic_after_outcome();
+    let mut running = spawn(
+        "reaping-panic-after-err",
+        None,
+        move |_stop: Stop, mut ready: Ready<()>| async move {
+            ready.announce(Ok(()));
+            Err(SdkError::Setup("original post-outcome error"))
+        },
+    )
+    .await
+    .expect("the role starts");
+    let outcome = timeout(WAIT, running.wait())
+        .await
+        .expect("the joined wait completes");
+    assert!(
+        matches!(
+            &outcome,
+            Err(SdkError::Setup("original post-outcome error"))
+        ),
+        "the original role error is preserved: {outcome:?}"
+    );
+    let (supervisors, roles, joiners, joins) = counters();
+    assert_eq!(supervisors, 1, "one supervisor starts");
+    assert_eq!(roles, 1, "one role thread starts");
+    assert!(joiners <= joins, "helper starts do not exceed completed role joins");
+    assert_eq!(joins, 1, "the role thread is joined once");
+    assert_eq!(
+        probe::POST_OUTCOME_PANICS.load(Ordering::SeqCst),
+        1,
+        "the post-outcome panic hook ran"
+    );
 }
 
 #[test]
@@ -396,10 +524,10 @@ async fn concurrent_first_starts_create_one_supervisor_child() {
         assert!(outcome.is_ok(), "the role ended cleanly: {outcome:?}");
     }
     let (supervisors, started, joiners, joins) = counters();
-    assert_eq!(supervisors, 1, "exactly one supervisor under the race");
+    assert_eq!(supervisors, 1, "one supervisor");
     assert_eq!(started, 4, "four role threads started");
-    assert_eq!(joiners, 0, "no per-role joiner threads");
-    assert_eq!(joins, 4, "every role thread was really joined");
+    assert!(joiners <= joins, "helper starts do not exceed completed role joins");
+    assert_eq!(joins, 4, "all four role threads were joined");
 }
 
 #[test]
@@ -478,6 +606,6 @@ async fn exit_before_registration_is_still_joined_child() {
     let (supervisors, roles, joiners, joins) = counters();
     assert_eq!(supervisors, 1, "one supervisor");
     assert_eq!(roles, 1, "one role thread started");
-    assert_eq!(joiners, 0, "no per-role joiner threads");
+    assert!(joiners <= joins, "helper starts do not exceed completed role joins");
     assert_eq!(joins, 1, "the early exit was joined once registered");
 }

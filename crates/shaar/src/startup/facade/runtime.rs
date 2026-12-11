@@ -4,13 +4,13 @@
 //! caller's executor. `spawn` runs one role future on its own thread with a
 //! small multi-thread runtime (the role future is driven by `block_on` on that
 //! thread, the `Send` workers it spawns run on the runtime's workers) and gives
-//! back a `Send` handle. The OS join is owned by one process-wide supervisor
-//! thread, never by a per-role helper or the caller's runtime.
+//! back a `Send` handle. The process-wide supervisor dispatches each exit-time
+//! join to a short-lived helper; none exists while a role is running.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::thread::JoinHandle;
@@ -28,11 +28,12 @@ const WORKER_THREADS: usize = 2;
 pub(super) struct Running<R> {
     stop: Option<oneshot::Sender<()>>,
     done: Option<oneshot::Receiver<Result<(), SdkError>>>,
-    /// Completes when the shared supervisor has joined the role thread. The
-    /// handle is handed to the supervisor before the boot is awaited, so a
-    /// refused supervisor fails `start` and never a later joined `wait`; the
-    /// receiver is kept until it completes.
-    joining: Option<oneshot::Receiver<()>>,
+    /// Completes when a short-lived helper dispatched by the shared supervisor
+    /// has joined the role thread and reports whether it panicked. The handle
+    /// is handed to the supervisor before the boot is awaited, so a refused
+    /// supervisor fails `start` and never a later joined `wait`; the receiver
+    /// is kept until it completes.
+    joining: Option<oneshot::Receiver<JoinResult>>,
     /// The role outcome once received; held until a `wait` call has seen the
     /// role thread end and returned it exactly once.
     outcome: Option<Result<(), SdkError>>,
@@ -46,10 +47,11 @@ enum Reaping {
     Register {
         id: u64,
         handle: JoinHandle<()>,
-        joined: oneshot::Sender<()>,
+        joined: oneshot::Sender<JoinResult>,
     },
-    /// The named role thread has dropped its runtime and ended; the supervisor
-    /// may now join exactly that thread.
+    /// The role closure and runtime have been dropped, but the OS thread may
+    /// still be running TLS destructors. The supervisor must use a helper join
+    /// after this signal.
     Exited { id: u64 },
 }
 
@@ -79,33 +81,25 @@ fn supervisor() -> Result<Sender<Reaping>, SdkError> {
     Ok(sender)
 }
 
-/// Joins only role threads whose own exit notification arrived: a still-running
+/// Dispatches joins only after the role's own exit notification: a still-running
 /// role never blocks the reaping of another one. An exit that arrives before
-/// its registration is retained, so the matching registration joins at once;
-/// the supervisor holds no runtime, sink or role state of its own.
+/// its registration is retained, so its handle is dispatched to a helper when
+/// registered; normal exits likewise keep this receiver live.
 fn supervise(receiver: Receiver<Reaping>) {
-    let mut waiting: HashMap<u64, (JoinHandle<()>, oneshot::Sender<()>)> = HashMap::new();
+    let mut waiting: HashMap<u64, WaitingRole> = HashMap::new();
     let mut exited: HashSet<u64> = HashSet::new();
     while let Ok(message) = receiver.recv() {
         match message {
             Reaping::Register { id, handle, joined } => {
                 if exited.remove(&id) {
-                    // The thread ended before its registration arrived; the
-                    // join cannot block on a live role.
-                    let _ = handle.join();
-                    note_join();
-                    let _ = joined.send(());
+                    dispatch_role_join(handle, joined);
                 } else {
                     // Role ids are unique, but never replace a stored handle.
                     waiting.entry(id).or_insert((handle, joined));
                 }
             }
             Reaping::Exited { id } => match waiting.remove(&id) {
-                Some((handle, joined)) => {
-                    let _ = handle.join();
-                    note_join();
-                    let _ = joined.send(());
-                }
+                Some((handle, joined)) => dispatch_role_join(handle, joined),
                 None => {
                     exited.insert(id);
                 }
@@ -114,9 +108,60 @@ fn supervise(receiver: Receiver<Reaping>) {
     }
 }
 
-/// Signals the supervisor that this role thread ended. It is the first local of
-/// the role thread, so it drops last, after the runtime — including during the
-/// unwind after a panic.
+/// Result of joining a role thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JoinResult {
+    Clean,
+    Panicked,
+}
+
+type WaitingRole = (JoinHandle<()>, oneshot::Sender<JoinResult>);
+
+/// Joins a role thread and reports its panic status on the acknowledgement.
+fn join_role(handle: JoinHandle<()>, joined: oneshot::Sender<JoinResult>) {
+    let joined_with = handle.join();
+    let result = if joined_with.is_ok() {
+        JoinResult::Clean
+    } else {
+        JoinResult::Panicked
+    };
+    note_join();
+    let _ = joined.send(result);
+    // The panic payload is dropped after the acknowledgement; a destructor that panics
+    // must neither lose it nor unwind the supervisor on the synchronous fallback.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(joined_with)));
+}
+
+/// Dispatches an exit-time join to a transient helper. The shared slot keeps
+/// ownership available if the OS refuses to spawn that helper.
+fn dispatch_role_join(handle: JoinHandle<()>, joined: oneshot::Sender<JoinResult>) {
+    let pending = Arc::new(Mutex::new(Some((handle, joined))));
+    let helper_pending = Arc::clone(&pending);
+    let result = std::thread::Builder::new()
+        .name("shaar-role-join".to_owned())
+        .spawn(move || {
+            note_thread_start("shaar-role-join");
+            let (handle, joined) = helper_pending
+                .lock()
+                .expect("the join helper slot is not poisoned")
+                .take()
+                .expect("the join helper owns its role");
+            join_role(handle, joined);
+        });
+    if result.is_err() {
+        let (handle, joined) = pending
+            .lock()
+            .expect("the join helper slot is not poisoned")
+            .take()
+            .expect("the failed join helper retains its role");
+        join_role(handle, joined);
+    }
+}
+
+/// Signals that the role closure and runtime have been dropped. The OS thread
+/// may still run TLS destructors, so the supervisor must use a helper join
+/// after this signal. `_exit` is the first local and drops after the runtime,
+/// including during unwind after a panic.
 struct ThreadExit {
     id: u64,
     supervisor: Sender<Reaping>,
@@ -143,10 +188,10 @@ fn note_join() {
 
 #[cfg(test)]
 pub(super) mod probe {
-    //! Counters of real SDK plain-thread starts and real role joins; the
-    //! reaping tests read them in isolated child processes.
+    //! Counters track real thread starts and role joins; join-helper starts are
+    //! transient and occur only after role exit.
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use tokio::sync::oneshot;
 
@@ -155,10 +200,11 @@ pub(super) mod probe {
     pub(in crate::startup::facade) static ROLE_JOINER_THREAD_STARTS: AtomicUsize =
         AtomicUsize::new(0);
     pub(in crate::startup::facade) static ROLE_JOINS: AtomicUsize = AtomicUsize::new(0);
+    pub(in crate::startup::facade) static POST_OUTCOME_PANICS: AtomicUsize = AtomicUsize::new(0);
+    static PANIC_AFTER_OUTCOME: AtomicBool = AtomicBool::new(false);
 
-    /// Counts a real thread start at the plain-thread factory, classified by
-    /// name: anything that is neither the supervisor nor a per-role joiner is a
-    /// role thread.
+    /// Counts a real thread start at the plain-thread factory: one supervisor,
+    /// one role thread per spawn, or one transient join helper per exit.
     pub(in crate::startup::facade) fn note_thread_start(name: &str) {
         let counter = match name {
             "shaar-role-supervisor" => &SUPERVISOR_STARTS,
@@ -168,9 +214,22 @@ pub(super) mod probe {
         counter.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// Counts a real `join` performed by the supervisor, not a registration.
+    /// Counts a real role-thread join, whether performed by a helper or fallback.
     pub(in crate::startup::facade) fn note_join() {
         ROLE_JOINS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Arms a one-shot panic immediately after a role publishes its outcome.
+    pub(in crate::startup::facade) fn arm_panic_after_outcome() {
+        PANIC_AFTER_OUTCOME.store(true, Ordering::SeqCst);
+    }
+
+    /// Triggers the armed post-outcome panic from the role thread.
+    pub(in crate::startup::facade) fn panic_after_outcome_if_armed() {
+        if PANIC_AFTER_OUTCOME.swap(false, Ordering::SeqCst) {
+            POST_OUTCOME_PANICS.fetch_add(1, Ordering::SeqCst);
+            panic!("test hook: panic after role outcome");
+        }
     }
 
     /// The test gate that parks `spawn` between thread creation and its
@@ -244,11 +303,8 @@ impl<R> Running<R> {
         true
     }
 
-    /// Resolves when the role has ended, with its outcome, exactly once; a
-    /// call after the outcome was returned yields [`SdkError::Closed`]. The
-    /// role thread is joined (by the shared supervisor) before the outcome is
-    /// returned, so the joined shutdown (including the release of the log
-    /// sink) is complete on return.
+    /// Resolves after the role thread is joined, returning the role's outcome.
+    /// A post-outcome panic takes precedence only over a successful outcome.
     /// The outcome and the join are kept in `self` across cancellation.
     /// cancel-safe: YES — a dropped call is resumed by the next one, which
     /// returns the original outcome.
@@ -256,16 +312,26 @@ impl<R> Running<R> {
         if !self.receive_outcome().await {
             return Err(SdkError::Closed);
         }
-        if let Some(joined) = self.joining.as_mut() {
-            let acknowledged = joined.await;
-            self.joining = None;
-            if acknowledged.is_err() {
-                // The supervisor ended without reporting the join: it is not proven.
-                self.outcome = None;
-                return Err(SdkError::Closed);
+        let join_result = if let Some(joined) = self.joining.as_mut() {
+            match joined.await {
+                Ok(result) => result,
+                Err(_) => {
+                    // The supervisor ended without reporting the join.
+                    self.outcome = None;
+                    return Err(SdkError::Closed);
+                }
             }
+        } else {
+            JoinResult::Clean
+        };
+        self.joining = None;
+        match (
+            self.outcome.take().unwrap_or(Err(SdkError::Closed)),
+            join_result,
+        ) {
+            (Ok(()), JoinResult::Panicked) => Err(SdkError::RolePanicked),
+            (outcome, _) => outcome,
         }
-        self.outcome.take().unwrap_or(Err(SdkError::Closed))
     }
 }
 
@@ -343,6 +409,8 @@ where
                     // remains the proof of complete teardown.
                     let outcome = runtime.block_on(build(Stop(stop_rx), ready));
                     let _ = done_tx.send(outcome);
+                    #[cfg(test)]
+                    probe::panic_after_outcome_if_armed();
                 }
                 Err(_) => {
                     let _ = boot_tx.send(Err(SdkError::Setup("could not start the runtime")));
@@ -536,10 +604,11 @@ mod tests {
         .await
         .expect("the role starts");
         let joined = running.joining.as_mut().expect("the join is pending");
-        tokio::time::timeout(WAIT, joined)
+        let joined = tokio::time::timeout(WAIT, joined)
             .await
-            .expect("the role thread ends")
-            .expect("the join is reported");
+            .expect("the helper joins the role thread")
+            .expect("the helper reports the join result");
+        assert_eq!(joined, JoinResult::Panicked, "the join captures the role panic");
         assert!(running.stopping(), "an unwound role counts as ended");
     }
 
