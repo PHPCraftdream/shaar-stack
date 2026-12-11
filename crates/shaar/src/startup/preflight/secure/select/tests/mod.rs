@@ -302,8 +302,8 @@ fn endpoint(provider: u64, operator: u64) -> EndpointDesc {
     EndpointDesc {
         provider: ProviderId(provider),
         operator: OperatorId(operator),
-        tls_name: format!("p{provider}.example.test"),
-        ip: Ipv4Addr::new(10, 0, 0, provider as u8),
+        tls_name: format!("p{provider}.test"),
+        ip: Ipv4Addr::new(10, (provider >> 8) as u8, provider as u8, 0),
         port: 853,
         kind: EndpointKind::Dot,
         region: None,
