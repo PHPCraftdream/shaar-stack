@@ -18,10 +18,7 @@ impl super::super::super::Clock for GateClock {
         self.now_ms.load(Ordering::SeqCst)
     }
 
-    fn sleep_until_ms(
-        &self,
-        _deadline_ms: u64,
-    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+    fn sleep_until_ms(&self, _deadline_ms: u64) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(std::future::pending())
     }
 }
