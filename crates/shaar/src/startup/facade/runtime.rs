@@ -261,12 +261,16 @@ pub(super) mod probe {
 
     /// The next `count` attempts to start a join helper fail, as if the OS refused the thread.
     pub(in crate::startup::facade) fn force_helper_spawn_failures(count: usize) {
-        *FORCED_HELPER_FAILURES.lock().expect("the hook is not poisoned") = count;
+        *FORCED_HELPER_FAILURES
+            .lock()
+            .expect("the hook is not poisoned") = count;
     }
 
     /// Consumes one forced helper-spawn failure, if any is left.
     pub(in crate::startup::facade) fn helper_spawn_forced_to_fail() -> bool {
-        let mut left = FORCED_HELPER_FAILURES.lock().expect("the hook is not poisoned");
+        let mut left = FORCED_HELPER_FAILURES
+            .lock()
+            .expect("the hook is not poisoned");
         let forced = *left > 0;
         *left = left.saturating_sub(1);
         forced
