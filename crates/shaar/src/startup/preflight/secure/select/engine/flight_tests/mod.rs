@@ -9,6 +9,9 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+#[path = "gate.rs"]
+mod gate;
+
 /// A waker counting its wakes.
 struct CountingWaker {
     wakes: AtomicUsize,
@@ -59,9 +62,30 @@ impl Future for SyncWakeFuture {
     }
 }
 
+/// A frozen clock for hand-built flights: `gate` reads it only when
+/// resolving a pending stale candidate, which these tests never produce.
+struct FrozenClock;
+
+impl super::super::Clock for FrozenClock {
+    fn now_ms(&self) -> u64 {
+        0
+    }
+
+    fn sleep_until_ms(&self, _deadline_ms: u64) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(std::future::pending())
+    }
+}
+
 fn flight() -> Arc<Flight> {
     let permits = NamePermit::new("syncwake.test".into(), Weak::new());
-    Flight::new(Weak::new(), "syncwake.test".into(), 0, permits, None)
+    Flight::new(
+        Weak::new(),
+        "syncwake.test".into(),
+        0,
+        permits,
+        None,
+        Arc::new(FrozenClock),
+    )
 }
 
 /// A fresh, empty per-flight poll state: no drive future, no published

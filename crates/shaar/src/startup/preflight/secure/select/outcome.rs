@@ -22,6 +22,28 @@ impl fmt::Debug for VerifiedAddress {
     }
 }
 
+/// Bounded cause for serving a stale agreed address.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum StaleCause {
+    /// The refresh batch deadline elapsed.
+    Deadline,
+    /// Refresh attempts ran without an independent agreement.
+    NoQuorum,
+    /// No refresh endpoint was eligible.
+    NoEligibleOperators,
+}
+
+impl fmt::Debug for StaleCause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let text = match self {
+            StaleCause::Deadline => "Deadline",
+            StaleCause::NoQuorum => "NoQuorum",
+            StaleCause::NoEligibleOperators => "NoEligibleOperators",
+        };
+        f.write_str(text)
+    }
+}
+
 /// The bounded selection result of one resolve.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Outcome {
@@ -39,6 +61,52 @@ pub(super) enum Outcome {
     Closed,
     /// The requested name did not pass bounded ASCII validation.
     InvalidName,
+    /// A stale agreed address was served after a bounded refresh failure.
+    StaleIfError {
+        /// The prior agreed address.
+        address: Ipv4Addr,
+        /// Whole seconds since the original live agreement.
+        age_secs: u64,
+        /// The bounded refresh failure that permitted stale service.
+        cause: StaleCause,
+    },
+    /// PRIVATE drive-to-gate carrier for a pending stale fallback: the gate
+    /// computes the age under the selector shared lock and either publishes
+    /// the final `StaleIfError` (within `MAX_STALE_MS`, exactly 30 days
+    /// allowed) or the original refresh failure. Never handed to a caller.
+    PendingStale {
+        /// The prior agreed address.
+        address: Ipv4Addr,
+        /// The ORIGINAL agreement time the age is measured from.
+        agreed_at_ms: u64,
+        /// The bounded refresh failure that would permit stale service.
+        cause: StaleCause,
+    },
+}
+
+impl Outcome {
+    /// Build the bounded stale-if-error result without exposing its fields.
+    pub(super) fn stale_if_error(address: Ipv4Addr, age_secs: u64, cause: StaleCause) -> Self {
+        Self::StaleIfError {
+            address,
+            age_secs,
+            cause,
+        }
+    }
+
+    /// Degrade a pending stale candidate to its original refresh failure;
+    /// every other outcome passes through unchanged. Used when the candidate
+    /// cannot be served (cutoff exceeded, snapshot replaced, selector gone).
+    pub(super) fn without_pending_stale(self) -> Self {
+        match self {
+            Self::PendingStale { cause, .. } => match cause {
+                StaleCause::Deadline => Self::Deadline,
+                StaleCause::NoQuorum => Self::NoQuorum,
+                StaleCause::NoEligibleOperators => Self::NoEligibleOperators,
+            },
+            other => other,
+        }
+    }
 }
 
 impl fmt::Display for Outcome {
@@ -51,6 +119,8 @@ impl fmt::Display for Outcome {
             Outcome::Overloaded => "selection bound exceeded",
             Outcome::Closed => "selector closed",
             Outcome::InvalidName => "invalid name",
+            Outcome::StaleIfError { .. } => "stale address after refresh failure",
+            Outcome::PendingStale { .. } => "pending stale refresh failure",
         };
         f.write_str(text)
     }
@@ -66,6 +136,12 @@ impl fmt::Debug for Outcome {
             Outcome::Overloaded => "Overloaded",
             Outcome::Closed => "Closed",
             Outcome::InvalidName => "InvalidName",
+            Outcome::StaleIfError { cause, .. } => {
+                return write!(f, "StaleIfError {{ cause: {cause:?}, .. }}");
+            }
+            Outcome::PendingStale { cause, .. } => {
+                return write!(f, "PendingStale {{ cause: {cause:?}, .. }}");
+            }
         };
         f.write_str(text)
     }
