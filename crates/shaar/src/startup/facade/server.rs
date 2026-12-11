@@ -17,8 +17,9 @@ use super::{AllowList, PeerKey, ProgramBudget, SdkError, ServerBudget, Service};
 use crate::config::{Fallback, PublishAddress, ServerConfig, ServerOverrides, load_server};
 use crate::identity::{AddressKey, Identity};
 use crate::network::observe::{LogSink, SinkHandle};
-use crate::network::{
-    Endpoint, ForwardError, Limits, NetworkError, ServeReport, ServiceStream, Session,
+use crate::network::{Endpoint, ForwardError, Limits, NetworkError, ServeReport, ServiceStream};
+use crate::startup::role::server::dispatch::{
+    AdmittedSession, Dispatcher, ServicePlan, admit_or_reject,
 };
 use crate::startup::{RoleOptions, ServerRole, StartupError, StreamHandler};
 
@@ -499,7 +500,7 @@ async fn composed(
         role = role.with_address_key(key.duplicate());
     }
     if let Service::Handler(handler) = service {
-        role = role.with_handler(stream_handler(handler));
+        role = role.with_handler(service_handler(handler));
     }
     let started = tokio::select! {
         biased;
@@ -521,7 +522,8 @@ async fn composed(
     }
 }
 
-fn stream_handler(handler: Arc<dyn Handler>) -> StreamHandler {
+/// The facade Handler trait object wrapped as the shared role StreamHandler.
+fn service_handler(handler: Arc<dyn Handler>) -> StreamHandler {
     Arc::new(move |peer, stream| handler.handle(peer, stream))
 }
 
@@ -536,16 +538,27 @@ async fn direct(
     ready: impl FnOnce(Option<SocketAddr>),
 ) -> Result<(), SdkError> {
     let limits = Limits::new(MAX_SESSIONS).map_err(SdkError::Network)?;
-    let mut endpoint = Endpoint::bind(identity, config.bind(), allow.to_network(), limits)
+    let allow_network = allow.to_network();
+    let mut endpoint = Endpoint::bind(identity, config.bind(), allow_network.clone(), limits)
         .await
         .map_err(SdkError::Network)?;
+    // The direct shape dispatches through the same single ingress and plan
+    // as the composed role, bound to this endpoint's exact admission pool.
+    let slots = endpoint.admission_slots();
+    let dispatcher = Dispatcher::new(
+        identity,
+        &slots,
+        &allow_network,
+        ServicePlan::of_facade(&service),
+        budget.clone(),
+    );
     let activation = budget
         .as_ref()
         .map(ServerBudget::activate)
         .transpose()
         .map_err(SdkError::Budget)?;
     ready(Some(endpoint.local_addr()));
-    let outcome = accept_loop(&mut endpoint, service, budget.as_ref(), shutdown).await;
+    let outcome = accept_loop(&mut endpoint, &dispatcher, shutdown).await;
     drop(activation);
     endpoint.close().await;
     outcome
@@ -556,8 +569,7 @@ type SessionResult = Result<ServeReport, ForwardError>;
 
 async fn accept_loop(
     endpoint: &mut Endpoint,
-    service: Service,
-    budget: Option<&ServerBudget>,
+    dispatcher: &Dispatcher,
     shutdown: &mut Pin<&mut impl Future<Output = ()>>,
 ) -> Result<(), SdkError> {
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
@@ -577,7 +589,14 @@ async fn accept_loop(
                 }
             }
             accepted = endpoint.accept(), if sessions.len() < MAX_SESSIONS => match accepted {
-                Ok(session) => spawn_session(&mut sessions, session, &service, budget, &stop_rx),
+                Ok(session) => {
+                    // The shared ingress of both Server shapes drops a refusal itself.
+                    if let Some(admitted) =
+                        admit_or_reject(dispatcher, session)
+                    {
+                        spawn_admitted(&mut sessions, admitted, dispatcher, &stop_rx)
+                    }
+                }
                 Err(NetworkError::Closed) => break Err(SdkError::Network(NetworkError::Closed)),
                 // A rejected or failed admission never ends the Server.
                 Err(_) => {}
@@ -604,15 +623,15 @@ fn reaped(joined: Result<SessionResult, tokio::task::JoinError>) -> Result<(), S
     }
 }
 
-fn spawn_session(
+fn spawn_admitted(
     sessions: &mut JoinSet<SessionResult>,
-    mut session: Session,
-    service: &Service,
-    budget: Option<&ServerBudget>,
+    admitted: AdmittedSession,
+    dispatcher: &Dispatcher,
     stop_rx: &tokio::sync::watch::Receiver<bool>,
 ) {
-    let service = service.clone();
-    let gate = budget.map(ServerBudget::gate);
+    let plan = dispatcher.plan().clone();
+    let gate = dispatcher.gate();
+    let mut session = admitted.into_inner();
     let mut stop = stop_rx.clone();
     sessions.spawn(async move {
         let stop = async move {
@@ -620,28 +639,13 @@ fn spawn_session(
                 let _ = stop.changed().await;
             }
         };
-        match service {
-            Service::Target(target) => match gate {
-                Some(gate) => session.serve_gated(gate, target, stop).await,
-                None => session.serve(target, stop).await,
-            },
-            Service::Handler(handler) => match gate {
-                Some(gate) => {
-                    session
-                        .serve_streams_gated(
-                            gate,
-                            move |peer, stream| handler.handle(peer, stream),
-                            stop,
-                        )
-                        .await
-                }
-                None => {
-                    session
-                        .serve_streams(move |peer, stream| handler.handle(peer, stream), stop)
-                        .await
-                }
-            },
-        }
+        crate::startup::role::server::dispatch::serve::serve_streams_of(
+            &mut session,
+            &plan,
+            gate,
+            stop,
+        )
+        .await
     });
 }
 

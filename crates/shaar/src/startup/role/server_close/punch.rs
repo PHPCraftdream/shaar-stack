@@ -14,7 +14,7 @@ use iroh_base::PublicKey;
 use tokio::sync::mpsc;
 
 use super::spray::{Ground, Real, Spray};
-use crate::identity::{Identity, PeerKey};
+use crate::identity::Identity;
 use crate::network::observe;
 use crate::network::signaling::punch::{
     self, Kind, OfferBatch, PunchChannel, PunchLink, PunchMessage, SendError,
@@ -119,16 +119,23 @@ pub(in crate::startup::role) fn spawn_responders(
     allowlist: &crate::network::Allowlist,
     limits: Limits,
 ) {
-    let keys: Vec<PublicKey> = allowlist.keys().map(PeerKey::to_iroh).collect();
     // Live-role invariant (B1): the hit sessions of the composition share the already-bound
     // admission pool of the live native endpoint. A second pool here would let hits through past
     // the role's real capacity, so a live server without its endpoint fails loudly instead.
+    // The handover holds a clone of the ROLE's own immutable allowlist (the
+    // same allocation the dispatcher ingress authenticates against), so the
+    // hit endpoints it binds never rebuild a separate storage per open.
     let pool = parts
         .endpoint
         .as_ref()
         .expect("the live server holds its native endpoint in its parts")
         .admission_slots();
-    let (sink, hits) = HitSink::channel(Handover::new(identity, &keys, limits, pool));
+    let (sink, hits) = HitSink::channel(Handover::with_allowlist(
+        identity,
+        allowlist.clone(),
+        limits,
+        pool,
+    ));
     parts.hits = Some(hits);
     parts.hits_down = false;
     #[cfg(test)]

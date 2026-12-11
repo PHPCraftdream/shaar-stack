@@ -95,6 +95,7 @@ impl SignaledEndpoint {
             NativeBind::Single(native),
             signaling,
             peers,
+            None,
             limits,
             None,
             None,
@@ -104,6 +105,7 @@ impl SignaledEndpoint {
 
     /// Binds composed native IPv4 plus optional IPv6, preserving one admission pool.
     /// cancel-safe: NO — cancellation does not prove joined destruction.
+    #[cfg(test)]
     pub(crate) async fn bind_composed(
         identity: &Identity,
         signaling: SocketAddr,
@@ -116,6 +118,31 @@ impl SignaledEndpoint {
             NativeBind::Composed,
             signaling,
             peers,
+            None,
+            limits,
+            None,
+            slots,
+        )
+        .await
+    }
+
+    /// Binds composed native IPv4 plus optional IPv6 using the caller's immutable allowlist
+    /// backing, preserving that exact storage in native authentication.
+    /// cancel-safe: NO — cancellation does not prove joined backend destruction.
+    pub(crate) async fn bind_composed_with_allowlist(
+        identity: &Identity,
+        signaling: SocketAddr,
+        allowlist: Allowlist,
+        limits: Limits,
+        slots: Option<std::sync::Arc<Semaphore>>,
+    ) -> Result<Self, NetworkError> {
+        let peers: Vec<PublicKey> = allowlist.keys().map(PeerKey::to_iroh).collect();
+        Self::bind_configured(
+            identity,
+            NativeBind::Composed,
+            signaling,
+            &peers,
+            Some(allowlist),
             limits,
             None,
             slots,
@@ -129,21 +156,21 @@ impl SignaledEndpoint {
     }
 
     #[cfg(test)]
-    /// Binds the controlled fixture's only native family through the same owner.
-    /// cancel-safe: NO — cancellation does not prove joined destruction.
-    pub(crate) async fn bind_native_for_tests(
+    pub(crate) async fn bind_native_for_tests_with_allowlist(
         identity: &Identity,
         native: SocketAddr,
         signaling: SocketAddr,
-        peers: &[PublicKey],
+        allowlist: Allowlist,
         limits: Limits,
         slots: Option<std::sync::Arc<Semaphore>>,
     ) -> Result<Self, NetworkError> {
+        let peers: Vec<PublicKey> = allowlist.keys().map(PeerKey::to_iroh).collect();
         Self::bind_configured(
             identity,
             NativeBind::Single(native),
             signaling,
-            peers,
+            &peers,
+            Some(allowlist),
             limits,
             None,
             slots,
@@ -167,6 +194,7 @@ impl SignaledEndpoint {
             NativeBind::Single(native),
             signaling,
             peers,
+            None,
             limits,
             Some(discovery),
             None,
@@ -175,11 +203,16 @@ impl SignaledEndpoint {
     }
 
     /// cancel-safe: NO — cancellation does not prove completed backend startup.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "every public binder is a thin shape over this one constructor"
+    )]
     async fn bind_configured(
         identity: &Identity,
         native: NativeBind,
         signaling: SocketAddr,
         peers: &[PublicKey],
+        allowlist: Option<Allowlist>,
         limits: Limits,
         discovery: Option<DiscoveryConfig>,
         slots: Option<std::sync::Arc<Semaphore>>,
@@ -191,8 +224,14 @@ impl SignaledEndpoint {
         };
         Endpoint::validate_bind(native)?;
         check_peers(peers)?;
-        let allow_peers: Vec<PeerKey> = peers.iter().map(|key| PeerKey::from_iroh(*key)).collect();
-        let allowlist = Allowlist::new(&allow_peers)?;
+        let allowlist = match allowlist {
+            Some(allowlist) => allowlist,
+            None => {
+                let allow_peers: Vec<PeerKey> =
+                    peers.iter().map(|key| PeerKey::from_iroh(*key)).collect();
+                Allowlist::new(&allow_peers)?
+            }
+        };
         let owner = Owned::start(identity, signaling, peers, discovery)?;
         let signaling_address = match owner.ready().await {
             Ok(address) => address,

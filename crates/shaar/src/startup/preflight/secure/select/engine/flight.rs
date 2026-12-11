@@ -28,7 +28,9 @@ use std::task::{Context, Poll, Wake, Waker};
 
 use tokio::sync::OwnedSemaphorePermit;
 
+use super::super::cache::MAX_STALE_MS;
 use super::super::outcome::Outcome;
+use super::Clock;
 use super::NamePermit;
 use super::Shared;
 
@@ -93,6 +95,9 @@ pub(super) struct Flight {
     /// The process-wide flight permit, owned here: drop releases it. `None`
     /// only for the hand-built test flights, which bypass the selector.
     flight_permit: Option<OwnedSemaphorePermit>,
+    /// The injected clock, used ONLY by the publication gate to compute the
+    /// pending stale candidate's age while the shared lock is held.
+    clock: Arc<dyn Clock>,
 }
 
 impl Flight {
@@ -103,6 +108,7 @@ impl Flight {
         generation: u64,
         permits: Arc<NamePermit>,
         flight_permit: Option<OwnedSemaphorePermit>,
+        clock: Arc<dyn Clock>,
     ) -> Arc<Self> {
         Arc::new_cyclic(|self_weak| Self {
             state: Mutex::new(FlightState {
@@ -120,6 +126,7 @@ impl Flight {
             shared,
             permits,
             flight_permit,
+            clock,
         })
     }
 
@@ -289,7 +296,7 @@ impl Flight {
                     // Poisoned selector mutex: nothing to gate
                     // against; record with the flight-state lock.
                     let state = self.state.lock().expect("flight mutex poisoned");
-                    return Poll::Ready(self.finish_done(state, outcome));
+                    return Poll::Ready(self.finish_done(state, outcome.without_pending_stale()));
                 };
                 let mut state = self.state.lock().expect("flight mutex poisoned");
                 if let Some(done) = state.done {
@@ -318,7 +325,7 @@ impl Flight {
                 if let Some(done) = state.done {
                     return Poll::Ready(done);
                 }
-                Poll::Ready(self.finish_done(state, outcome))
+                Poll::Ready(self.finish_done(state, outcome.without_pending_stale()))
             }
         }
     }
@@ -381,9 +388,12 @@ impl Flight {
     /// generation reset, then retire the registry entry and the per-name
     /// permits under the same critical section. A close or a generation bump
     /// landing after the attempts returned still yields `Closed`, never a
-    /// late `Verified`. Must be called with the shared mutex AND the
-    /// flight-state mutex already held (lock order: shared, then flight
-    /// state), so it cannot linearize inside `close`/`reset_generation`.
+    /// late `Verified`. A private pending stale candidate is resolved HERE,
+    /// under the already-held shared selector lock, so its age cutoff is
+    /// atomic with close and generation gating too. Must be called with the
+    /// shared mutex AND the flight-state mutex already held (lock order:
+    /// shared, then flight state), so it cannot linearize inside
+    /// `close`/`reset_generation`.
     ///
     /// The epoch gate and the sticky `done` transition share ONE health
     /// critical section via `Health::if_epoch`: a peer selector's reset —
@@ -413,7 +423,7 @@ impl Flight {
             let gated = if shared.closed {
                 Outcome::Closed
             } else {
-                outcome
+                Self::resolve_pending_stale(shared, flight, outcome)
             };
             Self::record_done(state, gated)
         }) {
@@ -436,6 +446,37 @@ impl Flight {
             shared.flights.remove(&flight.name);
         }
         published
+    }
+
+    /// Resolve a private pending stale candidate at publication time, with
+    /// the selector shared lock already held: the candidate is served as the
+    /// final `StaleIfError { address, age_secs, cause }` only when the cached
+    /// entry still matches the captured snapshot AND its age — measured by
+    /// the flight's clock against the ORIGINAL agreement time — is within
+    /// `MAX_STALE_MS` (exactly 30 days is allowed). Otherwise the ORIGINAL
+    /// refresh failure is published and the cache entry is retained. Every
+    /// other outcome passes through untouched.
+    fn resolve_pending_stale(shared: &Shared, flight: &Flight, outcome: Outcome) -> Outcome {
+        let Outcome::PendingStale {
+            address,
+            agreed_at_ms,
+            cause,
+        } = outcome
+        else {
+            return outcome;
+        };
+        let failure = outcome.without_pending_stale();
+        if !shared
+            .cache
+            .matches_snapshot(&flight.name, address, agreed_at_ms)
+        {
+            return failure;
+        }
+        let age_ms = flight.clock.now_ms().saturating_sub(agreed_at_ms);
+        if age_ms > MAX_STALE_MS {
+            return failure;
+        }
+        Outcome::stale_if_error(address, age_ms / 1_000, cause)
     }
 }
 
@@ -534,5 +575,5 @@ impl Wake for FlightWake {
 /// the selector test module. No selector is constructed (the shared weak is
 /// empty), so no wallclock or sockets are involved.
 #[cfg(test)]
-#[path = "flight_tests.rs"]
+#[path = "flight_tests/mod.rs"]
 mod tests;

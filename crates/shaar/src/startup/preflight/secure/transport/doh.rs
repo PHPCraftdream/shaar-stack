@@ -1,5 +1,6 @@
-//! DoH transport: HTTP/2 `POST` to the configured fixed path with exact
-//! `application/dns-message` content-type and accept headers.
+//! DoH transport: HTTP/2 `POST` or `GET` to the configured fixed path. `POST`
+//! carries exact `application/dns-message` content-type and accept headers;
+//! `GET` carries the base64url question in the query string.
 //!
 //! There is no proxy, no redirect following, and no retry: one connection, one
 //! request, one typed result. The h2 decoded header list is bounded to the
@@ -10,7 +11,7 @@ use std::collections::VecDeque;
 use tokio::time::Instant;
 
 use super::super::wire::AnswerSet;
-use super::super::wire::{MAX_RESPONSE_BYTES, parse_answer};
+use super::super::wire::{MAX_QUESTION_BYTES, MAX_RESPONSE_BYTES, parse_answer};
 use super::tls;
 use super::{ByteCap, Limits, Resolver, WireError, io_error};
 
@@ -21,6 +22,15 @@ const DNS_MESSAGE_TYPE: &str = "application/dns-message";
 /// `bytes::Buf`, avoiding a direct `bytes` dependency edge in this leaf.
 type RequestBody = VecDeque<u8>;
 
+/// Maximum unpadded base64url length of a bounded DNS question.
+const MAX_DNS_QUERY_BYTES: usize = (MAX_QUESTION_BYTES * 8).div_ceil(6);
+
+#[derive(Clone, Copy)]
+enum RequestMode {
+    Post,
+    Get,
+}
+
 /// Perform the whole DoH exchange of one attempt.
 pub(super) async fn fetch(
     resolver: &Resolver,
@@ -28,6 +38,36 @@ pub(super) async fn fetch(
     question: &[u8],
     limits: &Limits,
     deadline: Instant,
+) -> Result<AnswerSet, WireError> {
+    fetch_mode(
+        resolver,
+        path,
+        question,
+        limits,
+        deadline,
+        RequestMode::Post,
+    )
+    .await
+}
+
+/// Perform the DoH exchange using HTTP/2 GET and a base64url DNS query.
+pub(super) async fn fetch_get(
+    resolver: &Resolver,
+    path: &str,
+    question: &[u8],
+    limits: &Limits,
+    deadline: Instant,
+) -> Result<AnswerSet, WireError> {
+    fetch_mode(resolver, path, question, limits, deadline, RequestMode::Get).await
+}
+
+async fn fetch_mode(
+    resolver: &Resolver,
+    path: &str,
+    question: &[u8],
+    limits: &Limits,
+    deadline: Instant,
+    mode: RequestMode,
 ) -> Result<AnswerSet, WireError> {
     let cap = ByteCap::new(limits.sent_bytes(), limits.received_bytes());
     let alpn_h2 = true;
@@ -54,13 +94,18 @@ pub(super) async fn fetch(
             .map_err(|_| io_error(&cap, WireError::Http))
     };
     let (mut send_request, connection) = super::bounded(deadline, handshake).await?;
-    let request = build_request(&resolver.tls_name, path)?;
+    let (request, end_stream) = match mode {
+        RequestMode::Post => (build_request(&resolver.tls_name, path)?, false),
+        RequestMode::Get => (build_get_request(&resolver.tls_name, path, question)?, true),
+    };
     let (response_fut, mut send_stream) = send_request
-        .send_request(request, false)
+        .send_request(request, end_stream)
         .map_err(|_| io_error(&cap, WireError::Http))?;
-    send_stream
-        .send_data(RequestBody::from(question.to_vec()), true)
-        .map_err(|_| io_error(&cap, WireError::Http))?;
+    if matches!(mode, RequestMode::Post) {
+        send_stream
+            .send_data(RequestBody::from(question.to_vec()), true)
+            .map_err(|_| io_error(&cap, WireError::Http))?;
+    }
     let message = bounded_exchange(connection, response_fut, &cap, deadline).await?;
     parse_answer(question, &message)
 }
@@ -74,6 +119,55 @@ fn build_request(authority: &str, path: &str) -> Result<http::Request<()>, WireE
         .header("accept", DNS_MESSAGE_TYPE)
         .body(())
         .map_err(|_| WireError::Http)
+}
+
+/// Build the single fixed DoH GET request with its DNS question in the query.
+fn build_get_request(
+    authority: &str,
+    path: &str,
+    question: &[u8],
+) -> Result<http::Request<()>, WireError> {
+    let encoded = encode_base64url_no_pad(question)?;
+    http::Request::builder()
+        .method(http::Method::GET)
+        .uri(format!("https://{authority}{path}?dns={encoded}"))
+        .header("accept", DNS_MESSAGE_TYPE)
+        .body(())
+        .map_err(|_| WireError::Http)
+}
+
+/// Encode a DNS question with RFC 4648's URL-safe alphabet and no padding.
+fn encode_base64url_no_pad(input: &[u8]) -> Result<String, WireError> {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    if input.len() > MAX_QUESTION_BYTES {
+        return Err(WireError::Oversize);
+    }
+    let encoded_len = (input.len() * 8).div_ceil(6);
+    if encoded_len > MAX_DNS_QUERY_BYTES {
+        return Err(WireError::Oversize);
+    }
+    let mut encoded = Vec::with_capacity(encoded_len);
+    let (chunks, remainder) = input.as_chunks::<3>();
+    for chunk in chunks {
+        encoded.push(ALPHABET[usize::from(chunk[0] >> 2)]);
+        encoded.push(ALPHABET[usize::from(((chunk[0] & 0x03) << 4) | (chunk[1] >> 4))]);
+        encoded.push(ALPHABET[usize::from(((chunk[1] & 0x0f) << 2) | (chunk[2] >> 6))]);
+        encoded.push(ALPHABET[usize::from(chunk[2] & 0x3f)]);
+    }
+    if let Some(&first) = remainder.first() {
+        encoded.push(ALPHABET[usize::from(first >> 2)]);
+        let second = (first & 0x03) << 4;
+        if let Some(&next) = remainder.get(1) {
+            encoded.push(ALPHABET[usize::from(second | (next >> 4))]);
+            encoded.push(ALPHABET[usize::from((next & 0x0f) << 2)]);
+        } else {
+            encoded.push(ALPHABET[usize::from(second)]);
+        }
+    }
+    if encoded.len() > MAX_DNS_QUERY_BYTES {
+        return Err(WireError::Oversize);
+    }
+    String::from_utf8(encoded).map_err(|_| WireError::Http)
 }
 
 /// Own the h2 connection from headers through the whole body.
@@ -154,5 +248,70 @@ async fn bounded_exchange(
             return Err(WireError::Oversize);
         }
         message.extend_from_slice(&chunk);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_DNS_QUERY_BYTES, MAX_QUESTION_BYTES, encode_base64url_no_pad};
+    use crate::startup::preflight::secure::transport::WireError;
+
+    #[test]
+    fn rfc_4648_section_10_vectors_use_unpadded_url_form() {
+        let vectors: &[(&[u8], &str)] = &[
+            (b"", ""),
+            (b"f", "Zg"),
+            (b"fo", "Zm8"),
+            (b"foo", "Zm9v"),
+            (b"foob", "Zm9vYg"),
+            (b"fooba", "Zm9vYmE"),
+            (b"foobar", "Zm9vYmFy"),
+        ];
+        for (input, expected) in vectors {
+            assert_eq!(encode_base64url_no_pad(input).unwrap(), *expected);
+        }
+    }
+
+    #[test]
+    fn url_safe_symbols_are_used() {
+        assert_eq!(encode_base64url_no_pad(&[0xfb, 0xff]).unwrap(), "-_8");
+    }
+
+    #[test]
+    fn each_input_length_modulo_three_has_no_padding() {
+        for length in 0..6 {
+            let encoded = encode_base64url_no_pad(&vec![0; length]).unwrap();
+            assert_eq!(encoded.len(), (length * 8).div_ceil(6));
+            assert!(!encoded.contains('='));
+        }
+    }
+
+    #[test]
+    fn get_request_carries_the_exact_encoded_question_and_bounds_it() {
+        let question = vec![0xfb; MAX_QUESTION_BYTES];
+        let request =
+            super::build_get_request("resolver.example", "/dns-query", &question).unwrap();
+        let encoded = encode_base64url_no_pad(&question).unwrap();
+        assert_eq!(request.method(), http::Method::GET);
+        assert_eq!(
+            request.uri().to_string(),
+            format!("https://resolver.example/dns-query?dns={encoded}")
+        );
+        assert!(request.headers().get("content-type").is_none());
+        let oversize = vec![0; MAX_QUESTION_BYTES + 1];
+        let error = super::build_get_request("resolver.example", "/dns-query", &oversize);
+        assert_eq!(error.unwrap_err(), WireError::Oversize);
+    }
+
+    #[test]
+    fn maximum_question_has_bounded_encoded_length() {
+        let encoded = encode_base64url_no_pad(&vec![0; MAX_QUESTION_BYTES]).unwrap();
+        assert_eq!(encoded.len(), MAX_DNS_QUERY_BYTES);
+        assert_eq!(MAX_DNS_QUERY_BYTES, 683);
+        assert!(encode_base64url_no_pad(&vec![0; MAX_QUESTION_BYTES + 1]).is_err());
+        assert_eq!(
+            encode_base64url_no_pad(&vec![0; MAX_QUESTION_BYTES + 1]).unwrap_err(),
+            WireError::Oversize
+        );
     }
 }

@@ -59,6 +59,13 @@ SUITES = {
     "sdk-forwarding": ("shaar", ("network::forwarding::",)),
     "native-discovery": ("shaar", ("native_discovery::",)),
     "sdk-path": ("shaar", ("path::",)),
+    # The B3 dispatch boundary: the exact new dispatch test modules only.
+    "server-dispatch": ("shaar", (
+        "startup::role::server::dispatch::dispatch_tests::ingress_cases::",
+        "startup::role::server::dispatch::dispatch_tests::charge_cases::",
+        "startup::role::server::dispatch::dispatch_tests::panic_cases::",
+        "startup::role::server::dispatch::dispatch_tests::close_cases::",
+    )),
     "sdk-startup": ("shaar", ("startup::",)),
     "startup-dht-contract": ("shaar", (
         "startup::tests::role_tests::lifecycle_cases::efficiency::"
@@ -110,6 +117,12 @@ RULES = (
     ("crates/shaar/src/native_discovery/", ("native-discovery",)),
     ("crates/shaar/src/path/", ("sdk-path",)),
     ("crates/shaar/src/startup/preflight/secure/select/", ("sdk-startup",)),
+    ("crates/shaar/src/startup/role/server/dispatch/tests/", ("server-dispatch",)),
+    (
+        "crates/shaar/src/startup/role/server/dispatch/dispatch_tests.rs",
+        ("server-dispatch",),
+    ),
+    ("crates/shaar/src/startup/role/server/dispatch/", ("server-dispatch", "sdk-startup")),
     ("crates/shaar/src/startup/preflight/secure/", ("sdk-startup",)),
     ("crates/shaar/src/startup/facade/tests/direct/reaping.rs", ("sdk-startup",)),
     ("crates/shaar/src/startup/facade/tests/direct/", ("sdk-startup",)),
@@ -159,6 +172,7 @@ PROOFS = (
     (".github/probes/iroh-paths/ci/windows_native_lifecycle.sh", "ci_policy"),
     (".github/scripts/backend/", "backend"),
     # The backend source preparation reads this lock (`prepare.py --lock`).
+    (".github/probes/iroh-paths/Cargo.toml", "backend"),
     (".github/probes/iroh-paths/Cargo.lock", "backend"),
     (".github/scripts/tests/noq_driver/", "backend"),
     (".github/actions/dependency-license/", "license"),

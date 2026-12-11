@@ -45,9 +45,21 @@ impl Direction {
 /// admission pool it shares with its main endpoints.
 pub(crate) struct Handover {
     identity: Identity,
-    allowed: Box<[PublicKey]>,
+    allowed: Allowed,
     limits: Limits,
     slots: Arc<Semaphore>,
+}
+
+/// The handover's allowed-key storage. `Shared` is the role's own immutable
+/// allowlist: the handover holds a clone of its backing allocation, so every
+/// hit endpoint it binds authenticates against the very same storage as the
+/// role's native endpoint and its Server ingress — never a per-open copy.
+enum Allowed {
+    /// Raw keys as given; the storage is built per open (the Client handover
+    /// and the fixtures use this constructor).
+    Raw(Box<[PublicKey]>),
+    /// The shared role storage, cloned per open at zero rebuild cost.
+    Shared(Allowlist),
 }
 
 impl Handover {
@@ -59,9 +71,40 @@ impl Handover {
     ) -> Self {
         Self {
             identity: identity.clone(),
-            allowed: allowed.into(),
+            allowed: Allowed::Raw(allowed.into()),
             limits,
             slots,
+        }
+    }
+
+    /// [`Self::new`] over the role's OWN immutable allowlist: the handover
+    /// holds a clone of its backing allocation, so the hit endpoint it binds
+    /// authenticates against the same storage as the native endpoint and the
+    /// ingress — the storage is never rebuilt per open.
+    pub(crate) fn with_allowlist(
+        identity: &Identity,
+        allowlist: Allowlist,
+        limits: Limits,
+        slots: Arc<Semaphore>,
+    ) -> Self {
+        Self {
+            identity: identity.clone(),
+            allowed: Allowed::Shared(allowlist),
+            limits,
+            slots,
+        }
+    }
+
+    /// The immutable allowed-key storage of the next hit endpoint: a clone of
+    /// the shared backing, or a build from the raw keys of [`Self::new`].
+    fn open_allowlist(&self) -> Result<Allowlist, NetworkError> {
+        match &self.allowed {
+            Allowed::Shared(allowlist) => Ok(allowlist.clone()),
+            Allowed::Raw(keys) => {
+                let allowed: Vec<PeerKey> =
+                    keys.iter().map(|key| PeerKey::from_iroh(*key)).collect();
+                Allowlist::new(&allowed)
+            }
         }
     }
 
@@ -119,12 +162,7 @@ impl Handover {
         window: Duration,
         stop: impl std::future::Future<Output = ()>,
     ) -> (Result<Session, NetworkError>, HitCounts) {
-        let allowed: Vec<PeerKey> = self
-            .allowed
-            .iter()
-            .map(|key| PeerKey::from_iroh(*key))
-            .collect();
-        let allowlist = match Allowlist::new(&allowed) {
+        let allowlist = match self.open_allowlist() {
             Ok(allowlist) => allowlist,
             Err(error) => return (Err(error), HitCounts::default()),
         };

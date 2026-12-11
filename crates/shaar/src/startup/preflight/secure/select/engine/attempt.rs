@@ -370,8 +370,7 @@ pub(super) async fn run_attempt(
                 return Step::Failed;
             }
             Step::Witnessed(Witness {
-                operator: endpoint.operator,
-                provider: endpoint.provider,
+                independence: endpoint.independence_key(),
                 addresses,
                 expires_at_ms,
             })

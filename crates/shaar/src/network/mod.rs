@@ -29,6 +29,8 @@ pub(crate) use forwarding::LocalForward;
 pub(crate) use forwarding::StreamGate;
 pub use forwarding::{ForwardError, ForwardStats, ServeReport, ServiceStream, observe};
 pub use session::Session;
+// The local provenance of one session, read by the Server ingress.
+pub(crate) use session::Origin;
 pub(crate) use signaling::SignaledEndpoint;
 pub use signaling::ports;
 

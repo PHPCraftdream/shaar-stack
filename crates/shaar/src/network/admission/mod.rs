@@ -521,7 +521,7 @@ impl Endpoint {
             return Err(NetworkError::PeerMismatch);
         }
         // An unpublished Session closes the new connection if path setup fails or is cancelled.
-        let session = Self::session(connection, admission)?;
+        let session = Self::session(self.origin(), connection, admission)?;
         if let IncomingAddr::Ip(address) = source
             && self.custom.is_some()
         {
@@ -621,7 +621,13 @@ impl Endpoint {
                 return Err(error);
             }
         };
-        Self::session(connection, admission)
+        Self::session(self.origin(), connection, admission)
+    }
+
+    /// The local provenance recorded in every session this endpoint admits:
+    /// this endpoint's own key and the exact admission pool it shares.
+    pub(crate) fn origin(&self) -> super::session::Origin {
+        super::session::Origin::new(self.id(), &self.slots)
     }
 
     fn source_matches(&self, source: &IncomingAddr, peer: &PublicKey) -> bool {
@@ -640,6 +646,7 @@ impl Endpoint {
     }
 
     fn session(
+        origin: super::session::Origin,
         connection: iroh::endpoint::Connection,
         admission: OwnedSemaphorePermit,
     ) -> Result<Session, NetworkError> {
@@ -655,6 +662,7 @@ impl Endpoint {
             established: None,
             owner: None,
             resume: None,
+            origin: Some(origin),
         })
     }
 

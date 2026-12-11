@@ -9,7 +9,7 @@
 
 mod client;
 mod dialers;
-mod server;
+pub(in crate::startup) mod server;
 pub(in crate::startup) mod server_close;
 
 use crate::path::{ConfigError, Dialer, PolicyConfig, StandbyOwner};

@@ -1,8 +1,11 @@
 //! Test-only access to retained production resources and genuine lifecycle barriers.
 use super::{
-    Maintenance, PublicationStatus, RuntimeError, RuntimeOwner, SharedResources, SignaledEndpoint,
-    slot_lock,
+    Maintenance, PublicationStatus, RuntimeError, RuntimeOwner, SharedResources,
+    SharedResourcesStart, SignaledEndpoint, slot_lock,
 };
+use crate::identity::Identity;
+use crate::network::Limits;
+use crate::startup::preflight::ComposedStartupPlan;
 use iroh::EndpointAddr;
 use std::net::SocketAddr;
 use std::sync::PoisonError;
@@ -285,4 +288,103 @@ pub(super) async fn register_owner_for_tests(shared: &super::SharedState, owner:
         .mainline_actor_id_for_tests
         .lock()
         .unwrap_or_else(PoisonError::into_inner) = Some(actor_id);
+}
+
+/// Test seams of the retained startup: a payload fault, a held cleanup and paused stages.
+impl SharedResourcesStart {
+    pub(crate) fn start_with_payload_fault_for_tests(
+        identity: &Identity,
+        plan: &ComposedStartupPlan<'_>,
+        limits: Limits,
+    ) -> Self {
+        Self::start_seamed(identity, plan, limits, true, false, false, None, None)
+    }
+
+    pub(crate) fn start_with_cleanup_hold_for_tests(
+        identity: &Identity,
+        plan: &ComposedStartupPlan<'_>,
+        limits: Limits,
+    ) -> Self {
+        Self::start_seamed(identity, plan, limits, false, true, false, None, None)
+    }
+
+    pub(crate) fn start_paused_for_tests(
+        identity: &Identity,
+        plan: &ComposedStartupPlan<'_>,
+        limits: Limits,
+        pause_after_bridge: bool,
+        pause_after_native_close: bool,
+    ) -> (Self, StageControls) {
+        let (after_bridge_gate, after_bridge) = if pause_after_bridge {
+            let (gate, control) = stage_pair();
+            (Some(gate), Some(control))
+        } else {
+            (None, None)
+        };
+        let (after_native_close_gate, after_native_close) = if pause_after_native_close {
+            let (gate, control) = stage_pair();
+            (Some(gate), Some(control))
+        } else {
+            (None, None)
+        };
+        let gates = StageGates {
+            after_bridge: after_bridge_gate,
+            after_native_close: after_native_close_gate,
+            native_bind: None,
+        };
+        let controls = StageControls {
+            after_bridge,
+            after_native_close,
+        };
+        (
+            Self::start_seamed(
+                identity,
+                plan,
+                limits,
+                false,
+                false,
+                false,
+                None,
+                Some(gates),
+            ),
+            controls,
+        )
+    }
+
+    pub(crate) fn start_shared_seamed_for_tests(
+        identity: &Identity,
+        plan: &ComposedStartupPlan<'_>,
+        limits: Limits,
+        shared_admission: bool,
+        cleanup_hold: bool,
+        pause_after_bridge: bool,
+    ) -> (Self, StageControls) {
+        let (after_bridge_gate, after_bridge) = if pause_after_bridge {
+            let (gate, control) = stage_pair();
+            (Some(gate), Some(control))
+        } else {
+            (None, None)
+        };
+        let controls = StageControls {
+            after_bridge,
+            after_native_close: None,
+        };
+        (
+            Self::start_seamed(
+                identity,
+                plan,
+                limits,
+                false,
+                cleanup_hold,
+                shared_admission,
+                None,
+                Some(StageGates {
+                    after_bridge: after_bridge_gate,
+                    after_native_close: None,
+                    native_bind: None,
+                }),
+            ),
+            controls,
+        )
+    }
 }

@@ -148,11 +148,17 @@ impl YggEndpoint {
                 connection.close(VarInt::from_u32(2), b"");
                 return Err(NetworkError::PeerMismatch);
             }
-            super::Endpoint::session(connection, admission)
+            super::Endpoint::session(self.origin(), connection, admission)
         };
         tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake)
             .await
             .map_err(|_| NetworkError::Deadline)?
+    }
+
+    /// The local provenance recorded in every session this endpoint admits:
+    /// the payload endpoint's own key and the shared admission pool it binds.
+    fn origin(&self) -> super::super::session::Origin {
+        super::super::session::Origin::new(PeerKey::from_iroh(self.inner.id()), &self.slots)
     }
 
     /// Clone of the admission pool, for slot accounting assertions in tests.
@@ -296,10 +302,13 @@ impl YggEndpoint {
                 return Err(error);
             }
         };
-        // The operator line means ADMITTED: it is emitted only after the
-        // session was built, so a failed session build is never reported as
-        // a completed accept.
-        let session = super::Endpoint::session(connection, admission)?;
+        // The operator line means ENDPOINT-LEVEL completion only: the peer
+        // authenticated against this endpoint's allowlist and the endpoint
+        // session was built. It does NOT mean role admission: the role
+        // ingress (local provenance, the immutable allowed-key storage, the
+        // live-session pool) still runs in the accept loop, and a ROLE
+        // admission is reported by the subsequent `SessionAdmitted` event.
+        let session = super::Endpoint::session(self.origin(), connection, admission)?;
         crate::network::observe::emit_str("shaar: ygg accept completed");
         Ok(session)
     }

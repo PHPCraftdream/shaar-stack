@@ -255,7 +255,19 @@ shaar: ygg phase=<core-ready|first-send|first-recv> t_ms=<MS> unix_ms=<MS>
 shaar: ygg phase=<peer-up|peer-down> peer=<I> up=<N> t_ms=<MS> unix_ms=<MS>
 ```
 
-Relay indices are zero-based. Read `result` tokens: `found`, `rejected`, `not-found`, `too-large`, `rate-limited`, `server-error`, `status-<CODE>`, `timeout`, `network`; write `result` tokens: `stored`, `bad-request`, `stale`, `too-large`, `rate-limited`, `server-error`, `status-<CODE>`, `timeout`, `network`. `ygg accept completed` means the session was admitted, not merely that the handshake finished; the Ygg core `phase=` lines go to stderr directly.
+Relay indices are zero-based. Read `result` tokens: `found`, `rejected`, `not-found`,
+`too-large`, `rate-limited`, `server-error`, `status-<CODE>`, `timeout`, `network`; write `result`
+tokens: `stored`, `bad-request`, `stale`, `too-large`, `rate-limited`, `server-error`,
+`status-<CODE>`, `timeout`, `network`. `shaar: ygg accept completed` means the endpoint finished
+accepting and authenticating the peer and constructed its endpoint session; it does not mean
+Server-role admission. Role admission happens later at Server ingress and is observable through
+subsequent stream behavior and the existing session lines, such as
+`shaar-server: session path=ygg-standby result=ok bytes_in=<N> bytes_out=<M>` or
+`shaar-server: session path=ygg-standby result=error error=<TOKEN> bytes_in=0 bytes_out=0`.
+Ingress rejections are reported by lines such as
+`shaar: ingress rejected a session outside the allowlist` and
+`shaar: ingress rejected a session on a full session pool`. The Ygg core `phase=` lines go to
+stderr directly.
 
 - A punch attempt names why it ended. The Client counts the candidate list it offered; in a server burst the count is the eligible candidate list received from the peer. A side can offer a usable bound address without a reflexive vote, so a count does not prove a public observation.
 - `punch ports` lists candidate ports offered by this side (`own`) and offered or answered by the peer (`peer`), comma separated and at most four per side, `-` for none; it never prints an address. These are offered candidate values, not observed source ports, and do not establish NAT source-port rewriting. The Client prints it when the Answer arrives, the Server when it answers an Offer. Mainline's port comparison refers to the DHT UDP socket, not the QUIC socket.

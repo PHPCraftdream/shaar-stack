@@ -9,6 +9,32 @@ use crate::identity::PeerKey;
 
 pub(crate) const ACCESS_DENIED: u32 = 1;
 
+/// Where a Session came from: the local endpoint key and the exact admission
+/// pool (Arc allocation identity) that accepted it. Built only by the network
+/// constructors at the real accept/connect sites; no public constructor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Origin {
+    pub(crate) local: PeerKey,
+    pub(crate) pool: usize,
+}
+
+impl Origin {
+    /// The unforgeable token of one admission pool: the allocation address of
+    /// its slot semaphore Arc. Two pools of one Server share the same Arc, so
+    /// they share one token; every distinct pool has a distinct token.
+    pub(crate) fn pool_token(slots: &std::sync::Arc<tokio::sync::Semaphore>) -> usize {
+        std::sync::Arc::as_ptr(slots) as *const u8 as usize
+    }
+
+    /// The origin of a session that `local` accepted over the pool `slots`.
+    pub(crate) fn new(local: PeerKey, slots: &std::sync::Arc<tokio::sync::Semaphore>) -> Self {
+        Self {
+            local,
+            pool: Self::pool_token(slots),
+        }
+    }
+}
+
 /// Fully handshaken peer. Not Clone; drop requests immediate close, not async drain.
 /// The endpoint owns the separate drain/UDP shutdown boundary.
 pub struct Session {
@@ -25,11 +51,20 @@ pub struct Session {
     /// Set only by the hit sink: the handover that made the session, so that a resume can make
     /// another over the same socket (leaf RESUME-1).
     pub(super) resume: Option<std::sync::Arc<super::Handover>>,
+    /// Which local endpoint key and exact admission pool accepted this session;
+    /// set only by the network constructors, read by the Server ingress.
+    pub(super) origin: Option<Origin>,
 }
 
 impl Session {
     pub fn peer_id(&self) -> PeerKey {
         PeerKey::from_iroh(self.connection.remote_id())
+    }
+
+    /// The local Server provenance of this session: `None` only for a session
+    /// whose constructor did not record it.
+    pub(crate) fn accepted_by(&self) -> Option<Origin> {
+        self.origin
     }
 
     /// How long ago a hit session was established; `None` for every other session.
