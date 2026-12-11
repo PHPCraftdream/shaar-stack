@@ -35,8 +35,7 @@ const CANCELLED_BOOT_CHILD: &str =
     "startup::facade::tests::direct::reaping::cancelled_boot_join_goes_to_the_supervisor_child";
 const PANIC_CHILD: &str =
     "startup::facade::tests::direct::reaping::panicking_role_join_reaches_the_supervisor_child";
-const FORCED_HELPER_CHILD: &str =
-    "startup::facade::tests::direct::reaping::a_failed_helper_spawn_never_blocks_another_role_child";
+const FORCED_HELPER_CHILD: &str = "startup::facade::tests::direct::reaping::a_failed_helper_spawn_never_blocks_another_role_child";
 const PANIC_OK_CHILD: &str =
     "startup::facade::tests::direct::reaping::post_outcome_panic_after_ok_child";
 const PANIC_ERR_CHILD: &str =

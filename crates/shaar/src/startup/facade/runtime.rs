@@ -267,7 +267,9 @@ pub(super) mod probe {
     /// Consumes one forced helper-spawn failure, if any is left.
     pub(in crate::startup::facade) fn helper_spawn_forced_to_fail() -> bool {
         FORCED_HELPER_FAILURES
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1))
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
             .is_ok()
     }
 
