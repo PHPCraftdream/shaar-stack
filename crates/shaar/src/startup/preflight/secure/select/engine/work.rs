@@ -22,9 +22,7 @@ use super::super::cache::MAX_TTL_SECS;
 use super::super::descriptor::CanonicalName;
 use super::super::outcome::{Outcome, StaleCause, VerifiedAddress};
 use super::attempt::run_attempt;
-use super::plan::{
-    Plan, Step, Witness, build_plan, common, independent, snapshot_candidates,
-};
+use super::plan::{Plan, Step, Witness, build_plan, common, independent, snapshot_candidates};
 use super::{BATCH_MS, MAX_NAME_ATTEMPTS, MAX_TOTAL_NAME_ATTEMPTS, Selector};
 
 /// Wrap the shared flight poll with one caller's independent deadline. An
@@ -427,8 +425,7 @@ fn agree(
         return None;
     }
     for prior in witnesses.iter() {
-        if prior.expires_at_ms <= now_ms
-            || !independent(&prior.independence, &witness.independence)
+        if prior.expires_at_ms <= now_ms || !independent(&prior.independence, &witness.independence)
         {
             continue;
         }

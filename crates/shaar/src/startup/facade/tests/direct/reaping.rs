@@ -232,8 +232,15 @@ async fn two_roles_share_one_supervisor_child() {
         poll_wait_once_and_drop(&mut a).is_pending(),
         "A's wait parks on the join"
     );
-    assert!(!a_end.load(Ordering::SeqCst), "A's destructor is not running");
-    assert_eq!(counters().2, 0, "no helper before A's TLS destructor starts");
+    assert!(
+        !a_end.load(Ordering::SeqCst),
+        "A's destructor is not running"
+    );
+    assert_eq!(
+        counters().2,
+        0,
+        "no helper before A's TLS destructor starts"
+    );
     assert_eq!(counters().3, 0, "A has not been joined");
     shutdown_open.send(()).expect("runtime teardown proceeds");
     timeout(WAIT, a_entered_rx)
@@ -247,7 +254,10 @@ async fn two_roles_share_one_supervisor_child() {
         .expect("B's joined wait completes");
     assert!(outcome_b.is_ok(), "B ended cleanly: {outcome_b:?}");
     assert!(b_end.load(Ordering::SeqCst), "B's thread really ended");
-    assert!(!a_end.load(Ordering::SeqCst), "A remains held in its TLS destructor");
+    assert!(
+        !a_end.load(Ordering::SeqCst),
+        "A remains held in its TLS destructor"
+    );
     assert!(counters().2 >= 1, "A's helper started while B progressed");
     assert_eq!(counters().3, 1, "only B was joined while A is held");
     // Cancelling then resuming A's wait keeps the original error.
@@ -305,7 +315,10 @@ async fn a_failed_boot_joins_its_thread_child() {
     let (supervisors, roles, joiners, joins) = counters();
     assert_eq!(supervisors, 1, "one supervisor");
     assert_eq!(roles, 1, "one role thread started");
-    assert!(joiners <= joins, "helper starts do not exceed completed role joins");
+    assert!(
+        joiners <= joins,
+        "helper starts do not exceed completed role joins"
+    );
     assert_eq!(joins, 1, "the failed boot was joined");
 }
 
@@ -363,7 +376,10 @@ async fn cancelled_boot_join_goes_to_the_supervisor_child() {
     let (supervisors, roles, joiners, joins) = counters();
     assert_eq!(supervisors, 1, "one supervisor");
     assert_eq!(roles, 1, "one role thread started");
-    assert!(joiners <= joins, "helper starts do not exceed completed role joins");
+    assert!(
+        joiners <= joins,
+        "helper starts do not exceed completed role joins"
+    );
     assert_eq!(joins, 1, "one role thread was joined");
 }
 
@@ -407,7 +423,10 @@ async fn panicking_role_join_reaches_the_supervisor_child() {
     let (supervisors, roles, joiners, joins) = counters();
     assert_eq!(supervisors, 1, "one supervisor");
     assert_eq!(roles, 1, "one role thread started");
-    assert!(joiners <= joins, "helper starts do not exceed completed role joins");
+    assert!(
+        joiners <= joins,
+        "helper starts do not exceed completed role joins"
+    );
     assert_eq!(joins, 1, "one panicking role thread was joined");
 }
 
@@ -443,7 +462,10 @@ async fn post_outcome_panic_after_ok_child() {
     let (supervisors, roles, joiners, joins) = counters();
     assert_eq!(supervisors, 1, "one supervisor starts");
     assert_eq!(roles, 1, "one role thread starts");
-    assert!(joiners <= joins, "helper starts do not exceed completed role joins");
+    assert!(
+        joiners <= joins,
+        "helper starts do not exceed completed role joins"
+    );
     assert_eq!(joins, 1, "the role thread is joined once");
     assert_eq!(
         probe::POST_OUTCOME_PANICS.load(Ordering::SeqCst),
@@ -487,7 +509,10 @@ async fn post_outcome_panic_after_err_child() {
     let (supervisors, roles, joiners, joins) = counters();
     assert_eq!(supervisors, 1, "one supervisor starts");
     assert_eq!(roles, 1, "one role thread starts");
-    assert!(joiners <= joins, "helper starts do not exceed completed role joins");
+    assert!(
+        joiners <= joins,
+        "helper starts do not exceed completed role joins"
+    );
     assert_eq!(joins, 1, "the role thread is joined once");
     assert_eq!(
         probe::POST_OUTCOME_PANICS.load(Ordering::SeqCst),
@@ -526,7 +551,10 @@ async fn concurrent_first_starts_create_one_supervisor_child() {
     let (supervisors, started, joiners, joins) = counters();
     assert_eq!(supervisors, 1, "one supervisor");
     assert_eq!(started, 4, "four role threads started");
-    assert!(joiners <= joins, "helper starts do not exceed completed role joins");
+    assert!(
+        joiners <= joins,
+        "helper starts do not exceed completed role joins"
+    );
     assert_eq!(joins, 4, "all four role threads were joined");
 }
 
@@ -606,6 +634,9 @@ async fn exit_before_registration_is_still_joined_child() {
     let (supervisors, roles, joiners, joins) = counters();
     assert_eq!(supervisors, 1, "one supervisor");
     assert_eq!(roles, 1, "one role thread started");
-    assert!(joiners <= joins, "helper starts do not exceed completed role joins");
+    assert!(
+        joiners <= joins,
+        "helper starts do not exceed completed role joins"
+    );
     assert_eq!(joins, 1, "the early exit was joined once registered");
 }

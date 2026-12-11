@@ -116,8 +116,14 @@ fn registrable_name(tls_name: &str) -> String {
             label.len() == 2 && label.bytes().all(|byte| byte.is_ascii_alphabetic())
         })
         && labels[labels.len() - 2].len() <= 3
-        && labels[labels.len() - 2].bytes().all(|byte| byte.is_ascii_alphabetic());
-    let count = if country_code_suffix { 3 } else { labels.len().min(2) };
+        && labels[labels.len() - 2]
+            .bytes()
+            .all(|byte| byte.is_ascii_alphabetic());
+    let count = if country_code_suffix {
+        3
+    } else {
+        labels.len().min(2)
+    };
     labels[labels.len() - count..].join(".")
 }
 

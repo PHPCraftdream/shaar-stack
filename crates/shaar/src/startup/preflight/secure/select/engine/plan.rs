@@ -27,8 +27,7 @@ pub(super) struct Witness {
 /// Two witnesses are independent only when both their registrable names and
 /// IPv4 /24 networks differ. IDs are deliberately not part of this decision.
 pub(super) fn independent(left: &IndependenceKey, right: &IndependenceKey) -> bool {
-    left.registrable_name != right.registrable_name
-        && left.ipv4_network != right.ipv4_network
+    left.registrable_name != right.registrable_name && left.ipv4_network != right.ipv4_network
 }
 
 /// The first shared address of two sorted, deduplicated answer sets.

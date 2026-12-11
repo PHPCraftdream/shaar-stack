@@ -18,12 +18,7 @@ fn doh_endpoint(provider: u64, operator: u64) -> EndpointDesc {
     }
 }
 
-fn named_endpoint(
-    provider: u64,
-    operator: u64,
-    tls_name: &str,
-    ip: [u8; 4],
-) -> EndpointDesc {
+fn named_endpoint(provider: u64, operator: u64, tls_name: &str, ip: [u8; 4]) -> EndpointDesc {
     let mut endpoint = endpoint(provider, operator);
     endpoint.tls_name = tls_name.to_owned();
     endpoint.ip = Ipv4Addr::from(ip);
@@ -212,10 +207,7 @@ async fn registrable_name_heuristic_handles_country_suffixes() {
         ],
         vec![(1, answer([5, 5, 5, 5], 60)), (2, answer([5, 5, 5, 5], 60))],
     );
-    assert_eq!(
-        same.resolve("a.test".into(), None).await,
-        Outcome::NoQuorum
-    );
+    assert_eq!(same.resolve("a.test".into(), None).await, Outcome::NoQuorum);
     assert_eq!(same_client.call_count(), 0);
 
     let (different, different_client, _clock) = make_selector(
@@ -271,10 +263,8 @@ async fn independence_ignores_equal_and_different_ids() {
     let mut alias = doh_endpoint(7, 7);
     alias.tls_name = "doh.beta.example".into();
     alias.ip = Ipv4Addr::new(203, 0, 113, 1);
-    let (selector, client, _clock) = make_selector(
-        vec![first, alias],
-        vec![(7, answer([5, 5, 5, 5], 60))],
-    );
+    let (selector, client, _clock) =
+        make_selector(vec![first, alias], vec![(7, answer([5, 5, 5, 5], 60))]);
     assert_eq!(
         selector.resolve("a.test".into(), None).await,
         verified([5, 5, 5, 5], 60)

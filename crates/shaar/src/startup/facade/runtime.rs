@@ -10,9 +10,9 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use tokio::sync::oneshot;
@@ -608,7 +608,11 @@ mod tests {
             .await
             .expect("the helper joins the role thread")
             .expect("the helper reports the join result");
-        assert_eq!(joined, JoinResult::Panicked, "the join captures the role panic");
+        assert_eq!(
+            joined,
+            JoinResult::Panicked,
+            "the join captures the role panic"
+        );
         assert!(running.stopping(), "an unwound role counts as ended");
     }
 
