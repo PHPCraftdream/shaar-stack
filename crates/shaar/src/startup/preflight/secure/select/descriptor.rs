@@ -67,6 +67,8 @@ pub(super) struct OperatorId(pub(super) u64);
 pub(super) enum EndpointKind {
     /// DNS over HTTP/2 `POST` to the configured fixed path.
     Doh { path: String },
+    /// DNS over HTTP/2 `GET` to the configured fixed path.
+    DohGet { path: String },
     /// DNS over TLS with RFC 7858 length frames.
     Dot,
 }
@@ -110,6 +112,7 @@ impl EndpointDesc {
     pub(super) fn resolver(&self) -> Resolver {
         let kind = match &self.kind {
             EndpointKind::Doh { path } => Kind::Doh { path: path.clone() },
+            EndpointKind::DohGet { path } => Kind::DohGet { path: path.clone() },
             EndpointKind::Dot => Kind::Dot,
         };
         Resolver {
@@ -172,5 +175,25 @@ mod tests {
         );
         assert_eq!(NameError.to_string(), "invalid name");
         assert_eq!(format!("{NameError:?}"), "NameError");
+    }
+
+    #[test]
+    fn resolver_maps_doh_get_path() {
+        let endpoint = EndpointDesc {
+            provider: ProviderId(1),
+            operator: OperatorId(1),
+            tls_name: "resolver.example".to_owned(),
+            ip: Ipv4Addr::new(8, 8, 8, 8),
+            port: 443,
+            kind: EndpointKind::DohGet {
+                path: "/resolve".to_owned(),
+            },
+            region: None,
+        };
+
+        assert!(matches!(
+            endpoint.resolver().kind,
+            Kind::DohGet { path } if path == "/resolve"
+        ));
     }
 }

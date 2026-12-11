@@ -44,7 +44,7 @@ pub(super) enum DotMode {
 }
 
 /// Behavior knobs of the loopback DoH fixture.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DohMode {
     /// Answer with valid A records.
     Answer,
@@ -58,6 +58,25 @@ pub(super) enum DohMode {
     HugeHeaders,
     /// Reply with a body over the 4096-byte DNS bound.
     HugeBody,
+    /// Answer only a well-formed GET to the exact DoH path.
+    GetAnswer,
+    /// Require POST and reject other methods.
+    ExpectPost,
+}
+
+/// Recorded HTTP/2 request details from the DoH fixture.
+#[derive(Clone)]
+pub(super) struct DohRequestRecord {
+    /// The HTTP method.
+    pub(super) method: String,
+    /// The request URI, including its query string.
+    pub(super) uri: String,
+    /// Every raw accept header value, including duplicates.
+    pub(super) accept: Vec<Vec<u8>>,
+    /// The request body bytes after the stream ends.
+    pub(super) body: Vec<u8>,
+    /// Whether the request body stream ended with the initial headers.
+    pub(super) ended_at_headers: bool,
 }
 
 /// A running loopback fixture: its address, its recorded questions, and the
@@ -75,6 +94,8 @@ pub(super) struct FixtureServer {
     pub(super) opens: Arc<AtomicUsize>,
     /// The full request URI seen by the DoH fixture (authority + path).
     pub(super) requests: Arc<Mutex<Vec<String>>>,
+    /// Method, URI, accept header, and body bytes of every DoH request.
+    pub(super) request_details: Arc<Mutex<Vec<DohRequestRecord>>>,
     /// The TLS SNI name seen at handshake on every accepted connection.
     pub(super) sni: Arc<Mutex<Vec<String>>>,
     /// The accept-loop task; aborted on drop so no listener task survives
@@ -215,6 +236,7 @@ pub(super) async fn start_dot(mode: DotMode) -> FixtureServer {
         questions,
         opens,
         requests: Arc::new(Mutex::new(Vec::new())),
+        request_details: Arc::new(Mutex::new(Vec::new())),
         sni,
         listener: listener_task,
     }
@@ -362,6 +384,7 @@ pub(super) async fn start_doh(mode: DohMode) -> FixtureServer {
     let questions = Arc::new(Mutex::new(Vec::new()));
     let opens = Arc::new(AtomicUsize::new(0));
     let requests = Arc::new(Mutex::new(Vec::new()));
+    let request_details = Arc::new(Mutex::new(Vec::new()));
     let sni = Arc::new(Mutex::new(Vec::new()));
     let listener_task = tokio::spawn(serve_doh(
         listener,
@@ -370,6 +393,7 @@ pub(super) async fn start_doh(mode: DohMode) -> FixtureServer {
         questions.clone(),
         opens.clone(),
         requests.clone(),
+        request_details.clone(),
         sni.clone(),
     ));
     FixtureServer {
@@ -378,6 +402,7 @@ pub(super) async fn start_doh(mode: DohMode) -> FixtureServer {
         questions,
         opens,
         requests,
+        request_details,
         sni,
         listener: listener_task,
     }
@@ -392,6 +417,7 @@ async fn serve_doh(
     questions: Arc<Mutex<Vec<Vec<u8>>>>,
     opens: Arc<AtomicUsize>,
     requests: Arc<Mutex<Vec<String>>>,
+    request_details: Arc<Mutex<Vec<DohRequestRecord>>>,
     sni: Arc<Mutex<Vec<String>>>,
 ) {
     loop {
@@ -404,10 +430,20 @@ async fn serve_doh(
         let acceptor = acceptor.clone();
         let questions = questions.clone();
         let requests = requests.clone();
+        let request_details = request_details.clone();
         let sni = sni.clone();
         tokio::spawn(async move {
             let _guard = guard;
-            let _ = handle_doh(tcp, acceptor, mode, questions, requests, sni).await;
+            let _ = handle_doh(
+                tcp,
+                acceptor,
+                mode,
+                questions,
+                requests,
+                request_details,
+                sni,
+            )
+            .await;
         });
     }
 }
@@ -419,6 +455,7 @@ async fn handle_doh(
     mode: DohMode,
     questions: Arc<Mutex<Vec<Vec<u8>>>>,
     requests: Arc<Mutex<Vec<String>>>,
+    request_details: Arc<Mutex<Vec<DohRequestRecord>>>,
     sni: Arc<Mutex<Vec<String>>>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let tls = acceptor.accept(tcp).await?;
@@ -428,44 +465,106 @@ async fn handle_doh(
     let mut connection = h2::server::handshake(tls).await?;
     while let Some(Ok((request, mut respond))) = connection.accept().await {
         let (request, mut body) = request.into_parts();
-        requests
-            .lock()
-            .expect("fixture lock")
-            .push(request.uri.to_string());
-        let mut question = Vec::new();
+        let method = request.method.to_string();
+        let uri = request.uri.to_string();
+        let accept_values = request
+            .headers
+            .get_all(http::header::ACCEPT)
+            .iter()
+            .map(|value| value.as_bytes().to_vec())
+            .collect::<Vec<_>>();
+        let ended_at_headers = body.is_end_stream();
+        requests.lock().expect("fixture lock").push(uri.clone());
+        let mut body_bytes = Vec::new();
         while let Some(chunk) = body.data().await {
             let chunk = chunk?;
             body.flow_control().release_capacity(chunk.len())?;
-            question.extend_from_slice(&chunk);
+            body_bytes.extend_from_slice(&chunk);
         }
-        questions.lock().expect("fixture lock").push(question);
-        let reply = build_reply(&questions, 1, 2, 3, 4, 120);
-        let response = match mode {
-            DohMode::Redirect => http::Response::builder()
-                .status(302)
-                .header("location", "https://elsewhere.test/dns-query")
-                .body(()),
-            DohMode::RateLimited => http::Response::builder().status(429).body(()),
-            DohMode::WrongContentType => http::Response::builder()
-                .status(200)
-                .header("content-type", "text/plain")
-                .body(()),
-            DohMode::HugeHeaders => {
-                let padding = "x".repeat(16 * 1024);
-                http::Response::builder()
+        request_details
+            .lock()
+            .expect("fixture lock")
+            .push(DohRequestRecord {
+                method: method.clone(),
+                uri: uri.clone(),
+                accept: accept_values.clone(),
+                body: body_bytes.clone(),
+                ended_at_headers,
+            });
+        let get_question = if mode == DohMode::GetAnswer
+            && method == "GET"
+            && request.uri.path() == DOH_PATH
+            && accept_values.len() == 1
+            && accept_values[0].as_slice() == b"application/dns-message"
+            && body_bytes.is_empty()
+        {
+            request
+                .uri
+                .query()
+                .and_then(|query| query.strip_prefix("dns="))
+                .and_then(decode_base64url_no_pad)
+        } else {
+            None
+        };
+        let rejection = if mode == DohMode::GetAnswer && method != "GET" {
+            Some(http::StatusCode::METHOD_NOT_ALLOWED)
+        } else if mode == DohMode::GetAnswer && get_question.is_none() {
+            Some(http::StatusCode::BAD_REQUEST)
+        } else if mode == DohMode::ExpectPost && method != "POST" {
+            Some(http::StatusCode::METHOD_NOT_ALLOWED)
+        } else {
+            None
+        };
+        let question = if mode == DohMode::GetAnswer {
+            get_question.unwrap_or_default()
+        } else {
+            body_bytes
+        };
+        if rejection.is_none() {
+            questions.lock().expect("fixture lock").push(question);
+        }
+        let reply = if rejection.is_none() {
+            build_reply(&questions, 1, 2, 3, 4, 120)
+        } else {
+            Vec::new()
+        };
+        let response = if let Some(status) = rejection {
+            // A valid content type, so only the status check can turn this into an error.
+            http::Response::builder()
+                .status(status)
+                .header("content-type", "application/dns-message")
+                .body(())
+        } else {
+            match mode {
+                DohMode::Redirect => http::Response::builder()
+                    .status(302)
+                    .header("location", "https://elsewhere.test/dns-query")
+                    .body(()),
+                DohMode::RateLimited => http::Response::builder().status(429).body(()),
+                DohMode::WrongContentType => http::Response::builder()
+                    .status(200)
+                    .header("content-type", "text/plain")
+                    .body(()),
+                DohMode::HugeHeaders => {
+                    let padding = "x".repeat(16 * 1024);
+                    http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/dns-message")
+                        .header("x-padding", padding)
+                        .body(())
+                }
+                _ => http::Response::builder()
                     .status(200)
                     .header("content-type", "application/dns-message")
-                    .header("x-padding", padding)
-                    .body(())
+                    .body(()),
             }
-            _ => http::Response::builder()
-                .status(200)
-                .header("content-type", "application/dns-message")
-                .body(()),
         }?;
         let mut send_stream = respond.send_response(response, false)?;
         match mode {
-            DohMode::Answer | DohMode::WrongContentType => {
+            DohMode::Answer
+            | DohMode::WrongContentType
+            | DohMode::GetAnswer
+            | DohMode::ExpectPost => {
                 send_stream.send_data(tokio_util::bytes::Bytes::from(reply), true)?;
             }
             DohMode::HugeBody => {
@@ -479,6 +578,40 @@ async fn handle_doh(
         }
     }
     Ok(())
+}
+
+/// Decode exactly one canonical, unpadded RFC 4648 base64url query value.
+fn decode_base64url_no_pad(query: &str) -> Option<Vec<u8>> {
+    if query.is_empty() || query.len() > 683 || query.contains('&') || query.contains('=') {
+        return None;
+    }
+    let mut decoded = Vec::with_capacity(query.len() * 3 / 4);
+    let mut accumulator = 0u32;
+    let mut bits = 0u32;
+    for byte in query.bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            _ => return None,
+        };
+        accumulator = (accumulator << 6) | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            decoded.push(((accumulator >> bits) & 0xff) as u8);
+            accumulator &= (1 << bits) - 1;
+        }
+    }
+    if bits == 6 || (bits != 0 && accumulator != 0) {
+        return None;
+    }
+    if decoded.len() < 12 || decoded.len() > 512 {
+        return None;
+    }
+    Some(decoded)
 }
 
 /// Hand-encode a DNS response: id/flags, echoed question, and the given
