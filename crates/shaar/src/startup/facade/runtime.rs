@@ -240,7 +240,7 @@ pub(super) mod probe {
         AtomicUsize::new(0);
     pub(in crate::startup::facade) static ROLE_JOINS: AtomicUsize = AtomicUsize::new(0);
     pub(in crate::startup::facade) static POST_OUTCOME_PANICS: AtomicUsize = AtomicUsize::new(0);
-    static FORCED_HELPER_FAILURES: AtomicUsize = AtomicUsize::new(0);
+    static FORCED_HELPER_FAILURES: Mutex<usize> = Mutex::new(0);
     static PANIC_AFTER_OUTCOME: AtomicBool = AtomicBool::new(false);
 
     /// Counts a real thread start at the plain-thread factory: one supervisor,
@@ -261,24 +261,15 @@ pub(super) mod probe {
 
     /// The next `count` attempts to start a join helper fail, as if the OS refused the thread.
     pub(in crate::startup::facade) fn force_helper_spawn_failures(count: usize) {
-        FORCED_HELPER_FAILURES.store(count, Ordering::SeqCst);
+        *FORCED_HELPER_FAILURES.lock().expect("the hook is not poisoned") = count;
     }
 
     /// Consumes one forced helper-spawn failure, if any is left.
     pub(in crate::startup::facade) fn helper_spawn_forced_to_fail() -> bool {
-        let mut left = FORCED_HELPER_FAILURES.load(Ordering::SeqCst);
-        while left > 0 {
-            match FORCED_HELPER_FAILURES.compare_exchange(
-                left,
-                left - 1,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ) {
-                Ok(_) => return true,
-                Err(current) => left = current,
-            }
-        }
-        false
+        let mut left = FORCED_HELPER_FAILURES.lock().expect("the hook is not poisoned");
+        let forced = *left > 0;
+        *left = left.saturating_sub(1);
+        forced
     }
 
     /// Arms a one-shot panic immediately after a role publishes its outcome.
