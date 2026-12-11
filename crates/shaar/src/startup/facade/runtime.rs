@@ -266,11 +266,19 @@ pub(super) mod probe {
 
     /// Consumes one forced helper-spawn failure, if any is left.
     pub(in crate::startup::facade) fn helper_spawn_forced_to_fail() -> bool {
-        FORCED_HELPER_FAILURES
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
-                left.checked_sub(1)
-            })
-            .is_ok()
+        let mut left = FORCED_HELPER_FAILURES.load(Ordering::SeqCst);
+        while left > 0 {
+            match FORCED_HELPER_FAILURES.compare_exchange(
+                left,
+                left - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return true,
+                Err(current) => left = current,
+            }
+        }
+        false
     }
 
     /// Arms a one-shot panic immediately after a role publishes its outcome.
