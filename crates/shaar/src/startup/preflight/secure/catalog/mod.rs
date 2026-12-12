@@ -1,5 +1,6 @@
 //! Bounded reader for the compiler-emitted eligible resolver catalog.
 
+mod json;
 mod reader;
 
 #[cfg(test)]

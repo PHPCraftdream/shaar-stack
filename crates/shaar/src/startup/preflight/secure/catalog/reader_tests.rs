@@ -1,5 +1,6 @@
 //! Reader tests: strict subset syntax, bounded expansion and catalog invariants.
 
+use super::json::Parser;
 use super::reader::parse;
 
 const PROFILE: &str = concat!(
@@ -188,4 +189,26 @@ fn expanded_profile(ip_count: usize, route_count: usize, seed: usize) -> String 
             "{\"doh:443:/dns-query\":[\"dnscrypt\"]}",
             &format!("{{{evidence}}}"),
         )
+}
+
+/// A syntactically valid value nested one level beyond MAX_DEPTH must be
+/// rejected by the parser itself, independent of catalog schema checks.
+#[test]
+fn depth_guard_rejects_over_limit_nesting() {
+    let mut input = "0".to_owned();
+    for _ in 0..17 {
+        input = format!("[{input}]");
+    }
+    assert!(Parser::new(input.as_bytes()).parse().is_err());
+}
+
+/// 10,001 syntactically valid `{}` profile entries: the JSON parser must
+/// reject more than 10,000 profile entries before growing the array.
+#[test]
+fn parser_rejects_more_than_max_profiles_before_array_growth() {
+    let input = format!(
+        "{{\"catalog_version\":1,\"as_of\":\"2026-12-09\",\"profiles\":[{}]}}",
+        vec!["{}"; 10_001].join(","),
+    );
+    assert!(Parser::new(input.as_bytes()).parse().is_err());
 }
