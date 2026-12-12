@@ -27,8 +27,7 @@ pub(super) enum Reaping {
 }
 
 static SUPERVISOR: Mutex<Option<Sender<Reaping>>> = Mutex::new(None);
-static NEXT_ROLE_ID: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(1);
+static NEXT_ROLE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 pub(super) fn next_role_id() -> u64 {
     NEXT_ROLE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)

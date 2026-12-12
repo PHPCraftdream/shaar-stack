@@ -355,9 +355,7 @@ impl<G: Ground> SprayDial<G> {
         // and the client's joined close aborts the composition that ends it.
         let context = SinkContext::capture();
         match port {
-            Some(port) => {
-                tokio::spawn(context.clone().wrap(self.ground.run_easy(agreement, port)))
-            }
+            Some(port) => tokio::spawn(context.clone().wrap(self.ground.run_easy(agreement, port))),
             None => tokio::spawn(context.wrap(self.ground.run(agreement))),
         };
         true

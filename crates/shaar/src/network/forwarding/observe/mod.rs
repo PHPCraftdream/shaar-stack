@@ -245,8 +245,8 @@ pub fn session_line(product: Product, path: RoutePath, outcome: SessionOutcome) 
     }
 }
 
-pub(crate) use trace::{SinkContext, current_sink};
 pub use trace::{LogSink, emit};
+pub(crate) use trace::{SinkContext, current_sink};
 pub(crate) use trace::{SinkHandle, emit_str, install_sink};
 
 /// Saturating elapsed milliseconds since `started`.

@@ -111,8 +111,9 @@ pub(super) async fn run_parts(
     listen: SocketAddr,
     listening: &tokio::sync::watch::Sender<Option<SocketAddr>>,
     shutdown: &mut std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
-    context: SinkContext,
 ) -> Result<(), StartupError> {
+    // The loop runs inside the role's own poll scope, so this is the role's context.
+    let context = SinkContext::capture();
     #[cfg(test)]
     emit_payload_acquired(parts.events.as_ref(), parts.payload.is_some());
     // Split borrow of the owned pump for the select arm.

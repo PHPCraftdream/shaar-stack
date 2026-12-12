@@ -96,9 +96,8 @@ impl SinkContext {
 
     /// Restores the prior thread value when its scoped poll or closure exits.
     pub(crate) fn enter(&self) -> SinkGuard {
-        let previous = CURRENT_SINK.with(|slot| {
-            std::mem::replace(&mut *slot.borrow_mut(), self.0.clone())
-        });
+        let previous =
+            CURRENT_SINK.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), self.0.clone()));
         SinkGuard(Some(previous))
     }
 

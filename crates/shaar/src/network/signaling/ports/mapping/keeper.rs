@@ -153,16 +153,14 @@ impl Keeper {
         let (stop, stopped) = oneshot::channel();
         // The keeper announces outcome changes through the thread-local sink;
         // carry the role sink captured at this spawn edge into the task.
-        let task = tokio::spawn(
-            SinkContext::capture().wrap(keep(
-                source,
-                port,
-                timing,
-                sender,
-                stopped,
-                home_gateway,
-            )),
-        );
+        let task = tokio::spawn(SinkContext::capture().wrap(keep(
+            source,
+            port,
+            timing,
+            sender,
+            stopped,
+            home_gateway,
+        )));
         Self {
             state,
             stop: Some(stop),

@@ -44,7 +44,7 @@ use tokio::task::JoinSet;
 
 use crate::config::{ClientConfig, Fallback};
 use crate::identity::{AddressKey, Identity, PeerKey};
-use crate::network::observe::{self, SinkContext};
+use crate::network::observe;
 use crate::network::signaling::punch;
 use crate::network::{
     ForwardError, ForwardStats, Limits, LocalForward, ServiceStream, SignaledEndpoint, YggEndpoint,
@@ -529,7 +529,7 @@ impl ClientRole {
         if parts.openings.is_none() {
             parts.openings = openings;
         }
-        run_parts(parts, listen, &self.listening, shutdown, SinkContext::capture()).await
+        run_parts(parts, listen, &self.listening, shutdown).await
     }
 
     /// Resumable joined shutdown.

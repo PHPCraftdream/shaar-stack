@@ -18,10 +18,10 @@ use crate::network::cleanup;
 use crate::network::observe::{SinkContext, SinkHandle};
 
 #[cfg(test)]
+mod cleanup_tests;
+#[cfg(test)]
 mod probe;
 mod reaping;
-#[cfg(test)]
-mod cleanup_tests;
 #[cfg(test)]
 mod tests;
 
@@ -218,12 +218,10 @@ where
                     // resumes. A build panic never announces a boot outcome:
                     // `boot_tx` drops with the panicking closure, so `spawn`
                     // observes the boot as closed exactly as before.
-                    let outcome = std::panic::catch_unwind(
-                        std::panic::AssertUnwindSafe(|| {
-                            let role = build(Stop(stop_rx), ready);
-                            runtime.block_on(context.clone().wrap(role))
-                        }),
-                    );
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let role = build(Stop(stop_rx), ready);
+                        runtime.block_on(context.clone().wrap(role))
+                    }));
                     match outcome {
                         Ok(outcome) => {
                             // The outcome must be observable before teardown
@@ -237,8 +235,7 @@ where
                             // closures are joined, so no registration can
                             // race the drain below.
                             drop(runtime);
-                            drain_runtime
-                                .block_on(cleanup::drain(Arc::clone(&cleanup_queue)));
+                            drain_runtime.block_on(cleanup::drain(Arc::clone(&cleanup_queue)));
                             #[cfg(test)]
                             probe::panic_after_outcome_if_armed();
                         }
@@ -249,8 +246,7 @@ where
                             // are joined, drain the queued closes, then
                             // resume the original panic.
                             drop(runtime);
-                            drain_runtime
-                                .block_on(cleanup::drain(Arc::clone(&cleanup_queue)));
+                            drain_runtime.block_on(cleanup::drain(Arc::clone(&cleanup_queue)));
                             std::panic::resume_unwind(payload);
                         }
                     }

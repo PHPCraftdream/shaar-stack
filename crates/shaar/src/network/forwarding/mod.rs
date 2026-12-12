@@ -20,12 +20,12 @@ use tokio::{
 };
 
 use super::{STREAM_LIMIT, Session};
+use crate::network::observe::SinkContext;
 use crate::{
     identity::PeerKey,
     network::admission::budget::{Admission, Budget, BudgetError, ChargeGuard},
     path::PathKind,
 };
-use crate::network::observe::SinkContext;
 
 pub mod observe;
 mod protocol;

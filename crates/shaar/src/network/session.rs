@@ -294,8 +294,7 @@ pub(crate) mod cleanup {
     pub(crate) fn submit(
         future: impl Future<Output = ()> + Send + 'static,
     ) -> Result<(), impl Future<Output = ()> + Send + 'static> {
-        let queue = ROLE_CLEANUP
-            .with(|slot| slot.borrow().as_ref().map(|queue| Arc::clone(queue)));
+        let queue = ROLE_CLEANUP.with(|slot| slot.borrow().as_ref().map(|queue| Arc::clone(queue)));
         match queue {
             Some(queue) => {
                 queue
@@ -344,14 +343,18 @@ pub(crate) mod cleanup {
             let (first_tx, first_rx) = tokio::sync::oneshot::channel::<&'static str>();
             let (second_tx, second_rx) = tokio::sync::oneshot::channel::<&'static str>();
             // Each registered future sends its own receipt once the drain runs it.
-            assert!(submit(async move {
-                let _ = first_tx.send("first");
-            })
-            .is_ok());
-            assert!(submit(async move {
-                let _ = second_tx.send("second");
-            })
-            .is_ok());
+            assert!(
+                submit(async move {
+                    let _ = first_tx.send("first");
+                })
+                .is_ok()
+            );
+            assert!(
+                submit(async move {
+                    let _ = second_tx.send("second");
+                })
+                .is_ok()
+            );
             assert!(submit(async {}).is_ok());
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()

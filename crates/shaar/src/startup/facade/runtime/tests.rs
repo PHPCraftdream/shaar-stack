@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-use crate::network::observe::{self, SinkContext, SinkHandle};
 use super::{JoinResult, Ready, Running, Stop, spawn};
+use crate::network::observe::{self, SinkContext, SinkHandle};
 use crate::startup::facade::SdkError;
 
 const WAIT: Duration = Duration::from_secs(15);
@@ -79,7 +79,10 @@ async fn cancelled_wait_retains_outcome_until_submitted_blocking_work_exits() {
             .expect("role outcome arrives before runtime teardown")
     );
     assert!(poll_wait_once_and_drop(&mut running).is_pending());
-    assert!(running.outcome.is_some(), "outcome survives waiter cancellation");
+    assert!(
+        running.outcome.is_some(),
+        "outcome survives waiter cancellation"
+    );
     assert!(!thread_ended.load(Ordering::SeqCst));
 
     let mut resumed = Box::pin(running.wait());
@@ -115,7 +118,8 @@ async fn cancelled_wait_retains_outcome_until_submitted_blocking_work_exits() {
     .await
     .expect("role B starts");
     assert!(
-        tokio::time::timeout(WAIT, b_running.receive_outcome()).await
+        tokio::time::timeout(WAIT, b_running.receive_outcome())
+            .await
             .expect("B outcome arrives while A's closure still blocks")
     );
     assert_eq!(
@@ -135,7 +139,7 @@ async fn cancelled_wait_retains_outcome_until_submitted_blocking_work_exits() {
         tokio::time::timeout(WAIT, b_running.wait())
             .await
             .expect("B joins cleanly")
-        .is_ok()
+            .is_ok()
     );
 
     release_tx.send(()).expect("submitted closure gate opens");
@@ -147,13 +151,25 @@ async fn cancelled_wait_retains_outcome_until_submitted_blocking_work_exits() {
         "the original role outcome is retained: {outcome:?}"
     );
     assert!(thread_ended.load(Ordering::SeqCst), "role thread has ended");
-    assert_eq!(calls.load(Ordering::SeqCst), 1, "blocking callback completed once");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "blocking callback completed once"
+    );
     assert!(matches!(running.wait().await, Err(SdkError::Closed)));
     drop(running);
-    assert_eq!(Arc::strong_count(&trait_arc), 1, "joined role released its sink");
+    assert_eq!(
+        Arc::strong_count(&trait_arc),
+        1,
+        "joined role released its sink"
+    );
     observe::install_sink(None);
     observe::emit_str("after-role-join");
-    assert_eq!(calls.load(Ordering::SeqCst), 1, "no callback follows joined wait");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "no callback follows joined wait"
+    );
 }
 
 /// A role thread that unwinds after it is up ends without an outcome: the
@@ -179,7 +195,11 @@ async fn a_role_that_unwinds_after_ready_counts_as_ended() {
         .await
         .expect("the helper joins the role thread")
         .expect("the helper reports the join result");
-    assert_eq!(joined, JoinResult::Panicked, "the join captures the role panic");
+    assert_eq!(
+        joined,
+        JoinResult::Panicked,
+        "the join captures the role panic"
+    );
     assert!(running.stopping(), "an unwound role counts as ended");
 }
 

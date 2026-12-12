@@ -247,33 +247,33 @@ impl RuntimeOwner {
         // sink across each task boundary explicitly.
         let context = SinkContext::capture();
         let reflexive = tokio::spawn(
-            context
-                .clone()
-                .wrap(resolver::reflexive_loop(
-                reflexive_handle,
-                reflexive_target,
-                ReflexiveTally::new(),
-                resolver::ReflexiveSinks {
-                    sender: reflexive_tx,
-                    hint: hint_tx,
-                },
-                reflexive_stop_receiver,
-                fast_reflexive,
+            context.clone().wrap(
+                resolver::reflexive_loop(
+                    reflexive_handle,
+                    reflexive_target,
+                    ReflexiveTally::new(),
+                    resolver::ReflexiveSinks {
+                        sender: reflexive_tx,
+                        hint: hint_tx,
+                    },
+                    reflexive_stop_receiver,
+                    fast_reflexive,
                 )
                 .with_subscriber(dht_trace.clone()),
             ),
         );
         let publisher = tokio::spawn(
-            context.wrap(loop_state::publisher_loop(
-                identity,
-                PublisherState::new(key)
-                    .with_seal(address_key.as_ref().map(AddressKey::duplicate))
-                    .with_mirror(RelayMirror::start(key, mirror)),
-                handle,
-                receiver,
-                stop_receiver,
-                clock,
-                publication_tx,
+            context.wrap(
+                loop_state::publisher_loop(
+                    identity,
+                    PublisherState::new(key)
+                        .with_seal(address_key.as_ref().map(AddressKey::duplicate))
+                        .with_mirror(RelayMirror::start(key, mirror)),
+                    handle,
+                    receiver,
+                    stop_receiver,
+                    clock,
+                    publication_tx,
                 )
                 .with_subscriber(dht_trace.clone()),
             ),

@@ -4,12 +4,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::identity;
+use crate::ServiceStream;
 use crate::identity::Identity;
 use crate::native_discovery::runtime::owner::{LoopbackPeer, RuntimeOwner};
 use crate::network::observe::{self, LogSink, SinkContext, SinkHandle};
 use crate::startup::facade::runtime;
 use crate::startup::facade::{AllowList, Client, Network, PeerKey, Server};
-use crate::ServiceStream;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::sync::oneshot;
@@ -228,7 +228,9 @@ async fn t3b_same_runtime_role_interleaving_keeps_actor_dht_line_role_scoped() {
             tokio::time::Instant::now() + Duration::from_secs(10),
         );
         let (resolved, ()) = tokio::join!(resolution, query);
-        assert!(crate::native_discovery::runtime::owner::is_cache_miss(&resolved));
+        assert!(crate::native_discovery::runtime::owner::is_cache_miss(
+            &resolved
+        ));
         owner.close().await.expect("the actor owner joins");
         observe::emit_str("A:after-actor-close");
     }));
@@ -240,8 +242,15 @@ async fn t3b_same_runtime_role_interleaving_keeps_actor_dht_line_role_scoped() {
     continue_tx.send(()).expect("A's actor gate opens");
     task_a.await.expect("A's DHT actor query completes");
     let a_lines = snapshot(&a);
-    assert!(a_lines.iter().any(|line| line.starts_with("shaar: dht query-done t=")));
-    assert_eq!(a_lines.last().map(String::as_str), Some("A:after-actor-close"));
+    assert!(
+        a_lines
+            .iter()
+            .any(|line| line.starts_with("shaar: dht query-done t="))
+    );
+    assert_eq!(
+        a_lines.last().map(String::as_str),
+        Some("A:after-actor-close")
+    );
     assert_eq!(snapshot(&b), ["B:interleaved-with-A-actor"]);
 }
 
@@ -274,7 +283,10 @@ async fn t3b_context_poll_restoration_survives_a_panic_without_cross_role_delive
     task_b.await.expect("B completes while A is gated");
     resume_tx.send(()).expect("A panic gate opens");
     assert!(task_a.await.expect_err("A sink panic is joined").is_panic());
-    assert!(observe::current_sink().is_none(), "poll guard restores after panic");
+    assert!(
+        observe::current_sink().is_none(),
+        "poll guard restores after panic"
+    );
     let task_b = tokio::spawn(context_b.wrap(async move {
         observe::emit_str("B:after-A-panic");
     }));

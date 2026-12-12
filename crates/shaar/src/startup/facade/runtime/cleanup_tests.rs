@@ -3,18 +3,18 @@
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::thread::ThreadId;
 use std::time::Duration;
 
 use tokio::sync::oneshot;
 
+use super::{JoinResult, Ready, Stop, spawn};
 use crate::identity::Identity;
 use crate::native_discovery::runtime::owner::{LoopbackPeer, RuntimeOwner};
 use crate::network::observe::{self, SinkContext, SinkHandle};
-use super::{JoinResult, Ready, Stop, spawn};
 use crate::startup::facade::SdkError;
 
 const WAIT: Duration = Duration::from_secs(15);
@@ -82,7 +82,10 @@ async fn a_role_panic_still_drains_the_queued_cleanup_before_the_join_reports() 
 fn sink_into(lines: &Arc<Mutex<Vec<String>>>) -> SinkHandle {
     let lines = Arc::clone(lines);
     SinkHandle::new(move |line: &str| {
-        lines.lock().expect("the sink line lock").push(line.to_owned());
+        lines
+            .lock()
+            .expect("the sink line lock")
+            .push(line.to_owned());
     })
 }
 
@@ -176,9 +179,8 @@ fn one_shared_multithread_runtime_reuses_worker_and_blocking_threads() {
         )
         .expect("the DHT actor starts");
         let target_identity = Identity::from_seed([0x91; 32]);
-        let target =
-            iroh_base::EndpointId::from_bytes(&target_identity.public_key_bytes())
-                .expect("target key");
+        let target = iroh_base::EndpointId::from_bytes(&target_identity.public_key_bytes())
+            .expect("target key");
         let query = async {
             let (source, transaction) = peer
                 .capture_get(n0_mainline::MutableItem::target_from_key(
@@ -188,13 +190,13 @@ fn one_shared_multithread_runtime_reuses_worker_and_blocking_threads() {
                 .await;
             peer.reply_empty_get(source, &transaction).await;
         };
-        let resolution =
-            owner.resolve_until(target, tokio::time::Instant::now() + WAIT);
+        let resolution = owner.resolve_until(target, tokio::time::Instant::now() + WAIT);
         let (resolved, ()) = tokio::join!(resolution, query);
-        assert!(crate::native_discovery::runtime::owner::is_cache_miss(&resolved));
+        assert!(crate::native_discovery::runtime::owner::is_cache_miss(
+            &resolved
+        ));
         owner.close().await.expect("the actor owner joins");
-        *task_worker_a.lock().expect("the worker id lock") =
-            Some(std::thread::current().id());
+        *task_worker_a.lock().expect("the worker id lock") = Some(std::thread::current().id());
         observe::emit_str("A:worker");
         let job = tokio::task::spawn_blocking(task_context_a.wrap_blocking(move || {
             // Hold the single blocking slot until B has queued behind it.
@@ -220,8 +222,7 @@ fn one_shared_multithread_runtime_reuses_worker_and_blocking_threads() {
         // single blocking slot and A's task has submitted B's queueing proof;
         // B's own `spawn_blocking` is issued below, after that receipt.
         let _ = actor_done_rx.await;
-        *task_worker_b.lock().expect("the worker id lock") =
-            Some(std::thread::current().id());
+        *task_worker_b.lock().expect("the worker id lock") = Some(std::thread::current().id());
         observe::emit_str("B:worker");
         let job = tokio::task::spawn_blocking(task_context_b.wrap_blocking(move || {
             *task_blocking_b.lock().expect("the blocking id lock") =
@@ -276,7 +277,9 @@ fn one_shared_multithread_runtime_reuses_worker_and_blocking_threads() {
     );
     let a_lines = snapshot_of(&a);
     assert!(
-        a_lines.iter().any(|line| line.starts_with("shaar: dht query-done t=")),
+        a_lines
+            .iter()
+            .any(|line| line.starts_with("shaar: dht query-done t=")),
         "the actor-origin DHT marker landed in A's sink: {a_lines:?}"
     );
     assert_eq!(
