@@ -31,7 +31,7 @@ use self::client::{Class, RelayClient, http_client};
 pub(in crate::native_discovery::runtime) use self::read::{
     Answer, RelayRead, RelayReader, read_line,
 };
-use crate::network::observe::emit;
+use crate::network::observe::{SinkContext, emit};
 
 /// Bytes of the public key at the head of a signed packet; a relay takes the packet without them.
 const KEY_BYTES: usize = 32;
@@ -103,17 +103,21 @@ impl RelayMirror {
             return None;
         };
         let (offers, receiver) = watch::channel(None);
+        // Each mirror task emits answer lines through the thread-local sink;
+        // capture the role sink here (start runs on the role thread, before
+        // the publisher task boundary) and carry it into every task.
+        let context = SinkContext::capture();
         let tasks = relays
             .iter()
             .take(MAX_RELAYS)
             .enumerate()
             .map(|(index, relay)| {
-                tokio::spawn(relay_task(
+                tokio::spawn(context.clone().wrap(relay_task(
                     index,
                     RelayClient::new(http.clone(), relay, key),
                     receiver.clone(),
                     timing,
-                ))
+                )))
             })
             .collect();
         Some(Self { offers, tasks })

@@ -1,9 +1,13 @@
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::identity;
 use crate::ServiceStream;
-use crate::network::observe::{self, LogSink, SinkHandle};
+use crate::identity::Identity;
+use crate::native_discovery::runtime::owner::{LoopbackPeer, RuntimeOwner};
+use crate::network::observe::{self, LogSink, SinkContext, SinkHandle};
 use crate::startup::facade::runtime;
 use crate::startup::facade::{AllowList, Client, Network, PeerKey, Server};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -29,7 +33,7 @@ fn count(lines: &[String], marker: &str) -> usize {
 async fn wait_for_line(lines: &Lines, prefix: &str) {
     timeout(WAIT, async {
         while !snapshot(lines).iter().any(|line| line.starts_with(prefix)) {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::task::yield_now().await;
         }
     })
     .await
@@ -124,7 +128,7 @@ fn sink_handle_debug_is_redacted() {
 }
 
 #[tokio::test]
-async fn t3_concurrent_roles_propagate_sink_to_role_task_and_blocking_task() {
+async fn t3_concurrent_roles_propagate_sink_to_spawned_task_and_blocking_task() {
     async fn worker(name: &'static str, lines: Lines) {
         let mut running = timeout(
             WAIT,
@@ -133,16 +137,18 @@ async fn t3_concurrent_roles_propagate_sink_to_role_task_and_blocking_task() {
                 Some(SinkHandle::new(capture(&lines))),
                 move |stop, mut ready| async move {
                     observe::emit_str(&format!("{name}:role"));
-                    let task = tokio::spawn(async move {
+                    let context = SinkContext::capture();
+                    let task = tokio::spawn(context.wrap(async move {
                         observe::emit_str(&format!("{name}:task"));
-                    });
+                    }));
                     timeout(WAIT, task)
                         .await
                         .expect("spawned task finishes")
                         .unwrap();
-                    let blocking = tokio::task::spawn_blocking(move || {
-                        observe::emit_str(&format!("{name}:blocking"))
-                    });
+                    let context = SinkContext::capture();
+                    let blocking = tokio::task::spawn_blocking(context.wrap_blocking(move || {
+                        observe::emit_str(&format!("{name}:blocking"));
+                    }));
                     timeout(WAIT, blocking)
                         .await
                         .expect("blocking task finishes")
@@ -182,6 +188,111 @@ async fn t3_concurrent_roles_propagate_sink_to_role_task_and_blocking_task() {
         assert_eq!(count(&b, marker), 1);
         assert!(!a.contains(&marker.to_owned()));
     }
+}
+
+#[tokio::test]
+async fn t3b_same_runtime_role_interleaving_keeps_actor_dht_line_role_scoped() {
+    let a = Arc::new(Mutex::new(Vec::new()));
+    let b = Arc::new(Mutex::new(Vec::new()));
+    let context_a = SinkContext::from_sink(SinkHandle::new(capture(&a)));
+    let context_b = SinkContext::from_sink(SinkHandle::new(capture(&b)));
+    let (started_tx, started_rx) = oneshot::channel();
+    let (continue_tx, continue_rx) = oneshot::channel();
+    let task_a = tokio::spawn(context_a.wrap(async move {
+        let mut peer = LoopbackPeer::bind().await;
+        let SocketAddr::V4(bootstrap) = peer.address else {
+            panic!("the actor fixture uses IPv4 loopback");
+        };
+        let mut owner = RuntimeOwner::start_scoped_test(
+            Identity::from_seed([0x71; 32]),
+            "127.0.0.1:0".parse().expect("loopback bind"),
+            &[bootstrap],
+        )
+        .expect("the DHT actor starts");
+        let _ = started_tx.send(());
+        let _ = continue_rx.await;
+        let target_identity = Identity::from_seed([0xA1; 32]);
+        let target = iroh_base::EndpointId::from_bytes(&target_identity.public_key_bytes())
+            .expect("target key");
+        let query = async {
+            let (source, transaction) = peer
+                .capture_get(n0_mainline::MutableItem::target_from_key(
+                    target.as_bytes(),
+                    None,
+                ))
+                .await;
+            peer.reply_empty_get(source, &transaction).await;
+        };
+        let resolution = owner.resolve_until(
+            target,
+            tokio::time::Instant::now() + Duration::from_secs(10),
+        );
+        let (resolved, ()) = tokio::join!(resolution, query);
+        assert!(crate::native_discovery::runtime::owner::is_cache_miss(
+            &resolved
+        ));
+        owner.close().await.expect("the actor owner joins");
+        observe::emit_str("A:after-actor-close");
+    }));
+    started_rx.await.expect("A's actor is started");
+    let task_b = tokio::spawn(context_b.wrap(async move {
+        observe::emit_str("B:interleaved-with-A-actor");
+    }));
+    task_b.await.expect("B completes while A is held");
+    continue_tx.send(()).expect("A's actor gate opens");
+    task_a.await.expect("A's DHT actor query completes");
+    let a_lines = snapshot(&a);
+    assert!(
+        a_lines
+            .iter()
+            .any(|line| line.starts_with("shaar: dht query-done t="))
+    );
+    assert_eq!(
+        a_lines.last().map(String::as_str),
+        Some("A:after-actor-close")
+    );
+    assert_eq!(snapshot(&b), ["B:interleaved-with-A-actor"]);
+}
+
+#[tokio::test]
+async fn t3b_context_poll_restoration_survives_a_panic_without_cross_role_delivery() {
+    let a = Arc::new(Mutex::new(Vec::new()));
+    let b = Arc::new(Mutex::new(Vec::new()));
+    let panic_once = Arc::new(AtomicBool::new(true));
+    let panic_state = Arc::clone(&panic_once);
+    let a_lines = Arc::clone(&a);
+    let context_a = SinkContext::from_sink(SinkHandle::new(move |line: &str| {
+        if line == "A:panic" && panic_state.swap(false, Ordering::SeqCst) {
+            panic!("A sink panic is scoped to its poll");
+        }
+        a_lines.lock().unwrap().push(line.to_owned());
+    }));
+    let context_b = SinkContext::from_sink(SinkHandle::new(capture(&b)));
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (resume_tx, resume_rx) = oneshot::channel();
+    let task_a = tokio::spawn(context_a.wrap(async move {
+        observe::emit_str("A:before-panic");
+        let _ = entered_tx.send(());
+        let _ = resume_rx.await;
+        observe::emit_str("A:panic");
+    }));
+    entered_rx.await.expect("A reaches the explicit gate");
+    let task_b = tokio::spawn(context_b.clone().wrap(async move {
+        observe::emit_str("B:while-A-held");
+    }));
+    task_b.await.expect("B completes while A is gated");
+    resume_tx.send(()).expect("A panic gate opens");
+    assert!(task_a.await.expect_err("A sink panic is joined").is_panic());
+    assert!(
+        observe::current_sink().is_none(),
+        "poll guard restores after panic"
+    );
+    let task_b = tokio::spawn(context_b.wrap(async move {
+        observe::emit_str("B:after-A-panic");
+    }));
+    task_b.await.expect("B completes after A panic");
+    assert_eq!(snapshot(&a), ["A:before-panic"]);
+    assert_eq!(snapshot(&b), ["B:while-A-held", "B:after-A-panic"]);
 }
 
 struct CountSink(Arc<std::sync::atomic::AtomicUsize>);

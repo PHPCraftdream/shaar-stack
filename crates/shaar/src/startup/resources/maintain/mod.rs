@@ -16,7 +16,7 @@ use crate::native_discovery::runtime::owner::{
     PublicationHandle, ResolvedAddresses, RuntimeError, RuntimeOwner, current_vote, vote_changed,
 };
 use crate::native_discovery::runtime::publisher::PublicationStatus;
-use crate::network::observe::{emit, server_publication, server_publication_queued};
+use crate::network::observe::{SinkContext, emit, server_publication, server_publication_queued};
 
 use super::MAX_SNAPSHOT_ADDRESSES;
 
@@ -111,7 +111,10 @@ impl Maintenance {
         let (watcher_stopped_tx, watcher_stopped) = oneshot::channel();
         let votes = owner.public_address_watch();
         let hint = owner.punch_hint_watch();
-        let task = tokio::spawn(async move {
+        // SDK child: capture the role's sink now (this constructor runs inside the
+        // wrapped startup task) and carry it into the maintenance task's polls, so
+        // its `emit` lines reach the same sink; JoinHandle ownership is unchanged.
+        let task = tokio::spawn(SinkContext::capture().wrap(async move {
             // A fault unwinds only to the poll-boundary containment below, so
             // the owner is always handed back for the joined close.
             let mut owner = owner;
@@ -137,7 +140,7 @@ impl Maintenance {
                 owner,
                 faulted: outcome.is_err(),
             }
-        });
+        }));
         Self {
             commands,
             votes,

@@ -16,7 +16,7 @@ use super::text::{Network, Text};
 use super::{AllowList, PeerKey, ProgramBudget, SdkError, ServerBudget, Service};
 use crate::config::{Fallback, PublishAddress, ServerConfig, ServerOverrides, load_server};
 use crate::identity::{AddressKey, Identity};
-use crate::network::observe::{LogSink, SinkHandle};
+use crate::network::observe::{LogSink, SinkContext, SinkHandle};
 use crate::network::{Endpoint, ForwardError, Limits, NetworkError, ServeReport, ServiceStream};
 use crate::startup::role::server::dispatch::{
     AdmittedSession, Dispatcher, ServicePlan, admit_or_reject,
@@ -633,7 +633,7 @@ fn spawn_admitted(
     let gate = dispatcher.gate();
     let mut session = admitted.into_inner();
     let mut stop = stop_rx.clone();
-    sessions.spawn(async move {
+    sessions.spawn(SinkContext::capture().wrap(async move {
         let stop = async move {
             if !*stop.borrow() {
                 let _ = stop.changed().await;
@@ -646,7 +646,7 @@ fn spawn_admitted(
             stop,
         )
         .await
-    });
+    }));
 }
 
 /// A Server running on its own thread.

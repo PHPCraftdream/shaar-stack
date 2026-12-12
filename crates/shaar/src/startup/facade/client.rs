@@ -16,7 +16,7 @@ use super::{OpenedStream, StreamPath};
 use super::{PeerKey, SdkError};
 use crate::config::{ClientConfig, ClientOverrides, Fallback, load_client};
 use crate::identity::{AddressKey, Identity};
-use crate::network::observe::{LogSink, SinkHandle};
+use crate::network::observe::{LogSink, SinkContext, SinkHandle};
 use crate::network::{
     Allowlist, Endpoint, ForwardError, Limits, NetworkError, ServiceStream, Session,
 };
@@ -447,18 +447,20 @@ async fn direct(
             request = open_rx.recv(), if workers.len() < MAX_FORWARDS => {
                 if let Some(Open { reply }) = request {
                     let session = Arc::clone(&session);
-                    workers.spawn(async move {
+                    let context = SinkContext::capture();
+                    workers.spawn(context.wrap(async move {
                         let _ = reply.send(session.open_stream().await);
-                    });
+                    }));
                 }
             }
             accepted = async { listener.as_ref().expect("guarded").accept().await },
                 if listener.is_some() && workers.len() < MAX_FORWARDS => {
                 if let Ok((stream, _)) = accepted {
                     let session = Arc::clone(&session);
-                    workers.spawn(async move {
+                    let context = SinkContext::capture();
+                    workers.spawn(context.wrap(async move {
                         let _ = session.forward(stream).await;
-                    });
+                    }));
                 }
             }
             _ = workers.join_next(), if !workers.is_empty() => {}

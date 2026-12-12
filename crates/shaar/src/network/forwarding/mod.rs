@@ -20,6 +20,7 @@ use tokio::{
 };
 
 use super::{STREAM_LIMIT, Session};
+use crate::network::observe::SinkContext;
 use crate::{
     identity::PeerKey,
     network::admission::budget::{Admission, Budget, BudgetError, ChargeGuard},
@@ -575,6 +576,7 @@ impl Session {
         setup: SetupFactory<S>,
         run: RunFactory<S>,
     ) -> Result<ServeReport, ForwardError> {
+        let context = SinkContext::capture();
         let close = CloseOnExit(&self.connection);
         let mut tasks = JoinSet::new();
         let mut report = ServeReport::default();
@@ -604,14 +606,14 @@ impl Session {
                             if extra {
                                 extra_busy.store(true, Ordering::Relaxed);
                             }
-                            tasks.spawn(spawn_worker(
+                            tasks.spawn(context.clone().wrap(spawn_worker(
                                 pair,
                                 gate.clone(),
                                 extra,
                                 Arc::clone(&extra_busy),
                                 Arc::clone(&setup),
                                 Arc::clone(&run),
-                            ));
+                            )));
                         }
                         Err(reason) => {
                             observe::emit(observe::serve_ended_line(
