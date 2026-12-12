@@ -446,7 +446,7 @@ fn evidence(value: &Value) -> Result<HashMap<String, Vec<String>>, CatalogError>
     }
     let mut output = HashMap::new();
     for (key, value) in fields {
-        let lineages = lineages(&value)?;
+        let lineages = lineages(value)?;
         output.insert(key.to_owned(), lineages);
     }
     Ok(output)
