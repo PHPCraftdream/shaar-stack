@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use super::*;
+use crate::network::observe::SinkContext;
 
 /// Pause after a failed local accept (for example descriptor exhaustion, which
 /// fails again immediately): 10 ms doubling to 1 s, reset by a successful accept.

@@ -242,7 +242,7 @@ async fn a_panic_in_build_still_drains_queued_cleanup() {
             crate::network::cleanup::submit(async move {
                 flag.store(true, Ordering::SeqCst);
             })
-            .expect("the role facility is installed when build runs");
+            .unwrap_or_else(|_| panic!("the role facility is installed when build runs"));
             panic!("the build closure unwinds after queueing");
             #[allow(unreachable_code)]
             async {

@@ -20,7 +20,7 @@ use crate::network::observe::{SinkContext, SinkHandle};
 #[cfg(test)]
 mod cleanup_tests;
 #[cfg(test)]
-mod probe;
+pub(super) mod probe;
 mod reaping;
 #[cfg(test)]
 mod tests;

@@ -63,6 +63,7 @@ thread_local! {
     static CURRENT_SINK: RefCell<Option<SinkHandle>> = const { RefCell::new(None) };
 }
 
+#[cfg(test)]
 pub(crate) fn install_sink(sink: Option<SinkHandle>) {
     CURRENT_SINK.with(|slot| *slot.borrow_mut() = sink);
 }

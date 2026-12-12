@@ -340,8 +340,8 @@ pub(crate) mod cleanup {
         fn submit_and_drain_run_every_registered_future() {
             let queue = new_queue();
             install(&queue);
-            let (first_tx, first_rx) = tokio::sync::oneshot::channel::<&'static str>();
-            let (second_tx, second_rx) = tokio::sync::oneshot::channel::<&'static str>();
+            let (first_tx, mut first_rx) = tokio::sync::oneshot::channel::<&'static str>();
+            let (second_tx, mut second_rx) = tokio::sync::oneshot::channel::<&'static str>();
             // Each registered future sends its own receipt once the drain runs it.
             assert!(
                 submit(async move {

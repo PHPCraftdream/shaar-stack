@@ -246,8 +246,9 @@ pub fn session_line(product: Product, path: RoutePath, outcome: SessionOutcome) 
 }
 
 pub use trace::{LogSink, emit};
-pub(crate) use trace::{SinkContext, current_sink};
-pub(crate) use trace::{SinkHandle, emit_str, install_sink};
+pub(crate) use trace::{SinkContext, SinkHandle, emit_str};
+#[cfg(test)]
+pub(crate) use trace::{current_sink, install_sink};
 
 /// Saturating elapsed milliseconds since `started`.
 pub fn elapsed_ms(started: std::time::Instant) -> u64 {

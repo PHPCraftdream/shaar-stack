@@ -277,7 +277,7 @@ async fn t3b_context_poll_restoration_survives_a_panic_without_cross_role_delive
         observe::emit_str("A:panic");
     }));
     entered_rx.await.expect("A reaches the explicit gate");
-    let task_b = tokio::spawn(context_b.wrap(async move {
+    let task_b = tokio::spawn(context_b.clone().wrap(async move {
         observe::emit_str("B:while-A-held");
     }));
     task_b.await.expect("B completes while A is gated");

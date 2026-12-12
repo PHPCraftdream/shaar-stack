@@ -28,7 +28,9 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout_at};
 
 use crate::native_discovery::runtime::owner::{ResolvedAddresses, RuntimeError};
-use crate::network::observe::{SinkContext, client_lookup, duration_ms, emit};
+#[cfg(test)]
+use crate::network::observe::SinkContext;
+use crate::network::observe::{client_lookup, duration_ms, emit};
 use crate::startup::resources::{MAX_SNAPSHOT_ADDRESSES, SharedResources};
 
 #[path = "held_lookup_retry.rs"]

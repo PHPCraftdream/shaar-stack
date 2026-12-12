@@ -3,7 +3,6 @@
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::thread::ThreadId;
@@ -15,7 +14,6 @@ use super::{JoinResult, Ready, Stop, spawn};
 use crate::identity::Identity;
 use crate::native_discovery::runtime::owner::{LoopbackPeer, RuntimeOwner};
 use crate::network::observe::{self, SinkContext, SinkHandle};
-use crate::startup::facade::SdkError;
 
 const WAIT: Duration = Duration::from_secs(15);
 
