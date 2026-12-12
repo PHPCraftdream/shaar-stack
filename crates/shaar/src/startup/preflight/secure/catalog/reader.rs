@@ -13,20 +13,20 @@ const MAX_ENDPOINTS: usize = 256;
 
 /// A fixed error; catalog content is never copied into diagnostics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct CatalogError;
+pub(in super::super) struct CatalogError;
 
 /// Parsed catalog descriptors plus literal snapshot counts.
 #[derive(Clone)]
-pub(super) struct Catalog {
-    pub(super) descriptors: Vec<EndpointDesc>,
-    pub(super) profiles: usize,
-    pub(super) distinct_ips: usize,
-    pub(super) provider_ids: Vec<String>,
-    pub(super) operator_ids: Vec<String>,
+pub(in super::super) struct Catalog {
+    pub(in super::super) descriptors: Vec<EndpointDesc>,
+    pub(in super::super) profiles: usize,
+    pub(in super::super) distinct_ips: usize,
+    pub(in super::super) provider_ids: Vec<String>,
+    pub(in super::super) operator_ids: Vec<String>,
 }
 
 /// Parse the checked-in catalog once per process.
-pub(super) fn embedded() -> Result<&'static Catalog, CatalogError> {
+pub(in super::super) fn embedded() -> Result<&'static Catalog, CatalogError> {
     static CATALOG: OnceLock<Result<Catalog, CatalogError>> = OnceLock::new();
     CATALOG
         .get_or_init(|| parse(INPUT))
@@ -40,10 +40,10 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Catalog, CatalogError> {
     }
     let value = Parser::new(bytes).parse()?;
     let mut root = fields(value, &["catalog_version", "as_of", "profiles"])?;
-    if number(take(&mut root, "catalog_version")?)? != 1 {
+    if number(take(&root, "catalog_version")?)? != 1 {
         return Err(CatalogError);
     }
-    let as_of = string(take(&mut root, "as_of")?)?.to_owned();
+    let as_of = string(take(&root, "as_of")?)?.to_owned();
     date(&as_of)?;
     let Value::Array(profiles) = root.remove("profiles").ok_or(CatalogError)? else {
         return Err(CatalogError);
@@ -162,28 +162,28 @@ fn profile(value: Value, as_of: &str) -> Result<Profile, CatalogError> {
         "reviewed",
         "eligibility",
     ];
-    let mut row = fields(value, &names)?;
-    let provider = id(take(&mut row, "provider_id")?, "dns-")?;
-    let operator = id(take(&mut row, "operator_id")?, "op-")?;
-    let name = host(string(take(&mut row, "name")?)?)?;
-    let ips = ips(take(&mut row, "ipv4")?)?;
-    let transports = transports(take(&mut row, "transports")?)?;
-    let jurisdiction = string(take(&mut row, "jurisdiction")?)?;
+    let row = fields(value, &names)?;
+    let provider = id(take(&row, "provider_id")?, "dns-")?;
+    let operator = id(take(&row, "operator_id")?, "op-")?;
+    let name = host(string(take(&row, "name")?)?)?;
+    let ips = ips(take(&row, "ipv4")?)?;
+    let transports = transports(take(&row, "transports")?)?;
+    let jurisdiction = string(take(&row, "jurisdiction")?)?;
     if jurisdiction != "unknown"
         && (jurisdiction.len() != 2 || !jurisdiction.bytes().all(|byte| byte.is_ascii_uppercase()))
     {
         return Err(CatalogError);
     }
     let filtering = enum_value(
-        take(&mut row, "filtering")?,
+        take(&row, "filtering")?,
         &["unknown", "unfiltered", "filtering"],
     )?
     .to_owned();
-    enum_value(take(&mut row, "logging")?, &["unknown", "no-logs", "logs"])?;
-    let sources = lineages(take(&mut row, "source_ids")?)?;
-    let groups = lineages(take(&mut row, "lineage_groups")?)?;
-    let evidence = evidence(take(&mut row, "transport_lineages")?)?;
-    let digest = string(take(&mut row, "upstream_digest")?)?;
+    enum_value(take(&row, "logging")?, &["unknown", "no-logs", "logs"])?;
+    let sources = lineages(take(&row, "source_ids")?)?;
+    let groups = lineages(take(&row, "lineage_groups")?)?;
+    let evidence = evidence(take(&row, "transport_lineages")?)?;
+    let digest = string(take(&row, "upstream_digest")?)?;
     if digest.len() != 64
         || !digest
             .bytes()
@@ -191,17 +191,17 @@ fn profile(value: Value, as_of: &str) -> Result<Profile, CatalogError> {
     {
         return Err(CatalogError);
     }
-    let added = string(take(&mut row, "added")?)?;
-    let reviewed = string(take(&mut row, "reviewed")?)?;
+    let added = string(take(&row, "added")?)?;
+    let reviewed = string(take(&row, "reviewed")?)?;
     date(added)?;
     date(reviewed)?;
     if added > reviewed || reviewed > as_of {
         return Err(CatalogError);
     }
-    let mut eligibility = fields(take(&mut row, "eligibility")?.clone(), &["state", "reason"])?;
-    let state = enum_value(take(&mut eligibility, "state")?, &["eligible"])?.to_owned();
+    let eligibility = fields(take(&row, "eligibility")?.clone(), &["state", "reason"])?;
+    let state = enum_value(take(&eligibility, "state")?, &["eligible"])?.to_owned();
     let reason = enum_value(
-        take(&mut eligibility, "reason")?,
+        take(&eligibility, "reason")?,
         &["corroborated-unfiltered", "listed-not-filtering"],
     )?
     .to_owned();
@@ -369,11 +369,11 @@ fn transports(value: &Value) -> Result<Vec<Transport>, CatalogError> {
     }
     let mut output = Vec::with_capacity(values.len());
     for value in values {
-        let mut fields = fields(value.clone(), &["protocol", "port", "path", "method"])?;
-        let protocol = string(take(&mut fields, "protocol")?)?;
-        let port = number(take(&mut fields, "port")?)?;
-        let path = take(&mut fields, "path")?;
-        let method = take(&mut fields, "method")?;
+        let fields = fields(value.clone(), &["protocol", "port", "path", "method"])?;
+        let protocol = string(take(&fields, "protocol")?)?;
+        let port = number(take(&fields, "port")?)?;
+        let path = take(&fields, "path")?;
+        let method = take(&fields, "method")?;
         let transport = match protocol {
             "doh" if port == 443 => {
                 let path = string(path)?;
