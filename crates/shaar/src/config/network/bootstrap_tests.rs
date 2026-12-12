@@ -38,11 +38,15 @@ fn text(entries: &[&str]) -> String {
     for entry in entries {
         lines.push_str(&format!("            {entry}\n"));
     }
-    format!(concat!(
-        "target: 127.0.0.1:9000\nnetwork: {{\n    mainline: {{\n        bootstrap: [\n{lines}",
-        "        ]\n    }}\n",
-        "{REST}}}\n"
-    ), lines = lines, REST = REST)
+    format!(
+        concat!(
+            "target: 127.0.0.1:9000\nnetwork: {{\n    mainline: {{\n        bootstrap: [\n{lines}",
+            "        ]\n    }}\n",
+            "{REST}}}\n"
+        ),
+        lines = lines,
+        REST = REST
+    )
 }
 
 fn parse(entries: &[&str]) -> Result<ServerConfig, ConfigError> {

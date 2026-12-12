@@ -36,8 +36,7 @@ pub(crate) async fn resolve_network(
         // rejection is the typed `InvalidCatalog` failure.
         |network, deadline| async move {
             let resolver = verified_resolver().map_err(StartupError::BootstrapDns)?;
-            resolve_verified_with(&network, deadline, |name| Box::pin(resolver.resolve(name)))
-                .await
+            resolve_verified_with(&network, deadline, |name| Box::pin(resolver.resolve(name))).await
         },
         // The real system lookup; the only path that calls the system resolver.
         |network, deadline| async move {

@@ -35,11 +35,15 @@ fn network_with_mode(mode: Option<&str>, entries: &[&str]) -> NetworkSettings {
         Some(mode) => format!("    bootstrap_dns: {mode}\n"),
         None => String::new(),
     };
-    let text = format!(concat!(
-        "target: 127.0.0.1:9000\nnetwork: {{\n{mode_line}    mainline: {{\n        bootstrap: [\n{lines}",
-        "        ]\n    }}\n    signaling: {{\n        bind: 0.0.0.0:0\n    }}\n",
-        "    ygg: {{\n        peers: [\n            tcp://127.0.0.1:9001\n        ]\n    }}\n}}\n"
-    ), mode_line = mode_line, lines = lines);
+    let text = format!(
+        concat!(
+            "target: 127.0.0.1:9000\nnetwork: {{\n{mode_line}    mainline: {{\n        bootstrap: [\n{lines}",
+            "        ]\n    }}\n    signaling: {{\n        bind: 0.0.0.0:0\n    }}\n",
+            "    ygg: {{\n        peers: [\n            tcp://127.0.0.1:9001\n        ]\n    }}\n}}\n"
+        ),
+        mode_line = mode_line,
+        lines = lines
+    );
     ServerConfig::from_text(&text, &ServerOverrides::default())
         .unwrap()
         .network()
