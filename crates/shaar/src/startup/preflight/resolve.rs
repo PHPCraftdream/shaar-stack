@@ -1,45 +1,94 @@
 //! One bounded resolution of the Mainline bootstrap host names before the
 //! composed startup. Numeric entries pass through unchanged; each host name
 //! contributes its first usable IPv4 address. Lookup errors and host names
-//! are never echoed.
+//! are never echoed. The mode comes from `network.bootstrap_dns`: `verified`
+//! (the default) resolves through the encrypted catalog only and never falls
+//! back; only explicit `system` invokes the system resolver.
 
 use std::future::Future;
 use std::io;
-use std::net::{SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::pin::Pin;
 use std::time::Duration;
 
-use crate::config::NetworkSettings;
+use tokio::time::Instant;
+
+use crate::config::{BootstrapDns, NetworkSettings};
 
 use super::StartupError;
+use super::secure::{BootstrapDnsFailure, verified_resolver};
 
-/// Upper bound for resolving every bootstrap host name; lookups run concurrently.
+/// Upper bound for resolving every bootstrap host name; one absolute
+/// deadline shared by the whole concurrent batch.
 pub(crate) const RESOLVE_DEADLINE: Duration = Duration::from_secs(5);
 
-/// Resolves the host names of `network` with the system resolver; `None`
-/// when there are no settings or they name no host, so nothing changes.
+/// Resolves the host names of `network` in its configured mode; `None` when
+/// there are no settings or they name no host, so nothing changes.
 /// cancel-safe: YES — nothing is retained; a later call starts over.
 pub(crate) async fn resolve_network(
     network: Option<&NetworkSettings>,
 ) -> Result<Option<NetworkSettings>, StartupError> {
-    let Some(network) = network else {
-        return Ok(None);
-    };
-    resolve_with(network, RESOLVE_DEADLINE, |name, port| async move {
-        tokio::net::lookup_host((name.as_str(), port))
+    let deadline = Instant::now() + RESOLVE_DEADLINE;
+    dispatch_mode(
+        network,
+        deadline,
+        // The real verified resolver; the catalog is loaded once and a
+        // rejection is the typed `InvalidCatalog` failure.
+        |network, deadline| async move {
+            let resolver = verified_resolver().map_err(StartupError::BootstrapDns)?;
+            resolve_verified_with(&network, deadline, |name| Box::pin(resolver.resolve(name))).await
+        },
+        // The real system lookup; the only path that calls the system resolver.
+        |network, deadline| async move {
+            resolve_with(&network, deadline, |name, port| async move {
+                tokio::net::lookup_host((name.as_str(), port))
+                    .await
+                    .map(Iterator::collect)
+            })
             .await
-            .map(Iterator::collect)
-    })
+        },
+    )
     .await
 }
 
-/// Same as [`resolve_network`] with an injected lookup (tests).
-pub(crate) async fn resolve_with<L, F>(
-    network: &NetworkSettings,
-    deadline: Duration,
-    lookup: L,
+/// The single mode dispatch used by [`resolve_network`]; the injected mode
+/// handlers keep it testable without touching any resolver. Numeric-only
+/// settings (or no hosts) return before either mode is entered, so neither
+/// resolver is ever contacted for them.
+pub(crate) async fn dispatch_mode<V, VF, S, SF>(
+    network: Option<&NetworkSettings>,
+    deadline: Instant,
+    verified: V,
+    system: S,
 ) -> Result<Option<NetworkSettings>, StartupError>
 where
-    L: Fn(String, u16) -> F,
+    V: FnOnce(NetworkSettings, Instant) -> VF,
+    VF: Future<Output = Result<Option<NetworkSettings>, StartupError>>,
+    S: FnOnce(NetworkSettings, Instant) -> SF,
+    SF: Future<Output = Result<Option<NetworkSettings>, StartupError>>,
+{
+    let Some(network) = network else {
+        return Ok(None);
+    };
+    let no_hosts = network.mainline().map(|m| m.hosts().is_empty());
+    if no_hosts.unwrap_or(true) {
+        return Ok(None);
+    }
+    match network.bootstrap_dns() {
+        BootstrapDns::Verified => verified(network.clone(), deadline).await,
+        BootstrapDns::System => system(network.clone(), deadline).await,
+    }
+}
+
+/// The `system` mode of [`resolve_network`] with an injected lookup (tests):
+/// every lookup shares the one absolute batch deadline.
+pub(crate) async fn resolve_with<S, F>(
+    network: &NetworkSettings,
+    deadline: Instant,
+    lookup: S,
+) -> Result<Option<NetworkSettings>, StartupError>
+where
+    S: Fn(String, u16) -> F,
     F: Future<Output = io::Result<Vec<SocketAddr>>>,
 {
     let Some(mainline) = network.mainline() else {
@@ -51,7 +100,7 @@ where
     let lookups = mainline.hosts().iter().map(|host| {
         let pending = lookup(host.name().to_owned(), host.port());
         async move {
-            match tokio::time::timeout(deadline, pending).await {
+            match tokio::time::timeout_at(deadline, pending).await {
                 Ok(Ok(addresses)) => first_usable(&addresses),
                 Ok(Err(_)) | Err(_) => None,
             }
@@ -67,6 +116,57 @@ where
         return Err(StartupError::BootstrapUnresolved);
     }
     Ok(Some(network.with_mainline(mainline)))
+}
+
+/// The `verified` mode of [`resolve_network`] with an injected per-name
+/// resolver (tests): every selection shares the one absolute batch deadline.
+pub(crate) async fn resolve_verified_with<R>(
+    network: &NetworkSettings,
+    deadline: Instant,
+    resolve: R,
+) -> Result<Option<NetworkSettings>, StartupError>
+where
+    R: for<'a> Fn(
+        &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Ipv4Addr, BootstrapDnsFailure>> + 'a>>,
+{
+    let Some(mainline) = network.mainline() else {
+        return Ok(None);
+    };
+    if mainline.hosts().is_empty() {
+        return Ok(None);
+    }
+    // The configuration bounds hosts at four, so at most four selections run
+    // concurrently, all clipped at the same absolute deadline.
+    let selections = mainline.hosts().iter().map(|host| {
+        let pending = resolve(host.name());
+        let port = host.port();
+        async move {
+            match tokio::time::timeout_at(deadline, pending).await {
+                Ok(Ok(address)) => Ok(Some(SocketAddrV4::new(address, port))),
+                Ok(Err(class)) => Err(class),
+                Err(_) => Err(BootstrapDnsFailure::Deadline),
+            }
+        }
+    });
+    let outcomes = futures::future::join_all(selections).await;
+    let resolved: Vec<SocketAddrV4> = outcomes
+        .iter()
+        .filter_map(|entry| entry.as_ref().ok().and_then(Option::as_ref).copied())
+        .collect();
+    // Only a typed DNS failure when NEITHER numeric endpoints NOR any name
+    // resolution produced a usable endpoint; numeric entries are preserved.
+    if resolved.is_empty() && mainline.bootstrap().is_empty() {
+        // First failure in configuration order; host names are never echoed.
+        let first = outcomes
+            .iter()
+            .find_map(|entry| entry.as_ref().err().copied())
+            .expect("no host resolved, so at least one failed");
+        return Err(StartupError::BootstrapDns(first));
+    }
+    Ok(Some(
+        network.with_mainline(mainline.with_resolved(&resolved)),
+    ))
 }
 
 /// The first IPv4 address a bootstrap node can be reached at.

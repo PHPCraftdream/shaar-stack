@@ -1,14 +1,37 @@
 //! Host-name bootstrap entries: accepted shapes, rejected shapes, the shared
-//! 1..=4 bound and redaction. Parsing only; nothing is resolved here.
+//! 1..=4 bound and redaction. Parsing only; nothing is resolved here. Also
+//! the `network.bootstrap_dns` mode spelling and its rejection classes.
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 
-use crate::config::{ConfigError, ServerConfig, ServerOverrides, ValidationKind};
+use crate::config::{
+    BootstrapDns, ClientConfig, ClientOverrides, ConfigError, ServerConfig, ServerOverrides,
+    ValidationKind,
+};
 
 use super::bootstrap::host_for_tests;
 
 const FIELD: &str = "network.mainline.bootstrap";
-const REST: &str = "    signaling: {\n        bind: 0.0.0.0:0\n    }\n    ygg: {\n        peers: [\n            tcp://127.0.0.1:9001\n        ]\n    }\n";
+const REST: &str = concat!(
+    "    signaling: {\n",
+    "        bind: 0.0.0.0:0\n",
+    "    }\n",
+    "    ygg: {\n",
+    "        peers: [\n",
+    "            tcp://127.0.0.1:9001\n",
+    "        ]\n",
+    "    }\n",
+);
+// RFC 8032 § 7.1 test-vector 1 Ed25519 public key (client fixture only).
+const RFC8032_PUB_HEX: &str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+/// `mainline` section with one numeric entry (the bootstrap list is required).
+const MAINLINE_ONE: &str = concat!(
+    "    mainline: {\n",
+    "        bootstrap: [\n",
+    "            192.0.2.10:6881\n",
+    "        ]\n",
+    "    }\n",
+);
 
 fn text(entries: &[&str]) -> String {
     let mut lines = String::new();
@@ -16,7 +39,13 @@ fn text(entries: &[&str]) -> String {
         lines.push_str(&format!("            {entry}\n"));
     }
     format!(
-        "target: 127.0.0.1:9000\nnetwork: {{\n    mainline: {{\n        bootstrap: [\n{lines}        ]\n    }}\n{REST}}}\n"
+        concat!(
+            "target: 127.0.0.1:9000\nnetwork: {{\n    mainline: {{\n        bootstrap: [\n{lines}",
+            "        ]\n    }}\n",
+            "{REST}}}\n"
+        ),
+        lines = lines,
+        REST = REST
     )
 }
 
@@ -134,4 +163,126 @@ fn hosts_count_toward_the_four_entry_bound() {
         })
     ));
     assert!(parse(&five[..4]).is_ok());
+}
+
+// ---------------------------------------------------------------------------
+// `network.bootstrap_dns` mode parsing (moved here from the shared tests to
+// keep that file within its line bound); identical cases for both roles.
+// ---------------------------------------------------------------------------
+
+/// Server config text with one `bootstrap_dns` line inside `network`.
+fn server_mode_text(line: &str) -> String {
+    format!("target: 127.0.0.1:9000\nnetwork: {{\n{line}{MAINLINE_ONE}{REST}}}\n")
+}
+
+/// Client config text with one `bootstrap_dns` line inside `network`.
+fn client_mode_text(line: &str) -> String {
+    format!("server: {RFC8032_PUB_HEX}\nnetwork: {{\n{line}{MAINLINE_ONE}{REST}}}\n")
+}
+
+fn assert_redacted(err: &ConfigError, forbidden: &[&str]) {
+    let display = err.to_string();
+    let debug = format!("{err:?}");
+    for forbidden in forbidden {
+        assert!(!display.contains(forbidden), "Display leaked {forbidden:?}");
+        assert!(!debug.contains(forbidden), "Debug leaked {forbidden:?}");
+    }
+}
+
+#[test]
+fn bootstrap_dns_defaults_to_verified_and_accepts_both_spellings() {
+    // Omitted: the shared default is `verified` for both roles.
+    let text = server_mode_text("");
+    let cfg = ServerConfig::from_text(&text, &ServerOverrides::default()).unwrap();
+    assert_eq!(
+        cfg.network().unwrap().bootstrap_dns(),
+        BootstrapDns::Verified
+    );
+    let text = client_mode_text("");
+    let cfg = ClientConfig::from_text(&text, &ClientOverrides::default()).unwrap();
+    assert_eq!(
+        cfg.network().unwrap().bootstrap_dns(),
+        BootstrapDns::Verified
+    );
+
+    // Explicit spellings round-trip for both roles.
+    let spellings = [
+        ("verified", BootstrapDns::Verified),
+        ("system", BootstrapDns::System),
+    ];
+    for (spelling, expected) in spellings {
+        let line = format!("    bootstrap_dns: {spelling}\n");
+        let text = server_mode_text(&line);
+        let cfg = ServerConfig::from_text(&text, &ServerOverrides::default()).unwrap();
+        assert_eq!(
+            cfg.network().unwrap().bootstrap_dns(),
+            expected,
+            "{spelling}"
+        );
+        let text = client_mode_text(&line);
+        let cfg = ClientConfig::from_text(&text, &ClientOverrides::default()).unwrap();
+        assert_eq!(
+            cfg.network().unwrap().bootstrap_dns(),
+            expected,
+            "{spelling}"
+        );
+    }
+}
+
+#[test]
+fn an_invalid_bootstrap_dns_spelling_names_the_field_only() {
+    let line = "    bootstrap_dns: opportunistic\n";
+    let server_text = server_mode_text(line);
+    let err = ServerConfig::from_text(&server_text, &ServerOverrides::default()).unwrap_err();
+    assert!(matches!(
+        err,
+        ConfigError::Validation {
+            field: "network.bootstrap_dns",
+            kind: ValidationKind::InvalidEnum
+        }
+    ));
+    assert_redacted(&err, &["opportunistic"]);
+
+    let client_text = client_mode_text(line);
+    let err = ClientConfig::from_text(&client_text, &ClientOverrides::default()).unwrap_err();
+    assert!(matches!(
+        err,
+        ConfigError::Validation {
+            field: "network.bootstrap_dns",
+            kind: ValidationKind::InvalidEnum
+        }
+    ));
+    assert_redacted(&err, &["opportunistic"]);
+}
+
+#[test]
+fn a_duplicated_bootstrap_dns_field_is_rejected_for_both_roles() {
+    // ktav rejects a duplicate key at parse time; the error is a static
+    // parsing class that names the canonical schema field (the duplicated
+    // leaf uniquely identifies it) and never echoes either value.
+    let line = "    bootstrap_dns: system\n    bootstrap_dns: verified\n";
+    let text = server_mode_text(line);
+    let err = ServerConfig::from_text(&text, &ServerOverrides::default()).unwrap_err();
+    assert!(matches!(
+        &err,
+        ConfigError::Parsing {
+            kind: "syntax",
+            field: Some("network.bootstrap_dns"),
+            ..
+        }
+    ));
+    assert!(err.to_string().contains("network.bootstrap_dns"), "{err}");
+    assert_redacted(&err, &["system", "verified"]);
+    let text = client_mode_text(line);
+    let err = ClientConfig::from_text(&text, &ClientOverrides::default()).unwrap_err();
+    assert!(matches!(
+        &err,
+        ConfigError::Parsing {
+            kind: "syntax",
+            field: Some("network.bootstrap_dns"),
+            ..
+        }
+    ));
+    assert!(err.to_string().contains("network.bootstrap_dns"), "{err}");
+    assert_redacted(&err, &["system", "verified"]);
 }
