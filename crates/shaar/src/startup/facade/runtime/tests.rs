@@ -117,6 +117,8 @@ async fn cancelled_wait_retains_outcome_until_submitted_blocking_work_exits() {
     )
     .await
     .expect("role B starts");
+    // B's role future ends only after its stop request, so stop it first.
+    b_running.request_stop();
     assert!(
         tokio::time::timeout(WAIT, b_running.receive_outcome())
             .await
@@ -134,7 +136,6 @@ async fn cancelled_wait_retains_outcome_until_submitted_blocking_work_exits() {
             .is_pending(),
         "A's joined wait stays pending until A's closure exits"
     );
-    b_running.request_stop();
     assert!(
         tokio::time::timeout(WAIT, b_running.wait())
             .await
