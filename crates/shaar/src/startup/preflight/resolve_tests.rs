@@ -12,10 +12,10 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use crate::config::{BootstrapDns, NetworkSettings, ServerConfig, ServerOverrides};
-use crate::startup::preflight::secure::BootstrapDnsFailure;
 use crate::startup::StartupError;
+use crate::startup::preflight::secure::BootstrapDnsFailure;
 
-use super::{RESOLVE_DEADLINE, ModeFuture, dispatch_mode, resolve_verified_with, resolve_with};
+use super::{ModeFuture, RESOLVE_DEADLINE, dispatch_mode, resolve_verified_with, resolve_with};
 
 /// The batch deadline used by every test.
 fn deadline() -> Instant {
@@ -79,8 +79,7 @@ async fn table(name: String, port: u16) -> io::Result<Vec<SocketAddr>> {
 /// Verified seam: fixed answers by host name; unlisted names report `NoQuorum`.
 fn verified_table(
     answers: &'static [(&'static str, [u8; 4])],
-) -> impl
-    Fn(&str) -> Pin<Box<dyn Future<Output = Result<Ipv4Addr, BootstrapDnsFailure>> + 'static>>
+) -> impl Fn(&str) -> Pin<Box<dyn Future<Output = Result<Ipv4Addr, BootstrapDnsFailure>> + 'static>>
 {
     move |name: &str| {
         let name = name.to_owned();
@@ -134,7 +133,10 @@ async fn numeric_only_settings_are_left_unchanged_in_both_modes() {
     }
     let verified = spy_handler(&verified_calls);
     let system = spy_handler(&system_calls);
-    assert_eq!(dispatch_mode(None, deadline(), verified, system).await, Ok(None));
+    assert_eq!(
+        dispatch_mode(None, deadline(), verified, system).await,
+        Ok(None)
+    );
     assert_eq!(
         verified_calls.get(),
         0,
@@ -297,9 +299,7 @@ async fn dispatch_verified(
     let resolved = dispatch_mode(
         Some(settings),
         deadline(),
-        |network, deadline| {
-            Box::pin(resolve_verified_with(network, deadline, seam))
-        },
+        |network, deadline| Box::pin(resolve_verified_with(network, deadline, seam)),
         wrong_handler(&wrong),
     )
     .await;
@@ -363,9 +363,7 @@ async fn default_mode_without_quorum_returns_the_typed_error_and_no_system_call(
         Some(&settings),
         deadline(),
         |_network: &NetworkSettings, _deadline: Instant| {
-            Box::pin(async {
-                Err(StartupError::BootstrapDns(BootstrapDnsFailure::NoQuorum))
-            })
+            Box::pin(async { Err(StartupError::BootstrapDns(BootstrapDnsFailure::NoQuorum)) })
         },
         spy_handler(&system_calls),
     )
@@ -375,7 +373,11 @@ async fn default_mode_without_quorum_returns_the_typed_error_and_no_system_call(
         error,
         StartupError::BootstrapDns(BootstrapDnsFailure::NoQuorum)
     );
-    assert_eq!(system_calls.get(), 0, "the default mode never dispatches system");
+    assert_eq!(
+        system_calls.get(),
+        0,
+        "the default mode never dispatches system"
+    );
     // Every sentinel class: configured host name, a would-be answer address,
     // and upstream-error text — absent from Display AND Debug.
     let sentinels = [

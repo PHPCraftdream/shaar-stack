@@ -168,16 +168,12 @@ fn hosts_count_toward_the_four_entry_bound() {
 
 /// Server config text with one `bootstrap_dns` line inside `network`.
 fn server_mode_text(line: &str) -> String {
-    format!(
-        "target: 127.0.0.1:9000\nnetwork: {{\n{line}{MAINLINE_ONE}{REST}}}\n"
-    )
+    format!("target: 127.0.0.1:9000\nnetwork: {{\n{line}{MAINLINE_ONE}{REST}}}\n")
 }
 
 /// Client config text with one `bootstrap_dns` line inside `network`.
 fn client_mode_text(line: &str) -> String {
-    format!(
-        "server: {RFC8032_PUB_HEX}\nnetwork: {{\n{line}{MAINLINE_ONE}{REST}}}\n"
-    )
+    format!("server: {RFC8032_PUB_HEX}\nnetwork: {{\n{line}{MAINLINE_ONE}{REST}}}\n")
 }
 
 fn assert_redacted(err: &ConfigError, forbidden: &[&str]) {
@@ -194,10 +190,16 @@ fn bootstrap_dns_defaults_to_verified_and_accepts_both_spellings() {
     // Omitted: the shared default is `verified` for both roles.
     let text = server_mode_text("");
     let cfg = ServerConfig::from_text(&text, &ServerOverrides::default()).unwrap();
-    assert_eq!(cfg.network().unwrap().bootstrap_dns(), BootstrapDns::Verified);
+    assert_eq!(
+        cfg.network().unwrap().bootstrap_dns(),
+        BootstrapDns::Verified
+    );
     let text = client_mode_text("");
     let cfg = ClientConfig::from_text(&text, &ClientOverrides::default()).unwrap();
-    assert_eq!(cfg.network().unwrap().bootstrap_dns(), BootstrapDns::Verified);
+    assert_eq!(
+        cfg.network().unwrap().bootstrap_dns(),
+        BootstrapDns::Verified
+    );
 
     // Explicit spellings round-trip for both roles.
     let spellings = [
@@ -208,10 +210,18 @@ fn bootstrap_dns_defaults_to_verified_and_accepts_both_spellings() {
         let line = format!("    bootstrap_dns: {spelling}\n");
         let text = server_mode_text(&line);
         let cfg = ServerConfig::from_text(&text, &ServerOverrides::default()).unwrap();
-        assert_eq!(cfg.network().unwrap().bootstrap_dns(), expected, "{spelling}");
+        assert_eq!(
+            cfg.network().unwrap().bootstrap_dns(),
+            expected,
+            "{spelling}"
+        );
         let text = client_mode_text(&line);
         let cfg = ClientConfig::from_text(&text, &ClientOverrides::default()).unwrap();
-        assert_eq!(cfg.network().unwrap().bootstrap_dns(), expected, "{spelling}");
+        assert_eq!(
+            cfg.network().unwrap().bootstrap_dns(),
+            expected,
+            "{spelling}"
+        );
     }
 }
 
@@ -257,10 +267,7 @@ fn a_duplicated_bootstrap_dns_field_is_rejected_for_both_roles() {
             ..
         }
     ));
-    assert!(
-        err.to_string().contains("network.bootstrap_dns"),
-        "{err}"
-    );
+    assert!(err.to_string().contains("network.bootstrap_dns"), "{err}");
     assert_redacted(&err, &["system", "verified"]);
     let text = client_mode_text(line);
     let err = ClientConfig::from_text(&text, &ClientOverrides::default()).unwrap_err();
@@ -272,9 +279,6 @@ fn a_duplicated_bootstrap_dns_field_is_rejected_for_both_roles() {
             ..
         }
     ));
-    assert!(
-        err.to_string().contains("network.bootstrap_dns"),
-        "{err}"
-    );
+    assert!(err.to_string().contains("network.bootstrap_dns"), "{err}");
     assert_redacted(&err, &["system", "verified"]);
 }

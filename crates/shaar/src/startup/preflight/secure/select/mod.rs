@@ -40,9 +40,9 @@ use std::fmt;
 use std::net::Ipv4Addr;
 use std::sync::OnceLock;
 
+use super::catalog;
 use engine::Selector;
 use outcome::Outcome;
-use super::catalog;
 
 /// Fixed rotation/jitter seed of the process-wide verified selector; the
 /// selector shares its attempt budget and health state through one
@@ -102,9 +102,7 @@ fn failure_class(outcome: Outcome) -> BootstrapDnsFailure {
         Outcome::Overloaded => BootstrapDnsFailure::Overloaded,
         Outcome::Closed => BootstrapDnsFailure::Closed,
         Outcome::InvalidName => BootstrapDnsFailure::InvalidName,
-        Outcome::Verified(_)
-        | Outcome::StaleIfError { .. }
-        | Outcome::PendingStale { .. } => {
+        Outcome::Verified(_) | Outcome::StaleIfError { .. } | Outcome::PendingStale { .. } => {
             unreachable!("address outcomes are handled by `resolve` before the mapping")
         }
     }
@@ -150,17 +148,17 @@ mod verified_tests {
     use std::future::Future;
     use std::net::Ipv4Addr;
     use std::pin::Pin;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::task::{Context, Poll};
     use std::time::Duration;
 
     use futures::task::noop_waker;
 
-    use super::descriptor::{EndpointDesc, EndpointKind, OperatorId, ProviderId};
-    use super::engine::{AttemptClient, Clock, Selector};
     use super::super::transport::{Limits, WireError};
     use super::super::wire::AnswerSet;
+    use super::descriptor::{EndpointDesc, EndpointKind, OperatorId, ProviderId};
+    use super::engine::{AttemptClient, Clock, Selector};
     use super::*;
 
     /// Fake attempt client: every attempt fails to connect, so no socket is
@@ -326,8 +324,10 @@ mod verified_tests {
         // Mirrors the selector quorum oracle: two endpoint keys of one
         // provider are not independent, so no attempt runs and the resolve
         // fails with `NoQuorum` — the adapter's typed class, zero sockets.
-        let resolver =
-            resolver_with(vec![endpoint(1, 1), doh_alias(1, 2)], Arc::new(FailingClient));
+        let resolver = resolver_with(
+            vec![endpoint(1, 1), doh_alias(1, 2)],
+            Arc::new(FailingClient),
+        );
         let error = resolver.resolve("one.test").await.unwrap_err();
         assert_eq!(error, BootstrapDnsFailure::NoQuorum);
     }
@@ -351,6 +351,10 @@ mod verified_tests {
             let debug = format!("{class:?}");
             assert_eq!(debug, shown);
         }
-        assert!(!BootstrapDnsFailure::NoQuorum.to_string().contains("p1.test"));
+        assert!(
+            !BootstrapDnsFailure::NoQuorum
+                .to_string()
+                .contains("p1.test")
+        );
     }
 }

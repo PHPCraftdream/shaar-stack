@@ -15,8 +15,8 @@ use tokio::time::Instant;
 
 use crate::config::{BootstrapDns, NetworkSettings};
 
-use super::secure::{BootstrapDnsFailure, verified_resolver};
 use super::StartupError;
+use super::secure::{BootstrapDnsFailure, verified_resolver};
 
 /// Upper bound for resolving every bootstrap host name; one absolute
 /// deadline shared by the whole concurrent batch.
@@ -24,9 +24,8 @@ pub(crate) const RESOLVE_DEADLINE: Duration = Duration::from_secs(5);
 
 /// A boxed mode-handler future; it may borrow the settings reference it is
 /// handed, so the handler bounds below are higher-ranked over that lifetime.
-pub(crate) type ModeFuture<'a> = Pin<
-    Box<dyn Future<Output = Result<Option<NetworkSettings>, StartupError>> + 'a>,
->;
+pub(crate) type ModeFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Option<NetworkSettings>, StartupError>> + 'a>>;
 
 /// Resolves the host names of `network` in its configured mode; `None` when
 /// there are no settings or they name no host, so nothing changes.
@@ -43,10 +42,8 @@ pub(crate) async fn resolve_network(
         |network, deadline| {
             Box::pin(async move {
                 let resolver = verified_resolver().map_err(StartupError::BootstrapDns)?;
-                resolve_verified_with(network, deadline, |name| {
-                    Box::pin(resolver.resolve(name))
-                })
-                .await
+                resolve_verified_with(network, deadline, |name| Box::pin(resolver.resolve(name)))
+                    .await
             })
         },
         // The real system lookup; the only path that calls the system resolver.
@@ -172,7 +169,9 @@ where
             .expect("no host resolved, so at least one failed");
         return Err(StartupError::BootstrapDns(first));
     }
-    Ok(Some(network.with_mainline(mainline.with_resolved(&resolved))))
+    Ok(Some(
+        network.with_mainline(mainline.with_resolved(&resolved)),
+    ))
 }
 
 /// The first IPv4 address a bootstrap node can be reached at.
