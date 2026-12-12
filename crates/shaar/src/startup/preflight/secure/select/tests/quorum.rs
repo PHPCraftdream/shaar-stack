@@ -199,18 +199,21 @@ async fn same_registrable_domain_different_ipv4_subnets_are_not_independent() {
 }
 
 #[tokio::test]
-async fn registrable_name_heuristic_handles_country_suffixes() {
+async fn registrable_name_heuristic_refuses_ambiguous_suffixes() {
+    // One registrable domain under a two-letter country suffix: never independent.
     let (same, same_client, _clock) = make_selector(
         vec![
-            named_endpoint(1, 1, "a.example.co.uk", [10, 0, 0, 1]),
-            named_endpoint(2, 2, "b.example.co.uk", [10, 0, 1, 1]),
+            named_endpoint(1, 1, "a.abc.de", [10, 0, 0, 1]),
+            named_endpoint(2, 2, "b.abc.de", [10, 0, 1, 1]),
         ],
         vec![(1, answer([5, 5, 5, 5], 60)), (2, answer([5, 5, 5, 5], 60))],
     );
     assert_eq!(same.resolve("a.test".into(), None).await, Outcome::NoQuorum);
     assert_eq!(same_client.call_count(), 0);
 
-    let (different, different_client, _clock) = make_selector(
+    // A two-label public suffix makes unrelated names share `co.uk`: the pair is refused
+    // (a conservative false negative; no suffix list is kept).
+    let (ambiguous, ambiguous_client, _clock) = make_selector(
         vec![
             named_endpoint(3, 3, "a.one.co.uk", [10, 0, 2, 1]),
             named_endpoint(4, 4, "b.two.co.uk", [10, 0, 3, 1]),
@@ -218,12 +221,12 @@ async fn registrable_name_heuristic_handles_country_suffixes() {
         vec![(3, answer([5, 5, 5, 5], 60)), (4, answer([5, 5, 5, 5], 60))],
     );
     assert_eq!(
-        different.resolve("a.test".into(), None).await,
-        verified([5, 5, 5, 5], 60)
+        ambiguous.resolve("a.test".into(), None).await,
+        Outcome::NoQuorum
     );
-    assert_eq!(different_client.call_count(), 2);
+    assert_eq!(ambiguous_client.call_count(), 0);
 
-    // A digit label is not a letter suffix: both names reduce to `12.uk`.
+    // A digit label gets no special treatment: both names reduce to `12.uk`.
     let (digits, digits_client, _clock) = make_selector(
         vec![
             named_endpoint(5, 5, "a.one.12.uk", [10, 0, 4, 1]),
