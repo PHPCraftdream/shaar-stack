@@ -309,23 +309,20 @@ pub(crate) mod a3_seam {
         name: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<Ipv4Addr, BootstrapDnsFailure>> + 'a>> {
         let witness = state().resolver.lock().expect("seam resolver lock").clone();
-        let registered = witness.as_ref().map(|_| {
-            state()
+        let registered = witness.is_some()
+            && state()
                 .names
                 .lock()
                 .expect("seam name lock")
                 .iter()
-                .any(|known| known == name)
-        });
+                .any(|known| known == name);
         Box::pin(async move {
-            let answer = match (&witness, registered) {
-                (Some(resolver), Some(true)) => resolver.resolve(name).await,
-                (Some(_), Some(false)) => {
-                    // Fail closed: an unregistered name is never resolved
-                    // through the production catalog under the seam.
-                    Err(BootstrapDnsFailure::NoQuorum)
-                }
-                (None, _) => fallback.resolve(name).await,
+            let answer = match &witness {
+                Some(resolver) if registered => resolver.resolve(name).await,
+                // Fail closed: an unregistered name is never resolved
+                // through the production catalog under the seam.
+                Some(_) => Err(BootstrapDnsFailure::NoQuorum),
+                None => fallback.resolve(name).await,
             };
             answer.map(apply)
         })
