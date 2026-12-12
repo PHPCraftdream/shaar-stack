@@ -111,6 +111,8 @@ impl SinkContext {
     }
 
     /// Carries this context through a blocking closure and restores a reused thread afterward.
+    // Production blocking edges adopt it with the shared runtime (leaf F3); tests use it today.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn wrap_blocking<F, R>(self, job: F) -> impl FnOnce() -> R + Send + 'static
     where
         F: FnOnce() -> R + Send + 'static,
@@ -179,6 +181,7 @@ pub(crate) fn emit_str(line: &str) {
     emit_with(&current_sink(), line);
 }
 
+#[allow(clippy::print_stderr)]
 fn emit_with(sink: &Option<SinkHandle>, line: &str) {
     if let Some(sink) = sink {
         sink.0.line(line);

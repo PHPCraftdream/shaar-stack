@@ -294,7 +294,7 @@ pub(crate) mod cleanup {
     pub(crate) fn submit(
         future: impl Future<Output = ()> + Send + 'static,
     ) -> Result<(), impl Future<Output = ()> + Send + 'static> {
-        let queue = ROLE_CLEANUP.with(|slot| slot.borrow().as_ref().map(|queue| Arc::clone(queue)));
+        let queue = ROLE_CLEANUP.with(|slot| slot.borrow().as_ref().map(Arc::clone));
         match queue {
             Some(queue) => {
                 queue

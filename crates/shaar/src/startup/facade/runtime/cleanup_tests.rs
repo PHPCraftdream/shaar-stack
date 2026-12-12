@@ -67,7 +67,8 @@ async fn a_role_panic_still_drains_the_queued_cleanup_before_the_join_reports() 
         .expect("the drain gate opens after the panic was caught");
     tokio::time::timeout(WAIT, completed_rx)
         .await
-        .expect("the cleanup future completes during the panic-path drain");
+        .expect("the cleanup future completes during the panic-path drain")
+        .expect("the completion sender is not dropped");
     let joined = running.joining.as_mut().expect("the join is still pending");
     let joined = tokio::time::timeout(WAIT, joined)
         .await

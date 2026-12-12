@@ -344,10 +344,10 @@ impl HitEndpoint {
         // Detached before anything yields: a resume attaches a new endpoint to the same socket and
         // the two must never read it together.
         self.handle.detach();
-        if let Err(close) = crate::network::cleanup::submit(self.close()) {
-            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                runtime.spawn(close);
-            }
+        if let Err(close) = crate::network::cleanup::submit(self.close())
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn(close);
         }
     }
 }
