@@ -147,7 +147,7 @@ impl VerifiedResolver {
 impl VerifiedResolver {
     /// Test-only assembly (leaf DNS-A3 campaign): a resolver over
     /// caller-built endpoints; never a production construction path.
-    pub(in crate::startup::preflight::secure) fn for_test(selector: Selector) -> Self {
+    fn for_test(selector: Selector) -> Self {
         Self { selector }
     }
 }

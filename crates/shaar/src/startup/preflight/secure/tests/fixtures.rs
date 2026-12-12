@@ -45,7 +45,7 @@ pub(super) enum DotMode {
 
 /// Behavior knobs of the loopback DoH fixture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::startup::preflight::secure) enum DohMode {
+pub(in crate::startup) enum DohMode {
     /// Answer with valid A records.
     Answer,
     /// Reply with an HTTP 302 redirect.

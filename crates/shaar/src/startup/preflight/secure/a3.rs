@@ -73,19 +73,19 @@ pub(crate) fn doh_get_path() -> &'static str {
 }
 
 /// The answering DoH GET knob for campaign witnesses.
-pub(crate) fn doh_mode_get_answer() -> fixtures::DohMode {
+pub(in crate::startup) fn doh_mode_get_answer() -> fixtures::DohMode {
     fixtures::DohMode::GetAnswer
 }
 
 /// The loopback-answer knob for the seam-absent rejection regression.
-pub(crate) fn doh_mode_loopback_answer() -> fixtures::DohMode {
+pub(in crate::startup) fn doh_mode_loopback_answer() -> fixtures::DohMode {
     fixtures::DohMode::LoopbackAnswer
 }
 
 /// Start one DoH GET witness fixture on the given 127/8 `host` presenting
 /// `tls_name`; a fresh throwaway CA and leaf are minted for it, and only
 /// that fixture's own CA ever trusts its certificate.
-pub(crate) async fn start_witness(
+pub(in crate::startup) async fn start_witness(
     host: Ipv4Addr,
     tls_name: String,
     mode: fixtures::DohMode,
