@@ -125,7 +125,11 @@ RULES = (
     ),
     ("crates/shaar/src/startup/role/server/dispatch/", ("server-dispatch", "sdk-startup")),
     ("crates/shaar/src/startup/preflight/secure/", ("sdk-startup",)),
+    ("crates/shaar/src/startup/facade/runtime/", ("sdk-startup",)),
+    ("crates/shaar/src/startup/facade/tests/sink.rs", ("sdk-startup",)),
+    # The direct reaping suite keeps its own narrower entry ahead of the broad facade tests prefix.
     ("crates/shaar/src/startup/facade/tests/direct/reaping.rs", ("sdk-startup",)),
+    ("crates/shaar/src/startup/facade/tests/", ("sdk-startup",)),
     ("crates/shaar/src/startup/facade/tests/direct/", ("sdk-startup",)),
     ("crates/shaar/src/startup/facade/tests/composed/weighted.rs", ("sdk-startup",)),
     ("crates/shaar/src/startup/facade/tests/composed/", ("sdk-startup",)),

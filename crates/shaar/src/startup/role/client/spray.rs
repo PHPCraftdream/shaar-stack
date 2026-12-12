@@ -14,6 +14,8 @@ use tokio::net::UdpSocket;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
+use crate::network::observe::SinkContext;
+
 use crate::network::signaling::punch::{EndReason, PunchLink};
 use crate::network::signaling::spray::{
     self, Admit, Agreement, Cooldown, DEFAULT_PROBES, DEFAULT_SOCKETS, MIN_EXCHANGE, OverPunch,
@@ -348,9 +350,13 @@ impl<G: Ground> SprayDial<G> {
         };
         self.silent = 0;
         self.retry_at = None;
+        // SDK-owned detached trial task: the sink context is captured so its
+        // hit-delivery line routes to this role; the dial never joins the trial
+        // and the client's joined close aborts the composition that ends it.
+        let context = SinkContext::capture();
         match port {
-            Some(port) => tokio::spawn(self.ground.run_easy(agreement, port)),
-            None => tokio::spawn(self.ground.run(agreement)),
+            Some(port) => tokio::spawn(context.clone().wrap(self.ground.run_easy(agreement, port))),
+            None => tokio::spawn(context.wrap(self.ground.run(agreement))),
         };
         true
     }

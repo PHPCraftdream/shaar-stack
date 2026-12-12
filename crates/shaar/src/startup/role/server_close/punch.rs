@@ -15,7 +15,7 @@ use tokio::sync::mpsc;
 
 use super::spray::{Ground, Real, Spray};
 use crate::identity::Identity;
-use crate::network::observe;
+use crate::network::observe::{self, SinkContext};
 use crate::network::signaling::punch::{
     self, Kind, OfferBatch, PunchChannel, PunchLink, PunchMessage, SendError,
 };
@@ -195,7 +195,8 @@ fn spawn_responder(
         .as_ref()
         .expect("server holds the native endpoint while live")
         .probe_handle();
-    let task = tokio::spawn(async move {
+    let context = SinkContext::capture();
+    let task = tokio::spawn(context.wrap(async move {
         // One bounded channel open per allowlisted peer; a failed open
         // silently disables that peer's punching.
         let mut channels = Vec::with_capacity(peers.len());
@@ -209,8 +210,8 @@ fn spawn_responder(
         if failed > 0 {
             observe::emit_str("shaar: punch registration unavailable");
         }
-        drive_links(channels, provider, probes, sink, resources, nodes).await;
-    });
+        drive_links(channels, provider, probes, sink, resources, nodes).await
+    }));
     parts.punch_task = Some(task);
 }
 

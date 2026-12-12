@@ -31,6 +31,8 @@ pub use forwarding::{ForwardError, ForwardStats, ServeReport, ServiceStream, obs
 pub use session::Session;
 // The local provenance of one session, read by the Server ingress.
 pub(crate) use session::Origin;
+// Crate-visible re-export of the private session cleanup facility for runtime consumers.
+pub(crate) use session::cleanup;
 pub(crate) use signaling::SignaledEndpoint;
 pub use signaling::ports;
 
