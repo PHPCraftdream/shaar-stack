@@ -12,6 +12,7 @@ use tokio::{
 };
 
 use super::{Gateway, MapError, Mapping, Protocol, home_gateway, map_any, release, renew};
+use crate::network::observe::SinkContext;
 
 /// How the keeper paces itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,7 +151,18 @@ impl Keeper {
     fn spawn(source: Source, port: u16, timing: Timing) -> Self {
         let (sender, state) = watch::channel(State::Pending);
         let (stop, stopped) = oneshot::channel();
-        let task = tokio::spawn(keep(source, port, timing, sender, stopped, home_gateway));
+        // The keeper announces outcome changes through the thread-local sink;
+        // carry the role sink captured at this spawn edge into the task.
+        let task = tokio::spawn(
+            SinkContext::capture().wrap(keep(
+                source,
+                port,
+                timing,
+                sender,
+                stopped,
+                home_gateway,
+            )),
+        );
         Self {
             state,
             stop: Some(stop),

@@ -18,6 +18,7 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
+use crate::network::observe::SinkContext;
 use crate::network::signaling::spray::{
     self, Agreement, Cooldown, DEFAULT_SOCKETS, Kind, Rng, Role, Side, UdpOpener,
 };
@@ -258,7 +259,11 @@ impl<G: Ground> Spray<G> {
         self.dropped = None;
         self.say("shaar: spray offer-in outcome=answered role=easy".to_owned());
         if let Some(agreement) = response.start {
-            self.trials.spawn(self.ground.run(agreement, port));
+            // SDK-owned trial task: the sink context is captured so its hit-delivery
+            // line routes to this role even after a cancel; the responder owns the
+            // JoinSet (abort on close) — application spawns are never joined here.
+            let context = SinkContext::capture();
+            self.trials.spawn(context.wrap(self.ground.run(agreement, port)));
         }
         true
     }
@@ -311,7 +316,10 @@ impl<G: Ground> Spray<G> {
         self.dropped = None;
         self.say("shaar: spray offer-in outcome=answered role=hard".to_owned());
         if let Some(agreement) = response.start {
-            self.trials.spawn(self.ground.run_hard(agreement, peer));
+            // SDK-owned trial task, same context capture and ownership boundary as
+            // the easy side above.
+            let context = SinkContext::capture();
+            self.trials.spawn(context.wrap(self.ground.run_hard(agreement, peer)));
         }
         true
     }

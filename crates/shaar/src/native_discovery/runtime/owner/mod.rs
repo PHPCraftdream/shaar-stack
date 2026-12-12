@@ -25,6 +25,7 @@ use super::publisher::relay::{MirrorSpec, MirrorTiming, RelayMirror, RelayReader
 use super::publisher::{PublicationStatus, PublishError, PublisherState, SignedSnapshot};
 use crate::identity::Identity;
 use crate::identity::address_key::AddressKey;
+use crate::network::observe::SinkContext;
 use iroh_base::{EndpointId, TransportAddr};
 use iroh_dns::pkarr::SignedPacket;
 use tracing::instrument::WithSubscriber;
@@ -241,8 +242,14 @@ impl RuntimeOwner {
             watch::channel(PublicationStatus::Pending { generation: 0 });
         let (reflexive_tx, public_address) = watch::channel(None);
         let (hint_tx, punch_hint) = watch::channel(None);
+        // Both role-owned loops emit through the thread-local sink in their
+        // descendants (resolver probe/window/lookup lines); carry the role
+        // sink across each task boundary explicitly.
+        let context = SinkContext::capture();
         let reflexive = tokio::spawn(
-            resolver::reflexive_loop(
+            context
+                .clone()
+                .wrap(resolver::reflexive_loop(
                 reflexive_handle,
                 reflexive_target,
                 ReflexiveTally::new(),
@@ -252,11 +259,12 @@ impl RuntimeOwner {
                 },
                 reflexive_stop_receiver,
                 fast_reflexive,
-            )
-            .with_subscriber(dht_trace.clone()),
+                )
+                .with_subscriber(dht_trace.clone()),
+            )),
         );
         let publisher = tokio::spawn(
-            loop_state::publisher_loop(
+            context.wrap(loop_state::publisher_loop(
                 identity,
                 PublisherState::new(key)
                     .with_seal(address_key.as_ref().map(AddressKey::duplicate))
@@ -266,8 +274,9 @@ impl RuntimeOwner {
                 stop_receiver,
                 clock,
                 publication_tx,
-            )
-            .with_subscriber(dht_trace.clone()),
+                )
+                .with_subscriber(dht_trace.clone()),
+            )),
         );
         Ok(Self {
             commands,

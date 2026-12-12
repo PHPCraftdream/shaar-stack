@@ -57,14 +57,20 @@ type Lease = Option<(PathKind, Arc<dyn RouteLink>)>;
 type Workers = JoinSet<(PathKind, Result<ForwardStats, ForwardError>)>;
 
 /// Admits one TCP stream under the live lease and the worker cap.
-fn spawn_tcp_forward(lease: &Lease, workers: &mut Workers, stream: TcpStream) {
+fn spawn_tcp_forward(
+    lease: &Lease,
+    workers: &mut Workers,
+    stream: TcpStream,
+    context: &SinkContext,
+) {
     if let Some((kind, link)) = lease.as_ref() {
         let link = Arc::clone(link);
         let kind = *kind;
-        workers.spawn(async move {
+        let context = context.clone();
+        workers.spawn(context.wrap(async move {
             let result = link.forward(LocalForward::Tcp(stream)).await;
             (kind, result)
-        });
+        }));
     }
 }
 
@@ -72,7 +78,12 @@ fn spawn_tcp_forward(lease: &Lease, workers: &mut Workers, stream: TcpStream) {
 /// already-cancelled callers are skipped, and a missing lease answers
 /// `PathUnavailable` — never a remembered kind. No `ForwardStarted` is
 /// emitted: only raw TCP probes count as forward starts.
-fn spawn_tracked_forward(lease: &Lease, workers: &mut Workers, reply: OpenReply) {
+fn spawn_tracked_forward(
+    lease: &Lease,
+    workers: &mut Workers,
+    reply: OpenReply,
+    context: &SinkContext,
+) {
     if reply.is_closed() {
         return;
     }
@@ -80,10 +91,11 @@ fn spawn_tracked_forward(lease: &Lease, workers: &mut Workers, reply: OpenReply)
         Some((kind, link)) => {
             let link = Arc::clone(link);
             let kind = *kind;
-            workers.spawn(async move {
+            let context = context.clone();
+            workers.spawn(context.wrap(async move {
                 let result = link.forward(LocalForward::Tracked { kind, reply }).await;
                 (kind, result)
-            });
+            }));
         }
         None => {
             let _ = reply.send(Err(ForwardError::PathUnavailable));
@@ -99,6 +111,7 @@ pub(super) async fn run_parts(
     listen: SocketAddr,
     listening: &tokio::sync::watch::Sender<Option<SocketAddr>>,
     shutdown: &mut std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
+    context: SinkContext,
 ) -> Result<(), StartupError> {
     #[cfg(test)]
     emit_payload_acquired(parts.events.as_ref(), parts.payload.is_some());
@@ -194,7 +207,7 @@ pub(super) async fn run_parts(
                     Ingress::Tcp(accepted) => match accepted {
                         Ok((stream, _)) => {
                             accept_backoff.succeeded();
-                            spawn_tcp_forward(&parts.lease, &mut parts.workers, stream);
+                            spawn_tcp_forward(&parts.lease, &mut parts.workers, stream, &context);
                             #[cfg(test)]
                             if let Some((kind, _)) = parts.lease.as_ref() {
                                 emit(parts.events.as_ref(), RoleEvent::ForwardStarted(*kind));
@@ -213,7 +226,12 @@ pub(super) async fn run_parts(
                     },
                     Ingress::Tracked(request) => match request {
                         Some(reply) => {
-                            spawn_tracked_forward(&parts.lease, &mut parts.workers, reply);
+                            spawn_tracked_forward(
+                                &parts.lease,
+                                &mut parts.workers,
+                                reply,
+                                &context,
+                            );
                         }
                         // A closed tracked receiver disables only that ingress.
                         None => parts.openings = None,

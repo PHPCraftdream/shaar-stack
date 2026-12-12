@@ -14,6 +14,7 @@ use tokio::time::Instant;
 
 use crate::native_discovery::RecordError;
 use crate::native_discovery::runtime::owner::{LOOKUP_BOUND, ResolveError, RuntimeError};
+use crate::network::observe::SinkContext;
 use crate::startup::resources::Status;
 
 use super::{Describe, HeldLookup, HeldState, Shared};
@@ -155,7 +156,9 @@ impl<T: Send + 'static> HeldLookup<T> {
             stored_signal: tokio::sync::Notify::new(),
         });
         let state = std::sync::Arc::clone(&shared);
-        let task = tokio::spawn(async move {
+        // SDK child: carry the captured sink into the retrying task so its walk
+        // reports (`emit`) land on the same sink; JoinHandle ownership unchanged.
+        let task = tokio::spawn(SinkContext::capture().wrap(async move {
             let mut seen = state.changed.subscribe();
             let mut status = status;
             // Deadline and elapsed time run on the monotonic Tokio clock from before the
@@ -416,7 +419,7 @@ impl<T: Send + 'static> HeldLookup<T> {
                     return;
                 }
             }
-        });
+        }));
         Self {
             task: Some(task),
             shared,

@@ -215,9 +215,10 @@ impl<S: Fn(String) + Send + Sync + 'static> Subscriber for DhtTrace<S> {
 /// it to the library at construction. No global tracing subscriber is installed, so the
 /// embedding host keeps its own subscriber untouched (leaf SDK-TRACING-HOST-1).
 pub(crate) fn dht_trace_dispatch() -> tracing::Dispatch {
+    let context = super::SinkContext::capture();
     tracing::Dispatch::new(DhtTrace {
         start: Instant::now(),
-        sink: super::emit,
+        sink: move |line: String| context.emit(line),
         votes: &VOTES,
     })
 }

@@ -28,7 +28,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout_at};
 
 use crate::native_discovery::runtime::owner::{ResolvedAddresses, RuntimeError};
-use crate::network::observe::{client_lookup, duration_ms, emit};
+use crate::network::observe::{SinkContext, client_lookup, duration_ms, emit};
 use crate::startup::resources::{MAX_SNAPSHOT_ADDRESSES, SharedResources};
 
 #[path = "held_lookup_retry.rs"]
@@ -231,7 +231,9 @@ impl<T: Send + 'static> HeldLookup<T> {
             stored_signal: tokio::sync::Notify::new(),
         });
         let state = std::sync::Arc::clone(&shared);
-        let task = tokio::spawn(async move {
+        // SDK child (test-only seam): carry the captured sink into the lookup task
+        // so its late `emit` lands on the same sink; the JoinHandle is unchanged.
+        let task = tokio::spawn(SinkContext::capture().wrap(async move {
             let mut seen = state.changed.subscribe();
             // From the original lookup start, never from the dial that stopped waiting.
             let begun = Instant::now();
@@ -271,7 +273,7 @@ impl<T: Send + 'static> HeldLookup<T> {
                     }
                 }
             }
-        });
+        }));
         Self {
             task: Some(task),
             shared,

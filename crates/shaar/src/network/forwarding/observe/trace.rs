@@ -3,15 +3,29 @@
 
 use shaar_p2p::HitSilence;
 
-use std::{cell::RefCell, fmt, sync::Arc};
+use std::{
+    cell::RefCell,
+    fmt,
+    future::Future,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+};
 
 /// Receives one synchronous telemetry line from an SDK instance.
 ///
-/// For each sink-installed SDK thread, calls occur once per line and in production order on that
-/// thread; different SDK threads may call concurrently. A successful joined shutdown/wait releases
-/// the sink and makes further callbacks impossible. Dropping a running handle only requests
-/// best-effort shutdown, so callbacks may continue until its role thread ends. Keep callbacks quick,
-/// nonblocking, and nonpanicking; do not call back into the same instance.
+/// One sink is installed for one SDK role: its role thread calls it, its runtime
+/// workers call it with the context scoped per poll, and only its blocking
+/// closures explicitly wrapped with `SinkContext::wrap_blocking` carry the
+/// context to it; blocking submissions do not automatically inherit it. Calls occur
+/// once per line and in production order on each calling thread; different
+/// role threads may call concurrently. Tasks an application handler spawns
+/// on its own runtime are not SDK children and carry no sink scope. A
+/// successful joined shutdown/wait releases the sink and makes further
+/// callbacks impossible. Dropping a running handle only requests best-effort
+/// shutdown, so callbacks may continue until its role thread ends. Keep
+/// callbacks quick, nonblocking, and nonpanicking; do not call back into the
+/// same instance.
 pub trait LogSink: Send + Sync + 'static {
     fn line(&self, line: &str);
 }
@@ -57,6 +71,104 @@ pub(crate) fn current_sink() -> Option<SinkHandle> {
     CURRENT_SINK.with(|slot| slot.borrow().clone())
 }
 
+/// A snapshot of the current role's sink, carried across Tokio task and blocking boundaries.
+#[derive(Clone, Default)]
+pub(crate) struct SinkContext(Option<SinkHandle>);
+
+impl SinkContext {
+    pub(crate) fn capture() -> Self {
+        Self(current_sink())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_sink(sink: SinkHandle) -> Self {
+        Self(Some(sink))
+    }
+
+    pub(crate) fn from_sink_option(sink: Option<SinkHandle>) -> Self {
+        Self(sink)
+    }
+
+    /// Installs this context on a newly started runtime worker thread.
+    pub(crate) fn install(&self) {
+        CURRENT_SINK.with(|slot| *slot.borrow_mut() = self.0.clone());
+    }
+
+    /// Restores the prior thread value when its scoped poll or closure exits.
+    pub(crate) fn enter(&self) -> SinkGuard {
+        let previous = CURRENT_SINK.with(|slot| {
+            std::mem::replace(&mut *slot.borrow_mut(), self.0.clone())
+        });
+        SinkGuard(Some(previous))
+    }
+
+    /// Carries this context for each poll, including migration between runtime worker threads.
+    pub(crate) fn wrap<F: Future>(self, future: F) -> ContextFuture<F> {
+        ContextFuture {
+            context: self,
+            future: Some(Box::pin(future)),
+        }
+    }
+
+    /// Carries this context through a blocking closure and restores a reused thread afterward.
+    pub(crate) fn wrap_blocking<F, R>(self, job: F) -> impl FnOnce() -> R + Send + 'static
+    where
+        F: FnOnce() -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        move || {
+            let _guard = self.enter();
+            job()
+        }
+    }
+
+    /// Emits with the captured sink, independent of the callback thread's current role.
+    pub(crate) fn emit(&self, line: String) {
+        emit_with(&self.0, &line);
+    }
+}
+
+/// Restores the context that was active before a scoped poll or closure.
+pub(crate) struct SinkGuard(Option<Option<SinkHandle>>);
+
+impl Drop for SinkGuard {
+    fn drop(&mut self) {
+        if let Some(previous) = self.0.take() {
+            CURRENT_SINK.with(|slot| *slot.borrow_mut() = previous);
+        }
+    }
+}
+
+/// A future whose each poll — and its destruction on cancellation — runs
+/// under one captured role context.
+pub(crate) struct ContextFuture<F> {
+    context: SinkContext,
+    future: Option<Pin<Box<F>>>,
+}
+
+impl<F: Future> Future for ContextFuture<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let future = this
+            .future
+            .as_mut()
+            .expect("a wrapped future is polled before its drop");
+        let _guard = this.context.enter();
+        future.as_mut().poll(cx)
+    }
+}
+
+impl<F> Drop for ContextFuture<F> {
+    fn drop(&mut self) {
+        if let Some(future) = self.future.take() {
+            let _guard = self.context.enter();
+            drop(future);
+        }
+    }
+}
+
 pub fn emit(line: String) {
     emit_str(&line);
 }
@@ -64,7 +176,10 @@ pub fn emit(line: String) {
 /// The single stderr fallback of the crate: no sink is installed on this thread.
 #[allow(clippy::print_stderr)]
 pub(crate) fn emit_str(line: &str) {
-    let sink = current_sink();
+    emit_with(&current_sink(), line);
+}
+
+fn emit_with(sink: &Option<SinkHandle>, line: &str) {
     if let Some(sink) = sink {
         sink.0.line(line);
     } else {

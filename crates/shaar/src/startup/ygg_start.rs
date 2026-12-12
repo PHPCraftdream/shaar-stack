@@ -32,6 +32,7 @@ use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
 use crate::identity::Identity;
+use crate::network::observe::SinkContext;
 
 use super::StartupError;
 
@@ -323,7 +324,13 @@ pub(crate) fn start_ygg_same_identity(
         close_fault_for_tests: std::sync::atomic::AtomicBool::new(false),
     });
     let task_shared = Arc::clone(&shared);
-    let task = tokio::spawn(async move {
+    // The retained owner task emits link-change lines through `trace_links`;
+    // ordinary Tokio spawn does not inherit role context, so capture the
+    // caller's sink context (None when none is installed) and carry it into
+    // every poll of the spawned future. The JoinHandle/close behavior is
+    // unchanged.
+    let context = SinkContext::capture();
+    let task = tokio::spawn(context.wrap(async move {
         let config = YggConfig {
             seed: *seed,
             listen: Vec::new(),
@@ -374,7 +381,7 @@ pub(crate) fn start_ygg_same_identity(
             }
             None => Ok(()),
         }
-    });
+    }));
     RetainedYggStart {
         shared,
         shutdown_tx: Some(shutdown_tx),

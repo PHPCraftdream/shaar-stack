@@ -329,13 +329,25 @@ impl HitEndpoint {
     }
 
     /// The close of an endpoint that a session owned, started from the session's drop. A drop
+    /// inside a role runtime hands the close future to that role's cleanup facility, which the
+    /// role thread drains before it exits, so the joined teardown never cancels it. A drop
+    /// inside any other runtime detaches the spawned close on that runtime unjoined; a drop
     /// outside a runtime has nothing to run it on, and the endpoint is dropped instead.
+    ///
+    /// REMAINING GAP (narrowed, not closed): a drop on a foreign thread with
+    /// no role context and no runtime abandons the close outright, and a drop
+    /// on a plain blocking-pool thread inside a role runtime detaches an
+    /// unjoined spawn on that runtime. The role-owned facility cannot reach
+    /// those threads without a process-global registry, which stays out of
+    /// scope.
     pub(in crate::network) fn close_in_background(self) {
         // Detached before anything yields: a resume attaches a new endpoint to the same socket and
         // the two must never read it together.
         self.handle.detach();
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(self.close());
+        if let Err(close) = crate::network::cleanup::submit(self.close()) {
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn(close);
+            }
         }
     }
 }

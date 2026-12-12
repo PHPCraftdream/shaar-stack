@@ -249,6 +249,124 @@ impl fmt::Debug for Session {
     }
 }
 
+/// Per-role cleanup facility for detached session-close futures.
+///
+/// A `Session` dropped inside a role runtime detaches its endpoint drain, and
+/// nothing joined it: a role runtime torn down right after the role future
+/// ends could cancel the close while the joined shutdown is acknowledged.
+/// This module gives every role thread one role-owned queue for such close
+/// futures. Registration is synchronous and never blocks a `Drop`; the
+/// role runtime drains the queue to completion before its role thread exits,
+/// so the joined teardown acknowledgement always follows the drained closes.
+/// The queue itself is unbounded: no cap is proven from existing policy.
+///
+/// Scope: only threads that run under a role context can register (the role
+/// thread and its runtime workers install the same queue). A drop on a
+/// foreign thread or on a plain blocking-pool thread still falls back to the
+/// runtime-handle spawn or the plain endpoint drop, exactly as before.
+pub(crate) mod cleanup {
+    use std::cell::RefCell;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
+
+    type CloseFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+    pub(crate) type Queue = Arc<Mutex<Vec<CloseFuture>>>;
+
+    thread_local! {
+        static ROLE_CLEANUP: RefCell<Option<Queue>> = const { RefCell::new(None) };
+    }
+
+    /// Creates the queue one role thread shares with its runtime workers.
+    pub(crate) fn new_queue() -> Queue {
+        Arc::new(Mutex::new(Vec::new()))
+    }
+
+    /// Installs a role queue on the current thread; later registrations join it.
+    pub(crate) fn install(queue: &Queue) {
+        ROLE_CLEANUP.with(|slot| *slot.borrow_mut() = Some(Arc::clone(queue)));
+    }
+
+    /// Hands a close future to the role-owned facility on this thread. Returns
+    /// `Ok(())` when the future was queued for the role drain, or `Err(future)`
+    /// when no role context is installed, handing the future back so the caller's
+    /// previous fallbacks stay in charge. Never blocks and never polls the future.
+    pub(crate) fn submit(
+        future: impl Future<Output = ()> + Send + 'static,
+    ) -> Result<(), impl Future<Output = ()> + Send + 'static> {
+        let queue = ROLE_CLEANUP
+            .with(|slot| slot.borrow().as_ref().map(|queue| Arc::clone(queue)));
+        match queue {
+            Some(queue) => {
+                queue
+                    .lock()
+                    .expect("the cleanup queue is not poisoned")
+                    .push(Box::pin(future));
+                Ok(())
+            }
+            None => Err(future),
+        }
+    }
+
+    /// Drains every registered close future, including any enqueued while earlier
+    /// ones were awaited. Callers must have stopped every thread that can
+    /// register first (the role runtime is shut down by then), so an empty check
+    /// is final and the drain cannot race a late registration.
+    pub(crate) async fn drain(queue: Queue) {
+        loop {
+            let pending = queue
+                .lock()
+                .expect("the cleanup queue is not poisoned")
+                .drain(..)
+                .collect::<Vec<_>>();
+            if pending.is_empty() {
+                return;
+            }
+            for future in pending {
+                future.await;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn submit_without_a_role_context_is_rejected() {
+            assert!(submit(async {}).is_err());
+        }
+
+        #[test]
+        fn submit_and_drain_run_every_registered_future() {
+            let queue = new_queue();
+            install(&queue);
+            let (first_tx, first_rx) = tokio::sync::oneshot::channel::<&'static str>();
+            let (second_tx, second_rx) = tokio::sync::oneshot::channel::<&'static str>();
+            // Each registered future sends its own receipt once the drain runs it.
+            assert!(submit(async move {
+                let _ = first_tx.send("first");
+            })
+            .is_ok());
+            assert!(submit(async move {
+                let _ = second_tx.send("second");
+            })
+            .is_ok());
+            assert!(submit(async {}).is_ok());
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(drain(Arc::clone(&queue)));
+            // Nonblocking receipt checks: no sleeps, no awaiting the receivers.
+            assert_eq!(first_rx.try_recv(), Ok("first"));
+            assert_eq!(second_rx.try_recv(), Ok("second"));
+            assert!(queue.lock().unwrap().is_empty());
+            ROLE_CLEANUP.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+}
+
 #[cfg(test)]
 mod loss_tests {
     use iroh::endpoint::ApplicationClose;
