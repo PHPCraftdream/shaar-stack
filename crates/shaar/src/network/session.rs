@@ -258,7 +258,9 @@ impl fmt::Debug for Session {
 /// futures. Registration is synchronous and never blocks a `Drop`; the
 /// role runtime drains the queue to completion before its role thread exits,
 /// so the joined teardown acknowledgement always follows the drained closes.
-/// The queue itself is unbounded: no cap is proven from existing policy.
+/// The queue holds at most `MAX_QUEUED` closes: beyond that `submit` hands the
+/// future back and the caller's detached fallback takes over, so a long-lived
+/// role cannot accumulate close futures without bound.
 ///
 /// Scope: only threads that run under a role context can register (the role
 /// thread and its runtime workers install the same queue). A drop on a
@@ -269,6 +271,9 @@ pub(crate) mod cleanup {
     use std::future::Future;
     use std::pin::Pin;
     use std::sync::{Arc, Mutex};
+
+    /// Outstanding closes one role may queue for its drain.
+    const MAX_QUEUED: usize = 256;
 
     type CloseFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
     pub(crate) type Queue = Arc<Mutex<Vec<CloseFuture>>>;
@@ -297,10 +302,11 @@ pub(crate) mod cleanup {
         let queue = ROLE_CLEANUP.with(|slot| slot.borrow().as_ref().map(Arc::clone));
         match queue {
             Some(queue) => {
-                queue
-                    .lock()
-                    .expect("the cleanup queue is not poisoned")
-                    .push(Box::pin(future));
+                let mut pending = queue.lock().expect("the cleanup queue is not poisoned");
+                if pending.len() >= MAX_QUEUED {
+                    return Err(future);
+                }
+                pending.push(Box::pin(future));
                 Ok(())
             }
             None => Err(future),
@@ -334,6 +340,18 @@ pub(crate) mod cleanup {
         #[test]
         fn submit_without_a_role_context_is_rejected() {
             assert!(submit(async {}).is_err());
+        }
+
+        #[test]
+        fn a_full_queue_hands_the_future_back_to_the_caller() {
+            let queue = new_queue();
+            install(&queue);
+            for _ in 0..MAX_QUEUED {
+                assert!(submit(async {}).is_ok());
+            }
+            assert!(submit(async {}).is_err(), "the bound hands the future back");
+            assert_eq!(queue.lock().unwrap().len(), MAX_QUEUED);
+            ROLE_CLEANUP.with(|slot| *slot.borrow_mut() = None);
         }
 
         #[test]
