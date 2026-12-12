@@ -339,9 +339,10 @@ class AdvisoryContractTests(unittest.TestCase):
                 "--lock", str(lock), "--database", str(root / "missing")
             ]), 2)
 
-    def scan_crate(
-        self, versions, crate, advisory_bytes, filename="RUSTSEC-2024-0001.md"
-    ):
+    def scan_crate(self, versions, crate, advisory_bytes, filename=None):
+        if filename is None:
+            identifier = advisory_bytes.split(b'id = "', 1)[1].split(b'"', 1)[0]
+            filename = identifier.decode("ascii") + ".md"
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             lock = root / "Cargo.lock"
@@ -635,7 +636,8 @@ class AdvisoryContractTests(unittest.TestCase):
     def test_full_prerelease_targets_and_gating_still_match(self):
         self.assertTrue(AUDIT.matches_requirement("1.2.0-beta.1", ">=1.2.0-beta"))
         self.assertFalse(AUDIT.matches_requirement("1.2.0-beta.1", "=1.2.0"))
-        self.assertFalse(AUDIT.matches_requirement("1.2.0-beta.1", ">1.2.0-beta"))
+        self.assertTrue(AUDIT.matches_requirement("1.2.0-beta.1", ">1.2.0-beta"))
+        self.assertFalse(AUDIT.matches_requirement("1.2.0-beta", ">1.2.0-beta"))
         self.assertTrue(AUDIT.matches_requirement("1.3.0", ">1.2.0"))
 
     def test_partial_bounds_combine_in_comma_clauses(self):
