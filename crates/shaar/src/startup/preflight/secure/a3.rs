@@ -13,9 +13,9 @@
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddrV4};
 
+use super::BootstrapDnsFailure;
 use super::select::a3_resolver_for_test;
 use super::select::descriptor::{EndpointDesc, EndpointKind, OperatorId, ProviderId};
-use super::BootstrapDnsFailure;
 use super::tests::fixtures;
 use crate::startup::preflight::resolve::a3_seam;
 
@@ -58,11 +58,7 @@ impl WitnessHandle {
 
     /// Every accepted DNS question's wire bytes, in order.
     pub(crate) fn questions(&self) -> Vec<Vec<u8>> {
-        self.server
-            .questions
-            .lock()
-            .expect("fixture lock")
-            .clone()
+        self.server.questions.lock().expect("fixture lock").clone()
     }
 
     /// Every TLS SNI name seen at handshake, in order.

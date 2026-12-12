@@ -98,8 +98,7 @@ pub(in crate::startup::preflight::secure) struct FixtureServer {
     /// The full request URI seen by the DoH fixture (authority + path).
     pub(in crate::startup::preflight::secure) requests: Arc<Mutex<Vec<String>>>,
     /// Method, URI, accept header, and body bytes of every DoH request.
-    pub(in crate::startup::preflight::secure)
-    request_details: Arc<Mutex<Vec<DohRequestRecord>>>,
+    pub(in crate::startup::preflight::secure) request_details: Arc<Mutex<Vec<DohRequestRecord>>>,
     /// The TLS SNI name seen at handshake on every accepted connection.
     pub(in crate::startup::preflight::secure) sni: Arc<Mutex<Vec<String>>>,
     /// The accept-loop task; aborted on drop so no listener task survives
@@ -398,9 +397,7 @@ pub(in crate::startup::preflight::secure) async fn start_doh_on(
     let (ca, ca_key) = generate_ca();
     let (leaf, leaf_key) = generate_leaf(&ca, &ca_key, tls_name, false);
     let acceptor = server_config(&leaf, &ca, &leaf_key);
-    let listener = TcpListener::bind((host, 0))
-        .await
-        .expect("loopback bind");
+    let listener = TcpListener::bind((host, 0)).await.expect("loopback bind");
     let addr = loopback_v4(listener.local_addr().expect("local addr"));
     let questions = Arc::new(Mutex::new(Vec::new()));
     let opens = Arc::new(AtomicUsize::new(0));

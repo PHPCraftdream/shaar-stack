@@ -18,8 +18,8 @@ use crate::startup::role::{RoleEvent, RoleOptions, serve_server_with_events};
 
 use super::super::fixtures::{
     ROLE_BUDGET, admit_and_capture, arm_client_on_peer, bootstrap_v4, client_role_config,
-    dead_relay_address, echo_target, forward_and_echo, identity, pin_role, pub_key_hex, role_logs,
-    reserve_tcp_port, reserve_udp_port, server_role_config, start_listener,
+    dead_relay_address, echo_target, forward_and_echo, identity, pin_role, pub_key_hex,
+    reserve_tcp_port, reserve_udp_port, role_logs, server_role_config, start_listener,
 };
 use super::helpers::{assert_client_binds_released, assert_key_released_once};
 

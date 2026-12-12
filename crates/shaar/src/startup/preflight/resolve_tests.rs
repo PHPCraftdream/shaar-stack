@@ -515,10 +515,7 @@ async fn the_installed_witness_resolves_without_any_system_lookup() {
         );
         assert!(!requests.is_empty(), "the witness answered a real GET");
         assert!(
-            witness
-                .snis()
-                .iter()
-                .all(|name| name == witness.tls_name()),
+            witness.snis().iter().all(|name| name == witness.tls_name()),
             "the witness saw its own TLS identity as SNI"
         );
     }
