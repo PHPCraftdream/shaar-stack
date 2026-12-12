@@ -10,9 +10,9 @@
 //! includes resolver selection and exposes no public re-exports.
 
 #[allow(dead_code)]
-mod select;
-#[allow(dead_code)]
 mod catalog;
+#[allow(dead_code)]
+mod select;
 
 mod transport;
 mod wire;

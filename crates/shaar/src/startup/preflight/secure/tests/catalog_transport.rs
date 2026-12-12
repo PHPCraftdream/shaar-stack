@@ -21,14 +21,18 @@ fn expected_question() -> Vec<u8> {
 /// Encode with RFC 4648's URL-safe alphabet and no padding, mirroring the
 /// transport's GET encoding without widening any transport visibility.
 fn base64url_no_pad(input: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::new();
     for chunk in input.chunks(3) {
         let bits = (u32::from(chunk[0]) << 16)
             | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
             | u32::from(*chunk.get(2).unwrap_or(&0));
-        let digits = [(bits >> 18) & 63, (bits >> 12) & 63, (bits >> 6) & 63, bits & 63];
+        let digits = [
+            (bits >> 18) & 63,
+            (bits >> 12) & 63,
+            (bits >> 6) & 63,
+            bits & 63,
+        ];
         let used = chunk.len() + 1;
         out.extend(digits[..used].iter().map(|d| ALPHABET[*d as usize] as char));
     }
@@ -38,11 +42,15 @@ fn base64url_no_pad(input: &[u8]) -> String {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn selected_catalog_get_sends_exact_question_and_fixed_path() {
     let catalog = embedded().expect("embedded catalog");
-    let endpoint = catalog.descriptors.iter().find(|endpoint| {
-        matches!(endpoint.kind, EndpointKind::DohGet { .. })
-            && endpoint.tls_name == "dns.google"
-            && endpoint.ip == Ipv4Addr::new(8, 8, 8, 8)
-    }).expect("catalog GET endpoint");
+    let endpoint = catalog
+        .descriptors
+        .iter()
+        .find(|endpoint| {
+            matches!(endpoint.kind, EndpointKind::DohGet { .. })
+                && endpoint.tls_name == "dns.google"
+                && endpoint.ip == Ipv4Addr::new(8, 8, 8, 8)
+        })
+        .expect("catalog GET endpoint");
     let route = match &endpoint.kind {
         EndpointKind::DohGet { path } => path.clone(),
         _ => unreachable!("selected endpoint is DoH GET"),
@@ -76,7 +84,10 @@ async fn selected_catalog_get_sends_exact_question_and_fixed_path() {
     assert_eq!(records[0].method, "GET");
     assert_eq!(records[0].uri, expected_uri);
     assert_eq!(records[0].body, Vec::<u8>::new());
-    assert_eq!(server.questions.lock().expect("fixture lock").as_slice(), &[question]);
+    assert_eq!(
+        server.questions.lock().expect("fixture lock").as_slice(),
+        &[question]
+    );
     assert_eq!(
         server.sni.lock().expect("fixture lock").as_slice(),
         &[fixtures::TLS_NAME.to_owned()]
