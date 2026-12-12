@@ -14,8 +14,11 @@ use tokio::time::Instant;
 use crate::config::{BootstrapDns, NetworkSettings, ServerConfig, ServerOverrides};
 use crate::startup::StartupError;
 use crate::startup::preflight::secure::BootstrapDnsFailure;
+use crate::startup::preflight::secure::a3;
 
-use super::{RESOLVE_DEADLINE, dispatch_mode, resolve_verified_with, resolve_with};
+use super::{
+    RESOLVE_DEADLINE, a3_seam, dispatch_mode, resolve_network, resolve_verified_with, resolve_with,
+};
 
 type ModeResult = Result<Option<NetworkSettings>, StartupError>;
 
@@ -425,4 +428,98 @@ async fn verified_reports_the_first_failure_in_configuration_order() {
         StartupError::BootstrapDns(BootstrapDnsFailure::NoQuorum),
         "the first configured name's class wins"
     );
+}
+
+// ---------------------------------------------------------------------------
+// The A3 seam (cfg(test) only): identity by default, one installed entry
+// only, and the production verified path never enters the system mode.
+// ---------------------------------------------------------------------------
+
+/// The pure remap oracle: absent entries are identity (a loopback answer can
+/// never be smuggled through an uninstalled seam), exactly the installed
+/// entry remaps, and forgetting the entry restores identity.
+#[test]
+fn the_a3_seam_remaps_only_its_installed_entry_and_defaults_to_identity() {
+    // The exclusive A3 seam scope: this test mutates the global remap table,
+    // so it must hold the serial lock and get the full reset on drop, just
+    // like every other seam consumer in the campaign.
+    let _scope = a3_seam::ScopeGuard::acquire();
+    let loopback = Ipv4Addr::new(127, 0, 0, 1);
+    let public = Ipv4Addr::new(198, 51, 100, 7);
+    assert_eq!(a3_seam::apply(loopback), loopback, "no entry: identity");
+    assert_eq!(a3_seam::apply(public), public, "no entry: identity");
+    a3_seam::install_remap(public, SocketAddrV4::new(loopback, 6881));
+    assert_eq!(a3_seam::apply(public), loopback, "the installed entry maps");
+    assert_eq!(
+        a3_seam::apply(loopback),
+        loopback,
+        "a loopback answer is never an installed key"
+    );
+    assert!(a3_seam::applications() >= 1, "the remap was counted");
+    a3_seam::forget_remap(public);
+    assert_eq!(a3_seam::apply(public), public, "the entry is gone");
+}
+
+/// The production verified path with the seam resolver installed resolves
+/// through the owned witnesses and NEVER attempts a system lookup (spy):
+/// the system-mode spy counter stays flat and both fixtures saw the GET.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_installed_witness_resolves_without_any_system_lookup() {
+    // The exclusive A3 seam scope: serialized against other seam consumers
+    // and fully reset on drop, so the installed resolver, the remap table,
+    // the counters, and the registered bootstrap names never outlive this
+    // test. The guard survives the awaited body without a `Send` bound.
+    let _a3_seam_scope = a3_seam::ScopeGuard::acquire();
+    let first = a3::start_witness(
+        Ipv4Addr::new(127, 0, 0, 1),
+        "probe-a.probe-a.test".to_owned(),
+        a3::doh_mode_get_answer(),
+    )
+    .await;
+    let second = a3::start_witness(
+        Ipv4Addr::new(127, 0, 1, 1),
+        "probe-b.probe-b.test".to_owned(),
+        a3::doh_mode_get_answer(),
+    )
+    .await;
+    a3::install_witness_resolver(&[&first, &second]);
+    let settings = network(&["a3-seam.probe.test:6881"]);
+    a3_seam::register_bootstrap_name("a3-seam.probe.test".to_owned());
+    assert_eq!(settings.bootstrap_dns(), BootstrapDns::Verified);
+    let system_before = a3_seam::system_lookups();
+    let resolved = resolve_network(Some(&settings))
+        .await
+        .expect("the production verified path resolves through the witnesses")
+        .expect("the host name resolved");
+    let mainline = resolved.mainline().unwrap();
+    assert!(
+        !mainline.bootstrap().is_empty(),
+        "the witness pair agreed on an address"
+    );
+    assert_eq!(
+        mainline.bootstrap()[0].port(),
+        6881,
+        "the configured port is attached to the agreed answer"
+    );
+    assert!(mainline.hosts().is_empty(), "the host name was consumed");
+    assert_eq!(
+        a3_seam::system_lookups(),
+        system_before,
+        "the verified path never attempts a system lookup"
+    );
+    for witness in [&first, &second] {
+        let requests = witness.requests();
+        assert!(
+            requests.iter().all(|(method, _)| method == "GET"),
+            "the witness saw only GET attempts: {requests:?}"
+        );
+        assert!(!requests.is_empty(), "the witness answered a real GET");
+        assert!(
+            witness
+                .snis()
+                .iter()
+                .all(|name| name == witness.tls_name()),
+            "the witness saw its own TLS identity as SNI"
+        );
+    }
 }
