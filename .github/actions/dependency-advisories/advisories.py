@@ -21,12 +21,27 @@ VERSION_RE = re.compile(
     r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
     r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?\Z"
 )
+TARGET_RE = re.compile(
+    r"(0|[1-9][0-9]*)(?:\.(0|[1-9][0-9]*)(?:\.(0|[1-9][0-9]*))?)?"
+    r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?\Z"
+)
 RANGE_RE = re.compile(r"(>=|<=|>|<|=|\^|~)?\s*(\S+)\Z")
 FENCE_RE = re.compile(r"(?m)^```toml\s*\r?\n(.*?)^```\s*$", re.DOTALL)
 
 
 class ScanError(Exception):
     """A lock or database error that prevents a complete scan."""
+
+
+class Bounds:
+    """Half-open or closed interval endpoints computed from one comparator."""
+
+    def __init__(self, lower, lower_inclusive, upper, upper_inclusive):
+        self.lower = lower
+        self.lower_inclusive = lower_inclusive
+        self.upper = upper
+        self.upper_inclusive = upper_inclusive
 
 
 @dataclass(frozen=True)
@@ -41,23 +56,38 @@ class Version:
         return (self.major, self.minor, self.patch)
 
 
+def _parse_prerelease(raw):
+    parts = raw.split(".")
+    if any(not part for part in parts):
+        raise ValueError("invalid prerelease")
+    if any(part.isdigit() and len(part) > 1 and part[0] == "0" for part in parts):
+        raise ValueError("numeric prerelease identifiers cannot have leading zeroes")
+    return tuple(int(part) if part.isdigit() else part for part in parts)
+
+
 def parse_version(value):
+    """Parse a strict three-component semantic version (lock candidates)."""
     if not isinstance(value, str):
         raise ValueError("version must be text")
     match = VERSION_RE.fullmatch(value)
     if not match:
         raise ValueError("invalid semantic version")
     major, minor, patch = (int(match.group(i)) for i in (1, 2, 3))
-    raw_pre = match.group(4)
-    identifiers = ()
-    if raw_pre is not None:
-        parts = raw_pre.split(".")
-        if any(not part for part in parts):
-            raise ValueError("invalid prerelease")
-        if any(part.isdigit() and len(part) > 1 and part[0] == "0" for part in parts):
-            raise ValueError("numeric prerelease identifiers cannot have leading zeroes")
-        identifiers = tuple(int(part) if part.isdigit() else part for part in parts)
+    identifiers = () if match.group(4) is None else _parse_prerelease(match.group(4))
     return Version(major, minor, patch, identifiers)
+
+
+def parse_requirement_target(value):
+    """Parse a requirement target of one, two, or three components."""
+    match = TARGET_RE.fullmatch(value)
+    if not match:
+        raise ValueError("invalid requirement version")
+    components = 1 + (match.group(2) is not None) + (match.group(3) is not None)
+    if components < 3 and match.group(4) is not None:
+        raise ValueError("invalid requirement version")
+    major, minor, patch = (int(match.group(i) or 0) for i in (1, 2, 3))
+    identifiers = () if match.group(4) is None else _parse_prerelease(match.group(4))
+    return Version(major, minor, patch, identifiers), components
 
 
 def compare_versions(left, right):
@@ -85,24 +115,59 @@ def compare_versions(left, right):
     )
 
 
+def _next_component(major, minor, patch, components):
+    if components == 1:
+        return Version(major + 1, 0, 0, ())
+    if components == 2:
+        return Version(major, minor + 1, 0, ())
+    return Version(major, minor, patch + 1, ())
+
+
 def _parse_comparator(text):
     match = RANGE_RE.fullmatch(text.strip())
     if not match:
         raise ValueError("invalid version requirement")
     operator = match.group(1) or "^"
-    version = parse_version(match.group(2))
-    if operator == "^":
-        if version.major:
+    version, components = parse_requirement_target(match.group(2))
+    if operator == ">=":
+        bounds = Bounds(version, True, None, False)
+    elif operator == ">":
+        if components < 3:
+            bounds = Bounds(_next_component(*version.core, components), True, None, False)
+        else:
+            bounds = Bounds(version, False, None, False)
+    elif operator == "<=":
+        if components < 3:
+            bounds = Bounds(None, False, _next_component(*version.core, components), False)
+        else:
+            bounds = Bounds(None, False, version, True)
+    elif operator == "<":
+        bounds = Bounds(None, False, version, False)
+    elif operator == "=":
+        if components < 3:
+            upper = _next_component(*version.core, components)
+            bounds = Bounds(version, True, upper, False)
+        else:
+            bounds = Bounds(version, True, version, True)
+    elif operator == "~":
+        if components < 2:
+            upper = Version(version.major + 1, 0, 0, ())
+        else:
+            upper = Version(version.major, version.minor + 1, 0, ())
+        bounds = Bounds(version, True, upper, False)
+    else:
+        if components < 2 or version.major:
+            upper = Version(version.major + 1, 0, 0, ())
+        elif components < 3:
+            upper = Version(0, version.minor + 1, 0, ())
+        elif version.major:
             upper = Version(version.major + 1, 0, 0, ())
         elif version.minor:
             upper = Version(0, version.minor + 1, 0, ())
         else:
             upper = Version(0, 0, version.patch + 1, ())
-    elif operator == "~":
-        upper = Version(version.major, version.minor + 1, 0, ())
-    else:
-        upper = None
-    return operator, version, upper
+        bounds = Bounds(version, True, upper, False)
+    return version, bounds
 
 
 def matches_requirement(candidate, requirement):
@@ -112,26 +177,18 @@ def matches_requirement(candidate, requirement):
         raise ValueError("requirement must be nonempty text")
     comparators = [_parse_comparator(part) for part in requirement.split(",")]
     if version.prerelease and not any(
-        ref.prerelease and ref.core == version.core
-        for _, ref, _ in comparators
+        ref.prerelease and ref.core == version.core for ref, _ in comparators
     ):
         return False
-    for operator, ref, upper in comparators:
-        ordering = compare_versions(version, ref)
-        if operator == ">=" and ordering < 0:
-            return False
-        if operator == ">" and ordering <= 0:
-            return False
-        if operator == "<" and ordering >= 0:
-            return False
-        if operator == "<=" and ordering > 0:
-            return False
-        if operator == "=" and ordering != 0:
-            return False
-        if operator in {"^", "~"} and (
-            ordering < 0 or compare_versions(version, upper) >= 0
-        ):
-            return False
+    for _, bounds in comparators:
+        if bounds.lower is not None:
+            ordering = compare_versions(version, bounds.lower)
+            if ordering < 0 or (ordering == 0 and not bounds.lower_inclusive):
+                return False
+        if bounds.upper is not None:
+            ordering = compare_versions(version, bounds.upper)
+            if ordering > 0 or (ordering == 0 and not bounds.upper_inclusive):
+                return False
     return True
 
 
@@ -295,7 +352,8 @@ def _database_root(path):
 
 
 def scan(lock_path, database_path):
-    """Return vulnerability records, warning records, and malformed-file notices."""
+    """Return vulnerability records, warning records, skipped counts, and
+    malformed-file notices."""
     lock_bytes, locked = _load_lock(lock_path)
     remaining = MAX_TOTAL_BYTES - len(lock_bytes)
     if remaining < 0:
@@ -313,6 +371,7 @@ def scan(lock_path, database_path):
     vulnerabilities = []
     warnings = []
     malformed = []
+    withdrawn = 0
     candidate_count = 0
     for package in sorted(locked):
         if not _safe_name(package):
@@ -367,6 +426,7 @@ def scan(lock_path, database_path):
                 malformed.append(f"{path}: {exc}")
                 continue
             if advisory["withdrawn"]:
+                withdrawn += 1
                 continue
             kind = _kind(advisory["informational"])
             for version in sorted(locked[package], key=cmp_to_key(compare_versions)):
@@ -385,7 +445,8 @@ def scan(lock_path, database_path):
                     vulnerabilities.append(record)
                 else:
                     warnings.append(record)
-    return vulnerabilities, warnings, malformed
+    skipped = len(malformed) + withdrawn
+    return vulnerabilities, warnings, skipped, malformed
 
 
 def _version_text(version):
@@ -395,13 +456,14 @@ def _version_text(version):
     return value
 
 
-def format_report(vulnerabilities, warnings):
+def format_report(vulnerabilities, warnings, skipped=0):
     lines = ["vulnerabilities:"]
     lines.extend(vulnerabilities)
     lines.append("warnings:")
     lines.extend(warnings)
     lines.append(
-        f"summary: vulnerabilities={len(vulnerabilities)} warnings={len(warnings)}"
+        f"summary: vulnerabilities={len(vulnerabilities)} "
+        f"warnings={len(warnings)} skipped={skipped}"
     )
     return "\n".join(lines)
 
@@ -412,13 +474,13 @@ def main(argv=None):
     parser.add_argument("--database", required=True, help="cloned advisory-db root")
     args = parser.parse_args(argv)
     try:
-        vulnerabilities, warnings, malformed = scan(args.lock, args.database)
+        vulnerabilities, warnings, skipped, malformed = scan(args.lock, args.database)
     except ScanError as exc:
         print(f"RustSec scan error: {exc}", file=sys.stderr)
         return 2
     for message in malformed:
         print(f"RustSec malformed advisory skipped: {message}", file=sys.stderr)
-    print(format_report(vulnerabilities, warnings))
+    print(format_report(vulnerabilities, warnings, skipped))
     return 0
 
 
