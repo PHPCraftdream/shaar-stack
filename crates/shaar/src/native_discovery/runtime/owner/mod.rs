@@ -261,7 +261,7 @@ impl RuntimeOwner {
                 fast_reflexive,
                 )
                 .with_subscriber(dht_trace.clone()),
-            )),
+            ),
         );
         let publisher = tokio::spawn(
             context.wrap(loop_state::publisher_loop(
@@ -276,7 +276,7 @@ impl RuntimeOwner {
                 publication_tx,
                 )
                 .with_subscriber(dht_trace.clone()),
-            )),
+            ),
         );
         Ok(Self {
             commands,
