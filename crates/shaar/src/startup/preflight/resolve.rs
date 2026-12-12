@@ -221,7 +221,7 @@ pub(crate) mod a3_seam {
     use std::sync::{Mutex, MutexGuard, OnceLock};
 
     use super::BootstrapDnsFailure;
-    use super::secure::VerifiedResolver;
+    use crate::startup::preflight::secure::VerifiedResolver;
 
     /// One shared seam state; only the A3 campaign and its assertions touch
     /// it, and an empty state behaves exactly like the production path.
