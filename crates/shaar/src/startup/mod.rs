@@ -15,6 +15,7 @@ mod role;
 pub(crate) mod ygg_start;
 
 pub use facade::{BudgetError, ServerBudget};
+pub use preflight::BootstrapDnsFailure;
 pub use preflight::MAX_STARTUP_APP_PEERS;
 #[cfg(test)]
 pub(crate) use preflight::{preflight_client, preflight_server};
@@ -119,6 +120,10 @@ pub enum StartupError {
     /// resolve within the deadline and no numeric entry is configured. Names the
     /// field only; host names and resolver text are withheld.
     BootstrapUnresolved,
+    /// Verified bootstrap DNS resolution failed with no usable endpoint left.
+    /// Carries only the redacted [`BootstrapDnsFailure`] class: no host name,
+    /// address, or upstream text.
+    BootstrapDns(BootstrapDnsFailure),
     /// The configuration's program budget fields could not be attached:
     /// a typed [`BudgetError`] (the `program_threads` refusal, a
     /// `program_streams` conflict, a registration or activation failure).
@@ -156,6 +161,7 @@ impl fmt::Display for StartupError {
                 f,
                 "no bootstrap host of `network.mainline.bootstrap` could be resolved"
             ),
+            Self::BootstrapDns(class) => write!(f, "{class}"),
             Self::Budget(error) => write!(f, "program budget: {error}"),
         }
     }

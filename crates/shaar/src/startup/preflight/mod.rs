@@ -24,6 +24,10 @@ pub(crate) mod resolve;
 #[allow(dead_code)]
 mod secure;
 
+// The verified bootstrap failure class is re-exported publicly: it is the
+// typed payload of the public `StartupError::BootstrapDns`.
+pub use secure::BootstrapDnsFailure;
+
 /// Matches the signaling admission bound (`crate::network::signaling::check_peers`).
 pub const MAX_STARTUP_APP_PEERS: usize = 16;
 

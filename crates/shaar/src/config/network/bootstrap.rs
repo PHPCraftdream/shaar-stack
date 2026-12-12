@@ -9,6 +9,31 @@ use std::str::FromStr;
 
 use super::super::error::{ConfigError, ValidationKind};
 
+/// How the composed startup resolves bootstrap host names. `Verified` (the
+/// default) resolves through the embedded encrypted-resolver catalog only and
+/// never falls back to the system resolver; `System` is the only mode that
+/// invokes the system resolver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootstrapDns {
+    /// Encrypted catalog resolution (two independent witnesses agree).
+    Verified,
+    /// Plain system resolver lookup.
+    System,
+}
+
+/// Parses the `network.bootstrap_dns` spelling; the rejected text is never
+/// echoed.
+pub(crate) fn parse_bootstrap_dns(
+    field: &'static str,
+    text: &str,
+) -> Result<BootstrapDns, ConfigError> {
+    match text {
+        "verified" => Ok(BootstrapDns::Verified),
+        "system" => Ok(BootstrapDns::System),
+        _ => Err(ConfigError::validation(field, ValidationKind::InvalidEnum)),
+    }
+}
+
 /// RFC 1035 bounds on a whole name and on one label.
 const MAX_NAME: usize = 253;
 const MAX_LABEL: usize = 63;

@@ -20,7 +20,7 @@ use super::raw::{parse_socket_addr, require_dial_destination};
 use crate::native_discovery::runtime::publisher::relay::{MAX_RELAYS, RelayUrl};
 
 mod bootstrap;
-pub use bootstrap::BootstrapHost;
+pub use bootstrap::{BootstrapDns, BootstrapHost};
 
 /// The libp2p peer identity of the configured signaling relay, as the base58 text of
 /// the configuration. The backend identity type is reachable only inside the crate.
@@ -89,6 +89,9 @@ const MAX_YGG_PEERS: usize = 4;
 pub(crate) struct NetworkFile {
     #[serde(default)]
     mainline: Option<MainlineFile>,
+    /// How bootstrap host names are resolved; omitted means `verified`.
+    #[serde(default)]
+    bootstrap_dns: Option<String>,
     #[serde(default)]
     signaling: Option<SignalingFile>,
     #[serde(default)]
@@ -135,6 +138,8 @@ pub struct NetworkSettings {
     mainline: Option<MainlineNetwork>,
     signaling: Option<SignalingNetwork>,
     ygg: Option<YggNetwork>,
+    /// Bootstrap resolution mode; `Verified` never touches the system resolver.
+    bootstrap_dns: BootstrapDns,
 }
 
 impl fmt::Debug for NetworkSettings {
@@ -144,6 +149,7 @@ impl fmt::Debug for NetworkSettings {
             .field("mainline", &self.mainline)
             .field("signaling", &self.signaling)
             .field("ygg", &self.ygg.as_ref().map(|y| y.peers.len()))
+            .field("bootstrap_dns", &self.bootstrap_dns)
             .finish()
     }
 }
@@ -164,12 +170,18 @@ impl NetworkSettings {
         self.ygg.as_ref()
     }
 
+    /// How bootstrap host names are resolved (`verified` by default).
+    pub fn bootstrap_dns(&self) -> BootstrapDns {
+        self.bootstrap_dns
+    }
+
     /// The same settings with another Mainline section (bootstrap resolution).
     pub(crate) fn with_mainline(&self, mainline: MainlineNetwork) -> NetworkSettings {
         NetworkSettings {
             mainline: Some(mainline),
             signaling: self.signaling.clone(),
             ygg: self.ygg.clone(),
+            bootstrap_dns: self.bootstrap_dns,
         }
     }
 }
@@ -290,11 +302,18 @@ fn parse_socket_addr_v4(field: &'static str, value: &str) -> Result<SocketAddrV4
     }
 }
 
+/// Field path of the bootstrap resolution mode; errors name it, never the value.
+const FIELD_BOOTSTRAP_DNS: &str = "network.bootstrap_dns";
+
 /// Validate the shared network object; `None` keeps the legacy
 /// direct-only contract.
 pub(crate) fn parse(raw: Option<NetworkFile>) -> Result<Option<NetworkSettings>, ConfigError> {
     let Some(raw) = raw else {
         return Ok(None);
+    };
+    let bootstrap_dns = match raw.bootstrap_dns.as_deref() {
+        Some(text) => bootstrap::parse_bootstrap_dns(FIELD_BOOTSTRAP_DNS, text)?,
+        None => BootstrapDns::Verified,
     };
     let mainline = match raw.mainline {
         Some(mainline) => Some(parse_mainline(mainline)?),
@@ -327,6 +346,7 @@ pub(crate) fn parse(raw: Option<NetworkFile>) -> Result<Option<NetworkSettings>,
         mainline,
         signaling,
         ygg,
+        bootstrap_dns,
     }))
 }
 

@@ -595,6 +595,7 @@ fn loading_error_carries_numeric_location_only() {
         kind: "syntax",
         line: Some(3),
         offset: Some(17),
+        field: None,
     };
     let d = p.to_string();
     assert!(d.contains("line 3") && d.contains("offset 17"));
