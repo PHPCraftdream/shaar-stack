@@ -17,7 +17,7 @@
 //! The parent module already allows dead code for this not-yet-wired layer.
 
 mod cache;
-mod descriptor;
+pub(super) mod descriptor;
 mod engine;
 mod health;
 mod outcome;

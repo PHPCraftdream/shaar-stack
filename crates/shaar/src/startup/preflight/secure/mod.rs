@@ -11,6 +11,8 @@
 
 #[allow(dead_code)]
 mod select;
+#[allow(dead_code)]
+mod catalog;
 
 mod transport;
 mod wire;

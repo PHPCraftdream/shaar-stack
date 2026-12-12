@@ -117,6 +117,7 @@ RULES = (
     ("crates/shaar/src/native_discovery/", ("native-discovery",)),
     ("crates/shaar/src/path/", ("sdk-path",)),
     ("crates/shaar/src/startup/preflight/secure/select/", ("sdk-startup",)),
+    ("crates/shaar/src/startup/preflight/secure/catalog/", ("sdk-startup",)),
     ("crates/shaar/src/startup/role/server/dispatch/tests/", ("server-dispatch",)),
     (
         "crates/shaar/src/startup/role/server/dispatch/dispatch_tests.rs",
@@ -253,6 +254,10 @@ def select(paths, *, full=False):
             raise ValueError("Invalid changed path")
         if full:
             owned = ["full"]
+        elif path == "crates/shaar/resolver-catalog/entries/eligible.json":
+            flags["resolver"] = True
+            add(target("shaar", SUITES["sdk-startup"][1]))
+            owned = ["resolver", "sdk-startup"]
         elif path.startswith("crates/shaar/resolver-catalog/"):
             flags["resolver"] = True
             owned = ["resolver"]
