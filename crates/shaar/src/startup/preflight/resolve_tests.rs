@@ -15,7 +15,9 @@ use crate::config::{BootstrapDns, NetworkSettings, ServerConfig, ServerOverrides
 use crate::startup::StartupError;
 use crate::startup::preflight::secure::BootstrapDnsFailure;
 
-use super::{ModeFuture, RESOLVE_DEADLINE, dispatch_mode, resolve_verified_with, resolve_with};
+use super::{RESOLVE_DEADLINE, dispatch_mode, resolve_verified_with, resolve_with};
+
+type ModeResult = Result<Option<NetworkSettings>, StartupError>;
 
 /// The batch deadline used by every test.
 fn deadline() -> Instant {
@@ -37,7 +39,7 @@ fn network_with_mode(mode: Option<&str>, entries: &[&str]) -> NetworkSettings {
         "target: 127.0.0.1:9000\nnetwork: {{\n{mode_line}    mainline: {{\n        bootstrap: [\n{lines}",
         "        ]\n    }}\n    signaling: {{\n        bind: 0.0.0.0:0\n    }}\n",
         "    ygg: {{\n        peers: [\n            tcp://127.0.0.1:9001\n        ]\n    }}\n}}\n"
-    ));
+    ), mode_line = mode_line, lines = lines);
     ServerConfig::from_text(&text, &ServerOverrides::default())
         .unwrap()
         .network()
@@ -79,7 +81,7 @@ async fn table(name: String, port: u16) -> io::Result<Vec<SocketAddr>> {
 /// Verified seam: fixed answers by host name; unlisted names report `NoQuorum`.
 fn verified_table(
     answers: &'static [(&'static str, [u8; 4])],
-) -> impl Fn(&str) -> Pin<Box<dyn Future<Output = Result<Ipv4Addr, BootstrapDnsFailure>> + 'static>>
+) -> impl for<'a> Fn(&'a str) -> Pin<Box<dyn Future<Output = Result<Ipv4Addr, BootstrapDnsFailure>> + 'a>>
 {
     move |name: &str| {
         let name = name.to_owned();
@@ -98,10 +100,10 @@ fn verified_table(
 /// used as the spy of the mode opposite to the one under test.
 fn spy_handler<'a>(
     calls: &'a Cell<u32>,
-) -> impl FnOnce(&NetworkSettings, Instant) -> ModeFuture<'a> {
-    |_network: &NetworkSettings, _deadline: Instant| {
+) -> impl FnOnce(NetworkSettings, Instant) -> std::future::Ready<ModeResult> + 'a {
+    move |_network: NetworkSettings, _deadline: Instant| {
         calls.set(calls.get() + 1);
-        Box::pin(async { Ok(None) })
+        std::future::ready(Ok(None))
     }
 }
 
@@ -109,10 +111,10 @@ fn spy_handler<'a>(
 /// failing the mode loudly; the counter is per test.
 fn wrong_handler<'a>(
     calls: &'a Cell<u32>,
-) -> impl FnOnce(&NetworkSettings, Instant) -> ModeFuture<'a> {
-    |_network: &NetworkSettings, _deadline: Instant| {
+) -> impl FnOnce(NetworkSettings, Instant) -> std::future::Ready<ModeResult> + 'a {
+    move |_network: NetworkSettings, _deadline: Instant| {
         calls.set(calls.get() + 1);
-        Box::pin(async { Err(StartupError::NetworkRequired) })
+        std::future::ready(Err(StartupError::NetworkRequired))
     }
 }
 
@@ -160,7 +162,7 @@ async fn explicit_system_mode_resolves_every_host_after_the_numeric_entries() {
         Some(&settings),
         deadline(),
         wrong_handler(&wrong),
-        |network, deadline| Box::pin(resolve_with(network, deadline, table)),
+        |network, deadline| async move { resolve_with(&network, deadline, table).await },
     )
     .await
     .unwrap()
@@ -193,7 +195,7 @@ async fn failed_system_hosts_are_skipped_and_duplicates_dropped() {
         Some(&settings),
         deadline(),
         wrong_handler(&wrong),
-        |network, deadline| Box::pin(resolve_with(network, deadline, table)),
+        |network, deadline| async move { resolve_with(&network, deadline, table).await },
     )
     .await
     .unwrap()
@@ -215,7 +217,7 @@ async fn no_usable_system_entry_fails_with_a_redacted_error() {
         Some(&settings),
         deadline(),
         wrong_handler(&wrong),
-        |network, deadline| Box::pin(resolve_with(network, deadline, table)),
+        |network, deadline| async move { resolve_with(&network, deadline, table).await },
     )
     .await
     .unwrap_err();
@@ -236,13 +238,14 @@ async fn a_system_lookup_that_never_answers_ends_at_the_shared_deadline() {
         Some(&settings),
         deadline,
         wrong_handler(&wrong),
-        |network, deadline| {
-            Box::pin(resolve_with(network, deadline, |name, port| async move {
+        |network, deadline| async move {
+            resolve_with(&network, deadline, |name, port| async move {
                 if name == "slow.example" {
                     std::future::pending::<()>().await;
                 }
                 table(name, port).await
-            }))
+            })
+            .await
         },
     )
     .await
@@ -265,10 +268,13 @@ async fn the_explicit_system_mode_dispatches_the_real_system_lookup() {
         Some(&settings),
         deadline(),
         wrong_handler(&wrong),
-        |network, deadline| {
-            Box::pin(resolve_with(network, deadline, |name, port| async move {
-                tokio::net::lookup_host((name.as_str(), port)).await
-            }))
+        |network, deadline| async move {
+            resolve_with(&network, deadline, |name, port| async move {
+                tokio::net::lookup_host((name.as_str(), port))
+                    .await
+                    .map(Iterator::collect)
+            })
+            .await
         },
     )
     .await
@@ -299,7 +305,7 @@ async fn dispatch_verified(
     let resolved = dispatch_mode(
         Some(settings),
         deadline(),
-        |network, deadline| Box::pin(resolve_verified_with(network, deadline, seam)),
+        |network, deadline| async move { resolve_verified_with(&network, deadline, seam).await },
         wrong_handler(&wrong),
     )
     .await;
@@ -362,8 +368,8 @@ async fn default_mode_without_quorum_returns_the_typed_error_and_no_system_call(
     let error = dispatch_mode(
         Some(&settings),
         deadline(),
-        |_network: &NetworkSettings, _deadline: Instant| {
-            Box::pin(async { Err(StartupError::BootstrapDns(BootstrapDnsFailure::NoQuorum)) })
+        |_network: NetworkSettings, _deadline: Instant| async {
+            Err(StartupError::BootstrapDns(BootstrapDnsFailure::NoQuorum))
         },
         spy_handler(&system_calls),
     )

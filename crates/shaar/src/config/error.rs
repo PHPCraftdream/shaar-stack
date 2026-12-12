@@ -126,7 +126,7 @@ impl ConfigError {
         // document text).
         let field = match err {
             ktav::Error::Structured(ktav::ErrorKind::DuplicateKey { key, .. }) => {
-                known_duplicate_field(key)
+                Self::known_duplicate_field(key)
             }
             _ => None,
         };

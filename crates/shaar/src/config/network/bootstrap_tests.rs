@@ -42,7 +42,7 @@ fn text(entries: &[&str]) -> String {
         "target: 127.0.0.1:9000\nnetwork: {{\n    mainline: {{\n        bootstrap: [\n{lines}",
         "        ]\n    }}\n",
         "{REST}}}\n"
-    ))
+    ), lines = lines, REST = REST)
 }
 
 fn parse(entries: &[&str]) -> Result<ServerConfig, ConfigError> {

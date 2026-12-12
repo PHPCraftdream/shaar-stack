@@ -22,11 +22,6 @@ use super::secure::{BootstrapDnsFailure, verified_resolver};
 /// deadline shared by the whole concurrent batch.
 pub(crate) const RESOLVE_DEADLINE: Duration = Duration::from_secs(5);
 
-/// A boxed mode-handler future; it may borrow the settings reference it is
-/// handed, so the handler bounds below are higher-ranked over that lifetime.
-pub(crate) type ModeFuture<'a> =
-    Pin<Box<dyn Future<Output = Result<Option<NetworkSettings>, StartupError>> + 'a>>;
-
 /// Resolves the host names of `network` in its configured mode; `None` when
 /// there are no settings or they name no host, so nothing changes.
 /// cancel-safe: YES — nothing is retained; a later call starts over.
@@ -39,20 +34,19 @@ pub(crate) async fn resolve_network(
         deadline,
         // The real verified resolver; the catalog is loaded once and a
         // rejection is the typed `InvalidCatalog` failure.
-        |network, deadline| {
-            Box::pin(async move {
-                let resolver = verified_resolver().map_err(StartupError::BootstrapDns)?;
-                resolve_verified_with(network, deadline, |name| Box::pin(resolver.resolve(name)))
-                    .await
-            })
+        |network, deadline| async move {
+            let resolver = verified_resolver().map_err(StartupError::BootstrapDns)?;
+            resolve_verified_with(&network, deadline, |name| Box::pin(resolver.resolve(name)))
+                .await
         },
         // The real system lookup; the only path that calls the system resolver.
-        |network, deadline| {
-            Box::pin(resolve_with(network, deadline, |name, port| async move {
+        |network, deadline| async move {
+            resolve_with(&network, deadline, |name, port| async move {
                 tokio::net::lookup_host((name.as_str(), port))
                     .await
                     .map(Iterator::collect)
-            }))
+            })
+            .await
         },
     )
     .await
@@ -62,15 +56,17 @@ pub(crate) async fn resolve_network(
 /// handlers keep it testable without touching any resolver. Numeric-only
 /// settings (or no hosts) return before either mode is entered, so neither
 /// resolver is ever contacted for them.
-pub(crate) async fn dispatch_mode<V, S>(
+pub(crate) async fn dispatch_mode<V, VF, S, SF>(
     network: Option<&NetworkSettings>,
     deadline: Instant,
     verified: V,
     system: S,
 ) -> Result<Option<NetworkSettings>, StartupError>
 where
-    V: for<'a> FnOnce(&'a NetworkSettings, Instant) -> ModeFuture<'a>,
-    S: for<'a> FnOnce(&'a NetworkSettings, Instant) -> ModeFuture<'a>,
+    V: FnOnce(NetworkSettings, Instant) -> VF,
+    VF: Future<Output = Result<Option<NetworkSettings>, StartupError>>,
+    S: FnOnce(NetworkSettings, Instant) -> SF,
+    SF: Future<Output = Result<Option<NetworkSettings>, StartupError>>,
 {
     let Some(network) = network else {
         return Ok(None);
@@ -80,8 +76,8 @@ where
         return Ok(None);
     }
     match network.bootstrap_dns() {
-        BootstrapDns::Verified => verified(network, deadline).await,
-        BootstrapDns::System => system(network, deadline).await,
+        BootstrapDns::Verified => verified(network.clone(), deadline).await,
+        BootstrapDns::System => system(network.clone(), deadline).await,
     }
 }
 
