@@ -1,24 +1,43 @@
-//! Bootstrap resolution: injected lookups cover success, partial and total
-//! failure, the deadline and IPv4 filtering; one case uses the real system
-//! resolver for `localhost`.
+//! Bootstrap resolution: the configured-mode dispatch is exercised with
+//! injected mode handlers; one case resolves `localhost` through the real
+//! system resolver in the explicit `system` mode only. The verified mode is
+//! covered through the injected per-name resolver inside the same dispatch.
 
+use std::cell::Cell;
+use std::future::Future;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::pin::Pin;
 use std::time::Duration;
+use tokio::time::Instant;
 
-use crate::config::{NetworkSettings, ServerConfig, ServerOverrides};
+use crate::config::{BootstrapDns, NetworkSettings, ServerConfig, ServerOverrides};
+use crate::startup::preflight::secure::BootstrapDnsFailure;
 use crate::startup::StartupError;
 
-use super::{resolve_network, resolve_with};
+use super::{RESOLVE_DEADLINE, ModeFuture, dispatch_mode, resolve_verified_with, resolve_with};
 
-fn network(entries: &[&str]) -> NetworkSettings {
+/// The batch deadline used by every test.
+fn deadline() -> Instant {
+    Instant::now() + Duration::from_secs(5)
+}
+
+/// One network file with an optional `bootstrap_dns` mode line (`None` is the
+/// default, which must be `verified`).
+fn network_with_mode(mode: Option<&str>, entries: &[&str]) -> NetworkSettings {
     let mut lines = String::new();
     for entry in entries {
         lines.push_str(&format!("            {entry}\n"));
     }
-    let text = format!(
-        "target: 127.0.0.1:9000\nnetwork: {{\n    mainline: {{\n        bootstrap: [\n{lines}        ]\n    }}\n    signaling: {{\n        bind: 0.0.0.0:0\n    }}\n    ygg: {{\n        peers: [\n            tcp://127.0.0.1:9001\n        ]\n    }}\n}}\n"
-    );
+    let mode_line = match mode {
+        Some(mode) => format!("    bootstrap_dns: {mode}\n"),
+        None => String::new(),
+    };
+    let text = format!(concat!(
+        "target: 127.0.0.1:9000\nnetwork: {{\n{mode_line}    mainline: {{\n        bootstrap: [\n{lines}",
+        "        ]\n    }}\n    signaling: {{\n        bind: 0.0.0.0:0\n    }}\n",
+        "    ygg: {{\n        peers: [\n            tcp://127.0.0.1:9001\n        ]\n    }}\n}}\n"
+    ));
     ServerConfig::from_text(&text, &ServerOverrides::default())
         .unwrap()
         .network()
@@ -26,11 +45,19 @@ fn network(entries: &[&str]) -> NetworkSettings {
         .clone()
 }
 
+/// Default settings: the mode must be the implicit `verified`.
+fn network(entries: &[&str]) -> NetworkSettings {
+    let settings = network_with_mode(None, entries);
+    assert_eq!(settings.bootstrap_dns(), BootstrapDns::Verified);
+    settings
+}
+
 fn v4(a: u8, b: u8, c: u8, d: u8, port: u16) -> SocketAddrV4 {
     SocketAddrV4::new(Ipv4Addr::new(a, b, c, d), port)
 }
 
-/// Fixed answers by host name; unknown names fail like NXDOMAIN.
+/// Fixed system-lookup answers by host name; unknown names fail like
+/// NXDOMAIN.
 async fn table(name: String, port: u16) -> io::Result<Vec<SocketAddr>> {
     match name.as_str() {
         "one.example" => Ok(vec![
@@ -49,27 +76,93 @@ async fn table(name: String, port: u16) -> io::Result<Vec<SocketAddr>> {
     }
 }
 
-#[tokio::test]
-async fn numeric_only_settings_are_left_unchanged() {
-    let settings = network(&["192.0.2.10:6881"]);
-    let calls = std::cell::Cell::new(0);
-    let resolved = resolve_with(&settings, Duration::from_secs(5), |_, _| {
+/// Verified seam: fixed answers by host name; unlisted names report `NoQuorum`.
+fn verified_table(
+    answers: &'static [(&'static str, [u8; 4])],
+) -> impl
+    Fn(&str) -> Pin<Box<dyn Future<Output = Result<Ipv4Addr, BootstrapDnsFailure>> + 'static>>
+{
+    move |name: &str| {
+        let name = name.to_owned();
+        Box::pin(async move {
+            for (known, address) in answers {
+                if name == *known {
+                    return Ok(Ipv4Addr::from(*address));
+                }
+            }
+            Err(BootstrapDnsFailure::NoQuorum)
+        })
+    }
+}
+
+/// Mode handler that only counts its invocation (never resolves anything);
+/// used as the spy of the mode opposite to the one under test.
+fn spy_handler<'a>(
+    calls: &'a Cell<u32>,
+) -> impl FnOnce(&NetworkSettings, Instant) -> ModeFuture<'a> {
+    |_network: &NetworkSettings, _deadline: Instant| {
         calls.set(calls.get() + 1);
-        async { Err(io::Error::other("unexpected lookup")) }
-    })
-    .await;
-    assert_eq!(resolved, Ok(None));
-    assert_eq!(calls.get(), 0, "a numeric entry must not be looked up");
-    assert_eq!(resolve_network(None).await, Ok(None));
+        Box::pin(async { Ok(None) })
+    }
+}
+
+/// Handler recording a wrong dispatch (the opposite mode was entered) and
+/// failing the mode loudly; the counter is per test.
+fn wrong_handler<'a>(
+    calls: &'a Cell<u32>,
+) -> impl FnOnce(&NetworkSettings, Instant) -> ModeFuture<'a> {
+    |_network: &NetworkSettings, _deadline: Instant| {
+        calls.set(calls.get() + 1);
+        Box::pin(async { Err(StartupError::NetworkRequired) })
+    }
 }
 
 #[tokio::test]
-async fn each_host_contributes_its_first_usable_ipv4_after_the_numeric_entries() {
-    let settings = network(&["one.example:6881", "192.0.2.10:6881", "two.example:25401"]);
-    let resolved = resolve_with(&settings, Duration::from_secs(5), table)
-        .await
-        .unwrap()
-        .expect("hosts were resolved");
+async fn numeric_only_settings_are_left_unchanged_in_both_modes() {
+    let verified_calls = Cell::new(0);
+    let system_calls = Cell::new(0);
+    for mode in [None, Some("system"), Some("verified")] {
+        let settings = network_with_mode(mode, &["192.0.2.10:6881"]);
+        let resolved = dispatch_mode(
+            Some(&settings),
+            deadline(),
+            spy_handler(&verified_calls),
+            spy_handler(&system_calls),
+        )
+        .await;
+        assert_eq!(resolved, Ok(None), "mode {mode:?}");
+    }
+    let verified = spy_handler(&verified_calls);
+    let system = spy_handler(&system_calls);
+    assert_eq!(dispatch_mode(None, deadline(), verified, system).await, Ok(None));
+    assert_eq!(
+        verified_calls.get(),
+        0,
+        "a numeric entry must not reach the verified resolver"
+    );
+    assert_eq!(
+        system_calls.get(),
+        0,
+        "a numeric entry must not be looked up"
+    );
+}
+
+#[tokio::test]
+async fn explicit_system_mode_resolves_every_host_after_the_numeric_entries() {
+    let settings = network_with_mode(
+        Some("system"),
+        &["one.example:6881", "192.0.2.10:6881", "two.example:25401"],
+    );
+    let wrong = Cell::new(0);
+    let resolved = dispatch_mode(
+        Some(&settings),
+        deadline(),
+        wrong_handler(&wrong),
+        |network, deadline| Box::pin(resolve_with(network, deadline, table)),
+    )
+    .await
+    .unwrap()
+    .expect("hosts were resolved");
     let mainline = resolved.mainline().unwrap();
     assert_eq!(
         mainline.bootstrap(),
@@ -82,15 +175,27 @@ async fn each_host_contributes_its_first_usable_ipv4_after_the_numeric_entries()
     assert!(mainline.hosts().is_empty());
     assert_eq!(resolved.signaling(), settings.signaling());
     assert_eq!(resolved.ygg(), settings.ygg());
+    // The resolution mode survives `with_mainline`.
+    assert_eq!(resolved.bootstrap_dns(), BootstrapDns::System);
+    assert_eq!(wrong.get(), 0, "system mode never dispatches verified");
 }
 
 #[tokio::test]
-async fn failed_hosts_are_skipped_and_duplicates_dropped() {
-    let settings = network(&["192.0.2.10:6881", "dup.example:6881", "gone.example:6881"]);
-    let resolved = resolve_with(&settings, Duration::from_secs(5), table)
-        .await
-        .unwrap()
-        .unwrap();
+async fn failed_system_hosts_are_skipped_and_duplicates_dropped() {
+    let settings = network_with_mode(
+        Some("system"),
+        &["192.0.2.10:6881", "dup.example:6881", "gone.example:6881"],
+    );
+    let wrong = Cell::new(0);
+    let resolved = dispatch_mode(
+        Some(&settings),
+        deadline(),
+        wrong_handler(&wrong),
+        |network, deadline| Box::pin(resolve_with(network, deadline, table)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(
         resolved.mainline().unwrap().bootstrap(),
         [v4(192, 0, 2, 10, 6881)]
@@ -98,11 +203,20 @@ async fn failed_hosts_are_skipped_and_duplicates_dropped() {
 }
 
 #[tokio::test]
-async fn no_usable_entry_fails_with_a_redacted_error() {
-    let settings = network(&["gone.example:6881", "v6only.example:6881"]);
-    let error = resolve_with(&settings, Duration::from_secs(5), table)
-        .await
-        .unwrap_err();
+async fn no_usable_system_entry_fails_with_a_redacted_error() {
+    let settings = network_with_mode(
+        Some("system"),
+        &["gone.example:6881", "v6only.example:6881"],
+    );
+    let wrong = Cell::new(0);
+    let error = dispatch_mode(
+        Some(&settings),
+        deadline(),
+        wrong_handler(&wrong),
+        |network, deadline| Box::pin(resolve_with(network, deadline, table)),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(error, StartupError::BootstrapUnresolved);
     for shown in [error.to_string(), format!("{error:?}")] {
         assert!(shown.contains("network.mainline.bootstrap"), "{shown}");
@@ -111,19 +225,28 @@ async fn no_usable_entry_fails_with_a_redacted_error() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_lookup_that_never_answers_ends_at_the_deadline() {
-    let settings = network(&["slow.example:6881", "two.example:6881"]);
-    let started = tokio::time::Instant::now();
-    let resolved = resolve_with(&settings, Duration::from_secs(5), |name, port| async move {
-        if name == "slow.example" {
-            std::future::pending::<()>().await;
-        }
-        table(name, port).await
-    })
+async fn a_system_lookup_that_never_answers_ends_at_the_shared_deadline() {
+    let settings = network_with_mode(Some("system"), &["slow.example:6881", "two.example:6881"]);
+    let started = Instant::now();
+    let deadline = started + RESOLVE_DEADLINE;
+    let wrong = Cell::new(0);
+    let resolved = dispatch_mode(
+        Some(&settings),
+        deadline,
+        wrong_handler(&wrong),
+        |network, deadline| {
+            Box::pin(resolve_with(network, deadline, |name, port| async move {
+                if name == "slow.example" {
+                    std::future::pending::<()>().await;
+                }
+                table(name, port).await
+            }))
+        },
+    )
     .await
     .unwrap()
     .unwrap();
-    assert_eq!(started.elapsed(), Duration::from_secs(5));
+    assert_eq!(started.elapsed(), RESOLVE_DEADLINE);
     assert_eq!(
         resolved.mainline().unwrap().bootstrap(),
         [v4(203, 0, 113, 9, 6881)]
@@ -131,11 +254,163 @@ async fn a_lookup_that_never_answers_ends_at_the_deadline() {
 }
 
 #[tokio::test]
-async fn the_system_resolver_maps_localhost_to_loopback() {
-    let settings = network(&["localhost:6881"]);
-    let resolved = resolve_network(Some(&settings)).await.unwrap().unwrap();
+async fn the_explicit_system_mode_dispatches_the_real_system_lookup() {
+    // The oracle (a real loopback answer) needs the only mode that invokes
+    // the system resolver; the configured-mode dispatch runs it for real.
+    let settings = network_with_mode(Some("system"), &["localhost:6881"]);
+    let wrong = Cell::new(0);
+    let resolved = dispatch_mode(
+        Some(&settings),
+        deadline(),
+        wrong_handler(&wrong),
+        |network, deadline| {
+            Box::pin(resolve_with(network, deadline, |name, port| async move {
+                tokio::net::lookup_host((name.as_str(), port)).await
+            }))
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(
         resolved.mainline().unwrap().bootstrap(),
         [v4(127, 0, 0, 1, 6881)]
+    );
+    assert_eq!(wrong.get(), 0, "system mode never dispatches verified");
+}
+
+static TWO_ANSWERS: [(&str, [u8; 4]); 2] = [
+    ("one.example", [198, 51, 100, 7]),
+    ("two.example", [203, 0, 113, 9]),
+];
+static DUP_ANSWER: [(&str, [u8; 4]); 1] = [("dup.example", [192, 0, 2, 10])];
+static NO_ANSWERS: [(&str, [u8; 4]); 0] = [];
+
+/// Dispatch in the settings' own mode with an injected verified resolver and
+/// a never-called system handler; the resolved settings are returned.
+async fn dispatch_verified(
+    settings: &NetworkSettings,
+    answers: &'static [(&'static str, [u8; 4])],
+) -> Result<Option<NetworkSettings>, StartupError> {
+    let wrong = Cell::new(0);
+    let seam = verified_table(answers);
+    let resolved = dispatch_mode(
+        Some(settings),
+        deadline(),
+        |network, deadline| {
+            Box::pin(resolve_verified_with(network, deadline, seam))
+        },
+        wrong_handler(&wrong),
+    )
+    .await;
+    assert_eq!(wrong.get(), 0, "verified dispatch never touches the system");
+    resolved
+}
+
+#[tokio::test]
+async fn verified_mode_resolves_names_and_attaches_the_configured_ports() {
+    let settings = network(&["one.example:6881", "192.0.2.10:6881", "two.example:25401"]);
+    let resolved = dispatch_verified(&settings, &TWO_ANSWERS)
+        .await
+        .unwrap()
+        .expect("hosts were resolved");
+    assert_eq!(
+        resolved.mainline().unwrap().bootstrap(),
+        [
+            v4(192, 0, 2, 10, 6881),
+            v4(198, 51, 100, 7, 6881),
+            v4(203, 0, 113, 9, 25401),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn verified_failures_are_skipped_while_a_usable_endpoint_remains() {
+    let settings = network(&["192.0.2.10:6881", "dup.example:6881", "gone.example:6881"]);
+    let resolved = dispatch_verified(&settings, &DUP_ANSWER)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        resolved.mainline().unwrap().bootstrap(),
+        [v4(192, 0, 2, 10, 6881)],
+        "the failed name is skipped, the duplicate dropped"
+    );
+}
+
+#[tokio::test]
+async fn verified_failures_keep_the_numeric_entries_when_they_remain() {
+    let settings = network(&["192.0.2.10:6881", "gone.example:6881"]);
+    let resolved = dispatch_verified(&settings, &NO_ANSWERS)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        resolved.mainline().unwrap().bootstrap(),
+        [v4(192, 0, 2, 10, 6881)],
+        "every name failed, but the numeric endpoint survives"
+    );
+}
+
+#[tokio::test]
+async fn default_mode_without_quorum_returns_the_typed_error_and_no_system_call() {
+    let settings = network(&["gone.example:6881"]);
+    // The configured default dispatches the verified handler; the system
+    // handler is a counting spy: a silent fallback would call it and return
+    // a different error, so both assertions pin the contract exactly.
+    let system_calls = Cell::new(0);
+    let error = dispatch_mode(
+        Some(&settings),
+        deadline(),
+        |_network: &NetworkSettings, _deadline: Instant| {
+            Box::pin(async {
+                Err(StartupError::BootstrapDns(BootstrapDnsFailure::NoQuorum))
+            })
+        },
+        spy_handler(&system_calls),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        error,
+        StartupError::BootstrapDns(BootstrapDnsFailure::NoQuorum)
+    );
+    assert_eq!(system_calls.get(), 0, "the default mode never dispatches system");
+    // Every sentinel class: configured host name, a would-be answer address,
+    // and upstream-error text — absent from Display AND Debug.
+    let sentinels = [
+        "gone.example",
+        "198.51.100.7",
+        "203.0.113.9",
+        "NXDOMAIN",
+        "no such host",
+        "upstream",
+    ];
+    for shown in [error.to_string(), format!("{error:?}")] {
+        assert!(shown.contains("verified bootstrap DNS"), "{shown}");
+        for sentinel in sentinels {
+            assert!(!shown.contains(sentinel), "{shown} leaked {sentinel:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn verified_reports_the_first_failure_in_configuration_order() {
+    let settings = network(&["first.example:6881", "second.example:6881"]);
+    let error = resolve_verified_with(&settings, deadline(), |name| {
+        let second_is_deadline = name == "second.example";
+        Box::pin(async move {
+            if second_is_deadline {
+                return Err(BootstrapDnsFailure::Deadline);
+            }
+            Err(BootstrapDnsFailure::NoQuorum)
+        })
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(
+        error,
+        StartupError::BootstrapDns(BootstrapDnsFailure::NoQuorum),
+        "the first configured name's class wins"
     );
 }

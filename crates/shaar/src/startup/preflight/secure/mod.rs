@@ -14,6 +14,11 @@ mod catalog;
 #[allow(dead_code)]
 mod select;
 
+// The verified bootstrap adapter is wired into the preflight resolution; the
+// failure class is the public typed payload of `StartupError::BootstrapDns`.
+pub use select::BootstrapDnsFailure;
+pub(crate) use select::verified_resolver;
+
 mod transport;
 mod wire;
 

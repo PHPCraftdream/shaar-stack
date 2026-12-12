@@ -1,7 +1,9 @@
 //! Redacted configuration errors.
 //!
 //! [`ConfigError`] never embeds raw input, key material, or unknown
-//! field names from the parsed document. Parser errors keep only a
+//! field names from the parsed document; a parse-level duplicate may
+//! additionally name a known schema field through the static leaf map
+//! below (never document-controlled text). Parser errors keep only a
 //! static error class and safe numeric location (1-based line and a
 //! byte offset); serde-level messages (which may contain field names
 //! or values from the document) are reduced to the static class
@@ -19,12 +21,16 @@
 //! maps to class `"syntax"`; everything else (`Message`, legacy
 //! `Syntax`, `Io`, writer rejections) maps to `"schema"`, and none of
 //! their text is retained. Limitation: ktav's structured envelope
-//! (`ErrorEnvelope::from_error`) recovers canonical key `path` info
-//! only for parse-time `DuplicateKey` / `KeyPathConflict` /
-//! `InvalidKey` kinds — for serde-level (`Message`) schema errors the
-//! upstream API offers no safe field-name recovery, so this layer does
-//! not attempt to attribute a schema error to a specific known field
-//! and does not parse upstream error strings.
+//! recovers canonical key `path` info only for parse-time
+//! `DuplicateKey` / `KeyPathConflict` / `InvalidKey` kinds — and a
+//! duplicate carries only its LEAF key text, never the enclosing path —
+//! so this layer names the canonical schema field for a duplicate only
+//! when that leaf uniquely identifies one (a static constant selected by
+//! equality; document-controlled text is never retained). For
+//! serde-level (`Message`) schema errors the upstream API offers no safe
+//! field-name recovery, so this layer does not attempt to attribute a
+//! schema error to a specific known field and does not parse upstream
+//! error strings.
 
 use std::fmt;
 use std::path::PathBuf;
@@ -90,6 +96,10 @@ pub enum ConfigError {
         line: Option<u32>,
         /// Byte offset into the source, when the parser reported one.
         offset: Option<u32>,
+        /// Canonical schema field of a parse-level duplicate key, only when
+        /// the duplicated leaf uniquely names one (a static constant chosen
+        /// by equality; never document-controlled text).
+        field: Option<&'static str>,
     },
     /// A known schema field failed semantic validation.
     Validation {
@@ -111,10 +121,29 @@ impl ConfigError {
             ktav::Error::Structured(_) => "syntax",
             _ => "schema",
         };
+        // A parse-level duplicate carries only its leaf key; name the
+        // canonical field solely through the static leaf map (never retain
+        // document text).
+        let field = match err {
+            ktav::Error::Structured(ktav::ErrorKind::DuplicateKey { key, .. }) => {
+                known_duplicate_field(key)
+            }
+            _ => None,
+        };
         ConfigError::Parsing {
             kind,
             line: err.line(),
             offset: err.span().map(|s| s.start),
+            field,
+        }
+    }
+
+    /// The schema leaf keys that uniquely identify one field, so a
+    /// parse-level duplicate can name it; ambiguous leaves stay unnamed.
+    fn known_duplicate_field(key: &str) -> Option<&'static str> {
+        match key {
+            "bootstrap_dns" => Some("network.bootstrap_dns"),
+            _ => None,
         }
     }
 
@@ -141,8 +170,16 @@ impl fmt::Display for ConfigError {
             ConfigError::Loading { kind, .. } => {
                 write!(f, "configuration file loading failed ({kind:?})")
             }
-            ConfigError::Parsing { kind, line, offset } => {
+            ConfigError::Parsing {
+                kind,
+                line,
+                offset,
+                field,
+            } => {
                 write!(f, "configuration parse error ({kind}")?;
+                if let Some(field) = field {
+                    write!(f, ", duplicate field `{field}`")?;
+                }
                 if let Some(line) = line {
                     write!(f, ", line {line}")?;
                 }
