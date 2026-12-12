@@ -188,7 +188,7 @@ Client route line — printed once when a dial establishes or adopts a link:
 shaar-client: route path=<P> candidates=record:<R>,hint:<H> resolve=<X> elapsed_ms=<MS>
 ```
 
-The listed lines are product observations: a Client route line describes the link established or adopted for that dial, not a path/policy selection for later traffic. A Server route line describes the link admitted for that session. A Server `session result=ok` reports the serving task's outcome, not success of every stream; handler bytes are not measured.
+The listed lines are product observations: a Client route line describes the link established or adopted for that dial, not a path/policy selection for later traffic. A Server route line reports the path of a session that an endpoint accepted and handed to the Server's single ingress; it is emitted before role-level admission, so a session that the dispatcher then refuses still has its route line (followed by the rejection line) and the route line alone does not show that the session was admitted. A Server `session result=ok` reports the serving task's outcome, not success of every stream; handler bytes are not measured.
 
 ```text
 shaar-server: route path=<P>
