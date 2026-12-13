@@ -18,6 +18,12 @@ use crate::config::{BootstrapDns, NetworkSettings};
 use super::StartupError;
 use super::secure::{BootstrapDnsFailure, verified_resolver};
 
+// Best-effort persistence of agreed positives (leaf DNS-CACHE-B2). The
+// `preflight` parent mod.rs is outside this leaf's file scope, so the
+// module is declared here with an explicit path to its own directory.
+#[path = "persist/mod.rs"]
+pub(crate) mod persist;
+
 /// Upper bound for resolving every bootstrap host name; one absolute
 /// deadline shared by the whole concurrent batch.
 pub(crate) const RESOLVE_DEADLINE: Duration = Duration::from_secs(5);
@@ -35,6 +41,23 @@ pub(crate) use super::secure::a3;
 pub(crate) async fn resolve_network(
     network: Option<&NetworkSettings>,
 ) -> Result<Option<NetworkSettings>, StartupError> {
+    // The cold-start read (embedded catalog plus persisted snapshot load)
+    // runs BEFORE the per-lookup deadline starts, so disk latency never
+    // consumes the shared batch window. Only the verified mode with hosts
+    // reaches the verified resolver; system mode and host-less settings keep
+    // the exact old behavior (dispatch_mode returns early before either
+    // resolver is contacted for them).
+    let needs_verified = network.is_some_and(|network| {
+        network.bootstrap_dns() == BootstrapDns::Verified
+            && network
+                .mainline()
+                .is_some_and(|mainline| !mainline.hosts().is_empty())
+    });
+    if needs_verified {
+        verified_resolver()
+            .await
+            .map_err(StartupError::BootstrapDns)?;
+    }
     let deadline = Instant::now() + RESOLVE_DEADLINE;
     dispatch_mode(
         network,
@@ -44,15 +67,23 @@ pub(crate) async fn resolve_network(
         // the A3 seam may substitute its owned witness resolver and remap
         // the single accepted answer; it is identity otherwise.
         |network, deadline| async move {
-            let resolver = verified_resolver().map_err(StartupError::BootstrapDns)?;
-            resolve_verified_with(&network, deadline, |name| {
+            let resolver = verified_resolver()
+                .await
+                .map_err(StartupError::BootstrapDns)?;
+            let resolved = resolve_verified_with(&network, deadline, |name| {
                 #[cfg(not(test))]
                 let pending = Box::pin(resolver.resolve(name));
                 #[cfg(test)]
                 let pending = a3_seam::answer(resolver, name);
                 pending
             })
-            .await
+            .await;
+            // One best-effort flush per batch: whatever agreements the
+            // process recorded land on disk (the write runs on tokio's
+            // blocking pool, after the batch — never inside a per-name
+            // attempt window and never on the async executor).
+            resolver.persist_best_effort().await;
+            resolved
         },
         // The real system lookup; the only path that calls the system resolver.
         |network, deadline| async move {

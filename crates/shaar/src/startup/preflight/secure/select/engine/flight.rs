@@ -452,10 +452,11 @@ impl Flight {
     /// the selector shared lock already held: the candidate is served as the
     /// final `StaleIfError { address, age_secs, cause }` only when the cached
     /// entry still matches the captured snapshot AND its age — measured by
-    /// the flight's clock against the ORIGINAL agreement time — is within
-    /// `MAX_STALE_MS` (exactly 30 days is allowed). Otherwise the ORIGINAL
-    /// refresh failure is published and the cache entry is retained. Every
-    /// other outcome passes through untouched.
+    /// the flight's clock against the ORIGINAL (signed) agreement coordinate
+    /// — is within `MAX_STALE_MS` (exactly 30 days is allowed). Otherwise the
+    /// ORIGINAL refresh failure is published and the cache entry is retained.
+    /// Every other outcome passes through untouched. A negative age (an
+    /// agreement in the clock's future) fails closed.
     fn resolve_pending_stale(shared: &Shared, flight: &Flight, outcome: Outcome) -> Outcome {
         let Outcome::PendingStale {
             address,
@@ -472,11 +473,14 @@ impl Flight {
         {
             return failure;
         }
-        let age_ms = flight.clock.now_ms().saturating_sub(agreed_at_ms);
-        if age_ms > MAX_STALE_MS {
+        // Signed age: an imported entry older than the clock's zero keeps its
+        // true age here instead of clamping to it.
+        let age_ms = i128::from(flight.clock.now_ms()) - agreed_at_ms;
+        if age_ms < 0 || age_ms > i128::from(MAX_STALE_MS) {
             return failure;
         }
-        Outcome::stale_if_error(address, age_ms / 1_000, cause)
+        let age_secs = u64::try_from(age_ms / 1_000).unwrap_or(u64::MAX);
+        Outcome::stale_if_error(address, age_secs, cause)
     }
 }
 

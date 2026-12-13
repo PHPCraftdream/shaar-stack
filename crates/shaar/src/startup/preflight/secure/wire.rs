@@ -27,11 +27,11 @@ const MAX_CHAIN_DEPTH: usize = 8;
 
 /// The IPv4 addresses of one answer, plus the smallest answer TTL seen.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct AnswerSet {
+pub(in crate::startup::preflight) struct AnswerSet {
     /// Public, non-special A addresses from the answer section only.
-    pub(super) addresses: Vec<Ipv4Addr>,
+    pub(in crate::startup::preflight) addresses: Vec<Ipv4Addr>,
     /// The smallest TTL among the returned records; `u32::MAX` when empty.
-    pub(super) min_ttl: u32,
+    pub(in crate::startup::preflight) min_ttl: u32,
 }
 
 /// Frozen special-purpose prefixes: `(base bits, prefix length)` pairs.

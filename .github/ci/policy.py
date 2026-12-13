@@ -126,6 +126,7 @@ RULES = (
     ("crates/shaar/src/native_discovery/", ("native-discovery",)),
     ("crates/shaar/src/path/", ("sdk-path",)),
     ("crates/shaar/src/startup/preflight/secure/select/", ("sdk-startup",)),
+    ("crates/shaar/src/startup/preflight/persist/", ("sdk-startup",)),
     ("crates/shaar/src/startup/preflight/secure/catalog/", ("sdk-startup",)),
     ("crates/shaar/src/startup/role/server/dispatch/tests/", ("server-dispatch",)),
     (

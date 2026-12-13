@@ -404,3 +404,7 @@ pub(super) async fn run_attempt(
         }
     }
 }
+
+// The persisted-cache scenario tests that were housed here (purely to
+// respect the per-file line bound) moved to `persist/selector_tests.rs`,
+// declared by `preflight/persist/mod.rs` under `#[cfg(test)]`.
