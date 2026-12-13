@@ -477,7 +477,7 @@ type WaiterReadyBuild = Box<
 >;
 
 fn waiter_ready_build() -> WaiterReadyBuild {
-    move |_stop: Stop, mut ready: Ready<()>| {
+    Box::new(move |_stop: Stop, mut ready: Ready<()>| {
         Box::pin(async move {
             // Synthetic roles obey the stop contract: the stop receipt is
             // taken first, and the role ends on the stop signal — never on a
@@ -487,7 +487,7 @@ fn waiter_ready_build() -> WaiterReadyBuild {
             stop.await;
             Ok(())
         })
-    }
+    })
 }
 
 // --- Moved from `generation_tests` to keep that module within its line cap.

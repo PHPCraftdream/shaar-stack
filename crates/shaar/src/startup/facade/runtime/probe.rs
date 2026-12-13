@@ -142,12 +142,6 @@ pub(in crate::startup::facade) fn note_sizing(workers: usize, blocking: usize) {
     *SIZING.lock().expect("the sizing receipt is not poisoned") = Some((workers, blocking));
 }
 
-/// The pinned sizing receipt of the last generation's runtime.
-#[cfg(test)]
-pub(in crate::startup::facade) fn sizing() -> Option<(usize, usize)> {
-    *SIZING.lock().expect("the sizing receipt is not poisoned")
-}
-
 static SIZING: Mutex<Option<(usize, usize)>> = Mutex::new(None);
 
 /// Appends one lifecycle phase receipt (drained to the last 256 entries).

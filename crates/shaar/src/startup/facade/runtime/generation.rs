@@ -80,12 +80,12 @@ fn phase_of(inner: &GenInner) -> Phase {
 }
 
 fn note_phase(inner: &GenInner) {
-    let phase = match phase_of(inner) {
+    let phase = phase_of(inner);
+    #[cfg(test)]
+    probe::note_phase(match phase {
         Phase::Idle => "idle", Phase::Starting => "starting",
         Phase::Running => "running", Phase::Draining => "draining",
-    };
-    #[cfg(test)]
-    probe::note_phase(phase);
+    });
     // The versioned publication; a failed send only means no waiters.
     let _ = inner.state.send((inner.generation_id, phase));
 }
@@ -367,8 +367,9 @@ enum Action {
     Send(mpsc::Sender<RoleTask>, RoleTask, u64),
 }
 
-/// The under-lock failed-send mutation, shared VERBATIM by the production
-/// handler and the test-only stale-action harness. Returns `true` — dropping
+/// The under-lock failed-send mutation, invoked verbatim by [`fail_send`]
+/// (production handler and the stale-action regression alike). Returns `true`
+/// — dropping
 /// the dead ingress and, if not draining, marking draining and notifying —
 /// only when `id` is still CURRENT.
 fn note_failed_send(inner: &mut GenInner, id: u64) -> bool {
@@ -386,16 +387,13 @@ fn note_failed_send(inner: &mut GenInner, id: u64) -> bool {
     true
 }
 
-/// TEST-ONLY injected stale-action harness. NOT a claim that the production
-/// schedule can occur: the reservation invariant plus `host_generation_joined`
-/// holding the old generation while live units remain make a true stale
-/// failed-send impossible. It feeds an OLD generation ID through the same
-/// [`note_failed_send`] fence the production handler uses.
-#[cfg(test)]
-pub(super) fn simulate_failed_send_for_test(old_id: u64) -> bool {
+/// The failed-send entry point: locks and invokes the exact under-lock
+/// mutation helper. Returns `true` only when `generation_id` is still
+/// CURRENT; a stale ID is rejected with no mutation.
+pub(super) fn fail_send(generation_id: u64) -> bool {
     let mut guard = lock();
     let inner = guard.as_mut().expect("the generation is installed");
-    note_failed_send(inner, old_id)
+    note_failed_send(inner, generation_id)
 }
 
 /// TEST-ONLY seam: the CURRENT generation's ID under the lock.
@@ -468,11 +466,7 @@ pub(super) async fn admit(mut job: Option<RoleTask>, lease: &Arc<Lease>) -> Resu
                 // Failed send: atomically move THIS generation to draining
                 // / factory-unavailable — or no-op when already finalized
                 // and superseded (unreachable in production). Either way, fail.
-                let same_generation = {
-                    let mut guard = lock();
-                    let inner = guard.as_mut().expect("the generation is installed");
-                    note_failed_send(inner, generation_id)
-                };
+                let same_generation = fail_send(generation_id);
                 let _ = same_generation;
                 // Drop OUTSIDE the lock: the armed reservation may finalize.
                 drop(rejected);
@@ -611,21 +605,6 @@ pub(super) async fn await_host_teardown(expected: u64) -> Result<JoinResult, Sdk
 /// A fresh state-watch receiver baselined at the live version.
 fn state_rx() -> watch::Receiver<(u64, Phase)> {
     lock().as_ref().expect("the generation is installed").state.subscribe()
-}
-
-/// TEST-ONLY async hook: resolves once generation `after` is finalized.
-#[cfg(test)]
-pub(super) async fn wait_generation_finalized_for_test(after: u64) {
-    let mut state = state_rx();
-    loop {
-        let done = {
-            let guard = lock();
-            guard.as_ref().expect("the generation is installed").generation_id != after
-        };
-        if done || state.changed().await.is_err() {
-            return;
-        }
-    }
 }
 
 /// TEST-ONLY: whether generation `id` already holds a completion record.

@@ -30,8 +30,6 @@ const CHILD_DEADLINE: Duration = Duration::from_secs(120);
 const PAYLOAD: &[u8] = b"mk-f3-exact-loopback-payload";
 pub(super) const CHILD_ENV: &str = "SHAAR_GENERATION_CHILD";
 
-const LOOPBACK_CHILD: &str =
-    "startup::facade::runtime::generation_tests::distinct_roles_loopback_child";
 pub(super) const CEILING_CHILD: &str =
     "startup::facade::runtime::cleanup_tests::five_live_thread_ceiling_child";
 const SINGLE_RUNTIME_CHILD: &str =

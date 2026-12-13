@@ -182,7 +182,7 @@ async fn await_class_live(expected: usize) {
 }
 
 /// One forwarding Server role with an allowlist naming exactly ONE client key.
-async fn allowed_server(target: std::net::SocketAddr, seed: u8, client_seed: u8) -> super::Server {
+async fn allowed_server(target: std::net::SocketAddr, seed: u8, client_seed: u8) -> RunningServer {
     Server::builder(Identity::from_seed([seed; 32]))
         .bind(loopback())
         .forward_to(target)
@@ -278,7 +278,7 @@ async fn distinct_roles_exchange_and_stop_independently_child() {
     // at the Dispatcher, so it does NOT catch removal of only dispatch's
     // duplicate allowlist check while transport admission still holds.
     let allowed = accepted.load(Ordering::SeqCst);
-    let crossed = Client::builder(Identity::from_seed([0xF5; 32]), target)
+    let crossed = Client::builder(Identity::from_seed([0xF5; 32]), server_a.address())
         .server_address(server_a.local_addr().expect("the Server A bound loopback"))
         .build()
         .expect("the crossed Client builds")
@@ -377,6 +377,29 @@ async fn distinct_roles_exchange_and_stop_independently_child() {
         probe::class_receipt("blocking"),
         (0, 2, 4),
         "all four closures entered and exited the blocking class"
+    );
+    // D.1 final witness: after all four closure handles are joined, re-read
+    // the OS runtime-thread receipt. The single worker (W=1) stays alive
+    // until generation teardown, so the live count settles back to 1; if a
+    // third blocking thread had been spawned late for the excess closures,
+    // the peak would read 4. Mutation oracle: raising the blocking ceiling
+    // (or dropping the B=2 backpressure) makes a third blocking thread spawn
+    // immediately at submission, so this post-join peak assertion fails.
+    bounded("the runtime-thread live count settles after the joins", async {
+        await_class_live(1).await
+    })
+    .await;
+    // `runtime-thread` starts count OS thread starts, not blocking closure
+    // admissions: one worker plus at most the two blocking OS threads, so no
+    // exact starts equality is asserted — only the peak ceiling above.
+    let (_, post_join_peak, post_join_starts) = probe::class_receipt("runtime-thread");
+    assert!(
+        post_join_peak <= 3,
+        "no late third blocking thread after the excess jobs finish: peak {post_join_peak} exceeds W=1+B=2"
+    );
+    assert!(
+        post_join_starts <= 3,
+        "OS thread starts stay within one worker plus the B=2 blocking threads: got {post_join_starts}"
     );
     // --- Teardown: every role stops and joins cleanly. ---
     client_b.shutdown().await.expect("the Client B stops");

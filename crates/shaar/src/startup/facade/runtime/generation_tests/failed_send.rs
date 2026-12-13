@@ -9,9 +9,10 @@
 //! live counter, so the generation cannot flip underneath it: the
 //! mismatched-ID branch in the failed-send handler is unreachable in
 //! production. The regression below therefore runs an INJECTED stale-action
-//! model: `generation.rs` exposes a `#[cfg(test)]` harness that feeds an
-//! OLD generation ID through the exact same under-lock
-//! `note_failed_send` fence the production handler uses — proving the
+//! model: `generation.rs` exposes the real under-lock failed-send entry
+//! point `fail_send(generation_id) -> bool` — the same lock-and-fence the
+//! production handler uses — and this regression feeds an OLD generation
+//! ID through it directly, proving the
 //! shared no-mutation branch, not a production schedule. The reachable
 //! interleaving (failed send + concurrent admission serializing on the
 //! old teardown, new host/factory surviving) is proven by the gated test
@@ -22,14 +23,16 @@ use std::sync::atomic::Ordering;
 use super::{await_receipt, bounded, marker, run_child, spawn, waiter_ready};
 use crate::startup::facade::SdkError;
 use crate::startup::facade::runtime::generation::{
-    current_generation_id_for_test, factory_alive, host_joined_for_test,
-    simulate_failed_send_for_test,
+    current_generation_id_for_test, fail_send, factory_alive, host_joined_for_test,
 };
 use crate::startup::facade::runtime::probe;
 
 const INTERLEAVE_CHILD: &str = "startup::facade::runtime::generation_tests::failed_send::failed_send_gate_serializes_concurrent_admission_child";
 const STALE_CHILD: &str = "startup::facade::runtime::generation_tests::failed_send::stale_failed_send_after_flip_is_rejected_child";
 const PIN_CHILD: &str = "startup::facade::runtime::generation_tests::failed_send::failed_send_host_join_pins_reservation_child";
+/// The low-bound poll ceiling for a draining admission parked on the state
+/// watch: receipt plus a bounded tail, never a hot loop.
+const MAX_WAIT_DRAIN_POLLS: u64 = 3;
 
 #[test]
 fn failed_send_gate_serializes_concurrent_admission() {
@@ -49,8 +52,8 @@ fn failed_send_host_join_pins_reservation() {
 /// INJECTED stale-action regression (NOT a production schedule): while
 /// generation A is live its ID is captured via the test seam, A is stopped
 /// and joined (flip), generation B starts a NEW live host/factory, and the
-/// simulated stale failure for A's ID is fed through the production
-/// `note_failed_send` fence. It must return `false` with NO mutation —
+/// B's host/factory, and the stale failed-send for A's ID is fed through
+/// the production `fail_send` fence. It must return `false` with NO mutation —
 /// B's factory stays alive — and a further start/stop on B reuses B's
 /// host: no third host, host start/end receipt peak one concurrent host
 /// per generation. The unreachable-in-production interleaving is modeled
@@ -77,8 +80,13 @@ async fn stale_failed_send_after_flip_is_rejected_child() {
     // The injected stale failed-send for A's ID hits the shared fence:
     // mismatched ID => `false`, and B's state is untouched.
     assert!(
-        !simulate_failed_send_for_test(old_id),
+        !fail_send(old_id),
         "the stale failed-send is rejected without mutation"
+    );
+    assert_ne!(
+        current_generation_id_for_test(),
+        old_id,
+        "the current ID must not be mistaken for the stale one"
     );
     assert!(factory_alive(), "B's factory survives the stale action");
     // Another role on B reuses B's live host: no third host ever starts.
@@ -278,6 +286,10 @@ async fn failed_send_host_join_pins_reservation_child() {
             })
             .await;
             let polls = probe::ADMISSION_DRAIN_POLLS.load(Ordering::SeqCst);
+            assert!(
+                polls <= MAX_WAIT_DRAIN_POLLS,
+                "the first drain receipt stays within the poll bound: {polls}"
+            );
             for _ in 0..32 {
                 tokio::task::yield_now().await;
             }
