@@ -16,9 +16,7 @@ use super::{marker, peer_key, run_child};
 use super::{server_of, sized, totals, uncap_sized};
 use crate::identity::Identity;
 use crate::startup::facade::runtime::probe;
-use crate::startup::facade::{
-    AllowList, BudgetError, Client, ProgramBudget, SdkError, Server,
-};
+use crate::startup::facade::{AllowList, BudgetError, Client, ProgramBudget, SdkError, Server};
 
 mod saturation;
 

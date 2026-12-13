@@ -621,8 +621,14 @@ fn install_only_totals_threads_first_merge() {
 /// its own installs.
 fn install_only_merge_child_body(streams_first: bool, marker: &str) {
     assert_eq!(std::env::var(CHILD_ENV).as_deref(), Ok(marker));
-    let so = |s: u32| ProgramTotals { streams: NonZeroU32::new(s), threads: None };
-    let to = |t: u32| ProgramTotals { streams: None, threads: NonZeroU32::new(t) };
+    let so = |s: u32| ProgramTotals {
+        streams: NonZeroU32::new(s),
+        threads: None,
+    };
+    let to = |t: u32| ProgramTotals {
+        streams: None,
+        threads: NonZeroU32::new(t),
+    };
     // Each order installs its own field alone first, then merges the other.
     let ((first, first_label), (second, second_label)) = if streams_first {
         (
@@ -660,8 +666,11 @@ fn install_only_merge_child_body(streams_first: bool, marker: &str) {
     // The equal pair re-install shares the installed budget, and nothing was
     // marked uncapped by either install: a plain builder Server joins it.
     assert!(
-        ProgramBudget::install(ProgramTotals { streams: NonZeroU32::new(2), threads: NonZeroU32::new(6) })
-            .is_ok(),
+        ProgramBudget::install(ProgramTotals {
+            streams: NonZeroU32::new(2),
+            threads: NonZeroU32::new(6)
+        })
+        .is_ok(),
         "the equal pair re-install shares"
     );
     let server = builder().build().expect("a Server builds");

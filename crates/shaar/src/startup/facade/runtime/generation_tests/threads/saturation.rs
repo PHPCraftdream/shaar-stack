@@ -165,7 +165,10 @@ pub(super) async fn drive_saturation_round(seed: u8) -> RunningServer {
         await_receipt(|| {
             // Overflow-safe: delta = starts - before, expected exactly 2
             // (see the hand arithmetic comment above).
-            probe::class_receipt("blocking").2.saturating_sub(blocking_before) == 2
+            probe::class_receipt("blocking")
+                .2
+                .saturating_sub(blocking_before)
+                == 2
         }),
     )
     .await;
