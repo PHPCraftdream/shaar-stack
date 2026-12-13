@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::format::Document;
-use super::{Exported, MAX_FILE_BYTES, CacheIoStatus as Status};
+use super::{CacheIoStatus as Status, Exported, MAX_FILE_BYTES};
 
 /// Maximum structural depth the loader admits BEFORE deserialization,
 /// measured on the PARSED ktav structure (real `ktav::parse` `Value` tree),
@@ -93,7 +93,11 @@ pub(crate) fn load(path: &Path, fingerprint: u64, now_ms: u64) -> Result<Vec<Exp
         // opening it, identically on Windows and Unix.
         return Err(Status::Io);
     }
-    read_bounded(fs::File::open(path).map_err(|_| Status::Io)?, fingerprint, now_ms)
+    read_bounded(
+        fs::File::open(path).map_err(|_| Status::Io)?,
+        fingerprint,
+        now_ms,
+    )
 }
 
 /// The bounded read of [`load`], split out at crate visibility so the test
@@ -117,7 +121,9 @@ pub(crate) fn read_bounded<R: Read>(
         return Err(Status::InvalidFormat);
     }
     let document: Document = ktav::from_str(&text).map_err(|_| Status::InvalidFormat)?;
-    document.validated(fingerprint, now_ms).ok_or(Status::Mismatch)
+    document
+        .validated(fingerprint, now_ms)
+        .ok_or(Status::Mismatch)
 }
 
 /// Render and atomically write the document; `Ok(())` only on full success.
@@ -217,9 +223,9 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use super::super::format::{Document, Entry};
     use super::super::MAX_ENTRIES;
-    use super::{exceeds_nesting_depth, load, Status};
+    use super::super::format::{Document, Entry};
+    use super::{Status, exceeds_nesting_depth, load};
 
     /// Unique temp file per test process: pid plus a static counter, so
     /// concurrently running tests never share a path and the real user
@@ -264,7 +270,10 @@ mod tests {
         let dotted = "version: 1\nfingerprint: 7\nentries: \
             [{name: \"a.test\", address: \"9.9.9.9\", agreed_at_secs: 1, x.y: 2}]\n";
         std::fs::write(&path, dotted).expect("temp write");
-        assert_eq!(load(&path, 7, 2_000_000_000_000), Err(Status::InvalidFormat));
+        assert_eq!(
+            load(&path, 7, 2_000_000_000_000),
+            Err(Status::InvalidFormat)
+        );
         std::fs::remove_file(&path).expect("cleanup");
     }
 
@@ -337,7 +346,10 @@ mod tests {
         let mut cases: Vec<(&str, Document)> = vec![
             (
                 "wrong-version",
-                doc(super::super::format::VERSION + 1, vec![row("a.test", "9.9.9.7", 1)]),
+                doc(
+                    super::super::format::VERSION + 1,
+                    vec![row("a.test", "9.9.9.7", 1)],
+                ),
             ),
             (
                 "duplicate-names",
@@ -350,7 +362,10 @@ mod tests {
                 "future-agreement",
                 // A future agreement timestamp: 2_001 s == 2_001_000 ms,
                 // strictly greater than `now_ms` below.
-                doc(super::super::format::VERSION, vec![row("b.test", "9.9.9.8", 2_001)]),
+                doc(
+                    super::super::format::VERSION,
+                    vec![row("b.test", "9.9.9.8", 2_001)],
+                ),
             ),
         ];
         // Entry-count bound: one entry over `MAX_ENTRIES`, but every other
@@ -358,7 +373,13 @@ mod tests {
         // timestamps not in the future) — so `Mismatch` must be caused by
         // the entry-count bound alone, not the address policy or time check.
         let overflow_entries: Vec<Entry> = (0..=MAX_ENTRIES)
-            .map(|index| row(&format!("n{index}.test"), &format!("9.9.9.{}", index + 1), 1))
+            .map(|index| {
+                row(
+                    &format!("n{index}.test"),
+                    &format!("9.9.9.{}", index + 1),
+                    1,
+                )
+            })
             .collect();
         cases.push((
             "too-many-entries",

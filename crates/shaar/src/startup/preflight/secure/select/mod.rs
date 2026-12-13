@@ -262,9 +262,10 @@ pub(crate) async fn verified_resolver() -> Result<&'static VerifiedResolver, Boo
         // the data directory differs. No load path is compiled out under
         // `cfg(test)`.
         let mut built = None;
-        if let (Some(dir), Ok(catalog)) =
-            (crate::identity::default_data_dir().ok(), catalog::embedded())
-        {
+        if let (Some(dir), Ok(catalog)) = (
+            crate::identity::default_data_dir().ok(),
+            catalog::embedded(),
+        ) {
             let selector = Selector::new(catalog.descriptors.clone(), SEED);
             built = Some(load_and_restore(selector, dir).await);
         }
@@ -325,8 +326,8 @@ impl VerifiedResolver {
         let entries = self.selector.export_persisted(unix_now);
         let path = state.path.clone();
         // Best-effort: a classified write failure is dropped, never surfaced.
-        let _ = tokio::task::spawn_blocking(move || persist::save(&path, fingerprint, &entries))
-            .await;
+        let _ =
+            tokio::task::spawn_blocking(move || persist::save(&path, fingerprint, &entries)).await;
     }
 }
 

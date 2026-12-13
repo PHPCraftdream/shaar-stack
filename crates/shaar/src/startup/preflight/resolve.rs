@@ -54,7 +54,9 @@ pub(crate) async fn resolve_network(
                 .is_some_and(|mainline| !mainline.hosts().is_empty())
     });
     if needs_verified {
-        verified_resolver().await.map_err(StartupError::BootstrapDns)?;
+        verified_resolver()
+            .await
+            .map_err(StartupError::BootstrapDns)?;
     }
     let deadline = Instant::now() + RESOLVE_DEADLINE;
     dispatch_mode(
@@ -65,16 +67,17 @@ pub(crate) async fn resolve_network(
         // the A3 seam may substitute its owned witness resolver and remap
         // the single accepted answer; it is identity otherwise.
         |network, deadline| async move {
-            let resolver = verified_resolver().await.map_err(StartupError::BootstrapDns)?;
-            let resolved =
-                resolve_verified_with(&network, deadline, |name| {
-                    #[cfg(not(test))]
-                    let pending = Box::pin(resolver.resolve(name));
-                    #[cfg(test)]
-                    let pending = a3_seam::answer(resolver, name);
-                    pending
-                })
-                .await;
+            let resolver = verified_resolver()
+                .await
+                .map_err(StartupError::BootstrapDns)?;
+            let resolved = resolve_verified_with(&network, deadline, |name| {
+                #[cfg(not(test))]
+                let pending = Box::pin(resolver.resolve(name));
+                #[cfg(test)]
+                let pending = a3_seam::answer(resolver, name);
+                pending
+            })
+            .await;
             // One best-effort flush per batch: whatever agreements the
             // process recorded land on disk (the write runs on tokio's
             // blocking pool, after the batch — never inside a per-name

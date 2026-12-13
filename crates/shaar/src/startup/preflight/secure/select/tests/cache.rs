@@ -565,9 +565,9 @@ async fn stale_cutoff_is_checked_when_the_failed_refresh_publishes() {
 // `load_and_restore` exactly as in production, so fixtures use the REAL
 // `catalog_fingerprint()` and an explicitly captured current Unix time.
 
+use super::super::{catalog_fingerprint, unix_now_ms};
 use crate::startup::preflight::resolve::persist;
 use crate::startup::preflight::secure::VerifiedResolver;
-use super::super::{catalog_fingerprint, unix_now_ms};
 
 /// Captured current wall Unix time (ms) for fixture rows and assertions.
 fn captured_now() -> u64 {
@@ -583,7 +583,9 @@ fn persisted_dir(tag: &str) -> std::path::PathBuf {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!(
         "shaar-dns-cache-b2-adapter-{}-{}-{}",
-        std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed), tag
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed),
+        tag
     ));
     std::fs::create_dir_all(&dir).expect("temp dir");
     dir
@@ -600,8 +602,7 @@ async fn persisted_resolver(
         vec![(1, answer(CACHED, 60)), (2, answer(CACHED, 60))],
     );
     let path = dir.join(persist::FILE_NAME);
-    let resolver =
-        VerifiedResolver::for_test_with_persistence(selector, dir.to_path_buf()).await;
+    let resolver = VerifiedResolver::for_test_with_persistence(selector, dir.to_path_buf()).await;
     (resolver, client, path)
 }
 
@@ -617,10 +618,13 @@ async fn a_reloaded_snapshot_answers_with_zero_upstream_attempts() {
         assert!(path.is_file(), "flush wrote the snapshot");
         // Raw oracle: name and pinned keys; stamp is flush-time wall now.
         let raw = std::fs::read_to_string(&path).expect("raw snapshot");
-        assert!(raw.contains("a.test") && raw.contains("agreed_at_secs"), "{raw}");
+        assert!(
+            raw.contains("a.test") && raw.contains("agreed_at_secs"),
+            "{raw}"
+        );
         let flushed_by = captured_now();
-        let entries = persist::load(&path, fixture_fingerprint(), captured_now())
-            .expect("valid reload");
+        let entries =
+            persist::load(&path, fixture_fingerprint(), captured_now()).expect("valid reload");
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].0, "a.test");
         assert_eq!(entries[0].1, Ipv4Addr::from(CACHED));
@@ -650,9 +654,17 @@ async fn corrupt_snapshots_fail_redacted_and_witness_resolution_still_works() {
                 vec![b'x'; persist::MAX_FILE_BYTES as usize + 1],
                 persist::CacheIoStatus::Oversize,
             ),
-            ("invalid-format", b"version: 1\n".to_vec(), persist::CacheIoStatus::InvalidFormat),
+            (
+                "invalid-format",
+                b"version: 1\n".to_vec(),
+                persist::CacheIoStatus::InvalidFormat,
+            ),
             // Rendered with a FOREIGN fingerprint (8) vs the real one.
-            ("fingerprint-mismatch", rendered(8, captured_now()), persist::CacheIoStatus::Mismatch),
+            (
+                "fingerprint-mismatch",
+                rendered(8, captured_now()),
+                persist::CacheIoStatus::Mismatch,
+            ),
             // At least 60s AFTER the load's wall now: stays future.
             (
                 "future-corrupt",
@@ -672,7 +684,11 @@ async fn corrupt_snapshots_fail_redacted_and_witness_resolution_still_works() {
             // Resolution still works from the empty cache: two witnesses
             // agree upstream, like a first run.
             let (resolver, client, _path) = persisted_resolver(&dir).await;
-            assert_eq!(resolver.resolve("a.test").await, Ok(Ipv4Addr::from(CACHED)), "{tag}");
+            assert_eq!(
+                resolver.resolve("a.test").await,
+                Ok(Ipv4Addr::from(CACHED)),
+                "{tag}"
+            );
             assert_eq!(client.call_count(), 2, "{tag}");
             std::fs::remove_dir_all(dir).expect("cleanup");
         }

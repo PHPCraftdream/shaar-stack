@@ -7,9 +7,9 @@
 
 use std::net::Ipv4Addr;
 
+use super::MAX_ENTRIES;
 use super::file;
 use super::format::{Document, VERSION};
-use super::MAX_ENTRIES;
 
 /// Key names collected from the RAW SAVED FILE text — every whitespace
 /// token that ends in the `:` separator, with per-key counts. A raw-on-disk

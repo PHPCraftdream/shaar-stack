@@ -423,8 +423,8 @@ mod persisted_cache_tests {
     use std::future::Future;
     use std::net::Ipv4Addr;
     use std::pin::Pin;
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 
     // SELECT-level siblings: three `super::` hops from this nested module.
@@ -619,7 +619,13 @@ mod persisted_cache_tests {
         );
         selector.restore_persisted(vec![fresh_entry(address, 31 * DAY_MS)], UNIX_NOW);
         let outcome = resolved(&selector).await;
-        assert_ne!(outcome, Outcome::Verified(VerifiedAddress { address, ttl_secs: 0 }));
+        assert_ne!(
+            outcome,
+            Outcome::Verified(VerifiedAddress {
+                address,
+                ttl_secs: 0
+            })
+        );
         assert_ne!(
             outcome,
             Outcome::StaleIfError {

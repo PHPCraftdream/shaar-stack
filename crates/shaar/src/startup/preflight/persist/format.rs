@@ -109,10 +109,7 @@ fn is_canonical(name: &str) -> bool {
         label.is_empty()
             || label.len() > 63
             || !label.bytes().all(|byte| {
-                byte.is_ascii_lowercase()
-                    || byte.is_ascii_digit()
-                    || byte == b'-'
-                    || byte == b'_'
+                byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-' || byte == b'_'
             })
     })
 }
@@ -133,7 +130,11 @@ impl Document {
             .into_iter()
             .map(|(n, a, ms)| Entry::from_parts(n.clone(), *a, *ms))
             .collect();
-        Self { version: VERSION, fingerprint, entries }
+        Self {
+            version: VERSION,
+            fingerprint,
+            entries,
+        }
     }
 
     /// Validate against the expected fingerprint and convert every usable
@@ -180,8 +181,8 @@ impl Document {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::Exported;
+    use super::*;
 
     /// Fixed validation clock (Unix ms); agreement seconds at or before it
     /// are accepted, anything later rejects the whole document.
@@ -189,8 +190,16 @@ mod tests {
 
     fn sample() -> Vec<Exported> {
         vec![
-            ("a.test".to_owned(), Ipv4Addr::new(9, 9, 9, 7), 1_700_000_001_000),
-            ("b.test".to_owned(), Ipv4Addr::new(9, 9, 9, 8), 1_700_000_002_999),
+            (
+                "a.test".to_owned(),
+                Ipv4Addr::new(9, 9, 9, 7),
+                1_700_000_001_000,
+            ),
+            (
+                "b.test".to_owned(),
+                Ipv4Addr::new(9, 9, 9, 8),
+                1_700_000_002_999,
+            ),
         ]
     }
     fn entry(name: &str, address: Ipv4Addr, agreed_at_secs: u64) -> Entry {
@@ -258,24 +267,32 @@ mod tests {
         assert!(document.clone().validated(7, NOW_MS).is_some());
         assert!(document.clone().validated(8, NOW_MS).is_none());
         let stale_version = Document {
-            version: VERSION + 1, fingerprint: 7, entries: Vec::new(),
+            version: VERSION + 1,
+            fingerprint: 7,
+            entries: Vec::new(),
         };
         assert!(stale_version.validated(7, NOW_MS).is_none());
         // A seconds value that cannot convert to milliseconds fails closed:
         // the whole document is dropped, not partially trusted.
         let overflow = Document {
-            version: VERSION, fingerprint: 7,
+            version: VERSION,
+            fingerprint: 7,
             entries: vec![Entry {
-                name: "x.test".to_owned(), address: "9.9.9.9".to_owned(), agreed_at_secs: u64::MAX,
+                name: "x.test".to_owned(),
+                address: "9.9.9.9".to_owned(),
+                agreed_at_secs: u64::MAX,
             }],
         };
         assert!(overflow.validated(7, NOW_MS).is_none());
         // A malformed address, or one in a DENIED range (the catalog's exact
         // special-use rules: disk is untrusted, only PUBLIC IPv4 is usable).
         let row = |address: &str| Document {
-            version: VERSION, fingerprint: 7,
+            version: VERSION,
+            fingerprint: 7,
             entries: vec![Entry {
-                name: "y.test".to_owned(), address: address.to_owned(), agreed_at_secs: 1,
+                name: "y.test".to_owned(),
+                address: address.to_owned(),
+                agreed_at_secs: 1,
             }],
         };
         assert!(row("999.1.2.3").validated(7, NOW_MS).is_none());
@@ -290,7 +307,8 @@ mod tests {
         // name the live cache would never store; a future timestamp would
         // make an entry look forever-fresh.
         let duplicate = Document {
-            version: VERSION, fingerprint: 7,
+            version: VERSION,
+            fingerprint: 7,
             entries: vec![
                 entry("dup.test", Ipv4Addr::new(9, 9, 9, 1), 1),
                 entry("dup.test", Ipv4Addr::new(9, 9, 9, 2), 2),
@@ -298,19 +316,26 @@ mod tests {
         };
         assert!(duplicate.validated(7, NOW_MS).is_none());
         let non_canonical = Document {
-            version: VERSION, fingerprint: 7,
+            version: VERSION,
+            fingerprint: 7,
             entries: vec![entry("DUP.Test", Ipv4Addr::new(9, 9, 9, 1), 1)],
         };
         assert!(non_canonical.validated(7, NOW_MS).is_none());
         // One second after the validation clock: the whole document drops.
         let future = Document {
-            version: VERSION, fingerprint: 7,
-            entries: vec![entry("fut.test", Ipv4Addr::new(9, 9, 9, 3), NOW_MS / 1_000 + 1)],
+            version: VERSION,
+            fingerprint: 7,
+            entries: vec![entry(
+                "fut.test",
+                Ipv4Addr::new(9, 9, 9, 3),
+                NOW_MS / 1_000 + 1,
+            )],
         };
         assert!(future.validated(7, NOW_MS).is_none());
         // Exactly at the clock is accepted (inclusive boundary).
         let nowish = Document {
-            version: VERSION, fingerprint: 7,
+            version: VERSION,
+            fingerprint: 7,
             entries: vec![entry("now.test", Ipv4Addr::new(9, 9, 9, 4), NOW_MS / 1_000)],
         };
         assert!(nowish.validated(7, NOW_MS).is_some());

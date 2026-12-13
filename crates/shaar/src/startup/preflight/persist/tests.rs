@@ -7,12 +7,12 @@ use std::fs;
 use std::io::Read;
 use std::net::Ipv4Addr;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::file;
 use super::format::{Document, Entry, VERSION};
-use super::{CacheIoStatus as Status, FILE_NAME, MAX_ENTRIES, MAX_FILE_BYTES, Exported};
+use super::{CacheIoStatus as Status, Exported, FILE_NAME, MAX_ENTRIES, MAX_FILE_BYTES};
 
 /// Monotonic counter so every temp directory is unique per test process.
 static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -54,8 +54,16 @@ fn sample() -> Vec<Exported> {
     // to whole Unix seconds, so the round-trip sample carries no sub-second
     // remainder and full-payload equality is exact.
     vec![
-        ("a.test".to_owned(), Ipv4Addr::new(9, 9, 9, 7), 1_700_000_001_000),
-        ("b.test".to_owned(), Ipv4Addr::new(9, 9, 9, 8), 1_700_000_002_000),
+        (
+            "a.test".to_owned(),
+            Ipv4Addr::new(9, 9, 9, 7),
+            1_700_000_001_000,
+        ),
+        (
+            "b.test".to_owned(),
+            Ipv4Addr::new(9, 9, 9, 8),
+            1_700_000_002_000,
+        ),
     ]
 }
 
@@ -98,7 +106,10 @@ fn oversize_detection_reads_exactly_the_cap_plus_one_byte() {
     while text.len() as u64 <= MAX_FILE_BYTES + 1 {
         text.push_str("## pad\n");
     }
-    assert!(text.len() as u64 > MAX_FILE_BYTES + 1, "strictly over cap+1");
+    assert!(
+        text.len() as u64 > MAX_FILE_BYTES + 1,
+        "strictly over cap+1"
+    );
     // Independent proof that the FULL content is a parseable ktav document:
     // the whole file parses through the real parser, so the Oversize class
     // below comes purely from the byte bound, never from a parse failure.
@@ -115,7 +126,10 @@ fn oversize_detection_reads_exactly_the_cap_plus_one_byte() {
     // oversize proof. Mutation caught: removing the `.take` bound would read
     // the whole (valid!) file — file.len() >= cap + 2 here — and this exact
     // count assertion fails.
-    assert_eq!(file::read_bounded(counted, 7, NOW_MS), Err(Status::Oversize));
+    assert_eq!(
+        file::read_bounded(counted, 7, NOW_MS),
+        Err(Status::Oversize)
+    );
     assert_eq!(total.load(Ordering::Relaxed), (MAX_FILE_BYTES + 1) as usize);
     // The content itself is valid — the Oversize class comes purely from
     // the bound, never from a parse or validation failure.
@@ -186,10 +200,7 @@ fn interrupted_write_invokes_the_real_replacement_flow_at_its_seam() {
     // every subsequent load of the real target.
     let temps = temp_siblings(&dir);
     assert_eq!(temps.len(), 1, "exactly one crashed temp");
-    assert_eq!(
-        file::load(&temps[0], 7, NOW_MS),
-        Err(Status::InvalidFormat)
-    );
+    assert_eq!(file::load(&temps[0], 7, NOW_MS), Err(Status::InvalidFormat));
     assert_eq!(
         file::load(&path, 7, NOW_MS).expect("target unaffected by the temp"),
         loaded
@@ -223,7 +234,14 @@ fn failure_statuses_are_fixed_and_redacted_and_distinguishable() {
         Status::Io,
         Status::Timeout,
     ];
-    let names = ["Missing", "Oversize", "InvalidFormat", "Mismatch", "Io", "Timeout"];
+    let names = [
+        "Missing",
+        "Oversize",
+        "InvalidFormat",
+        "Mismatch",
+        "Io",
+        "Timeout",
+    ];
     for (class, name) in classes.iter().zip(names) {
         let shown = class.to_string();
         // Redaction oracles: neither rendering may carry a path separator,
@@ -263,7 +281,10 @@ fn oversized_files_and_entry_overflow_fail_closed() {
     // buffer arbitrary file content before any validation could run.
     let blob = vec![b'x'; MAX_FILE_BYTES as usize + 1];
     fs::write(&path, &blob).expect("oversize write");
-    assert_eq!(file::load(&path, 7, NOW_MS), Err(super::CacheIoStatus::Oversize));
+    assert_eq!(
+        file::load(&path, 7, NOW_MS),
+        Err(super::CacheIoStatus::Oversize)
+    );
     // Mutation caught: dropping the persisted-entry cap would unbound the
     // reloaded live cache (the live cache itself is bounded at 16 names).
     let many: Vec<Exported> = (0..=MAX_ENTRIES)
@@ -278,12 +299,7 @@ fn oversized_files_and_entry_overflow_fail_closed() {
     // The OLDEST agreements are evicted first, so the newest survive.
     let document = Document::new(7, &many);
     assert_eq!(document.entries.len(), MAX_ENTRIES);
-    assert!(
-        document
-            .entries
-            .iter()
-            .all(|entry| entry.name != "n0.test")
-    );
+    assert!(document.entries.iter().all(|entry| entry.name != "n0.test"));
     assert!(
         document
             .entries
@@ -332,7 +348,10 @@ fn missing_or_directory_targets_load_to_none() {
     let path = dir.join(super::FILE_NAME);
     // Mutation caught: treating a missing file as an error would turn the
     // best-effort cold start into a failure path; the oracle is `Missing`.
-    assert_eq!(file::load(&path, 7, NOW_MS), Err(super::CacheIoStatus::Missing));
+    assert_eq!(
+        file::load(&path, 7, NOW_MS),
+        Err(super::CacheIoStatus::Missing)
+    );
     // A directory is NOT Missing: it is the fixed rejected-kind class
     // (`Io`) agreed for every non-regular target on both platforms.
     assert_eq!(file::load(&dir, 7, NOW_MS), Err(super::CacheIoStatus::Io));
@@ -357,11 +376,13 @@ fn the_document_schema_is_the_approved_set_exactly() {
             fingerprint: 7,
             entries: vec![
                 Entry {
-                    name: "a.test".to_owned(), address: "9.9.9.7".to_owned(),
+                    name: "a.test".to_owned(),
+                    address: "9.9.9.7".to_owned(),
                     agreed_at_secs: 1_700_000_001,
                 },
                 Entry {
-                    name: "b.test".to_owned(), address: "9.9.9.8".to_owned(),
+                    name: "b.test".to_owned(),
+                    address: "9.9.9.8".to_owned(),
                     agreed_at_secs: 1_700_000_002,
                 },
             ],

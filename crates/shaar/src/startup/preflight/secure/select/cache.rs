@@ -112,7 +112,13 @@ impl AnswerCache {
         let Some(ttl_expiry_ms) = agreed_at_ms.checked_add(u64::from(capped_secs) * 1_000) else {
             return;
         };
-        self.store(name, address, i128::from(agreed_at_ms), i128::from(ttl_expiry_ms), None);
+        self.store(
+            name,
+            address,
+            i128::from(agreed_at_ms),
+            i128::from(ttl_expiry_ms),
+            None,
+        );
     }
 
     /// The ONE explicit conversion path from a VALIDATED persisted row's
@@ -247,8 +253,7 @@ impl AnswerCache {
         }
         for (name, address, agreed_unix_ms) in rows {
             let agreed_at_ms = Self::engine_coordinate(agreed_unix_ms, offset);
-            let Some(ttl_expiry_ms) =
-                agreed_at_ms.checked_add(i128::from(MAX_TTL_SECS) * 1_000)
+            let Some(ttl_expiry_ms) = agreed_at_ms.checked_add(i128::from(MAX_TTL_SECS) * 1_000)
             else {
                 continue;
             };
@@ -335,7 +340,12 @@ mod tests {
         // import; no persistent eviction state exists.
         let mut cache = AnswerCache::new();
         for index in 0..(MAX_ENTRIES - 1) as u8 {
-            cache.insert(&format!("old{index}.test"), Ipv4Addr::new(index, 0, 0, 1), 300, 0);
+            cache.insert(
+                &format!("old{index}.test"),
+                Ipv4Addr::new(index, 0, 0, 1),
+                300,
+                0,
+            );
         }
         // The newest agreement with the tiniest TTL has the SOONEST absolute
         // expiry (290_000 + 1_000 < 300_000).
@@ -388,7 +398,11 @@ mod tests {
         assert_eq!(cache.entries.len(), MAX_ENTRIES);
         // The two OLDEST snapshot agreements were dropped INSIDE the import.
         assert!(cache.snapshot("n0.test").is_none() && cache.snapshot("n1.test").is_none());
-        assert!(cache.snapshot(&format!("n{}.test", MAX_ENTRIES as u64 + 1)).is_some());
+        assert!(
+            cache
+                .snapshot(&format!("n{}.test", MAX_ENTRIES as u64 + 1))
+                .is_some()
+        );
         // Post-import eviction is untouched B1: the cap insert evicts the
         // soonest DNS-TTL expiry (the oldest kept agreement at 300_000),
         // never "the oldest agreement" as a policy.
@@ -413,8 +427,16 @@ mod tests {
         let mut cache = AnswerCache::new();
         cache.restore(
             vec![
-                ("stale.test".to_owned(), address, UNIX_AT_IMPORT - 8 * DAY_MS),
-                ("fresh.test".to_owned(), address, UNIX_AT_IMPORT - 3 * DAY_MS),
+                (
+                    "stale.test".to_owned(),
+                    address,
+                    UNIX_AT_IMPORT - 8 * DAY_MS,
+                ),
+                (
+                    "fresh.test".to_owned(),
+                    address,
+                    UNIX_AT_IMPORT - 3 * DAY_MS,
+                ),
             ],
             UNIX_AT_IMPORT,
             0,
@@ -423,15 +445,26 @@ mod tests {
         // restarted capped TTL already fully elapsed (0 whole seconds).
         assert_eq!(cache.get("stale.test", 0), None);
         assert_eq!(cache.get("fresh.test", 0), Some((address, 0)));
-        assert_eq!(cache.snapshot("stale.test"), Some((address, -i128::from(8 * DAY_MS))));
+        assert_eq!(
+            cache.snapshot("stale.test"),
+            Some((address, -i128::from(8 * DAY_MS)))
+        );
         // Export AFTER the offset moved by exactly 1_000 ms: the saved
         // agreement seconds do not move.
         let exported = cache.export(UNIX_AT_IMPORT + 1_000, 0);
         assert_eq!(
             exported,
             vec![
-                ("stale.test".to_owned(), address, UNIX_AT_IMPORT - 8 * DAY_MS),
-                ("fresh.test".to_owned(), address, UNIX_AT_IMPORT - 3 * DAY_MS),
+                (
+                    "stale.test".to_owned(),
+                    address,
+                    UNIX_AT_IMPORT - 8 * DAY_MS
+                ),
+                (
+                    "fresh.test".to_owned(),
+                    address,
+                    UNIX_AT_IMPORT - 3 * DAY_MS
+                ),
             ]
         );
     }
@@ -444,7 +477,12 @@ mod tests {
         // its soonest-TTL-expiry eviction; no eviction state exists.
         let mut cache = AnswerCache::new();
         for index in 0..(MAX_ENTRIES - 1) as u8 {
-            cache.insert(&format!("old{index}.test"), Ipv4Addr::new(index, 0, 0, 1), 300, 0);
+            cache.insert(
+                &format!("old{index}.test"),
+                Ipv4Addr::new(index, 0, 0, 1),
+                300,
+                0,
+            );
         }
         // The newest agreement with the tiniest TTL has the SOONEST absolute
         // expiry (290_000 + 1_000 < 300_000).
@@ -471,7 +509,12 @@ mod tests {
         // when it is the NEWEST agreement (no snapshot was ever imported).
         let mut cache = AnswerCache::new();
         for index in 0..(MAX_ENTRIES - 1) as u8 {
-            cache.insert(&format!("old{index}.test"), Ipv4Addr::new(index, 0, 0, 1), 300, 0);
+            cache.insert(
+                &format!("old{index}.test"),
+                Ipv4Addr::new(index, 0, 0, 1),
+                300,
+                0,
+            );
         }
         // Newest agreement, tiniest TTL: soonest ABSOLUTE expiry (290_000 +
         // 1_000 < 300_000).
@@ -524,7 +567,11 @@ mod tests {
         );
         assert_eq!(
             reloaded.export(NOW_MS, NOW_MS),
-            vec![("a.test".to_owned(), Ipv4Addr::from([5, 5, 5, 5]), 10_123_000)]
+            vec![(
+                "a.test".to_owned(),
+                Ipv4Addr::from([5, 5, 5, 5]),
+                10_123_000
+            )]
         );
         // The fresh window still ends EXACTLY one week after the original
         // agreement: one millisecond before is a hit, at the boundary a miss.
@@ -553,7 +600,11 @@ mod tests {
         // exports rebased through the sampled offset.
         let mut cache = AnswerCache::new();
         cache.restore(
-            vec![("good.test".to_owned(), Ipv4Addr::new(192, 0, 2, 2), 1_000_000)],
+            vec![(
+                "good.test".to_owned(),
+                Ipv4Addr::new(192, 0, 2, 2),
+                1_000_000,
+            )],
             1_000_000,
             1_000_000,
         );
@@ -572,8 +623,16 @@ mod tests {
         assert_eq!(
             cache.export(1_000_500, 1_000_500),
             vec![
-                ("good.test".to_owned(), Ipv4Addr::new(192, 0, 2, 2), 1_000_000),
-                ("live.test".to_owned(), Ipv4Addr::new(192, 0, 2, 3), 1_000_500),
+                (
+                    "good.test".to_owned(),
+                    Ipv4Addr::new(192, 0, 2, 2),
+                    1_000_000
+                ),
+                (
+                    "live.test".to_owned(),
+                    Ipv4Addr::new(192, 0, 2, 3),
+                    1_000_500
+                ),
             ]
         );
     }
@@ -589,7 +648,11 @@ mod tests {
         let exported = cache.export(10_123_456, 10_123_456);
         assert_eq!(
             &exported[0],
-            &("a.test".to_owned(), Ipv4Addr::from([5, 5, 5, 5]), 10_123_456)
+            &(
+                "a.test".to_owned(),
+                Ipv4Addr::from([5, 5, 5, 5]),
+                10_123_456
+            )
         );
         let document = persist::format::Document::new(FP, &exported);
         // The serialized schema pins the exact approved key set; the round
