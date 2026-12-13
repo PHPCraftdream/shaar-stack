@@ -268,3 +268,52 @@ async fn endless_flood_is_rejected_oversize() {
     assert_eq!(error, WireError::Oversize);
     expect_all_closed(&server).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_loopback_answer_is_rejected_by_the_production_selection_path() {
+    // Seam-absent oracle (leaf DNS-A3): the real selector over the real
+    // transport receives a loopback A answer from BOTH witnesses; the frozen
+    // special-purpose prefix filter drops it, so no independent pair can
+    // agree and selection fails. The A3 remap seam is not involved at all:
+    // selection never yields an address to remap, so production loopback
+    // rejection is proven unchanged outside the seam.
+    use crate::startup::preflight::secure::BootstrapDnsFailure;
+    use crate::startup::preflight::secure::a3;
+    let first = a3::start_witness(
+        Ipv4Addr::new(127, 0, 0, 1),
+        "loop-a.loop-a.test".to_owned(),
+        a3::doh_mode_loopback_answer(),
+    )
+    .await;
+    let second = a3::start_witness(
+        Ipv4Addr::new(127, 0, 1, 1),
+        "loop-b.loop-b.test".to_owned(),
+        a3::doh_mode_loopback_answer(),
+    )
+    .await;
+    let error = a3::resolve_with_witnesses(&[&first, &second], NAME)
+        .await
+        .expect_err("a loopback answer must never verify");
+    assert!(
+        matches!(
+            error,
+            BootstrapDnsFailure::NoQuorum | BootstrapDnsFailure::NoEligibleOperators
+        ),
+        "loopback answers fail selection, not silently: {error:?}"
+    );
+    // Both witnesses really served a GET for the queried name with their own
+    // TLS identity; the answer bytes they produced were still refused.
+    for witness in [&first, &second] {
+        let requests = witness.requests();
+        assert!(!requests.is_empty(), "the witness served a GET");
+        assert!(requests.iter().all(|(method, _)| method == "GET"));
+        assert!(
+            witness.snis().iter().all(|name| name == witness.tls_name()),
+            "the witness saw its own TLS identity as SNI"
+        );
+        assert!(
+            !witness.questions().is_empty(),
+            "the witness received the question"
+        );
+    }
+}

@@ -18,9 +18,18 @@ mod select;
 // failure class is the public typed payload of `StartupError::BootstrapDns`.
 pub use select::BootstrapDnsFailure;
 pub(crate) use select::verified_resolver;
+// Test-only: the seam in `resolve` holds this resolver type.
+#[cfg(test)]
+pub(crate) use select::VerifiedResolver;
 
 mod transport;
 mod wire;
+
+// Test-only campaign façade of leaf DNS-A3 (cold-start evidence): owns the
+// loopback DoH GET witnesses and the single permitted seam install. Never
+// compiled outside test builds; no production path references it.
+#[cfg(test)]
+pub(crate) mod a3;
 
 #[cfg(test)]
 mod tests;
