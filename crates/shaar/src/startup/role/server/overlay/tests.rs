@@ -558,14 +558,11 @@ pub(super) async fn echo_target() -> (SocketAddr, Arc<AtomicUsize>, EchoTarget) 
                     // drain timeout means the backlog is currently empty
                     // (late kernel arrivals after it stay uncounted, so the
                     // exact drained count is a floor, never an overclaim).
-                    loop {
-                        match timeout(BACKLOG_DRAIN, listener.accept()).await {
-                            Ok(Ok((stream, _))) => {
-                                counted.fetch_add(1, Ordering::SeqCst);
-                                drop(stream);
-                            }
-                            _ => break,
-                        }
+                    while let Ok(Ok((stream, _))) =
+                        timeout(BACKLOG_DRAIN, listener.accept()).await
+                    {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                        drop(stream);
                     }
                     break;
                 }
