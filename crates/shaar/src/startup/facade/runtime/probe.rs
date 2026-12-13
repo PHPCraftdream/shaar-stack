@@ -13,22 +13,19 @@ pub(in crate::startup::facade) static SUPERVISOR_STARTS: AtomicUsize = AtomicUsi
 pub(in crate::startup::facade) static HOST_THREAD_STARTS: AtomicUsize = AtomicUsize::new(0);
 pub(in crate::startup::facade) static WORKER_THREAD_STARTS: AtomicUsize = AtomicUsize::new(0);
 pub(in crate::startup::facade) static ROLE_THREAD_STARTS: AtomicUsize = AtomicUsize::new(0);
-pub(in crate::startup::facade) static ROLE_JOINER_THREAD_STARTS: AtomicUsize =
-    AtomicUsize::new(0);
+pub(in crate::startup::facade) static ROLE_JOINER_THREAD_STARTS: AtomicUsize = AtomicUsize::new(0);
 pub(in crate::startup::facade) static ROLE_JOINS: AtomicUsize = AtomicUsize::new(0);
 pub(in crate::startup::facade) static RUNTIME_STARTS: AtomicUsize = AtomicUsize::new(0);
 pub(in crate::startup::facade) static RUNTIME_FAILURES: AtomicUsize = AtomicUsize::new(0);
 /// Receipts that an admission future was POLLED while the generation was
 /// draining: the restart evidence that a newer `spawn` waited out a live
 /// teardown, without any delay oracle.
-pub(in crate::startup::facade) static ADMISSION_DRAIN_POLLS: AtomicUsize =
-    AtomicUsize::new(0);
+pub(in crate::startup::facade) static ADMISSION_DRAIN_POLLS: AtomicUsize = AtomicUsize::new(0);
 pub(in crate::startup::facade) static POST_OUTCOME_PANICS: AtomicUsize = AtomicUsize::new(0);
 static FORCED_HELPER_FAILURES: Mutex<usize> = Mutex::new(0);
 static PANIC_AFTER_OUTCOME: AtomicBool = AtomicBool::new(false);
 /// The pinned private topology layout: `(workers, blocking)` = (1, 2).
-pub(in crate::startup::facade) static TEST_LAYOUT: Mutex<Option<(usize, usize)>> =
-    Mutex::new(None);
+pub(in crate::startup::facade) static TEST_LAYOUT: Mutex<Option<(usize, usize)>> = Mutex::new(None);
 /// The lifecycle phase receipt log, in order, capped at the last 256 entries.
 static PHASE_LOG: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 /// Live and peak thread counts per probe class, with the observed thread ids.
@@ -75,7 +72,9 @@ pub(in crate::startup::facade) fn note_thread_start(name: &str) {
     };
     counter.fetch_add(1, Ordering::SeqCst);
     let id = std::thread::current().id();
-    let mut classes = CLASS_STATS.lock().expect("the class stats are not poisoned");
+    let mut classes = CLASS_STATS
+        .lock()
+        .expect("the class stats are not poisoned");
     let stats = classes.entry(class).or_default();
     stats.live.push(id);
     stats.seen.push(id);
@@ -87,17 +86,19 @@ pub(in crate::startup::facade) fn note_thread_start(name: &str) {
 pub(in crate::startup::facade) fn note_thread_end(name: &str) {
     let class = class_of(name);
     let id = std::thread::current().id();
-    let mut classes = CLASS_STATS.lock().expect("the class stats are not poisoned");
+    let mut classes = CLASS_STATS
+        .lock()
+        .expect("the class stats are not poisoned");
     if let Some(stats) = classes.get_mut(class) {
         stats.live.retain(|live| *live != id);
     }
 }
 
 /// The live/peak/starts receipt of one probe class, in a stable order.
-pub(in crate::startup::facade) fn class_receipt(
-    class: &str,
-) -> (usize, usize, usize) {
-    let classes = CLASS_STATS.lock().expect("the class stats are not poisoned");
+pub(in crate::startup::facade) fn class_receipt(class: &str) -> (usize, usize, usize) {
+    let classes = CLASS_STATS
+        .lock()
+        .expect("the class stats are not poisoned");
     classes
         .get(class)
         .map(|stats| (stats.live.len(), stats.peak, stats.starts))
@@ -108,7 +109,9 @@ pub(in crate::startup::facade) fn class_receipt(
 /// receipt): a closure-entry ThreadId found here proves the tokio
 /// start/stop hooks really observed that OS thread.
 pub(in crate::startup::facade) fn runtime_thread_ids(class: &str) -> Vec<ThreadId> {
-    let classes = CLASS_STATS.lock().expect("the class stats are not poisoned");
+    let classes = CLASS_STATS
+        .lock()
+        .expect("the class stats are not poisoned");
     classes
         .get(class)
         .map(|stats| stats.seen.clone())
@@ -216,7 +219,9 @@ pub(in crate::startup::facade) fn note_admission_drain_poll() {
 /// worker-thread lifetimes.
 pub(in crate::startup::facade) fn note_blocking_enter() -> BlockingReceipt {
     let id = std::thread::current().id();
-    let mut classes = CLASS_STATS.lock().expect("the class stats are not poisoned");
+    let mut classes = CLASS_STATS
+        .lock()
+        .expect("the class stats are not poisoned");
     let stats = classes.entry("blocking").or_default();
     stats.live.push(id);
     stats.starts += 1;
@@ -232,7 +237,9 @@ pub(in crate::startup::facade) struct BlockingReceipt(ThreadId);
 impl Drop for BlockingReceipt {
     fn drop(&mut self) {
         let id = self.0;
-        let mut classes = CLASS_STATS.lock().expect("the class stats are not poisoned");
+        let mut classes = CLASS_STATS
+            .lock()
+            .expect("the class stats are not poisoned");
         if let Some(stats) = classes.get_mut("blocking") {
             stats.live.retain(|live| *live != id);
         }

@@ -170,14 +170,22 @@ async fn two_allowlisted_pairs_exchange_exactly_and_stop_independently() {
     // makes the corresponding refusal succeed, so both negative assertions
     // fail under that mutation.
     let crossed_one = Client::builder(identity(2), second_server.address())
-        .server_address(second_server.local_addr().expect("pair two's bound listener"))
+        .server_address(
+            second_server
+                .local_addr()
+                .expect("pair two's bound listener"),
+        )
         .build()
         .expect("the crossed Client builds")
         .start()
         .await
         .expect("the crossed Client starts");
     let crossed_two = Client::builder(identity(4), first_server.address())
-        .server_address(first_server.local_addr().expect("pair one's bound listener"))
+        .server_address(
+            first_server
+                .local_addr()
+                .expect("pair one's bound listener"),
+        )
         .build()
         .expect("the crossed Client builds")
         .start()

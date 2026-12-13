@@ -102,12 +102,20 @@ fn supervise(receiver: Receiver<Reaping>) {
             continue;
         };
         match message {
-            Reaping::Register { id, handle, joined, host_done, flip } => {
+            Reaping::Register {
+                id,
+                handle,
+                joined,
+                host_done,
+                flip,
+            } => {
                 if exited.remove(&id) {
                     stranded.extend(dispatch_role_join(handle, joined, host_done, flip));
                 } else {
                     // Role ids are unique, but never replace a stored handle.
-                    waiting.entry(id).or_insert((handle, joined, host_done, flip));
+                    waiting
+                        .entry(id)
+                        .or_insert((handle, joined, host_done, flip));
                 }
             }
             Reaping::Exited { id } => match waiting.remove(&id) {

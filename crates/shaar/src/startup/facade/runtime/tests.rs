@@ -130,9 +130,7 @@ async fn cancelled_wait_retains_outcome_until_submitted_blocking_work_exits() {
                 observe::emit_str("blocking-after-release");
             }));
             drop(blocking);
-            entered_role_rx
-                .await
-                .expect("A's blocking closure started");
+            entered_role_rx.await.expect("A's blocking closure started");
             ready.announce(Ok(()));
             Err(SdkError::Setup("distinctive role outcome"))
         },
@@ -424,7 +422,10 @@ async fn exchange(client: &RunningClient) -> Vec<u8> {
         .await
         .expect("connect resolves in time")
         .expect("connect succeeds");
-    stream.write_all(PAYLOAD).await.expect("the payload is sent");
+    stream
+        .write_all(PAYLOAD)
+        .await
+        .expect("the payload is sent");
     stream.shutdown().await.expect("the write side closes");
     let mut reply = Vec::new();
     tokio::time::timeout(WAIT, stream.read_to_end(&mut reply))
@@ -443,8 +444,16 @@ fn the_configured_thread_total_splits_like_the_spec() {
     use super::generation::TotalTooSmall;
     use super::generation::{configure_total_threads, sized_to_total};
     // W = min(P, ceil((T-2)/2)); B = min(512, T-2-W), checked wide math.
-    assert_eq!(sized_to_total(7, 8), Ok((3, 2)), "ceil(5/2)=3 workers, room 2");
-    assert_eq!(sized_to_total(6, 2), Ok((2, 2)), "parallelism caps the workers");
+    assert_eq!(
+        sized_to_total(7, 8),
+        Ok((3, 2)),
+        "ceil(5/2)=3 workers, room 2"
+    );
+    assert_eq!(
+        sized_to_total(6, 2),
+        Ok((2, 2)),
+        "parallelism caps the workers"
+    );
     assert_eq!(
         sized_to_total(1024, 4),
         Ok((4, 512)),
@@ -467,9 +476,10 @@ fn the_configured_thread_total_splits_like_the_spec() {
 fn waiter_ready_build() -> impl FnOnce(
     Stop,
     Ready<()>,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), SdkError>>>>
-       + Send
-       + 'static {
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<(), SdkError>>>,
+> + Send
++ 'static {
     move |_stop: Stop, mut ready: Ready<()>| {
         Box::pin(async move {
             // Synthetic roles obey the stop contract: the stop receipt is
@@ -543,4 +553,3 @@ async fn sink_free_run_starts_nothing_child() {
         "the sink-free run started no SDK executor or thread"
     );
 }
-

@@ -305,13 +305,9 @@ async fn a_failed_boot_joins_its_thread_child() {
     );
     // A waiter role rides the next generation only after the failed boot's
     // host is really joined; its host-thread TLS destructor then has run.
-    let mut drainer = spawn(
-        "reaping-failed-boot-drainer",
-        None,
-        waiter_build(None),
-    )
-    .await
-    .expect("the next role starts after the failed boot drained");
+    let mut drainer = spawn("reaping-failed-boot-drainer", None, waiter_build(None))
+        .await
+        .expect("the next role starts after the failed boot drained");
     drainer.request_stop();
     timeout(WAIT, drainer.wait())
         .await

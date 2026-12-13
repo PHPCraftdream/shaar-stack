@@ -169,7 +169,11 @@ impl SinkContext {
             lease,
         };
         move || {
-            let GuardedJob { context, job, lease } = guarded;
+            let GuardedJob {
+                context,
+                job,
+                lease,
+            } = guarded;
             let job = job
                 .expect("a blocking closure is invoked at most once")
                 .into_inner();

@@ -3,8 +3,8 @@
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::thread::ThreadId;
 use std::time::Duration;
@@ -12,8 +12,8 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
-use super::{JoinResult, Ready, Stop, spawn};
 use super::probe;
+use super::{JoinResult, Ready, Stop, spawn};
 use crate::identity::Identity;
 use crate::native_discovery::runtime::owner::{LoopbackPeer, RuntimeOwner};
 use crate::network::observe::{self, SinkContext, SinkHandle};
@@ -49,8 +49,10 @@ async fn two_interleaved_roles_drain_their_own_cleanup_queues_before_their_joine
     // Each close future is gated on its own test-held sender and sends one
     // receipt when the drain runs it to completion. The gates stay CLOSED
     // until the oracle opens them.
-    let ((gate_a_tx, gate_a_rx), (gate_b_tx, gate_b_rx)) =
-        (tokio::sync::oneshot::channel::<()>(), tokio::sync::oneshot::channel::<()>());
+    let ((gate_a_tx, gate_a_rx), (gate_b_tx, gate_b_rx)) = (
+        tokio::sync::oneshot::channel::<()>(),
+        tokio::sync::oneshot::channel::<()>(),
+    );
     // Each queued close first signals that the role's drain has really
     // reached it (i.e. it is currently parked on its gate), then awaits the
     // gate, then sends its drained receipt.
@@ -89,13 +91,12 @@ async fn two_interleaved_roles_drain_their_own_cleanup_queues_before_their_joine
                 let _ = gate_b_rx.await;
                 let _ = receipt_b_tx.send("b-drained");
             };
-            let job =
-                tokio::task::spawn_blocking(context.wrap_blocking(move || {
-                    assert!(
-                        crate::network::cleanup::submit(queued).is_ok(),
-                        "the wrapped blocking closure queues into role B's own queue"
-                    );
-                }));
+            let job = tokio::task::spawn_blocking(context.wrap_blocking(move || {
+                assert!(
+                    crate::network::cleanup::submit(queued).is_ok(),
+                    "the wrapped blocking closure queues into role B's own queue"
+                );
+            }));
             job.await.expect("B's blocking closure joins");
             stop.wait().await;
             Ok(())
@@ -126,7 +127,11 @@ async fn two_interleaved_roles_drain_their_own_cleanup_queues_before_their_joine
         .await
         .expect("role B joins in time")
         .expect("role B ends cleanly");
-    assert_eq!(receipt_b_rx.try_recv(), Ok("b-drained"), "B's close drained before B's joined ack");
+    assert_eq!(
+        receipt_b_rx.try_recv(),
+        Ok("b-drained"),
+        "B's close drained before B's joined ack"
+    );
     // B's FULL join is a synchronous proof, with no timing window: A's drain
     // is still parked on its gate — it never sent its receipt and never ran
     // B's queued close.
@@ -140,7 +145,11 @@ async fn two_interleaved_roles_drain_their_own_cleanup_queues_before_their_joine
         .await
         .expect("role A joins once its gate opens")
         .expect("role A ends cleanly");
-    assert_eq!(receipt_a_rx.try_recv(), Ok("a-drained"), "A's close drained before A's joined ack");
+    assert_eq!(
+        receipt_a_rx.try_recv(),
+        Ok("a-drained"),
+        "A's close drained before A's joined ack"
+    );
 }
 
 /// The panic path drains too: a role that queues a session close and then
@@ -207,7 +216,10 @@ async fn a_panicking_role_still_drains_its_cleanup_queue_before_the_joined_ack()
     // The contained panic surfaces as an error outcome (`Closed` here: the
     // `RolePanicked` mapping needs a successful outcome); the point is that
     // the joined wait resolved only after the drain ran the queued close.
-    assert!(outcome.is_err(), "the panicked role reports an error: {outcome:?}");
+    assert!(
+        outcome.is_err(),
+        "the panicked role reports an error: {outcome:?}"
+    );
     assert_eq!(
         receipt_rx.try_recv(),
         Ok("drained-despite-panic"),
@@ -499,9 +511,7 @@ async fn five_live_thread_ceiling_child() {
                 ready.announce(Ok(()));
                 // Hold both blocking slots with gated raw closures.
                 let first = slot(&role_live, &role_peak, slot_a_tx, slot_a_gate);
-                slot_a_rx
-                    .await
-                    .expect("the first closure entered its slot");
+                slot_a_rx.await.expect("the first closure entered its slot");
                 let second = slot(&role_live, &role_peak, slot_b_tx, slot_b_gate);
                 slot_b_rx
                     .await
@@ -522,16 +532,15 @@ async fn five_live_thread_ceiling_child() {
                 let wrapped_live = Arc::clone(&role_live);
                 let wrapped_entry = Arc::clone(&role_entries);
                 let context = SinkContext::capture();
-                let excess_wrapped = tokio::task::spawn_blocking(
-                    context.wrap_blocking(move || {
+                let excess_wrapped =
+                    tokio::task::spawn_blocking(context.wrap_blocking(move || {
                         let _exit = probe::note_blocking_enter();
                         wrapped_entry
                             .lock()
                             .expect("the entry id lock")
                             .push(std::thread::current().id());
                         wrapped_live.fetch_add(1, Ordering::SeqCst);
-                    }),
-                );
+                    }));
                 let _ = excess_submitted_tx.send(());
                 // The release is the test's gate opening, not a sleep.
                 stop.wait().await;

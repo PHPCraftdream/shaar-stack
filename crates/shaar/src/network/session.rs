@@ -356,7 +356,9 @@ pub(crate) mod cleanup {
 
     /// Creates the queue one role thread shares with its runtime workers.
     pub(crate) fn new_queue() -> Queue {
-        Queue(Arc::new(QueueInner { state: Mutex::new(QueueState::default()) }))
+        Queue(Arc::new(QueueInner {
+            state: Mutex::new(QueueState::default()),
+        }))
     }
 
     /// The queue of the role context entered on this thread, if any.
@@ -403,7 +405,10 @@ pub(crate) mod cleanup {
             let Some(inner) = self.0.take() else {
                 return;
             };
-            let mut state = inner.state.lock().expect("the cleanup queue is not poisoned");
+            let mut state = inner
+                .state
+                .lock()
+                .expect("the cleanup queue is not poisoned");
             state.active -= 1;
             if state.active == 0 {
                 // Released under the same lock that admitted the waiters, so
@@ -609,12 +614,11 @@ pub(crate) mod cleanup {
                 .enable_all()
                 .build()
                 .unwrap();
-            runtime
-                .block_on(async {
-                    tokio::time::timeout(std::time::Duration::from_secs(1), quiesce(&queue))
-                        .await
-                        .expect("an already-quiet queue resolves without waiting")
-                });
+            runtime.block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(1), quiesce(&queue))
+                    .await
+                    .expect("an already-quiet queue resolves without waiting")
+            });
             // An inert lease (a context without a role queue) counts nothing.
             let inert = acquire_lease(None);
             drop(inert);

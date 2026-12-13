@@ -20,9 +20,9 @@ use tokio::runtime::Builder as RuntimeBuilder;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::LocalSet;
 
+use super::JoinResult;
 #[cfg(test)]
 use super::probe;
-use super::JoinResult;
 use super::reaping::{self, Reaping, ThreadExit};
 use crate::startup::facade::SdkError;
 
@@ -208,8 +208,8 @@ fn ensure_host(inner: &mut GenInner) -> Result<(), SdkError> {
     // The configured total is validated BEFORE the supervisor or host is
     // started: a total below the minimum four refuses here and starts no
     // infrastructure at all.
-    let (workers, blocking) = sizing()
-        .map_err(|_| SdkError::Setup("the configured thread total is too small"))?;
+    let (workers, blocking) =
+        sizing().map_err(|_| SdkError::Setup("the configured thread total is too small"))?;
     let supervisor_tx = reaping::supervisor()?;
     // The test seam that refuses the host thread spawn, as under thread
     // exhaustion; nothing is installed when this fires.
@@ -227,13 +227,19 @@ fn ensure_host(inner: &mut GenInner) -> Result<(), SdkError> {
     // the teardown, so no caller owns reset-to-idle and a cancelled or
     // racing `wait` cannot strand the generation in `draining`.
     let generation_id = inner.generation_id;
-    let flip: reaping::Flip =
-        Box::new(move |result| host_generation_joined(result, generation_id));
+    let flip: reaping::Flip = Box::new(move |result| host_generation_joined(result, generation_id));
     let supervisor_for_host = supervisor_tx.clone();
     let host_handle = std::thread::Builder::new()
         .name("shaar-gen-host".to_owned())
         .spawn(move || {
-            host_main(factory_rx, host_id, supervisor_for_host, drain_notify(), workers, blocking)
+            host_main(
+                factory_rx,
+                host_id,
+                supervisor_for_host,
+                drain_notify(),
+                workers,
+                blocking,
+            )
         })
         .map_err(|_| SdkError::Setup("could not start the shared host"))?;
     #[cfg(test)]

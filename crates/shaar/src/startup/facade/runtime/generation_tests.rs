@@ -129,7 +129,10 @@ pub(super) async fn exchange(client: &RunningClient) -> Vec<u8> {
         .await
         .expect("connect resolves in time")
         .expect("connect succeeds");
-    stream.write_all(PAYLOAD).await.expect("the payload is sent");
+    stream
+        .write_all(PAYLOAD)
+        .await
+        .expect("the payload is sent");
     stream.shutdown().await.expect("the write side closes");
     let mut reply = Vec::new();
     timeout(WAIT, stream.read_to_end(&mut reply))
@@ -240,8 +243,16 @@ async fn distinct_roles_loopback_child() {
     };
     let (server_a, client_a) = pair(0xE1, 0xE2).await;
     let (server_b, client_b) = pair(0xE3, 0xE4).await;
-    assert_eq!(exchange(&client_a).await, PAYLOAD, "pair A exchanges exactly");
-    assert_eq!(exchange(&client_b).await, PAYLOAD, "pair B exchanges exactly");
+    assert_eq!(
+        exchange(&client_a).await,
+        PAYLOAD,
+        "pair A exchanges exactly"
+    );
+    assert_eq!(
+        exchange(&client_b).await,
+        PAYLOAD,
+        "pair B exchanges exactly"
+    );
     // Crossed client: the allowlist is validated by the SERVER's admission
     // during the handshake (a Client's `start` never consults the Server's
     // allowlist), so the crossed Client legitimately starts and the refusal
@@ -259,11 +270,17 @@ async fn distinct_roles_loopback_child() {
     let crossed_a = crossed_client(0xE2, &server_b).await;
     let crossed_b = crossed_client(0xE4, &server_a).await;
     assert!(
-        timeout(WAIT, crossed_a.connect()).await.expect("resolves in time").is_err(),
+        timeout(WAIT, crossed_a.connect())
+            .await
+            .expect("resolves in time")
+            .is_err(),
         "pair A's key cannot open a stream on pair B's Server"
     );
     assert!(
-        timeout(WAIT, crossed_b.connect()).await.expect("resolves in time").is_err(),
+        timeout(WAIT, crossed_b.connect())
+            .await
+            .expect("resolves in time")
+            .is_err(),
         "pair B's key cannot open a stream on pair A's Server"
     );
     crossed_a.shutdown().await.expect("crossed A stops");
@@ -299,7 +316,11 @@ async fn lifecycle_restart_never_overlaps_child() {
     let mut running = Vec::<Running<()>>::new();
     let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
     let (closure_entered_tx, closure_entered_rx) = oneshot::channel::<()>();
-    running.push(spawn(name_of(0), None, waiter_ready()).await.expect("the role starts"));
+    running.push(
+        spawn(name_of(0), None, waiter_ready())
+            .await
+            .expect("the role starts"),
+    );
     // The second (last-ending) role holds the gated raw blocking closure
     // that parks the HOST teardown while the restart admission runs.
     running.push(
@@ -355,9 +376,12 @@ async fn lifecycle_restart_never_overlaps_child() {
     // receipt (a probe hook inside the draining branch of the admission)
     // arrives before the hold opens — a receipt, not a delay.
     let restart = tokio::spawn(spawn("gen-lifecycle-c", None, waiter_ready()));
-    timeout(WAIT, await_receipt(|| probe::ADMISSION_DRAIN_POLLS.load(Ordering::SeqCst) >= 1))
-        .await
-        .expect("the restart admission is polled while the old generation drains");
+    timeout(
+        WAIT,
+        await_receipt(|| probe::ADMISSION_DRAIN_POLLS.load(Ordering::SeqCst) >= 1),
+    )
+    .await
+    .expect("the restart admission is polled while the old generation drains");
     // The deterministic teardown hold releases only now, after the restart
     // admission was PROVEN to have been polled inside the draining window.
     let _ = gate_tx.send(());
@@ -470,14 +494,16 @@ async fn infrastructure_failures_stay_typed_child() {
     );
     // The typed Setup error carries a host join receipt: the supervisor
     // really joined the failed host (bounded receipt wait, not a sleep).
-    timeout(WAIT, await_receipt(|| probe::ROLE_JOINS.load(Ordering::SeqCst) >= 1))
-        .await
-        .expect("the failed host's join receipt arrives");
+    timeout(
+        WAIT,
+        await_receipt(|| probe::ROLE_JOINS.load(Ordering::SeqCst) >= 1),
+    )
+    .await
+    .expect("the failed host's join receipt arrives");
     let (_, hosts, _, _, runtimes) = counters();
     assert_eq!(hosts, 1, "the failed generation's host started");
     assert_eq!(
-        runtimes,
-        1,
+        runtimes, 1,
         "one runtime construction ATTEMPT receipt (the build was refused)"
     );
     assert_eq!(
