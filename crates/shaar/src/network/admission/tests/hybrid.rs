@@ -371,30 +371,26 @@ async fn an_unoffered_alpn_cannot_produce_an_sdk_session() {
             .await
             .unwrap();
         let remote = EndpointAddr::from_parts(key(67).to_iroh(), [TransportAddr::Ip(address)]);
-        let mut connect = Box::pin(raw.connect(remote, b"shaar/tcp/1"));
-        let accepted;
-        let mut accept = Box::pin(server.accept());
-        loop {
-            tokio::select! {
-                biased;
-                result = &mut accept => {
-                    accepted = result;
-                    break;
-                }
-                result = &mut connect => {
-                    // If the dial resolves first, only the connect-stage shape is allowed;
-                    // the server-side oracle below is still the decisive assertion.
-                    assert!(
-                        matches!(result, Err(iroh::endpoint::ConnectError::Connecting { .. })),
-                        "an unoffered ALPN must fail while connecting: {result:?}"
-                    );
-                    drop(connect);
-                    accepted = accept.await;
-                    break;
+        let accepted = {
+            let mut connect = Box::pin(raw.connect(remote, b"shaar/tcp/1"));
+            let mut accept = Box::pin(server.accept());
+            let mut dial_ended = false;
+            loop {
+                tokio::select! {
+                    biased;
+                    result = &mut accept => break result,
+                    result = &mut connect, if !dial_ended => {
+                        // The dial may resolve first, and only with the connect-stage
+                        // shape; the server-side oracle below stays the decisive assertion.
+                        assert!(
+                            matches!(result, Err(iroh::endpoint::ConnectError::Connecting { .. })),
+                            "an unoffered ALPN must fail while connecting: {result:?}"
+                        );
+                        dial_ended = true;
+                    }
                 }
             }
-        }
-        drop(connect);
+        };
         assert!(!matches!(accepted, Err(NetworkError::Deadline)));
         assert!(!matches!(accepted, Err(NetworkError::AccessDenied)));
         assert!(!matches!(accepted, Err(NetworkError::PeerMismatch)));
