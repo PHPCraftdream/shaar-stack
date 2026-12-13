@@ -344,3 +344,101 @@ async fn classical_and_hybrid_peers_never_complete_a_handshake_in_either_role() 
     .await
     .expect("incompatible-group deadline");
 }
+
+/// Relocated from `tests/base.rs` (line cap): an unoffered ALPN cannot create a
+/// product SDK Session. The raw dial's `connect` future is NOT required to resolve:
+/// under the hybrid provider a rustls ALPN fatal alert can leave the raw client's
+/// connection pending while the server side has already failed (the close packet
+/// is queued only after path validation, which a fresh server path never gains),
+/// so the oracle is the SERVER's typed handshake-stage error. The raw future is
+/// dropped if it is still pending. A same-configuration positive control with the
+/// valid ALPN proves the fixture (identity 67/68, allowlist, provider, address)
+/// connects, so the sole negative change is the offered ALPN `b"shaar/tcp/1"`.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unoffered_alpn_cannot_produce_an_sdk_session() {
+    tokio::time::timeout(Duration::from_secs(25), async {
+        // Negative: identical chain to the positive control, only the dial ALPN differs.
+        let mut server = bind_hybrid_server(67, key(68)).await;
+        let address = server.local_addr();
+        let raw = pq_peer_builder(&identity(68))
+            .alpns(vec![ALPN.to_vec()])
+            .clear_ip_transports()
+            .bind_addr(loopback())
+            .unwrap()
+            .portmapper_config(PortmapperConfig::Disabled)
+            .net_report_config(NetReportConfig::minimal())
+            .bind()
+            .await
+            .unwrap();
+        let remote = EndpointAddr::from_parts(key(67).to_iroh(), [TransportAddr::Ip(address)]);
+        let mut connect = Box::pin(raw.connect(remote, b"shaar/tcp/1"));
+        let accepted;
+        let mut accept = Box::pin(server.accept());
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut accept => {
+                    accepted = result;
+                    break;
+                }
+                result = &mut connect => {
+                    // If the dial resolves first, only the connect-stage shape is allowed;
+                    // the server-side oracle below is still the decisive assertion.
+                    assert!(
+                        matches!(result, Err(iroh::endpoint::ConnectError::Connecting { .. })),
+                        "an unoffered ALPN must fail while connecting: {result:?}"
+                    );
+                    drop(connect);
+                    accepted = accept.await;
+                    break;
+                }
+            }
+        }
+        drop(connect);
+        assert!(!matches!(accepted, Err(NetworkError::Deadline)));
+        assert!(!matches!(accepted, Err(NetworkError::AccessDenied)));
+        assert!(!matches!(accepted, Err(NetworkError::PeerMismatch)));
+        assert!(!matches!(accepted, Err(NetworkError::Protocol)));
+        assert!(!matches!(accepted, Err(NetworkError::Capacity)));
+        assert!(
+            matches!(accepted, Err(NetworkError::Handshake { .. })),
+            "the server must report its typed handshake-stage ALPN failure: {accepted:?}"
+        );
+        assert_eq!(server.slots.available_permits(), 1);
+        tokio::join!(server.close(), raw.close());
+
+        // Positive control: SAME server policy helper, provider, identities, allowlist,
+        // address semantics and raw fixture chain; only the offered ALPN is the valid
+        // `ALPN`, and the group compatibility of the pair is verified.
+        let mut server = bind_hybrid_server(67, key(68)).await;
+        let address = server.local_addr();
+        let raw_client = pq_peer_builder(&identity(68))
+            .alpns(vec![ALPN.to_vec()])
+            .clear_ip_transports()
+            .bind_addr(loopback())
+            .unwrap()
+            .portmapper_config(PortmapperConfig::Disabled)
+            .net_report_config(NetReportConfig::minimal())
+            .bind()
+            .await
+            .unwrap();
+        let remote = EndpointAddr::from_parts(key(67).to_iroh(), [TransportAddr::Ip(address)]);
+        let (accepted, connected) = tokio::join!(server.accept(), raw_client.connect(remote, ALPN));
+        let accepted = accepted.expect("the valid-ALPN control must admit");
+        let connected = connected.expect("the valid-ALPN control must connect");
+        assert_eq!(accepted.peer_id(), key(68));
+        assert_eq!(connected.remote_id(), key(67).to_iroh());
+        assert_eq!(
+            connection_group(&accepted.connection),
+            rustls::NamedGroup::X25519MLKEM768
+        );
+        assert_eq!(
+            connection_group(&connected),
+            rustls::NamedGroup::X25519MLKEM768
+        );
+        assert_eq!(server.slots.available_permits(), 0);
+        tokio::join!(server.close(), raw_client.close());
+    })
+    .await
+    .expect("SDK ALPN rejection deadline");
+}
