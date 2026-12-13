@@ -488,6 +488,7 @@ pub(crate) mod cleanup {
                 assert!(submit(async {}).is_ok());
             }
             assert!(submit(async {}).is_err(), "the bound hands the future back");
+            drop(_scope);
             assert!(current().is_none(), "the scope restored the thread");
         }
 
@@ -529,42 +530,30 @@ pub(crate) mod cleanup {
         async fn a_quiescence_wait_releases_exactly_when_the_last_lease_drops() {
             let queue = new_queue();
             let lease = acquire_lease(Some(&queue));
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            runtime.block_on(async {
-                let wait = tokio::spawn({
-                    let queue = queue.clone();
-                    async move { quiesce(&queue).await }
-                });
-                // A cancelled quiescence wait leaves only a stale receipt in
-                // the queue's waiter list; the next wait re-registers under
-                // the lock and still resolves on the last lease drop.
-                {
-                    let queue = queue.clone();
-                    let _cancelled = async move { quiesce(&queue).await };
-                }
-                drop(lease);
-                tokio::time::timeout(std::time::Duration::from_secs(5), wait)
-                    .await
-                    .expect("the quiescence resolves in time")
-                    .expect("the quiescence task completes");
+            let wait = tokio::spawn({
+                let queue = queue.clone();
+                async move { quiesce(&queue).await }
             });
+            // A cancelled quiescence wait leaves only a stale receipt in
+            // the queue's waiter list; the next wait re-registers under
+            // the lock and still resolves on the last lease drop.
+            {
+                let queue = queue.clone();
+                let _cancelled = async move { quiesce(&queue).await };
+            }
+            drop(lease);
+            tokio::time::timeout(std::time::Duration::from_secs(5), wait)
+                .await
+                .expect("the quiescence resolves in time")
+                .expect("the quiescence task completes");
         }
 
         #[tokio::test]
         async fn quiesce_resolves_immediately_when_no_wrapped_work_is_live() {
             let queue = new_queue();
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            runtime.block_on(async {
-                tokio::time::timeout(std::time::Duration::from_secs(1), quiesce(&queue))
-                    .await
-                    .expect("an already-quiet queue resolves without waiting")
-            });
+            tokio::time::timeout(std::time::Duration::from_secs(1), quiesce(&queue))
+                .await
+                .expect("an already-quiet queue resolves without waiting");
             // An inert lease (a context without a role queue) counts nothing;
             // dropping it must not touch this queue's own activity count.
             let inert = acquire_lease(None);

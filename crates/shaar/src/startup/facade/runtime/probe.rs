@@ -21,6 +21,9 @@ pub(in crate::startup::facade) static RUNTIME_FAILURES: AtomicUsize = AtomicUsiz
 /// draining: the restart evidence that a newer `spawn` waited out a live
 /// teardown, without any delay oracle.
 pub(in crate::startup::facade) static ADMISSION_DRAIN_POLLS: AtomicUsize = AtomicUsize::new(0);
+/// Receipts of the failed-send transition atomically setting `draining`:
+/// the deterministic pre-admission barrier for the interleave test.
+pub(in crate::startup::facade) static FAILED_SEND_DRAINS: AtomicUsize = AtomicUsize::new(0);
 pub(in crate::startup::facade) static POST_OUTCOME_PANICS: AtomicUsize = AtomicUsize::new(0);
 static FORCED_HELPER_FAILURES: Mutex<usize> = Mutex::new(0);
 static PANIC_AFTER_OUTCOME: AtomicBool = AtomicBool::new(false);
@@ -71,6 +74,9 @@ pub(in crate::startup::facade) fn note_thread_start(name: &str) {
         _ => &ROLE_THREAD_STARTS,
     };
     counter.fetch_add(1, Ordering::SeqCst);
+    if class == "host" {
+        note_host_event("start");
+    }
     let id = std::thread::current().id();
     let mut classes = CLASS_STATS
         .lock()
@@ -85,6 +91,9 @@ pub(in crate::startup::facade) fn note_thread_start(name: &str) {
 /// Signals that one named thread really ended (live-count receipt).
 pub(in crate::startup::facade) fn note_thread_end(name: &str) {
     let class = class_of(name);
+    if class == "host" {
+        note_host_event("end");
+    }
     let id = std::thread::current().id();
     let mut classes = CLASS_STATS
         .lock()
@@ -207,6 +216,11 @@ pub(in crate::startup::facade) fn note_admission_drain_poll() {
     ADMISSION_DRAIN_POLLS.fetch_add(1, Ordering::SeqCst);
 }
 
+/// Records one failed-send transition that set the generation `draining`.
+pub(in crate::startup::facade) fn note_failed_send_drain() {
+    FAILED_SEND_DRAINS.fetch_add(1, Ordering::SeqCst);
+}
+
 /// Registers one SDK blocking-closure admission on its blocking thread (the
 /// saturation test instruments every closure through this hook, so the
 /// `blocking` class receipts cover the SDK blocking pool) and returns the
@@ -307,4 +321,103 @@ pub(in crate::startup::facade) fn hold_register_gate(receiver: oneshot::Receiver
         .lock()
         .expect("the register gate is not poisoned")
         .replace(receiver);
+}
+
+/// The ordered host-thread lifecycle receipts ("start" / "end"), in order:
+/// an exact end-before-next-start witness of the never-overlap guarantee.
+static HOST_EVENTS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+fn note_host_event(event: &'static str) {
+    HOST_EVENTS
+        .lock()
+        .expect("the host receipts are not poisoned")
+        .push(event);
+}
+
+/// The ordered host end/start receipts observed so far.
+pub(in crate::startup::facade) fn host_events() -> Vec<&'static str> {
+    HOST_EVENTS
+        .lock()
+        .expect("the host receipts are not poisoned")
+        .clone()
+}
+
+/// Parks a host thread at the armed exit gate AFTER its ingress receiver is
+/// closed but BEFORE its exit signal and join, so a test can hold one failed
+/// generation's teardown deterministically. The armed guard releases the
+/// gate in its Drop: an unwinding test can never leave the host parked.
+static HOST_EXIT_GATE: Mutex<Option<std::sync::mpsc::Receiver<()>>> = Mutex::new(None);
+/// Receipts of hosts actually parked at the armed exit gate.
+pub(in crate::startup::facade) static HOST_EXIT_GATE_ENTRIES: AtomicUsize =
+    AtomicUsize::new(0);
+
+/// Arms the host-exit gate; the returned guard's Drop releases it.
+pub(in crate::startup::facade) fn arm_host_exit_gate() -> HostExitGate {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    HOST_EXIT_GATE
+        .lock()
+        .expect("the host exit gate is not poisoned")
+        .replace(receiver);
+    HostExitGate(sender)
+}
+
+/// The RAII release side of the host-exit gate: dropping it opens the gate.
+pub(in crate::startup::facade) struct HostExitGate(std::sync::mpsc::Sender<()>);
+
+impl Drop for HostExitGate {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
+}
+
+/// Parks the calling host thread at the armed gate; a no-op when none is
+/// armed. The gate lock is released before the blocking wait.
+pub(in crate::startup::facade) fn hold_before_host_exit() {
+    let receiver = HOST_EXIT_GATE
+        .lock()
+        .expect("the host exit gate is not poisoned")
+        .take();
+    if let Some(receiver) = receiver {
+        HOST_EXIT_GATE_ENTRIES.fetch_add(1, Ordering::SeqCst);
+        let _ = receiver.recv();
+    }
+}
+
+/// The test gate that parks one admission AFTER its lock-released
+/// `Action::Send` decision but BEFORE `sender.try_send`, so a test can close
+/// the host receiver FIRST and prove the `try_send` itself returns `Closed`.
+static ADMISSION_SEND_GATE: Mutex<Option<oneshot::Receiver<()>>> = Mutex::new(None);
+
+/// Arms the admission-send gate; the returned guard's Drop releases it: an
+/// unwinding test can never leave an admission parked before its send.
+pub(in crate::startup::facade) fn arm_admission_send_gate() -> AdmissionSendGate {
+    let (sender, receiver) = oneshot::channel();
+    ADMISSION_SEND_GATE
+        .lock()
+        .expect("the admission send gate is not poisoned")
+        .replace(receiver);
+    AdmissionSendGate(sender)
+}
+
+/// The RAII release side of the admission-send gate: dropping it opens the
+/// gate and the parked admission proceeds to its `try_send`.
+pub(in crate::startup::facade) struct AdmissionSendGate(oneshot::Sender<()>);
+
+impl Drop for AdmissionSendGate {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
+}
+
+/// Parks the calling admission at the armed send gate; resolves immediately
+/// when none is armed. The lock is released before the async await, so the
+/// caller's runtime is never blocked under the gate mutex.
+pub(in crate::startup::facade) async fn await_admission_send_release() {
+    let receiver = ADMISSION_SEND_GATE
+        .lock()
+        .expect("the admission send gate is not poisoned")
+        .take();
+    if let Some(receiver) = receiver {
+        let _ = receiver.await;
+    }
 }

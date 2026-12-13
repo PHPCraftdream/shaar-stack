@@ -539,19 +539,22 @@ async fn sink_free_run_starts_nothing_child() {
     let target = echo_target();
     // Reserve a free loopback port so the child KNOWS the Server's bind
     // address up front (a port-0 bind would keep the address unknowable
-    // until after `run` has already started serving).
-    let reserved = std::net::TcpListener::bind("127.0.0.1:0").expect("a free loopback port");
+    // until after `run` has already started serving). QUIC binds UDP, not
+    // TCP, so the reservation is a UDP socket, held through the whole setup.
+    let reserved = std::net::UdpSocket::bind("127.0.0.1:0").expect("a free loopback UDP port");
     let address = reserved.local_addr().expect("the reserved port");
-    drop(reserved);
     let server = Server::builder(Identity::from_seed([0xD8; 32]))
+        .allow(AllowList::new([peer_key(0xD9)]).expect("the allowlist builds"))
         .bind(address)
         .forward_to(target)
         .build()
         .expect("the Server builds");
     // Receipt-driven completion: a plain client-side Endpoint on the CALLER's
-    // runtime dials the Server's bound address and the FIRST completed
-    // handshake — the Server's actual in-process serving behavior — releases
-    // the oneshot that ends the run round. Each attempt is individually
+    // runtime dials the Server's bound address, opens a REAL service stream
+    // (`Session::open_stream`, the same `shaar/tcp/2` exchange `forward`
+    // serves), round-trips the exact payload, and only then releases the
+    // oneshot that ends the run round — so the release is a genuine serving
+    // oracle, not a bare handshake. Each handshake attempt is individually
     // bounded so the probe keeps retrying until the Server is up, and the
     // outer `timeout(WAIT, ...)` stays the hang guard: no fixed delay is ever
     // an oracle for the round's completion.
@@ -566,28 +569,46 @@ async fn sink_free_run_starts_nothing_child() {
         .await
         .expect("the probe endpoint binds");
         let server_key = peer_key(0xD8);
-        loop {
+        let session = loop {
             match tokio::time::timeout(
                 Duration::from_secs(2),
                 endpoint.connect(server_key, address),
             )
             .await
             {
-                Ok(Ok(_session)) => break,
+                Ok(Ok(session)) => break session,
                 // The Server is not up yet (or that attempt failed): retry
                 // until a handshake really completes.
                 _ => tokio::task::yield_now().await,
             }
-        }
+        };
+        let mut stream = tokio::time::timeout(WAIT, session.open_stream())
+            .await
+            .expect("the service stream opens in time")
+            .expect("the Server serves the service stream");
+        stream
+            .write_all(PAYLOAD)
+            .await
+            .expect("the payload is sent");
+        stream.shutdown().await.expect("the write side closes");
+        let mut reply = Vec::new();
+        tokio::time::timeout(WAIT, stream.read_to_end(&mut reply))
+            .await
+            .expect("the echo arrives in time")
+            .expect("the echo reads");
+        assert_eq!(reply, PAYLOAD, "the Server echoes the exact payload");
         let _ = served_tx.send(());
         endpoint.close().await;
     });
+    // The Server binds inside `run`: release the UDP reservation at the last
+    // moment, immediately before that bind.
+    drop(reserved);
     let outcome = tokio::time::timeout(
         WAIT,
         server.run(async {
             served_rx
                 .await
-                .expect("the probe handshake confirms the Server serves")
+                .expect("the probe's exact payload echo confirms the Server serves")
         }),
     )
     .await

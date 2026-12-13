@@ -111,11 +111,115 @@ fn the_handles_can_move_between_threads() {
 /// Client's key, and each Client dials its Server's BOUND loopback address
 /// (never a wildcard). Both pairs exchange the exact payload both ways, and
 /// each pair's Client key — pointed at the OTHER pair's Server and its bound
-/// listener — is refused there with a typed
-/// `SdkError::Network(NetworkError::AccessDenied)` at Client start. Stopping
-/// one pair leaves the other pair serving. Each pair forwards to its OWN
-/// echo target, so accepted-connection counts attribute forwarded payload
-/// per Server.
+/// listener — is refused there after the transport handshake (the allowlist
+/// is enforced on the Server side): the typed `AccessDenied` is observed at
+/// the stream-open boundary or the role end, never as a forwarded crossed
+/// payload. Stopping one pair leaves the other pair serving. Each pair
+/// forwards to its OWN echo target, so accepted-connection counts attribute
+/// forwarded payload per Server.
+
+/// A typed access denial: only the two typed `AccessDenied` errors count.
+/// A generic `SdkError::Closed` is NOT accepted here — where the denial is
+/// observable it is typed (ground truth: `network/admission/tests/base.rs`,
+/// where the denied session's `closed()` resolves `AccessDenied`, and the
+/// Client role propagates exactly that outcome through `wait`).
+fn is_denial(error: &SdkError) -> bool {
+    matches!(
+        error,
+        SdkError::Network(crate::network::NetworkError::AccessDenied)
+            | SdkError::Forward(crate::network::ForwardError::AccessDenied)
+    )
+}
+
+/// One crossed start, observed at its ACTUAL typed boundary: the allowlist is
+/// enforced on the SERVER side after the transport handshake, so `start` may
+/// resolve `Ok` and the refusal surfaces at the stream-open boundary or the
+/// role end — never as a successful crossed payload. A typed denial at
+/// `start` is also a legitimate boundary. `accepted`/`allowed` are the
+/// crossed-attempt's OWN target's accepted-connection count and its expected
+/// value: the helper asserts the exact count at EVERY exit path, so the only
+/// way a removed allowlist check survives is a forwarded crossed connection
+/// (one extra accepted connection) — which fails the count.
+async fn crossed_start_is_refused(
+    start: impl std::future::Future<Output = Result<RunningClient, SdkError>>,
+    what: &'static str,
+    accepted: &AtomicUsize,
+    allowed: usize,
+) {
+    // Start boundary: a typed denial here is legitimate, but NOT an early
+    // return — the per-target count is asserted before returning. The
+    // bounded start result is bound once — `start` cannot be awaited twice.
+    let mut client = match timeout(WAIT, start)
+        .await
+        .expect("the crossed start resolves in time")
+    {
+        Err(error) => {
+            assert!(
+                is_denial(&error),
+                "{what} failed for an unexpected reason: {error}"
+            );
+            assert_eq!(
+                accepted.load(Ordering::SeqCst),
+                allowed,
+                "{what}'s Server forwarded crossed traffic despite denying the start"
+            );
+            return;
+        }
+        // The start resolved Ok locally; the denial surfaces below, typed, at
+        // the stream-open boundary.
+        Ok(client) => client,
+    };
+    // The denial surfaces here, typed, at the stream-open boundary.
+    match timeout(WAIT, client.connect())
+        .await
+        .expect("the crossed connect resolves in time")
+    {
+        Err(error) if is_denial(&error) => {}
+        // The role may end on the denial before the open is answered; this
+        // generic `Closed` is accepted ONLY because the exact per-target
+        // accepted count below proves no crossed payload was forwarded.
+        Err(SdkError::Closed) => {}
+        Err(error) => panic!("{what} refused its stream for an unexpected reason: {error}"),
+        Ok(mut stream) => {
+            let exchange = async {
+                stream.write_all(b"crossed").await?;
+                stream.shutdown().await?;
+                let mut reply = Vec::new();
+                stream.read_to_end(&mut reply).await?;
+                Ok::<_, std::io::Error>(reply)
+            };
+            let reply = timeout(WAIT, exchange)
+                .await
+                .expect("the crossed exchange completes in time");
+            // An error or an empty end of stream both mean refusal; the
+            // accepted counts below are the payload oracle.
+            if let Ok(reply) = reply {
+                assert!(reply.is_empty(), "{what} delivered a crossed payload: {reply:?}");
+            }
+        }
+    }
+    // Exact per-target witness for THIS attempt: if the allowlist check were
+    // removed, the crossed stream would forward and add one accepted
+    // connection — failing here regardless of which error shape appeared.
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        allowed,
+        "{what}'s Server forwarded crossed traffic to its target"
+    );
+    // The underlying session was denied: the role ends on the denial, typed
+    // `AccessDenied` (base.rs: the denied session's `closed()` resolves
+    // `AccessDenied`, and the Client role propagates that exact outcome) —
+    // a generic `Closed` here would be indistinguishable from an ordinary
+    // stop and is NOT accepted.
+    match timeout(WAIT, client.wait())
+        .await
+        .expect("the crossed role ends in time")
+    {
+        Err(error) if is_denial(&error) => {}
+        outcome => panic!("{what} ended without a typed AccessDenied: {outcome:?}"),
+    }
+}
+
 #[tokio::test]
 async fn two_allowlisted_pairs_exchange_exactly_and_stop_independently() {
     let (target_one, accepted_one) = echo_target().await;
@@ -179,14 +283,10 @@ async fn two_allowlisted_pairs_exchange_exactly_and_stop_independently() {
     // Cross-pair identity: each pair's CLIENT key — allowlisted only on its
     // OWN Server — dials the OTHER pair's Server at the other's BOUND
     // listener. The mismatched key genuinely reaches the other Server (not
-    // its own): admission rejects after the handshake, the Client's `dial`
-    // helper treats `AccessDenied` as final, and `Client::start` surfaces it
-    // as `SdkError::Network(NetworkError::AccessDenied)` before the role is
-    // up. Mutation oracle: reverting either crossed Client to its authorized
-    // (own-server) key and address makes the corresponding start succeed, so
-    // both negative assertions fail under that mutation.
-    let crossed_one = timeout(
-        WAIT,
+    // its own): admission rejects AFTER the handshake, so `start` can
+    // succeed and the typed denial is observed at the stream-open boundary
+    // or the role end.
+    crossed_start_is_refused(
         Client::builder(identity(2), second_server.address())
             .server_address(
                 second_server
@@ -196,20 +296,12 @@ async fn two_allowlisted_pairs_exchange_exactly_and_stop_independently() {
             .build()
             .expect("the crossed Client builds")
             .start(),
+        "pair one's Client key against pair two's Server",
+        &accepted_two,
+        1,
     )
-    .await
-    .expect("the crossed start resolves in time");
-    assert!(
-        matches!(
-            crossed_one,
-            Err(SdkError::Network(
-                crate::network::NetworkError::AccessDenied
-            ))
-        ),
-        "pair one's Client key is refused by pair two's Server at start: {crossed_one:?}"
-    );
-    let crossed_two = timeout(
-        WAIT,
+    .await;
+    crossed_start_is_refused(
         Client::builder(identity(4), first_server.address())
             .server_address(
                 first_server
@@ -219,20 +311,11 @@ async fn two_allowlisted_pairs_exchange_exactly_and_stop_independently() {
             .build()
             .expect("the crossed Client builds")
             .start(),
+        "pair two's Client key against pair one's Server",
+        &accepted_one,
+        1,
     )
-    .await
-    .expect("the crossed start resolves in time");
-    assert!(
-        matches!(
-            crossed_two,
-            Err(SdkError::Network(
-                crate::network::NetworkError::AccessDenied
-            ))
-        ),
-        "pair two's Client key is refused by pair one's Server at start: {crossed_two:?}"
-    );
-    // The refusals forwarded no payload: neither target accepted anything
-    // beyond its own pair's single connection.
+    .await;
     assert_eq!(
         accepted_one.load(Ordering::SeqCst),
         1,

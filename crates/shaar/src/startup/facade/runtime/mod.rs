@@ -330,7 +330,7 @@ where
             let _ = joined_tx.send(joined);
         });
     });
-    generation::admit(job, &admit_lease).await?;
+    generation::admit(Some(job), &admit_lease).await?;
     match boot_rx.await {
         Ok(Ok(ready)) => Ok(Running {
             stop: Some(stop_tx),
