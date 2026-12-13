@@ -107,16 +107,16 @@ fn the_handles_can_move_between_threads() {
     assert_send::<Client>();
 }
 
-/// TWO actual Servers and TWO Clients: each Server allowlists only its own
-/// Client's key, and each Client dials its Server's BOUND loopback address
-/// (never a wildcard). Both pairs exchange the exact payload both ways, and
-/// each pair's Client key — pointed at the OTHER pair's Server and its bound
-/// listener — is refused there after the transport handshake (the allowlist
-/// is enforced on the Server side): the typed `AccessDenied` is observed at
-/// the stream-open boundary or the role end, never as a forwarded crossed
-/// payload. Stopping one pair leaves the other pair serving. Each pair
-/// forwards to its OWN echo target, so accepted-connection counts attribute
-/// forwarded payload per Server.
+// TWO actual Servers and TWO Clients: each Server allowlists only its own
+// Client's key, and each Client dials its Server's BOUND loopback address
+// (never a wildcard). Both pairs exchange the exact payload both ways, and
+// each pair's Client key — pointed at the OTHER pair's Server and its bound
+// listener — is refused there after the transport handshake (the allowlist
+// is enforced on the Server side): the typed `AccessDenied` is observed at
+// the stream-open boundary or the role end, never as a forwarded crossed
+// payload. Stopping one pair leaves the other pair serving. Each pair
+// forwards to its OWN echo target, so accepted-connection counts attribute
+// forwarded payload per Server.
 
 /// A typed access denial: only the two typed `AccessDenied` errors count.
 /// A generic `SdkError::Closed` is NOT accepted here — where the denial is

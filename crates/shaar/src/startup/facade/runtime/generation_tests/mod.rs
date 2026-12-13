@@ -4,6 +4,9 @@
 //! process-global probe counters and the pinned private layout stay
 //! uncontaminated. No sleep is an oracle: every wait is bounded.
 
+mod failed_send;
+mod lifecycle;
+
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -12,10 +15,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::oneshot;
 use tokio::time::timeout;
 
-use super::{Ready, Running, Stop, spawn};
+use super::{Ready, Stop, spawn};
 use crate::identity::{Identity, PeerKey};
 use crate::network::NetworkError;
 use crate::startup::facade::SdkError;
@@ -30,8 +32,6 @@ pub(super) const CHILD_ENV: &str = "SHAAR_GENERATION_CHILD";
 
 const LOOPBACK_CHILD: &str =
     "startup::facade::runtime::generation_tests::distinct_roles_loopback_child";
-const LIFECYCLE_CHILD: &str =
-    "startup::facade::runtime::generation_tests::lifecycle_restart_never_overlaps_child";
 pub(super) const CEILING_CHILD: &str =
     "startup::facade::runtime::cleanup_tests::five_live_thread_ceiling_child";
 const SINGLE_RUNTIME_CHILD: &str =
@@ -42,7 +42,6 @@ const RACE_CHILD: &str =
     "startup::facade::runtime::generation_tests::concurrent_first_starts_child";
 const FAILURES_CHILD: &str =
     "startup::facade::runtime::generation_tests::failures_and_panics_child";
-const INTERLEAVE_CHILD: &str = "startup::facade::runtime::generation_tests::failed_send_gate_serializes_concurrent_admission_child";
 
 /// Bounded receipt wait: polls until it holds; the bound only guards a hang.
 async fn await_receipt(check: impl Fn() -> bool) {
@@ -252,256 +251,6 @@ fn waiter_ready() -> WaiterBuild {
     })
 }
 
-/// The lifecycle roles' fixed names.
-fn name_of(index: usize) -> &'static str {
-    ["gen-lifecycle-a", "gen-lifecycle-b"][index]
-}
-
-/// The last lifecycle role: a synthetic waiter that additionally parks one
-/// RAW blocking closure — test-only and INTENTIONALLY unwrapped, so it
-/// carries no per-role activity lease — inside the shared runtime's blocking
-/// pool, so the host teardown's runtime drop cannot finish until the gate
-/// opens: a real hold, not a yield-count or a sleep.
-fn gated_teardown_hold(
-    gate: std::sync::mpsc::Receiver<()>,
-    entered: oneshot::Sender<()>,
-) -> WaiterBuild {
-    Box::new(move |stop: Stop, mut ready: Ready<()>| {
-        Box::pin(async move {
-            let stop = stop.wait();
-            ready.announce(Ok(()));
-            let job = tokio::task::spawn_blocking(move || {
-                let _ = entered.send(());
-                let _ = gate.recv();
-            });
-            drop(job); // detached on purpose: raw app work is outside SDK ownership
-            stop.await;
-            Ok(())
-        })
-    })
-}
-
-#[test]
-fn distinct_roles_exchange_and_stop_independently() {
-    run_child(LOOPBACK_CHILD, "loopback");
-}
-
-/// TWO real Servers and TWO Clients in one generation, each Server on its OWN
-/// bound loopback listener and allowlisting only its own Client's key: each
-/// pair exchanges the exact payload, both client keys cross-dial the OPPOSITE
-/// bound Server and are refused there, and stopping pair A leaves pair B
-/// exchanging. Mutation oracle: removing either allowlist check fails the
-/// crossed-refusal and per-target accepted-count assertions.
-#[tokio::test]
-#[ignore = "runs only as a spawned child process"]
-async fn distinct_roles_loopback_child() {
-    marker("loopback");
-    assert!(probe::pin_test_layout(1, 2), "the private layout is pinned");
-    // Each pair gets its OWN counted forwarding target, so the accepted
-    // connection count is a deterministic per-Server payload witness.
-    let (target_a, accepted_a) = counted_echo_target();
-    let (target_b, accepted_b) = counted_echo_target();
-    let pair = |server_seed: u8, client_seed: u8, target: SocketAddr| async move {
-        let server = Server::builder(Identity::from_seed([server_seed; 32]))
-            .allow(AllowList::new([peer_key(client_seed)]).expect("the allowlist builds"))
-            .bind(loopback())
-            .forward_to(target)
-            .build()
-            .expect("the Server builds");
-        let server = bounded("the Server starts in time", server.start())
-            .await
-            .expect("the Server starts");
-        let bound = server.local_addr().expect("the Server bound loopback");
-        assert_ne!(bound.port(), 0, "the Server bound a real listener");
-        let client = Client::builder(Identity::from_seed([client_seed; 32]), server.address())
-            .server_address(bound)
-            .build()
-            .expect("the Client builds")
-            .start()
-            .await
-            .expect("the Client starts");
-        (server, client)
-    };
-    let (server_a, client_a) = pair(0xE1, 0xE2, target_a).await;
-    let (server_b, client_b) = pair(0xE3, 0xE4, target_b).await;
-    assert_eq!(
-        exchange(&client_a).await,
-        PAYLOAD,
-        "pair A exchanges exactly"
-    );
-    assert_eq!(
-        exchange(&client_b).await,
-        PAYLOAD,
-        "pair B exchanges exactly"
-    );
-    // Before any crossed attempt: each target saw exactly its own pair's one
-    // accepted exchange, so a crossed connection cannot be blamed later.
-    assert_eq!(accepted_a.load(Ordering::SeqCst), 1, "pair A pre-cross");
-    assert_eq!(accepted_b.load(Ordering::SeqCst), 1, "pair B pre-cross");
-    let crossed_b = Client::builder(Identity::from_seed([0xE2; 32]), server_b.address())
-        .server_address(server_b.local_addr().expect("pair B's bound listener"))
-        .build()
-        .expect("the crossed Client builds");
-    crossed_start_is_refused(crossed_b.start(), "pair A key vs B Server", &accepted_b, 1).await;
-    let crossed_a = Client::builder(Identity::from_seed([0xE4; 32]), server_a.address())
-        .server_address(server_a.local_addr().expect("pair A's bound listener"))
-        .build()
-        .expect("the crossed Client builds");
-    crossed_start_is_refused(crossed_a.start(), "pair B key vs A Server", &accepted_a, 1).await;
-    // Deterministic payload witness: each Server forwarded exactly its own
-    // pair's one exchange; the denied crossed clients delivered nothing.
-    assert_eq!(
-        accepted_a.load(Ordering::SeqCst),
-        1,
-        "pair A's target saw one exchange"
-    );
-    assert_eq!(
-        accepted_b.load(Ordering::SeqCst),
-        1,
-        "pair B's target saw one exchange"
-    );
-    // Stopping pair A entirely leaves pair B still exchanging.
-    client_a.shutdown().await.expect("A's Client stops cleanly");
-    server_a.shutdown().await.expect("A's Server stops cleanly");
-    assert_eq!(
-        exchange(&client_b).await,
-        PAYLOAD,
-        "pair B still exchanges after A stopped"
-    );
-    client_b.shutdown().await.expect("B's Client stops cleanly");
-    server_b.shutdown().await.expect("B's Server stops cleanly");
-    // Final witness: pair A forwarded one exchange and nothing else; pair B
-    // forwarded two (the pre-stop exchange and the post-stop one).
-    assert_eq!(accepted_a.load(Ordering::SeqCst), 1);
-    assert_eq!(accepted_b.load(Ordering::SeqCst), 2);
-}
-
-#[test]
-fn lifecycle_restart_never_overlaps() {
-    run_child(LIFECYCLE_CHILD, "lifecycle");
-}
-
-/// The lifecycle receipts run idle -> starting -> running with no draining
-/// while any role is live; the restart starts the next role WHILE the old
-/// generation drains — the admission waits the drain out, the drain-trigger
-/// role's acknowledgement follows the host teardown, and only then does the
-/// next role start a fresh generation (a second host, never a role OS thread).
-#[tokio::test]
-#[ignore = "runs only as a spawned child process"]
-async fn lifecycle_restart_never_overlaps_child() {
-    marker("lifecycle");
-    assert!(probe::pin_test_layout(1, 2), "the private layout is pinned");
-    let mut running = Vec::<Running<()>>::new();
-    let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
-    let (closure_entered_tx, closure_entered_rx) = oneshot::channel::<()>();
-    running.push(
-        spawn(name_of(0), None, waiter_ready())
-            .await
-            .expect("the role starts"),
-    );
-    // The second (last-ending) role holds the gated raw blocking closure
-    // that parks the HOST teardown while the restart admission runs.
-    running.push(
-        spawn(
-            name_of(1),
-            None,
-            gated_teardown_hold(gate_rx, closure_entered_tx),
-        )
-        .await
-        .expect("the role starts"),
-    );
-    let phases = probe::phases();
-    let first_running = phases
-        .iter()
-        .position(|phase| *phase == "running")
-        .expect("the generation reached running");
-    assert!(
-        !phases[..first_running].contains(&"draining"),
-        "nothing drained while roles were live: {phases:?}"
-    );
-    let (_, hosts_before, _, _, _) = counters();
-    // The teardown hold is armed only once the raw closure really entered
-    // its blocking slot: an entry receipt, not a sleep.
-    bounded(
-        "the raw blocking closure entered in time",
-        closure_entered_rx,
-    )
-    .await
-    .expect("the entry receipt arrives");
-    // Stop both old roles. Once BOTH raw join receipts resolved, the leases
-    // dropped, so the generation is provably draining (host teardown pending)
-    // and the restart's admission is issued deterministically in that window.
-    // The hold is REAL, not a timing bet: B's raw blocking closure parks
-    // inside the shared runtime's blocking pool until the gate opens.
-    running[0].request_stop();
-    running[1].request_stop();
-    let mut join_receipts: Vec<_> = running
-        .iter_mut()
-        .map(|r| r.joining.take().expect("the join receipt is pending"))
-        .collect();
-    for receipt in join_receipts.drain(..) {
-        let _ = bounded("the raw join receipt resolves in time", receipt).await;
-    }
-    assert!(
-        probe::phases().contains(&"draining"),
-        "both leases dropped: the generation is draining while the raw closure holds the teardown"
-    );
-    // The next role starts while the old generation drains: the admission
-    // observes `draining` and waits the teardown out. Its POLLED receipt (a
-    // probe hook inside the draining branch) arrives before the hold opens.
-    // The admission future is a caller-thread fixture and `tokio::spawn`
-    // would demand `Send`, so it is driven as a LOCAL task on this thread.
-    let local = tokio::task::LocalSet::new();
-    let restarted = local
-        .run_until(async {
-            let restart = tokio::task::spawn_local(spawn("gen-lifecycle-c", None, waiter_ready()));
-            bounded(
-                "the restart admission is polled while the old generation drains",
-                async {
-                    await_receipt(|| probe::ADMISSION_DRAIN_POLLS.load(Ordering::SeqCst) >= 1).await
-                },
-            )
-            .await;
-            // The deterministic teardown hold releases only now, after the
-            // restart admission was PROVEN polled inside the draining window.
-            let _ = gate_tx.send(());
-            for role in running.iter_mut() {
-                bounded("the joined stop resolves", role.wait())
-                    .await
-                    .expect("the old role ends");
-            }
-            assert!(
-                probe::phases().contains(&"draining"),
-                "the old generation drained between the roles: {:?}",
-                probe::phases()
-            );
-            bounded("the restart admission resolves in time", restart)
-                .await
-                .expect("the restarted role starts after the drain")
-        })
-        .await;
-    let mut restarted = restarted.expect("the restarted role starts after the drain");
-    // A restart runs on a fresh generation: a second host thread, after the
-    // first generation fully drained, and never a role OS thread. The
-    // runtime-thread starts only grow: task workers and blocking-pool
-    // threads share one class, so the receipt is a floor, not a fixed count.
-    let (_, hosts_after, workers_after, roles, _) = counters();
-    assert_eq!(hosts_after, hosts_before + 1, "a fresh generation host");
-    assert!(workers_after >= 1, "the fresh generation runs a worker");
-    assert_eq!(roles, 0, "roles never own OS threads");
-    // The restarted role stops and joins; the synthetic future ends on stop.
-    restarted.request_stop();
-    bounded("the restarted role joins", restarted.wait())
-        .await
-        .expect("the restarted role ends");
-    assert_eq!(
-        probe::phases().last().copied(),
-        Some("idle"),
-        "the generation returned to idle: {:?}",
-        probe::phases()
-    );
-}
-
 #[test]
 fn a_started_round_starts_one_sdk_runtime() {
     run_child(SINGLE_RUNTIME_CHILD, "one-runtime");
@@ -688,106 +437,4 @@ async fn failures_and_panics_child() {
         1,
         "the panic hook ran"
     );
-}
-
-#[test]
-fn failed_send_gate_serializes_concurrent_admission() {
-    run_child(INTERLEAVE_CHILD, "interleave");
-}
-
-/// The failed-send / concurrent-admission interleaving, made deterministic: a
-/// test gate parks the first admission AFTER its lock-released `Action::Send`
-/// but BEFORE its `try_send`; the forced runtime failure then closes the host
-/// receiver and parks the host at the exit gate; releasing the admission gate
-/// proves the `try_send` itself returns `Closed` and sets `draining`; the
-/// concurrent admission is PROVEN polled while draining, no host starts while
-/// the exit gate holds, and releasing it lets the old teardown finish before
-/// the blocked admission starts the next generation (alternating receipts).
-#[tokio::test]
-#[ignore = "runs only as a spawned child process"]
-async fn failed_send_gate_serializes_concurrent_admission_child() {
-    marker("interleave");
-    assert!(probe::pin_test_layout(1, 2), "the private layout is pinned");
-    // Generation 1 drains cleanly: one host start, then its end.
-    let mut first = spawn("gen-inter-a", None, waiter_ready())
-        .await
-        .expect("the first role starts");
-    first.request_stop();
-    bounded("the first role joins", first.wait())
-        .await
-        .expect("the first role ends cleanly");
-    assert_eq!(
-        probe::class_receipt("host"),
-        (0, 1, 1),
-        "the first host ended; peak one"
-    );
-    // Park the FIRST admission before its `try_send`, THEN force the runtime
-    // failure: the host closes its receiver and parks at the exit gate while
-    // the admission still holds its unsent, armed-reservation job.
-    let send_gate = probe::arm_admission_send_gate();
-    let gate = probe::arm_host_exit_gate();
-    probe::force_runtime_build_failures(1);
-    let local = tokio::task::LocalSet::new();
-    local
-        .run_until(async {
-            let failed = tokio::task::spawn_local(spawn("gen-inter-b", None, waiter_ready()));
-            bounded("the failed host parked at the gate in time", async {
-                await_receipt(|| probe::HOST_EXIT_GATE_ENTRIES.load(Ordering::SeqCst) >= 1).await
-            })
-            .await;
-            assert_eq!(
-                probe::class_receipt("host"),
-                (1, 1, 2),
-                "failed host live, peak one"
-            );
-            assert_eq!(
-                probe::FAILED_SEND_DRAINS.load(Ordering::SeqCst),
-                0,
-                "no drain yet"
-            );
-            // Release the admission gate: its `try_send` runs against the
-            // CLOSED receiver, returns `Closed`, and sets `draining`.
-            drop(send_gate);
-            bounded("the failed-send drain is receipted", async {
-                await_receipt(|| probe::FAILED_SEND_DRAINS.load(Ordering::SeqCst) >= 1).await
-            })
-            .await;
-            assert_eq!(
-                probe::class_receipt("host").2,
-                2,
-                "no host starts while gated"
-            );
-            let blocked = tokio::task::spawn_local(spawn("gen-inter-c", None, waiter_ready()));
-            bounded("the blocked admission polled during the drain", async {
-                await_receipt(|| probe::ADMISSION_DRAIN_POLLS.load(Ordering::SeqCst) >= 1).await
-            })
-            .await;
-            drop(gate);
-            let error = bounded("the failed admission resolves in time", failed)
-                .await
-                .expect_err("the failed send is reported");
-            assert!(
-                matches!(&error, SdkError::Setup(text) if text.contains("factory is gone")),
-                "{error:?}"
-            );
-            let mut next = bounded("the blocked admission resolves in time", blocked)
-                .await
-                .expect("the blocked admission starts the next generation");
-            assert_eq!(
-                probe::class_receipt("host"),
-                (1, 1, 3),
-                "one new host, no overlap"
-            );
-            next.request_stop();
-            bounded("the next role joins", next.wait())
-                .await
-                .expect("the next role ends cleanly");
-        })
-        .await;
-    // Alternating end/start receipts; the final generation returns to idle.
-    assert_eq!(
-        probe::host_events(),
-        ["start", "end", "start", "end", "start", "end"]
-    );
-    assert_eq!(probe::phases().last().copied(), Some("idle"));
 }

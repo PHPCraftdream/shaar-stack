@@ -528,24 +528,94 @@ pub(crate) mod cleanup {
 
         #[tokio::test]
         async fn a_quiescence_wait_releases_exactly_when_the_last_lease_drops() {
+            use std::task::Poll;
+
             let queue = new_queue();
             let lease = acquire_lease(Some(&queue));
-            let wait = tokio::spawn({
-                let queue = queue.clone();
-                async move { quiesce(&queue).await }
+
+            // The spawned waiter registers its quiescence waiter on its very
+            // first poll — that registration is synchronous and happens under
+            // the queue lock BEFORE the await point. It signals both a
+            // registration receipt (after the first poll) and a completion
+            // receipt (after quiesce resolves). Waiting on the registration
+            // receipt — never on time — makes the ordering deterministic:
+            // once the receipt has arrived, the queue provably holds the
+            // waiter, and quiesce cannot have completed because the waiter is
+            // only released inside `ActivityLease::drop`, on the last lease
+            // drop.
+            // A oneshot receiver has no non-consuming peek, so the
+            // nonblocking proof uses a `done` flag set immediately before
+            // the completion send: reading it after the registration
+            // rendezvous is a time-free check that quiesce has not yet
+            // resolved, while the awaited receipt below still proves the
+            // last lease drop wakes the waiter.
+            let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let done_for_waiter = done.clone();
+            let (registered_tx, registered_rx) = oneshot::channel::<()>();
+            let (done_tx, done_rx) = oneshot::channel::<()>();
+            let queue_for_waiter = queue.clone();
+            let wait = tokio::spawn(async move {
+                let mut quiesce = Box::pin(quiesce(&queue_for_waiter));
+                let first_poll = {
+                    let waker = futures::task::noop_waker_ref();
+                    let mut cx = std::task::Context::from_waker(waker);
+                    quiesce.as_mut().poll(&mut cx)
+                };
+                // With the lease still held, the first poll must not resolve:
+                // a mutation making quiesce return while wrapped work is live
+                // fails exactly here.
+                assert!(
+                    matches!(first_poll, Poll::Pending),
+                    "quiesce must stay pending while a lease is live"
+                );
+                let _ = registered_tx.send(());
+                quiesce.await;
+                done_for_waiter.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = done_tx.send(());
             });
-            // A cancelled quiescence wait leaves only a stale receipt in
-            // the queue's waiter list; the next wait re-registers under
-            // the lock and still resolves on the last lease drop.
-            {
-                let queue = queue.clone();
-                let _cancelled = async move { quiesce(&queue).await };
-            }
-            drop(lease);
-            tokio::time::timeout(std::time::Duration::from_secs(5), wait)
+
+            // Deterministic rendezvous: the waiter has registered while the
+            // lease is still held.
+            registered_rx
                 .await
-                .expect("the quiescence resolves in time")
-                .expect("the quiescence task completes");
+                .expect("the waiter registered its quiescence wait");
+            // No timing oracle: by construction above, the queue still holds
+            // the lease and the waiter, so completion here would mean quiesce
+            // resolved before the last lease drop.
+            assert!(
+                !done.load(std::sync::atomic::Ordering::SeqCst),
+                "quiesce must not complete before the last lease drop"
+            );
+
+            // The intentionally cancelled quiescence wait stays meaningful:
+            // poll it once so its registration actually happens (like the
+            // spawned waiter's), assert it is pending while the lease is live,
+            // then drop it — a cancelled wait leaves only a stale receipt in
+            // the waiter list, and the next release drains exactly the
+            // registered set.
+            let queue_for_cancelled = queue.clone();
+            let mut cancelled = Box::pin(async move { quiesce(&queue_for_cancelled).await });
+            let cancelled_poll = {
+                let waker = futures::task::noop_waker_ref();
+                let mut cx = std::task::Context::from_waker(waker);
+                cancelled.as_mut().poll(&mut cx)
+            };
+            assert!(
+                matches!(cancelled_poll, Poll::Pending),
+                "the cancelled wait registers and stays pending while the lease is live"
+            );
+            drop(cancelled);
+
+            // Drop the last lease; the registered waiter must be woken.
+            drop(lease);
+            // Liveness bound only: a mutation that removes the last-lease wake
+            // makes this hang and the timeout fail, while the ordering
+            // assertions above remain time-free.
+            tokio::time::timeout(std::time::Duration::from_secs(5), done_rx)
+                .await
+                .expect("the last lease drop wakes the registered waiter")
+                .expect("the completion receipt arrives");
+            wait.await.expect("the waiter task completes");
         }
 
         #[tokio::test]

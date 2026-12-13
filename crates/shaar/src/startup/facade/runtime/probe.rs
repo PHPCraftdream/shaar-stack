@@ -395,16 +395,18 @@ pub(in crate::startup::facade) fn arm_admission_send_gate() -> AdmissionSendGate
         .lock()
         .expect("the admission send gate is not poisoned")
         .replace(receiver);
-    AdmissionSendGate(sender)
+    AdmissionSendGate(Some(sender))
 }
 
 /// The RAII release side of the admission-send gate: dropping it opens the
 /// gate and the parked admission proceeds to its `try_send`.
-pub(in crate::startup::facade) struct AdmissionSendGate(oneshot::Sender<()>);
+pub(in crate::startup::facade) struct AdmissionSendGate(Option<oneshot::Sender<()>>);
 
 impl Drop for AdmissionSendGate {
     fn drop(&mut self) {
-        let _ = self.0.send(());
+        if let Some(sender) = self.0.take() {
+            let _ = sender.send(());
+        }
     }
 }
 
