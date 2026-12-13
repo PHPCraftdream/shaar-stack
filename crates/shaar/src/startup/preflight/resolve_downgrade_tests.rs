@@ -99,10 +99,10 @@ fn verified_table(
 
 /// System spy: fixed answers by host name, a counted call per attempt;
 /// unknown names fail like NXDOMAIN.
-fn counted_table(
-    answers: &'static [(&'static str, [u8; 4])],
-    calls: &Cell<u32>,
-) -> impl Fn(String, u16) -> SystemFuture<'_> {
+fn counted_table<'a>(
+    answers: &'a [(&'a str, [u8; 4])],
+    calls: &'a Cell<u32>,
+) -> impl Fn(String, u16) -> SystemFuture<'a> {
     move |name: String, port: u16| {
         let name_text = name.clone();
         Box::pin(async move {
