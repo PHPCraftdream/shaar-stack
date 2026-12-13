@@ -257,20 +257,23 @@ fn saved_ktav_text_preserves_original_seconds_across_an_offset_shift() {
     // 31, 8, and 3 day ages form the starting on-disk snapshot (31 days
     // is neither fresh nor stale, 8 days is past the fresh window, 3
     // days is a fresh hit — none may move the persisted seconds). The
-    // snapshot is loaded with the real `persist::load`, restored into a
-    // fresh `AnswerCache` through the CONSISTENT pair `(wall = W,
-    // engine = M)` — W is a real Unix-millisecond wall sample and M is
-    // an INDEPENDENT uptime-like monotonic coordinate, never a Unix
-    // timestamp — then exported with `(wall = W + 1_000 + K, engine =
-    // M + K)` (K = 0), which shifts the wall-minus-monotonic offset by
-    // exactly +1_000 ms. The re-export is saved to disk, the ACTUAL
-    // saved ktav text is read back, and every ORIGINAL
-    // `agreed_at_secs` must still be present; a final reload confirms
-    // the rows are unchanged.
-    // Mutation caught: incorrectly rebasing the IMPORTED entries at
-    // export (treating them like live agreements through the shifted
-    // offset) changes each saved second by exactly +1, so the shifted
-    // text, the export equality, and the final reload all fail.
+    // snapshot is saved to one INPUT path and loaded with the real
+    // `persist::load`, restored into a fresh `AnswerCache` through the
+    // CONSISTENT pair `(wall = W, engine = M)` — W is a real Unix-
+    // millisecond wall sample and M is an INDEPENDENT uptime-like
+    // monotonic coordinate, never a Unix timestamp — then exported with
+    // `(wall = W + 1_000 + K, engine = M + K)` (K = 0), which shifts the
+    // wall-minus-monotonic offset by exactly +1_000 ms. The re-export is
+    // saved to a DISTINCT OUTPUT path, the ACTUAL saved ktav text of
+    // THAT output is read back, and EVERY complete `agreed_at_secs:`
+    // field line must carry the exact ORIGINAL digits; a final reload of
+    // the output confirms the rows are unchanged.
+    // Mutations caught: a no-op output save leaves no output file (the
+    // read fails); incorrectly rebasing the IMPORTED entries at export
+    // (treating them like live agreements through the shifted offset)
+    // changes each saved second by exactly +1, so the exact-digits line
+    // comparison and the final reload fail. Checking only the INPUT
+    // file would prove nothing about the output boundary.
     const DAY_MS: u64 = 24 * 60 * 60 * 1_000;
     /// Wall clock (Unix ms).
     const W: u64 = 1_700_000_000_000;
@@ -284,7 +287,10 @@ fn saved_ktav_text_preserves_original_seconds_across_an_offset_shift() {
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).expect("temp dir");
-    let path = dir.join(persist::FILE_NAME);
+    // DISTINCT temp targets: the starting snapshot is saved to the INPUT
+    // path and the shifted re-export to the OUTPUT path.
+    let input_path = dir.join(format!("input-{}", persist::FILE_NAME));
+    let output_path = dir.join(format!("output-{}", persist::FILE_NAME));
     let address = Ipv4Addr::new(5, 5, 5, 5);
     let rows: Vec<_> = [31 * DAY_MS, 8 * DAY_MS, 3 * DAY_MS]
         .into_iter()
@@ -294,18 +300,10 @@ fn saved_ktav_text_preserves_original_seconds_across_an_offset_shift() {
     // The KNOWN rows are the starting on-disk snapshot: a real document
     // built from them, saved through the real saver.
     let document = persist::format::Document::new(FP, &rows);
-    persist::file::save(&path, &document).expect("save");
-    // The actual saved text carries the original agreement SECONDS.
-    let text = std::fs::read_to_string(&path).expect("saved ktav text");
-    for (_, _, unix_ms) in &rows {
-        assert!(
-            text.contains(&format!("agreed_at_secs: {}", unix_ms / 1_000)),
-            "{text}"
-        );
-    }
-    // Real load as of W, then restore through the CONSISTENT pair
+    persist::file::save(&input_path, &document).expect("save");
+    // Real load as of W (from the input snapshot), then restore through the CONSISTENT pair
     // (W, M) — wall and engine sampled once, together.
-    let loaded = persist::load(&path, FP, W).expect("valid reload");
+    let loaded = persist::load(&input_path, FP, W).expect("valid reload");
     assert_eq!(loaded, rows);
     let mut cache = AnswerCache::new();
     cache.restore(loaded, W, M);
@@ -315,17 +313,36 @@ fn saved_ktav_text_preserves_original_seconds_across_an_offset_shift() {
     let exported = cache.export(W + SHIFT_MS + K, M + K);
     assert_eq!(exported, rows);
     let shifted_document = persist::format::Document::new(FP, &exported);
-    persist::file::save(&path, &shifted_document).expect("save shifted");
-    let shifted_text = std::fs::read_to_string(&path).expect("shifted ktav text");
-    for (_, _, unix_ms) in &rows {
-        assert!(
-            shifted_text.contains(&format!("agreed_at_secs: {}", unix_ms / 1_000)),
-            "{shifted_text}"
-        );
-    }
-    // Final reload as of the shifted wall time: the rows are unchanged.
-    let reloaded = persist::load(&path, FP, W + SHIFT_MS + K).expect("valid reload");
+    persist::file::save(&output_path, &shifted_document).expect("save shifted");
+    // A no-op output save fails right here: the output file must exist
+    // and its ACTUAL raw ktav text is what is checked below.
+    let shifted_text =
+        std::fs::read_to_string(&output_path).expect("output must be a real save");
+    // EVERY complete `agreed_at_secs:` field line in the OUTPUT text is
+    // compared against the EXACT expected original digits (a whole-line
+    // token comparison, never a substring probe): a rebase mutates each
+    // second by +1 and fails here.
+    let mut saved_secs: Vec<&str> = shifted_text
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            trimmed.starts_with("agreed_at_secs:").then_some(trimmed)
+        })
+        .collect();
+    let mut expected_secs: Vec<String> = rows
+        .iter()
+        .map(|(_, _, unix_ms)| format!("agreed_at_secs: {}", unix_ms / 1_000))
+        .collect();
+    saved_secs.sort_unstable();
+    expected_secs.sort_unstable();
+    assert_eq!(saved_secs, expected_secs, "{shifted_text}");
+    // Final reload of the OUTPUT as of the shifted wall time: the rows
+    // are unchanged.
+    let reloaded = persist::load(&output_path, FP, W + SHIFT_MS + K).expect("valid reload");
     assert_eq!(reloaded, rows);
+    // Both temp targets are cleaned up.
+    std::fs::remove_file(&input_path).expect("cleanup input");
+    std::fs::remove_file(&output_path).expect("cleanup output");
     std::fs::remove_dir_all(dir).expect("cleanup");
 }
 
@@ -404,27 +421,33 @@ fn depth_is_measured_on_the_parsed_ktav_structure_not_delimiters() {
          [{name: \"a.test\", address: \"9.9.9.9\", agreed_at_secs: 1}]\n";
     assert!(ktav::parse(schema).is_ok());
     assert!(parse_within_depth_bound(schema).is_ok());
-    // Dots in VALUE position are scalar content (`a.test`, `9.9.9.9`).
+    // Dots in VALUE position are scalar content (`a.test`, `9.9.9.9`),
+    // brackets inside a QUOTED scalar are literal text, and comment text
+    // never alters the parsed structure either.
     assert!(parse_within_depth_bound("version: a.test\n").is_ok());
-    // A bracket inside a scalar value — quoted or raw — does not count,
-    // and comment text never alters the parsed structure either.
     assert!(parse_within_depth_bound("note: \"[x]\"\n").is_ok());
-    // A PLAIN (unquoted) scalar containing brackets as value text at
-    // structural depth exactly 2 (root = 0, the `a` table = 1, the `b`
-    // scalar leaf = 2). Per the vendored ktav 0.8 value grammar (§ 5.2),
-    // only a value that STARTS with `{` or `[` opens a compound; a body
-    // whose first character is ordinary text falls through the
-    // inline-compound dispatch to the rule-15 String leaf, whatever
-    // balanced delimiters follow — the same legality the parser's own
-    // mid-value fixtures (`x[y,z]` inside `{a: x[y,z], b: 2}`) rely on.
-    // The bracket delimiters are mid-scalar literal text only: this does
-    // NOT promise anything about brace behavior inside a plain scalar —
-    // a mid-scalar `}` would be consumed as the enclosing inline object's
-    // first closer (see the vendored `midvalue_braces.rs` assertions), so
-    // the fixture deliberately contains no mid-scalar brace closer.
-    let bracketed = "a: {b: x[y]}\n";
-    assert!(ktav::parse(bracketed).is_ok(), "bracketed body must parse");
-    assert!(parse_within_depth_bound(bracketed).is_ok());
+    // PLAIN (unquoted) scalar leaves on SEPARATE MULTILINE nested block
+    // objects. Per the vendored ktav 0.8.1 grammar (§ 5.2), a value that
+    // does not start with `{` / `[` falls through to the rule-15 String
+    // leaf, and a pair line ending in a lone `{` (`a: {`) opens a block
+    // object closed by a bare `}` line — nesting WITHOUT any inline
+    // brackets. (A mid-scalar bracket fixture like `a: {b: x[y]}` is
+    // INVALID here: the vendored `midvalue_braces.rs` fixtures prove a
+    // crossed `]` inside an inline compound body is UnterminatedInline-
+    // Compound, not scalar text.) Structural depth: root = 0, the `a`
+    // block object = 1, the `b` scalar leaf = 2 — exactly at the bound.
+    let nested = "a: {\n  b: plain unquoted scalar\n}\n";
+    assert!(ktav::parse(nested).is_ok(), "nested body must parse");
+    assert!(parse_within_depth_bound(nested).is_ok());
+    // The companion fixture one level deeper parses as a legal ktav
+    // document (root = 0, `a` = 1, `b` = 2, scalar `c` = 3) but exceeds
+    // the depth bound of 2: the GUARD rejects it — not the parser.
+    let deeper = "a: {\n  b: {\n    c: plain unquoted scalar\n  }\n}\n";
+    assert!(ktav::parse(deeper).is_ok(), "deeper body must parse");
+    assert_eq!(
+        parse_within_depth_bound(deeper),
+        Err(persist::CacheIoStatus::InvalidFormat)
+    );
     assert!(parse_within_depth_bound("note:: [x] }\n").is_ok());
     assert!(parse_within_depth_bound("version: 1\n## ]\n## [\n").is_ok());
     assert!(parse_within_depth_bound("version: \"a.b.c\"\n").is_ok());
