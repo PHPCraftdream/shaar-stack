@@ -8,7 +8,7 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use tokio::sync::{Notify, watch};
 
@@ -43,8 +43,9 @@ mod rotation;
 // subtree (the relocated `persist` test modules arm it).
 // ---------------------------------------------------------------------------
 
-pub(in crate::startup::preflight) static COLD_LOAD_GATE: Mutex<HashMap<PathBuf, Arc<Notify>>> =
-    Mutex::new(HashMap::new());
+pub(in crate::startup::preflight) static COLD_LOAD_GATE: LazyLock<
+    Mutex<HashMap<PathBuf, Arc<Notify>>>,
+> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Called at the top of the blocking cold load (`cfg(test)` only): parks
 /// the task ONLY while ITS snapshot path is armed; a path not present in
@@ -80,10 +81,13 @@ pub(in crate::startup::preflight) fn hold_if_armed(snapshot_path: &Path) {
 pub(in crate::startup::preflight) fn arm_cold_load_gate(
     snapshot_path: PathBuf,
 ) -> ColdLoadGateGuard {
+    // The path is CLONED before it enters the gate map: the guard owns the
+    // original, the map owns the key, and neither borrows the other.
+    let gate_key = snapshot_path.clone();
     COLD_LOAD_GATE
         .lock()
         .expect("gate lock")
-        .entry(snapshot_path)
+        .entry(gate_key)
         .or_default();
     ColdLoadGateGuard(snapshot_path)
 }

@@ -90,8 +90,12 @@ impl Default for Limits {
     }
 }
 
-/// One configured encrypted resolver of the catalog.
-pub(super) struct Resolver {
+/// One configured encrypted resolver of the catalog. The struct is visible
+/// across the whole preflight subtree so `EndpointDesc::resolver`'s return
+/// type is nameable wherever the method is callable (e.g. the relocated
+/// transport test in `secure/tests/catalog_transport.rs`); its fields stay
+/// `pub(super)`.
+pub(in crate::startup::preflight) struct Resolver {
     /// The numeric dial address; never a name, never looked up.
     pub(super) addr: SocketAddrV4,
     /// The catalog name used for SNI, certificate SAN, and DoH authority.

@@ -24,6 +24,8 @@ use super::super::outcome::{Outcome, StaleCause, VerifiedAddress};
 use super::attempt::run_attempt;
 use super::plan::{Plan, Step, Witness, build_plan, common, independent, snapshot_candidates};
 use super::{BATCH_MS, MAX_NAME_ATTEMPTS, MAX_TOTAL_NAME_ATTEMPTS, Selector};
+#[cfg(test)]
+use super::Clock;
 
 /// Wrap the shared flight poll with one caller's independent deadline. An
 /// already-expired caller returns `Deadline` (or `Closed` when the sticky
@@ -65,6 +67,28 @@ pub(super) fn timeout_outcome(selector: &Selector) -> Outcome {
         Outcome::Closed
     } else {
         Outcome::Deadline
+    }
+}
+
+/// Test-facing frozen clock helper (relocated verbatim from the engine
+/// module's gate test to keep that file under its line bound): `now_ms`
+/// is always 0 and every sleep stays pending forever. `cfg(test)` only;
+/// reachable through the parent engine module exactly like the rest of
+/// this file.
+#[cfg(test)]
+pub(super) struct GateClock;
+
+#[cfg(test)]
+impl Clock for GateClock {
+    fn now_ms(&self) -> u64 {
+        0
+    }
+
+    fn sleep_until_ms(
+        &self,
+        _deadline_ms: u64,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(std::future::pending())
     }
 }
 

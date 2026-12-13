@@ -492,21 +492,9 @@ enum Registration {
 mod gated_first_poll_tests {
     use super::super::descriptor::{EndpointKind, OperatorId, ProviderId};
     use super::plan::Step;
+    use super::work::GateClock;
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
-
-    struct GateClock;
-    impl Clock for GateClock {
-        fn now_ms(&self) -> u64 {
-            0
-        }
-        fn sleep_until_ms(
-            &self,
-            _deadline_ms: u64,
-        ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
-            Box::pin(std::future::pending())
-        }
-    }
 
     /// Counts every `ask` construction AND every poll of the constructed
     /// client future. The FIRST poll of a constructed future performs a

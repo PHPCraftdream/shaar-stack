@@ -252,18 +252,33 @@ fn restart_reexport_serializes_the_original_unix_agreement_seconds() {
 
 #[test]
 fn saved_ktav_text_preserves_original_seconds_across_an_offset_shift() {
-    // Disk-level regression (leaf DNS-CACHE-B2): the ACTUAL saved ktav
-    // text is read back and every ORIGINAL Unix agreement second must
-    // survive a restart/export in which the wall-minus-monotonic offset
-    // moves by exactly one second between the save and the reload. The
-    // old agreement ages 31, 8, and 3 days are all covered: 31 days is
-    // neither fresh nor stale, 8 days stales through B1, and 3 days is a
-    // fresh hit — none may move the persisted seconds. The initial
-    // snapshot is exported from LIVE cache entries (plain live
-    // agreements, not imported rows); the reloaded rows restore with a
-    // wall/monotonic pair one second later and re-export their ORIGINAL
-    // seconds verbatim, proving an offset shift never moves them.
+    // Disk-level regression (leaf DNS-CACHE-B2), real loader + real
+    // saver + consistent clock pair end to end: KNOWN external rows at
+    // 31, 8, and 3 day ages form the starting on-disk snapshot (31 days
+    // is neither fresh nor stale, 8 days is past the fresh window, 3
+    // days is a fresh hit — none may move the persisted seconds). The
+    // snapshot is loaded with the real `persist::load`, restored into a
+    // fresh `AnswerCache` through the CONSISTENT pair `(wall = W,
+    // engine = M)` — W is a real Unix-millisecond wall sample and M is
+    // an INDEPENDENT uptime-like monotonic coordinate, never a Unix
+    // timestamp — then exported with `(wall = W + 1_000 + K, engine =
+    // M + K)` (K = 0), which shifts the wall-minus-monotonic offset by
+    // exactly +1_000 ms. The re-export is saved to disk, the ACTUAL
+    // saved ktav text is read back, and every ORIGINAL
+    // `agreed_at_secs` must still be present; a final reload confirms
+    // the rows are unchanged.
+    // Mutation caught: incorrectly rebasing the IMPORTED entries at
+    // export (treating them like live agreements through the shifted
+    // offset) changes each saved second by exactly +1, so the shifted
+    // text, the export equality, and the final reload all fail.
     const DAY_MS: u64 = 24 * 60 * 60 * 1_000;
+    /// Wall clock (Unix ms).
+    const W: u64 = 1_700_000_000_000;
+    /// Engine monotonic coordinate (uptime ms) — independent of W.
+    const M: u64 = 500_000;
+    /// Offset shift of exactly +1_000 ms between import and export.
+    const SHIFT_MS: u64 = 1_000;
+    const K: u64 = 0;
     let dir = std::env::temp_dir().join(format!(
         "shaar-dns-cache-b2-disk-{}-offset",
         std::process::id()
@@ -271,21 +286,15 @@ fn saved_ktav_text_preserves_original_seconds_across_an_offset_shift() {
     std::fs::create_dir_all(&dir).expect("temp dir");
     let path = dir.join(persist::FILE_NAME);
     let address = Ipv4Addr::new(5, 5, 5, 5);
-    let unix_at_save = 1_700_000_000_000;
     let rows: Vec<_> = [31 * DAY_MS, 8 * DAY_MS, 3 * DAY_MS]
         .into_iter()
         .enumerate()
-        .map(|(index, age)| (format!("n{index}.test"), address, unix_at_save - age))
+        .map(|(index, age)| (format!("n{index}.test"), address, W - age))
         .collect();
-    // LIVE agreements (plain inserts against the same wall/monotonic
-    // pair), then ONE explicit pair sampled together for the export —
-    // the caller-side sampling contract of the production flush.
-    let mut live = AnswerCache::new();
-    for (name, addr, agreed_unix_ms) in &rows {
-        live.insert(name, *addr, 60, *agreed_unix_ms);
-    }
-    let (unix_now, engine_now) = (unix_at_save, 0);
-    persist::save(&path, FP, &live.export(unix_now, engine_now)).expect("save");
+    // The KNOWN rows are the starting on-disk snapshot: a real document
+    // built from them, saved through the real saver.
+    let document = persist::format::Document::new(FP, &rows);
+    persist::file::save(&path, &document).expect("save");
     // The actual saved text carries the original agreement SECONDS.
     let text = std::fs::read_to_string(&path).expect("saved ktav text");
     for (_, _, unix_ms) in &rows {
@@ -294,14 +303,29 @@ fn saved_ktav_text_preserves_original_seconds_across_an_offset_shift() {
             "{text}"
         );
     }
-    // Restart: the wall now is one second LATER, so the reload's
-    // wall-minus-monotonic pair is one second later too — every row
-    // must still reload with its ORIGINAL seconds and re-export them.
-    let reloaded = persist::load(&path, FP, unix_at_save + 1_000).expect("valid reload");
+    // Real load as of W, then restore through the CONSISTENT pair
+    // (W, M) — wall and engine sampled once, together.
+    let loaded = persist::load(&path, FP, W).expect("valid reload");
+    assert_eq!(loaded, rows);
+    let mut cache = AnswerCache::new();
+    cache.restore(loaded, W, M);
+    // Export with the offset shifted by exactly +1_000 ms: wall
+    // W + 1_000 + K, engine M + K (K = 0). Imported entries re-export
+    // their SAVED seconds verbatim, so the rows must be identical.
+    let exported = cache.export(W + SHIFT_MS + K, M + K);
+    assert_eq!(exported, rows);
+    let shifted_document = persist::format::Document::new(FP, &exported);
+    persist::file::save(&path, &shifted_document).expect("save shifted");
+    let shifted_text = std::fs::read_to_string(&path).expect("shifted ktav text");
+    for (_, _, unix_ms) in &rows {
+        assert!(
+            shifted_text.contains(&format!("agreed_at_secs: {}", unix_ms / 1_000)),
+            "{shifted_text}"
+        );
+    }
+    // Final reload as of the shifted wall time: the rows are unchanged.
+    let reloaded = persist::load(&path, FP, W + SHIFT_MS + K).expect("valid reload");
     assert_eq!(reloaded, rows);
-    let mut restarted = AnswerCache::new();
-    restarted.restore(reloaded, unix_at_save + 1_000, engine_now);
-    assert_eq!(restarted.export(unix_at_save + 1_000, engine_now), rows);
     std::fs::remove_dir_all(dir).expect("cleanup");
 }
 
@@ -385,10 +409,20 @@ fn depth_is_measured_on_the_parsed_ktav_structure_not_delimiters() {
     // A bracket inside a scalar value — quoted or raw — does not count,
     // and comment text never alters the parsed structure either.
     assert!(parse_within_depth_bound("note: \"[x]\"\n").is_ok());
-    // A PLAIN (unquoted) scalar containing brackets at structural depth
-    // exactly 2 (root = 0, the `a` table = 1, the `b` scalar leaf = 2):
-    // the brackets are value text, not structure.
-    let bracketed = "a: {b: \"[x]\"}\n";
+    // A PLAIN (unquoted) scalar containing brackets as value text at
+    // structural depth exactly 2 (root = 0, the `a` table = 1, the `b`
+    // scalar leaf = 2). Per the vendored ktav 0.8 value grammar (§ 5.2),
+    // only a value that STARTS with `{` or `[` opens a compound; a body
+    // whose first character is ordinary text falls through the
+    // inline-compound dispatch to the rule-15 String leaf, whatever
+    // balanced delimiters follow — the same legality the parser's own
+    // mid-value fixtures (`x[y,z]` inside `{a: x[y,z], b: 2}`) rely on.
+    // The bracket delimiters are mid-scalar literal text only: this does
+    // NOT promise anything about brace behavior inside a plain scalar —
+    // a mid-scalar `}` would be consumed as the enclosing inline object's
+    // first closer (see the vendored `midvalue_braces.rs` assertions), so
+    // the fixture deliberately contains no mid-scalar brace closer.
+    let bracketed = "a: {b: x[y]}\n";
     assert!(ktav::parse(bracketed).is_ok(), "bracketed body must parse");
     assert!(parse_within_depth_bound(bracketed).is_ok());
     assert!(parse_within_depth_bound("note:: [x] }\n").is_ok());

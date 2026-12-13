@@ -62,19 +62,27 @@ fn cache_is_bounded_and_clearable() {
     cache.clear();
     assert!(cache.get("late.test", 1_000).is_none());
     // B1's soonest-DNS-TTL-expiry eviction survives `clear` too: the
-    // refilled cap distinguishes expiries (entry `i` expires at
-    // (300 - i) * 1_000 ms) and the cap insert expires later than all of
-    // them (301_000 ms), so the cap insert evicts `r15` — the
-    // SOONEST expiry — and never the oldest agreement.
+    // refilled cap now carries DISTINCT agreement times as well as
+    // distinct expiries, so the SOONEST-EXPIRY victim and the
+    // OLDEST-AGREEMENT victim are DIFFERENT entries and the assertion
+    // genuinely distinguishes the two policies. Entries `r0`..`r14`
+    // agree at `index * 10_000` ms with TTL 300 (expiry `index * 10_000
+    // + 300_000`, soonest `r0` at 300_000); `r15` agrees LATEST
+    // (150_000) with TTL 1, so its ABSOLUTE expiry (151_000) is the
+    // soonest of all. The cap insert (`after-clear.test`, agreement
+    // 160_000, TTL 300, expiry 460_000) is later than every stored
+    // expiry, so B1 evicts `r15` — the SOONEST expiry — while the
+    // OLDEST agreement `r0` survives; an oldest-agreement mutation
+    // would evict `r0` and spare `r15`, failing both assertions.
     for index in 0..MAX_ENTRIES as u8 {
         cache.insert(
             &format!("r{index}.test"),
             Ipv4Addr::new(index, 0, 0, 1),
-            300 - u32::from(index),
-            0,
+            if index == 15 { 1 } else { 300 },
+            u64::from(index) * 10_000,
         );
     }
-    cache.insert("after-clear.test", Ipv4Addr::new(9, 9, 9, 9), 300, 1_000);
+    cache.insert("after-clear.test", Ipv4Addr::new(9, 9, 9, 9), 300, 160_000);
     assert_eq!(cache.entries.len(), MAX_ENTRIES);
     assert!(cache.snapshot("r15.test").is_none());
     assert!(cache.snapshot("after-clear.test").is_some());
@@ -87,24 +95,49 @@ fn b1_survivor_the_newest_small_ttl_entry_is_evicted_even_after_a_nonempty_resto
     // soonest-DNS-TTL-expiry — including AFTER a non-empty import: the
     // newest-small-TTL entry (soonest absolute expiry) is the import's
     // cap-insert victim, and later live inserts evict by the same
-    // policy. Imported oldest-first selection happens ONLY inside the
-    // import; no persistent eviction state exists.
+    // policy — and BOTH cap inserts below distinguish B1 from an
+    // oldest-agreement policy. Imported oldest-first selection happens
+    // ONLY inside the import; no persistent eviction state exists.
+    //
+    // Hand-derived agreements and absolute TTL expiries (TTLs in
+    // seconds, agreements in ms):
+    //   old0: agreement      0, TTL 300 -> expiry 300_000
+    //   old1: agreement    100, TTL 299 -> expiry 299_100
+    //   old2..old14: agreement index*100, TTL 300 -> expiry
+    //     index*100 + 300_000 (300_200 .. 301_400)
+    //   new.test: agreement 290_000, TTL 1 -> expiry 291_000
+    //   imp.test: imported row, Unix agreement 292_000; the import
+    //     offset is zero here, so its capped-maximum expiry is
+    //     292_000 + 300_000 = 592_000, later than every stored expiry.
+    // Before the import `new.test` (291_000) is the UNIQUELY earliest
+    // expiry and it is NOT the oldest agreement (`old0`, agreement 0,
+    // is): the import's cap insert evicts `new.test` under B1 while an
+    // oldest-agreement policy would evict `old0`. After the import the
+    // earliest expiry is `old1` (299_100 — strictly between `new`'s
+    // 291_000 and `old0`'s 300_000, so it is never a victim before
+    // `new` is gone and becomes the B1 victim after), while `old0`
+    // remains the oldest agreement: the LATER `late.test` cap insert
+    // evicts `old1` under B1 but `old0` under oldest-agreement, so both
+    // evictions genuinely pin the soonest-expiry policy.
     let mut cache = AnswerCache::new();
     for index in 0..(MAX_ENTRIES - 1) as u8 {
         cache.insert(
             &format!("old{index}.test"),
             Ipv4Addr::new(index, 0, 0, 1),
-            300,
-            0,
+            if index == 1 { 299 } else { 300 },
+            u64::from(index) * 100,
         );
     }
-    // The newest agreement with the tiniest TTL has the SOONEST absolute
-    // expiry (290_000 + 1_000 < 300_000).
+    // The NEWEST agreement with the tiniest TTL has the SOONEST absolute
+    // expiry (290_000 + 1_000 < 299_100), while the OLDEST agreement is
+    // `old0` (agreement 0, expiry 300_000): the two candidate victims
+    // are DIFFERENT entries, so the assertion below genuinely pins B1.
     cache.insert("new.test", Ipv4Addr::new(9, 9, 9, 1), 1, 290_000);
     assert_eq!(cache.entries.len(), MAX_ENTRIES);
-    // Non-empty import at the cap: B1 eviction picks `new.test`, NOT an
-    // older agreement (the removed oldest-agreement policy would have
-    // spared it and dropped `old0.test` instead).
+    // Non-empty import at the cap: B1 eviction picks `new.test` (the
+    // SOONEST expiry, and the NEWEST agreement), NOT the oldest
+    // agreement `old0.test` (which an oldest-agreement policy would
+    // have dropped instead).
     cache.restore(
         vec![("imp.test".to_owned(), Ipv4Addr::new(8, 8, 8, 8), 292_000)],
         292_000,
@@ -113,17 +146,25 @@ fn b1_survivor_the_newest_small_ttl_entry_is_evicted_even_after_a_nonempty_resto
     assert_eq!(cache.entries.len(), MAX_ENTRIES);
     assert!(cache.snapshot("new.test").is_none());
     assert!(cache.snapshot("imp.test").is_some());
-    let old_survivors = (0..(MAX_ENTRIES - 1) as u8)
-        .filter(|index| cache.snapshot(&format!("old{index}.test")).is_some())
-        .count();
-    assert_eq!(old_survivors, MAX_ENTRIES - 1);
+    // The oldest-agreement victim candidate SURVIVED: the eviction was
+    // soonest-expiry, not oldest-agreement.
+    assert!(cache.snapshot("old0.test").is_some());
     // The eviction policy did NOT change after the import: a later cap
-    // insert still evicts the soonest expiry (an `old` entry at 300_000),
-    // and both the imported entry and the new agreement survive.
+    // insert still evicts the soonest expiry — `old1.test` (299_100) —
+    // while the oldest agreement `old0.test` (300_000) SURVIVES; an
+    // oldest-agreement mutation would evict `old0` and spare `old1`,
+    // failing the assertions below. The import itself is pinned to the
+    // cap and never evicts.
     cache.insert("late.test", Ipv4Addr::new(9, 9, 9, 2), 300, 293_000);
     assert_eq!(cache.entries.len(), MAX_ENTRIES);
     assert!(cache.snapshot("late.test").is_some());
     assert!(cache.snapshot("imp.test").is_some());
+    assert!(cache.snapshot("old0.test").is_some());
+    assert!(cache.snapshot("old1.test").is_none());
+    let old_survivors = (0..(MAX_ENTRIES - 1) as u8)
+        .filter(|index| cache.snapshot(&format!("old{index}.test")).is_some())
+        .count();
+    assert_eq!(old_survivors, MAX_ENTRIES - 2);
     // The imported entry exports its SAVED original Unix seconds.
     let exported = cache.export(292_000, 292_000);
     assert!(exported.contains(&("imp.test".to_owned(), Ipv4Addr::new(8, 8, 8, 8), 292_000)));

@@ -138,7 +138,12 @@ impl EndpointDesc {
     }
 
     /// Build the transport resolver of one attempt from the descriptor.
-    pub(super) fn resolver(&self) -> Resolver {
+    /// The visibility matches the descriptor's fields
+    /// (`pub(in crate::startup::preflight)`): the relocated transport test
+    /// in `secure/tests/catalog_transport.rs` — a SIBLING of this module's
+    /// parent — must be able to call it; `transport::Resolver` is widened to
+    /// the same preflight visibility so the return type is nameable there.
+    pub(in crate::startup::preflight) fn resolver(&self) -> Resolver {
         let kind = match &self.kind {
             EndpointKind::Doh { path } => Kind::Doh { path: path.clone() },
             EndpointKind::DohGet { path } => Kind::DohGet { path: path.clone() },
