@@ -4,7 +4,30 @@
 //! that the system-fallback name never re-entered the resolver. Compiled
 //! only when its `cfg(test)` parent module is included.
 
-use crate::startup::preflight::secure::a3::WitnessHandle;
+use std::net::Ipv4Addr;
+
+use crate::startup::preflight::secure::a3::{self, WitnessHandle};
+
+/// Starts two witnesses that differ in BOTH the registrable TLS-name suffix
+/// and the IPv4 /24 (the selector's independence rule), each in DoH GET mode.
+pub(crate) async fn start_independent_pair(
+    first_tls_name: &str,
+    second_tls_name: &str,
+) -> (WitnessHandle, WitnessHandle) {
+    let first = a3::start_witness(
+        Ipv4Addr::new(127, 0, 0, 1),
+        first_tls_name.to_owned(),
+        a3::doh_mode_get_answer(),
+    )
+    .await;
+    let second = a3::start_witness(
+        Ipv4Addr::new(127, 0, 1, 1),
+        second_tls_name.to_owned(),
+        a3::doh_mode_get_answer(),
+    )
+    .await;
+    (first, second)
+}
 
 /// The wire-encoded DNS question name for `name` (length-prefixed labels
 /// plus the root terminator).

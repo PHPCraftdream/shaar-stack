@@ -23,10 +23,7 @@ use crate::path::PathKind;
 use crate::path::{AdapterError, AdapterRegistryBuilder, BackupId, OverlayAdapter};
 use crate::startup::StartupError;
 use crate::startup::facade::{BudgetError, SdkError, ServerBudget, attach_config_budget};
-use crate::startup::preflight::{
-    preflight_server,
-    resolve::{emit_downgrade_lines, resolve_network},
-};
+use crate::startup::preflight::{preflight_server, resolve::resolve_for_role};
 use crate::startup::resources::SharedResourcesStart;
 #[cfg(test)]
 use crate::startup::role::{RoleEvent, RoleEventLog};
@@ -272,9 +269,9 @@ impl ServerRole {
                     // Idempotent: already validated at construction.
                     self.options.validate()?;
                     // Cancel-safe: the phase stays `New` until the lookup completes.
-                    if let Some(network) = resolve_network(self.config.network()).await? {
-                        self.config
-                            .set_network(emit_downgrade_lines("server", network));
+                    if let Some(network) = resolve_for_role("server", self.config.network()).await?
+                    {
+                        self.config.set_network(network);
                     }
                     let keys: Vec<PeerKey> = self.allowlist.keys().collect();
                     let mut plan = preflight_server(&self.config, &self.identity, &keys)?;

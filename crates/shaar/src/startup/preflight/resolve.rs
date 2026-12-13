@@ -450,6 +450,16 @@ where
     Ok(Some(settings))
 }
 
+/// [`resolve_network`] plus the downgrade telemetry of the calling `role`.
+/// cancel-safe: YES — the lines are emitted only after the resolution ends.
+pub(crate) async fn resolve_for_role(
+    role: &'static str,
+    network: Option<&NetworkSettings>,
+) -> Result<Option<NetworkSettings>, StartupError> {
+    let resolved = resolve_network(network).await?;
+    Ok(resolved.map(|settings| emit_downgrade_lines(role, settings)))
+}
+
 /// Emits exactly one redacted downgrade line per successfully ANSWERED
 /// system-fallback name — each with that name's own verified failure
 /// reason — through the caller's role-scoped [`SinkContext`], then returns
@@ -457,10 +467,7 @@ where
 /// that failed did not answer and produces no `method=system` line. The line
 /// names the method, the reason class and the role only — never a host
 /// name, address, key, or path.
-pub(crate) fn emit_downgrade_lines(
-    role: &'static str,
-    network: NetworkSettings,
-) -> NetworkSettings {
+fn emit_downgrade_lines(role: &'static str, network: NetworkSettings) -> NetworkSettings {
     let context = SinkContext::capture();
     for downgrade in network.bootstrap_dns_downgrades() {
         if downgrade.answered {

@@ -32,6 +32,7 @@ mod a3_checks;
 
 type ModeResult = Result<Option<NetworkSettings>, StartupError>;
 type SystemFuture<'a> = Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + 'a>>;
+type VerifiedFuture<'a> = Pin<Box<dyn Future<Output = Result<Ipv4Addr, BootstrapDnsFailure>> + 'a>>;
 
 /// The encrypted-stage deadline used by the injected tests.
 fn deadline() -> Instant {
@@ -82,8 +83,7 @@ fn v4(a: u8, b: u8, c: u8, d: u8, port: u16) -> SocketAddrV4 {
 /// Verified seam: fixed answers by host name; unlisted names report `NoQuorum`.
 fn verified_table(
     answers: &'static [(&'static str, [u8; 4])],
-) -> impl for<'a> Fn(&'a str) -> Pin<Box<dyn Future<Output = Result<Ipv4Addr, BootstrapDnsFailure>> + 'a>>
-{
+) -> impl for<'a> Fn(&'a str) -> VerifiedFuture<'a> {
     move |name: &str| {
         let name = name.to_owned();
         Box::pin(async move {
@@ -132,17 +132,12 @@ async fn run_auto(
 
 /// Verified seam that always fails with one fixed class (the no-resolver
 /// case: the encrypted stage has nothing usable at all).
-fn failing_verified(
-    class: BootstrapDnsFailure,
-) -> impl for<'a> Fn(&'a str) -> Pin<Box<dyn Future<Output = Result<Ipv4Addr, BootstrapDnsFailure>> + 'a>>
-{
+fn failing_verified(class: BootstrapDnsFailure) -> impl for<'a> Fn(&'a str) -> VerifiedFuture<'a> {
     move |_name: &str| Box::pin(async move { Err(class) })
 }
 
 /// Verified seam that never answers at all (the shared-deadline case).
-fn pending_verified()
--> impl for<'a> Fn(&'a str) -> Pin<Box<dyn Future<Output = Result<Ipv4Addr, BootstrapDnsFailure>> + 'a>>
-{
+fn pending_verified() -> impl for<'a> Fn(&'a str) -> VerifiedFuture<'a> {
     |_name: &str| {
         Box::pin(
             async move { std::future::pending::<Result<Ipv4Addr, BootstrapDnsFailure>>().await },
@@ -568,18 +563,8 @@ const WITNESS_ANSWER: [u8; 4] = [1, 2, 3, 4];
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_production_auto_path_agrees_without_any_system_lookup() {
     let _a3_seam_scope = a3_seam::ScopeGuard::acquire();
-    let first = a3::start_witness(
-        Ipv4Addr::new(127, 0, 0, 1),
-        "auto-a.witness-a.test".to_owned(),
-        a3::doh_mode_get_answer(),
-    )
-    .await;
-    let second = a3::start_witness(
-        Ipv4Addr::new(127, 0, 1, 1),
-        "auto-b.witness-b.test".to_owned(),
-        a3::doh_mode_get_answer(),
-    )
-    .await;
+    let (first, second) =
+        a3_checks::start_independent_pair("auto-a.witness-a.test", "auto-b.witness-b.test").await;
     a3::install_witness_resolver(&[&first, &second]);
     let settings = auto_network(&["a3-auto.probe.test:6881"]);
     a3_seam::register_bootstrap_name("a3-auto.probe.test".to_owned());
@@ -626,18 +611,8 @@ async fn the_production_auto_path_agrees_without_any_system_lookup() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_system_fallback_never_reenters_the_resolver_cache() {
     let _a3_seam_scope = a3_seam::ScopeGuard::acquire();
-    let first = a3::start_witness(
-        Ipv4Addr::new(127, 0, 0, 1),
-        "mix-a.witness-a.test".to_owned(),
-        a3::doh_mode_get_answer(),
-    )
-    .await;
-    let second = a3::start_witness(
-        Ipv4Addr::new(127, 0, 1, 1),
-        "mix-b.witness-b.test".to_owned(),
-        a3::doh_mode_get_answer(),
-    )
-    .await;
+    let (first, second) =
+        a3_checks::start_independent_pair("mix-a.witness-a.test", "mix-b.witness-b.test").await;
     a3::install_witness_resolver(&[&first, &second]);
     let settings = auto_network(&["a3-mixed.probe.test:6881", "localhost:25401"]);
     a3_seam::register_bootstrap_name("a3-mixed.probe.test".to_owned());

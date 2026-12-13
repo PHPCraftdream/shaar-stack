@@ -52,7 +52,7 @@ use crate::network::{
 use crate::path::{Mode, PathKind, StandbyError, StandbyOwner};
 use crate::startup::StartupError;
 use crate::startup::preflight::preflight_client;
-use crate::startup::preflight::resolve::{emit_downgrade_lines, resolve_network};
+use crate::startup::preflight::resolve::resolve_for_role;
 use crate::startup::resources::{SharedResources, SharedResourcesStart};
 use crate::startup::role::RoleOptions;
 pub(super) mod candidates;
@@ -273,9 +273,8 @@ impl ClientRole {
         // Preflight runs before taking the phase; `start_shared` copies what the owner task needs.
         if matches!(self.phase, ClientPhase::New) {
             // Cancel-safe: the phase stays `New` until the lookup completes.
-            if let Some(network) = resolve_network(self.config.network()).await? {
-                self.config
-                    .set_network(emit_downgrade_lines("client", network));
+            if let Some(network) = resolve_for_role("client", self.config.network()).await? {
+                self.config.set_network(network);
             }
             let start = {
                 let service_key = PublicKey::from_bytes(self.config.server_key_bytes())
