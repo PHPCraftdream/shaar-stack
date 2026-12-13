@@ -575,23 +575,40 @@ async fn growth_walks_at_once_before_the_deadline_while_a_paused_start_past_it_n
             );
         }
         // The fourth walk is gated past the deadline: the cutoff stops it there.
-        tokio::time::sleep_until(Instant::now() + Duration::from_secs(2)).await;
-        tokio::time::timeout(SETTLE, fix.lookup.finish())
-            .await
-            .expect("the lookup task exits at the absolute deadline");
-        let walks = lock(&fix.walks);
-        assert_eq!(walks.started, 4, "no fifth walk follows the deadline cut");
-        assert_eq!(walks.completed, 3, "the three settled walks");
-        assert_eq!(walks.cancelled, 1, "the cut walk cancelled");
-        assert_eq!(walks.failed, 3, "each settled miss walk is a failure");
-        assert_eq!(
-            walks.completed + walks.cancelled,
-            walks.started,
-            "every started walk settled or was cancelled",
-        );
-        assert_eq!(walks.ends.len(), 3, "only settled walks record an end");
-        assert_eq!(walks.active, 0, "no walk is left in flight");
-        drop(walks);
+        // Bare `finish`, no `timeout` wrapper: on the paused clock the only
+        // pending timer is the walk's own 60 s cutoff, so the await auto-advances
+        // exactly to the deadline; a wrapper would plant a competing +10 s timer
+        // that could win an auto-advance before the caller is polled, drifting
+        // the end instant below past the task's true end.
+        fix.lookup.finish().await.expect("the lookup task exits at the absolute deadline");
+        {
+            let walks = lock(&fix.walks);
+            assert_eq!(walks.started, 4, "no fifth walk follows the deadline cut");
+            assert_eq!(walks.completed, 3, "the three settled walks");
+            assert_eq!(walks.cancelled, 1, "the cut walk cancelled");
+            assert_eq!(walks.failed, 3, "each settled miss walk is a failure");
+            assert_eq!(
+                walks.completed + walks.cancelled,
+                walks.started,
+                "every started walk settled or was cancelled",
+            );
+            assert_eq!(walks.ends.len(), 3, "only settled walks record an end");
+            assert_eq!(walks.active, 0, "no walk is left in flight");
+            // The cut walk is cancelled, so no completion is asserted; the
+            // task's END instant is asserted instead. Hand-derived: begun at 0 s,
+            // the give-up dial ends at 1 s, walk one settles at 24 s, the 5 s
+            // pause starts walk two at 29 s, walk three starts at 34 s and
+            // settles at 59.0/59.2 s, the zero pause starts walk four at once
+            // with cutoff min(60 s, now + 30 s) = 60 s, and the gate stays shut —
+            // the task ends exactly 60 s after lookup start (`starts[0]`, the
+            // same virtual instant as the task's own `begun`: no timer fires
+            // between spawn and the first walk's begin).
+            assert_eq!(
+                Instant::now() - walks.starts[0],
+                Duration::from_secs(60),
+                "the retry task ends exactly at the 60 s lookup deadline",
+            );
+        }
         assert_no_start(&mut fix.started, Duration::from_secs(30)).await;
         let answer = tokio::time::timeout(
             SETTLE,
@@ -630,18 +647,28 @@ async fn growth_walks_at_once_before_the_deadline_while_a_paused_start_past_it_n
         expect_start(&mut fix.started).await;
         tokio::time::sleep_until(Instant::now() + Duration::from_millis(25_200)).await;
         release_gate(&mut fix.gates, 2, "release the third walk");
-        // The retry parks until min(59.2 s + 5 s, 60 s) = 60 s and stops there.
-        tokio::time::sleep_until(Instant::now() + Duration::from_secs(2)).await;
-        tokio::time::timeout(SETTLE, fix.lookup.finish())
-            .await
-            .expect("the lookup task exits at the absolute deadline");
-        let walks = lock(&fix.walks);
-        assert_eq!(walks.started, 3, "no fourth walk ever started");
-        assert_eq!(walks.cancelled, 0, "no walk was cancelled");
-        assert_eq!(walks.failed, 3, "all three settled walks are misses");
-        assert_eq!(walks.ends.len(), 3, "all three walks were recorded");
-        assert_eq!(walks.active, 0, "no walk is left in flight");
-        drop(walks);
+        // The retry parks until min(59.2 s + 5 s, 60 s) = 60 s and stops there;
+        // on the paused clock bare `finish` (no `timeout` wrapper — a wrapper
+        // would plant a competing +10 s timer that could win an auto-advance
+        // and drift the end instant below) auto-advances to that timer.
+        fix.lookup.finish().await.expect("the lookup task exits at the absolute deadline");
+        {
+            let walks = lock(&fix.walks);
+            assert_eq!(walks.started, 3, "no fourth walk ever started");
+            assert_eq!(walks.cancelled, 0, "no walk was cancelled");
+            assert_eq!(walks.failed, 3, "all three settled walks are misses");
+            assert_eq!(walks.ends.len(), 3, "all three walks were recorded");
+            assert_eq!(walks.active, 0, "no walk is left in flight");
+            // Hand-derived end: lookup begun at 0 s, walks settle at 24 s, 29 s
+            // and 59.2 s; the plain miss computes 59.2 s + 5 s = 64.2 s, at or
+            // past the 60 s deadline, so the task parks until exactly 60 s —
+            // measured from `starts[0]`, the lookup's own start instant.
+            assert_eq!(
+                Instant::now() - walks.starts[0],
+                Duration::from_secs(60),
+                "the retry task ends exactly at the 60 s lookup deadline",
+            );
+        }
         assert_no_start(&mut fix.started, Duration::from_secs(30)).await;
         let answer = tokio::time::timeout(
             SETTLE,

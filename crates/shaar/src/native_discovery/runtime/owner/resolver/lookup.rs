@@ -130,9 +130,10 @@ impl RuntimeOwner {
         let result = loop {
             tokio::select! {
                 biased;
-                // The baseline reading is polled (and its one info request issued)
-                // first on every poll, so it is in flight when the GET is admitted
-                // on the next poll; after it settles the guard disables the arm.
+                // The baseline's size request is issued without waiting for its
+                // response; while it is still pending the DHT arm is polled in
+                // that same select. Once the sample finishes, the guard below
+                // disables the arm.
                 size = &mut baseline, if baseline_done.is_none() => {
                     baseline_done = Some(size);
                 }
@@ -158,6 +159,8 @@ impl RuntimeOwner {
                 RecordError::CacheMiss
             )))
         ) {
+            // One read bounded to 250 ms, capped by the walk deadline (the cap cannot
+            // extend the walk); relay requests progress independently while answers wait in the stream.
             let end = routing_size(
                 &handle,
                 sample_cutoff(tokio::time::Instant::now(), deadline),
