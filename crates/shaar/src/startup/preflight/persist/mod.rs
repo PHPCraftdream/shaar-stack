@@ -59,6 +59,9 @@ pub(crate) enum CacheIoStatus {
     Mismatch,
     /// Any other filesystem error while reading or writing.
     Io,
+    /// The path exists but is not a regular file (directory, symlink,
+    /// FIFO, ...): rejected from `symlink_metadata` BEFORE any open.
+    NotRegular,
     /// The bounded cold read did not finish within its fixed short limit;
     /// like every other class it is redacted and the caller proceeds from
     /// an empty cache.
@@ -73,6 +76,7 @@ impl fmt::Display for CacheIoStatus {
             Self::InvalidFormat => "persisted document unparseable",
             Self::Mismatch => "persisted document rejected",
             Self::Io => "persisted document io error",
+            Self::NotRegular => "persisted document not a regular file",
             Self::Timeout => "persisted document read timeout",
         };
         f.write_str(text)

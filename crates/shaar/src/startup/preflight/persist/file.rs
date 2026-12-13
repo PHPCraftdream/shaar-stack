@@ -17,9 +17,10 @@
 //! simulated at the EXACT interruption point of the real replacement flow.
 //! Reads check the file kind via `symlink_metadata` BEFORE opening (only a
 //! regular file is admitted; a directory, symlink, or FIFO is rejected as
-//! a fixed class without ever being opened, on every platform) and never
-//! read more than the byte bound plus one (the proof-of-oversize byte); no
-//! permission, ACL, or other privileged work is performed.
+//! the fixed `NotRegular` class without ever being opened, on every
+//! platform) and never read more than the byte bound plus one (the
+//! proof-of-oversize byte); no permission, ACL, or other privileged work
+//! is performed.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -42,15 +43,25 @@ use super::{CacheIoStatus as Status, Exported, MAX_FILE_BYTES};
 /// not a replacement parser.
 const MAX_NESTING_DEPTH: usize = 2;
 
-/// Whether `text` nests deeper than [`MAX_NESTING_DEPTH`]: the maximum
-/// object/array nesting LEVEL of the parsed `ktav::Value` tree exceeds the
-/// bound. A parse failure is NOT a depth violation (the deserializer below
-/// classifies it); only a successfully parsed tree that nests too deep
-/// rejects here.
-fn exceeds_nesting_depth(text: &str) -> bool {
-    let Ok(root) = ktav::parse(text) else {
-        return false;
-    };
+/// Parse `text` with the REAL `ktav::parse` and reject it as the fixed
+/// redacted class unless the parsed tree nests within
+/// [`MAX_NESTING_DEPTH`]. The returned `Ok` value is the parsed root, so a
+/// caller (and every test) can observe that the guard specifically ACCEPTED
+/// a document — a parse failure is `Err(Status::InvalidFormat)` here, never
+/// silently folded into "not too deep".
+pub(crate) fn parse_within_depth_bound(text: &str) -> Result<ktav::Value, Status> {
+    let root = ktav::parse(text).map_err(|_| Status::InvalidFormat)?;
+    if nests_deeper_than_bound(&root) {
+        return Err(Status::InvalidFormat);
+    }
+    Ok(root)
+}
+
+/// Whether the parsed `Value` tree's maximum object/array nesting LEVEL
+/// exceeds the bound. The root sits at level 0 and every object/array child
+/// increments the level; scalars (including brackets inside quoted or raw
+/// `key::` bodies) and comment text are leaves and contribute nothing.
+fn nests_deeper_than_bound(root: &ktav::Value) -> bool {
     let mut stack = vec![(root, 0usize)];
     while let Some((value, depth)) = stack.pop() {
         match value {
@@ -58,13 +69,13 @@ fn exceeds_nesting_depth(text: &str) -> bool {
                 if depth > MAX_NESTING_DEPTH {
                     return true;
                 }
-                stack.extend(map.into_iter().map(|(_, child)| (child, depth + 1)));
+                stack.extend(map.iter().map(|(_, child)| (child, depth + 1)));
             }
             ktav::Value::Array(items) => {
                 if depth > MAX_NESTING_DEPTH {
                     return true;
                 }
-                stack.extend(items.into_iter().map(|child| (child, depth + 1)));
+                stack.extend(items.iter().map(|child| (child, depth + 1)));
             }
             _ => {}
         }
@@ -76,8 +87,8 @@ fn exceeds_nesting_depth(text: &str) -> bool {
 /// class ([`Status`]); at most [`MAX_FILE_BYTES`] plus one byte are ever
 /// read from disk. The file KIND is checked from its symlink metadata
 /// BEFORE anything is opened: a missing path is `Missing`, any non-regular
-/// target (directory, symlink, FIFO) is the fixed rejected-kind class `Io`
-/// on every platform, and only a regular file is opened and read. The
+/// target (directory, symlink, FIFO) is the fixed `NotRegular` class on
+/// every platform, and only a regular file is opened and read. The
 /// remaining classes distinguish oversize, invalid format (UTF-8, ktav
 /// structure depth, parse), and validation mismatch.
 pub(crate) fn load(path: &Path, fingerprint: u64, now_ms: u64) -> Result<Vec<Exported>, Status> {
@@ -91,7 +102,7 @@ pub(crate) fn load(path: &Path, fingerprint: u64, now_ms: u64) -> Result<Vec<Exp
     if !meta.is_file() {
         // Wrong kind (directory, symlink, FIFO, ...): rejected WITHOUT
         // opening it, identically on Windows and Unix.
-        return Err(Status::Io);
+        return Err(Status::NotRegular);
     }
     read_bounded(
         fs::File::open(path).map_err(|_| Status::Io)?,
@@ -117,9 +128,9 @@ pub(crate) fn read_bounded<R: Read>(
         return Err(Status::Oversize);
     }
     let text = String::from_utf8(bytes).map_err(|_| Status::InvalidFormat)?;
-    if exceeds_nesting_depth(&text) {
-        return Err(Status::InvalidFormat);
-    }
+    // Pre-deserialization depth gate: a too-deep (or unparseable) document
+    // fails closed as `InvalidFormat` BEFORE the deserializer runs.
+    parse_within_depth_bound(&text)?;
     let document: Document = ktav::from_str(&text).map_err(|_| Status::InvalidFormat)?;
     document
         .validated(fingerprint, now_ms)
@@ -225,7 +236,7 @@ mod tests {
 
     use super::super::MAX_ENTRIES;
     use super::super::format::{Document, Entry};
-    use super::{Status, exceeds_nesting_depth, load};
+    use super::{Status, load};
 
     /// Unique temp file per test process: pid plus a static counter, so
     /// concurrently running tests never share a path and the real user
@@ -241,91 +252,43 @@ mod tests {
         ))
     }
 
-    #[test]
-    fn nesting_beyond_the_bound_is_invalid_format() {
-        // Mutation caught: `extra` is an UNKNOWN field serde silently
-        // ignores, so WITHOUT the pre-deserialization depth gate this
-        // depth-3 document (root, extra array, x object, y object) would
-        // parse; the guard alone rejects it with the redacted fixed class
-        // BEFORE the deserializer runs.
-        let path = temp_path("deep");
-        let body = "version: 1\nfingerprint: 7\nentries: \
-            [{name: \"a.test\", address: \"9.9.9.9\", agreed_at_secs: 1}]\n\
-            extra: [{x: {y: 1}}]\n";
-        std::fs::write(&path, body).expect("temp write");
-        assert_eq!(
-            load(&path, 7, 2_000_000_000_000),
-            Err(Status::InvalidFormat)
-        );
-        // Boundary sanity: the same base document plus an exactly-depth-2
-        // unknown `extra` array parses (the gate rejects only nesting
-        // beyond the bound of 2).
-        let ok_body = "version: 1\nfingerprint: 7\nentries: \
-            [{name: \"a.test\", address: \"9.9.9.9\", agreed_at_secs: 1}]\n\
-            extra: [{y: 1}]\n";
-        std::fs::write(&path, ok_body).expect("temp write");
-        assert!(load(&path, 7, 2_000_000_000_000).is_ok());
-        // A dotted key INSIDE an entry map (map depth 2 + the merged key
-        // tables `x` at 3) is beyond the bound with zero extra brackets.
-        let dotted = "version: 1\nfingerprint: 7\nentries: \
-            [{name: \"a.test\", address: \"9.9.9.9\", agreed_at_secs: 1, x.y: 2}]\n";
-        std::fs::write(&path, dotted).expect("temp write");
-        assert_eq!(
-            load(&path, 7, 2_000_000_000_000),
-            Err(Status::InvalidFormat)
-        );
-        std::fs::remove_file(&path).expect("cleanup");
-    }
-
-    #[test]
-    fn depth_is_measured_on_the_parsed_ktav_structure_not_delimiters() {
-        // The stated limit is structural depth 2: document root = 0, the
-        // `entries` array = 1, entry maps = 2. The gate walks the REAL
-        // `ktav::parse` tree (dotted keys merge into nested objects; scalar
-        // leaves, quoted strings, raw `key::` bodies, and comment text
-        // contribute nothing), so:
-        // … a dotted key landing exactly AT the limit is accepted …
-        assert!(!exceeds_nesting_depth("version: 1\na.b.c: 1\n"));
-        assert!(!exceeds_nesting_depth("a: {b: {c: 1}}\n"));
-        // … one level past it is rejected, via either mechanism …
-        assert!(exceeds_nesting_depth("a: {b: {c: {d: 1}}}\n"));
-        assert!(exceeds_nesting_depth("extra.foo.bar: {leaf: 1}\n"));
-        // Sibling dotted keys never accumulate: many depth-2 dotted keys in
-        // a row stay legal.
-        assert!(!exceeds_nesting_depth("a.b: 1\nc.d: 1\ne.f: 1\n"));
-        // The schema's own shape parses exactly at the bound.
-        assert!(!exceeds_nesting_depth(
-            "version: 1\nfingerprint: 7\nentries: \
-             [{name: \"a.test\", address: \"9.9.9.9\", agreed_at_secs: 1}]\n"
-        ));
-        // Dots in VALUE position are scalar content (`a.test`, `9.9.9.9`).
-        assert!(!exceeds_nesting_depth("version: a.test\n"));
-        // A bracket inside a scalar value — quoted or raw — does not count,
-        // and comment text never alters the parsed structure either.
-        assert!(!exceeds_nesting_depth("note: \"[x]\"\n"));
-        assert!(!exceeds_nesting_depth("note:: [x] }\n"));
-        assert!(!exceeds_nesting_depth("version: 1\n## ]\n## [\n"));
-        assert!(!exceeds_nesting_depth("version: \"a.b.c\"\n"));
-        assert!(!exceeds_nesting_depth(
-            "version: \"quote \\\" then a.b.c dots\"\n"
-        ));
-        // A plain one-level table is fine; only the third level rejects.
-        assert!(!exceeds_nesting_depth("a: {b: 1}\n"));
-    }
-
-    /// A non-regular target at the path is the fixed rejected-kind class on
+    /// A non-regular target at the path is the fixed `NotRegular` class on
     /// EVERY platform (checked from symlink metadata before opening): the
     /// same expectation holds on Windows and Unix for a directory.
     #[test]
     fn non_regular_targets_are_rejected_without_being_opened() {
         let dir = temp_path("kind");
         std::fs::create_dir_all(&dir).expect("temp dir");
-        assert_eq!(load(&dir, 7, 2_000_000_000_000), Err(Status::Io));
+        assert_eq!(load(&dir, 7, 2_000_000_000_000), Err(Status::NotRegular));
         assert_eq!(
             load(&dir.join("absent.ktav"), 7, 2_000_000_000_000),
             Err(Status::Missing)
         );
         std::fs::remove_dir(&dir).expect("cleanup");
+    }
+
+    /// Unix only: a FIFO at the path is classified `NotRegular` from its
+    /// symlink metadata BEFORE any open, so the loader can never block on
+    /// it (a FIFO with no writer would hang forever if it were opened).
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_target_is_not_regular_and_is_never_opened() {
+        let dir = temp_path("fifo");
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let fifo = dir.join("pipe.ktav");
+        let created = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        if !created {
+            // No `mkfifo` on this system: the directory classification
+            // above already proves the pre-open kind check.
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        assert_eq!(load(&fifo, 7, 2_000_000_000_000), Err(Status::NotRegular));
+        std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 
     /// Structured invalid documents rendered through the real `ktav`

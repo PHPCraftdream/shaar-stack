@@ -25,6 +25,15 @@ mod health;
 mod quorum;
 mod rotation;
 
+// Physically located in the `persist` DIRECTORY (its entry bound had
+// room) but declared here: `VerifiedResolver`, `Selector`, `AnswerCache`,
+// and the shared fakes are visible only inside the `select` subtree, so
+// these relocated persistence modules must be part of this tree.
+#[path = "../../../persist/selector_tests.rs"]
+mod selector_tests;
+#[path = "../../../persist/restore_tests.rs"]
+mod restore_tests;
+
 /// Hang guard: bounds every wrapped test future at 30s so a regression that
 /// deadlocks (e.g. a missed Notify release) fails fast instead of hanging
 /// the suite. Every `#[tokio::test]` body in these submodules is wrapped in

@@ -152,21 +152,27 @@ struct Persisted {
 /// it is parameterised ONLY by the data directory (production passes
 /// `crate::identity::default_data_dir()`, tests a temporary directory) and
 /// internally derives the embedded-catalog fingerprint via
-/// [`catalog_fingerprint`] and the wall Unix now via [`unix_now_ms`]. The
-/// read runs on tokio's blocking pool (`spawn_blocking`) so disk latency
-/// never stalls the async executor and sits outside every per-name attempt
-/// window, and the WHOLE load is bounded by [`COLD_LOAD_BOUND`] — a fixed
-/// short limit of the load itself, separate from every per-lookup
-/// deadline, and it always completes BEFORE the first lookup. Every
-/// classified failure (missing, corrupt, future, oversize, wrong
-/// fingerprint, failed join, timeout, unavailable catalog) drops the
-/// persisted VIEW only: the selector stays exactly the fresh cache it was
-/// handed (B1 behavior unchanged, like a first run), while the persistence
-/// target is still returned so a later flush can create the snapshot. On
-/// success the VALIDATED rows are restored into the ENGINE's cache exactly
-/// once, here — callers never restore separately.
-async fn load_and_restore(mut selector: Selector, data_dir: PathBuf) -> (Selector, Persisted) {
-    let now_ms = unix_now_ms();
+/// [`catalog_fingerprint`]. The read runs on tokio's blocking pool
+/// (`spawn_blocking`) so disk latency never stalls the async executor and
+/// sits outside every per-name attempt window, and the WHOLE load is
+/// bounded by [`COLD_LOAD_BOUND`] — a fixed short limit of the load
+/// itself, separate from every per-lookup deadline, and it always
+/// completes BEFORE the first lookup. The return value is the triple
+/// `(selector, persisted, status)`: `status` is `None` on a clean load
+/// and otherwise the fixed redacted [`persist::CacheIoStatus`] class
+/// (`Timeout` covers the bounded load, `NotRegular` a non-regular file
+/// kind, and the remaining classes their on-disk causes) — no path, file
+/// name, document content, key, or address is ever carried. Production
+/// discards the status (a classified failure drops the persisted VIEW
+/// only: the selector stays exactly the fresh cache it was handed, B1
+/// behavior unchanged, like a first run, while the persistence target is
+/// still returned so a later flush can create the snapshot); tests
+/// inspect it. On success the VALIDATED rows are restored into the
+/// ENGINE's cache exactly once, here — callers never restore separately.
+async fn load_and_restore(
+    selector: Selector,
+    data_dir: PathBuf,
+) -> (Selector, Persisted, Option<persist::CacheIoStatus>) {
     let path = data_dir.join(persist::FILE_NAME);
     let Some(fingerprint) = catalog_fingerprint() else {
         // No embedded catalog: no load and no later save; the selector
@@ -177,28 +183,56 @@ async fn load_and_restore(mut selector: Selector, data_dir: PathBuf) -> (Selecto
                 path,
                 fingerprint: None,
             },
+            None,
         );
     };
+    // The path is CLONED for the blocking task; the owned original stays
+    // here for the persistence target — never moved through the task and
+    // back.
     let load_path = path.clone();
     let pending = tokio::task::spawn_blocking(move || {
-        persist::load(&load_path, fingerprint, now_ms).map(|entries| (path, entries))
+        // Validation wall clock (the future-agreement stamp check only):
+        // sampled on the blocking task immediately before the bounded
+        // read. The REBASE clock is sampled after the I/O below, so the
+        // offset never uses a wall instant captured before the disk work.
+        let now_ms = unix_now_ms();
+        persist::load(&load_path, fingerprint, now_ms)
     });
-    let loaded = match tokio::time::timeout(COLD_LOAD_BOUND, pending).await {
-        Ok(Ok(result)) => result.ok(),
-        // A failed join or a timeout is a fixed redacted class, dropped
-        // like every other classified failure (view only, never the target).
-        Ok(Err(_)) | Err(_) => None,
+    let outcome = match tokio::time::timeout(COLD_LOAD_BOUND, pending).await {
+        Ok(Ok(Ok(entries))) => Ok(entries),
+        Ok(Ok(Err(status))) => Err(status),
+        // A failed join is a fixed redacted I/O class; a load that did
+        // not finish within the bound is the fixed `Timeout` class —
+        // both drop the view only, like every other classified failure.
+        Ok(Err(_join)) => Err(persist::CacheIoStatus::Io),
+        Err(_elapsed) => Err(persist::CacheIoStatus::Timeout),
     };
-    if let Some((path, entries)) = loaded {
-        selector.restore_persisted(entries, now_ms);
+    match outcome {
+        Ok(entries) => {
+            // Wall and engine monotonic clocks are sampled TOGETHER, once,
+            // AFTER the file I/O has fully finished (`restore_persisted`
+            // reads the engine clock at this same instant), and every
+            // imported row rebases through this single post-I/O offset.
+            let now_ms = unix_now_ms();
+            selector.restore_persisted(entries, now_ms);
+            (
+                selector,
+                Persisted {
+                    path,
+                    fingerprint: Some(fingerprint),
+                },
+                None,
+            )
+        }
+        Err(status) => (
+            selector,
+            Persisted {
+                path,
+                fingerprint: Some(fingerprint),
+            },
+            Some(status),
+        ),
     }
-    (
-        selector,
-        Persisted {
-            path,
-            fingerprint: Some(fingerprint),
-        },
-    )
 }
 
 /// Current wall-clock time in Unix milliseconds; a pre-epoch clock is 0.
@@ -267,7 +301,10 @@ pub(crate) async fn verified_resolver() -> Result<&'static VerifiedResolver, Boo
             catalog::embedded(),
         ) {
             let selector = Selector::new(catalog.descriptors.clone(), SEED);
-            built = Some(load_and_restore(selector, dir).await);
+            // The status is a future B3 report input; production drops it
+            // (every class already dropped the persisted view inside).
+            let (selector, persisted, _status) = load_and_restore(selector, dir).await;
+            built = Some((selector, persisted));
         }
         let _ = RESOLVER.get_or_init(move || {
             let catalog = catalog::embedded().map_err(|_| BootstrapDnsFailure::InvalidCatalog)?;
@@ -341,18 +378,24 @@ impl VerifiedResolver {
     /// persistence parameter; the fingerprint and wall now are derived
     /// inside exactly as in production. A missing or rejected file yields
     /// an empty engine cache and B1 behavior unchanged, exactly like
-    /// production. The visibility is exactly the `select` scope: any wider
-    /// (`preflight`) would leak the less-visible `engine::Selector` in the
-    /// signature, any narrower would hide it from `select::tests`.
+    /// production. The status second of the pair is the fixed redacted
+    /// [`persist::CacheIoStatus`] class of the cold load (`None` on a
+    /// clean load) for tests to inspect. The visibility is exactly the
+    /// `select` scope: any wider (`preflight`) would leak the less-visible
+    /// `engine::Selector` in the signature, any narrower would hide it
+    /// from `select::tests`.
     pub(in crate::startup::preflight::secure::select) async fn for_test_with_persistence(
         selector: Selector,
         data_dir: PathBuf,
-    ) -> Self {
-        let (selector, persisted) = load_and_restore(selector, data_dir).await;
-        Self {
-            selector,
-            persisted: Some(persisted),
-        }
+    ) -> (Self, Option<persist::CacheIoStatus>) {
+        let (selector, persisted, status) = load_and_restore(selector, data_dir).await;
+        (
+            Self {
+                selector,
+                persisted: Some(persisted),
+            },
+            status,
+        )
     }
 }
 
@@ -642,11 +685,16 @@ mod verified_tests {
 }
 
 // The persisted document, file, and cache boundary tests live in the
-// allowed `persist/tests.rs` and `select/tests/cache.rs`; the engine-level
-// reload/stale scenarios live in `engine/attempt.rs`
-// (`persisted_cache_tests`, housed there only to respect the per-file line
-// bound). The two pure-glue seams that need the real embedded catalog —
-// the async `verified_resolver` cold start (spawn_blocking load) and the
-// `persist_best_effort` flush (spawn_blocking save) — are thin plumbing
-// over exactly those tested paths and are NOT directly exercised by any
-// test (production construction requires the embedded encrypted catalog).
+// allowed `persist/tests.rs` and — physically inside the `persist`
+// DIRECTORY (its entry bound had room) but declared by `select::tests` —
+// `persist/selector_tests.rs` (adapter cold start) and
+// `persist/restore_tests.rs` (engine-cache boundary), both reached via
+// `#[path]` because `Selector`/`AnswerCache` are visible only inside the
+// `select` subtree. The engine-level reload/stale scenarios live in
+// `engine/attempt.rs` (`persisted_cache_tests`, housed there only to
+// respect the per-file line bound). The two pure-glue seams that need the
+// real embedded catalog — the async `verified_resolver` cold start
+// (spawn_blocking load) and the `persist_best_effort` flush
+// (spawn_blocking save) — are thin plumbing over exactly those tested
+// paths and are NOT directly exercised by any test (production
+// construction requires the embedded encrypted catalog).

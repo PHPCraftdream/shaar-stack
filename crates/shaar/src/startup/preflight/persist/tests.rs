@@ -232,6 +232,7 @@ fn failure_statuses_are_fixed_and_redacted_and_distinguishable() {
         Status::InvalidFormat,
         Status::Mismatch,
         Status::Io,
+        Status::NotRegular,
         Status::Timeout,
     ];
     let names = [
@@ -240,6 +241,7 @@ fn failure_statuses_are_fixed_and_redacted_and_distinguishable() {
         "InvalidFormat",
         "Mismatch",
         "Io",
+        "NotRegular",
         "Timeout",
     ];
     for (class, name) in classes.iter().zip(names) {
@@ -255,9 +257,9 @@ fn failure_statuses_are_fixed_and_redacted_and_distinguishable() {
     let path = dir.join(super::FILE_NAME);
     // A missing file is not a failure of the run: fixed Missing class.
     assert_eq!(file::load(&path, 7, NOW_MS), Err(Status::Missing));
-    // A directory target is the fixed rejected-kind class (checked from
+    // A directory target is the fixed `NotRegular` class (checked from
     // symlink metadata BEFORE opening, identically on Windows and Unix).
-    assert_eq!(file::load(&dir, 7, NOW_MS), Err(Status::Io));
+    assert_eq!(file::load(&dir, 7, NOW_MS), Err(Status::NotRegular));
     // An oversize blob is classified Oversize, not InvalidFormat or Io.
     let blob = vec![b'x'; MAX_FILE_BYTES as usize + 1];
     fs::write(&path, &blob).expect("oversize write");
@@ -352,9 +354,12 @@ fn missing_or_directory_targets_load_to_none() {
         file::load(&path, 7, NOW_MS),
         Err(super::CacheIoStatus::Missing)
     );
-    // A directory is NOT Missing: it is the fixed rejected-kind class
-    // (`Io`) agreed for every non-regular target on both platforms.
-    assert_eq!(file::load(&dir, 7, NOW_MS), Err(super::CacheIoStatus::Io));
+    // A directory is NOT Missing: it is the fixed `NotRegular` class
+    // agreed for every non-regular target on both platforms.
+    assert_eq!(
+        file::load(&dir, 7, NOW_MS),
+        Err(super::CacheIoStatus::NotRegular)
+    );
     fs::remove_dir_all(dir).expect("cleanup");
 }
 
