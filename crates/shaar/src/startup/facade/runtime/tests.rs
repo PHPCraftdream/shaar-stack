@@ -470,13 +470,13 @@ fn the_configured_thread_total_splits_like_the_spec() {
 }
 
 /// A role that is ready at once and serves until it is stopped.
-fn waiter_ready_build() -> impl FnOnce(
-    Stop,
-    Ready<()>,
-) -> std::pin::Pin<
-    Box<dyn std::future::Future<Output = Result<(), SdkError>>>,
-> + Send
-+ 'static {
+type WaiterReadyBuild = Box<
+    dyn FnOnce(Stop, Ready<()>) -> Pin<Box<dyn Future<Output = Result<(), SdkError>>>>
+        + Send
+        + 'static,
+>;
+
+fn waiter_ready_build() -> WaiterReadyBuild {
     move |_stop: Stop, mut ready: Ready<()>| {
         Box::pin(async move {
             // Synthetic roles obey the stop contract: the stop receipt is

@@ -143,6 +143,7 @@ pub(in crate::startup::facade) fn note_sizing(workers: usize, blocking: usize) {
 }
 
 /// The pinned sizing receipt of the last generation's runtime.
+#[cfg(test)]
 pub(in crate::startup::facade) fn sizing() -> Option<(usize, usize)> {
     *SIZING.lock().expect("the sizing receipt is not poisoned")
 }

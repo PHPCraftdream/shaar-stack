@@ -22,12 +22,14 @@ use std::sync::atomic::Ordering;
 use super::{await_receipt, bounded, marker, run_child, spawn, waiter_ready};
 use crate::startup::facade::SdkError;
 use crate::startup::facade::runtime::generation::{
-    current_generation_id_for_test, factory_alive, simulate_failed_send_for_test,
+    current_generation_id_for_test, factory_alive, host_joined_for_test,
+    simulate_failed_send_for_test,
 };
 use crate::startup::facade::runtime::probe;
 
 const INTERLEAVE_CHILD: &str = "startup::facade::runtime::generation_tests::failed_send::failed_send_gate_serializes_concurrent_admission_child";
 const STALE_CHILD: &str = "startup::facade::runtime::generation_tests::failed_send::stale_failed_send_after_flip_is_rejected_child";
+const PIN_CHILD: &str = "startup::facade::runtime::generation_tests::failed_send::failed_send_host_join_pins_reservation_child";
 
 #[test]
 fn failed_send_gate_serializes_concurrent_admission() {
@@ -37,6 +39,11 @@ fn failed_send_gate_serializes_concurrent_admission() {
 #[test]
 fn stale_failed_send_after_flip_is_rejected() {
     run_child(STALE_CHILD, "stale");
+}
+
+#[test]
+fn failed_send_host_join_pins_reservation() {
+    run_child(PIN_CHILD, "pin");
 }
 
 /// INJECTED stale-action regression (NOT a production schedule): while
@@ -100,7 +107,7 @@ async fn stale_failed_send_after_flip_is_rejected_child() {
     );
     assert_eq!(
         probe::class_receipt("host"),
-        (1, 1, 2),
+        (0, 1, 2),
         "no third host; peak one concurrent host per generation"
     );
     assert_eq!(probe::phases().last().copied(), Some("idle"));
@@ -201,6 +208,121 @@ async fn failed_send_gate_serializes_concurrent_admission_child() {
     assert_eq!(
         probe::host_events(),
         ["start", "end", "start", "end", "start", "end"]
+    );
+    assert_eq!(probe::phases().last().copied(), Some("idle"));
+}
+
+/// The D.2 interleaving on an explicitly single-thread executor: the first
+/// admission parks BEFORE its `try_send` with its reservation armed, and the
+/// forced runtime-build failure drives its host to the exit gate. ONLY the
+/// host exit gate is released first: the host thread ends, the supervisor
+/// JOINS it, and the flip records the completion while the reservation is
+/// STILL armed — the generation stays draining, live > 0, ID not finalized.
+/// A second admission then registers on the state watch; the poll counter
+/// must be stable at its low bound across yields (a pending watch park, not
+/// a hot loop — a spin would deadlock the single thread that owns the
+/// reservation drop it waits for). Releasing the send gate last gets the
+/// rejected `try_send` Closed, drops the armed reservation, and its drop
+/// sees THIS generation's completion record — the only finalize route with
+/// the factory already gone — so the second admission proceeds with NO
+/// further host join. Exact fixture ordering: host join (reservation
+/// armed) -> completion record, draining, live > 0 -> second admission
+/// polls -> poll stability -> send-gate release -> reservation drop
+/// finalizes -> second admission starts a fresh host.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "runs only as a spawned child process"]
+async fn failed_send_host_join_pins_reservation_child() {
+    marker("pin");
+    assert!(probe::pin_test_layout(1, 2), "the private layout is pinned");
+    let send_gate = probe::arm_admission_send_gate();
+    let gate = probe::arm_host_exit_gate();
+    probe::force_runtime_build_failures(1);
+    let joins_before = probe::ROLE_JOINS.load(Ordering::SeqCst);
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let failed = tokio::task::spawn_local(spawn("gen-pin-b", None, waiter_ready()));
+            bounded("the failed host parked at the gate in time", async {
+                await_receipt(|| probe::HOST_EXIT_GATE_ENTRIES.load(Ordering::SeqCst) >= 1).await
+            })
+            .await;
+            let old_id = current_generation_id_for_test();
+            // Release ONLY the host exit gate: the host ends, the supervisor
+            // joins it, and the flip publishes the completion record while
+            // the admission still holds its armed reservation.
+            drop(gate);
+            bounded("the old host join is receipted", async {
+                await_receipt(|| probe::ROLE_JOINS.load(Ordering::SeqCst) >= joins_before + 1).await
+            })
+            .await;
+            assert!(
+                host_joined_for_test(old_id),
+                "the completion record exists while the generation is pinned"
+            );
+            assert_eq!(
+                current_generation_id_for_test(),
+                old_id,
+                "the host joined BEFORE finalize: the armed reservation pins the ID"
+            );
+            assert_eq!(
+                probe::FAILED_SEND_DRAINS.load(Ordering::SeqCst),
+                0,
+                "the send gate still holds: no failed send has run"
+            );
+            // The second admission parks on the state watch of the draining
+            // generation; its poll count must stay at the low bound across
+            // yields with NO state change — pending, not spinning.
+            let blocked = tokio::task::spawn_local(spawn("gen-pin-c", None, waiter_ready()));
+            bounded("the blocked admission polled while draining", async {
+                await_receipt(|| probe::ADMISSION_DRAIN_POLLS.load(Ordering::SeqCst) >= 1).await
+            })
+            .await;
+            let polls = probe::ADMISSION_DRAIN_POLLS.load(Ordering::SeqCst);
+            for _ in 0..32 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                probe::ADMISSION_DRAIN_POLLS.load(Ordering::SeqCst),
+                polls,
+                "the watch park is pending, not a hot loop"
+            );
+            // Release the send gate: the rejected `try_send` hits the CLOSED
+            // receiver, the armed reservation drops, sees THIS generation's
+            // completion record, and finalizes — the second admission then
+            // proceeds to a fresh host with no further host join.
+            drop(send_gate);
+            let error = bounded("the failed admission resolves in time", failed)
+                .await
+                .expect("the failed admission task joins")
+                .expect_err("the failed send is reported");
+            assert!(
+                matches!(&error, SdkError::Setup(text) if text.contains("factory is gone")),
+                "{error:?}"
+            );
+            assert_eq!(
+                probe::class_receipt("host").2,
+                1,
+                "the second admission needed NO further host join to proceed"
+            );
+            let mut next = bounded("the blocked admission resolves in time", blocked)
+                .await
+                .expect("the blocked admission task joins")
+                .expect("the blocked admission starts the next generation");
+            assert_eq!(
+                probe::class_receipt("host"),
+                (1, 1, 2),
+                "one new host, no overlap with the joined one"
+            );
+            next.request_stop();
+            bounded("the next role joins", next.wait())
+                .await
+                .expect("the next role ends cleanly");
+        })
+        .await;
+    assert_eq!(
+        probe::host_events(),
+        ["start", "end", "start", "end"],
+        "exactly two hosts: the joined-but-pinned one, then the fresh one"
     );
     assert_eq!(probe::phases().last().copied(), Some("idle"));
 }

@@ -2,19 +2,18 @@
 //!
 //! Every [`super::spawn`](super::spawn) runs on ONE shared infrastructure
 //! set: a supervisor thread, one host OS thread driving a `LocalSet` of the
-//! `!Send` role futures, and one Tokio multi-thread runtime. The lifecycle
-//! is idle -> starting -> running -> draining -> idle: host and runtime are
-//! torn down after the last role ends, and no second generation starts
-//! before the previous host thread is really joined. With a configured
-//! process thread total `T`, `W = min(P, ceil((T-2)/2))`, `B = min(512,
-//! T-2-W)` in checked wide math; without a total `W = P`, `B = min(P, 4)`.
+//! `!Send` role futures, and one Tokio multi-thread runtime. Lifecycle:
+//! idle -> starting -> running -> draining -> idle; no second generation
+//! starts before the previous host thread is really joined. With a
+//! configured process thread total `T`, `W = min(P, ceil((T-2)/2))`,
+//! `B = min(512, T-2-W)`; without a total `W = P`, `B = min(P, 4)`.
 //! Tests pin supervisor=1, host=1, `W=1`, `B=2`.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::runtime::Builder as RuntimeBuilder;
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::LocalSet;
 
 use super::JoinResult;
@@ -31,31 +30,30 @@ const FACTORY_BOUND: usize = 8;
 
 /// One generation's shared lifecycle state.
 struct GenInner {
-    /// Admitted roles not yet finished; `ready` announced a successful boot.
+/// Admitted roles not yet finished; `ready` announced a boot.
     live: usize,
     /// Admitted roles that announced a successful boot.
     ready: usize,
     /// Set when the last live role finished, before the host join lands.
     draining: bool,
-    /// Durable teardown results keyed by generation ID; one per finished
-    /// generation, published on host exits and rejected sends.
+    /// Durable teardown results keyed by generation ID.
     completions: std::collections::BTreeMap<u64, JoinResult>,
     /// This generation's ID: matched against every lease and teardown flip,
-    /// so a delayed handle can only await ITS OWN generation's result.
+    /// so a delayed handle only awaits ITS OWN generation's result.
     generation_id: u64,
-    /// Ingress sender; `None` before the first host or after a failure.
+    /// Ingress sender; `None` before the first host or after failure.
     factory: Option<mpsc::Sender<RoleTask>>,
-    /// THIS generation's drain signal: recreated at every finalize, so no
-    /// stale permit can wake a new host; passed by value into it.
+    /// THIS generation's drain signal, recreated at every finalize so no
+    /// stale permit can wake a new host.
     drain: Arc<Notify>,
-    /// Registered waiters for the next idle; each gets its own oneshot,
-    /// so no flip can be missed.
-    idle_waiters: Vec<oneshot::Sender<()>>,
+    /// Publishes (generation ID, phase) on every lifecycle mutation: the
+    /// versioned state admissions park on; each send bumps the watch
+    /// version so waiters wake on a CHANGE, not a stale record.
+    state: watch::Sender<(u64, Phase)>,
 }
 
 static GENERATION: Mutex<Option<GenInner>> = Mutex::new(None);
-/// Monotonic allocator of generation IDs, allocated when a teardown flip
-/// resets the state to idle.
+/// Monotonic allocator of generation IDs, bumped at each reset to idle.
 static GENERATION_SEQ: AtomicU64 = AtomicU64::new(1);
 /// A crate-internal configured process thread total (`T`), never set by the public API.
 static CONFIGURED_TOTAL: Mutex<Option<usize>> = Mutex::new(None);
@@ -83,31 +81,29 @@ fn phase_of(inner: &GenInner) -> Phase {
 
 fn note_phase(inner: &GenInner) {
     let phase = match phase_of(inner) {
-        Phase::Idle => "idle",
-        Phase::Starting => "starting",
-        Phase::Running => "running",
-        Phase::Draining => "draining",
+        Phase::Idle => "idle", Phase::Starting => "starting",
+        Phase::Running => "running", Phase::Draining => "draining",
     };
     #[cfg(test)]
     probe::note_phase(phase);
-    #[cfg(not(test))]
-    let _ = phase;
+    // The versioned publication; a failed send only means no waiters.
+    let _ = inner.state.send((inner.generation_id, phase));
 }
 
 fn lock() -> std::sync::MutexGuard<'static, Option<GenInner>> {
     let mut guard = GENERATION.lock().expect("the generation is not poisoned");
     if guard.is_none() {
-        // First use installs the idle generation: no host, receipts, or
-        // live roles. Later access sees the installed state.
+        // First use installs the idle generation.
+        let generation_id = GENERATION_SEQ.fetch_add(1, Ordering::SeqCst);
         *guard = Some(GenInner {
             live: 0,
             ready: 0,
             draining: false,
-            generation_id: GENERATION_SEQ.fetch_add(1, Ordering::SeqCst),
+            generation_id,
             completions: std::collections::BTreeMap::new(),
             factory: None,
             drain: Arc::new(Notify::new()),
-            idle_waiters: Vec::new(),
+            state: watch::channel((generation_id, Phase::Idle)).0,
         });
         #[cfg(test)]
         probe::note_phase("idle");
@@ -116,8 +112,7 @@ fn lock() -> std::sync::MutexGuard<'static, Option<GenInner>> {
 }
 
 /// Installs a crate-internal process thread total; `false` when a different
-/// total was already configured. No production caller yet; the sizing path
-/// is live for it.
+/// total was already configured. No production caller yet.
 #[cfg(test)]
 pub(crate) fn configure_total_threads(total: usize) -> bool {
     let mut configured = CONFIGURED_TOTAL
@@ -167,9 +162,8 @@ fn sizing() -> Result<(usize, usize), TotalTooSmall> {
     }
 }
 
-/// Checked wide-math split of a configured total `T`. Totals below the
-/// minimum four (supervisor + host, one worker, one slot) are rejected
-/// with [`TotalTooSmall`], never run on a zero-sized pool.
+/// Checked wide-math split of a configured total `T`; totals below the
+/// minimum four are rejected with [`TotalTooSmall`].
 pub(super) fn sized_to_total(
     total: usize,
     parallelism: usize,
@@ -185,8 +179,7 @@ pub(super) fn sized_to_total(
     Ok((workers as usize, blocking as usize))
 }
 
-/// Starts the host thread under the generation lock; the supervisor owns
-/// the host handle from the first moment.
+/// Starts the host thread under the generation lock.
 fn ensure_host(inner: &mut GenInner) -> Result<(), SdkError> {
     let (workers, blocking) =
         sizing().map_err(|_| SdkError::Setup("the configured thread total is too small"))?;
@@ -198,9 +191,8 @@ fn ensure_host(inner: &mut GenInner) -> Result<(), SdkError> {
     let (factory_tx, factory_rx) = mpsc::channel(FACTORY_BOUND);
     let (join_tx, join_rx) = oneshot::channel::<JoinResult>();
     let host_id = reaping::next_role_id();
-    // The supervisor's flip owns this ID's teardown: join result and idle
-    // publish only if the ID matches, after the host join. Exactly this
-    // generation's signal; no older-generation notify can drain a host.
+    // The supervisor's flip owns this ID's teardown: the join result
+    // publishes only if the ID matches.
     let generation_id = inner.generation_id;
     let drain = Arc::clone(&inner.drain);
     let flip: reaping::Flip = Box::new(move |result| host_generation_joined(result, generation_id));
@@ -240,8 +232,8 @@ fn ensure_host(inner: &mut GenInner) -> Result<(), SdkError> {
     Ok(())
 }
 
-/// The host thread body: one shared runtime, one `LocalSet` of role futures,
-/// and the drain teardown; dropping the runtime joins blocking closures.
+/// The host thread body: one shared runtime, one `LocalSet` of role
+/// futures, and the drain teardown.
 fn host_main(
     mut factory: mpsc::Receiver<RoleTask>,
     host_id: u64,
@@ -256,12 +248,10 @@ fn host_main(
     probe::note_sizing(workers, blocking);
     // The test seam refusing the shared runtime build: the receiver drops
     // EXPLICITLY first, so every queued job's armed reservation drop
-    // provably precedes the `Exited` signal.
+    // provably precedes the `Exited` signal (then the test parks).
     #[cfg(test)]
     if probe::runtime_build_forced_to_fail() {
         probe::note_runtime_failure();
-        // Drop the receiver (with queued reservations) BEFORE the exit
-        // signal; then (test only) park before the host's end/join.
         drop(factory);
         probe::hold_before_host_exit();
         reaping::note_thread_end("shaar-gen-host");
@@ -301,8 +291,7 @@ fn host_main(
             #[cfg(test)]
             {
                 probe::note_runtime_failure();
-                // Same provable order as the forced-failure path above, and
-                // the host end receipt fires on every exit path.
+                // Same provable order as above; the end receipt always fires.
                 drop(factory);
                 reaping::note_thread_end("shaar-gen-host");
             }
@@ -312,7 +301,7 @@ fn host_main(
 
 /// One generation's ingress reservation: owns one live-count unit from
 /// admission until the job reaches the host (then disarmed) or the
-/// admission ends; a cancelled, still-queued admission can't leak.
+/// admission ends, so a cancelled, queued admission can't leak.
 struct IngressLease {
     armed: bool,
     /// The generation whose live counter this reservation charged: a late
@@ -321,8 +310,7 @@ struct IngressLease {
 }
 
 impl IngressLease {
-    /// Reserves one live-count unit under the caller's held lock, so the
-    /// draining check and reservation are atomic.
+    /// Reserves one live-count unit under the caller's held lock.
     fn reserve(inner: &mut GenInner) -> Self {
         inner.live += 1;
         note_phase(inner);
@@ -341,11 +329,11 @@ impl Drop for IngressLease {
         if !self.armed {
             return;
         }
-        let waiters = {
+        {
             let mut guard = lock();
             let inner = guard.as_mut().expect("the generation is installed");
-            // A late reservation from a superseded generation must never
-            // touch the current one's counts, factory, drain, or waiters.
+            // A late reservation from a superseded generation never
+            // touches the current one's counts, factory, drain, or state.
             if inner.generation_id != self.generation_id {
                 return;
             }
@@ -356,25 +344,19 @@ impl Drop for IngressLease {
                     // idle HERE even if the failed-send arm set `draining`.
                     finalize_drain(inner)
                 } else if !inner.draining && inner.factory.is_some() {
-                    // The host is alive and owns the drain: it (or its flip)
-                    // will finalize after the join.
+                    // Host alive and owns the drain: it (or its flip)
+                    // finalizes after the join.
                     inner.draining = true;
                     note_phase(inner);
                     inner.drain.notify_one();
-                    Vec::new()
                 } else {
                     // Already draining with no record: this generation's
                     // pending flip owns the finalize; or already idle.
                     note_phase(inner);
-                    Vec::new()
                 }
             } else {
                 note_phase(inner);
-                Vec::new()
             }
-        };
-        for waiter in waiters {
-            let _ = waiter.send(());
         }
     }
 }
@@ -388,7 +370,7 @@ enum Action {
 /// The under-lock failed-send mutation, shared VERBATIM by the production
 /// handler and the test-only stale-action harness. Returns `true` — dropping
 /// the dead ingress and, if not draining, marking draining and notifying —
-/// only when `id` is still CURRENT; a stale ID mutates NOTHING.
+/// only when `id` is still CURRENT.
 fn note_failed_send(inner: &mut GenInner, id: u64) -> bool {
     if inner.generation_id != id {
         return false;
@@ -405,11 +387,10 @@ fn note_failed_send(inner: &mut GenInner, id: u64) -> bool {
 }
 
 /// TEST-ONLY injected stale-action harness. NOT a claim that the production
-/// schedule can occur: the `IngressLease` live-reservation invariant plus
-/// `host_generation_joined` holding the old generation while live units
-/// remain make a true stale failed-send after a flip impossible. It locks
-/// the CURRENT `GenInner` and feeds it an OLD generation ID through the
-/// very same [`note_failed_send`] fence the production handler uses.
+/// schedule can occur: the reservation invariant plus `host_generation_joined`
+/// holding the old generation while live units remain make a true stale
+/// failed-send impossible. It feeds an OLD generation ID through the same
+/// [`note_failed_send`] fence the production handler uses.
 #[cfg(test)]
 pub(super) fn simulate_failed_send_for_test(old_id: u64) -> bool {
     let mut guard = lock();
@@ -426,12 +407,12 @@ pub(super) fn current_generation_id_for_test() -> u64 {
         .generation_id
 }
 
-/// Admits one boot job: waits out a drain, keeps one host alive, stays in
-/// the bounded ingress; `Err` when the infrastructure cannot be provided.
+/// Admits one boot job: waits out a drain, keeps one host alive; `Err` when
+/// the infrastructure cannot be provided.
 pub(super) async fn admit(mut job: Option<RoleTask>, lease: &Arc<Lease>) -> Result<(), SdkError> {
     loop {
-        // All reads/mutations under the generation mutex happen here,
-        // returning a plain `Action`; the guard ends before any await.
+        // All reads/mutations under the generation mutex happen here; the
+        // guard ends before any await.
         let action: Action = {
             let mut guard = lock();
             let inner = guard.as_mut().expect("the generation is installed");
@@ -445,7 +426,7 @@ pub(super) async fn admit(mut job: Option<RoleTask>, lease: &Arc<Lease>) -> Resu
                     ensure_host(inner)?;
                 }
                 let sender = inner.factory.as_ref().expect("the host is up").clone();
-                // The draining check, lease stamp, and reservation are atomic.
+                // The draining check, stamp, and reservation are atomic.
                 lease.stamp(inner.generation_id);
                 let reservation = IngressLease::reserve(inner);
                 let generation_id = inner.generation_id;
@@ -466,13 +447,13 @@ pub(super) async fn admit(mut job: Option<RoleTask>, lease: &Arc<Lease>) -> Resu
                 continue;
             }
             Action::Send(sender, owned, generation_id) => {
-                // Test-only determinism: parked after the `Action::Send`
-                // decision but BEFORE `try_send` (see the gate test).
+                // Test-only determinism: parked after the send decision,
+                // BEFORE `try_send` (see the gate test).
                 #[cfg(test)]
                 probe::await_admission_send_release().await;
                 // `try_send` first: a CLOSED host is handled atomically
-                // below; a FULL queue falls back to async send, so no job
-                // is dropped and backpressure is preserved.
+                // below; a FULL queue falls back to async send, keeping
+                // every job and the backpressure.
                 let outcome = match sender.try_send(owned) {
                     Ok(()) => Ok(()),
                     Err(mpsc::error::TrySendError::Full(returned)) => sender.send(returned).await,
@@ -484,10 +465,9 @@ pub(super) async fn admit(mut job: Option<RoleTask>, lease: &Arc<Lease>) -> Resu
                     Ok(()) => return Ok(()),
                     Err(rejected) => rejected,
                 };
-                // Failed send: the shared helper atomically moves THIS
-                // generation to draining / factory-unavailable — or no-ops
-                // when already finalized and superseded in flight
-                // (unreachable in production). Either way, fail.
+                // Failed send: atomically move THIS generation to draining
+                // / factory-unavailable — or no-op when already finalized
+                // and superseded (unreachable in production). Either way, fail.
                 let same_generation = {
                     let mut guard = lock();
                     let inner = guard.as_mut().expect("the generation is installed");
@@ -509,8 +489,7 @@ pub(super) async fn admit(mut job: Option<RoleTask>, lease: &Arc<Lease>) -> Resu
 pub(super) struct Lease {
     announced: AtomicBool,
     triggered: AtomicBool,
-    /// This role's generation ID, stamped by admission under the lock and
-    /// never rewritten afterwards.
+    /// This role's generation ID, stamped by admission under the lock.
     generation_id: AtomicU64,
 }
 
@@ -523,8 +502,8 @@ pub(super) fn new_lease() -> Arc<Lease> {
 }
 
 impl Lease {
-    /// Stamps the admitting generation's ID; called by `admit` under the
-    /// lock, before any handle can observe the lease.
+    /// Stamps the admitting generation's ID under the lock, before any
+    /// handle can observe the lease.
     fn stamp(&self, generation_id: u64) {
         self.generation_id.store(generation_id, Ordering::SeqCst);
     }
@@ -544,15 +523,14 @@ impl Lease {
         }
     }
 
-    /// Whether this role's finish triggered the drain; only such a role's
-    /// joined acknowledgement follows the host/runtime teardown.
+    /// Whether this role's finish triggered the drain.
     pub(super) fn triggered(&self) -> bool {
         self.triggered.load(Ordering::SeqCst)
     }
 }
 
-/// Finishes one role: the lease drop runs after the role's outcome and join
-/// report, so the last finish drains the generation.
+/// Finishes one role: the lease drop runs after the role's outcome and
+/// join report, so the last finish drains the generation.
 pub(super) struct RoleLease(Arc<Lease>);
 
 impl RoleLease {
@@ -563,11 +541,11 @@ impl RoleLease {
 
 impl Drop for RoleLease {
     fn drop(&mut self) {
-        let waiters = {
+        {
             let mut guard = lock();
             let inner = guard.as_mut().expect("the generation is installed");
             // A live role pins its generation, so IDs always match on a
-            // real drop; the check keeps a stray drop from corrupting a newer one.
+            // real drop; the check stops a stray drop corrupting a newer one.
             if self.0.generation_id() == inner.generation_id {
                 inner.live -= 1;
                 if self.0.announced.load(Ordering::SeqCst) {
@@ -583,59 +561,81 @@ impl Drop for RoleLease {
                         self.0.triggered.store(true, Ordering::SeqCst);
                         note_phase(inner);
                         inner.drain.notify_one();
-                        Vec::new()
                     } else {
                         // Already draining with no record: the pending flip
-                        // of this exact generation owns the finalize (a stale
-                        // lease cannot reach here: `finalize_drain` bumps the
-                        // ID, so the ID check above skips it).
+                        // of this exact generation owns the finalize (a
+                        // stale lease cannot reach here: `finalize_drain`
+                        // bumps the ID, so the check above skips it).
                         note_phase(inner);
-                        Vec::new()
                     }
                 } else {
                     note_phase(inner);
-                    Vec::new()
                 }
-            } else {
-                Vec::new()
             }
-        };
-        for waiter in waiters {
-            let _ = waiter.send(());
         }
     }
 }
 
-/// Resolves once the generation is not draining, returning the published
-/// host join result. Reset-to-idle is owned by the durable teardown owner
-/// (the supervisor's flip), never by the caller: this only registers a
-/// waiter under the lock and observes the flip, so cancelling it or racing
-/// it with a new `start` cannot strand the generation or lose a flip.
+/// Resolves once generation `expected` is finalized, returning its
+/// published host join result. A completion record alone does NOT settle
+/// this: while the old generation still holds outstanding reservations or
+/// roles it stays `draining` and its ID is not superseded, so `WaitDrain`
+/// parks on the state `watch` instead of spinning the single-thread
+/// executor that must run those reservation drops.
 pub(super) async fn await_host_teardown(expected: u64) -> Result<JoinResult, SdkError> {
+    // A fresh receiver baselines at the CURRENT version under the lock, so
+    // a change between here and the first await is never missed.
+    let mut state = state_rx();
     loop {
-        let waiter = {
-            let mut guard = lock();
-            let inner = guard.as_mut().expect("the generation is installed");
-            // The only success condition is the EXPECTED generation's own
-            // completion record; not on record yet, register a oneshot
-            // waiter under the same lock, so the publication in
-            // `host_generation_joined` can never be missed.
-            if inner.completions.contains_key(&expected) {
-                return Ok(join_of(inner, expected));
-            }
-            let (flip_tx, flip_rx) = oneshot::channel::<()>();
-            inner.idle_waiters.push(flip_tx);
-            flip_rx
+        let settled = {
+            let guard = lock();
+            let inner = guard.as_ref().expect("the generation is installed");
+            // Settled only when the teardown owner superseded THIS ID
+            // (`finalize_drain`); a recorded completion while still
+            // draining does not count.
+            inner.generation_id != expected
         };
-        let _ = waiter.await;
-        // The wake may come from a finalize whose completion is not yet
-        // on record; loop and re-check under the lock.
+        if settled {
+            let guard = lock();
+            let inner = guard.as_ref().expect("the generation is installed");
+            return Ok(join_of(inner, expected));
+        }
+        // Park until the published (generation, phase) version changes;
+        // the loop rechecks the CURRENT generation ID and draining phase.
+        if state.changed().await.is_err() {
+            return Err(SdkError::Setup("the shared generation state is gone"));
+        }
     }
 }
 
+/// A fresh state-watch receiver baselined at the live version.
+fn state_rx() -> watch::Receiver<(u64, Phase)> {
+    lock().as_ref().expect("the generation is installed").state.subscribe()
+}
+
+/// TEST-ONLY async hook: resolves once generation `after` is finalized.
+#[cfg(test)]
+pub(super) async fn wait_generation_finalized_for_test(after: u64) {
+    let mut state = state_rx();
+    loop {
+        let done = {
+            let guard = lock();
+            guard.as_ref().expect("the generation is installed").generation_id != after
+        };
+        if done || state.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// TEST-ONLY: whether generation `id` already holds a completion record.
+#[cfg(test)]
+pub(super) fn host_joined_for_test(id: u64) -> bool {
+    lock().as_ref().expect("the generation is installed").completions.contains_key(&id)
+}
+
 /// The durable join result of generation `expected`: its own record, or a
-/// clean join when none survives. A newer record is never returned for an
-/// older ID.
+/// clean join when none survives; never a newer record for an older ID.
 fn join_of(inner: &GenInner, expected: u64) -> JoinResult {
     inner
         .completions
@@ -651,26 +651,23 @@ pub(super) fn factory_alive() -> bool {
     !inner.draining && inner.factory.is_some()
 }
 
-/// Resets a draining generation to idle and takes its idle waiters; called
-/// with the lock held by a durable teardown owner. Allocates the next ID
-/// and a fresh drain signal.
-fn finalize_drain(inner: &mut GenInner) -> Vec<oneshot::Sender<()>> {
+/// Resets a draining generation to idle; called with the lock held by a
+/// durable teardown owner or the last pinning drop. Allocates the next ID
+/// and a fresh drain signal; the new phase publishes on the watch.
+fn finalize_drain(inner: &mut GenInner) {
     inner.draining = false;
-    // The generation is over: its ingress sender is dead with the host.
+    // Its ingress sender is dead with the host; the next generation gets a
+    // FRESH signal: no buffered permit of this drain reaches the new host.
     inner.factory = None;
     inner.generation_id = GENERATION_SEQ.fetch_add(1, Ordering::SeqCst);
-    // The next generation gets a FRESH signal: no permit from this one's
-    // drain (even a buffered one) can ever reach the new host.
     inner.drain = Arc::new(Notify::new());
     note_phase(inner);
-    std::mem::take(&mut inner.idle_waiters)
 }
 
 /// The durable teardown owner's publication on the supervisor thread after
-/// the host is joined: the per-generation completion record is published on
-/// EVERY path — no caller owns reset-to-idle.
+/// the host join: the completion record is published on EVERY path.
 fn host_generation_joined(result: JoinResult, generation_id: u64) {
-    let waiters = {
+    {
         let mut guard = lock();
         let inner = guard.as_mut().expect("the generation is installed");
         // Publish only for the generation this flip owns: a stale flip
@@ -692,11 +689,9 @@ fn host_generation_joined(result: JoinResult, generation_id: u64) {
                 inner.factory = None;
                 note_phase(inner);
             }
-            // Wake exact-completion waiters; the reset stays pending.
-            std::mem::take(&mut inner.idle_waiters)
+            // The recorded completion alone does NOT settle a waiter: the
+            // generation stays draining, so watch waiters keep parking
+            // until the last pinning drop finalizes (bumps the ID).
         }
-    };
-    for waiter in waiters {
-        let _ = waiter.send(());
     }
 }

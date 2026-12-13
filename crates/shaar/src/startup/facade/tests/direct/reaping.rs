@@ -236,19 +236,20 @@ async fn shared_supervisor_scenario(forced_helper_failures: usize) {
     assert!(!b_end.load(Ordering::SeqCst), "B is still live");
     // B stops and ends while A's closure still holds the slot.
     b.request_stop();
-    let outcome_b = timeout(WAIT, b.receive_outcome())
-        .await
-        .expect("B's outcome arrives while A's closure still blocks");
-    assert!(outcome_b, "B's outcome is received");
+    assert!(
+        timeout(WAIT, b.receive_outcome())
+            .await
+            .expect("B's outcome arrives while A's closure still blocks"),
+        "B's outcome is received"
+    );
     assert_eq!(counters().3, 0, "no thread join before the drain");
     // B is the drain trigger: the runtime drop joins A's held closure, so the
     // release must come before B's joined acknowledgement.
     shutdown_open.send(()).expect("the slot gate opens");
-    let outcome_b = timeout(WAIT, b.wait())
+    timeout(WAIT, b.wait())
         .await
         .expect("B's joined wait completes")
         .expect("B ended cleanly");
-    let _ = outcome_b;
     assert!(b_end.load(Ordering::SeqCst), "B's witness ran on the host");
     assert_eq!(counters().2, 1, "one join helper started for the host");
     assert_eq!(counters().3, 1, "the shared host was joined once");
