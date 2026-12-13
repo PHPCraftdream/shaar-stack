@@ -408,7 +408,10 @@ fn the_pool_counter_stays_bounded_under_pseudo_random_interleaving() {
         let expected: u64 = order
             .iter()
             .map(|owner| {
-                let live = held.iter().filter(|(held_key, _)| held_key == owner).count() as u64;
+                let live = held
+                    .iter()
+                    .filter(|(held_key, _)| held_key == owner)
+                    .count() as u64;
                 live.saturating_sub(u64::from(budget.quota(*owner).unwrap_or(0)))
             })
             .sum();
