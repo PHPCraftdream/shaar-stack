@@ -32,7 +32,7 @@ const STALE_CHILD: &str = "startup::facade::runtime::generation_tests::failed_se
 const PIN_CHILD: &str = "startup::facade::runtime::generation_tests::failed_send::failed_send_host_join_pins_reservation_child";
 /// The low-bound poll ceiling for a draining admission parked on the state
 /// watch: receipt plus a bounded tail, never a hot loop.
-const MAX_WAIT_DRAIN_POLLS: u64 = 3;
+const MAX_WAIT_DRAIN_POLLS: usize = 3;
 
 #[test]
 fn failed_send_gate_serializes_concurrent_admission() {
@@ -260,7 +260,7 @@ async fn failed_send_host_join_pins_reservation_child() {
             // the admission still holds its armed reservation.
             drop(gate);
             bounded("the old host join is receipted", async {
-                await_receipt(|| probe::ROLE_JOINS.load(Ordering::SeqCst) >= joins_before + 1).await
+                await_receipt(|| probe::ROLE_JOINS.load(Ordering::SeqCst) > joins_before).await
             })
             .await;
             assert!(
