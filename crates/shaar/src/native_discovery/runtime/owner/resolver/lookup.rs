@@ -47,7 +47,13 @@ pub(super) async fn routing_size(
     cutoff: tokio::time::Instant,
 ) -> Option<usize> {
     bounded_count(
-        async move { handle.info().await.ok().map(|info| info.routing_table_size()) },
+        async move {
+            handle
+                .info()
+                .await
+                .ok()
+                .map(|info| info.routing_table_size())
+        },
         cutoff,
     )
     .await
@@ -98,7 +104,10 @@ impl RuntimeOwner {
         // future, created before the GET and polled alongside it in the loop below
         // (no barrier, no detached task): it is awaited only in the exact cache-miss
         // path; a relay success or any non-miss outcome drops it without waiting.
-        let baseline = routing_size(&handle, sample_cutoff(tokio::time::Instant::now(), deadline));
+        let baseline = routing_size(
+            &handle,
+            sample_cutoff(tokio::time::Instant::now(), deadline),
+        );
         tokio::pin!(baseline);
         // `Some` once the concurrent baseline reading completed inside the loop.
         let mut baseline_done: Option<Option<usize>> = None;
@@ -149,8 +158,11 @@ impl RuntimeOwner {
                 RecordError::CacheMiss
             )))
         ) {
-            let end =
-                routing_size(&handle, sample_cutoff(tokio::time::Instant::now(), deadline)).await;
+            let end = routing_size(
+                &handle,
+                sample_cutoff(tokio::time::Instant::now(), deadline),
+            )
+            .await;
             let before = match baseline_done {
                 Some(before) => before,
                 None => baseline.await,

@@ -46,7 +46,9 @@ fn growth_miss() -> Result<Vec<SocketAddr>, RuntimeError> {
 
 /// A found record with one address, so the line reads `record=1`.
 fn found() -> Result<Vec<SocketAddr>, RuntimeError> {
-    Ok(vec!["203.0.113.7:9001".parse::<SocketAddr>().expect("address")])
+    Ok(vec![
+        "203.0.113.7:9001".parse::<SocketAddr>().expect("address"),
+    ])
 }
 
 /// One scripted walk: its release gate and its result.
@@ -120,7 +122,10 @@ fn begin_walk(
     walks.cutoffs.push(walk_deadline);
     walks.signal.try_send(()).expect("the start fits the bound");
     let (gate, result) = walks.pending.remove(0);
-    let guard = WalkGuard { walks: Arc::clone(harness), settled: false };
+    let guard = WalkGuard {
+        walks: Arc::clone(harness),
+        settled: false,
+    };
     (guard, gate, result)
 }
 
@@ -225,7 +230,10 @@ async fn first_dial_gives_up(fix: &mut Fixture) {
     )
     .await
     .expect("the bounded wait settles");
-    assert!(answer.is_none(), "the first dial stops waiting empty-handed");
+    assert!(
+        answer.is_none(),
+        "the first dial stops waiting empty-handed"
+    );
 }
 
 /// The growth-classified miss renders the identical `policy:CacheMiss` trace token
@@ -405,7 +413,8 @@ async fn the_growth_miss_shares_the_four_walk_budget() {
         );
         for index in 1..walks.started {
             assert_eq!(
-                walks.starts[index], walks.ends[index - 1],
+                walks.starts[index],
+                walks.ends[index - 1],
                 "each growth retry starts exactly at the previous walk's end",
             );
         }
@@ -422,7 +431,10 @@ async fn the_growth_miss_shares_the_four_walk_budget() {
     .expect("the final dial settles")
     .expect("the final dial receives the terminal answer");
     assert!(
-        matches!(answer.1, Err(RuntimeError::Resolve(ResolveError::CacheMissAfterGrowth))),
+        matches!(
+            answer.1,
+            Err(RuntimeError::Resolve(ResolveError::CacheMissAfterGrowth))
+        ),
         "the final dial collects the typed growth miss",
     );
     let lines = fix.lookup.taken_lines();
@@ -532,11 +544,13 @@ async fn growth_walks_at_once_before_the_deadline_while_a_paused_start_past_it_n
         {
             let walks = lock(&fix.walks);
             assert_eq!(
-                walks.starts[2], walks.ends[1] + Duration::from_secs(5),
+                walks.starts[2],
+                walks.ends[1] + Duration::from_secs(5),
                 "the plain pause starts the third walk at 34 s",
             );
             assert_eq!(
-                walks.cutoffs[2] - walks.starts[0], Duration::from_secs(60),
+                walks.cutoffs[2] - walks.starts[0],
+                Duration::from_secs(60),
                 "the third walk is already capped at the deadline mark",
             );
         }
@@ -555,7 +569,8 @@ async fn growth_walks_at_once_before_the_deadline_while_a_paused_start_past_it_n
                 "no walk ever starts at or after the deadline",
             );
             assert_eq!(
-                walks.cutoffs[3] - walks.starts[0], Duration::from_secs(60),
+                walks.cutoffs[3] - walks.starts[0],
+                Duration::from_secs(60),
                 "the fourth walk is capped at the shared deadline mark",
             );
         }
@@ -636,9 +651,12 @@ async fn growth_walks_at_once_before_the_deadline_while_a_paused_start_past_it_n
         .expect("the final dial settles")
         .expect("the final dial receives the terminal answer");
         assert!(
-            matches!(answer.1, Err(RuntimeError::Resolve(ResolveError::Policy(
-                RecordError::CacheMiss
-            )))),
+            matches!(
+                answer.1,
+                Err(RuntimeError::Resolve(ResolveError::Policy(
+                    RecordError::CacheMiss
+                )))
+            ),
             "the final dial collects the stored terminal plain miss",
         );
         let lines = fix.lookup.taken_lines();
@@ -651,4 +669,3 @@ async fn growth_walks_at_once_before_the_deadline_while_a_paused_start_past_it_n
         }
     }
 }
-

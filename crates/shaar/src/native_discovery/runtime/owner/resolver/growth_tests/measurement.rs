@@ -31,7 +31,11 @@ const WALL: i64 = 1_700_000_000_000_000;
 fn record_at(seed: u8, sequence: i64, address: SocketAddr) -> MutableItem {
     let identity = Identity::from_seed([seed; 32]);
     let mut publisher = PublisherState::new(endpoint_key(&identity).expect("key"));
-    let sample = ClockSample { wall_us: sequence, monotonic_before_us: 0, monotonic_after_us: 0 };
+    let sample = ClockSample {
+        wall_us: sequence,
+        monotonic_before_us: 0,
+        monotonic_after_us: 0,
+    };
     let (_, signed) = publisher
         .replace(&identity, &[TransportAddr::Ip(address)], sample)
         .expect("upstream signed record");
@@ -45,7 +49,7 @@ fn record_at(seed: u8, sequence: i64, address: SocketAddr) -> MutableItem {
 /// positive from a real controlled GET whose receipt is asserted.
 #[tokio::test]
 async fn a_real_ordinary_table_grows_only_when_the_referred_peer_answers() {
-    let peer_a = LoopbackPeer::bind().await;
+    let mut peer_a = LoopbackPeer::bind().await;
     let mut peer_c = LoopbackPeer::bind().await;
     let SocketAddr::V4(bootstrap) = peer_a.address else {
         panic!("IPv4 bootstrap");
@@ -80,42 +84,47 @@ async fn a_real_ordinary_table_grows_only_when_the_referred_peer_answers() {
     )
     .await
     .expect("bounded first walk");
-    assert!(walked.is_err(), "C never answers, so no record arrives: {walked:?}");
-    let contacted = tokio::time::timeout(Duration::from_secs(1), peer_c.capture_get(target_s)).await;
+    assert!(
+        walked.is_err(),
+        "C never answers, so no record arrives: {walked:?}"
+    );
+    let contacted =
+        tokio::time::timeout(Duration::from_secs(1), peer_c.capture_get(target_s)).await;
     assert!(contacted.is_ok(), "the referral reached C");
     let handle = owner.dht_handle().expect("handle");
     let before = routing_size(&handle, Instant::now() + Duration::from_secs(2)).await;
-    assert_eq!(before, Some(1), "only A, the actual responder, is in the table");
+    assert_eq!(
+        before,
+        Some(1),
+        "only A, the actual responder, is in the table"
+    );
     // A second controlled walk: A answers with the same `nodes` referral again.
     // The resolve and the bounded capture of the referred GET are polled
     // concurrently, so the GET is actually sent while the capture waits and the
     // proof comes from this walk, not a stale first-walk packet. If the walk ends
     // before the GET reached C, the case fails with the walk's result; after the
     // handshake the same resolve future is awaited to its deadline/completion.
-    let referred = tokio::time::timeout(
-        Duration::from_secs(12),
-        async {
-            let bound = Instant::now() + Duration::from_secs(8);
-            let walk = handle.resolve_mutable_until(target_s, bound);
-            tokio::pin!(walk);
-            // The capture arm only asserts the handshake and yields `()`, so the
-            // macro drops both arm futures before the resolve is awaited below
-            // (no borrow overlap with the pinned `walk`).
-            tokio::select! {
-                biased;
-                contacted = tokio::time::timeout(
-                    Duration::from_secs(3),
-                    peer_c.capture_get(target_s),
-                ) => {
-                    assert!(contacted.is_ok(), "the second referral reached C");
-                }
-                completion = walk.as_mut() => panic!(
-                    "the walk ended before the referred GET reached C: {completion:?}",
-                ),
+    let referred = tokio::time::timeout(Duration::from_secs(12), async {
+        let bound = Instant::now() + Duration::from_secs(8);
+        let walk = handle.resolve_mutable_until(target_s, bound);
+        tokio::pin!(walk);
+        // The capture arm only asserts the handshake and yields `()`, so the
+        // macro drops both arm futures before the resolve is awaited below
+        // (no borrow overlap with the pinned `walk`).
+        tokio::select! {
+            biased;
+            contacted = tokio::time::timeout(
+                Duration::from_secs(3),
+                peer_c.capture_get(target_s),
+            ) => {
+                assert!(contacted.is_ok(), "the second referral reached C");
             }
-            walk.as_mut().await
-        },
-    )
+            completion = walk.as_mut() => panic!(
+                "the walk ended before the referred GET reached C: {completion:?}",
+            ),
+        }
+        walk.as_mut().await
+    })
     .await
     .expect("bounded referral walk");
     if let Ok(completion) = referred {
@@ -145,18 +154,25 @@ async fn a_real_ordinary_table_grows_only_when_the_referred_peer_answers() {
     // The third walk is a controlled GET on the real resolve API: A refers C,
     // C's expected record response enters the completion, and C, an actual
     // responder, enters the table; only the receipt and growth are asserted.
-    let completion = tokio::time::timeout(
-        Duration::from_secs(15),
-        handle.resolve_mutable(target_s),
-    )
-    .await
-    .expect("bounded third walk")
-    .expect("the controlled GET completed");
-    assert!(completion.network_completed(), "the walk reached the network");
-    assert!(!completion.items().is_empty(), "C's receipt is in the completion");
+    let completion =
+        tokio::time::timeout(Duration::from_secs(15), handle.resolve_mutable(target_s))
+            .await
+            .expect("bounded third walk")
+            .expect("the controlled GET completed");
+    assert!(
+        completion.network_completed(),
+        "the walk reached the network"
+    );
+    assert!(
+        !completion.items().is_empty(),
+        "C's receipt is in the completion"
+    );
     let end = routing_size(&handle, Instant::now() + Duration::from_secs(2)).await;
     assert_eq!(end, Some(2), "the actual responder C entered the table");
-    assert!(grew(before, end), "an actual new responder is strict growth");
+    assert!(
+        grew(before, end),
+        "an actual new responder is strict growth"
+    );
     assert!(!grew(end, before), "a shrinking comparison is negative");
     // Both fixture servers are aborted and joined before the close, so no
     // fixture task survives into the owner teardown (joins of the cancelled

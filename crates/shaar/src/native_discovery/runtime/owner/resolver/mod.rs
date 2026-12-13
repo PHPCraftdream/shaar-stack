@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #![forbid(unsafe_code)]
 
-mod lookup;
 #[cfg(test)]
 #[path = "growth_tests.rs"]
 mod growth_tests;
+mod lookup;
 
 use iroh_base::EndpointId;
 use n0_mainline::{OwnedDhtHandle, OwnedQueryCompletion};

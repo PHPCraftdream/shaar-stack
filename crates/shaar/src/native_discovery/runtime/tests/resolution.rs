@@ -342,9 +342,9 @@ async fn real_empty_get_is_a_cache_miss_and_signed_invalid_profile_cannot_poison
     // strictly grew between the walk's baseline and post-receipt readings.
     assert!(matches!(
         empty,
-        Err(RuntimeError::Resolve(ResolveError::Policy(
-            RecordError::CacheMiss
-        ) | ResolveError::CacheMissAfterGrowth)
+        Err(RuntimeError::Resolve(
+            ResolveError::Policy(RecordError::CacheMiss) | ResolveError::CacheMissAfterGrowth
+        ))
     ));
     drop(request);
 
