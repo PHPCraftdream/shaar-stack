@@ -273,7 +273,8 @@ impl ServerRole {
                     self.options.validate()?;
                     // Cancel-safe: the phase stays `New` until the lookup completes.
                     if let Some(network) = resolve_network(self.config.network()).await? {
-                        self.config.set_network(emit_downgrade_lines("server", network));
+                        self.config
+                            .set_network(emit_downgrade_lines("server", network));
                     }
                     let keys: Vec<PeerKey> = self.allowlist.keys().collect();
                     let mut plan = preflight_server(&self.config, &self.identity, &keys)?;

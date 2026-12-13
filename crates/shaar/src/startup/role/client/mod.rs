@@ -274,7 +274,8 @@ impl ClientRole {
         if matches!(self.phase, ClientPhase::New) {
             // Cancel-safe: the phase stays `New` until the lookup completes.
             if let Some(network) = resolve_network(self.config.network()).await? {
-                self.config.set_network(emit_downgrade_lines("client", network));
+                self.config
+                    .set_network(emit_downgrade_lines("client", network));
             }
             let start = {
                 let service_key = PublicKey::from_bytes(self.config.server_key_bytes())

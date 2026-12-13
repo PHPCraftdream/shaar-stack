@@ -74,7 +74,9 @@ pub(crate) async fn resolve_network(
         // an unusable resolver; `auto` tolerates it and downgrades every
         // name to the system last resort instead.
         if network.is_some_and(|network| network.bootstrap_dns() == BootstrapDns::Verified) {
-            verified_resolver().await.map_err(StartupError::BootstrapDns)?;
+            verified_resolver()
+                .await
+                .map_err(StartupError::BootstrapDns)?;
         } else {
             let _ = verified_resolver().await;
         }
@@ -107,9 +109,7 @@ pub(crate) async fn resolve_network(
             resolved
         },
         // The real system lookup; the only path that calls the system resolver.
-        |network, deadline| async move {
-            resolve_with(&network, deadline, system_lookup).await
-        },
+        |network, deadline| async move { resolve_with(&network, deadline, system_lookup).await },
         // The `auto` last resort: encrypted stage first, then the system
         // resolver alone for every name without a verified agreement. The
         // system lookup is the same production path as the `system` mode.
@@ -385,9 +385,7 @@ where
     let fallbacks = outcomes
         .iter()
         .enumerate()
-        .filter_map(|(index, (_, port, verified))| {
-            verified.err().map(|class| (index, port, class))
-        })
+        .filter_map(|(index, (_, port, verified))| verified.err().map(|class| (index, port, class)))
         .map(|(index, port, class)| {
             let name = outcomes[index].0.clone();
             let pending = lookup(name, *port);
@@ -424,10 +422,10 @@ where
         if first_verified.is_none() {
             first_verified = Some(*class);
         }
-        if let Err(system) = outcome {
-            if first_system.is_none() {
-                first_system = Some(*system);
-            }
+        if let Err(system) = outcome
+            && first_system.is_none()
+        {
+            first_system = Some(*system);
         }
     }
     for (index, (_, _, verified)) in outcomes.iter().enumerate() {

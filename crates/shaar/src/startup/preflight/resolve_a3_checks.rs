@@ -20,21 +20,21 @@ pub(crate) fn qname(name: &str) -> Vec<u8> {
 
 /// Every witness saw only the agreed name (never the fallback name), and
 /// every TLS handshake presented that witness's own catalog TLS identity.
-pub(crate) fn assert_witness_surface(
-    witnesses: &[&WitnessHandle],
-    agreed: &str,
-    fallback: &str,
-) {
+pub(crate) fn assert_witness_surface(witnesses: &[&WitnessHandle], agreed: &str, fallback: &str) {
     let agreed_qname = qname(agreed);
     let fallback_qname = qname(fallback);
     for witness in witnesses {
         for question in witness.questions() {
             assert!(
-                question.windows(agreed_qname.len()).any(|w| w == agreed_qname),
+                question
+                    .windows(agreed_qname.len())
+                    .any(|w| w == agreed_qname),
                 "the witness only ever saw the agreed name"
             );
             assert!(
-                !question.windows(fallback_qname.len()).any(|w| w == fallback_qname),
+                !question
+                    .windows(fallback_qname.len())
+                    .any(|w| w == fallback_qname),
                 "the system fallback answer never re-entered the resolver"
             );
         }

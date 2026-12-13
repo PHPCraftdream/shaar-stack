@@ -31,6 +31,7 @@ use super::{
 mod a3_checks;
 
 type ModeResult = Result<Option<NetworkSettings>, StartupError>;
+type SystemFuture<'a> = Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + 'a>>;
 
 /// The encrypted-stage deadline used by the injected tests.
 fn deadline() -> Instant {
@@ -81,8 +82,7 @@ fn v4(a: u8, b: u8, c: u8, d: u8, port: u16) -> SocketAddrV4 {
 /// Verified seam: fixed answers by host name; unlisted names report `NoQuorum`.
 fn verified_table(
     answers: &'static [(&'static str, [u8; 4])],
-) -> impl for<'a> Fn(&'a str) -> Pin<Box<dyn Future<Output = Result<Ipv4Addr,
-    BootstrapDnsFailure>> + 'a>>
+) -> impl for<'a> Fn(&'a str) -> Pin<Box<dyn Future<Output = Result<Ipv4Addr, BootstrapDnsFailure>> + 'a>>
 {
     move |name: &str| {
         let name = name.to_owned();
@@ -99,10 +99,10 @@ fn verified_table(
 
 /// System spy: fixed answers by host name, a counted call per attempt;
 /// unknown names fail like NXDOMAIN.
-fn counted_table<'a>(
+fn counted_table(
     answers: &'static [(&'static str, [u8; 4])],
-    calls: &'a Cell<u32>,
-) -> impl Fn(String, u16) -> Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + 'a>> {
+    calls: &Cell<u32>,
+) -> impl Fn(String, u16) -> SystemFuture<'_> {
     move |name: String, port: u16| {
         let name_text = name.clone();
         Box::pin(async move {
@@ -134,39 +134,31 @@ async fn run_auto(
 /// case: the encrypted stage has nothing usable at all).
 fn failing_verified(
     class: BootstrapDnsFailure,
-) -> impl for<'a> Fn(&'a str) -> Pin<Box<dyn Future<Output = Result<Ipv4Addr,
-    BootstrapDnsFailure>> + 'a>>
+) -> impl for<'a> Fn(&'a str) -> Pin<Box<dyn Future<Output = Result<Ipv4Addr, BootstrapDnsFailure>> + 'a>>
 {
     move |_name: &str| Box::pin(async move { Err(class) })
 }
 
 /// Verified seam that never answers at all (the shared-deadline case).
-fn pending_verified(
-) -> impl for<'a> Fn(&'a str) -> Pin<Box<dyn Future<Output = Result<Ipv4Addr,
-    BootstrapDnsFailure>> + 'a>>
+fn pending_verified()
+-> impl for<'a> Fn(&'a str) -> Pin<Box<dyn Future<Output = Result<Ipv4Addr, BootstrapDnsFailure>> + 'a>>
 {
     |_name: &str| {
-        Box::pin(async move {
-            std::future::pending::<Result<Ipv4Addr, BootstrapDnsFailure>>().await
-        })
+        Box::pin(
+            async move { std::future::pending::<Result<Ipv4Addr, BootstrapDnsFailure>>().await },
+        )
     }
 }
 
 /// System seam that never answers (the separate-budget deadline case).
-fn pending_system(
-) -> impl Fn(String, u16) -> Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + 'static>>
-{
+fn pending_system() -> impl Fn(String, u16) -> SystemFuture<'static> {
     |_name: String, _port: u16| {
-        Box::pin(async move {
-            std::future::pending::<io::Result<Vec<SocketAddr>>>().await
-        })
+        Box::pin(async move { std::future::pending::<io::Result<Vec<SocketAddr>>>().await })
     }
 }
 
 /// System seam that answers with one unusable wildcard address.
-fn unusable_system(
-) -> impl Fn(String, u16) -> Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + 'static>>
-{
+fn unusable_system() -> impl Fn(String, u16) -> SystemFuture<'static> {
     |_name: String, port: u16| {
         Box::pin(async move { Ok(vec![SocketAddr::from(([0, 0, 0, 0], port))]) })
     }
@@ -200,7 +192,9 @@ async fn auto_downgrades_only_the_unagreed_name_and_carries_the_typed_marker() {
     let system: &[(&str, [u8; 4])] = &[("two.example", [203, 0, 113, 9])];
     let settings = auto_network(&["one.example:6881", "two.example:25401"]);
     let (result, system_calls) = run_auto(&settings, verified, system).await;
-    let resolved = result.expect("the last resort answered for the unagreed name").unwrap();
+    let resolved = result
+        .expect("the last resort answered for the unagreed name")
+        .unwrap();
     assert_eq!(
         resolved.mainline().unwrap().bootstrap(),
         [v4(198, 51, 100, 7, 6881), v4(203, 0, 113, 9, 25401)],
@@ -288,7 +282,6 @@ async fn without_any_sink_the_emitter_still_returns_the_settings() {
 
 #[tokio::test(start_paused = true)]
 async fn auto_deadline_reason_and_the_two_named_windows_never_overlap() {
-    let verified: &[(&str, [u8; 4])] = &[];
     let system: &[(&str, [u8; 4])] = &[("one.example", [198, 51, 100, 7])];
     let settings = auto_network(&["one.example:6881"]);
     let started = Instant::now();
@@ -299,7 +292,9 @@ async fn auto_deadline_reason_and_the_two_named_windows_never_overlap() {
     let result = resolve_auto_with(&settings, deadline, pending_verified(), lookup).await;
     let verified_elapsed = started.elapsed();
     assert_eq!(verified_elapsed, RESOLVE_DEADLINE);
-    let resolved = result.expect("the system stage answers after the deadline").unwrap();
+    let resolved = result
+        .expect("the system stage answers after the deadline")
+        .unwrap();
     assert_eq!(started.elapsed(), RESOLVE_DEADLINE, "the answer is instant");
     let downgrade = resolved
         .bootstrap_dns_downgrades()
@@ -319,7 +314,10 @@ async fn auto_deadline_reason_and_the_two_named_windows_never_overlap() {
         .await
         .expect("the numeric entry survives")
         .unwrap();
-    assert_eq!(started.elapsed(), RESOLVE_DEADLINE + SYSTEM_RESOLVE_DEADLINE);
+    assert_eq!(
+        started.elapsed(),
+        RESOLVE_DEADLINE + SYSTEM_RESOLVE_DEADLINE
+    );
     assert_eq!(
         resolved.bootstrap_dns_downgraded_count(),
         1,
@@ -364,10 +362,14 @@ async fn auto_system_stage_classes_are_typed_per_stage() {
     // HOST-ONLY settings: with no numeric entry left, a lookup that answers
     // without a usable IPv4 endpoint is a total failure of both stages.
     let host_only = auto_network(&["gone.example:6881"]);
-    let error =
-        resolve_auto_with(&host_only, deadline(), verified_table(verified), unusable_system())
-            .await
-            .unwrap_err();
+    let error = resolve_auto_with(
+        &host_only,
+        deadline(),
+        verified_table(verified),
+        unusable_system(),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(
         error,
         StartupError::BootstrapDnsLastResort {
@@ -415,8 +417,10 @@ async fn auto_system_stage_classes_are_typed_per_stage() {
 /// telemetry lines, in configuration order) carry two different reasons.
 #[tokio::test(start_paused = true)]
 async fn the_downgrade_reason_is_per_name_not_batch_wide() {
-    let system: &[(&str, [u8; 4])] =
-        &[("split.example", [203, 0, 113, 9]), ("late.example", [198, 51, 100, 7])];
+    let system: &[(&str, [u8; 4])] = &[
+        ("split.example", [203, 0, 113, 9]),
+        ("late.example", [198, 51, 100, 7]),
+    ];
     let settings = auto_network(&["split.example:25401", "late.example:6881"]);
     let started = Instant::now();
     let deadline = started + RESOLVE_DEADLINE;
@@ -426,7 +430,11 @@ async fn the_downgrade_reason_is_per_name_not_batch_wide() {
         .await
         .expect("the system stage answers for both unagreed names")
         .unwrap();
-    assert_eq!(started.elapsed(), RESOLVE_DEADLINE, "only the deadline awaits");
+    assert_eq!(
+        started.elapsed(),
+        RESOLVE_DEADLINE,
+        "only the deadline awaits"
+    );
     assert_eq!(calls.get(), 2, "one system lookup per unagreed name");
     let reasons: Vec<_> = resolved
         .bootstrap_dns_downgrades()
@@ -441,7 +449,12 @@ async fn the_downgrade_reason_is_per_name_not_batch_wide() {
         ],
         "each name carries its own reason, in configuration order"
     );
-    assert!(resolved.bootstrap_dns_downgrades().iter().all(|m| m.answered));
+    assert!(
+        resolved
+            .bootstrap_dns_downgrades()
+            .iter()
+            .all(|m| m.answered)
+    );
     let lines = Arc::new(Mutex::new(Vec::new()));
     let captured = Arc::clone(&lines);
     install_sink(Some(SinkHandle::new(move |line: &str| {
@@ -467,9 +480,8 @@ async fn the_downgrade_reason_is_per_name_not_batch_wide() {
 /// Verified seam with a PER-NAME failure class: `late` never answers (the
 /// encrypted-stage deadline elapses for it), `split` fails with `NoQuorum`
 /// (an agreement that never formed).
-fn per_name_verified(
-) -> impl for<'a> Fn(&'a str) -> Pin<Box<dyn Future<Output = Result<Ipv4Addr,
-    BootstrapDnsFailure>> + 'a>>
+fn per_name_verified()
+-> impl for<'a> Fn(&'a str) -> Pin<Box<dyn Future<Output = Result<Ipv4Addr, BootstrapDnsFailure>> + 'a>>
 {
     move |name: &str| {
         let name = name.to_owned();
@@ -494,11 +506,10 @@ async fn auto_no_resolver_maps_the_reason_and_still_falls_back() {
     ] {
         let calls = Cell::new(0);
         let lookup = counted_table(system, &calls);
-        let resolved =
-            resolve_auto_with(&settings, deadline(), failing_verified(class), lookup)
-                .await
-                .expect("the system stage answers without a resolver")
-                .unwrap();
+        let resolved = resolve_auto_with(&settings, deadline(), failing_verified(class), lookup)
+            .await
+            .expect("the system stage answers without a resolver")
+            .unwrap();
         let downgrade = resolved.bootstrap_dns_downgrades()[0];
         assert_eq!(downgrade.reason, BootstrapDnsDowngradeReason::NoResolver);
         assert!(downgrade.answered);

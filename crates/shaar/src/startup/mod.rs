@@ -16,8 +16,8 @@ pub(crate) mod ygg_start;
 
 pub use facade::{BudgetError, ServerBudget};
 pub use preflight::BootstrapDnsFailure;
-pub use preflight::resolve::BootstrapSystemFailure;
 pub use preflight::MAX_STARTUP_APP_PEERS;
+pub use preflight::resolve::BootstrapSystemFailure;
 #[cfg(test)]
 pub(crate) use preflight::{preflight_client, preflight_server};
 #[cfg(test)]
