@@ -560,7 +560,7 @@ pub(super) async fn echo_target() -> (SocketAddr, Arc<AtomicUsize>, EchoTarget) 
                     // exact drained count is a floor, never an overclaim).
                     loop {
                         match timeout(BACKLOG_DRAIN, listener.accept()).await {
-                            Ok(Ok((mut stream, _))) => {
+                            Ok(Ok((stream, _))) => {
                                 counted.fetch_add(1, Ordering::SeqCst);
                                 drop(stream);
                             }

@@ -113,7 +113,7 @@ async fn shutdown_before_start_closes_registry() {
     let server = marked(0x52);
     let client = marked(0x53);
     let client_key = PeerKey::of(&client);
-    let (transit, transit_port) = transit_listener(0xF9).await;
+    let (transit, transit_port) = transit_listener(0x1C).await;
     let (target, _accepts, _accept_loop) = echo_target().await;
     let events = RoleEventLog::new();
     let mut role = ServerRole::with_events(

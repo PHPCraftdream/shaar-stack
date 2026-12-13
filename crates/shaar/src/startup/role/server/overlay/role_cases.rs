@@ -13,7 +13,8 @@
 //! Identity cohort 0xB4/0x20/0x4x; Yggdrasil transit listener seeds 0xF4
 //! through 0xF6 and 0xF8 (seed 0xF7 moved with the target-plan case to
 //! `dispatch_cases`; no seed is reused anywhere else in the crate; seed
-//! 0xF9 stays claimed by `startup/tests/resources`, which already uses it).
+//! 0xF9 stays claimed by `startup/tests/resources`, which already uses it;
+//! the pre-start registry case in `registry_cases` takes the free seed 0x1C).
 //! No fixed sleeps: every wait is a bounded event, close or EOF
 //! observation under `tokio::time::timeout`.
 
@@ -22,6 +23,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 

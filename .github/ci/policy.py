@@ -71,6 +71,7 @@ SUITES = {
         "startup::role::server::overlay::acceptor_cases::",
         "startup::role::server::overlay::dispatch_cases::",
         "startup::role::server::overlay::pool_cases::",
+        "startup::role::server::overlay::registry_cases::",
         "startup::role::server::overlay::role_cases::",
         "startup::role::server::overlay::tests::",
     )),
