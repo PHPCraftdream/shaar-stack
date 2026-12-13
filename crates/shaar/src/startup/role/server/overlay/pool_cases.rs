@@ -31,8 +31,8 @@ use crate::startup::role::server::ServerRole;
 
 use super::tests::{
     ExchangeAttempt, ScriptedAdapter, WAIT, client_endpoint, echo_target, marked, pong_handler,
-    probing_handshake, refusal_receipt, shared_endpoint, standby_role_config, transit_listener,
-    yielding_handshake,
+    probing_handshake, refusal_receipt, shared_endpoint, standby_role_config, stop_echo_target,
+    transit_listener, yielding_handshake,
 };
 
 /// Hard bound for one whole live-role case.
@@ -67,7 +67,7 @@ async fn live_role_shared_slot_capacity() {
         gate_rx,
     );
 
-    let (target, accepts) = echo_target().await;
+    let (target, accepts, accept_loop) = echo_target().await;
     let (transit, transit_port) = transit_listener(0xE3).await;
     let events = RoleEventLog::new();
     let calls = Arc::new(AtomicUsize::new(0));
@@ -167,11 +167,6 @@ async fn live_role_shared_slot_capacity() {
             0,
             "the adapter reached no handler"
         );
-        assert_eq!(
-            accepts.load(Ordering::SeqCst),
-            0,
-            "the adapter forwarded no target connection"
-        );
         let _ = stop_tx.send(());
         let outcome = timeout(WAIT, &mut run).await.expect("the loop breaks");
         assert!(outcome.is_ok(), "the loop ended with an error: {outcome:?}");
@@ -179,7 +174,16 @@ async fn live_role_shared_slot_capacity() {
         // returned, so the sole slot stayed occupied the whole time.
         drop(native_client_session);
     }
+    // Close the role (draining its session tasks) only after the retained
+    // session was released, then join the echo target's accept loop and
+    // handlers, so the acceptance counter below is final.
     role.shutdown().await.expect("the role closes");
+    stop_echo_target(accept_loop).await;
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        0,
+        "the adapter forwarded no target connection"
+    );
     transit.close().await.expect("the transit closes");
 }
 
@@ -204,7 +208,7 @@ async fn foreign_pool_only_refusal() {
     let limits = Limits::new(4).expect("the limits build");
 
     let (tx3, rx3) = mpsc::channel(1);
-    let (target, accepts) = echo_target().await;
+    let (target, accepts, accept_loop) = echo_target().await;
     let (transit, transit_port) = transit_listener(0xE6).await;
     let events = RoleEventLog::new();
     let calls = Arc::new(AtomicUsize::new(0));
@@ -304,6 +308,10 @@ async fn foreign_pool_only_refusal() {
         let outcome = timeout(WAIT, &mut run).await.expect("the loop breaks");
         assert!(outcome.is_ok(), "the loop ended with an error: {outcome:?}");
     }
+    // Close the role (draining its session tasks), then join the echo
+    // target's accept loop and handlers, so the counters below are final.
+    role.shutdown().await.expect("the role closes");
+    stop_echo_target(accept_loop).await;
     let admitted = events
         .snapshot()
         .iter()
@@ -315,6 +323,5 @@ async fn foreign_pool_only_refusal() {
         0,
         "the configured target never accepted a forwarded connection"
     );
-    role.shutdown().await.expect("the role closes");
     transit.close().await.expect("the transit closes");
 }

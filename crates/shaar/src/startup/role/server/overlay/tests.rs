@@ -17,6 +17,7 @@ use shaar_ygg::{YggConfig, YggError, YggTransport};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::config::{ServerConfig, ServerOverrides};
@@ -521,30 +522,64 @@ pub(super) fn standby_role_config(target: SocketAddr, transit_port: u16) -> Serv
 
 /// One echo TCP target: every accepted connection is counted once and answered
 /// with exactly the bytes it sent before its half-close (the same pattern the
-/// role fixtures use). Returns the bound address and the acceptance counter.
-pub(super) async fn echo_target() -> (SocketAddr, Arc<AtomicUsize>) {
+/// role fixtures use). The accept loop owns its connection handlers in a
+/// [`tokio::task::JoinSet`] (never detached tasks) and exits when the stop
+/// watch flips; [`stop_echo_target`] closes acceptance, joins the loop and
+/// drains every handler, so a case that reads the counter afterwards observes
+/// a final, frozen count with no pending accept or handler left.
+pub(super) struct EchoTarget {
+    /// The stop signal: flipping it to `true` breaks the accept loop.
+    stop: watch::Sender<bool>,
+    /// The accept loop's join handle; it returns the handler `JoinSet` so
+    /// the stopper can drain exactly the handlers this loop spawned.
+    accept_loop: JoinHandle<tokio::task::JoinSet<()>>,
+}
+
+pub(super) async fn echo_target() -> (SocketAddr, Arc<AtomicUsize>, EchoTarget) {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("the echo target binds");
     let address = listener.local_addr().expect("the echo target address");
     let accepts = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&accepts);
-    tokio::spawn(async move {
+    let (stop, mut stop_rx) = watch::channel(false);
+    let accept_loop = tokio::spawn(async move {
+        let mut handlers = tokio::task::JoinSet::new();
         loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                return;
-            };
-            counted.fetch_add(1, Ordering::SeqCst);
-            tokio::spawn(async move {
-                let mut request = Vec::new();
-                if stream.read_to_end(&mut request).await.is_ok() {
-                    let _ = stream.write_all(&request).await;
-                    let _ = stream.shutdown().await;
-                }
-            });
+            tokio::select! {
+                _ = stop_rx.changed() => break,
+                accepted = listener.accept() => match accepted {
+                    Ok((mut stream, _)) => {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                        handlers.spawn(async move {
+                            let mut request = Vec::new();
+                            if stream.read_to_end(&mut request).await.is_ok() {
+                                let _ = stream.write_all(&request).await;
+                                let _ = stream.shutdown().await;
+                            }
+                        });
+                    }
+                    Err(_) => break,
+                },
+            }
         }
+        handlers
     });
-    (address, accepts)
+    (address, accepts, EchoTarget { stop, accept_loop })
+}
+
+/// Stops the echo target: signals the accept loop, joins it, then drains the
+/// owned handler `JoinSet`, so the acceptance counter is final and frozen
+/// and no connection handler is left running before the case reads it.
+pub(super) async fn stop_echo_target(target: EchoTarget) {
+    let _ = target.stop.send(true);
+    let mut handlers = target
+        .accept_loop
+        .await
+        .expect("the echo accept loop joins");
+    while let Some(handler) = handlers.join_next().await {
+        let _ = handler.expect("the echo connection handler joins");
+    }
 }
 
 /// Turns red if the role accepted adapters on a signal composition, if a

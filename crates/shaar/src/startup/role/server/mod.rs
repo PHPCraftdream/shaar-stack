@@ -1,21 +1,15 @@
 //! The composed production server role: a retained, cancellation-safe phase machine.
-//!
-//! One shared bounded admission pool covers native/signaling and Yggdrasil payload paths
-//! (`start_shared(.., true)`); sessions on either path run against the fixed loopback target
-//! with watch-driven stop and a bounded, joined session set.
-//!
-//! Relay reservation (only when a relay is configured; leaf L0 skips it): after the live
-//! transfer of the native endpoint the server reserves the pinned relay address with a
-//! bounded retry. An in-flight reserve is stored on the role, so a cancelled waiter parks it
-//! and a resumed waiter polls the SAME operation. The reservation is released during the
-//! joined close while signaling is still alive.
-//!
-//! Cancellation contract: waiter cancellation of `start`, `run` or `shutdown` never drops an
-//! owner, because every owner stays inside the phase. Both accept arms are cancel-safe: a
-//! losing select arm parks the polled attempt in its endpoint's pending set and the next
-//! iteration completes the SAME handshake. Dropping the role restores the owned owners into
-//! the retained composition, whose owner task closes them in order (watcher stop, withdraw,
-//! Mainline close, payload before bridge, native endpoint last).
+//! One shared bounded admission pool (`start_shared(.., true)`) covers native/signaling
+//! and Yggdrasil payload paths against the fixed loopback target, with watch-driven stop
+//! and a bounded, joined session set. When a relay is configured (leaf L0 skips it), the
+//! pinned relay address is reserved with bounded retry after the live transfer; an
+//! in-flight reserve is stored on the role so cancellation parks it and a resumed waiter
+//! polls the SAME operation, released during the joined close while signaling lives.
+//! Cancellation of `start`/`run`/`shutdown` never drops an owner (owners stay in the
+//! phase; both accept arms are cancel-safe — a losing select arm parks the attempt in
+//! its endpoint's pending set and the next iteration completes the SAME handshake).
+//! Dropping the role restores owners into the retained composition, closed in order
+//! (watcher stop, withdraw, Mainline close, payload before bridge, native endpoint last).
 
 use shaar_p2p::RelayAddr;
 
@@ -43,11 +37,8 @@ pub(in crate::startup) mod dispatch;
 pub(in crate::startup::role) mod overlay;
 mod serve;
 
-/// Bounded test-only log of the EXACT worker-completion labels: attached to
-/// the live parts (and shared with the owning `ServerRole`), populated from
-/// each joined session task's `(kind, result)` outcome, capped at
-/// [`super::server_close::WORKER_LABEL_LOG_CAP`]. Defined here (not in the
-/// private `server_close` module) so the close path references it here.
+/// Bounded test-only log of the EXACT worker-completion labels: fed from each joined
+/// session task's `(kind, result)`, capped at [`super::server_close::WORKER_LABEL_LOG_CAP`].
 #[cfg(test)]
 pub(in crate::startup::role) type WorkerLabelLog = std::sync::Arc<std::sync::Mutex<Vec<PathKind>>>;
 
@@ -61,9 +52,8 @@ enum ServerPhase {
     Done(Result<(), StartupError>),
 }
 
-/// Public retained server role. Intentionally not `Send`: the accept loop
-/// split-borrows its payload pair across `select!` arms and the phase holds
-/// retained non-Send owners.
+/// Public retained server role. Intentionally not `Send`: the accept loop split-borrows
+/// its payload pair across `select!` arms and the phase holds retained non-Send owners.
 pub struct ServerRole {
     config: ServerConfig,
     identity: Identity,
@@ -81,8 +71,16 @@ pub struct ServerRole {
     /// builder into the live parts: registration is then refused with a typed
     /// `AdapterError::ClosedRegistry`, because a late-registered adapter
     /// would never be consumed. After `shutdown`, the closed adapter objects
-    /// live again in the slot below (see its qualifier).
+    /// live again in the slot below (see its qualifier). The marker below
+    /// also turns on the moment shutdown begins, so a shutdown BEFORE the
+    /// start transfer (the builder still in hand) is refused too.
     overlay: Option<AdapterRegistryBuilder>,
+    /// Set the moment shutdown begins (and when `start` consumes the builder
+    /// into the live parts): after it is set, `with_overlay_adapter` is
+    /// refused with the typed [`AdapterError::ClosedRegistry`] regardless of
+    /// whether the builder is still held — a late adapter on a closed or
+    /// already-started role could never be consumed.
+    registry_closed: bool,
     /// The ServerRole-owned shared slot the closed adapters return to: each
     /// acceptor returns its adapter here after its own close, and a close of
     /// adapters never handed to acceptors returns them here too. So after
@@ -103,19 +101,13 @@ pub struct ServerRole {
 }
 
 impl ServerRole {
-    /// Validates the options only; no I/O. The allowlist is taken by value
-    /// (not `Clone`) and its keys preflight the composed plan.
-    ///
-    /// The configuration's budget fields are honored here: through the same
-    /// crate helper (`attach_config_budget`) that
-    /// [`crate::startup::attach_server_budget`] and the SDK facade use, an
-    /// explicit `program_streams` is reconciled with the installed program
-    /// budget and installed if needed, a configured `program_threads` is
-    /// refused, and the identity is registered under the configured `weight`
-    /// — all before any I/O. Callers that ALREADY attached a budget (the SDK
-    /// facade builder) must use `new_with_attached_budget` instead, so the
-    /// identity is registered exactly once. A caller that only attaches to
-    /// serve outside the role (the composed CLI's direct path) keeps
+    /// Validates the options only; no I/O. The allowlist is taken by value (not `Clone`)
+    /// and its keys preflight the composed plan. Budget fields are honored via the shared
+    /// crate helper `attach_config_budget` (same as [`crate::startup::attach_server_budget`]
+    /// and the SDK facade): explicit `program_streams` reconciled/installed, `program_threads`
+    /// refused, identity registered under `weight` — all before any I/O. Callers that
+    /// ALREADY attached a budget (SDK facade builder) must use `new_with_attached_budget`
+    /// so the identity registers exactly once; the composed CLI's direct path keeps
     /// [`crate::startup::attach_server_budget`].
     pub fn new(
         config: ServerConfig,
@@ -131,13 +123,10 @@ impl ServerRole {
         ))
     }
 
-    /// Crate-private variant for callers that already attached the process
-    /// budget through the shared attachment helper (`attach_config_budget`,
-    /// via [`crate::startup::attach_server_budget`] or the SDK facade
-    /// builder): the registration is taken as is, never duplicated. The SDK
-    /// facade passes its builder-created budget here; the composed CLI's
-    /// direct path, which serves without a role, keeps its own
-    /// [`crate::startup::attach_server_budget`] call.
+    /// Crate-private variant for callers that already attached the process budget through
+    /// the shared helper (`attach_config_budget`, via [`crate::startup::attach_server_budget`]
+    /// or the SDK facade builder): the registration is taken as is, never duplicated. The
+    /// composed CLI's direct path keeps its own [`crate::startup::attach_server_budget`] call.
     pub(crate) fn new_with_attached_budget(
         config: ServerConfig,
         identity: &Identity,
@@ -171,6 +160,7 @@ impl ServerRole {
             address_key: None,
             budget,
             overlay: Some(AdapterRegistryBuilder::new()),
+            registry_closed: false,
             overlay_returned: overlay::returned_adapters(),
             #[cfg(test)]
             events: None,
@@ -187,15 +177,10 @@ impl ServerRole {
     }
 
     /// Serves under the program stream budget: the account is activated at admission and
-    /// released with the role.
-    ///
-    /// `budget` is the opaque registration for this Server's identity, as
-    /// returned by the facade's attachment path
-    /// ([`crate::startup::attach_server_budget`] or the SDK builder); passing
-    /// a registration made for another identity is refused here, before any
-    /// start I/O, with [`BudgetError::IdentityMismatch`]. The check compares
-    /// the registration's stored identity with this role's identity only; no
-    /// key material is exposed.
+    /// released with the role. `budget` is the opaque registration for this Server's
+    /// identity (from [`crate::startup::attach_server_budget`] or the SDK builder); a
+    /// registration for another identity is refused before any start I/O with
+    /// [`BudgetError::IdentityMismatch`] (identity-key comparison only, no key material).
     pub fn with_stream_budget(mut self, budget: ServerBudget) -> Result<Self, BudgetError> {
         if budget.identity_key() != PeerKey::of(&self.identity) {
             return Err(BudgetError::IdentityMismatch);
@@ -210,13 +195,11 @@ impl ServerRole {
         self
     }
 
-    /// Registers one overlay adapter on the role thread, before any start
-    /// I/O and before intake starts. Only a `Fallback::Standby` composition
-    /// accepts adapters, and the carrier-owned backup ids (Yggdrasil, relay)
-    /// are reserved. Once `start` transferred the registry into the live
-    /// parts (or the role already closed), registration is refused with the
-    /// typed [`AdapterError::ClosedRegistry`] — the role is not consumed, so
-    /// the caller keeps its handle.
+    /// Registers one overlay adapter on the role thread, before any start I/O and
+    /// before intake starts. Only `Fallback::Standby` accepts adapters, and the
+    /// carrier-owned backup ids are reserved. After the `start` transfer, or the
+    /// moment `shutdown` begins (even with the builder still held), registration is
+    /// refused with [`AdapterError::ClosedRegistry`]; the role is not consumed.
     #[cfg_attr(
         not(test),
         expect(
@@ -228,6 +211,12 @@ impl ServerRole {
         &mut self,
         adapter: Box<dyn OverlayAdapter>,
     ) -> Result<(), AdapterError> {
+        // Closed on the role thread BEFORE the start transfer or the moment
+        // shutdown begins: both make a later registration unconsumable, so
+        // the typed refusal must not depend on the builder being held.
+        if self.registry_closed {
+            return Err(AdapterError::ClosedRegistry);
+        }
         let Some(builder) = self.overlay.as_mut() else {
             return Err(AdapterError::ClosedRegistry);
         };
@@ -359,6 +348,9 @@ impl ServerRole {
                         .take()
                         .map(|builder| builder.build())
                         .unwrap_or_else(|| AdapterRegistryBuilder::new().build());
+                    // The builder was consumed here: a later registration is
+                    // refused with the typed closed-registry error.
+                    self.registry_closed = true;
                     parts.payload = payload;
                     // The returned-adapter slot is shared with the live parts.
                     parts.overlay_returned = self.overlay_returned.clone();
@@ -403,15 +395,10 @@ impl ServerRole {
                     let ServerPhase::Admitted(parts) = &mut self.phase else {
                         unreachable!("re-seated admitted phase")
                     };
-                    // The acceptor tasks spawn at role START, not at the
-                    // first `run` poll (ADAPTER-B4 FOLLOW-UP-3): ONE tracked
-                    // acceptor task per registered adapter, spawned exactly
-                    // once, reporting through one bounded channel tracked on
-                    // the parts. The guard makes it idempotent, so a cancelled
-                    // waiter re-seated here (or in `run`) never loses a
-                    // channel or spawns twice; the startup-failure closes
-                    // (transfer failure BEFORE this point, relay-reserve
-                    // failure AFTER) close through the same state either way.
+                    // ONE tracked acceptor task per adapter spawns at role START,
+                    // not the first `run` poll (ADAPTER-B4 FOLLOW-UP-3): guarded to be
+                    // idempotent, so a cancelled waiter re-seated here (or in `run`)
+                    // never loses a channel or spawns twice.
                     if !parts.overlay.is_empty() && parts.acceptor_rx.is_none() {
                         let native_slots = parts
                             .endpoint
@@ -585,6 +572,10 @@ impl ServerRole {
     /// continuation, so cancelling this waiter keeps it resumable.
     /// Cancel-safe: YES.
     pub async fn shutdown(&mut self) -> Result<(), StartupError> {
+        // The registry is closed from the FIRST shutdown step onward, before
+        // any phase branch: a shutdown before the start transfer must leave
+        // `with_overlay_adapter` refused, even with the builder still held.
+        self.registry_closed = true;
         // Incomplete cleanup leaves the phase `Starting`, so command/join
         // routes stay owned for retry; the result is cached once.
         if let ServerPhase::Starting(start) = &mut self.phase {
@@ -673,12 +664,9 @@ impl ServerRole {
     }
 }
 
-/// The shared attachment contract: [`ServerRole::new`] and
-/// [`crate::startup::attach_server_budget`] (and therefore the SDK facade)
-/// all go through the same `attach_config_budget` helper, so the field
-/// reconciliation, the `program_threads` refusal and the identity
-/// registration behave identically on every path. Only budget errors are
-/// possible; they are carried typed inside [`StartupError::Budget`].
+/// Shared attachment contract: [`ServerRole::new`], [`crate::startup::attach_server_budget`]
+/// and the SDK facade all use `attach_config_budget`, so reconciliation, the `program_threads`
+/// refusal and identity registration behave identically; only typed [`StartupError::Budget`].
 fn attach_budget(
     config: &ServerConfig,
     identity: &Identity,

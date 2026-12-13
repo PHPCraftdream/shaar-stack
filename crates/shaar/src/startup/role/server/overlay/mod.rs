@@ -268,7 +268,7 @@ pub(in crate::startup::role) async fn acceptor_task(
     if result.is_err() {
         crate::network::observe::emit_str("shaar: rejected/failed session");
     }
-    return_adapter(returned, id, adapter);
+    return_adapter(&returned, id, adapter);
     result
 }
 

@@ -37,7 +37,7 @@ use crate::startup::role::server::ServerRole;
 use super::tests::{
     ExchangeAttempt, GateFlag, ScriptedAdapter, WAIT, client_endpoint, echo_target, exchange,
     marked, pong_handler, refusal_receipt, shared_endpoint, signaling_pending_handshake_until,
-    standby_role_config, transit_listener, yielding_handshake,
+    standby_role_config, stop_echo_target, transit_listener, yielding_handshake,
 };
 
 /// Hard bound for one whole live-role case.
@@ -55,9 +55,11 @@ const GATE_DEADLINE: Duration = Duration::from_secs(2);
 /// Turns red if the live start transfer (`overlay.take().build()` in
 /// `ServerRole::start`) is deleted, if the role's registry is not empty
 /// after start, if a LIVE late registration is not refused with the typed
-/// `AdapterError::ClosedRegistry` (without consuming the role), or if the
-/// original adapter 3 does not come back to the role's returned registry
-/// after `shutdown`.
+/// `AdapterError::ClosedRegistry` (without consuming the role), if a
+/// registration AFTER `shutdown` is not refused the same way (the shutdown
+/// marker must close the registry even before any builder-consumption), or
+/// if the original adapter 3 does not come back to the role's returned
+/// registry after `shutdown`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_started_role_holds_the_registry_and_refuses_late_registration() {
     timeout(CASE, the_started_role_holds_the_registry())
@@ -70,7 +72,7 @@ async fn the_started_role_holds_the_registry() {
     let client = marked(0x42);
     let client_key = PeerKey::of(&client);
     let (transit, transit_port) = transit_listener(0xF4).await;
-    let (target, _accepts) = echo_target().await;
+    let (target, _accepts, _accept_loop) = echo_target().await;
     let events = RoleEventLog::new();
     let mut role = ServerRole::with_events(
         standby_role_config(target, transit_port),
@@ -114,6 +116,15 @@ async fn the_started_role_holds_the_registry() {
         returned.iter().any(|id| id.raw() == 3),
         "the returned registry holds id 3 again: {returned:?}"
     );
+    // A registration AFTER shutdown is refused with the same typed error:
+    // shutdown closed the registry, whatever the builder slot now holds.
+    let error = role
+        .with_overlay_adapter(Box::new(ScriptedAdapter::bytes(4, b"x").0))
+        .expect_err("a post-shutdown registration is refused");
+    assert!(
+        matches!(error, AdapterError::ClosedRegistry),
+        "unexpected post-shutdown registration error: {error:?}"
+    );
     transit.close().await.expect("the transit listener closes");
 }
 
@@ -135,7 +146,7 @@ async fn two_adapter_dispatch() {
 
     let (tx3, rx3) = mpsc::channel(1);
     let (tx4, rx4) = mpsc::channel(1);
-    let (target, accepts) = echo_target().await;
+    let (target, accepts, accept_loop) = echo_target().await;
     let (transit, transit_port) = transit_listener(0xF5).await;
     let events = RoleEventLog::new();
     let calls = Arc::new(AtomicUsize::new(0));
@@ -242,10 +253,11 @@ async fn two_adapter_dispatch() {
         let outcome = timeout(WAIT, &mut run).await.expect("the loop breaks");
         assert!(outcome.is_ok(), "the loop ended with an error: {outcome:?}");
     }
-    // The exact worker labels, collected from the ACTUAL completed session
-    // tasks through the bounded test-only log after the joined shutdown
-    // drained the session set: exactly ids 3 and 4, never a bare `Backup(_)`.
+    // After the joined `run`, shutdown drains the session tasks and the
+    // echo target joins its accept loop and handlers, so every counter is
+    // final before the observations below.
     role.shutdown().await.expect("the role closes");
+    stop_echo_target(accept_loop).await;
     transit.close().await.expect("the transit listener closes");
     let mut labels: Vec<u8> = role
         .worker_labels_for_tests()
@@ -296,7 +308,7 @@ async fn refusal_scenario(handler: bool, server_seed: u8, transit_port: u16) {
 
     let (tx5, rx5) = mpsc::channel(1);
     let (tx7, rx7) = mpsc::channel(1);
-    let (target, accepts) = echo_target().await;
+    let (target, accepts, accept_loop) = echo_target().await;
     let events = RoleEventLog::new();
     let calls = Arc::new(AtomicUsize::new(0));
     // The raw `Bytes` bearer: its duplex peer's EOF is the drop oracle.
@@ -461,6 +473,10 @@ async fn refusal_scenario(handler: bool, server_seed: u8, transit_port: u16) {
         let outcome = timeout(WAIT, &mut run).await.expect("the loop breaks");
         assert!(outcome.is_ok(), "the loop ended with an error: {outcome:?}");
     }
+    // Close the role (draining its session tasks), then join the echo
+    // target's accept loop and handlers, so the counters below are final.
+    role.shutdown().await.expect("the role closes");
+    stop_echo_target(accept_loop).await;
     let admitted = events
         .snapshot()
         .iter()
@@ -472,7 +488,6 @@ async fn refusal_scenario(handler: bool, server_seed: u8, transit_port: u16) {
         0,
         "the configured target never accepted a forwarded connection"
     );
-    role.shutdown().await.expect("the role closes");
 }
 
 async fn both_service_shapes() {
@@ -514,7 +529,7 @@ async fn pending_handshake_interleaving() {
     let client_key = PeerKey::of(&client_identity);
     let limits = Limits::new(4).expect("the limits build");
 
-    let (target, accepts) = echo_target().await;
+    let (target, accepts, accept_loop) = echo_target().await;
     let (transit, transit_port) = transit_listener(0xF8).await;
     let events = RoleEventLog::new();
     let (handshake_started_tx, handshake_started_rx) = oneshot::channel::<()>();
@@ -611,11 +626,19 @@ async fn pending_handshake_interleaving() {
             b"native",
             "the target answered the native session while the handshake pended"
         );
+        // The gate is STILL HELD after the full native exchange, immediately
+        // before shutdown: the pending handshake was not released by any
+        // deadline expiry up to this point (its own deadline is one hour).
+        assert!(
+            !pending_gate.released(),
+            "the pending handshake released its gate before shutdown"
+        );
         // The shutdown signal still returns while the handshake stays pending.
         let _ = stop_tx.send(());
         let outcome = timeout(WAIT, &mut run).await.expect("the loop breaks");
         assert!(outcome.is_ok(), "the loop ended with an error: {outcome:?}");
     }
+    stop_echo_target(accept_loop).await;
     assert_eq!(
         accepts.load(Ordering::SeqCst),
         1,
@@ -628,8 +651,12 @@ async fn pending_handshake_interleaving() {
     // acceptor, with the real `shutdown` future polled concurrently: if the
     // stop arm is removed, the gate stays held past this deadline and the
     // case fails BEFORE the bounded abort could release it and mask the
-    // regression. Bounded event wait only — never a fixed sleep.
+    // regression. Bounded event wait only — never a fixed sleep. The
+    // shutdown future is stored and tracked: once it completes here it is
+    // NEVER polled again (a completed future panics on a further poll); only
+    // then the final await below is skipped.
     let mut shutdown = std::pin::pin!(role.shutdown());
+    let mut shutdown_done = false;
     timeout(GATE_DEADLINE, async {
         loop {
             if pending_gate.released() {
@@ -637,12 +664,14 @@ async fn pending_handshake_interleaving() {
             }
             tokio::select! {
                 () = tokio::task::yield_now() => {}
-                outcome = &mut shutdown => {
+                // The completion flag gates the arm, so a shutdown future
+                // that already answered is never selected for polling again.
+                outcome = &mut shutdown, if !shutdown_done => {
+                    shutdown_done = true;
                     assert!(
                         pending_gate.released(),
                         "shutdown completed without releasing the pending drop gate: {outcome:?}"
                     );
-                    return;
                 }
             }
         }
@@ -651,8 +680,12 @@ async fn pending_handshake_interleaving() {
     .expect(
         "the stop arm released the pending carrier's drop gate before close's five-second fallback abort",
     );
-    shutdown
-        .await
-        .expect("the role closes after the gate release");
+    // Consume the shutdown future exactly once: only if it never completed
+    // inside the bounded observation is it polled here.
+    if !shutdown_done {
+        shutdown
+            .await
+            .expect("the role closes after the gate release");
+    }
     transit.close().await.expect("the transit listener closes");
 }

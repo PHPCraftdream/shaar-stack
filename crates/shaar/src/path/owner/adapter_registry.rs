@@ -61,10 +61,10 @@ pub(crate) struct AdapterRegistry {
 }
 
 // Production use (ADAPTER-B4): the live ingress drives `is_empty`, `len` and
-// `take_adapters` (one acceptor task per moved-out adapter), and the joined
-// close drives `iter_mut` over any adapters still here; only `contains`,
-// `get_mut`, `slot_mut` and `ids` stay test-only and carry their own scoped
-// `expect(dead_code)` below.
+// `take_adapters` (one acceptor task per moved-out adapter), and a close that
+// starts before the acceptors were spawned drives `iter_mut` over any adapters
+// still here; only `contains`, `get_mut`, `slot_mut` and `ids` stay test-only
+// and carry their own scoped `expect(dead_code)` below.
 impl AdapterRegistry {
     /// How many adapters are enabled.
     #[cfg_attr(
@@ -98,6 +98,13 @@ impl AdapterRegistry {
     /// The enabled adapters for exclusive mutation, always in ascending rank
     /// order: dialing needs `&mut self`, so traversal hands out `&mut` guards
     /// one at a time with no locks or clones. Membership and order stay frozen.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "used only to close unconsumed registry adapters before acceptors spawn"
+        )
+    )]
     pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = &mut (dyn OverlayAdapter + 'static)> {
         self.adapters
             .iter_mut()

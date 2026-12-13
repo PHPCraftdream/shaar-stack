@@ -265,6 +265,33 @@ impl RoleEventLog {
             let _ = version.changed().await;
         }
     }
+
+    /// Cursor-aware bounded-wakeup wait: like `wait`, but only events at
+    /// index `>= cursor` (the bounded retained prefix) can match, so a fresh
+    /// event AFTER the cursor is required. The version mark is subscribed
+    /// BEFORE the scan, so an event recorded between scan and wait still
+    /// wakes this waiter. `cursor` must be `<= snapshot().len()` (the log
+    /// never shrinks its retained prefix). cancel-safe: YES.
+    pub(crate) async fn wait_after(
+        &self,
+        cursor: usize,
+        pred: impl Fn(&RoleEvent) -> bool,
+    ) -> RoleEvent {
+        let mut version = self.version.subscribe();
+        loop {
+            let _ = version.borrow_and_update();
+            {
+                let events = self
+                    .events
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(event) = events.iter().skip(cursor).copied().find(|event| pred(event)) {
+                    return event;
+                }
+            }
+            let _ = version.changed().await;
+        }
+    }
 }
 
 /// Forwards one event into the log when an observer is attached; a no-op

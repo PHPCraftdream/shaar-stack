@@ -28,7 +28,7 @@ use crate::startup::role::server::serve::drive_loop;
 use super::tests::{
     GateFlag, ScriptedAdapter, WAIT, client_endpoint, echo_target, exchange, fixture_parts,
     gated_pending_handshake, marked, pong_handler, probing_handshake, shared_endpoint,
-    standby_role_config, transit_listener, yielding_handshake,
+    standby_role_config, stop_echo_target, transit_listener, yielding_handshake,
 };
 use super::{returned_adapters, spawn_acceptors};
 
@@ -285,7 +285,7 @@ async fn target_plan_reaches_the_target() {
     let limits = Limits::new(4).expect("the limits build");
 
     let (tx3, rx3) = mpsc::channel(1);
-    let (target, accepts) = echo_target().await;
+    let (target, accepts, accept_loop) = echo_target().await;
     let (transit, transit_port) = transit_listener(0xF7).await;
     let events = RoleEventLog::new();
     // NO `with_handler`: the role serves the configured `ServicePlan::Target`.
@@ -360,6 +360,7 @@ async fn target_plan_reaches_the_target() {
         let outcome = timeout(WAIT, &mut run).await.expect("the loop breaks");
         assert!(outcome.is_ok(), "the loop ended with an error: {outcome:?}");
     }
+    stop_echo_target(accept_loop).await;
     assert_eq!(
         accepts.load(Ordering::SeqCst),
         1,

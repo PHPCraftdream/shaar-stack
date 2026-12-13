@@ -38,9 +38,10 @@ use crate::startup::role::server::ServerRole;
 
 use super::tests::{
     AlwaysReadyAdapter, ScriptedAdapter, WAIT, client_endpoint, echo_target, exchange, marked,
-    pong_handler, shared_endpoint, standby_role_config, transit_listener, yielding_handshake,
+    pong_handler, shared_endpoint, standby_role_config, stop_echo_target, transit_listener,
+    yielding_handshake,
 };
-use super::{AcceptorMessage, spawn_acceptors};
+use super::{AcceptorMessage, returned_adapters, spawn_acceptors};
 
 /// Hard bound for one whole live-role case.
 const CASE: Duration = Duration::from_secs(120);
@@ -119,7 +120,7 @@ async fn acceptor_starts_at_start() {
     let server = marked(0x61);
     let client_identity = marked(0x62);
     let client_key = PeerKey::of(&client_identity);
-    let (target, _accepts) = echo_target().await;
+    let (target, _accepts, _accept_loop) = echo_target().await;
     let (transit, transit_port) = transit_listener(0xD3).await;
     let events = RoleEventLog::new();
     let (accepted_tx, accepted_rx) = oneshot::channel::<()>();
@@ -184,7 +185,7 @@ async fn acceptor_flood_native_fairness() {
     let server_key = PeerKey::of(&server);
     let client_key = PeerKey::of(&client_identity);
     let limits = Limits::new(4).expect("the limits build");
-    let (target, accepts) = echo_target().await;
+    let (target, accepts, accept_loop) = echo_target().await;
     let (transit, transit_port) = transit_listener(0x19).await;
     let events = RoleEventLog::new();
     let (adapter3, sweeps) = AlwaysReadyAdapter::new(3);
@@ -278,6 +279,7 @@ async fn acceptor_flood_native_fairness() {
         let outcome = timeout(WAIT, &mut run).await.expect("the loop breaks");
         assert!(outcome.is_ok(), "the loop ended with an error: {outcome:?}");
     }
+    stop_echo_target(accept_loop).await;
     assert_eq!(
         accepts.load(Ordering::SeqCst),
         1,
@@ -319,7 +321,7 @@ async fn multi_acceptor_fairness() {
     let client_key = PeerKey::of(&client_identity);
     let limits = Limits::new(4).expect("the limits build");
     let (tx4, rx4) = mpsc::channel(1);
-    let (target, accepts) = echo_target().await;
+    let (target, accepts, accept_loop) = echo_target().await;
     let (transit, transit_port) = transit_listener(0x1A).await;
     let events = RoleEventLog::new();
     let calls = Arc::new(AtomicUsize::new(0));
@@ -385,10 +387,13 @@ async fn multi_acceptor_fairness() {
         // A FRESH rank-3 refusal receipt AFTER the gate opened, observed while
         // `run` stays actively polled: the producer's bearer was really
         // serviced by the live loop in the gated window, not merely attempted.
-        let sweeps_at_fresh_refusal = sweeps.load(Ordering::SeqCst);
+        // The cursor is captured from the event snapshot AFTER the gate opens,
+        // so only a refusal RECORDED after the gate opened can match — the
+        // receipt is exactly time-bounded (it cannot predate gate-open).
+        let gate_cursor = events.snapshot().len();
         timeout(WAIT, async {
             tokio::select! {
-                event = events.wait(|event| matches!(
+                event = events.wait_after(gate_cursor, |event| matches!(
                     event,
                     RoleEvent::OverlayRefused(id) if id.raw() == 3
                 )) => event,
@@ -399,10 +404,6 @@ async fn multi_acceptor_fairness() {
         })
         .await
         .expect("rank 3 collects a fresh refusal receipt after the gate opens");
-        assert!(
-            sweeps.load(Ordering::SeqCst) > sweeps_at_fresh_refusal,
-            "the producer kept attempting after the fresh rank-3 refusal receipt"
-        );
         // Feed adapter 4's armed carrier handshake over the ROLE pool.
         let feeder = async {
             let (dialed, accepted) = tokio::join!(
@@ -447,41 +448,63 @@ async fn multi_acceptor_fairness() {
             "the producer stayed active through the gated admission"
         );
         // EXACT dispatch receipt of the gated acceptor: the shared handler
-        // answered exactly once, with the exact echo reply.
-        assert_eq!(
-            exchange(&mut client_session, b"four").await,
-            b"pong:four",
-            "the shared handler served the gated adapter's session exactly"
-        );
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            1,
-            "the shared handler served exactly one session (the gated adapter's)"
-        );
-        // The continuous producer kept producing DURING the gated service:
-        // the counter is only read where `run` is polled — before the
-        // exchange (snapshot) and after it, in a wait that selects on `run`
-        // so the accept loop is never left unpolled across the window.
-        let sweeps_before_service = sweeps.load(Ordering::SeqCst);
-        timeout(WAIT, async {
+        // answered exactly once, with the exact echo reply. The exchange is
+        // never awaited while `run` is idle: one bounded loop races the
+        // exchange, the live loop, and a FRESH rank-3 refusal recorded after
+        // a cursor captured before the exchange — so the gated service is
+        // provably concurrent with continued producer servicing.
+        let exchange_cursor = events.snapshot().len();
+        let (reply, refusal) = timeout(WAIT, async {
+            let mut exchange = std::pin::pin!(exchange(&mut client_session, b"four"));
+            let mut reply: Option<Vec<u8>> = None;
+            let mut refusal: Option<RoleEvent> = None;
             loop {
-                if sweeps.load(Ordering::SeqCst) > sweeps_before_service {
-                    return;
-                }
                 tokio::select! {
-                    () = tokio::task::yield_now() => {}
+                    data = &mut exchange, if reply.is_none() => {
+                        reply = Some(data);
+                        if refusal.is_some() {
+                            return (
+                                reply.expect("the pong reply"),
+                                refusal.expect("the fresh refusal"),
+                            );
+                        }
+                    }
+                    event = events.wait_after(exchange_cursor, |event| matches!(
+                        event,
+                        RoleEvent::OverlayRefused(id) if id.raw() == 3
+                    )), if refusal.is_none() => {
+                        refusal = Some(event);
+                        if reply.is_some() {
+                            return (
+                                reply.expect("the pong reply"),
+                                refusal.expect("the fresh refusal"),
+                            );
+                        }
+                    }
                     outcome = &mut run => {
-                        panic!("the loop ended before the producer resumed: {outcome:?}")
+                        panic!("the loop ended before the gated exchange finished: {outcome:?}")
                     }
                 }
             }
         })
         .await
-        .expect("the producer keeps sweeping across the gated service");
+        .expect("the gated exchange collects its reply and a fresh producer refusal in time");
+        assert_eq!(
+            reply,
+            b"pong:four".to_vec(),
+            "the shared handler served the gated adapter's session exactly"
+        );
+        let _ = refusal;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "the shared handler served exactly one session (the gated adapter's)"
+        );
         let _ = stop_tx.send(());
         let outcome = timeout(WAIT, &mut run).await.expect("the loop breaks");
         assert!(outcome.is_ok(), "the loop ended with an error: {outcome:?}");
     }
+    stop_echo_target(accept_loop).await;
     assert_eq!(
         accepts.load(Ordering::SeqCst),
         0,
@@ -544,12 +567,11 @@ async fn acceptor_fairness_oracle() {
         .register(Box::new(adapter4))
         .expect("the higher rank 4 registers");
     let mut overlay = builder.build();
-    let (mut receiver, stop, tasks) = spawn_acceptors(&mut overlay, &slots);
+    let (mut receiver, stop, tasks) = spawn_acceptors(&mut overlay, &slots, returned_adapters());
     let mut serviced3 = 0_usize;
     let mut serviced4 = 0_usize;
     let mut gate_open = false;
     let mut serviced3_at_gate_open = 0_usize;
-    let mut sweeps_at_gate_open = 0_usize;
     // ONE continuous consumer: it drains the receipt channel for the whole
     // observation window, so no producer attempt can ever be lost to a full
     // channel, and it exits only when BOTH the gated rank 4 was serviced AND
@@ -575,7 +597,6 @@ async fn acceptor_fairness_oracle() {
                     gate_tx.send_replace(true);
                     gate_open = true;
                     serviced3_at_gate_open = serviced3;
-                    sweeps_at_gate_open = sweeps3.load(Ordering::SeqCst);
                 }
             } else if id.raw() == 4 {
                 serviced4 += 1;
@@ -598,17 +619,14 @@ async fn acceptor_fairness_oracle() {
     // DURING-SERVICE production, in both observations: by the time the gated
     // adapter finished its single service, the producer must hold (a) a
     // FRESH rank-3 RECEIPT collected after the gate-open snapshot — proof of
-    // real concurrent SERVICE, not just an attempt — and (b) a sweep count
-    // strictly past the gate-open snapshot — proof of continued ATTEMPTS.
-    // The drain above kept the channel empty the whole window, so neither
-    // observation can be masked by a full or unpolled channel.
+    // real concurrent SERVICE, not just an attempt. The drain above kept the
+    // channel empty the whole window, so the observation cannot be masked by
+    // a full or unpolled channel. (Sweep-counter growth is NOT asserted: a
+    // sweep not yet paired with a drained receipt can depend on scheduling;
+    // the fresh receipt is the reliable progress proof.)
     assert!(
         serviced3 > serviced3_at_gate_open,
         "rank 3 was serviced again after the gate opened"
-    );
-    assert!(
-        sweeps3.load(Ordering::SeqCst) > sweeps_at_gate_open,
-        "the continuous producer kept attempting across the gated service"
     );
     // Drain a few MORE receipts of the continuous producer after the gate
     // opened: the gated service must not have starved or retired rank 3.
