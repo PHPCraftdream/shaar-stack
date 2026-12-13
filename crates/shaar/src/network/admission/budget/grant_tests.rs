@@ -1,12 +1,13 @@
 //! Observable tests of the floor/pool scheduler: exact integral shares with an empty pool,
 //! membership recomputation before releases, bounded pool occupancy, generation-isolated
-//! restarts, round-robin pool rotation under sustained equal demand with an idle fourth key
-//! toggling across releases, work-conserving use of free capacity by a sole demanding key,
-//! rebalance survival of running streams, restored floor room admitting directly, and the
-//! corrected equal-weight floor expectation. Rotation loops and every demand-recording
+//! restarts, exact round-robin pool rotation under sustained equal demand with an idle fourth
+//! key toggling across releases, work-conserving use of free capacity by a sole demanding key,
+//! rebalance survival of running streams, restored floor room admitting directly while
+//! preserving demand, demand-preserving floor grants with a fresh-lower-pass pool reclaim, and
+//! the corrected equal-weight floor expectation. Rotation loops and every demand-recording
 //! assertion run on explicit pinned `Instant`s.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::{Budget, BudgetError, ChargeGuard};
 
@@ -31,10 +32,11 @@ fn take_all(budget: &Budget, key: [u8; 32], count: u32) -> Vec<ChargeGuard> {
 /// bounded demand and the retry takes the slot; any other error fails the test.
 fn take_pool(budget: &Budget, key: [u8; 32], now: Instant) -> ChargeGuard {
     match budget.try_charge_at(key, now) {
-        Ok(guard) => guard,
+        Ok((guard, _admission)) => guard,
         Err(BudgetError::LimitReached) => budget
             .try_charge_at(key, now)
-            .expect("the recorded demand takes the pool slot"),
+            .expect("the recorded demand takes the pool slot")
+            .0,
         Err(other) => panic!("unexpected budget error: {other:?}"),
     }
 }
@@ -252,8 +254,12 @@ fn a_zero_floor_key_records_demand_on_a_full_pool_then_takes_the_freed_slot() {
     // Every open below sits on one pinned instant so the demand horizon can never
     // invalidate the hand derivation.
     let now = Instant::now();
-    let first = budget.try_charge_at(keys[0], now).expect("the free pool admits");
-    let second = budget.try_charge_at(keys[1], now).expect("the free pool admits");
+    let (first, _admission) = budget
+        .try_charge_at(keys[0], now)
+        .expect("the free pool admits");
+    let (second, _admission) = budget
+        .try_charge_at(keys[1], now)
+        .expect("the free pool admits");
     assert_eq!(budget.test_pool(), (2, 2));
     assert_eq!(budget.total_charges(), 2);
     assert!(matches!(
@@ -265,7 +271,7 @@ fn a_zero_floor_key_records_demand_on_a_full_pool_then_takes_the_freed_slot() {
     // on the retry, and taking the slot clears the demand record again.
     drop(first);
     assert_eq!(budget.test_pool(), (1, 2));
-    let guard = budget
+    let (guard, _admission) = budget
         .try_charge_at(keys[2], now)
         .expect("the recorded demand takes the freed slot");
     assert_eq!(budget.charges(keys[2]), Some(1));
@@ -281,9 +287,11 @@ fn a_zero_floor_key_records_demand_on_a_full_pool_then_takes_the_freed_slot() {
 }
 
 /// Sustained-equality core shared by the plain rotation and the idle-toggle rotation: three
-/// equal demanding keys over two pool slots (the active head key's unused floor keeps the
-/// program total below the cap while the pool is full, so refusals record demand), one
-/// release per round, and an exact round-robin — all on the one pinned `now`.
+/// equal keys over two pool slots on a total of 2 (so a saturated pool is also a saturated
+/// program total — under the qualifying-cause rule every loser refusal still records demand),
+/// one release per round with every contender retried, and an exact round-robin — all on the
+/// one pinned `now`. Every retried loser refuses with the pool full again, so its demand
+/// record is refreshed and the minimum-pass front stays complete and deterministic.
 fn rotate_three_equal_keys(
     budget: &Budget,
     keys: &[[u8; 32]; 3],
@@ -292,39 +300,56 @@ fn rotate_three_equal_keys(
 ) -> [u32; 3] {
     // The pool is free and no fresh demanders exist: the first two OPENs take both slots
     // directly (the helper only retries after a refusal).
-    let held = vec![
+    let mut held = vec![
         take_pool(budget, keys[0], now),
         take_pool(budget, keys[1], now),
     ];
-    for key in keys {
-        assert!(matches!(
-            budget.try_charge_at(*key, now),
-            Err(BudgetError::LimitReached)
-        ));
-    }
-    let mut held = held;
-    let mut turns = [1_u32, 1, 0];
+    // keys[2] refuses with the pool full — a qualifying cause that records demand — while
+    // the two served keys hold no demand of their own.
+    assert!(matches!(
+        budget.try_charge_at(keys[2], now),
+        Err(BudgetError::LimitReached)
+    ));
+    assert!(budget.test_demand_at(keys[2]).is_some(), "demand is recorded");
+    assert!(budget.test_demand_at(keys[0]).is_none());
+    assert!(budget.test_demand_at(keys[1]).is_none());
+    let mut turns = [0_u32; 3];
     for round in 0..rounds {
-        // Release one held stream; the freed slot is immediately free for the next OPEN.
-        drop(held.remove((round % 2) as usize));
+        // Release the oldest held stream (FIFO); the freed slot is immediately free.
+        drop(held.remove(0));
+        // Retry EVERY contender: exactly one slot is free, so exactly one key succeeds and
+        // each loser's refusal refreshes its demand under the re-saturated pool.
         let mut served = None;
-        // At most two attempts per key: the refusal re-records demand, the retry takes the
-        // slot; the first success refills the pool, so exactly one key can serve.
-        for _ in 0..2 {
-            for (index, key) in keys.iter().enumerate() {
-                if let Ok(guard) = budget.try_charge_at(*key, now) {
+        for (index, key) in keys.iter().enumerate() {
+            match budget.try_charge_at(*key, now) {
+                Ok((guard, _admission)) => {
                     assert!(served.is_none(), "at most one admission per release");
                     served = Some((index, guard));
                 }
-            }
-            if served.is_some() {
-                break;
+                Err(BudgetError::LimitReached) => {}
+                Err(other) => panic!("unexpected budget error: {other:?}"),
             }
         }
         let (index, guard) = served.expect("a freed slot serves a demanding key");
+        // Exact hand-traced order (equal strides of s = 2^64, ties by ascending key bytes;
+        // the pool front is the minimum (pass, key) over fresh demand records): the setup
+        // leaves passes s/s/0 with keys[2] holding the only fresh demand record (pass 0),
+        // so round 0 goes to keys[2]. Round 1: keys[0] wins the tie vs keys[1] at pass s;
+        // round 2: keys[1] wins, with keys[2]'s refusal re-recording demand at pass s.
+        // Round 3: keys[2] wins (pass s vs keys[0]/keys[1] at 2s); round 4 keys[0];
+        // round 5 keys[1]; round 6 keys[2]. From round 3 onward the steady cycle is
+        // keys[2], keys[0], keys[1], and the exact formula keys[(round + 2) % 3] holds
+        // for ALL rounds, repeated through round 29.
+        let expected = ((round + 2) % 3) as usize;
+        assert_eq!(index, expected, "exact rotation order");
         turns[index] += 1;
         held.push(guard);
         assert!(budget.test_pool().0 <= 2, "the pool counter stays bounded");
+        assert_eq!(
+            budget.test_pool().0,
+            held.len() as u64,
+            "the pool counter equals the outstanding pool guards"
+        );
         assert_eq!(budget.total_charges(), 2, "the global bound stays full");
     }
     turns
@@ -332,57 +357,47 @@ fn rotate_three_equal_keys(
 
 #[test]
 fn three_equal_demanding_keys_rotate_the_pool_per_release() {
-    let budget = capped(3);
-    let head = key(5);
+    let budget = capped(2);
     let keys = [key(6), key(7), key(8)];
-    // The head key is active but never opens: its unused floor share keeps the program
-    // total below the cap while the pool is full, so the contenders' refusals in the
-    // rotation core are genuine pool refusals that record bounded demand.
-    let head_registration = budget.register(head, 2).expect("register head");
-    let head_active = head_registration.activate().expect("activate head");
-    let mut registrations: Vec<_> = keys
+    // Total 2 with exactly three equal-weight keys and no head key: every floor rounds to
+    // zero and the whole total is the shared pool, so a saturated pool is also a saturated
+    // program total — the qualifying-cause rule keeps the refusals recording demand, which
+    // keeps the rotation exact.
+    let registrations: Vec<_> = keys
         .iter()
         .map(|&k| budget.register(k, 1).expect("register"))
         .collect();
-    let mut activations: Vec<_> = registrations
+    let activations: Vec<_> = registrations
         .iter()
         .map(|reg| reg.activate().expect("activate"))
         .collect();
     for key in &keys {
         assert_eq!(budget.quota(*key), Some(0), "every floor rounds to zero");
     }
-    assert_eq!(budget.quota(head), Some(1), "the head holds the floor headroom");
-    // Hand derivation: equal strides (2^64 each) and a minimum-pass winner that alone
-    // advances make the rotation an exact cycle key2, key0, key1. Over 30 rounds each key
-    // wins 10; with the 2 initial grants the totals are 11, 11, 10: max-min <= 1 and each
-    // key is at the ceil(30/3) = 10 bound (+1 for the key starting the cycle).
+    assert_eq!(budget.test_pool(), (0, 2));
+    // Hand derivation: equal strides (s = 2^64 each) with a refreshed loser-demand front
+    // give the exact order keys[(r+2)%3] (first five wins: 2,0,1,2,0), so each of the 30
+    // rounds serves exactly ten wins per key: 30 served grants plus the 2 setup grants.
     let now = Instant::now();
     let rounds = 30_u32;
     let turns = rotate_three_equal_keys(&budget, &keys, rounds, now);
-    let max = turns.iter().max().expect("nonempty");
-    let min = turns.iter().min().expect("nonempty");
-    assert!(max - min <= 1, "bounded spread over sustained demand: {turns:?}");
     for count in turns {
-        assert!(count >= rounds / 3, "no key starves: {turns:?}");
+        assert_eq!(count, rounds / 3, "exact equal share: {turns:?}");
     }
-    assert_eq!(turns.iter().sum::<u32>(), rounds + 2);
-    registrations.push(head_registration);
-    activations.push(head_active);
-    drop_registrations(&budget, &keys, registrations, activations);
+    assert_eq!(turns.iter().sum::<u32>(), rounds);
+    drop(activations);
+    drop(registrations);
     assert_eq!(budget.total_charges(), 0);
 }
 
 #[test]
 fn an_idle_fourth_key_toggles_across_releases_without_erasing_rotation() {
-    let budget = capped(3);
-    let head = key(5);
+    let budget = capped(2);
     let keys = [key(6), key(7), key(8)];
     let idle = key(9);
-    // The head key is active but never opens: its unused floor share keeps the program
-    // total below the cap while the pool is full, so refusals record demand. The idle key
-    // stays floorless (weights 2:1:1:1:1 give floors 1:0:0:0:0).
-    let head_registration = budget.register(head, 2).expect("register head");
-    let head_active = head_registration.activate().expect("activate head");
+    // Total 2 with three equal keys plus the idle fourth key: weights 1:1:1:1 over the
+    // active membership give every contender (and the idle key) floor 0, so the whole
+    // total is the shared pool and saturated-pool refusals keep recording demand.
     let registrations: Vec<_> = keys
         .iter()
         .map(|&k| budget.register(k, 1).expect("register"))
@@ -399,71 +414,60 @@ fn an_idle_fourth_key_toggles_across_releases_without_erasing_rotation() {
         assert_eq!(budget.quota(*key), Some(0));
     }
     assert_eq!(budget.quota(idle), Some(0), "the idle key stays floorless");
-    // Replaying the sustained-equality core with an activate/deactivate cycle of the idle
+    // Replay the sustained-equality core with an activate/deactivate cycle of the idle
     // fourth key before every release: activation joins at the active minimum pass and
-    // deactivation removes only the idle key's own (empty) demand, so the demand records
-    // and pass order of the three contenders survive intact and the cycle stays exact.
+    // deactivation removes only the idle key's own (empty) demand, so the contender
+    // passes, demand records, and the exact ascending cycle survive the toggles.
     let now = Instant::now();
     let rounds = 30_u32;
-    let mut held: Vec<ChargeGuard> = Vec::new();
-    let mut turns = [1_u32, 1, 0];
-    // Manually unrolled variant of `rotate_three_equal_keys` with the toggle inserted.
-    held.push(take_pool(&budget, keys[0], now));
-    held.push(take_pool(&budget, keys[1], now));
-    for key in &keys {
-        assert!(matches!(
-            budget.try_charge_at(*key, now),
-            Err(BudgetError::LimitReached)
-        ));
-    }
+    let mut held = vec![
+        take_pool(&budget, keys[0], now),
+        take_pool(&budget, keys[1], now),
+    ];
+    assert!(matches!(
+        budget.try_charge_at(keys[2], now),
+        Err(BudgetError::LimitReached)
+    ));
+    let mut turns = [0_u32; 3];
     for round in 0..rounds {
         // The toggle: activate, then deactivate the idle identity before the release.
         drop(idle_registration.activate().expect("activate idle"));
-        drop(held.remove((round % 2) as usize));
+        drop(held.remove(0));
         let mut served = None;
-        for _ in 0..2 {
-            for (index, key) in keys.iter().enumerate() {
-                if let Ok(guard) = budget.try_charge_at(*key, now) {
+        for (index, key) in keys.iter().enumerate() {
+            match budget.try_charge_at(*key, now) {
+                Ok((guard, _admission)) => {
                     assert!(served.is_none(), "at most one admission per release");
                     served = Some((index, guard));
                 }
-            }
-            if served.is_some() {
-                break;
+                Err(BudgetError::LimitReached) => {}
+                Err(other) => panic!("unexpected budget error: {other:?}"),
             }
         }
         let (index, guard) = served.expect("a freed slot serves a demanding key");
+        // Same exact formula keys[(r+2)%3] as the plain rotation — the idle key joins at
+        // the active minimum pass and leaves only its own empty demand behind, so passes,
+        // demand records, and the rotation survive the toggles.
+        let expected = ((round + 2) % 3) as usize;
+        assert_eq!(index, expected, "exact rotation order across toggles");
         turns[index] += 1;
         held.push(guard);
         assert!(budget.test_pool().0 <= 2, "the pool counter stays bounded");
+        assert_eq!(
+            budget.test_pool().0,
+            held.len() as u64,
+            "the pool counter equals the outstanding pool guards"
+        );
         assert_eq!(budget.total_charges(), 2, "the global bound stays full");
     }
-    // Same exact-cycle hand derivation as the plain rotation: 10 wins each in the phase,
-    // totals 11/11/10, max-min <= 1 across the toggles.
-    let max = turns.iter().max().expect("nonempty");
-    let min = turns.iter().min().expect("nonempty");
-    assert!(max - min <= 1, "tight bounded share across toggles: {turns:?}");
     for count in turns {
-        assert!(count >= rounds / 3, "every key advances: {turns:?}");
+        assert_eq!(count, rounds / 3, "exact equal share across toggles: {turns:?}");
     }
-    assert_eq!(turns.iter().sum::<u32>(), rounds + 2);
     drop(held);
     drop(idle_registration);
-    drop(head_active);
-    drop(head_registration);
-    drop_registrations(&budget, &keys, registrations, activations);
-    assert_eq!(budget.total_charges(), 0);
-}
-
-/// Drops the activations and then the registrations of the joined keys.
-fn drop_registrations(
-    _budget: &Budget,
-    _keys: &[[u8; 32]; 3],
-    registrations: Vec<super::Registration>,
-    activations: Vec<super::Activation>,
-) {
     drop(activations);
     drop(registrations);
+    assert_eq!(budget.total_charges(), 0);
 }
 
 #[test]
@@ -504,7 +508,7 @@ fn a_running_stream_survives_a_rebalance_of_the_membership() {
 }
 
 #[test]
-fn restored_floor_room_admits_directly_and_clears_the_demand() {
+fn restored_floor_room_admits_directly_and_preserves_the_demand() {
     let budget = capped(5);
     let head = key(20);
     let big = key(18);
@@ -550,28 +554,31 @@ fn restored_floor_room_admits_directly_and_clears_the_demand() {
     assert_eq!(budget.test_pool(), (1, 2));
     assert_eq!(budget.total_charges(), 2);
     // `big` is admitted straight through its restored floor room — no pool grant exists
-    // here — and taking the slot clears its demand record.
-    let big_floor = budget
+    // here — and a floor grant takes no pool slot, so its demand record is preserved.
+    let (big_floor, _admission) = budget
         .try_charge_at(big, now)
         .expect("floor room serves big");
     assert_eq!(budget.charges(big), Some(2));
     assert_eq!(budget.total_charges(), 3);
     assert_eq!(budget.test_pool(), (1, 2));
-    assert!(budget.test_demand_at(big).is_none(), "demand is cleared");
+    assert!(budget.test_demand_at(big).is_some(), "a floor grant preserves demand");
     // Releasing the sole remaining `other_floors` guard: that was `other`'s last charge
     // (1 -> 0), above its floor of 0, so the pool counter drops with it (pool state
     // (0, 2)) and one program slot frees.
     let mut other_guards = other_floors;
     drop(other_guards.pop());
     assert_eq!(budget.total_charges(), 2);
-    // `other`'s retry — a zero-floor key with no fresh demanders of its own — is a pool
-    // admission that takes a free pool slot directly: its charge rises 0 -> 1 (pool state
-    // (1, 2), program total 3).
-    let other_pool_retry = budget
-        .try_charge_at(other, now)
+    // `other`'s retry runs exactly one second after `big`'s demand stamp: the record is
+    // stale (the freshness predicate is age < 1 s), so it is pruned lazily by this very
+    // admission and cannot block the zero-floor key, which then takes a free pool slot
+    // directly (pool state (1, 2), program total 3).
+    let later = now + Duration::from_millis(1000);
+    let (other_pool_retry, _admission) = budget
+        .try_charge_at(other, later)
         .expect("the free pool serves the zero-floor key");
     assert_eq!(budget.charges(other), Some(1));
     assert_eq!(budget.test_pool(), (1, 2));
+    assert!(budget.test_demand_at(big).is_none(), "the stale record was pruned lazily");
     drop((big_floor, other_pool_retry, other_guards, big_floors));
     drop(other_active);
     drop(big_active);
@@ -583,37 +590,79 @@ fn restored_floor_room_admits_directly_and_clears_the_demand() {
 }
 
 #[test]
-fn has_room_is_false_when_the_total_is_full_despite_unused_quota() {
-    let budget = capped(4);
-    let heavy = key(17);
-    let light = key(16);
-    // The heavy key joins first and takes the whole total in non-revocable charges.
-    let heavy_registration = budget.register(heavy, 1).expect("register");
-    let heavy_active = heavy_registration.activate().expect("activate");
-    let heavy_guards = take_all(&budget, heavy, 4);
-    assert_eq!(budget.charges(heavy), Some(4));
-    // Activating the light key recomputes membership before any release: the floors
-    // become 2/2, yet the held charges are never revoked, so the heavy key stays at 4
-    // and the light key truly has unused floor quota.
-    let light_registration = budget.register(light, 1).expect("register");
-    let light_active = light_registration.activate().expect("activate");
-    assert_eq!(budget.quota(heavy), Some(2));
-    assert_eq!(budget.quota(light), Some(2));
-    assert_eq!(budget.charges(heavy), Some(4), "held charges are not cut");
-    assert_eq!(budget.charges(light), Some(0));
-    assert_eq!(budget.total_charges(), 4, "the program total is full");
-    // The light key's unused floor quota cannot admit past the full total: both the
-    // probe and the charge must refuse, typed and prompt, with the total unchanged.
-    assert!(!budget.has_room(light), "no room while the total is full");
+fn a_floor_grant_preserves_demand_and_a_fresh_lower_pass_reclaims_the_pool() {
+    let budget = capped(5);
+    let a = key(30);
+    let b = key(31);
+    let a_registration = budget.register(a, 3).expect("register");
+    let b_registration = budget.register(b, 1).expect("register");
+    let a_active = a_registration.activate().expect("activate");
+    let b_active = b_registration.activate().expect("activate");
+    let now = Instant::now();
+    // Weights 3:1 over five: floors floor(15/4) = 3 and floor(5/4) = 1, pool = 5 - 4 = 1.
+    assert_eq!(budget.quota(a), Some(3));
+    assert_eq!(budget.quota(b), Some(1));
+    // Stage 1 — A holds its three floor charges, B its one floor charge plus the single
+    // pool slot: the program total sits full at 5 and the pool state is (1, 1).
+    let mut a_floors = take_all(&budget, a, 3);
+    let b_floor = budget.try_charge(b).expect("the B floor share");
+    let b_pool = take_pool(&budget, b, now);
+    assert_eq!(budget.total_charges(), 5);
+    assert_eq!(budget.test_pool(), (1, 1));
+    // Stage 2 — A refuses above its full floor: the pool is full, which qualifies even
+    // though the total is also full, so a fresh demand record stamped at pass 0 appears.
     assert!(matches!(
-        budget.try_charge(light),
+        budget.try_charge_at(a, now),
         Err(BudgetError::LimitReached)
     ));
+    assert_eq!(budget.test_demand_at(a), Some(now));
+    // Stage 3 — drop and refill one A floor charge: the drop releases only its own total
+    // charge (the three charges sat exactly on the floor, so the pool counter is untouched),
+    // and the refill is a pure floor admission that must NOT clear the demand record.
+    drop(a_floors.pop());
+    assert_eq!(budget.charges(a), Some(2));
     assert_eq!(budget.total_charges(), 4);
-    drop(heavy_guards);
-    drop(light_active);
-    drop(heavy_active);
-    drop(light_registration);
-    drop(heavy_registration);
+    assert_eq!(budget.test_pool(), (1, 1));
+    let (refilled, _admission) = budget
+        .try_charge_at(a, now)
+        .expect("the restored floor room serves A");
+    assert_eq!(budget.charges(a), Some(3));
+    assert_eq!(budget.total_charges(), 5);
+    assert_eq!(budget.test_demand_at(a), Some(now), "a floor grant preserves demand");
+    // Stage 4 — B releases the pool slot (its charge sat above B's floor of 1, so the pool
+    // counter drops with it) and then attempts to retake it: B's pass advanced one full
+    // stride (2^64) through the earlier pool grant while A's fresh demand sits at pass 0,
+    // so B loses the minimum-pass comparison — a qualifying refusal that records B's own
+    // demand and leaves the slot free.
+    drop(b_pool);
+    assert_eq!(budget.test_pool(), (0, 1));
+    assert_eq!(budget.total_charges(), 4);
+    assert!(matches!(
+        budget.try_charge_at(b, now),
+        Err(BudgetError::LimitReached)
+    ));
+    assert_eq!(budget.test_demand_at(b), Some(now));
+    assert_eq!(
+        budget.test_pool(),
+        (0, 1),
+        "the lost comparison leaves the slot free"
+    );
+    // Stage 5 — A takes the pool: the candidate's own record is skipped, so the front is
+    // B's advanced pass and A's pass-0 demand wins the comparison outright. The pool grant
+    // clears A's demand record; B's remains recorded.
+    let (a_pool, _admission) = budget
+        .try_charge_at(a, now)
+        .expect("the fresh lower pass reclaims the pool");
+    assert_eq!(budget.charges(a), Some(4));
+    assert_eq!(budget.total_charges(), 5);
+    assert_eq!(budget.test_pool(), (1, 1));
+    assert!(budget.test_demand_at(a).is_none(), "the pool grant clears A's demand");
+    assert!(budget.test_demand_at(b).is_some(), "B's demand record remains");
+    drop((a_pool, refilled, b_floor, a_floors));
+    drop(b_active);
+    drop(a_active);
+    drop(b_registration);
+    drop(a_registration);
     assert_eq!(budget.total_charges(), 0);
 }
+

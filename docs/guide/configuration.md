@@ -48,12 +48,16 @@ ascending key bytes). Every pool grant advances the winner's pass by `2^64 / wei
 pool is taken in weighted turns by the identities that keep asking; a newly activated identity
 joins at the current minimum pass (it neither jumps ahead nor starves), reweighting changes the
 stride only, and a released pool slot is immediately free — nothing reserves it; only a
-subsequent OPEN takes it. A refusal caused by an unavailable pool slot (or by losing the
-minimum-pass comparison) records one bounded demand entry per identity, stamped at the refusal
-time; an entry stays fresh for 1 second (the demand horizon) and is then ignored and removed
-lazily by the next admission. Progress therefore requires streams ending and retries within
-that horizon: a key whose demand went quiet stops contending one second after its last refused
-open, and a freed slot serves the freshest minimum-pass OPEN. There is no refused-stream queue,
+subsequent OPEN takes it. Above-floor streams are admitted from the shared pool when the
+pool has a free slot and the OPENing key holds the lowest scheduling pass among the fresh
+demanders (ties by ascending key bytes); refusal — which records one bounded demand entry
+per identity, stamped at the refusal time — occurs when the pool is full, when the pass
+comparison is lost, or when the program total is reached. Demand expires at 1 second (the
+demand horizon): an older entry is ignored and removed lazily by the next admission. The
+demand timestamps and that age bound determine freshness only, never rank. Progress
+requires releases and retries within the horizon: a key whose demand went quiet stops
+contending one second after its last refused open, and a freed slot is taken by the
+lowest-pass successful OPEN among candidates and fresh demanders. There is no refused-stream queue,
 no timers, and an OPEN costs one keyed lookup plus one iteration over the recorded demand
 entries — never a scan of all active identities. Membership and weight changes never revoke
 already-running streams: existing above-floor charges stay counted and the pool counter is

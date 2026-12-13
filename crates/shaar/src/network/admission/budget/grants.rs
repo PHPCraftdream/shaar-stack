@@ -9,7 +9,9 @@
 
 use std::sync::{Mutex, MutexGuard};
 
-use super::{Activation, Budget, ChargeGuard, Inner, Registration};
+use super::{
+    above_floor_refusal_qualifies, Activation, Budget, ChargeGuard, Inner, Registration,
+};
 
 /// Locks `state`, recovering from poisoning by taking the guarded data: a prior panic in a
 /// critical section must not turn later use or drops into a panic.
@@ -97,35 +99,17 @@ impl Drop for ChargeGuard {
 }
 
 impl Budget {
-    /// Whether `try_charge(key)` would succeed right now, without taking a charge. The answer can
-    /// change before a later charge; it lets a caller refuse early without a provisional charge
-    /// that another session of the same key could see. It never records demand.
+    /// Whether `try_charge(key)` would succeed right now, without taking a charge. The answer
+    /// can change before a later charge; it lets a caller refuse early without a provisional
+    /// charge that another session of the same key could see. The probe runs the same capped
+    /// admission arithmetic as [`Budget::charge_at`] — one prune-and-front demand scan (not a
+    /// second front-only walk) and the same shared refusal classification — and it records or
+    /// refreshes the key's demand entry on a qualifying above-floor refusal (full pool or lost
+    /// minimum-pass comparison) even when the program total is full. It never takes a charge,
+    /// never advances a pass, and never clears a demand record.
     pub(crate) fn has_room(&self, key: [u8; 32]) -> bool {
-        let inner = self.lock();
-        let Some(account) = inner.accounts.get(&key) else {
-            return false;
-        };
-        if !account.is_active() {
-            return false;
-        }
-        let Some(total) = inner.total else {
-            return true;
-        };
-        if inner.total_charges >= u64::from(total.get()) {
-            return false;
-        }
-        if u64::from(account.charges) < u64::from(account.floor) {
-            return true;
-        }
-        if inner.pool_in_use >= u64::from(inner.pool) {
-            return false;
-        }
-        let now = inner.now();
-        let wins = match inner.fresh_demand_front(now) {
-            Some(front) => (account.pass, key) <= front,
-            None => true,
-        };
-        wins && account.pass.checked_add(account.stride()).is_some()
+        let mut guard = self.lock();
+        has_room(&mut guard, key)
     }
 
     /// The cached floor of `key`, or `None` when it is not registered.
@@ -142,6 +126,41 @@ impl Budget {
     pub(crate) fn total_charges(&self) -> u64 {
         self.lock().total_charges
     }
+}
+
+/// Shared probe body of [`Budget::has_room`]: mirrors [`Budget::charge_at`] on a mutable
+/// `Inner` without taking a charge. Above-floor candidates classify through the same refusal
+/// helper as the charging path and record demand on a qualifying cause, so a probe can never
+/// make a later charge more permissive than a charge itself would have been.
+fn has_room(inner: &mut Inner, key: [u8; 32]) -> bool {
+    // Copy the candidate scalars out so the account borrow ends before the demand map is
+    // pruned or mutated; the `accounts` and `demand` borrows stay disjoint.
+    let (charges, floor, pass, weight) = match inner.accounts.get(&key) {
+        None => return false,
+        Some(account) if !account.is_active() => return false,
+        Some(account) => (account.charges, account.floor, account.pass, account.weight),
+    };
+    let Some(total) = inner.total else {
+        return true;
+    };
+    let now = inner.now();
+    // One prune-and-front demand scan, exactly as in the charging path; stale records are
+    // dropped here too, so a probe keeps the demand map clean.
+    let front = inner.prune_and_front(now, &key);
+    let total_full = inner.total_charges >= u64::from(total.get());
+    if u64::from(charges) < u64::from(floor) {
+        // A floor candidate needs only program-total room; it never records demand.
+        return !total_full;
+    }
+    if above_floor_refusal_qualifies(inner.pool_in_use, inner.pool, pass, key, front) {
+        // Qualifying cause: record or refresh the demand even when the total is also full.
+        inner.demand.insert(key, now);
+        return false;
+    }
+    // Pool space free and the comparison won: only the full program total can refuse, and
+    // that refusal alone creates no demand. Fail closed on a pass-advance overflow.
+    let stride = (1_u128 << 64) / u128::from(weight.max(1));
+    !total_full && pass.checked_add(stride).is_some()
 }
 
 impl std::fmt::Debug for Budget {

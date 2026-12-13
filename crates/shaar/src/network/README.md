@@ -109,8 +109,8 @@ keeps the charge until it is dropped, also after the connection has ended; a
 finite budget affects only newly admitted streams, never streams already
 admitted. While all 16 slots are busy, the accept loop admits at most one
 additional bounded setup-only OPEN: it reads the request, is refused with status
-3 at once when the budget has no room (a read-only probe; a charge is never
-taken just to wait), and otherwise waits inside its setup deadline for a free
+3 at once when the budget has no room (a read-only probe; it never takes a charge just to wait),
+and otherwise waits inside its setup deadline for a free
 slot and charges at the actual admission, so local slot backpressure never
 surfaces as a false quota response to the peer. That extra worker never becomes
 a seventeenth concurrent service worker, and it frees the extra flag as soon as

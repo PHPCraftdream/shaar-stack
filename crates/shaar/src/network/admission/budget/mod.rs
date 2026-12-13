@@ -11,23 +11,27 @@
 //! `floor(total * weight / active weight sum)` is admitted whenever the global total has room;
 //! (2) pool admission — the unreserved shared remainder `pool = total - sum(floors)` is taken
 //! only while `pool_in_use < pool` and only by the key with the minimum pass among the candidate
-//! plus the currently fresh demanders (ties by ascending key bytes). Floors are recomputed on
-//! activation, reweight and deactivation; the pool counter counts outstanding current-generation
-//! charges above the current floors, is recomputed exactly on every rebalance, and is adjusted on
-//! current-generation drops. A released pool slot is immediately free — nothing reserves it; only
-//! a subsequent OPEN takes it. Nonrevocable survivors of a rebalance may temporarily push the
+//! plus the currently fresh demanders (ties by ascending key bytes); the lowest pass wins, and
+//! demand timestamps only establish freshness (younger than [`DEMAND_HORIZON`]), never rank.
+//! Above-floor streams may also be admitted from the unreserved pool or through restored floor
+//! room; a candidate is refused when the shared pool is full, when it loses the minimum-pass
+//! comparison, or when the program total is full — progress then needs releases and retries
+//! within the freshness horizon. Floors are recomputed on activation, reweight and deactivation;
+//! the pool counter counts outstanding current-generation charges above the current floors,
+//! is recomputed exactly on every rebalance, and is adjusted on current-generation drops.
+//! A released pool slot is immediately free — nothing reserves it; only a subsequent OPEN takes
+//! it. Nonrevocable survivors of a rebalance may temporarily push the
 //! pool counter above the pool, but new admissions always require `pool_in_use < pool`.
 //!
 //! Demand is one bounded record per identity (`BTreeMap<[u8; 32], Instant>`), overwritten on
 //! every refusal of an above-floor candidate caused by a full shared pool or by losing the
 //! minimum-pass comparison — including when the program total is full at the same time — and
-//! fresh iff younger than [`DEMAND_HORIZON`]. A refusal caused solely by a full program total,
-//! with pool space free and the candidate winning the comparison, never creates demand.
-//! Expired records are ignored and removed lazily during the next admission; there is no
-//! refused-stream queue, no timers, no threads. An OPEN
+//! fresh iff younger than [`DEMAND_HORIZON`] — timestamps never rank, they only gate freshness.
+//! A refusal caused solely by a full program total, with pool space free and the candidate
+//! winning the comparison, never creates demand. Expired records are ignored and removed lazily
+//! during the next admission; there is no refused-stream queue, no timers, no threads. An OPEN
 //! costs one account-keyed lookup plus one iteration over the demand records only — bounded by
 //! the number of recorded demanders, never a scan or sort of all active identities.
-//!
 //! Each account holds a `u128` pass; every pool grant advances it by
 //! `stride = 2^64 / weight`. A newly activated key joins at the minimum pass among the existing
 //! active keys (or zero), so it neither jumps ahead nor starves. Reweighting changes the stride
@@ -211,30 +215,6 @@ impl Inner {
         front
     }
 
-    /// The minimum `(pass, key)` over the currently fresh demand records — the pool front —
-    /// without pruning or skipping any key. Used by the read-only [`Budget::has_room`] path,
-    /// which needs no pruning; the admission path prunes and computes the front in one
-    /// traversal instead (see [`Inner::prune_and_front`]). Iterates only the demand records,
-    /// so the bound is the number of recorded demanders, not the number of active identities.
-    /// `None` when no fresh demand exists.
-    fn fresh_demand_front(&self, now: Instant) -> Option<(u128, [u8; 32])> {
-        let mut front: Option<(u128, [u8; 32])> = None;
-        for (key, at) in &self.demand {
-            if !Self::is_fresh(*at, now) {
-                continue;
-            }
-            let Some(account) = self.accounts.get(key) else {
-                continue;
-            };
-            let candidate = (account.pass, *key);
-            front = Some(match front {
-                Some(current) if current <= candidate => current,
-                _ => candidate,
-            });
-        }
-        front
-    }
-
     /// Recomputes the cached floor shares and the pool counters from the active set: the exact
     /// proportional `total * weight / sum` when integral, the floor of that quotient otherwise.
     /// `pool = total - sum(floors)` (zero for an exact split) and `pool_in_use` is recomputed
@@ -268,6 +248,27 @@ impl Inner {
         self.pool_in_use = above;
         self.demand.retain(|key, _| self.accounts.contains_key(key));
     }
+}
+
+/// Shared above-floor refusal classification for both capped entry points — the charging path
+/// ([`Budget::charge_at`]) and the read-only probe ([`Budget::has_room`]). The refusal
+/// qualifies as demand exactly when its cause is a full shared pool (`pool_in_use >= pool`)
+/// or the candidate losing the `(pass, key)` minimum comparison against the fresh demand
+/// front (ties by ascending key bytes). A full program total alone never qualifies: with
+/// pool space free and the comparison won, the refusal records no demand.
+fn above_floor_refusal_qualifies(
+    pool_in_use: u64,
+    pool: u32,
+    pass: u128,
+    key: [u8; 32],
+    front: Option<(u128, [u8; 32])>,
+) -> bool {
+    let pool_full = pool_in_use >= u64::from(pool);
+    let wins = match front {
+        Some(front) => (pass, key) <= front,
+        None => true,
+    };
+    pool_full || !wins
 }
 
 /// The admission classification observed atomically with a successful charge: `before` is the
@@ -431,14 +432,14 @@ impl Budget {
     /// Like [`Budget::try_charge`], but returns the admission classification read inside the
     /// same critical section that successfully increments the charges: `before` live charges of
     /// the key preceded this one and `quota` is its floor share, or the effective uncapped limit
-    /// (`u32::MAX`) when the total is uncapped. `NotRegistered` and `NotActive` refusals do
-    /// not create or refresh a demand record for the key, but because the underlying
-    /// [`Budget::charge_at`] lazily prunes stale demand records in the same single scan
-    /// that computes the pool front (see [`Inner::prune_and_front`]), such a capped admission
-    /// attempt may still prune other stale demand entries; the
-    /// key's own charge state is untouched. A refusal of an above-floor candidate caused
-    /// by a full shared pool or a lost minimum-pass comparison records one bounded demand
-    /// entry for the key, stamped at the admission time; no refused stream is queued.
+    /// (`u32::MAX`) when the total is uncapped. `NotRegistered` and `NotActive` refusals do not
+    /// create or refresh a demand record for the key, but because the underlying
+    /// [`Budget::charge_at`] lazily prunes stale demand records in the same single scan that
+    /// computes the pool front (see [`Inner::prune_and_front`]), such a capped admission attempt
+    /// may still prune other stale demand entries; the key's own charge state is untouched.
+    /// A refusal of an above-floor candidate caused by a full shared pool or a lost minimum-pass
+    /// comparison records one bounded demand entry for the key, stamped at the admission time;
+    /// no refused stream is queued.
     pub(crate) fn try_charge_counted(
         &self,
         key: [u8; 32],
@@ -499,16 +500,14 @@ impl Budget {
             let floor_room = u64::from(account.charges) < u64::from(account.floor);
             let mut next_pass: Option<u128> = None;
             if !floor_room {
-                // Above-floor candidate: classify the refusal by its actual cause. A full
-                // shared pool or a lost minimum-pass comparison qualifies as demand — even
-                // when the program total is also full; a refusal caused only by the total
-                // cap (pool space free and the candidate winning) records no demand.
-                let pool_full = inner.pool_in_use >= u64::from(inner.pool);
-                let wins = match front {
-                    Some(front) => (account.pass, key) <= front,
-                    None => true,
-                };
-                if pool_full || !wins {
+                // Above-floor candidate: classify the refusal by its actual cause through the
+                // shared helper (also used by the `has_room` probe). A full shared pool or a
+                // lost minimum-pass comparison qualifies as demand — even when the program
+                // total is also full; a refusal caused only by the total cap (pool space free
+                // and the candidate winning) records no demand.
+                let (pool_in_use, pool) = (inner.pool_in_use, inner.pool);
+                let pass = account.pass;
+                if above_floor_refusal_qualifies(pool_in_use, pool, pass, key, front) {
                     // One bounded record per identity, stamped at this refusal time.
                     inner.demand.insert(key, now);
                     return Err(BudgetError::LimitReached);
@@ -539,11 +538,13 @@ impl Budget {
             if let Some(np) = next_pass {
                 account.pass = np;
             }
-            // Taking any slot clears the identity's own demand record.
-            inner.demand.remove(&key);
             if u64::from(account.charges) > u64::from(account.floor) {
-                // The charge occupies one shared pool slot.
+                // The charge occupies one shared pool slot; taking it clears the identity's own
+                // demand record. A floor admission takes no pool slot, so its demand record is
+                // intentionally preserved (a floor grant must not erase the very evidence that
+                // the key demanded a pool slot).
                 inner.pool_in_use += 1;
+                inner.demand.remove(&key);
             }
             inner.total_charges += 1;
             return Ok((
@@ -622,7 +623,7 @@ impl Registration {
             return Err(BudgetError::NotRegistered);
         };
         let first_activation = account.activations == 0;
-        let mut minimum = None;
+        let mut minimum: Option<u128> = None;
         if first_activation {
             // A newly activated identity joins at the minimum pass over the other active keys
             // (zero when none), so it cannot jump ahead of an earlier contender and cannot
