@@ -231,8 +231,10 @@ async fn shared_supervisor_scenario(forced_helper_failures: usize) {
         "A's outcome is received"
     );
     // Cancelling A's wait loses nothing: the resumed call below still
-    // returns the original error.
-    let _ = poll_wait_once_and_drop(&mut a);
+    // returns the original error. A's own teardown no longer waits for the
+    // shared slot, so this single poll may already finish the wait: then it
+    // carries the outcome itself.
+    let first_wait = poll_wait_once_and_drop(&mut a);
     assert!(!b_end.load(Ordering::SeqCst), "B is still live");
     // B stops and ends while A's closure still holds the slot.
     b.request_stop();
@@ -254,7 +256,10 @@ async fn shared_supervisor_scenario(forced_helper_failures: usize) {
     assert_eq!(counters().2, 1, "one join helper started for the host");
     assert_eq!(counters().3, 1, "the shared host was joined once");
     // Cancelling then resuming A's wait keeps the original error.
-    let outcome_a = timeout(WAIT, a.wait()).await.expect("A's wait finishes");
+    let outcome_a = match first_wait {
+        Poll::Ready(outcome) => outcome,
+        Poll::Pending => timeout(WAIT, a.wait()).await.expect("A's wait finishes"),
+    };
     assert!(
         matches!(&outcome_a, Err(SdkError::Setup(text)) if text.contains("distinctive")),
         "the original error is returned once: {outcome_a:?}"
@@ -534,6 +539,7 @@ fn concurrent_first_starts_create_one_supervisor() {
 #[ignore = "runs only as a spawned child process"]
 async fn concurrent_first_starts_create_one_supervisor_child() {
     assert_eq!(std::env::var(CHILD_ENV).as_deref(), Ok("race"));
+    assert!(probe::pin_test_layout(1, 2), "the private layout is pinned");
     let (a, b, c, d) = tokio::join!(
         spawn("reaping-race-a", None, waiter_build(None)),
         spawn("reaping-race-b", None, waiter_build(None)),

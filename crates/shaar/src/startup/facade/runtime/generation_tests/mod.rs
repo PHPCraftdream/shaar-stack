@@ -301,6 +301,11 @@ async fn infrastructure_failures_stay_typed_child() {
         matches!(&error, SdkError::Setup(text) if text.contains("could not start the shared host")),
         "{error:?}"
     );
+    // The supervisor thread notes its own start: wait for that receipt.
+    bounded("the supervisor start is receipted", async {
+        await_receipt(|| probe::SUPERVISOR_STARTS.load(Ordering::SeqCst) >= 1).await
+    })
+    .await;
     let (supervisors, hosts, _, _, runtimes) = counters();
     assert_eq!(
         (supervisors, hosts, runtimes),
@@ -366,19 +371,22 @@ async fn concurrent_first_starts_child() {
     for role in [a, b, c, d] {
         running.push(role.expect("the role starts"));
     }
-    let (supervisors, hosts, workers, roles, runtimes) = counters();
+    let (supervisors, hosts, _, roles, runtimes) = counters();
     assert_eq!(
         (supervisors, hosts, roles, runtimes),
         (1, 1, 0, 1),
         "one shared generation under a start race"
     );
-    assert_eq!(workers, 1, "the synthetic race uses no blocking slots");
     for role in running.iter_mut() {
         role.request_stop();
         bounded("the joined stop resolves", role.wait())
             .await
             .expect("the role ends cleanly");
     }
+    // The worker thread notes its own start asynchronously: read it only after
+    // the joined teardown, when the one worker has necessarily started.
+    let (_, _, workers, _, _) = counters();
+    assert_eq!(workers, 1, "one shared runtime worker thread");
 }
 
 #[test]
