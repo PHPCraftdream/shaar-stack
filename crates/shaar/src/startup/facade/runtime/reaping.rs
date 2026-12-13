@@ -19,12 +19,24 @@ pub(super) enum Reaping {
         id: u64,
         handle: JoinHandle<()>,
         joined: oneshot::Sender<JoinResult>,
+        /// Completes after the join acknowledgement, once the thread is really
+        /// joined. Only the shared host generation thread sets it, so the
+        /// next generation cannot start before this one is fully joined.
+        host_done: Option<oneshot::Sender<()>>,
+        /// The durable generation-specific teardown owner (the shared host's
+        /// only): runs on the supervisor thread with the join result BEFORE
+        /// the acknowledgement is sent, so the generation's idle publication
+        /// happens on every path, independent of any awaiting caller.
+        flip: Option<Flip>,
     },
     /// The role closure and runtime have been dropped, but the OS thread may
     /// still be running TLS destructors. The supervisor must use a helper join
     /// after this signal.
     Exited { id: u64 },
 }
+
+/// A join completion published before the acknowledgement.
+pub(super) type Flip = Box<dyn FnOnce(JoinResult) + Send + 'static>;
 
 static SUPERVISOR: Mutex<Option<Sender<Reaping>>> = Mutex::new(None);
 static NEXT_ROLE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -83,23 +95,33 @@ fn supervise(receiver: Receiver<Reaping>) {
                 Err(RecvTimeoutError::Disconnected) => break,
             }
         };
-        for (handle, joined) in std::mem::take(&mut stranded) {
-            stranded.extend(dispatch_role_join(handle, joined));
+        for (handle, joined, host_done, flip) in std::mem::take(&mut stranded) {
+            stranded.extend(dispatch_role_join(handle, joined, host_done, flip));
         }
         let Some(message) = message else {
             continue;
         };
         match message {
-            Reaping::Register { id, handle, joined } => {
+            Reaping::Register {
+                id,
+                handle,
+                joined,
+                host_done,
+                flip,
+            } => {
                 if exited.remove(&id) {
-                    stranded.extend(dispatch_role_join(handle, joined));
+                    stranded.extend(dispatch_role_join(handle, joined, host_done, flip));
                 } else {
                     // Role ids are unique, but never replace a stored handle.
-                    waiting.entry(id).or_insert((handle, joined));
+                    waiting
+                        .entry(id)
+                        .or_insert((handle, joined, host_done, flip));
                 }
             }
             Reaping::Exited { id } => match waiting.remove(&id) {
-                Some((handle, joined)) => stranded.extend(dispatch_role_join(handle, joined)),
+                Some((handle, joined, host_done, flip)) => {
+                    stranded.extend(dispatch_role_join(handle, joined, host_done, flip))
+                }
                 None => {
                     exited.insert(id);
                 }
@@ -108,11 +130,23 @@ fn supervise(receiver: Receiver<Reaping>) {
     }
 }
 
-/// Result of joining a role thread.
-type WaitingRole = (JoinHandle<()>, oneshot::Sender<JoinResult>);
+/// Result of joining a thread.
+type WaitingRole = (
+    JoinHandle<()>,
+    oneshot::Sender<JoinResult>,
+    Option<oneshot::Sender<()>>,
+    Option<Flip>,
+);
 
-/// Joins a role thread and reports its panic status on the acknowledgement.
-fn join_role(handle: JoinHandle<()>, joined: oneshot::Sender<JoinResult>) {
+/// Joins a thread and reports its panic status on the acknowledgement; the
+/// optional `host_done` receipt completes only after the join really returned,
+/// and the optional `flip` publishes first, before the acknowledgement.
+fn join_role(
+    handle: JoinHandle<()>,
+    joined: oneshot::Sender<JoinResult>,
+    host_done: Option<oneshot::Sender<()>>,
+    flip: Option<Flip>,
+) {
     let joined_with = handle.join();
     let result = if joined_with.is_ok() {
         JoinResult::Clean
@@ -120,7 +154,14 @@ fn join_role(handle: JoinHandle<()>, joined: oneshot::Sender<JoinResult>) {
         JoinResult::Panicked
     };
     note_join();
+    if let Some(flip) = flip {
+        flip(result);
+    }
     let _ = joined.send(result);
+    if let Some(done) = host_done {
+        let _ = done.send(());
+    }
+    note_thread_end("shaar-role-join");
     // The panic payload is dropped after the acknowledgement; a destructor that panics
     // must not lose it.
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(joined_with)));
@@ -132,17 +173,19 @@ fn join_role(handle: JoinHandle<()>, joined: oneshot::Sender<JoinResult>) {
 fn dispatch_role_join(
     handle: JoinHandle<()>,
     joined: oneshot::Sender<JoinResult>,
+    host_done: Option<oneshot::Sender<()>>,
+    flip: Option<Flip>,
 ) -> Option<WaitingRole> {
-    let pending = Arc::new(Mutex::new(Some((handle, joined))));
+    let pending = Arc::new(Mutex::new(Some((handle, joined, host_done, flip))));
     let helper_pending = Arc::clone(&pending);
     let spawned = spawn_join_helper(move || {
         note_thread_start("shaar-role-join");
-        let (handle, joined) = helper_pending
+        let (handle, joined, host_done, flip) = helper_pending
             .lock()
             .expect("the join helper slot is not poisoned")
             .take()
             .expect("the join helper owns its role");
-        join_role(handle, joined);
+        join_role(handle, joined, host_done, flip);
     });
     if spawned {
         return None;
@@ -197,4 +240,29 @@ pub(super) fn note_thread_start(name: &str) {
 pub(super) fn note_join() {
     #[cfg(test)]
     super::probe::note_join();
+}
+
+/// Counts a shared-runtime thread start (tokio `on_thread_start` hook):
+/// task workers AND blocking-pool threads fire it and share the
+/// `runtime-thread` probe class, so the blocking pool's OS lifetimes are
+/// receipted by real start/stop hooks.
+pub(super) fn note_worker_start() {
+    #[cfg(test)]
+    super::probe::note_thread_start("shaar-gen-worker");
+}
+
+/// Signals that one shared-runtime thread really ended (tokio fires this
+/// `on_thread_stop` hook for task workers and blocking-pool threads alike;
+/// per-thread-id retirement in the probe class).
+pub(super) fn note_worker_stop() {
+    #[cfg(test)]
+    super::probe::note_thread_end("shaar-gen-worker");
+}
+
+/// Signals that one of our named threads really ended (receipts only).
+pub(super) fn note_thread_end(name: &str) {
+    #[cfg(test)]
+    super::probe::note_thread_end(name);
+    #[cfg(not(test))]
+    let _ = name;
 }

@@ -1,8 +1,10 @@
 //! The shared process-wide join supervisor: real thread starts and joins, with
 //! each scenario isolated in a child process so process-global counters stay
 //! uncontaminated. Seed cohort 0xC1-0xC6 and marker bytes remain unique.
-//! Counters mean real supervisor starts, role-thread starts, transient
-//! exit-time helper starts, and role-thread joins, respectively.
+//! Counters mean real supervisor starts, per-role thread starts (always zero
+//! under the shared generation), transient exit-time helper starts, and
+//! thread joins (one per generation drain, for the shared host thread).
+//! The shared host starts are observed through `probe::HOST_THREAD_STARTS`.
 
 use std::cell::RefCell;
 use std::future::Future;
@@ -45,7 +47,7 @@ const RACE_CHILD: &str =
 const THREADS_CHILD: &str =
     "startup::facade::tests::direct::reaping::program_threads_is_still_refused_child";
 const EARLY_EXIT_CHILD: &str =
-    "startup::facade::tests::direct::reaping::exit_before_registration_is_still_joined_child";
+    "startup::facade::tests::direct::reaping::nothing_starts_before_admission_child";
 
 fn run_child(name: &str, marker: &str) {
     let executable = std::env::current_exe().expect("locate the test harness executable");
@@ -59,8 +61,9 @@ fn run_child(name: &str, marker: &str) {
     crate::startup::tests::child_support::run_bounded_child(&mut command, name, CHILD_DEADLINE);
 }
 
-/// Set in the destructor of a thread-local of the role thread, which runs only
-/// when that OS thread itself ends — including during unwind after a panic.
+/// Set in the destructor of a thread-local of the shared host thread, which
+/// runs only when that OS thread itself ends — including during unwind after
+/// a panic. Roles install it to witness the host exit they rode on.
 struct ThreadEnd(Arc<AtomicBool>);
 
 impl Drop for ThreadEnd {
@@ -71,37 +74,6 @@ impl Drop for ThreadEnd {
 
 thread_local! {
     static ROLE_THREAD_END: RefCell<Option<ThreadEnd>> = const { RefCell::new(None) };
-    static ROLE_THREAD_END_GATE: RefCell<Option<GatedThreadEnd>> = const { RefCell::new(None) };
-}
-
-struct GatedThreadEnd {
-    ended: Arc<AtomicBool>,
-    entered: Option<oneshot::Sender<()>>,
-    gate: std::sync::mpsc::Receiver<()>,
-}
-
-impl Drop for GatedThreadEnd {
-    fn drop(&mut self) {
-        if let Some(entered) = self.entered.take() {
-            let _ = entered.send(());
-        }
-        let _ = self.gate.recv();
-        self.ended.store(true, Ordering::SeqCst);
-    }
-}
-
-fn arm_gated_witness(
-    flag: &Arc<AtomicBool>,
-    entered: oneshot::Sender<()>,
-    gate: std::sync::mpsc::Receiver<()>,
-) {
-    ROLE_THREAD_END_GATE.with(|slot| {
-        *slot.borrow_mut() = Some(GatedThreadEnd {
-            ended: Arc::clone(flag),
-            entered: Some(entered),
-            gate,
-        });
-    });
 }
 
 fn arm_witness(flag: &Arc<AtomicBool>) {
@@ -168,17 +140,21 @@ fn counters() -> (usize, usize, usize, usize) {
     )
 }
 
+fn host_starts() -> usize {
+    probe::HOST_THREAD_STARTS.load(Ordering::SeqCst)
+}
+
 #[test]
 fn two_roles_share_one_supervisor() {
     run_child(ACCEPTANCE_CHILD, "acceptance");
 }
 
 /// The acceptance scenario: two concurrently booted roles share one
-/// supervisor. A reports an error, then its TLS destructor is held at a gate;
-/// B's normal wait completes while A is still held, then A completes after
-/// release. The A wait is cancelled and resumed, preserving its outcome.
-/// Catches: a shared supervisor blocked in A's join, a helper created before
-/// exit, lost role exit, multiple supervisors, or a lost/corrupt outcome.
+/// supervisor and one shared host. A reports an error while its blocking
+/// closure holds a shared slot; B's normal stop completes, and B's joined
+/// acknowledgement (the drain trigger) follows the release and the host join.
+/// Catches: a shared supervisor blocked in one role, multiple supervisors, or
+/// a lost/corrupt outcome.
 #[tokio::test]
 #[ignore = "runs only as a spawned child process"]
 async fn two_roles_share_one_supervisor_child() {
@@ -192,9 +168,9 @@ fn a_failed_helper_spawn_never_blocks_another_role() {
 }
 
 /// The acceptance scenario with the first two join-helper spawns refused, as under thread
-/// exhaustion: the stranded role A is retried on a tick and never joined in place, so B's
-/// wait completes while A is still held in its TLS destructor.
-/// Catches: a supervisor that falls back to joining a role itself when the helper cannot start.
+/// exhaustion: the stranded host join is retried on a tick, so B's joined
+/// acknowledgement still completes after the retries succeed.
+/// Catches: a supervisor that falls back to joining the host itself when the helper cannot start.
 #[tokio::test]
 #[ignore = "runs only as a spawned child process"]
 async fn a_failed_helper_spawn_never_blocks_another_role_child() {
@@ -207,26 +183,27 @@ async fn a_failed_helper_spawn_never_blocks_another_role_child() {
 
 async fn shared_supervisor_scenario(forced_helper_failures: usize) {
     assert_eq!(counters(), (0, 0, 0, 0), "the child starts fresh");
+    assert_eq!(host_starts(), 0, "no host yet");
     probe::force_helper_spawn_failures(forced_helper_failures);
-    let (a_gate_open, a_gate) = std::sync::mpsc::channel::<()>();
     let (shutdown_open, shutdown_gate) = std::sync::mpsc::channel::<()>();
     let (shutdown_started_tx, shutdown_started_rx) = oneshot::channel::<()>();
-    let (a_entered_tx, a_entered_rx) = oneshot::channel::<()>();
-    let a_end = Arc::new(AtomicBool::new(false));
     let b_end = Arc::new(AtomicBool::new(false));
-    let a_end_for_role = Arc::clone(&a_end);
     let build_a = move |_stop: Stop, mut ready: Ready<()>| {
-        let end_flag = Arc::clone(&a_end_for_role);
-        let gate = a_gate;
         let shutdown_gate = shutdown_gate;
         let shutdown_started_tx = shutdown_started_tx;
         Box::pin(async move {
-            arm_gated_witness(&end_flag, a_entered_tx, gate);
-            tokio::task::spawn_blocking(move || {
+            // Raw app work, INTENTIONALLY detached per the F2 contract: it
+            // carries no sink context and no per-role activity lease, so the
+            // generation tracks it only through the runtime drop's join of
+            // the blocking pool. The handle is dropped explicitly (not as a
+            // bare expression statement) to make the detachment auditable.
+            let job = tokio::task::spawn_blocking(move || {
                 let _ = shutdown_started_tx.send(());
                 let _ = shutdown_gate.recv();
             });
-            // Hold runtime teardown after the outcome, but before OS-thread exit.
+            drop(job);
+            // Hold the shared blocking slot after the outcome, so the
+            // generation teardown cannot finish until the gate opens.
             shutdown_started_rx.await.expect("the blocking task starts");
             ready.announce(Ok(()));
             Err(SdkError::Setup("A distinctive reaping error"))
@@ -241,67 +218,47 @@ async fn shared_supervisor_scenario(forced_helper_failures: usize) {
     let mut a = a.expect("role A starts");
     let (supervisors, roles, joiners, joins) = counters();
     assert_eq!(supervisors, 1, "exactly one supervisor start");
-    assert_eq!(roles, 2, "two role threads started");
+    assert_eq!(roles, 0, "roles never own OS threads");
+    assert_eq!(host_starts(), 1, "one shared host");
     assert_eq!(joiners, 0, "no helper starts before a role exits");
-    assert_eq!(joins, 0, "no role has ended yet");
+    assert_eq!(joins, 0, "no thread has been joined yet");
     let mut b = b.expect("role B starts");
-    // A reports its distinctive error while the gate holds its runtime open.
+    // A reports its distinctive error while its closure holds the slot.
     assert!(
         timeout(WAIT, a.receive_outcome())
             .await
             .expect("A reports before teardown"),
         "A's outcome is received"
     );
-    // Cancelling A's wait parks it on the join: A's thread is still held.
-    assert!(
-        poll_wait_once_and_drop(&mut a).is_pending(),
-        "A's wait parks on the join"
-    );
-    assert!(
-        !a_end.load(Ordering::SeqCst),
-        "A's destructor is not running"
-    );
-    assert_eq!(
-        counters().2,
-        0,
-        "no helper before A's TLS destructor starts"
-    );
-    assert_eq!(counters().3, 0, "A has not been joined");
-    shutdown_open.send(()).expect("runtime teardown proceeds");
-    timeout(WAIT, a_entered_rx)
-        .await
-        .expect("A's actual TLS destructor is entered")
-        .expect("the destructor signals its entry");
-    // B stops and joins normally while A's TLS destructor remains held.
+    // Cancelling A's wait loses nothing: the resumed call below still
+    // returns the original error.
+    let _ = poll_wait_once_and_drop(&mut a);
+    assert!(!b_end.load(Ordering::SeqCst), "B is still live");
+    // B stops and ends while A's closure still holds the slot.
     b.request_stop();
-    let outcome_b = timeout(WAIT, b.wait())
+    assert!(
+        timeout(WAIT, b.receive_outcome())
+            .await
+            .expect("B's outcome arrives while A's closure still blocks"),
+        "B's outcome is received"
+    );
+    assert_eq!(counters().3, 0, "no thread join before the drain");
+    // B is the drain trigger: the runtime drop joins A's held closure, so the
+    // release must come before B's joined acknowledgement.
+    shutdown_open.send(()).expect("the slot gate opens");
+    timeout(WAIT, b.wait())
         .await
-        .expect("B's joined wait completes");
-    assert!(outcome_b.is_ok(), "B ended cleanly: {outcome_b:?}");
-    assert!(b_end.load(Ordering::SeqCst), "B's thread really ended");
-    assert!(
-        !a_end.load(Ordering::SeqCst),
-        "A remains held in its TLS destructor"
-    );
-    assert!(counters().2 >= 1, "A's helper started while B progressed");
-    assert_eq!(counters().3, 1, "only B was joined while A is held");
+        .expect("B's joined wait completes")
+        .expect("B ended cleanly");
+    assert!(b_end.load(Ordering::SeqCst), "B's witness ran on the host");
+    assert_eq!(counters().2, 1, "one join helper started for the host");
+    assert_eq!(counters().3, 1, "the shared host was joined once");
     // Cancelling then resuming A's wait keeps the original error.
-    assert!(
-        poll_wait_once_and_drop(&mut a).is_pending(),
-        "A's resumed wait remains pending while its destructor is held"
-    );
-    a_gate_open.send(()).expect("the TLS destructor gate opens");
     let outcome_a = timeout(WAIT, a.wait()).await.expect("A's wait finishes");
     assert!(
         matches!(&outcome_a, Err(SdkError::Setup(text)) if text.contains("distinctive")),
         "the original error is returned once: {outcome_a:?}"
     );
-    assert!(
-        a_end.load(Ordering::SeqCst),
-        "A's wait returned only after its TLS destructor completed"
-    );
-    let (_, _, _, joins) = counters();
-    assert_eq!(joins, 2, "both role threads were joined once");
     assert!(matches!(a.wait().await, Err(SdkError::Closed)));
 }
 
@@ -310,8 +267,10 @@ fn a_failed_boot_joins_its_thread() {
     run_child(FAILED_BOOT_CHILD, "failed-boot");
 }
 
-/// A boot that announces a startup error is joined after the boot thread exits
-/// and before `spawn` returns. The test checks real helper starts and joins.
+/// A boot that announces a startup error is admitted, its role task really
+/// ends, and the error is reported after the role's join receipt. The test
+/// checks real host starts and the supervisor's host join.
+/// Catches: the old detached role on boot cancellation and a lost error.
 #[tokio::test]
 #[ignore = "runs only as a spawned child process"]
 async fn a_failed_boot_joins_its_thread_child() {
@@ -336,15 +295,26 @@ async fn a_failed_boot_joins_its_thread_child() {
         matches!(&error, SdkError::Setup(text) if text.contains("refused")),
         "{error:?}"
     );
-    assert!(end.load(Ordering::SeqCst), "the role thread really ended");
     let (supervisors, roles, joiners, joins) = counters();
     assert_eq!(supervisors, 1, "one supervisor");
-    assert_eq!(roles, 1, "one role thread started");
+    assert_eq!(roles, 0, "roles never own OS threads");
+    assert_eq!(host_starts(), 1, "one shared host");
+    assert_eq!(joins, 1, "the failed boot's host was joined");
     assert!(
         joiners <= joins,
         "helper starts do not exceed completed role joins"
     );
-    assert_eq!(joins, 1, "the failed boot was joined");
+    // A waiter role rides the next generation only after the failed boot's
+    // host is really joined; its host-thread TLS destructor then has run.
+    let mut drainer = spawn("reaping-failed-boot-drainer", None, waiter_build(None))
+        .await
+        .expect("the next role starts after the failed boot drained");
+    drainer.request_stop();
+    timeout(WAIT, drainer.wait())
+        .await
+        .expect("the drainer joins")
+        .expect("the drainer ends cleanly");
+    assert!(end.load(Ordering::SeqCst), "the host really ended");
 }
 
 #[test]
@@ -400,12 +370,13 @@ async fn cancelled_boot_join_goes_to_the_supervisor_child() {
     await_join_count(1).await;
     let (supervisors, roles, joiners, joins) = counters();
     assert_eq!(supervisors, 1, "one supervisor");
-    assert_eq!(roles, 1, "one role thread started");
+    assert_eq!(roles, 0, "roles never own OS threads");
+    assert_eq!(host_starts(), 1, "one shared host");
     assert!(
         joiners <= joins,
         "helper starts do not exceed completed role joins"
     );
-    assert_eq!(joins, 1, "one role thread was joined");
+    assert_eq!(joins, 1, "the cancelled boot's host was joined");
 }
 
 #[test]
@@ -447,12 +418,13 @@ async fn panicking_role_join_reaches_the_supervisor_child() {
     );
     let (supervisors, roles, joiners, joins) = counters();
     assert_eq!(supervisors, 1, "one supervisor");
-    assert_eq!(roles, 1, "one role thread started");
+    assert_eq!(roles, 0, "roles never own OS threads");
+    assert_eq!(host_starts(), 1, "one shared host");
     assert!(
         joiners <= joins,
         "helper starts do not exceed completed role joins"
     );
-    assert_eq!(joins, 1, "one panicking role thread was joined");
+    assert_eq!(joins, 1, "the panicking role's host was joined");
 }
 
 #[test]
@@ -486,12 +458,13 @@ async fn post_outcome_panic_after_ok_child() {
     );
     let (supervisors, roles, joiners, joins) = counters();
     assert_eq!(supervisors, 1, "one supervisor starts");
-    assert_eq!(roles, 1, "one role thread starts");
+    assert_eq!(roles, 0, "roles never own OS threads");
+    assert_eq!(host_starts(), 1, "one shared host starts");
     assert!(
         joiners <= joins,
         "helper starts do not exceed completed role joins"
     );
-    assert_eq!(joins, 1, "the role thread is joined once");
+    assert_eq!(joins, 1, "the shared host is joined once");
     assert_eq!(
         probe::POST_OUTCOME_PANICS.load(Ordering::SeqCst),
         1,
@@ -533,12 +506,13 @@ async fn post_outcome_panic_after_err_child() {
     );
     let (supervisors, roles, joiners, joins) = counters();
     assert_eq!(supervisors, 1, "one supervisor starts");
-    assert_eq!(roles, 1, "one role thread starts");
+    assert_eq!(roles, 0, "roles never own OS threads");
+    assert_eq!(host_starts(), 1, "one shared host starts");
     assert!(
         joiners <= joins,
         "helper starts do not exceed completed role joins"
     );
-    assert_eq!(joins, 1, "the role thread is joined once");
+    assert_eq!(joins, 1, "the shared host is joined once");
     assert_eq!(
         probe::POST_OUTCOME_PANICS.load(Ordering::SeqCst),
         1,
@@ -551,8 +525,9 @@ fn concurrent_first_starts_create_one_supervisor() {
     run_child(RACE_CHILD, "race");
 }
 
-/// Four concurrently polled first starts still start exactly one supervisor
-/// and each role thread is really joined.
+/// Four concurrently polled first starts still start exactly one supervisor,
+/// one shared host and one runtime, with no role OS threads, and every role
+/// is cleanly joined.
 /// Catches: a lazily-started supervisor without a serialized first start,
 /// which can create two supervisors under a start race.
 #[tokio::test]
@@ -575,12 +550,18 @@ async fn concurrent_first_starts_create_one_supervisor_child() {
     }
     let (supervisors, started, joiners, joins) = counters();
     assert_eq!(supervisors, 1, "one supervisor");
-    assert_eq!(started, 4, "four role threads started");
+    assert_eq!(started, 0, "roles never own OS threads");
+    assert_eq!(host_starts(), 1, "one shared host");
+    assert_eq!(
+        probe::WORKER_THREAD_STARTS.load(Ordering::SeqCst),
+        1,
+        "one shared runtime worker class"
+    );
     assert!(
         joiners <= joins,
         "helper starts do not exceed completed role joins"
     );
-    assert_eq!(joins, 4, "all four role threads were joined");
+    assert_eq!(joins, 1, "the shared host was joined once");
 }
 
 #[test]
@@ -610,58 +591,44 @@ fn program_threads_is_still_refused_child() {
 }
 
 #[test]
-fn exit_before_registration_is_still_joined() {
+fn nothing_starts_before_admission() {
     run_child(EARLY_EXIT_CHILD, "early-exit");
 }
 
-/// A role thread that ends before `spawn` registers it is retained by the
-/// supervisor and joined the moment its registration arrives; the boot still
-/// resolves only after the join acknowledgement.
-/// Catches: discarding an exit that races ahead of its registration, which
-/// would park the failed boot on a join that is never reported.
+/// While `spawn` is held at the admission gate, nothing at all is started:
+/// no supervisor, no shared host, no runtime, no role thread. Releasing the
+/// gate boots one shared generation that serves the role.
+/// Catches: eagerly starting infrastructure before the first admission.
 #[tokio::test]
 #[ignore = "runs only as a spawned child process"]
-async fn exit_before_registration_is_still_joined_child() {
+async fn nothing_starts_before_admission_child() {
     assert_eq!(std::env::var(CHILD_ENV).as_deref(), Ok("early-exit"));
     let (gate_open, gate_rx) = oneshot::channel::<()>();
     probe::hold_register_gate(gate_rx);
-    let end = Arc::new(AtomicBool::new(false));
-    let end_for_role = Arc::clone(&end);
-    let boot = spawn(
-        "reaping-early-exit",
-        None,
-        move |_stop: Stop, ready: Ready<()>| {
-            let end_flag = Arc::clone(&end_for_role);
-            Box::pin(async move {
-                arm_witness(&end_flag);
-                // The role ends without announcing; the boot channel closes.
-                drop(ready);
-                Err(SdkError::Closed)
-            })
-        },
-    );
+    let boot = spawn("reaping-early-exit", None, waiter_build(None));
     tokio::pin!(boot);
-    // One poll creates the role thread and parks `spawn` at the register gate.
+    // One poll parks `spawn` at the admission gate.
     let polled = boot.as_mut().poll(&mut Context::from_waker(Waker::noop()));
-    assert!(
-        polled.is_pending(),
-        "the boot parks before its registration"
-    );
-    // The role thread exits while its registration is still held back.
-    await_witness(Arc::clone(&end)).await;
-    assert_eq!(counters().3, 0, "nothing was joined before registration");
+    assert!(polled.is_pending(), "the boot parks before its admission");
+    assert_eq!(counters(), (0, 0, 0, 0), "nothing started before admission");
+    assert_eq!(host_starts(), 0, "no shared host before admission");
     gate_open.send(()).expect("the gate opens");
-    let error = timeout(WAIT, boot)
+    let mut running = timeout(WAIT, boot)
         .await
         .expect("the boot resolves")
-        .expect_err("the boot failed");
-    assert!(matches!(error, SdkError::Closed), "{error:?}");
+        .expect("the role starts after the gate opens");
     let (supervisors, roles, joiners, joins) = counters();
     assert_eq!(supervisors, 1, "one supervisor");
-    assert_eq!(roles, 1, "one role thread started");
+    assert_eq!(roles, 0, "roles never own OS threads");
+    assert_eq!(host_starts(), 1, "one shared host");
     assert!(
         joiners <= joins,
         "helper starts do not exceed completed role joins"
     );
-    assert_eq!(joins, 1, "the early exit was joined once registered");
+    assert_eq!(joins, 0, "nothing was joined while the role is live");
+    running.request_stop();
+    timeout(WAIT, running.wait())
+        .await
+        .expect("the role joins")
+        .expect("the role ends cleanly");
 }

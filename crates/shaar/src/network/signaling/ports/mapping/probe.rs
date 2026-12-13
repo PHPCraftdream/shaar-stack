@@ -6,6 +6,7 @@ use std::{
 };
 
 use super::{GATEWAY_PORT, map_udp, map_upnp, release, upnp};
+use crate::network::observe::SinkContext;
 
 /// Lifetime asked for by the measurement: short, so that a mapping that is not released expires
 /// soon by itself.
@@ -26,9 +27,11 @@ pub struct Gateway {
 
 /// The home router of this machine, when the system names one (a private address).
 pub async fn home_gateway() -> Option<Gateway> {
-    let router = tokio::task::spawn_blocking(netwatch::interfaces::HomeRouter::new)
-        .await
-        .ok()??;
+    // The blocking lookup carries the role's sink explicitly: the blocking
+    // thread has no thread-local role context of its own.
+    let context = SinkContext::capture();
+    let job = context.wrap_blocking(netwatch::interfaces::HomeRouter::new);
+    let router = tokio::task::spawn_blocking(job).await.ok()??;
     Some(Gateway {
         address: SocketAddr::new(router.gateway, GATEWAY_PORT),
         upnp: SocketAddr::new(router.gateway, upnp::SSDP_PORT),
