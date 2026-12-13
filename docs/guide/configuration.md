@@ -84,15 +84,81 @@ If `network` is present, **all three sections are required** and are checked in 
 | Field | Required | Default | Rules |
 |---|---|---|---|
 | `network.mainline.bind` | no | `0.0.0.0:0` | IPv4 socket address for the Mainline DHT UDP socket. |
-| `network.bootstrap_dns` | no | `verified` | How `network.mainline.bootstrap` host names are resolved: `verified` resolves each name through the compiler-emitted catalog of encrypted resolvers (DoT/DoH), requiring two independent witnesses to agree on one IPv4 address, with the selector's own bounds retained (1.5 s per attempt, 3.5 s per batch) under an overall 5 s startup deadline; `system` is the only mode that calls the system resolver, and it is never a fallback of the default. A rejected spelling fails with ``invalid configuration value for field `network.bootstrap_dns` (InvalidEnum)`` naming the field only. |
-| `network.mainline.bootstrap` | yes | none | 1 to 4 entries, each a numeric IPv4 `address:port` (not wildcard, multicast or broadcast) or a DNS `host:port` (letters, digits and inner hyphens, at most 63 bytes per label and 253 in all; the final label cannot be all digits); port nonzero. Host names are resolved concurrently at composed startup (at most four names at once) with a 5 s overall deadline; each successful resolution contributes its first usable IPv4 address with the configured port, numeric entries kept first in configured order, duplicates dropped. Failed names are skipped while usable independent endpoints remain; otherwise startup fails with the typed `StartupError::BootstrapDns`, whose class names the verified failure only and never a host name or address (`verified bootstrap DNS: <class>`), or in `system` mode with ``no bootstrap host of `network.mainline.bootstrap` could be resolved``. The parser itself builds in no bootstrap node; files written by `init` carry public ones (below). |
+| `network.bootstrap_dns` | no | `auto` | Resolution mode for bootstrap names; see prose below. |
+| `network.mainline.bootstrap` | yes | none | 1 to 4 numeric or DNS entries; see prose below. |
 | `network.mainline.pkarr_relays` | no | none | 0 to 4 raw entries (duplicates count toward the limit, though a repeated entry is used once), each a public pkarr relay base URL, `https://` with a domain name and nothing after it (no user, path, query or fragment), or `http://` to a loopback IPv4 address for a local test relay. The Server additionally mirrors the latest packet to each of them over HTTPS, subject to per-relay pacing: a relay that answers `429` pauses its traffic; requests coalesce during a send-gap wait, so only the newest packet is sent, while offers skipped during a rate-limit pause are not automatically replayed and need a later offer or refresh. This is on top of its own DHT publication and never delays it; a relay does the DHT put from a well-connected host and reports how many nodes stored it, or `?` when that count is unknown, which matters for a Server on a mobile link. The Client reads from them: a record lookup races the eligible relays' reads against the DHT lookup (each reader keeps per-relay fixed windows, so a relay can be skipped or temporarily silenced); the first record that verifies (signature, key, freshness, address key) is used at once, and anything else from a relay (no record, an error, a bad or old packet) is ignored, so a relay can withhold a record but never forge one; it sees the Client's IP address and the key being asked for. Nothing is contacted unless entries are listed: examples are `https://pkarr.pubky.app`, `https://pkarr.pubky.org` and `https://relay.pkarr.org` (third-party services; the relays of n0 are not used). The relay sees the signed record, which is encrypted when `publish_address: encrypted` is set. Separately, the composed Client also publishes an endpoint snapshot for its own identity and mirrors it to configured pkarr relays; a Client's own voted extra address is omitted by the internal default (the Client has no `publish_address` field), while its `address_key_file`, when set, seals its own endpoint snapshot. |
 | `network.signaling.bind` | no | `0.0.0.0:0` | Socket address of the libp2p signaling listener. |
 | `network.signaling.relay` | no (together with `relay_address`) | none | libp2p PeerId (base58, usually starting `12D3KooW`) of the pinned relay node. The pair is optional: **both fields together or neither**; exactly one present fails validation naming the missing field. |
 | `network.signaling.relay_address` | no (together with `relay`) | none | Numeric socket address of that relay (same rules as `server_address`). |
 | `network.ygg.peers` | yes | none | 1 to 4 Yggdrasil peer URIs, scheme `tcp` or `tls`, non-empty host and an explicit nonzero port. Query options such as `key`, `priority`, `password`, `maxbackoff`, `sni` are checked structurally. Never echoed in diagnostics; they may carry secrets. |
 
-The configuration parser provides no default relay, bootstrap node or Yggdrasil peer and contacts nothing. Files written by `init` (SDK: `identity::provision_with` with `NetworkChoice::Public`) carry the public bootstrap hosts `dht.libtorrent.org:25401` and `router.bittorrent.com:6881` and the public Yggdrasil peers `tcp://ygg-pa.incognet.io:8883` and `tcp://mo.us.ygg.triplebit.org:9000`, never a relay; `--private` (`NetworkChoice::Private`) and the legacy first run write direct-only files. Bootstrap hostnames in production are resolved through the encrypted catalog in the default `verified` mode (`network.bootstrap_dns` above); only the explicit `system` mode calls the system resolver, with no silent fallback between the two. Without the relay pair the composed startup runs without any libp2p relay connection (separately configured pkarr HTTPS traffic can still occur): the Server publishes its record and serves through the DHT and Yggdrasil paths. Native is preferred when usable; in standby, Yggdrasil may dial concurrently and become usable first. A Client's one live-session slot is per endpoint, so Native and standby sessions can coexist; it is not a process-wide Client cap. Punch coordination uses mutually exclusive channels: without a pinned signaling relay, it runs over the Yggdrasil bridge control channel when available; with a pinned signaling relay, it uses the authenticated carrier channel instead. The Server answers authenticated punch offers and fires bounded probe bursts over the selected channel; each side prints one stderr line per punch attempt (exact grammar in [operations.md](operations.md)). Neither channel enables relay payload. A configured relay is a libp2p relay node that you must supply; this repository ships no relay program.
+Bootstrap name resolution (`network.bootstrap_dns`): `auto`, the default, resolves each host name
+through the compiler-emitted catalog of encrypted resolvers (DoT/DoH), requiring two independent
+witnesses to agree on one IPv4 address, with the selector's own bounds retained (1.5 s per attempt,
+3.5 s per batch) under its shared 5 s encrypted-stage deadline; every name WITHOUT a verified
+agreement is then retried alone through the system resolver under its own separate 5 s budget, so
+the total lookup windows stay at most 10 s (the cold 1 s cache load and the awaited cache flush are
+outside this bound). An agreed answer is never replaced and never retried, and a system fallback
+answer never enters the resolver's cache. Only a system-fallback lookup that ANSWERED emits
+telemetry:
+exactly one redacted line per downgraded name, when the mode is `auto` (the only mode with a
+fallback); an unanswered system lookup emits no line. The line goes to the installed `LogSink`,
+reaching stderr only when no sink is installed.
+
+`shaar: bootstrap-dns-downgrade method=system
+reason=<no-agreement|deadline|no-resolver> role=<role>`
+
+The line names no host, address, key or path. `verified` is the strict encrypted-only mode with no
+fallback; `system` is the only mode that calls the system resolver exclusively. A rejected spelling
+fails with ``invalid configuration value for field `network.bootstrap_dns` (InvalidEnum)`` naming
+the field only.
+
+Each `network.mainline.bootstrap` entry is a numeric IPv4 `address:port` (not wildcard, multicast
+or broadcast) or a DNS `host:port` (letters, digits and inner hyphens, at most 63 bytes per label
+and 253 in all; the final label cannot be all digits); the port is nonzero. Host names are resolved
+concurrently at composed startup (at most four names at once) under the mode's lookup windows
+(`network.bootstrap_dns` above); each successful resolution contributes its first usable IPv4
+address with the configured port, numeric entries kept first in configured order, resolved host
+answers in their configured source order, duplicates dropped. Failed names are skipped while usable
+independent endpoints remain; the typed startup failure depends on the mode — see the
+resolution-failure paragraph below. The parser itself builds in no bootstrap node; files written by
+`init` carry public ones (below).
+
+Bootstrap resolution failures are typed per mode and name no host, address or upstream text. In the
+strict `verified` mode a name that fails is skipped while another usable independent endpoint
+remains; startup fails with `StartupError::BootstrapDns` when NO usable endpoint remains (numeric
+entries aside) or when the verified resolver cannot start at all (for example a rejected catalog;
+that failure is raised before any endpoint is checked), rendering only the
+encrypted-stage class (`verified bootstrap DNS: <class>`). In the default `auto` mode every unagreed
+name is retried once alone through the system resolver under a separate 5 s budget, so the lookup
+windows total at most 10 s; the cold 1 s catalog load and the awaited cache flush run outside that
+bound. When BOTH stages leave no usable endpoint, startup fails with
+`StartupError::BootstrapDnsLastResort { verified, system }`, naming each stage's redacted class
+(`verified bootstrap DNS: <class>`; `system bootstrap DNS: <class>`). In the explicit `system`
+mode startup fails with ``no bootstrap host of `network.mainline.bootstrap` could be resolved``
+when no usable endpoint remains.
+
+The configuration parser provides no default relay, bootstrap node or Yggdrasil peer and
+contacts nothing. Files written by `init` (SDK: `identity::provision_with` with
+`NetworkChoice::Public`) carry the public bootstrap hosts `dht.libtorrent.org:25401` and
+`router.bittorrent.com:6881` and the public Yggdrasil peers `tcp://ygg-pa.incognet.io:8883` and
+`tcp://mo.us.ygg.triplebit.org:9000`, never a relay; `--private` (`NetworkChoice::Private`) and the
+legacy first run write direct-only files. Bootstrap hostnames in production are resolved through the
+encrypted catalog in the default `auto` mode (`network.bootstrap_dns` above), where every name
+without a verified agreement is retried once through the system resolver as the last resort; the
+explicit `verified` mode is the strict encrypted-only mode with no fallback, and only the explicit
+`system` mode calls the system resolver exclusively. Without the relay pair the composed startup
+runs without any libp2p relay connection (separately configured pkarr HTTPS traffic can still
+occur): the Server publishes its record and serves through the DHT and Yggdrasil paths. Native is
+preferred when usable; in standby, Yggdrasil may dial concurrently and become usable first. A
+Client's one live-session slot is per endpoint, so Native and standby sessions can coexist; it is
+not a process-wide Client cap. Punch coordination uses mutually exclusive channels: without a pinned
+signaling relay, it runs over the Yggdrasil bridge control channel when available; with a pinned
+signaling relay, it uses the authenticated carrier channel instead. The Server answers authenticated
+punch offers and fires bounded probe bursts over the selected channel; each side prints one stderr
+line per punch attempt (exact grammar in [operations.md](operations.md)). Neither channel enables
+relay payload. A configured relay is a libp2p relay node that you must supply; this repository ships
+no relay program.
 
 ## Validation order and error messages
 
