@@ -70,8 +70,18 @@ async fn await_count(counter: &Arc<std::sync::atomic::AtomicUsize>, expected: us
 /// quiescence holds A's lease until the wrapped closure exits, so A — the
 /// last role — triggers the drain only after the gate opens, and A's final
 /// acknowledgement follows the host teardown.
+#[test]
+fn cancelled_wait_retains_outcome_until_submitted_blocking_work_exits() {
+    run_child(CANCELLED_WAIT_CHILD, "cancelled-wait");
+}
+
+/// The scenario runs in a fresh process: the generation is process-global, so
+/// any other live role of this test binary would stop A from being the last
+/// role (and the drain trigger) that the host-teardown oracle assumes.
 #[tokio::test]
-async fn cancelled_wait_retains_outcome_until_submitted_blocking_work_exits() {
+#[ignore = "runs only as a spawned child process"]
+async fn cancelled_wait_retains_outcome_until_submitted_blocking_work_exits_child() {
+    marker("cancelled-wait");
     pin_layout();
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     // Two distinct receipts for one entry event: one consumed inside the
@@ -495,6 +505,7 @@ fn waiter_ready_build() -> WaiterReadyBuild {
 const CHILD_DEADLINE: Duration = Duration::from_secs(120);
 const CHILD_ENV: &str = "SHAAR_RUNTIME_TESTS_CHILD";
 const RUN_ONLY_CHILD: &str = "startup::facade::runtime::tests::sink_free_run_starts_nothing_child";
+const CANCELLED_WAIT_CHILD: &str = "startup::facade::runtime::tests::cancelled_wait_retains_outcome_until_submitted_blocking_work_exits_child";
 
 fn run_child(name: &str, marker: &str) {
     let executable = std::env::current_exe().expect("locate the test harness executable");
