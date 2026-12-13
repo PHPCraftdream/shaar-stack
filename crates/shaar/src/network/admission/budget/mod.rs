@@ -185,15 +185,13 @@ impl Inner {
     /// Iterates only the demand records, so the bound is the number of recorded demanders, not
     /// the number of active identities; at most one keyed `accounts.get` per recorded demand.
     /// `None` when no fresh demand exists.
-    fn prune_and_front(
-        &mut self,
-        now: Instant,
-        skip: &[u8; 32],
-    ) -> Option<(u128, [u8; 32])> {
+    fn prune_and_front(&mut self, now: Instant, skip: &[u8; 32]) -> Option<(u128, [u8; 32])> {
         // Destructure disjoint fields: `demand` is mutably borrowed for pruning while
         // `accounts` stays shared, so the stale-key removal happens in the same pass with no
         // temporary allocation.
-        let Inner { demand, accounts, .. } = self;
+        let Inner {
+            demand, accounts, ..
+        } = self;
         let mut front: Option<(u128, [u8; 32])> = None;
         demand.retain(|key, at| {
             if !Self::is_fresh(*at, now) {

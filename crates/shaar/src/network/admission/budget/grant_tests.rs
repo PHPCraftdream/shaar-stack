@@ -33,10 +33,12 @@ fn take_all(budget: &Budget, key: [u8; 32], count: u32) -> Vec<ChargeGuard> {
 fn take_pool(budget: &Budget, key: [u8; 32], now: Instant) -> ChargeGuard {
     match budget.try_charge_at(key, now) {
         Ok((guard, _admission)) => guard,
-        Err(BudgetError::LimitReached) => budget
-            .try_charge_at(key, now)
-            .expect("the recorded demand takes the pool slot")
-            .0,
+        Err(BudgetError::LimitReached) => {
+            budget
+                .try_charge_at(key, now)
+                .expect("the recorded demand takes the pool slot")
+                .0
+        }
         Err(other) => panic!("unexpected budget error: {other:?}"),
     }
 }
@@ -136,7 +138,9 @@ fn a_stale_generation_guard_never_credits_or_debits_the_restart() {
     assert!(budget.total_charges() <= 8);
     assert_eq!(budget.total_charges(), 7);
     // A second fresh charge succeeds and the next is refused at the cap of eight.
-    let fresh_two = budget.try_charge(only).expect("second charge after restart");
+    let fresh_two = budget
+        .try_charge(only)
+        .expect("second charge after restart");
     assert_eq!(budget.charges(only), Some(2));
     assert!(matches!(
         budget.try_charge(only),
@@ -214,7 +218,11 @@ fn floor_charges_are_free_and_only_one_pool_slot_sits_above_floor() {
         .expect("the released pool slot serves the minimum-pass demander");
     assert_eq!(budget.charges(light), Some(2));
     assert_eq!(budget.total_charges(), 5);
-    assert_eq!(budget.test_pool(), (1, 1), "the peak never exceeded the pool");
+    assert_eq!(
+        budget.test_pool(),
+        (1, 1),
+        "the peak never exceeded the pool"
+    );
     drop((served, floor_light, floor_heavy));
     drop(light_active);
     drop(heavy_active);
@@ -266,7 +274,10 @@ fn a_zero_floor_key_records_demand_on_a_full_pool_then_takes_the_freed_slot() {
         budget.try_charge_at(keys[2], now),
         Err(BudgetError::LimitReached)
     ));
-    assert!(budget.test_demand_at(keys[2]).is_some(), "demand is recorded");
+    assert!(
+        budget.test_demand_at(keys[2]).is_some(),
+        "demand is recorded"
+    );
     // Release one slot: the recorded demand of keys[2] (pass zero) takes the freed slot
     // on the retry, and taking the slot clears the demand record again.
     drop(first);
@@ -277,7 +288,10 @@ fn a_zero_floor_key_records_demand_on_a_full_pool_then_takes_the_freed_slot() {
     assert_eq!(budget.charges(keys[2]), Some(1));
     assert_eq!(budget.test_pool(), (2, 2));
     assert_eq!(budget.total_charges(), 2);
-    assert!(budget.test_demand_at(keys[2]).is_none(), "demand is cleared");
+    assert!(
+        budget.test_demand_at(keys[2]).is_none(),
+        "demand is cleared"
+    );
     drop((guard, second));
     drop(activations);
     drop(registrations);
@@ -310,7 +324,10 @@ fn rotate_three_equal_keys(
         budget.try_charge_at(keys[2], now),
         Err(BudgetError::LimitReached)
     ));
-    assert!(budget.test_demand_at(keys[2]).is_some(), "demand is recorded");
+    assert!(
+        budget.test_demand_at(keys[2]).is_some(),
+        "demand is recorded"
+    );
     assert!(budget.test_demand_at(keys[0]).is_none());
     assert!(budget.test_demand_at(keys[1]).is_none());
     let mut turns = [0_u32; 3];
@@ -461,7 +478,11 @@ fn an_idle_fourth_key_toggles_across_releases_without_erasing_rotation() {
         assert_eq!(budget.total_charges(), 2, "the global bound stays full");
     }
     for count in turns {
-        assert_eq!(count, rounds / 3, "exact equal share across toggles: {turns:?}");
+        assert_eq!(
+            count,
+            rounds / 3,
+            "exact equal share across toggles: {turns:?}"
+        );
     }
     drop(held);
     drop(idle_registration);
@@ -561,7 +582,10 @@ fn restored_floor_room_admits_directly_and_preserves_the_demand() {
     assert_eq!(budget.charges(big), Some(2));
     assert_eq!(budget.total_charges(), 3);
     assert_eq!(budget.test_pool(), (1, 2));
-    assert!(budget.test_demand_at(big).is_some(), "a floor grant preserves demand");
+    assert!(
+        budget.test_demand_at(big).is_some(),
+        "a floor grant preserves demand"
+    );
     // Releasing the sole remaining `other_floors` guard: that was `other`'s last charge
     // (1 -> 0), above its floor of 0, so the pool counter drops with it (pool state
     // (0, 2)) and one program slot frees.
@@ -578,7 +602,10 @@ fn restored_floor_room_admits_directly_and_preserves_the_demand() {
         .expect("the free pool serves the zero-floor key");
     assert_eq!(budget.charges(other), Some(1));
     assert_eq!(budget.test_pool(), (1, 2));
-    assert!(budget.test_demand_at(big).is_none(), "the stale record was pruned lazily");
+    assert!(
+        budget.test_demand_at(big).is_none(),
+        "the stale record was pruned lazily"
+    );
     drop((big_floor, other_pool_retry, other_guards, big_floors));
     drop(other_active);
     drop(big_active);
@@ -628,7 +655,11 @@ fn a_floor_grant_preserves_demand_and_a_fresh_lower_pass_reclaims_the_pool() {
         .expect("the restored floor room serves A");
     assert_eq!(budget.charges(a), Some(3));
     assert_eq!(budget.total_charges(), 5);
-    assert_eq!(budget.test_demand_at(a), Some(now), "a floor grant preserves demand");
+    assert_eq!(
+        budget.test_demand_at(a),
+        Some(now),
+        "a floor grant preserves demand"
+    );
     // Stage 4 — B releases the pool slot (its charge sat above B's floor of 1, so the pool
     // counter drops with it) and then attempts to retake it: B's pass advanced one full
     // stride (2^64) through the earlier pool grant while A's fresh demand sits at pass 0,
@@ -656,8 +687,14 @@ fn a_floor_grant_preserves_demand_and_a_fresh_lower_pass_reclaims_the_pool() {
     assert_eq!(budget.charges(a), Some(4));
     assert_eq!(budget.total_charges(), 5);
     assert_eq!(budget.test_pool(), (1, 1));
-    assert!(budget.test_demand_at(a).is_none(), "the pool grant clears A's demand");
-    assert!(budget.test_demand_at(b).is_some(), "B's demand record remains");
+    assert!(
+        budget.test_demand_at(a).is_none(),
+        "the pool grant clears A's demand"
+    );
+    assert!(
+        budget.test_demand_at(b).is_some(),
+        "B's demand record remains"
+    );
     drop((a_pool, refilled, b_floor, a_floors));
     drop(b_active);
     drop(a_active);
@@ -665,4 +702,3 @@ fn a_floor_grant_preserves_demand_and_a_fresh_lower_pass_reclaims_the_pool() {
     drop(a_registration);
     assert_eq!(budget.total_charges(), 0);
 }
-

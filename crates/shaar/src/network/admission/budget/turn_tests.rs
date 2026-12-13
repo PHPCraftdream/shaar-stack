@@ -32,10 +32,12 @@ fn take_all(budget: &Budget, key: [u8; 32], count: u32) -> Vec<ChargeGuard> {
 fn take_pool(budget: &Budget, key: [u8; 32], now: Instant) -> ChargeGuard {
     match budget.try_charge_at(key, now) {
         Ok((guard, _admission)) => guard,
-        Err(BudgetError::LimitReached) => budget
-            .try_charge_at(key, now)
-            .expect("the recorded demand takes the pool slot")
-            .0,
+        Err(BudgetError::LimitReached) => {
+            budget
+                .try_charge_at(key, now)
+                .expect("the recorded demand takes the pool slot")
+                .0
+        }
         Err(other) => panic!("unexpected budget error: {other:?}"),
     }
 }
@@ -530,9 +532,16 @@ fn a_seven_to_one_demand_refuses_through_has_room_then_takes_the_freed_pool_slot
     // without taking a charge — A stays at 16 and the total stays 19 — and the
     // qualifying full-pool cause records A's bounded demand entry.
     assert!(!budget.has_room(a), "the full pool leaves A no room");
-    assert_eq!(budget.charges(a), Some(16), "the probe never takes a charge");
+    assert_eq!(
+        budget.charges(a),
+        Some(16),
+        "the probe never takes a charge"
+    );
     assert_eq!(budget.total_charges(), 19);
-    assert!(budget.test_demand_at(a).is_some(), "the probe records demand");
+    assert!(
+        budget.test_demand_at(a).is_some(),
+        "the probe records demand"
+    );
     // B releases the pool slot (its charge sat above B's floor of 2, so the pool counter
     // drops with it) and then retries: B's pass advanced one full stride (2^64) through
     // the earlier pool grant while A's fresh demand competes at A's pass of 0, so B
@@ -563,8 +572,14 @@ fn a_seven_to_one_demand_refuses_through_has_room_then_takes_the_freed_pool_slot
     assert_eq!(budget.charges(a), Some(17));
     assert_eq!(budget.total_charges(), 19);
     assert_eq!(budget.test_pool(), (1, 1));
-    assert!(budget.test_demand_at(a).is_none(), "the pool grant clears A's demand");
-    assert!(budget.test_demand_at(b).is_some(), "B's demand record remains");
+    assert!(
+        budget.test_demand_at(a).is_none(),
+        "the pool grant clears A's demand"
+    );
+    assert!(
+        budget.test_demand_at(b).is_some(),
+        "B's demand record remains"
+    );
     drop((a_pool, b_floors, a_floors));
     drop(b_active);
     drop(a_active);
