@@ -7,10 +7,7 @@ use super::*;
 use crate::identity::PeerKey;
 use crate::network::{ALPN, FailureKind, Session};
 use futures::StreamExt;
-use iroh::{
-    EndpointAddr, TransportAddr,
-    endpoint::QuicTransportConfig,
-};
+use iroh::{EndpointAddr, TransportAddr, endpoint::QuicTransportConfig};
 use std::{cell::Cell, time::Duration};
 use tokio::{
     io::AsyncReadExt,

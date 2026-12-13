@@ -81,11 +81,11 @@ pub(in crate::network) fn pq_peer_builder(identity: &Identity) -> iroh::endpoint
 }
 
 #[cfg(test)]
-#[path = "tests/base.rs"]
-mod tests;
-#[cfg(test)]
 #[path = "tests/hybrid.rs"]
 mod hybrid_tests;
+#[cfg(test)]
+#[path = "tests/base.rs"]
+mod tests;
 
 #[cfg(test)]
 #[path = "tests/native_path.rs"]

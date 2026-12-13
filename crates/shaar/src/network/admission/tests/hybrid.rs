@@ -82,8 +82,7 @@ async fn bind_pair(server_seed: u8, client_seed: u8) -> (Endpoint, Endpoint, Soc
 async fn native_hybrid_endpoints_negotiate_x25519_mlkem768_and_exchange_bytes() {
     tokio::time::timeout(Duration::from_secs(30), async {
         let (mut server, client, address) = bind_pair(67, 68).await;
-        let (accepted, connected) =
-            tokio::join!(server.accept(), client.connect(key(67), address));
+        let (accepted, connected) = tokio::join!(server.accept(), client.connect(key(67), address));
         let accepted = accepted.unwrap();
         let connected = connected.unwrap();
         assert_eq!(accepted.peer_id(), key(68));
@@ -143,8 +142,7 @@ async fn classical_and_hybrid_peers_never_complete_a_handshake_in_either_role() 
             .bind()
             .await
             .unwrap();
-        let remote =
-            EndpointAddr::from_parts(key(67).to_iroh(), [TransportAddr::Ip(address)]);
+        let remote = EndpointAddr::from_parts(key(67).to_iroh(), [TransportAddr::Ip(address)]);
         let (accepted, connected) = tokio::time::timeout(
             Duration::from_secs(20),
             tokio::join!(server.accept(), classical.connect(remote, ALPN)),
@@ -211,10 +209,8 @@ async fn classical_and_hybrid_peers_never_complete_a_handshake_in_either_role() 
             .bind()
             .await
             .unwrap();
-        let remote =
-            EndpointAddr::from_parts(key(67).to_iroh(), [TransportAddr::Ip(address)]);
-        let (accepted, connected) =
-            tokio::join!(server.accept(), raw_client.connect(remote, ALPN));
+        let remote = EndpointAddr::from_parts(key(67).to_iroh(), [TransportAddr::Ip(address)]);
+        let (accepted, connected) = tokio::join!(server.accept(), raw_client.connect(remote, ALPN));
         let accepted = accepted.expect("hybrid control A must admit");
         let connected = connected.expect("hybrid control A must connect");
         assert_eq!(accepted.peer_id(), key(68));
@@ -333,8 +329,7 @@ async fn classical_and_hybrid_peers_never_complete_a_handshake_in_either_role() 
         // hybrid on BOTH sides completes — the failures above are the group mismatch,
         // not a broken fixture.
         let (mut server, client, address) = bind_pair(67, 68).await;
-        let (accepted, connected) =
-            tokio::join!(server.accept(), client.connect(key(67), address));
+        let (accepted, connected) = tokio::join!(server.accept(), client.connect(key(67), address));
         let accepted = accepted.unwrap();
         let connected = connected.unwrap();
         assert_eq!(
