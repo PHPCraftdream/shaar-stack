@@ -14,7 +14,7 @@ use tokio::task::JoinSet;
 use super::runtime::{self, Ready, Running};
 use super::{
     AllowList, BudgetError, Network, PeerKey, ProgramBudget, ProgramTotals, SdkError, ServerBudget,
-    Service, Text, attach_budget, preflight_builder_budget,
+    Service, Text, attach_builder_budget,
 };
 use crate::config::{Fallback, PublishAddress, ServerConfig, ServerOverrides, load_server};
 use crate::identity::{AddressKey, Identity};
@@ -168,7 +168,8 @@ impl ServerBuilder {
         self
     }
 
-    /// Installs the process-wide totals via [`ProgramBudget::install`] at build time.
+    /// Installs the process-wide totals atomically with the build's budget
+    /// attachment; a refused build installs neither totals field.
     pub fn program_totals(mut self, totals: ProgramTotals) -> Self {
         self.totals = Some(totals);
         self
@@ -233,16 +234,20 @@ impl ServerBuilder {
         if encrypted_in_memory {
             config.set_in_memory_address_publish();
         }
-        // Only the preflight-listed refusals (a zero weight, a slowdown with
-        // no stream account) precede the totals install; the attachment step
-        // below can still fail AFTER the proposed totals are installed.
-        preflight_builder_budget(self.budget.as_ref(), self.slow, self.totals.as_ref())
-            .map_err(SdkError::Budget)?;
-        if let Some(totals) = self.totals {
-            ProgramBudget::install(totals).map_err(SdkError::Budget)?;
-        }
-        let server_budget = attach_budget(self.budget, self.slow, &PeerKey::of(&self.identity))
-            .map_err(SdkError::Budget)?;
+        // One transactional attach: all fallible validation (fields, thread
+        // conversion, runtime total, seal and weight compatibility, zero
+        // weight, slowdown account) is read-only, then the totals and the
+        // registration commit together — a refused build installs nothing.
+        // The builder default weight is one; an explicit `.budget(handle,
+        // weight)` carries its own weight and overrides it.
+        let server_budget = attach_builder_budget(
+            self.budget,
+            self.slow,
+            self.totals,
+            1,
+            &PeerKey::of(&self.identity),
+        )
+        .map_err(SdkError::Budget)?;
         Ok(Server {
             config,
             identity: self.identity,
@@ -666,34 +671,28 @@ impl RunningServer {
     }
 
     /// The native (QUIC) socket address; a wildcard IP means all interfaces.
-    /// Clients of the direct shape dial a reachable host address with this port.
     pub fn local_addr(&self) -> Option<SocketAddr> {
         self.running.ready
     }
 
     /// Stops the Server and waits for its ordered shutdown.
     ///
-    /// Because this consumes `self`, a cancelled `shutdown` future loses the handle: the
-    /// stop signal is sent, but a dropped future cannot resume the joined wait. To keep
-    /// the handle, prefer [`RunningServer::request_stop`] followed by
-    /// [`RunningServer::wait`], which survive cancellation.
-    /// cancel-safe: NO — consuming cancellation cannot resume the wait.
+    /// This consumes `self`: a cancelled `shutdown` future loses the handle and
+    /// cannot resume the joined wait. Prefer [`RunningServer::request_stop`] plus
+    /// [`RunningServer::wait`], which survive cancellation. cancel-safe: NO.
     pub async fn shutdown(mut self) -> Result<(), SdkError> {
         self.running.shutdown().await
     }
 
-    /// Asks the Server to stop without waiting. Synchronous and idempotent: only the first
-    /// call sends the stop signal; later calls do nothing. Combine with [`RunningServer::wait`]
-    /// to observe the outcome. cancel-safe: not applicable — this never awaits.
+    /// Asks the Server to stop without waiting; synchronous and idempotent.
+    /// Combine with [`RunningServer::wait`] to observe the outcome. cancel-safe: N/A.
     pub fn request_stop(&mut self) {
         self.running.request_stop();
     }
 
-    /// Resolves when the Server ends on its own, with its outcome, exactly
-    /// once; a call after the outcome was returned yields
-    /// [`SdkError::Closed`]. The role is joined before the outcome is
-    /// returned; the outcome and the join are kept across cancellation.
-    /// cancel-safe: YES — the outcome is kept until it is received.
+    /// Resolves when the Server ends on its own, exactly once; a later call
+    /// yields [`SdkError::Closed`]. The role is joined before the outcome is
+    /// returned; both survive cancellation. cancel-safe: YES.
     pub async fn wait(&mut self) -> Result<(), SdkError> {
         self.running.wait().await
     }

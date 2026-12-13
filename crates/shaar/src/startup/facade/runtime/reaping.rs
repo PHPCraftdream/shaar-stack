@@ -186,7 +186,7 @@ fn supervise(receiver: Receiver<Reaping>, supervisor: Sender<Reaping>) {
                     }
                 } else {
                     #[cfg(test)]
-                    probe::note_phase("helper-invariant-failure");
+                    super::probe::note_phase("helper-invariant-failure");
                 }
             }
         }
@@ -203,8 +203,9 @@ type WaitingRole = (
 
 /// Joins a thread and reports its panic status; the optional `host_done`
 /// receipt completes after the join really returned. The helper performs NO
-/// flip: it retires its own thread-end receipt, returns the result, and its
-/// caller sends `HelperDone` so the SUPERVISOR joins the helper's actual OS
+/// flip: `join_role` returns the result, and the helper retires its own
+/// thread-end receipt after the test gate, just before sending `HelperDone`
+/// so the SUPERVISOR joins the helper's actual OS
 /// exit before any flip can publish idle.
 fn join_role(
     handle: JoinHandle<()>,
@@ -225,7 +226,6 @@ fn join_role(
     // The panic payload is dropped before the receipts; a destructor that
     // panics must not lose it.
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(joined_with)));
-    note_thread_end("shaar-role-join");
     result
 }
 
@@ -256,6 +256,14 @@ fn dispatch_role_join(
             .take()
             .expect("the join helper owns its role");
         let result = join_role(handle, joined, host_done);
+        // TEST-ONLY determinism gate: parks immediately before the final
+        // `HelperDone` send, so a test can hold the supervisor's pre-flip
+        // state (idle unpublished, no restart) while the helper is alive.
+        #[cfg(test)]
+        super::probe::hold_before_helper_done(flip.is_some());
+        // The helper stays counted live through the gate; the receipt only
+        // retires once the gate is released, just before `HelperDone`.
+        note_thread_end("shaar-role-join");
         // Final work of the helper: hand the result and the flip back; the
         // supervisor joins this thread's actual exit before flipping.
         let _ = helper_supervisor.send(Reaping::HelperDone { id: helper_id, result, flip });

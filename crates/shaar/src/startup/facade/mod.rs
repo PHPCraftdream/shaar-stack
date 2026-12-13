@@ -14,6 +14,7 @@
 //! Client needs the Server's address) and the composed shape
 //! ([`Network::Public`], [`Network::Custom`]: Mainline DHT, signaling, Yggdrasil).
 
+mod budget;
 mod client;
 mod peers;
 mod runtime;
@@ -21,12 +22,6 @@ mod server;
 
 #[cfg(test)]
 mod tests;
-
-// The budget module keeps the file name of the builder-text module it was
-// split from, so the facade directory stays within its seven-entry bound;
-// the module name, not the file name, is the responsibility boundary.
-#[path = "text.rs"]
-mod budget;
 
 use std::fmt;
 use std::net::SocketAddr;
@@ -40,7 +35,7 @@ use crate::path::PathKind;
 use crate::startup::StartupError;
 
 pub use budget::{BudgetError, ProgramBudget, ProgramTotals, ServerActivation, ServerBudget};
-pub(crate) use budget::{attach_budget, attach_config_budget, preflight_builder_budget};
+pub(crate) use budget::{attach_builder_budget, attach_config_budget};
 #[cfg(test)]
 pub(crate) use budget::budget_test_hooks;
 pub use crate::identity::{KeyError, PeerKey};

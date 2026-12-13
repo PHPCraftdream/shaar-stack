@@ -47,6 +47,10 @@ const SERIALIZE_CHILD: &str =
     "startup::facade::tests::direct::install::serialized_mark_blocks_install_until_released_child";
 const ISOLATED_NO_MARK_CHILD: &str =
     "startup::facade::tests::direct::install::isolated_handle_build_does_not_block_install_child";
+const INSTALL_MERGE_CHILD: &str = concat!(
+    "startup::facade::tests::direct::install::",
+    "install_only_totals_commit_in_both_merge_orders_child"
+);
 
 /// Marks the child role so an ignored child test never runs by accident in the parent.
 pub(super) const CHILD_ENV: &str = "SHAAR_PROGRAM_BUDGET_CHILD";
@@ -580,6 +584,68 @@ fn isolated_handle_build_does_not_block_process_install_child() {
         .build()
         .expect("the Server builds with the isolated uncapped handle");
     assert!(!server.has_stream_budget(), "the isolated handle gates nothing");
-    ProgramBudget::install(ProgramTotals::new(NonZeroU32::new(2).unwrap()))
+    ProgramBudget::install(ProgramTotals::new(Some(NonZeroU32::new(2).unwrap())))
         .expect("the process-wide stream total installs after the isolated build");
+}
+
+#[test]
+fn install_only_totals_commit_in_both_merge_orders() {
+    run_child(INSTALL_MERGE_CHILD, "install-merge");
+}
+
+/// An INSTALL-ONLY transaction carries no identity: a streams-total install
+/// (including one merging into a threads-only budget, in BOTH orders)
+/// commits the totals without registering anything and without marking an
+/// uncapped Server — a spurious mark would refuse the second-order stream
+/// merge with `ProgramStreamsAfterServerBuilt`, and a restored identity
+/// requirement would panic the capped install outright.
+#[test]
+#[ignore = "runs only as a spawned child process"]
+fn install_only_totals_commit_in_both_merge_orders_child() {
+    assert_eq!(std::env::var(CHILD_ENV).as_deref(), Ok("install-merge"));
+    // Order one: threads-only install first, then the stream merge.
+    ProgramBudget::install(ProgramTotals {
+        streams: None,
+        threads: NonZeroU32::new(6),
+    })
+    .expect("the threads-only total installs");
+    ProgramBudget::install(ProgramTotals {
+        streams: NonZeroU32::new(2),
+        threads: None,
+    })
+    .expect("the stream merge commits without identity or mark");
+    // Equal stream re-install shares; a conflicting one is refused typed.
+    assert!(
+        ProgramBudget::install(ProgramTotals::new(NonZeroU32::new(2))).is_ok(),
+        "the equal stream total shares"
+    );
+    assert_eq!(
+        ProgramBudget::install(ProgramTotals::new(NonZeroU32::new(3))).unwrap_err(),
+        BudgetError::ConflictingProgramStreams
+    );
+    // Order two: the stream field is pinned, and a threads-only install
+    // merges into the now-capped budget.
+    assert!(
+        ProgramBudget::install(ProgramTotals {
+            streams: None,
+            threads: NonZeroU32::new(6),
+        })
+        .is_ok(),
+        "the threads-only merge commits into the capped budget"
+    );
+    assert_eq!(
+        ProgramBudget::install(ProgramTotals {
+            streams: None,
+            threads: NonZeroU32::new(7),
+        })
+        .unwrap_err(),
+        BudgetError::ConflictingProgramThreads
+    );
+    // Nothing was marked uncapped by either install: a plain builder Server
+    // joins the installed budget.
+    let server = builder().build().expect("a Server builds");
+    assert!(
+        server.has_stream_budget(),
+        "a Server built after install-only totals joins the budget"
+    );
 }

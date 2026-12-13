@@ -400,6 +400,53 @@ pub(in crate::startup::facade) fn hold_before_host_exit() {
     }
 }
 
+/// The test gate that parks one join helper immediately before its final
+/// `HelperDone` send, so a test can hold the supervisor's PRE-flip state
+/// deterministically: idle is not published and no generation can restart
+/// while the helper is held. Dropping the armed guard releases the gate: an
+/// unwinding test can never leave a helper parked.
+static HELPER_EXIT_GATE: Mutex<Option<std::sync::mpsc::Receiver<()>>> = Mutex::new(None);
+/// Receipts of helpers actually parked at the armed exit gate.
+pub(in crate::startup::facade) static HELPER_EXIT_GATE_ENTRIES: AtomicUsize = AtomicUsize::new(0);
+
+/// Arms the helper-exit gate; the returned guard's Drop releases it.
+pub(in crate::startup::facade) fn arm_helper_exit_gate() -> HelperExitGate {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    HELPER_EXIT_GATE
+        .lock()
+        .expect("the helper exit gate is not poisoned")
+        .replace(receiver);
+    HelperExitGate(sender)
+}
+
+/// The RAII release side of the helper-exit gate: dropping it opens the gate.
+pub(in crate::startup::facade) struct HelperExitGate(std::sync::mpsc::Sender<()>);
+
+impl Drop for HelperExitGate {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
+}
+
+/// Parks the calling helper at the armed gate immediately before its final
+/// `HelperDone` send; a no-op when none is armed or when the helper carries
+/// no flip (only the host-join helper owns the teardown publication, so only
+/// it is held — the generation's idle flip cannot publish while held). The
+/// gate lock is released before the blocking wait.
+pub(in crate::startup::facade) fn hold_before_helper_done(carries_flip: bool) {
+    if !carries_flip {
+        return;
+    }
+    let receiver = HELPER_EXIT_GATE
+        .lock()
+        .expect("the helper exit gate is not poisoned")
+        .take();
+    if let Some(receiver) = receiver {
+        HELPER_EXIT_GATE_ENTRIES.fetch_add(1, Ordering::SeqCst);
+        let _ = receiver.recv();
+    }
+}
+
 /// The test gate that parks one admission AFTER its lock-released
 /// `Action::Send` decision but BEFORE `sender.try_send`, so a test can close
 /// the host receiver FIRST and prove the `try_send` itself returns `Closed`.

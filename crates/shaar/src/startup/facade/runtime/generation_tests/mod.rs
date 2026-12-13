@@ -4,9 +4,11 @@
 //! process-global probe counters and the pinned private layout stay
 //! uncontaminated. No sleep is an oracle: every wait is bounded.
 
+mod atomic;
 mod failed_send;
 mod install;
 mod lifecycle;
+mod rejected;
 mod threads;
 
 use std::future::Future;
@@ -218,6 +220,14 @@ fn counted_echo_target() -> (SocketAddr, Arc<AtomicUsize>) {
 /// A wildcards-free loopback bind address for a Server under test.
 pub(super) fn loopback() -> SocketAddr {
     "127.0.0.1:0".parse().expect("loopback bind")
+}
+
+/// A bound-then-released loopback destination: a VALID nonzero port whose
+/// listener is already closed, so a dial to it fails with the typed connect
+/// error instead of refusing an invalid port-0 address up front.
+pub(super) fn closed_port() -> SocketAddr {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("the probe listener binds");
+    listener.local_addr().expect("the probe listener address")
 }
 
 /// A client's wire key, for per-server allowlists.

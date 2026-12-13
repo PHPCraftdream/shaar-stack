@@ -11,8 +11,9 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use super::{bounded, client_of, echo_target, exchange, loopback, marker, peer_key};
-use super::{run_child, server_of, sized, totals, uncap_sized};
+use super::{closed_port, run_child, server_of, sized, totals, uncap_sized};
 use crate::identity::Identity;
+use crate::network::NetworkError;
 use crate::startup::facade::budget_test_hooks;
 use crate::startup::facade::runtime::probe;
 use crate::startup::facade::{AllowList, BudgetError, Client, ProgramBudget, SdkError, Server};
@@ -21,10 +22,6 @@ const DECLARATION_CHILD: &str =
     "startup::facade::runtime::generation_tests::install::totals_declaration_matrix_child";
 const RECONCILE_CHILD: &str =
     "startup::facade::runtime::generation_tests::install::field_reconciliation_is_atomic_child";
-const COMPANION_CHILD: &str = concat!(
-    "startup::facade::runtime::generation_tests::install::",
-    "rejected_conflict_leaves_absent_companion_absent_child",
-);
 const TOO_SMALL_CHILD: &str = concat!(
     "startup::facade::runtime::generation_tests::install::",
     "too_small_threads_install_neither_field_child",
@@ -150,37 +147,6 @@ fn field_reconciliation_is_atomic_child() {
         ProgramBudget::install(totals(Some(8), Some(6))).is_ok(),
         "no field of a rejected pair leaked into the installed totals"
     );
-}
-
-#[test]
-fn rejected_conflict_leaves_absent_companion_absent() {
-    run_child(COMPANION_CHILD, "companion");
-}
-
-/// A rejected conflict carrying the ABSENT companion field must not leak it:
-/// the stream field pins 4, the conflict carries threads 6, and afterwards a
-/// NEW threads total still installs (proving threads was never installed).
-#[test]
-#[ignore = "runs only as a spawned child process"]
-fn rejected_conflict_leaves_absent_companion_absent_child() {
-    marker("companion");
-    ProgramBudget::install(totals(Some(4), None)).expect("the streams-only total installs");
-    let rejected =
-        ProgramBudget::install(totals(Some(9), Some(6))).expect_err("the stream field conflicts");
-    assert_eq!(rejected, BudgetError::ConflictingProgramStreams);
-    assert!(rejected.to_string().contains("program_streams"), "{rejected}");
-    // The absent companion thread field stayed absent: six installs freshly.
-    assert!(
-        ProgramBudget::install(totals(None, Some(6))).is_ok(),
-        "the rejected pair leaked no companion thread total"
-    );
-    // The stream field stayed pinned at 4.
-    assert_eq!(
-        ProgramBudget::install(totals(Some(9), None)).unwrap_err(),
-        BudgetError::ConflictingProgramStreams
-    );
-    // The installed threads field now shares.
-    assert!(ProgramBudget::install(totals(None, Some(6))).is_ok());
 }
 
 #[test]
@@ -638,7 +604,7 @@ async fn concurrent_client_start_claims_or_sizes_child() {
     probe::hold_register_gate(gate_rx);
     let mut start = std::pin::pin!(
         Client::builder(Identity::from_seed([0xD5; 32]), peer_key(0xD4))
-            .server_address(loopback())
+            .server_address(closed_port())
             .build()
             .expect("the Client builds")
             .start()
@@ -659,9 +625,13 @@ async fn concurrent_client_start_claims_or_sizes_child() {
     assert_eq!(refused, BudgetError::ProgramThreadsAfterStart);
     assert!(refused.to_string().contains("program_threads"), "{refused}");
     let _ = gate_tx.send(());
-    // Any typed resolution of the uncapped Client start (it dials an empty
-    // loopback port) is a legal completion of the parked start.
-    let _ = bounded("the parked start resolves", start.as_mut()).await;
+    // The uncapped Client start dials the CLOSED probe port: the typed
+    // outcome is the direct connect error (the dial retries, then reports).
+    let outcome = bounded("the parked start resolves", start.as_mut()).await;
+    assert!(
+        matches!(&outcome, Err(SdkError::Network(NetworkError::Connect { .. }))),
+        "the start dials a closed port, so it fails typed Connect: {outcome:?}"
+    );
     assert_eq!(
         probe::sizing_receipt(),
         Some(uncap_sized()),
