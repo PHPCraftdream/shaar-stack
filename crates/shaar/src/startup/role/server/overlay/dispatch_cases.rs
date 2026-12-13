@@ -9,21 +9,21 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::watch;
 use tokio::time::timeout;
 
 use crate::identity::PeerKey;
-use crate::network::{Allowlist, Limits};
+use crate::network::{AdmissionSlots, Allowlist, Limits};
 use crate::path::{AdapterRegistryBuilder, PathKind};
 use crate::startup::role::RoleEventLog;
 use crate::startup::role::server::dispatch::{Dispatcher, ServicePlan, admit_or_reject};
 use crate::startup::role::server::serve::drive_loop;
 
 use super::tests::{
-    ScriptedAdapter, WAIT, client_endpoint, fixture_parts, marked, pong_handler, probing_handshake,
-    shared_endpoint,
+    GateFlag, ScriptedAdapter, WAIT, client_endpoint, fixture_parts, gated_pending_handshake,
+    marked, pong_handler, probing_handshake, shared_endpoint,
 };
-use super::{AcceptorMessage, spawn_acceptors};
+use super::spawn_acceptors;
 
 /// Turns red if an adapter could obtain a second admission slot while a
 /// native session holds the one shared final slot: the shared pool must
@@ -42,9 +42,10 @@ async fn shared_slot_competition() {
     let server_key = PeerKey::of(&server);
     let client_key = PeerKey::of(&client_identity);
     let limits = Limits::new(1).expect("the limits build");
-    let slots = Arc::new(Semaphore::new(1));
+    // The ONE shared pool, shared exactly once through the encapsulated handle.
+    let slots = AdmissionSlots::of(1);
 
-    let native = shared_endpoint(&server, &[client_key], limits, Arc::clone(&slots)).await;
+    let native = shared_endpoint(&server, &[client_key], limits, slots.clone()).await;
     let native_address = native.local_addr();
 
     let (gate_tx, gate_rx) = watch::channel(false);
@@ -220,7 +221,12 @@ async fn the_joined_close_runs_each_registered_adapter_close_once() {
 }
 
 async fn joined_adapter_close() {
-    let (first, closes_first) = ScriptedAdapter::quic(3, super::tests::pending_handshake());
+    // The pending carrier future owns a drop gate; on this direct-close path
+    // the bearer is never armed into a future (the acceptors never spawned),
+    // so the gate itself stays unobserved here — the live interleaving case
+    // in `role_cases` proves the pending future's cleanup through it.
+    let (first, closes_first) =
+        ScriptedAdapter::quic(3, gated_pending_handshake(GateFlag::new()));
     let (second, closes_second) = ScriptedAdapter::bytes(4, b"unused");
     let mut builder = AdapterRegistryBuilder::new();
     builder

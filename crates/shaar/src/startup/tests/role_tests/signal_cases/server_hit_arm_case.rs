@@ -19,7 +19,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::UdpSocket,
-    sync::{Notify, Semaphore, oneshot, watch},
+    sync::{Notify, oneshot, watch},
 };
 
 use super::*;
@@ -107,7 +107,7 @@ async fn the_hit_accept_arm_admits_serves_and_joins_a_delivered_hit_session() {
             &client_identity,
             &[server_key],
             Limits::default(),
-            Arc::new(Semaphore::new(2)),
+            crate::network::AdmissionSlots::of(2),
         );
         // A separate real native endpoint satisfies the other accept arm of the loop.
         let endpoint = SignaledEndpoint::bind(
@@ -128,7 +128,7 @@ async fn the_hit_accept_arm_admits_serves_and_joins_a_delivered_hit_session() {
             &[client_key],
             Limits::default(),
             // Cloned, not moved: the dispatcher below borrows the same pool.
-            Arc::clone(&server_slots),
+            server_slots.clone(),
         ));
         let (server_socket, server_address) = socket().await;
         let (client_socket, client_address) = socket().await;

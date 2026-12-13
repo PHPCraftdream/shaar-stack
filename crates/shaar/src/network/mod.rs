@@ -15,6 +15,9 @@ pub use admission::{Allowlist, Endpoint, Limits};
 pub(crate) use admission::ygg::YggEndpoint;
 // The slotless punch probe capability the server-side responders drive.
 pub(crate) use admission::ProbeHandle;
+// The encapsulated shared admission-pool handle, flowed across every
+// endpoint/accessor/hand-over/provenance boundary (ADAPTER-B4).
+pub(crate) use admission::AdmissionSlots;
 // The handover of a birthday-trial hit into a session (leaf BDAY-2c), used by both roles.
 pub(crate) use admission::budget::{
     Activation, Budget as RegistryBudget, BudgetError as RegistryBudgetError, Registration,

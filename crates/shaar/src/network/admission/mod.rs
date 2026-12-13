@@ -17,6 +17,34 @@ use super::{
     session::ACCESS_DENIED,
 };
 
+/// The ONE shared final-admission pool the Server hands across every admission
+/// boundary (native endpoint, hit handover, Yggdrasil endpoint, adapter acceptance
+/// and carrier handshake). A newtype over the raw pool `Arc`, wrapped EXACTLY once
+/// at construction (`of`): every further share is a plain `Clone` with the same pointer
+/// identity (`pool_token`); no raw pool access or permit acquire is exposed beyond `try_admit`.
+#[derive(Clone)]
+pub(crate) struct AdmissionSlots(std::sync::Arc<Semaphore>);
+
+impl AdmissionSlots {
+    /// One fresh pool with `sessions` final admission permits: the single
+    /// wrap point of the raw semaphore `Arc`.
+    pub(crate) fn of(sessions: usize) -> Self {
+        Self(std::sync::Arc::new(Semaphore::new(sessions)))
+    }
+    /// The non-queued final admission: no unbounded waiter queue through it.
+    pub(crate) fn try_admit(&self) -> Result<OwnedSemaphorePermit, tokio::sync::TryAcquireError> {
+        std::sync::Arc::clone(&self.0).try_acquire_owned()
+    }
+    pub(crate) fn available_permits(&self) -> usize {
+        self.0.available_permits()
+    }
+    pub(crate) fn close(&self) {
+        self.0.close();
+    }
+    pub(crate) fn pool_token(&self) -> usize {
+        std::sync::Arc::as_ptr(&self.0) as *const u8 as usize
+    }
+}
 mod policy;
 pub(super) use policy::native_ip;
 pub use policy::{Allowlist, Limits};
@@ -154,7 +182,7 @@ pub struct Endpoint {
     inner: iroh::Endpoint,
     address: SocketAddr,
     allowlist: Allowlist,
-    slots: Arc<Semaphore>,
+    slots: AdmissionSlots,
     custom: Option<Arc<SignalingTransport>>,
     /// Concurrent inbound handshakes allowed before authentication.
     pending_cap: usize,
@@ -246,8 +274,9 @@ use preflight_oracle::{count_admit_for_tests, signal_preflight_probe_for_tests};
 
 impl Endpoint {
     /// Narrow crate-private view of the already-bound admission pool, so
-    /// other components can share it instead of building a second pool.
-    pub(crate) fn admission_slots(&self) -> Arc<Semaphore> {
+    /// other components can share it instead of building a second pool. The
+    /// raw semaphore stays encapsulated in the `AdmissionSlots` handle.
+    pub(crate) fn admission_slots(&self) -> AdmissionSlots {
         self.slots.clone()
     }
 
@@ -294,7 +323,7 @@ impl Endpoint {
             allowlist,
             limits,
             custom,
-            Arc::new(Semaphore::new(limits.sessions)),
+            AdmissionSlots::of(limits.sessions),
             false,
         )
         .await
@@ -365,7 +394,7 @@ impl Endpoint {
         allowlist: Allowlist,
         limits: Limits,
         custom: Option<Arc<SignalingTransport>>,
-        slots: Arc<Semaphore>,
+        slots: AdmissionSlots,
         dual_stack: bool,
     ) -> Result<Self, NetworkError> {
         Self::validate_bind(address)?;
@@ -439,11 +468,7 @@ impl Endpoint {
             return Err(NetworkError::Closed);
         }
         // Non-queued acquisition: callers cannot create an unbounded waiter queue.
-        let permit = self
-            .slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| NetworkError::Capacity)?;
+        let permit = self.slots.try_admit().map_err(|_| NetworkError::Capacity)?;
         #[cfg(test)]
         count_admit_for_tests(self.address);
         Ok(permit)
@@ -454,7 +479,6 @@ impl Endpoint {
     fn has_capacity(&self) -> bool {
         !self.inner.is_closed() && self.slots.available_permits() > 0
     }
-
     /// Pins the exact TLS identity at a native address; does not enable early data.
     /// This authenticates the server, not its acceptance of a later TCP request.
     /// cancel-safe: NO — dropping the future abandons the attempt, releases its SDK
@@ -545,8 +569,8 @@ impl Endpoint {
     /// refused immediately, and so is one that arrives while the session pool is
     /// saturated ([`NetworkError::Capacity`], before any handshake work); a peer
     /// that authenticates after the pool filled up meanwhile is closed with the
-    /// same error. Initials that arrive while no
-    /// accept poll is pending queue inside the transport under its own limits.
+    /// same error. Initials that arrive while no accept poll is pending
+    /// queue inside the transport under its own limits.
     /// Parked handshakes progress only while this future is polled; the
     /// endpoint retains them across calls, and `pending + live` stays within
     /// the transport's `connection_limit` headroom.

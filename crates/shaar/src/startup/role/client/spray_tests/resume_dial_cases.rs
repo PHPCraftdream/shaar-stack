@@ -50,7 +50,7 @@ fn handover_of(seed: u8, allowed: u8) -> Handover {
         &identity(seed),
         &[key(allowed)],
         crate::network::Limits::new(2).expect("two sessions fit the limits"),
-        Arc::new(Semaphore::new(2)),
+        crate::network::AdmissionSlots::of(2),
     )
 }
 

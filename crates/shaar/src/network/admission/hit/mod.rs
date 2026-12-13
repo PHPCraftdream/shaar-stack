@@ -20,13 +20,14 @@ use shaar_p2p::{
 use tokio::sync::Notify;
 use tokio::{
     net::UdpSocket,
-    sync::{OwnedSemaphorePermit, Semaphore},
+    sync::OwnedSemaphorePermit,
 };
 
 use super::ygg::custom_only_builder;
 use crate::identity::{Identity, PeerKey};
 use crate::network::{
-    ALPN, Allowlist, FailureKind, Limits, NetworkError, Session, session::ACCESS_DENIED,
+    ALPN, AdmissionSlots, Allowlist, FailureKind, Limits, NetworkError, session::ACCESS_DENIED,
+    Session,
 };
 
 pub(crate) mod handover;
@@ -84,7 +85,7 @@ pub(crate) struct HitEndpoint {
     handle: HitHandle,
     peer: Option<SocketAddrV4>,
     allowlist: Allowlist,
-    slots: Arc<Semaphore>,
+    slots: AdmissionSlots,
     #[cfg(test)]
     gate: Option<AcceptGate>,
 }
@@ -97,7 +98,7 @@ impl HitEndpoint {
         identity: &Identity,
         allowlist: Allowlist,
         limits: Limits,
-        slots: Arc<Semaphore>,
+        slots: AdmissionSlots,
     ) -> Result<Self, NetworkError> {
         let (transport, handle) = HitTransport::new();
         let inner = custom_only_builder(identity, limits, true)
@@ -184,10 +185,7 @@ impl HitEndpoint {
         if self.inner.is_closed() {
             return Err(NetworkError::Closed);
         }
-        self.slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| NetworkError::Capacity)
+        self.slots.try_admit().map_err(|_| NetworkError::Capacity)
     }
 
     /// Read-only saturation probe for preflight: it takes and drops no permit.

@@ -5,14 +5,14 @@ use iroh::endpoint::{NetReportConfig, PortmapperConfig, QuicTransportConfig, Var
 use iroh::{EndpointAddr, TransportAddr, endpoint::IncomingAddr};
 use iroh_base::{CustomAddr, PublicKey};
 use shaar_ygg::{YggBridge, YggCarrier, YggPump};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::OwnedSemaphorePermit;
 
 #[cfg(test)]
 use super::PendingHandshake;
 use super::{Pending, park_handshake};
 use crate::network::{
-    ALPN, Allowlist, FailureKind, Limits, NetworkError, STREAM_TRANSPORT_LIMIT, Session,
-    session::ACCESS_DENIED,
+    ALPN, AdmissionSlots, Allowlist, FailureKind, Limits, NetworkError, STREAM_TRANSPORT_LIMIT,
+    Session, session::ACCESS_DENIED,
 };
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -22,7 +22,7 @@ pub(crate) struct YggEndpoint {
     inner: iroh::Endpoint,
     carrier: Arc<YggCarrier>,
     allowlist: Allowlist,
-    slots: Arc<Semaphore>,
+    slots: AdmissionSlots,
     /// Concurrent inbound handshakes allowed before authentication.
     pending_cap: usize,
     pending: Pending,
@@ -46,14 +46,8 @@ impl YggEndpoint {
         limits: Limits,
     ) -> Result<(Self, YggPump), NetworkError> {
         // Fresh per-endpoint admission pool; a shared pool opts in explicitly.
-        Self::bind_shared_slots(
-            identity,
-            bridge,
-            allowlist,
-            limits,
-            Arc::new(Semaphore::new(limits.sessions)),
-        )
-        .await
+        Self::bind_shared_slots(identity, bridge, allowlist, limits, AdmissionSlots::of(limits.sessions))
+            .await
     }
 
     /// Binds over a caller-provided admission pool shared with the native and
@@ -65,7 +59,7 @@ impl YggEndpoint {
         bridge: &YggBridge,
         allowlist: Allowlist,
         limits: Limits,
-        slots: Arc<Semaphore>,
+        slots: AdmissionSlots,
     ) -> Result<(Self, YggPump), NetworkError> {
         let local_key = identity.public_key_bytes();
         if bridge.public_key() != local_key {
@@ -121,10 +115,7 @@ impl YggEndpoint {
         if self.closed || self.inner.is_closed() {
             return Err(NetworkError::Closed);
         }
-        self.slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| NetworkError::Capacity)
+        self.slots.try_admit().map_err(|_| NetworkError::Capacity)
     }
 
     /// cancel-safe: NO — connection attempts may be completed remotely after cancellation.
@@ -161,9 +152,9 @@ impl YggEndpoint {
         super::super::session::Origin::new(PeerKey::from_iroh(self.inner.id()), &self.slots)
     }
 
-    /// Clone of the admission pool, for slot accounting assertions in tests.
+    /// Clone of the admission pool handle, for slot accounting assertions in tests.
     #[cfg(test)]
-    pub(crate) fn slots_for_tests(&self) -> Arc<Semaphore> {
+    pub(crate) fn slots_for_tests(&self) -> AdmissionSlots {
         self.slots.clone()
     }
 

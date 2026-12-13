@@ -368,12 +368,10 @@ pub(in crate::startup::role) async fn close_parts(
             // so polling it a second time after `abort` would be unsound.
             // Record the failure directly, with no abort and no re-poll.
             Ok(Err(_)) => true,
-            // Unexpected acceptor panic.
-            Ok(Ok(Err(_))) => true,
             // The acceptor's own `adapter.close` reported a failure.
-            Ok(Ok(Ok(Err(_)))) => true,
+            Ok(Ok(Err(_))) => true,
             // The acceptor closed its adapter and ended cleanly.
-            Ok(Ok(Ok(Ok(())))) => false,
+            Ok(Ok(Ok(()))) => false,
         };
         if close_failed {
             first_error.get_or_insert(StartupError::Close {

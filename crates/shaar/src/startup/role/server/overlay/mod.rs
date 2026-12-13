@@ -37,10 +37,15 @@
 //! registry's adapters are still there and are closed directly by the joined
 //! close.
 //!
-//! Honest capability limit, kept deliberately: `AdmissionSlots` is the raw
-//! `Arc<Semaphore>` (see `path/owner/adapter.rs`); no acquire-only handle is
-//! enforced here, because reshaping `network/admission` is outside this
-//! scope. Carriers see exactly the pool capability the native path uses.
+//! Honest capability note (ADAPTER-B4 FOLLOW-UP-4): the admission pool the
+//! Server hands across the acceptance/handshake boundary is now the
+//! encapsulated [`AdmissionSlots`] handle — the raw semaphore stays
+//! private to `network/admission`, so a carrier can clone the handle,
+//! compare its `pool_token` (pointer-identical provenance), read its
+//! permits via `available_permits`, and acquire a slot through its
+//! non-queued `try_admit`, but never receives the raw `Arc` itself.
+//! Carriers build sessions over exactly the pool capability the native
+//! path uses, through these provided methods.
 
 #[cfg(test)]
 mod acceptor_cases;
@@ -60,7 +65,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::network::Session;
-use crate::path::{AdapterError, BackupId, Bearer, OverlayAdapter};
+use crate::path::{AdapterError, AdmissionSlots, BackupId, Bearer, OverlayAdapter};
 
 use super::dispatch::Rejection;
 
@@ -145,7 +150,7 @@ async fn send_or_stop(
 pub(in crate::startup::role) async fn acceptor_task(
     id: BackupId,
     mut adapter: Box<dyn OverlayAdapter>,
-    slots: std::sync::Arc<tokio::sync::Semaphore>,
+    slots: AdmissionSlots,
     stop: watch::Receiver<bool>,
     results: mpsc::Sender<AcceptorMessage>,
 ) -> Result<(), AdapterError> {
@@ -155,7 +160,7 @@ pub(in crate::startup::role) async fn acceptor_task(
             // normal: this arm wins, no partial bearer is kept, and the
             // owned close below runs.
             _ = stopped(stop.clone()) => break,
-            offered = adapter.accept(Instant::now() + ACCEPT_WINDOW, std::sync::Arc::clone(&slots)) => {
+            offered = adapter.accept(Instant::now() + ACCEPT_WINDOW, slots.clone()) => {
                 match offered {
                     Ok(Bearer::Quic(path)) => {
                         let deadline = Instant::now() + HANDSHAKE_WINDOW;
@@ -167,7 +172,7 @@ pub(in crate::startup::role) async fn acceptor_task(
                         let result = tokio::select! {
                             biased;
                             _ = stopped(stop.clone()) => break,
-                            result = path.handshake(deadline, std::sync::Arc::clone(&slots)) => result,
+                            result = path.handshake(deadline, slots.clone()) => result,
                         };
                         // A full channel blocks only this acceptor.
                         if !send_or_stop(stop.clone(), &results,
@@ -231,7 +236,7 @@ pub(in crate::startup::role) async fn acceptor_task(
 /// tasks, the stop sender and the receiver on the parts.
 pub(in crate::startup::role) fn spawn_acceptors(
     overlay: &mut crate::path::AdapterRegistry,
-    slots: &std::sync::Arc<tokio::sync::Semaphore>,
+    slots: &AdmissionSlots,
 ) -> (AcceptorReceiver, watch::Sender<bool>, AcceptorTasks) {
     let (results, receiver) = mpsc::channel(ACCEPTOR_CHANNEL_CAP);
     let (stop, stop_rx) = watch::channel(false);
@@ -240,7 +245,7 @@ pub(in crate::startup::role) fn spawn_acceptors(
         tasks.push(tokio::spawn(acceptor_task(
             id,
             adapter,
-            std::sync::Arc::clone(slots),
+            slots.clone(),
             stop_rx.clone(),
             results.clone(),
         )));

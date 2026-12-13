@@ -95,25 +95,16 @@ pub(crate) enum Bearer {
 pub(crate) type QuicHandshakeFuture =
     Pin<Box<dyn Future<Output = Result<Session, AdapterError>> + Send + 'static>>;
 /// The exact admission-pool capability the Server hands to every adapter
-/// acceptance and carrier handshake (ADAPTER-B4): a clone of its native
-/// endpoint's admission slots, so carrier session construction shares the
-/// one pool and the one final admission slot with the native path.
-///
-/// Precise remaining design limitation, kept deliberately: this alias is the
-/// raw `Arc<Semaphore>`, and a private acquire-only token wrapper here cannot
-/// fix that, because the token would have to unwrap back into the same
-/// `Arc` at every boundary the carrier touches. The native network layer
-/// (`network/admission`) constructs, clones and inspects the raw pool itself —
-/// the endpoint binder takes the `Arc` and mutates permits, and `Session`
-/// construction records the pool's `Arc` allocation as its provenance token —
-/// so any wrapper would hand the carrier the very `Arc` it is meant to hide.
-/// A carrier can therefore still clone the pool, read `available_permits`,
-/// `try_acquire` a permit directly, or pass a foreign pool to `Session`
-/// construction. Preventing that requires reshaping `network/admission`
-/// (an owner-held pool with an acquire-only handle across that layer), which
-/// is outside the ADAPTER-B4 scope. Carriers see exactly the same capability
-/// the native path uses; no narrower seam exists inside this scope.
-pub(crate) type AdmissionSlots = std::sync::Arc<tokio::sync::Semaphore>;
+/// acceptance and carrier handshake (ADAPTER-B4): the encapsulated shared
+/// handle of its native endpoint's admission pool, so carrier session
+/// construction shares the one pool and the one final admission slot with
+/// the native path. The newtype lives where the pool is built
+/// (`network::admission::AdmissionSlots`); it wraps the raw `Arc<Semaphore>`
+/// exactly once, keeps pointer identity across clones, and never hands the
+/// raw semaphore back — a carrier can clone the handle, compare its
+/// `pool_token`, read its permits via `available_permits`, and acquire a slot
+/// through its non-queued `try_admit`, but never gets the raw `Arc` itself.
+pub(crate) use crate::network::AdmissionSlots;
 pub(crate) type QuicHandshake =
     Box<dyn FnOnce(Instant, AdmissionSlots) -> QuicHandshakeFuture + Send + 'static>;
 
@@ -289,7 +280,7 @@ mod adapter_tests {
 
     /// One free-slot pool for the fixture handshakes.
     fn test_slots() -> super::AdmissionSlots {
-        std::sync::Arc::new(tokio::sync::Semaphore::new(1))
+        super::AdmissionSlots::of(1)
     }
 
     fn expected_peer() -> PeerKey {

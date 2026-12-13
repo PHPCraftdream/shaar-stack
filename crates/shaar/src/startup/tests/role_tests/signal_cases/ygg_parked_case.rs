@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::{oneshot};
 
 // Seed cohort: server 0x41, transit 0x42, Ygg dial client 0x43, hit dial side 0x44; the hit
 // accept side is the ACTUAL Server identity.
@@ -174,7 +174,7 @@ async fn hit_session_is_admitted_while_ygg_handshake_parks_then_the_ygg_dial_ech
                 &identity(HIT_DIAL),
                 &[server_transport_key],
                 Limits::new(1).unwrap(),
-                Arc::new(tokio::sync::Semaphore::new(1)),
+                crate::network::AdmissionSlots::of(1),
             );
             let (accepted, hit_dial_session) =
                 tokio::time::timeout(Duration::from_secs(30), async {
@@ -306,7 +306,7 @@ async fn hit_session_is_admitted_while_ygg_handshake_parks_then_the_ygg_dial_ech
                 &identity(HIT_DIAL),
                 &[server_transport_key],
                 Limits::new(1).unwrap(),
-                Arc::new(tokio::sync::Semaphore::new(1)),
+                crate::network::AdmissionSlots::of(1),
             );
             let (contention_delivered, contention_client) = tokio::time::timeout(
                 Duration::from_secs(30),
@@ -529,7 +529,7 @@ async fn queued_hit_occupies_the_roles_last_live_slot() {
             &client_identity,
             &[server_key],
             limits,
-            Arc::new(Semaphore::new(2)),
+            crate::network::AdmissionSlots::of(2),
         );
         let (first_server, first_client) =
             open_hit_pair(&server_handover, &client_handover, server_key, client_key).await;

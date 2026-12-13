@@ -138,11 +138,14 @@ pub(super) async fn drive_loop(
                         );
                     }
                 }
-                Some(super::overlay::AcceptorMessage::Session(id, Err(AdapterError::Capacity))) => {
+                // `_id` is only the capacity event's label under test; the
+                // production capacity line carries no adapter id, so the
+                // binding is intentionally unused outside `cfg(test)`.
+                Some(super::overlay::AcceptorMessage::Session(_id, Err(AdapterError::Capacity))) => {
                     #[cfg(test)]
                     emit(
                         parts.events.as_ref(),
-                        RoleEvent::AdmissionCapacity(PathKind::Backup(id)),
+                        RoleEvent::AdmissionCapacity(PathKind::Backup(_id)),
                     );
                     observe::emit_str("shaar: rejected/failed session");
                 }

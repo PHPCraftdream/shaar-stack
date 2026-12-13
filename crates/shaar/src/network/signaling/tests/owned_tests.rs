@@ -73,7 +73,7 @@ async fn composed_native_ipv6_carries_app_with_fresh_and_shared_admission() {
             let a = Identity::generate();
             let b = Identity::generate();
             let limits = Limits::new(2).unwrap();
-            let slots = std::sync::Arc::new(Semaphore::new(2));
+            let slots = crate::network::AdmissionSlots::of(2);
             // The opposite endpoint is IPv6-only, so IPv4 cannot rescue the test.
             let client = if shared {
                 SignaledEndpoint::bind(

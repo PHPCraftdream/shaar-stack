@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{Notify, Semaphore, watch};
+use tokio::sync::{Notify, watch};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
@@ -298,7 +298,7 @@ async fn hit_resume_rejects_foreign_server_provenance_before_service() {
         "the two Server identities differ"
     );
     let limits = Limits::new(4).expect("limits build");
-    let server_slots = Arc::new(Semaphore::new(limits.sessions));
+    let server_slots = crate::network::AdmissionSlots::of(limits.sessions);
     let (server_sink, mut accepted) = HitSink::channel(Handover::new(
         &server_a,
         &[client_key.to_iroh()],
@@ -309,7 +309,7 @@ async fn hit_resume_rejects_foreign_server_provenance_before_service() {
         &client,
         &[server_a_key.to_iroh()],
         limits,
-        Arc::new(Semaphore::new(limits.sessions)),
+        crate::network::AdmissionSlots::of(limits.sessions),
     );
     let (client_sink, mut client_sessions) = HitSink::channel(client_handover);
     let (server_socket, server_address) = udp_socket().await;

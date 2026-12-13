@@ -203,7 +203,7 @@ impl ServerRole {
     #[cfg(test)]
     pub(crate) fn admission_slots_for_tests(
         &self,
-    ) -> Result<std::sync::Arc<tokio::sync::Semaphore>, ()> {
+    ) -> Result<crate::network::AdmissionSlots, ()> {
         match &self.phase {
             ServerPhase::Live(parts) => match parts.endpoint.as_ref() {
                 Some(endpoint) => Ok(endpoint.admission_slots()),

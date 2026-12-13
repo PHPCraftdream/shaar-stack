@@ -7,34 +7,34 @@
 //! `ServerRole` accept loop. Both run the REAL loop through `with_events` +
 //! `with_overlay_adapter` + `start` + `run` (never detached parts).
 //!
-//! Identity cohort 0xB4/0x20/0x6x; Yggdrasil transit listener seeds 0xD3 and
-//! 0x19 (used as fixture seeds nowhere else in the crate — both occur only
-//! inside fixed hex test vectors, never as a fixture seed). No fixed sleeps:
+//! Identity cohort 0xB4/0x20/0x6x; Yggdrasil transit listener seeds 0xD3,
+//! 0x19 and 0x1A (used as fixture seeds nowhere else in the crate — none
+//! occur outside fixed hex test vectors). No fixed sleeps:
 //! every wait is a bounded event, close
 //! or EOF observation under `tokio::time::timeout`.
 
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
 use std::time::Duration;
 
-use tokio::sync::{Semaphore, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 use tokio::time::timeout;
 
 use crate::identity::PeerKey;
 use crate::network::{Allowlist, Limits};
-use crate::path::{AdapterError, BackupId, Bearer, OverlayAdapter};
+use crate::path::{AdapterError, AdapterRegistryBuilder, AdmissionSlots, BackupId, Bearer, OverlayAdapter};
 use crate::startup::role::RoleEvent;
 use crate::startup::role::RoleEventLog;
 use crate::startup::role::RoleOptions;
 use crate::startup::role::server::ServerRole;
 
+use super::{AcceptorMessage, spawn_acceptors};
 use super::tests::{
-    AlwaysReadyAdapter, WAIT, client_endpoint, echo_target, exchange, marked, standby_role_config,
-    transit_listener,
+    AlwaysReadyAdapter, ScriptedAdapter, WAIT, client_endpoint, echo_target, exchange, marked,
+    pong_handler, shared_endpoint, standby_role_config, transit_listener, yielding_handshake,
 };
 
 /// Hard bound for one whole live-role case.
@@ -62,29 +62,34 @@ impl OverlayAdapter for StartProbeAdapter {
         &mut self,
         _expected: PeerKey,
         _deadline: Instant,
-    ) -> Pin<Box<dyn Future<Output = Result<Bearer, AdapterError>> + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Bearer, AdapterError>> + Send + '_>> {
         Box::pin(async { Err(AdapterError::Closed) })
     }
 
     fn accept(
         &mut self,
         _deadline: Instant,
-        _slots: Arc<Semaphore>,
-    ) -> Pin<Box<dyn Future<Output = Result<Bearer, AdapterError>> + '_>> {
+        _slots: AdmissionSlots,
+    ) -> Pin<Box<dyn Future<Output = Result<Bearer, AdapterError>> + Send + '_>> {
         Box::pin(async move {
             if let Some(accepted) = self.accepted.take() {
                 let _ = accepted.send(());
             }
             let mut release = self.release.clone();
             while !*release.borrow_and_update() {
-                release.changed().await.map_err(|_| AdapterError::Closed)?;
+                // The watch sender lives in the case; a dropped sender means
+                // the bearer can never be armed, so answer `Closed`.
+                release
+                    .changed()
+                    .await
+                    .map_err(|_| AdapterError::Closed)?;
             }
             let (_peer, served) = tokio::io::duplex(8);
             Ok(Bearer::Bytes(Box::new(served)))
         })
     }
 
-    fn close(&mut self) -> Pin<Box<dyn Future<Output = Result<(), AdapterError>> + '_>> {
+    fn close(&mut self) -> Pin<Box<dyn Future<Output = Result<(), AdapterError>> + Send + '_>> {
         Box::pin(async move {
             if let Some(closed) = self.closed.take() {
                 let _ = closed.send(());
@@ -282,4 +287,291 @@ async fn acceptor_flood_native_fairness() {
     );
     role.shutdown().await.expect("the role closes");
     transit.close().await.expect("the transit listener closes");
+}
+
+/// Turns red if one of TWO tracked acceptors is starved on the REAL live
+/// accept loop while the other produces continuously: adapter 3 is the
+/// positive continuous producer (a fresh always-ready bearer per attempt,
+/// each refused for missing provenance), adapter 4 is the independently
+/// gated second acceptor whose armed carrier handshake yields a REAL session
+/// of the role's own admission pool. The gate opens only after adapter 3 is
+/// positively observed producing; then adapter 4 must be admitted under its
+/// exact `Backup(4)` label, served by the shared handler with the exact
+/// `pong:four` dispatch receipt, while adapter 3 keeps sweeping during and
+/// after the gated service. No fixed sleeps: bounded event waits only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_continuously_producing_acceptor_does_not_starve_a_gated_second_acceptor() {
+    timeout(CASE, multi_acceptor_fairness())
+        .await
+        .expect("the multi-acceptor fairness case finishes in time");
+}
+
+async fn multi_acceptor_fairness() {
+    let server = marked(0x65);
+    let client_identity = marked(0x66);
+    let server_key = PeerKey::of(&server);
+    let client_key = PeerKey::of(&client_identity);
+    let limits = Limits::new(4).expect("the limits build");
+    let (tx4, rx4) = mpsc::channel(1);
+    let (target, accepts) = echo_target().await;
+    let (transit, transit_port) = transit_listener(0x1A).await;
+    let events = RoleEventLog::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (gate_tx, gate_rx) = watch::channel(false);
+    let (adapter3, sweeps) = AlwaysReadyAdapter::new(3);
+    let (adapter4, _closes4) = ScriptedAdapter::gated_quic(4, yielding_handshake(rx4), gate_rx);
+    let mut role = ServerRole::with_events(
+        standby_role_config(target, transit_port),
+        &server,
+        Allowlist::new(&[client_key]).expect("the allowlist builds"),
+        limits,
+        RoleOptions::default(),
+        events.clone(),
+    )
+    .expect("the standby role builds")
+    .with_overlay_adapter(Box::new(adapter3))
+    .expect("adapter 3 registers")
+    .with_overlay_adapter(Box::new(adapter4))
+    .expect("adapter 4 registers")
+    .with_handler(pong_handler(Arc::clone(&calls)));
+    role.start().await.expect("the real role starts");
+    // The carrier endpoint is bound over the ROLE's own admission pool, so
+    // the server-side session of the fixture dial carries the role's exact
+    // provenance and is admitted through the one shared ingress.
+    let slots = role
+        .admission_slots_for_tests()
+        .expect("the live role exposes its admission pool");
+    let mut carrier = shared_endpoint(&server, &[client_key], limits, slots).await;
+    let carrier_address = carrier.local_addr();
+    let client = client_endpoint(&client_identity, &[server_key], limits).await;
+
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    {
+        let mut shutdown = std::pin::pin!(async move {
+            let _ = stop_rx.await;
+        });
+        let mut run = std::pin::pin!(role.run(&mut shutdown));
+        // Positively observe the continuous producer FIRST: the gate of the
+        // second acceptor opens only under an already-running flood.
+        timeout(WAIT, async {
+            loop {
+                if sweeps.load(Ordering::SeqCst) >= 1 {
+                    return;
+                }
+                tokio::select! {
+                    () = tokio::task::yield_now() => {}
+                    outcome = &mut run => {
+                        panic!("the loop ended before the flood: {outcome:?}")
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the continuous producer produces in time");
+        // The independent gate of adapter 4 opens mid-flood.
+        gate_tx.send_replace(true);
+        // Feed adapter 4's armed carrier handshake over the ROLE pool.
+        let feeder = async {
+            let (dialed, accepted) = tokio::join!(
+                client.connect(server_key, carrier_address),
+                carrier.accept(),
+            );
+            let dialed = dialed.expect("the client dials the carrier endpoint");
+            tx4.try_send(accepted.expect("the carrier accepts adapter 4"))
+                .expect("handshake 4 receives its session");
+            dialed
+        };
+        tokio::pin!(feeder);
+        let mut client_session = timeout(WAIT, async {
+            tokio::select! {
+                session = &mut feeder => session,
+                outcome = &mut run => {
+                    panic!("the loop ended before adapter 4: {outcome:?}")
+                }
+            }
+        })
+        .await
+        .expect("the carrier feeder finishes in time");
+        // The gated second acceptor is admitted under its exact label.
+        timeout(WAIT, async {
+            tokio::select! {
+                event = events.wait(|event| matches!(
+                    event,
+                    RoleEvent::SessionAdmitted(crate::path::PathKind::Backup(id)) if id.raw() == 4
+                )) => event,
+                outcome = &mut run => {
+                    panic!("the loop ended before adapter 4 was admitted: {outcome:?}")
+                }
+            }
+        })
+        .await
+        .expect("adapter 4 is admitted despite the continuous flood");
+        // EXACT dispatch receipt of the gated acceptor: the shared handler
+        // answered exactly once, with the exact echo reply.
+        assert_eq!(
+            exchange(&mut client_session, b"four").await,
+            b"pong:four",
+            "the shared handler served the gated adapter's session exactly"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "the shared handler served exactly one session (the gated adapter's)"
+        );
+        // The continuous producer kept producing DURING the gated service.
+        let sweeps_at_admission = sweeps.load(Ordering::SeqCst);
+        timeout(WAIT, async {
+            loop {
+                if sweeps.load(Ordering::SeqCst) > sweeps_at_admission {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the producer keeps sweeping across the gated service");
+        let _ = stop_tx.send(());
+        let outcome = timeout(WAIT, &mut run).await.expect("the loop breaks");
+        assert!(outcome.is_ok(), "the loop ended with an error: {outcome:?}");
+    }
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        0,
+        "the handler shape never forwards to the configured target"
+    );
+    role.shutdown().await.expect("the role closes");
+    transit.close().await.expect("the transit listener closes");
+    // EXACT worker receipts after the joined shutdown: only the gated
+    // adapter's session was ever served, under its own label.
+    let mut labels: Vec<u8> = role
+        .worker_labels_for_tests()
+        .iter()
+        .filter_map(|kind| match kind {
+            crate::path::PathKind::Backup(id) => Some(id.raw()),
+            _ => None,
+        })
+        .collect();
+    labels.sort_unstable();
+    assert_eq!(
+        labels,
+        vec![4],
+        "the exact worker-completion receipts of the multi-acceptor case: {labels:?}"
+    );
+}
+
+/// The deterministic fairness oracle of the per-adapter tracked acceptor
+/// tasks, strong enough to fail if EITHER acceptor is starved: adapter 3 is
+/// the positive continuous producer (immediately ready across every sweep),
+/// adapter 4 is the independently gated second acceptor. The gate opens while
+/// rank 3 keeps producing, and the sweep counter is snapshotted at gate-open
+/// so the gated adapter's service is provably concurrent with continued
+/// producer attempts. Every producer sweep that survives the bounded receipt
+/// channel appears as one refusal receipt (`sweeps3 >= serviced3` only: the
+/// channel is capacity-bounded, so extra attempts may accumulate past the
+/// receipts — exact per-sweep accounting is not observable here). The gated
+/// adapter is serviced exactly once, rank 3 keeps being serviced after, and
+/// neither id may be absent from the receipts. No fixed sleeps: only bounded
+/// timeouts and event state. The stop sender and a bounded join close every
+/// acceptor task at the end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acceptor_tasks_service_both_ranks_despite_an_always_ready_lower() {
+    timeout(WAIT, acceptor_fairness_oracle())
+        .await
+        .expect("the fairness oracle finishes in time");
+}
+
+async fn acceptor_fairness_oracle() {
+    let slots: AdmissionSlots = AdmissionSlots::of(4);
+    let (adapter3, sweeps3) = AlwaysReadyAdapter::new(3);
+    let (gate_tx, gate_rx) = watch::channel(false);
+    let (bytes4, _bytes_peer) = tokio::io::duplex(8);
+    let (adapter4, _closes4) = ScriptedAdapter::gated_stream(4, bytes4, gate_rx);
+    let mut builder = AdapterRegistryBuilder::new();
+    builder
+        .register(Box::new(adapter3))
+        .expect("the lower rank 3 registers");
+    builder
+        .register(Box::new(adapter4))
+        .expect("the higher rank 4 registers");
+    let mut overlay = builder.build();
+    let (mut receiver, stop, tasks) = spawn_acceptors(&mut overlay, &slots);
+    let mut serviced3 = 0_usize;
+    let mut serviced4 = 0_usize;
+    let mut gate_open = false;
+    let mut sweeps_at_gate_open = 0_usize;
+    timeout(WAIT, async {
+        while serviced4 < 1 {
+            let message = receiver
+                .recv()
+                .await
+                .expect("the acceptor channel stays open");
+            let id = match message {
+                AcceptorMessage::Refused(id) => id,
+                other => panic!("only the no-provenance refusal is expected here: {other:?}"),
+            };
+            if id.raw() == 3 {
+                serviced3 += 1;
+                // Once-ready adapter 4 opens only after rank 3 was served:
+                // its readiness must still win against the always-ready 3.
+                if !gate_open && serviced3 >= 2 {
+                    gate_tx.send_replace(true);
+                    gate_open = true;
+                    sweeps_at_gate_open = sweeps3.load(Ordering::SeqCst);
+                }
+            } else if id.raw() == 4 {
+                serviced4 += 1;
+            }
+        }
+    })
+    .await
+    .expect("the fairness drain finishes in time");
+    assert!(gate_open, "the independent gate of rank 4 was opened");
+    // RECEIPT ACCOUNTING: each rank-3 refusal receipt implies at least one
+    // always-ready sweep (the fixture increments the counter on every
+    // acceptance attempt), and rank 4 yields EXACTLY the one armed bearer.
+    // The inequality is honest: the receipt channel is capacity-bounded, so
+    // sweeps may exceed receipts.
+    assert!(
+        sweeps3.load(Ordering::SeqCst) >= serviced3 && serviced3 >= 2,
+        "every adapter-3 receipt implies a real sweep and rank 3 was serviced across sweeps"
+    );
+    assert_eq!(serviced4, 1, "the gated rank 4 was serviced exactly once");
+    // DURING-SERVICE production: the gate opened while rank 3 produced; by
+    // the time the gated adapter finished its single service, the producer
+    // must have attempted at least once more than at the gate-open snapshot.
+    assert!(
+        sweeps3.load(Ordering::SeqCst) > sweeps_at_gate_open,
+        "the continuous producer kept attempting across the gated service"
+    );
+    // Drain a few MORE receipts of the continuous producer after the gate
+    // opened: the gated service must not have starved or retired rank 3.
+    let before_post = serviced3;
+    timeout(WAIT, async {
+        while serviced3 < before_post + 2 {
+            let message = receiver
+                .recv()
+                .await
+                .expect("the acceptor channel stays open");
+            match message {
+                AcceptorMessage::Refused(id) if id.raw() == 3 => serviced3 += 1,
+                other => panic!("only rank-3 refusals are expected after the gate: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("rank 3 keeps being serviced after the gated service");
+    // Close and JOIN every tracked acceptor task: stop first, then a bounded
+    // join — each acceptor must end with its own adapter close success.
+    stop.send_replace(true);
+    for task in tasks {
+        let result = timeout(WAIT, task)
+            .await
+            .expect("every acceptor task joins in time")
+            .expect("no acceptor task panicked");
+        assert!(result.is_ok(), "the adapter close failed: {result:?}");
+    }
+    assert!(
+        sweeps3.load(Ordering::SeqCst) >= serviced3,
+        "the final sweep total still covers every receipt"
+    );
 }

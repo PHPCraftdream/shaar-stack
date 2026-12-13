@@ -374,7 +374,7 @@ async fn run_startup(
     // One shared admission pool when requested, created BEFORE the signaling
     // endpoint bind; otherwise each endpoint keeps a fresh per-endpoint pool.
     let shared_slots = if shared_admission {
-        Some(Arc::new(tokio::sync::Semaphore::new(limits.sessions)))
+        Some(crate::network::AdmissionSlots::of(limits.sessions))
     } else {
         None
     };
@@ -392,7 +392,7 @@ async fn run_startup(
         signaling_bind,
         allowlist.clone(),
         limits,
-        shared_slots.as_ref().map(Arc::clone),
+        shared_slots.clone(),
         #[cfg(test)]
         native_bind,
     )
@@ -531,7 +531,7 @@ async fn run_startup(
                     &bridge,
                     allowlist,
                     limits,
-                    Arc::clone(slots),
+                    slots.clone(),
                 )
                 .await
             }

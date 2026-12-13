@@ -23,7 +23,6 @@ use iroh_base::{CustomAddr, PublicKey, TransportAddr};
 use shaar_ygg::{YggBridge, YggTransport};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::Semaphore;
 use tokio::time::{Instant, timeout_at};
 
 use super::fallback::YggFallback;
@@ -122,7 +121,7 @@ pub(super) struct CountedFallback {
 /// Handles taken from the fallback before the owner takes it over.
 pub(super) struct Probe {
     /// Endpoint admission semaphore, to prove charges are released.
-    pub(super) slots: Arc<Semaphore>,
+    pub(super) slots: AdmissionSlots,
     /// Custom address of the peer, for path-frame oracles.
     pub(super) peer_address: CustomAddr,
     /// Local Yggdrasil endpoint identity.

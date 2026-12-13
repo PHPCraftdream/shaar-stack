@@ -18,7 +18,8 @@ use tokio::task::JoinSet;
 
 use crate::identity::{Identity, PeerKey};
 use crate::network::{
-    Allowlist, Endpoint, ForwardError, Limits, ServeReport, Session, SignaledEndpoint,
+    AdmissionSlots, Allowlist, Endpoint, ForwardError, Limits, ServeReport, Session,
+    SignaledEndpoint,
 };
 use crate::startup::role::StreamHandler;
 use crate::startup::role::server::dispatch::{
@@ -72,7 +73,7 @@ pub(super) async fn bound_shared(
     identity: &Identity,
     allowed: &[PeerKey],
     limits: Limits,
-    slots: Arc<tokio::sync::Semaphore>,
+    slots: AdmissionSlots,
 ) -> SignaledEndpoint {
     SignaledEndpoint::bind_native_for_tests_with_allowlist(
         identity,

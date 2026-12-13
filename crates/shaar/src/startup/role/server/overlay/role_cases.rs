@@ -21,21 +21,22 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::io::AsyncReadExt;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 
 use crate::identity::PeerKey;
-use crate::network::{Allowlist, Limits, NetworkError};
-use crate::path::{AdapterError, BackupId, Bearer, OverlayAdapter};
+use crate::network::{AdmissionSlots, Allowlist, Limits, NetworkError};
+use crate::path::AdapterError;
 use crate::startup::role::RoleEvent;
 use crate::startup::role::RoleEventLog;
 use crate::startup::role::RoleOptions;
 use crate::startup::role::server::ServerRole;
 
 use super::tests::{
-    ScriptedAdapter, WAIT, client_endpoint, echo_target, exchange, marked, pong_handler,
-    shared_endpoint, signaling_pending_handshake, standby_role_config, transit_listener,
-    try_exchange, yielding_handshake,
+    ExchangeAttempt, GateFlag, ScriptedAdapter, WAIT, client_endpoint, echo_target, exchange,
+    marked, pong_handler, refusal_receipt, shared_endpoint, signaling_pending_handshake,
+    standby_role_config, transit_listener, yielding_handshake,
 };
 
 /// Hard bound for one whole live-role case.
@@ -75,12 +76,20 @@ async fn the_started_role_holds_the_registry() {
         ids.iter().any(|id| id.raw() == 3),
         "the start transfer installed the adapter: {ids:?}"
     );
-    let error = role
-        .with_overlay_adapter(Box::new(ScriptedAdapter::bytes(4, b"x").0))
-        .err()
-        .expect("a registration after start is refused");
-    assert!(matches!(error, AdapterError::InvalidConfig(_)), "{error:?}");
-    role.shutdown().await.expect("the role closes");
+    role.shutdown()
+        .await
+        .expect("the started role closes cleanly");
+    match role.with_overlay_adapter(Box::new(ScriptedAdapter::bytes(4, b"x").0)) {
+        Err(AdapterError::InvalidConfig(_)) => {}
+        Err(error) => panic!("unexpected late-registration error: {error:?}"),
+        Ok(rebuilt) => {
+            rebuilt
+                .shutdown()
+                .await
+                .expect("the rebuilt role closes");
+            panic!("a registration after start was accepted");
+        }
+    }
     transit.close().await.expect("the transit listener closes");
 }
 
@@ -146,7 +155,7 @@ async fn two_adapter_dispatch() {
         // parallel per pair; the SERVER-side sessions are what the adapters'
         // handshakes yield, so both labels are admitted through the one
         // shared pool and the one dispatcher.
-        let mut feeder = async {
+        let feeder = async {
             let (client_session3, server_session3) = tokio::join!(
                 client3.connect(server_key, carrier_address),
                 carrier.accept(),
@@ -300,7 +309,9 @@ async fn refusal_scenario(handler: bool, server_seed: u8, transit_port: u16) {
         &stranger,
         &[client_key],
         limits,
-        Arc::new(Semaphore::new(4)),
+        // A genuinely distinct foreign pool: a fresh encapsulated handle,
+        // so its provenance token differs from the role's.
+        AdmissionSlots::of(4),
     )
     .await;
     // This Server's own pool with a peer OUTSIDE the dispatcher allowlist.
@@ -317,7 +328,7 @@ async fn refusal_scenario(handler: bool, server_seed: u8, transit_port: u16) {
             let _ = stop_rx.await;
         });
         let mut run = std::pin::pin!(role.run(&mut shutdown));
-        let mut feeder = async {
+        let feeder = async {
             let (dialed_foreign, foreign_session) = tokio::join!(
                 foreign_client.connect(stranger_key, foreign_address),
                 foreign.accept(),
@@ -353,21 +364,33 @@ async fn refusal_scenario(handler: bool, server_seed: u8, transit_port: u16) {
         // `closed()` observation below is only separate confirmation.
         timeout(WAIT, async {
             for (label, refused) in [("foreign", &mut dialed_foreign), ("own", &mut dialed_own)] {
-                let mut attempt = std::pin::pin!(try_exchange(refused, b"refused"));
-                let outcome = tokio::select! {
-                    attempt = &mut attempt => attempt,
+                let mut attempt = std::pin::pin!(refusal_receipt(refused, b"refused"));
+                let receipt = tokio::select! {
+                    receipt = &mut attempt => receipt,
                     outcome = &mut run => {
                         panic!("the loop ended during the {label} refusal: {outcome:?}")
                     }
                 };
-                assert!(
-                    outcome.is_err(),
-                    "a refused session served a REAL OPEN exchange"
-                );
+                // POSITIVE refusal receipt: either the OPEN itself was
+                // rejected with a real error, or the request bytes were
+                // fully accepted locally by `write_all` (local acceptance
+                // only — it does not prove the server received them) and
+                // the terminal session read ended cleanly with zero reply.
+                match receipt {
+                    ExchangeAttempt::OpenRejected(_) => {}
+                    ExchangeAttempt::ReadFailed { written, .. } => panic!(
+                        "the {label} refusal is unconcluded: {written} bytes written locally, but the terminal read errored"
+                    ),
+                    ExchangeAttempt::WrittenNoReply { written } => assert_eq!(
+                        written,
+                        b"refused".len(),
+                        "the {label} OPEN write receipt is complete"
+                    ),
+                }
             }
         })
         .await
-        .expect("both refused OPEN attempts fail in time");
+        .expect("both refused OPEN attempts fail with a positive receipt in time");
         // Both refused dialed connections must close terminally while the
         // loop is polled, and the raw bearer's duplex peer must observe the
         // bearer's drop as EOF: anything that reached a handler or the target
@@ -485,7 +508,7 @@ async fn target_plan_reaches_the_target() {
             let _ = stop_rx.await;
         });
         let mut run = std::pin::pin!(role.run(&mut shutdown));
-        let mut feeder = async {
+        let feeder = async {
             let (client_session, server_session) = tokio::join!(
                 client.connect(server_key, carrier_address),
                 carrier.accept(),
@@ -564,6 +587,9 @@ async fn pending_handshake_interleaving() {
     let (transit, transit_port) = transit_listener(0xF8).await;
     let events = RoleEventLog::new();
     let (handshake_started_tx, handshake_started_rx) = oneshot::channel::<()>();
+    // The pending handshake owns an explicit drop gate: its release proves
+    // positively that shutdown/cancel destroyed the pending carrier future.
+    let pending_gate = GateFlag::new();
     let mut role = ServerRole::with_events(
         standby_role_config(target, transit_port),
         &server,
@@ -574,7 +600,8 @@ async fn pending_handshake_interleaving() {
     )
     .expect("the standby role builds")
     .with_overlay_adapter(Box::new(
-        ScriptedAdapter::quic(3, signaling_pending_handshake(handshake_started_tx)).0,
+        ScriptedAdapter::quic(3, signaling_pending_handshake(handshake_started_tx, pending_gate.clone()))
+            .0,
     ))
     .expect("adapter 3 registers");
     role.start().await.expect("the real role starts");
@@ -653,5 +680,16 @@ async fn pending_handshake_interleaving() {
         "the native session reached the configured target exactly once"
     );
     role.shutdown().await.expect("the role closes");
+    // POSITIVE pending-future cleanup: the joined close cancelled the
+    // acceptor's pending handshake select arm, so the future's own drop gate
+    // must release — observed under a bounded event wait, never a fixed
+    // sleep, so the case cannot hang.
+    timeout(WAIT, async {
+        while !pending_gate.released() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the pending carrier future was dropped by the shutdown");
     transit.close().await.expect("the transit listener closes");
 }

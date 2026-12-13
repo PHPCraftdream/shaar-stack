@@ -49,7 +49,7 @@ impl Dispatcher {
     /// Arc allocation is the ingress token).
     pub(in crate::startup) fn new(
         identity: &Identity,
-        slots: &std::sync::Arc<tokio::sync::Semaphore>,
+        slots: &crate::network::AdmissionSlots,
         allowlist: &Allowlist,
         plan: ServicePlan,
         budget: Option<ServerBudget>,

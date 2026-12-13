@@ -4,7 +4,7 @@ use futures::Stream;
 use iroh::endpoint::{Connection, ConnectionError, VarInt};
 use tokio::sync::OwnedSemaphorePermit;
 
-use super::NetworkError;
+use super::{NetworkError, admission::AdmissionSlots};
 use crate::identity::PeerKey;
 
 pub(crate) const ACCESS_DENIED: u32 = 1;
@@ -20,14 +20,15 @@ pub(crate) struct Origin {
 
 impl Origin {
     /// The unforgeable token of one admission pool: the allocation address of
-    /// its slot semaphore Arc. Two pools of one Server share the same Arc, so
-    /// they share one token; every distinct pool has a distinct token.
-    pub(crate) fn pool_token(slots: &std::sync::Arc<tokio::sync::Semaphore>) -> usize {
-        std::sync::Arc::as_ptr(slots) as *const u8 as usize
+    /// its wrapped slot semaphore `Arc`. Two handles of one Server share the
+    /// same pool, so they share one token; every distinct pool has a distinct
+    /// token.
+    pub(crate) fn pool_token(slots: &AdmissionSlots) -> usize {
+        slots.pool_token()
     }
 
     /// The origin of a session that `local` accepted over the pool `slots`.
-    pub(crate) fn new(local: PeerKey, slots: &std::sync::Arc<tokio::sync::Semaphore>) -> Self {
+    pub(crate) fn new(local: PeerKey, slots: &AdmissionSlots) -> Self {
         Self {
             local,
             pool: Self::pool_token(slots),

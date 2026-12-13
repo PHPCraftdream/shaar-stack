@@ -19,19 +19,20 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::timeout;
 
 use crate::identity::PeerKey;
-use crate::network::{Allowlist, Limits, NetworkError};
+use crate::network::{AdmissionSlots, Allowlist, Limits, NetworkError};
 use crate::startup::role::RoleEvent;
 use crate::startup::role::RoleEventLog;
 use crate::startup::role::RoleOptions;
 use crate::startup::role::server::ServerRole;
 
 use super::tests::{
-    ScriptedAdapter, WAIT, client_endpoint, echo_target, marked, pong_handler, probing_handshake,
-    shared_endpoint, standby_role_config, transit_listener, try_exchange, yielding_handshake,
+    ExchangeAttempt, ScriptedAdapter, WAIT, client_endpoint, echo_target, marked, pong_handler,
+    probing_handshake, refusal_receipt, shared_endpoint, standby_role_config, transit_listener,
+    yielding_handshake,
 };
 
 /// Hard bound for one whole live-role case.
@@ -183,7 +184,7 @@ async fn live_role_shared_slot_capacity() {
 }
 
 /// Turns red if a session whose ONLY difference from an admitted one is its
-/// `Arc<Semaphore>` pool reaches any service: the server key and the
+/// `AdmissionSlots` pool reaches any service: the server key and the
 /// authenticated allowlisted peer are exactly the role's, the bearer is
 /// yielded by an adapter registered on a REAL started `ServerRole`, and the
 /// session must end terminally (or fail a REAL OPEN), with zero handler
@@ -223,9 +224,8 @@ async fn foreign_pool_only_refusal() {
     .with_handler(pong_handler(Arc::clone(&calls)));
     role.start().await.expect("the real role starts");
     // Same server key, same allowlisted peer — only the pool differs: the
-    // endpoint carries a FRESH `Arc<Semaphore>` instead of the role's.
-    let mut foreign_pool =
-        shared_endpoint(&server, &[client_key], limits, Arc::new(Semaphore::new(4))).await;
+    // endpoint carries a FRESH encapsulated pool instead of the role's.
+    let mut foreign_pool = shared_endpoint(&server, &[client_key], limits, AdmissionSlots::of(4)).await;
     let foreign_pool_address = foreign_pool.local_addr();
     let client = client_endpoint(&client_identity, &[server_key], limits).await;
 
@@ -259,10 +259,10 @@ async fn foreign_pool_only_refusal() {
         // First drive a REAL service OPEN plus a bounded exchange while the
         // live loop is polled: the pinned future races `run`, so the OPEN is
         // actually attempted against the foreign-pool session and must fail.
-        let mut attempt = std::pin::pin!(try_exchange(&dialed, b"foreign-pool"));
-        let opened = timeout(WAIT, async {
+        let mut attempt = std::pin::pin!(refusal_receipt(&dialed, b"foreign-pool"));
+        let receipt = timeout(WAIT, async {
             tokio::select! {
-                opened = &mut attempt => opened,
+                receipt = &mut attempt => receipt,
                 outcome = &mut run => {
                     panic!("the loop ended during the foreign-pool refusal: {outcome:?}")
                 }
@@ -270,10 +270,22 @@ async fn foreign_pool_only_refusal() {
         })
         .await
         .expect("the foreign-pool OPEN attempt finishes in time");
-        assert!(
-            opened.is_err(),
-            "the foreign-pool session served a REAL OPEN exchange"
-        );
+        // POSITIVE refusal receipt: a real OPEN error, or the request bytes
+        // fully accepted locally by `write_all` with a clean terminal read
+        // and zero reply. An ambiguous write or read failure is impossible:
+        // the receipt helper panics or reports `ReadFailed` instead of
+        // guessing. The write receipt is local acceptance only.
+        match receipt {
+            ExchangeAttempt::OpenRejected(_) => {}
+            ExchangeAttempt::ReadFailed { written, .. } => panic!(
+                "the foreign-pool refusal is unconcluded: {written} bytes written locally, but the terminal read errored"
+            ),
+            ExchangeAttempt::WrittenNoReply { written } => assert_eq!(
+                written,
+                b"foreign-pool".len(),
+                "the foreign-pool OPEN write receipt is complete"
+            ),
+        }
         // Separately confirm the terminal close of the refused session.
         timeout(WAIT, async {
             tokio::select! {

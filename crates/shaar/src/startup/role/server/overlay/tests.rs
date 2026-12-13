@@ -10,20 +10,20 @@ use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use shaar_ygg::{YggConfig, YggError, YggTransport};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, timeout};
 
 use crate::config::{ServerConfig, ServerOverrides};
 use crate::identity::{Identity, PeerKey};
 use crate::network::{Allowlist, Endpoint, Limits, NetworkError, Session, SignaledEndpoint};
 use crate::path::{
-    AdapterError, AdapterRegistry, AdapterRegistryBuilder, AdmissionSlots, BackupId, Bearer,
+    AdapterError, AdapterRegistry, AdmissionSlots, BackupId, Bearer,
     OverlayAdapter, QuicHandshake, QuicPath,
 };
 use crate::startup::resources::SharedResources;
@@ -31,7 +31,6 @@ use crate::startup::role::server::ServerParts;
 use crate::startup::role::server::ServerRole;
 use crate::startup::role::{RoleEventLog, RoleOptions, StreamHandler};
 
-use super::{AcceptorMessage, spawn_acceptors};
 
 /// Bounded wait for one fixture step.
 pub(super) const WAIT: Duration = Duration::from_secs(20);
@@ -46,12 +45,13 @@ pub(super) fn marked(seed: u8) -> Identity {
     Identity::from_seed(seed_bytes)
 }
 
-/// One real endpoint sharing the caller's admission pool.
+/// One real endpoint sharing the caller's admission pool. The pool is the
+/// encapsulated [`AdmissionSlots`] handle, never the raw semaphore.
 pub(super) async fn shared_endpoint(
     identity: &Identity,
     allowed: &[PeerKey],
     limits: Limits,
-    slots: Arc<Semaphore>,
+    slots: AdmissionSlots,
 ) -> SignaledEndpoint {
     SignaledEndpoint::bind_native_for_tests_with_allowlist(
         identity,
@@ -102,25 +102,63 @@ pub(super) fn pong_handler(calls: Arc<AtomicUsize>) -> StreamHandler {
     })
 }
 
-/// One request over one stream of a client session, reported as a `Result`
-/// instead of panicking: the refusal oracles assert that a REAL `open_stream`
-/// plus a bounded service exchange cannot reach any service.
-pub(super) async fn try_exchange(client: &Session, request: &[u8]) -> Result<Vec<u8>, String> {
+/// The positive receipt of one refused OPEN attempt, so a refusal oracle can
+/// never treat an ambiguous helper error as proof: either the `open_stream`
+/// itself failed with a REAL error, or the request bytes were locally
+/// accepted by `write_all` (local acceptance only — not proof the server
+/// received them) and the terminal session read ended cleanly with zero
+/// reply. A failed write is neither: the future panics; a failed terminal
+/// read is reported as [`ExchangeAttempt::ReadFailed`], not as proof.
+#[derive(Debug)]
+pub(super) enum ExchangeAttempt {
+    /// `open_stream` answered a real error (the refusal rejected the OPEN).
+    OpenRejected(String),
+    /// The request was handed to the session in full and the bounded
+    /// exchange produced no reply: the OPEN was attempted, `write_all`
+    /// accepted the bytes locally, the terminal read ended cleanly (EOF or
+    /// session close) and the reply was exactly zero bytes.
+    WrittenNoReply { written: usize },
+    /// The request was written locally, but the terminal session read
+    /// errored: zero reply is unobservable, so this is NOT a refusal proof.
+    ReadFailed { written: usize, error: String },
+}
+
+/// One refused OPEN attempt over one session, reported as the explicit
+/// [`ExchangeAttempt`] receipt above.
+pub(super) async fn refusal_receipt(
+    client: &Session,
+    request: &[u8],
+) -> ExchangeAttempt {
     let mut stream = match client.open_stream().await {
         Ok(stream) => stream,
-        Err(error) => return Err(format!("the OPEN failed: {error:?}")),
+        Err(error) => return ExchangeAttempt::OpenRejected(format!("{error:?}")),
     };
-    if stream.write_all(request).await.is_err() {
-        return Err("the request write failed".to_owned());
-    }
-    if stream.shutdown().await.is_err() {
-        return Err("the half-close failed".to_owned());
-    }
+    let written = match stream.write_all(request).await {
+        Ok(()) => request.len(),
+        Err(error) => panic!(
+            "cannot conclude a refusal: the OPEN succeeded but the request write failed: {error}"
+        ),
+    };
+    let _ = stream.shutdown().await;
     let mut reply = Vec::new();
-    match stream.read_to_end(&mut reply).await {
-        Ok(_) => Ok(reply),
-        Err(error) => Err(format!("the reply read failed: {error}")),
+    // A refused session closes terminally, so a clean read ends by EOF or
+    // the session's close with exactly zero reply; the caller bounds the
+    // whole attempt by a timeout. A read error is NOT classifiable here.
+    let read = stream.read_to_end(&mut reply).await;
+    match read {
+        Ok(_) => {}
+        Err(error) => {
+            return ExchangeAttempt::ReadFailed {
+                written,
+                error: format!("{error:?}"),
+            }
+        }
     }
+    assert!(
+        reply.is_empty(),
+        "a refused session answered service bytes: {reply:?}"
+    );
+    ExchangeAttempt::WrittenNoReply { written }
 }
 
 /// One request over one session, answered to the end; the positive cases
@@ -149,21 +187,55 @@ pub(super) fn yielding_handshake(receiver: mpsc::Receiver<Session>) -> QuicHands
     })
 }
 
-/// One handshake that never completes.
-pub(super) fn pending_handshake() -> QuicHandshake {
-    Box::new(|_deadline: Instant, _slots: AdmissionSlots| {
-        Box::pin(std::future::pending::<Result<Session, AdapterError>>())
+/// A shared drop flag of one pending-handshake gate: set exactly when the
+/// gated future is dropped, observed by the shutdown/cancel oracle under a
+/// bounded wait — never a fixed sleep, so the case cannot hang.
+#[derive(Clone)]
+pub(super) struct GateFlag(Arc<AtomicBool>);
+
+impl GateFlag {
+    pub(super) fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Positive cleanup observation: the gated future was dropped.
+    pub(super) fn released(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// The gate owned INSIDE the pending future: dropping it (shutdown or cancel
+/// of the acceptor's handshake select arm) releases the flag.
+struct Gate(GateFlag);
+
+impl Drop for Gate {
+    fn drop(&mut self) {
+        self.0 .0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// One handshake that never completes and OWNS an explicit gate that releases
+/// on drop, so a cancelled pending carrier future is provably cleaned up.
+pub(super) fn gated_pending_handshake(flag: GateFlag) -> QuicHandshake {
+    Box::new(move |_deadline: Instant, _slots: AdmissionSlots| {
+        Box::pin(async move {
+            let _gate = Gate(flag);
+            std::future::pending::<Result<Session, AdapterError>>().await
+        })
     })
 }
 
-/// One handshake that positively signals its start through `started` (sent
-/// from INSIDE the spawned carrier future) and then never completes: the
-/// live-role interleaving case uses the signal to observe that the QUIC
-/// child handshake has started and stays pending BEFORE any other arm is
-/// exercised.
-pub(super) fn signaling_pending_handshake(started: oneshot::Sender<()>) -> QuicHandshake {
+/// [`gated_pending_handshake`] plus the start signal sent from INSIDE the
+/// spawned carrier future: the live-role interleaving case positively
+/// observes that the child handshake started, stays pending, and that its
+/// gate releases when shutdown/cancel destroys the future.
+pub(super) fn signaling_pending_handshake(
+    started: oneshot::Sender<()>,
+    flag: GateFlag,
+) -> QuicHandshake {
     Box::new(move |_deadline: Instant, _slots: AdmissionSlots| {
         Box::pin(async move {
+            let _gate = Gate(flag);
             let _ = started.send(());
             std::future::pending::<Result<Session, AdapterError>>().await
         })
@@ -186,7 +258,7 @@ pub(super) fn probing_handshake(
         Box::pin(async move {
             let mut endpoint = shared_endpoint(&probe_identity, &[dialer_key], limits, slots).await;
             let address = endpoint.local_addr();
-            let mut dialer = client_endpoint(&dialer_identity, &[probe_key], limits).await;
+            let dialer = client_endpoint(&dialer_identity, &[probe_key], limits).await;
             let (accepted, _dialed) =
                 tokio::join!(endpoint.accept(), dialer.connect(probe_key, address),);
             match accepted {
@@ -325,7 +397,7 @@ impl OverlayAdapter for AlwaysReadyAdapter {
         &mut self,
         _expected: PeerKey,
         _deadline: Instant,
-    ) -> Pin<Box<dyn Future<Output = Result<Bearer, AdapterError>> + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Bearer, AdapterError>> + Send + '_>> {
         Box::pin(async { Err(AdapterError::Closed) })
     }
 
@@ -333,13 +405,13 @@ impl OverlayAdapter for AlwaysReadyAdapter {
         &mut self,
         _deadline: Instant,
         _slots: AdmissionSlots,
-    ) -> Pin<Box<dyn Future<Output = Result<Bearer, AdapterError>> + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Bearer, AdapterError>> + Send + '_>> {
         self.sweeps.fetch_add(1, Ordering::SeqCst);
         let (_peer, served) = tokio::io::duplex(8);
         Box::pin(async move { Ok(Bearer::Bytes(Box::new(served))) })
     }
 
-    fn close(&mut self) -> Pin<Box<dyn Future<Output = Result<(), AdapterError>> + '_>> {
+    fn close(&mut self) -> Pin<Box<dyn Future<Output = Result<(), AdapterError>> + Send + '_>> {
         Box::pin(async { Ok(()) })
     }
 }
@@ -353,7 +425,7 @@ impl OverlayAdapter for ScriptedAdapter {
         &mut self,
         _expected: PeerKey,
         _deadline: Instant,
-    ) -> Pin<Box<dyn Future<Output = Result<Bearer, AdapterError>> + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Bearer, AdapterError>> + Send + '_>> {
         Box::pin(async { Err(AdapterError::Closed) })
     }
 
@@ -361,17 +433,23 @@ impl OverlayAdapter for ScriptedAdapter {
         &mut self,
         _deadline: Instant,
         _slots: AdmissionSlots,
-    ) -> Pin<Box<dyn Future<Output = Result<Bearer, AdapterError>> + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Bearer, AdapterError>> + Send + '_>> {
         Box::pin(async move {
             let mut release = self.release.clone();
             while !*release.borrow_and_update() {
-                release.changed().await.ok_or(AdapterError::Closed)?;
+                // The watch sender is dropped only when the whole case ends;
+                // a dropped sender therefore means the bearer can never be
+                // armed, so the acceptance answers `Closed` explicitly.
+                release
+                    .changed()
+                    .await
+                    .map_err(|_| AdapterError::Closed)?;
             }
             self.bearer.take().ok_or(AdapterError::Closed)
         })
     }
 
-    fn close(&mut self) -> Pin<Box<dyn Future<Output = Result<(), AdapterError>> + '_>> {
+    fn close(&mut self) -> Pin<Box<dyn Future<Output = Result<(), AdapterError>> + Send + '_>> {
         let closes = Arc::clone(&self.closes);
         Box::pin(async move {
             closes.fetch_add(1, Ordering::SeqCst);
@@ -484,86 +562,6 @@ pub(super) async fn echo_target() -> (SocketAddr, Arc<AtomicUsize>) {
         }
     });
     (address, accepts)
-}
-
-/// The deterministic fairness oracle of the per-adapter tracked acceptor
-/// tasks: adapter 3 stays IMMEDIATELY ready across every sweep while adapter
-/// 4 becomes ready only once (its bearer is gated). Both ids must be serviced
-/// through the ONE bounded result channel despite the always-ready lower
-/// rank — no fixed sleeps, only bounded timeouts and event state. The stop
-/// sender and a bounded join close every acceptor task at the end.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn acceptor_tasks_service_both_ranks_despite_an_always_ready_lower() {
-    timeout(WAIT, acceptor_fairness_oracle())
-        .await
-        .expect("the fairness oracle finishes in time");
-}
-
-async fn acceptor_fairness_oracle() {
-    let slots: AdmissionSlots = Arc::new(Semaphore::new(4));
-    let (adapter3, sweeps3) = AlwaysReadyAdapter::new(3);
-    let (gate_tx, gate_rx) = watch::channel(false);
-    let (bytes4, _bytes_peer) = tokio::io::duplex(8);
-    let (adapter4, _closes4) = ScriptedAdapter::gated_stream(4, bytes4, gate_rx);
-    let mut builder = AdapterRegistryBuilder::new();
-    builder
-        .register(Box::new(adapter3))
-        .expect("the lower rank 3 registers");
-    builder
-        .register(Box::new(adapter4))
-        .expect("the higher rank 4 registers");
-    let mut overlay = builder.build();
-    let (mut receiver, stop, tasks) = spawn_acceptors(&mut overlay, &slots);
-    let mut serviced3 = 0_usize;
-    let mut serviced4 = 0_usize;
-    let mut gate_open = false;
-    timeout(WAIT, async {
-        while serviced4 < 1 {
-            let message = receiver
-                .recv()
-                .await
-                .expect("the acceptor channel stays open");
-            let id = match message {
-                AcceptorMessage::Refused(id) => id,
-                other => panic!("only the no-provenance refusal is expected here: {other:?}"),
-            };
-            if id.raw() == 3 {
-                serviced3 += 1;
-                // Once-ready adapter 4 opens only after rank 3 was served:
-                // its readiness must still win against the always-ready 3.
-                if !gate_open && serviced3 >= 2 {
-                    gate_tx.send_replace(true);
-                    gate_open = true;
-                }
-            } else if id.raw() == 4 {
-                serviced4 += 1;
-            }
-        }
-    })
-    .await
-    .expect("the fairness drain finishes in time");
-    assert!(
-        serviced3 >= 2,
-        "the always-ready lower rank was serviced across sweeps: {serviced3}"
-    );
-    assert!(
-        serviced4 >= 1,
-        "the once-ready higher rank was serviced despite the always-ready lower rank"
-    );
-    // Close and JOIN every tracked acceptor task: stop first, then a bounded
-    // join — each acceptor must end with its own adapter close success.
-    stop.send_replace(true);
-    for task in tasks {
-        let result = timeout(WAIT, task)
-            .await
-            .expect("every acceptor task joins in time")
-            .expect("no acceptor task panicked");
-        assert!(result.is_ok(), "the adapter close failed: {result:?}");
-    }
-    assert!(
-        sweeps3.load(Ordering::SeqCst) >= serviced3,
-        "the always-ready adapter really attempted every serviced sweep"
-    );
 }
 
 /// Turns red if the role accepted adapters on a signal composition, if a

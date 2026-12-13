@@ -2,14 +2,12 @@
 
 #![forbid(unsafe_code)]
 
-use std::{net::SocketAddr, path::Path, path::PathBuf, sync::Arc};
-
-use tokio::sync::Semaphore;
+use std::{net::SocketAddr, path::Path, path::PathBuf};
 
 use crate::{
     identity::Identity,
     identity::address_key::AddressKey,
-    network::{Allowlist, Limits, NetworkError, SignaledEndpoint},
+    network::{AdmissionSlots, Allowlist, Limits, NetworkError, SignaledEndpoint},
 };
 
 /// Where the composed startup takes the address key from: the facade
@@ -63,7 +61,7 @@ pub(super) async fn bind(
     signaling: SocketAddr,
     allowlist: Allowlist,
     limits: Limits,
-    slots: Option<Arc<Semaphore>>,
+    slots: Option<AdmissionSlots>,
     #[cfg(test)] native: Option<SocketAddr>,
 ) -> Result<SignaledEndpoint, NetworkError> {
     // Signaling and native authentication derive from the exact supplied list.
