@@ -68,6 +68,65 @@ pub(super) fn timeout_outcome(selector: &Selector) -> Outcome {
     }
 }
 
+impl Selector {
+    /// Restore persisted positive entries into the engine's OWN shared
+    /// cache — the same cache every fresh hit and stale fallback of B1
+    /// reads — so persisted state participates only as the selector cache
+    /// and never bypasses admission (every lookup still goes through the
+    /// registered flight's epoch-gated cache check).
+    ///
+    /// Timestamps are REBASED from the persisted Unix-millisecond domain
+    /// onto this selector's monotonic clock so each entry's AGE is kept
+    /// exactly: the one-week fresh window and the 30-day stale cutoff both
+    /// end where they would have ended without the restart. The engine cache
+    /// stores each agreement as a SIGNED (i128) coordinate against this
+    /// clock, so an entry OLDER than the clock's zero (uptime 0 with a
+    /// 31-day-old snapshot) keeps its TRUE age: never clamped to zero, never
+    /// a fresh hit, and the stale gate sees the original age. `unix_now_ms`
+    /// is the wall-clock moment of the rebasing; only the shared selector
+    /// mutex is taken, never across an await.
+    pub(in crate::startup::preflight::secure::select) fn restore_persisted(
+        &self,
+        entries: Vec<(String, std::net::Ipv4Addr, u64)>,
+        unix_now_ms: u64,
+    ) {
+        let offset = i128::from(unix_now_ms.saturating_sub(self.clock.now_ms()));
+        let rebased = entries
+            .into_iter()
+            .map(|(name, address, agreed_unix_ms)| {
+                (name, address, i128::from(agreed_unix_ms) - offset)
+            })
+            .collect();
+        let mut shared = self.shared.lock().expect("selector mutex poisoned");
+        shared.cache.restore(rebased);
+    }
+
+    /// Export the engine's shared cache for persistence, rebasing the
+    /// ENGINE-clock agreement coordinates back onto Unix milliseconds (the
+    /// exact inverse of [`Selector::restore_persisted`], with the same
+    /// offset convention): each entry exports back to its ORIGINAL Unix
+    /// time, including imported entries whose coordinate is negative. An
+    /// agreement that cannot convert back to Unix milliseconds is dropped
+    /// (fail closed), never clamped. The shared selector mutex is held only
+    /// for the bounded copy; no await happens while it is held.
+    pub(in crate::startup::preflight::secure::select) fn export_persisted(
+        &self,
+        unix_now_ms: u64,
+    ) -> Vec<(String, std::net::Ipv4Addr, u64)> {
+        let offset = i128::from(unix_now_ms.saturating_sub(self.clock.now_ms()));
+        let shared = self.shared.lock().expect("selector mutex poisoned");
+        shared
+            .cache
+            .export()
+            .into_iter()
+            .filter_map(|(name, address, agreed_engine_ms)| {
+                let agreed_unix_ms = agreed_engine_ms.checked_add(offset)?;
+                u64::try_from(agreed_unix_ms).ok().map(|ms| (name, address, ms))
+            })
+            .collect()
+    }
+}
+
 /// The one shared drive future of a flight: fixed batch window, initial
 /// concurrent pair, hot-hedged third attempt, and witness agreement.
 /// Fresh cache hits are valid for seven days from live pair acceptance.
@@ -84,7 +143,7 @@ pub(super) async fn drive(
     }
     enum CacheCheck {
         Fresh(VerifiedAddress),
-        Miss(Option<(std::net::Ipv4Addr, u64)>),
+        Miss(Option<(std::net::Ipv4Addr, i128)>),
     }
     let (candidate, batch_deadline) = {
         let shared = selector_ref.shared.lock().expect("selector mutex poisoned");
@@ -506,7 +565,7 @@ impl Selector {
     // `pub(crate)` only because `select::tests` is a sibling of `engine`, so
     // `pub(super)` would hide this test-only accessor from it; the enclosing
     // `#[cfg(test)]` impl keeps production visibility unchanged.
-    pub(crate) fn cached_entry(&self, name: &str) -> Option<(std::net::Ipv4Addr, u64)> {
+    pub(crate) fn cached_entry(&self, name: &str) -> Option<(std::net::Ipv4Addr, i128)> {
         let shared = self.shared.lock().expect("selector mutex poisoned");
         shared.cache.snapshot(name)
     }

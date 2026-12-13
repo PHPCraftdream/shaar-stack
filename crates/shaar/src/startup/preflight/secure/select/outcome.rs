@@ -77,8 +77,10 @@ pub(super) enum Outcome {
     PendingStale {
         /// The prior agreed address.
         address: Ipv4Addr,
-        /// The ORIGINAL agreement time the age is measured from.
-        agreed_at_ms: u64,
+        /// The ORIGINAL (signed) agreement coordinate the age is measured
+        /// from; an imported entry can sit before the engine clock's zero,
+        /// so this is never clamped to a `u64`.
+        agreed_at_ms: i128,
         /// The bounded refresh failure that would permit stale service.
         cause: StaleCause,
     },

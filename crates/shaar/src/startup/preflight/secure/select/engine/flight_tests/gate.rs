@@ -24,18 +24,19 @@ impl super::super::super::Clock for GateClock {
 }
 
 /// A `syncwake.test` flight whose gate clock reads `now_ms`, plus a shared state whose cache
-/// holds that name's entry (accepted at `agreed_at_ms`, 60-second DNS TTL).
+/// holds that name's entry (accepted at `agreed_at_ms`, capped DNS TTL), seeded through the
+/// SIGNED restore path — the engine-coordinate agreement is never converted to `u64`.
 fn gated(
     now_ms: u64,
     address: Ipv4Addr,
-    agreed_at_ms: u64,
+    agreed_at_ms: i128,
     closed: bool,
     epoch: u64,
 ) -> (Arc<Flight>, Shared) {
     let health = Health::new(0);
     (0..epoch).for_each(|_| health.clear());
     let mut cache = AnswerCache::new();
-    cache.insert("syncwake.test", address, 60, agreed_at_ms);
+    cache.restore(vec![("syncwake.test".to_owned(), address, agreed_at_ms)]);
     let shared = Shared {
         closed,
         rotation: 0,
@@ -51,6 +52,19 @@ fn gated(
     });
     let flight = Flight::new(Weak::new(), "syncwake.test".into(), 0, permits, None, clock);
     (flight, shared)
+}
+
+/// Seed one signed-coordinate agreement into `cache` through
+/// [`AnswerCache::restore`], the test's only signed entry point (the gate
+/// never touches the eviction policy, so the restore's transient
+/// oldest-agreement ordering is irrelevant here).
+fn cache_restore_replacement(
+    cache: &mut AnswerCache,
+    name: &str,
+    address: Ipv4Addr,
+    agreed_at_ms: i128,
+) {
+    cache.restore(vec![(name.to_owned(), address, agreed_at_ms)]);
 }
 
 /// A fresh, gate-owned poll state: no published outcome, no waiters.
@@ -74,17 +88,18 @@ fn empty_state() -> FlightState {
 #[test]
 fn gate_applies_the_stale_cutoff_at_publication_time() {
     let address = Ipv4Addr::new(192, 0, 2, 7);
-    let agreed_at_ms = 1_000;
+    let agreed_at_ms: i128 = 1_000;
     let candidate = Outcome::PendingStale {
         address,
         agreed_at_ms,
         cause: StaleCause::NoQuorum,
     };
     // (clock, replacing insert, closed, epoch bump, expected outcome).
+    let clock = |ms: i128| u64::try_from(ms).expect("non-negative test clock");
     let scenarios = [
         // Exactly 30 days past the original agreement: allowed, inclusive.
         (
-            agreed_at_ms + MAX_STALE_MS,
+            clock(agreed_at_ms + i128::from(MAX_STALE_MS)),
             None,
             false,
             0,
@@ -92,7 +107,7 @@ fn gate_applies_the_stale_cutoff_at_publication_time() {
         ),
         // One millisecond past: the ORIGINAL failure, never a stale address.
         (
-            agreed_at_ms + MAX_STALE_MS + 1,
+            clock(agreed_at_ms + i128::from(MAX_STALE_MS) + 1),
             None,
             false,
             0,
@@ -100,22 +115,28 @@ fn gate_applies_the_stale_cutoff_at_publication_time() {
         ),
         // A replaced snapshot blocks publication even WITHIN the cutoff.
         (
-            agreed_at_ms + 60_000,
+            clock(agreed_at_ms + 60_000),
             Some(Ipv4Addr::new(192, 0, 2, 9)),
             false,
             0,
             Outcome::NoQuorum,
         ),
         // Close and a generation bump each map the candidate to `Closed`.
-        (agreed_at_ms, None, true, 0, Outcome::Closed),
-        (agreed_at_ms, None, false, 1, Outcome::Closed),
+        (clock(agreed_at_ms), None, true, 0, Outcome::Closed),
+        (clock(agreed_at_ms), None, false, 1, Outcome::Closed),
     ];
     for (now_ms, replacement, closed, epoch, expected) in scenarios {
         let (flight, mut shared) = gated(now_ms, address, agreed_at_ms, closed, epoch);
         if let Some(replacement) = replacement {
-            shared
-                .cache
-                .insert("syncwake.test", replacement, 60, agreed_at_ms + 1);
+            // Signed coordinates all the way: the replacement agreement is one
+            // millisecond after the original, seeded through the same signed
+            // restore path (never a `u64` conversion of engine coordinates).
+            cache_restore_replacement(
+                &mut shared.cache,
+                "syncwake.test",
+                replacement,
+                agreed_at_ms + 1,
+            );
         }
         let mut state = empty_state();
         assert_eq!(
@@ -125,7 +146,7 @@ fn gate_applies_the_stale_cutoff_at_publication_time() {
         assert_eq!(state.done, Some(expected));
         // Just past the cutoff the gate RETAINED the original entry: the SAME shared
         // state still holds the address at the ORIGINAL agreement time after publication.
-        if now_ms > agreed_at_ms + MAX_STALE_MS {
+        if i128::from(now_ms) > agreed_at_ms + i128::from(MAX_STALE_MS) {
             assert_eq!(
                 shared.cache.snapshot("syncwake.test"),
                 Some((address, agreed_at_ms))

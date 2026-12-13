@@ -14,6 +14,12 @@
 //! with no names, keys, or upstream text. Catalog composition and preflight
 //! wiring are later leaves; the verified bootstrap adapter at the end of this
 //! file is the only externally visible surface (a crate-private re-export).
+//! The persisted cache of agreed positives (leaf DNS-CACHE-B2) lives in
+//! the ENGINE's own `AnswerCache` (`engine/`, via
+//! `Selector::{restore_persisted, export_persisted}`): restored snapshots
+//! ARE the selector cache, so fresh hits answer with zero upstream
+//! attempts and the stale fallback flows through the B1 publication gate
+//! with the ORIGINAL agreement age — this adapter adds no second cache.
 //!
 //! The parent module already allows dead code for this not-yet-wired layer.
 
@@ -38,9 +44,12 @@ mod tests;
 
 use std::fmt;
 use std::net::Ipv4Addr;
+use std::path::PathBuf;
 use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::catalog;
+use crate::startup::preflight::resolve::persist;
 use engine::Selector;
 use outcome::Outcome;
 
@@ -115,17 +124,153 @@ static RESOLVER: OnceLock<Result<VerifiedResolver, BootstrapDnsFailure>> = OnceL
 /// The verified bootstrap resolver over the embedded encrypted catalog.
 pub(crate) struct VerifiedResolver {
     selector: Selector,
+    /// Persistence target of the agreed positives (DNS-CACHE-B2). The
+    /// cache itself is the ENGINE's own `AnswerCache` — the same cache
+    /// every fresh hit and stale fallback of B1 reads — never a second
+    /// adapter-side copy: persisted entries are restored into it at cold
+    /// start and exported from it at flush time. `None` in test builds.
+    persisted: Option<Persisted>,
 }
 
-/// Build (once) and return the process-wide verified resolver.
-pub(crate) fn verified_resolver() -> Result<&'static VerifiedResolver, BootstrapDnsFailure> {
-    RESOLVER
-        .get_or_init(|| {
+/// Where, and for which catalog, the agreed positives persist. Holds no
+/// cache state of its own.
+struct Persisted {
+    path: PathBuf,
+    fingerprint: u64,
+    /// One wall-clock source (`fn() -> u64`) shared by the export flush
+    /// and any load/rebase so both sides of a round trip see the SAME
+    /// time (production: `unix_now_ms`; the test constructor injects a
+    /// fixed function).
+    clock: fn() -> u64,
+}
+
+/// The result of the cold-start load, produced on tokio's blocking pool.
+/// (Under `cfg(test)` the constructor consumes it too, so the fields are
+/// never dead there; the allow covers the non-test-only readers.)
+#[allow(dead_code)]
+struct PersistedLoad {
+    path: PathBuf,
+    fingerprint: u64,
+    entries: Vec<persist::Exported>,
+}
+
+impl Persisted {
+    /// The cold-start LOAD routine, shared verbatim by the production cold
+    /// start and the test constructor: one bounded read plus validation at
+    /// `now_ms`, yielding the entries to restore — EMPTY on any classified
+    /// failure (`unwrap_or_default`), so a missing or rejected snapshot
+    /// keeps B1 behavior exactly unchanged. Tests run this under a temporary
+    /// directory and an injected clock; the process-global default path and
+    /// the embedded-catalog fingerprint wrapper stay production-only.
+    fn load_cold_at(path: PathBuf, fingerprint: u64, now_ms: u64) -> PersistedLoad {
+        let entries = persist::load(&path, fingerprint, now_ms).unwrap_or_default();
+        PersistedLoad {
+            path,
+            fingerprint,
+            entries,
+        }
+    }
+
+    /// Best-effort cold-start load from the default data dir, bound to the
+    /// embedded-catalog fingerprint. Runs on tokio's blocking pool (spawn
+    /// -blocking in [`verified_resolver`]) so disk latency never stalls the
+    /// async executor and sits outside every per-name attempt window. A
+    /// missing file keeps B1 behavior EXACTLY unchanged (empty entries);
+    /// any other classified failure drops the persisted view.
+    #[cfg(not(test))]
+    fn load_cold() -> Option<PersistedLoad> {
+        let path = persist::default_path()?;
+        let fingerprint = catalog_fingerprint()?;
+        Some(Self::load_cold_at(path, fingerprint, unix_now_ms()))
+    }
+}
+
+/// Current wall-clock time in Unix milliseconds; a pre-epoch clock is 0.
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+/// Stable FNV-1a fingerprint of catalog descriptors; the persisted cache
+/// is bound to exactly this value and dropped on any mismatch. Factored
+/// over an explicit descriptor slice so the hash depends on the whole
+/// descriptor set, not just the count.
+fn catalog_fingerprint() -> Option<u64> {
+    let catalog = catalog::embedded().ok()?;
+    Some(catalog_fingerprint_of(&catalog.descriptors))
+}
+
+fn catalog_fingerprint_of(descriptors: &[descriptor::EndpointDesc]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    fn mix(hash: &mut u64, bytes: &[u8]) {
+        for byte in bytes {
+            *hash ^= u64::from(*byte);
+            *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    for descriptor in descriptors {
+        mix(&mut hash, &descriptor.provider.0.to_le_bytes());
+        mix(&mut hash, &descriptor.operator.0.to_le_bytes());
+        mix(&mut hash, descriptor.tls_name.as_bytes());
+        mix(&mut hash, &descriptor.ip.octets());
+        mix(&mut hash, &descriptor.port.to_le_bytes());
+        match &descriptor.kind {
+            descriptor::EndpointKind::Dot => mix(&mut hash, b"D"),
+            descriptor::EndpointKind::Doh { path } => {
+                mix(&mut hash, b"H");
+                mix(&mut hash, path.as_bytes());
+            }
+            descriptor::EndpointKind::DohGet { path } => {
+                mix(&mut hash, b"G");
+                mix(&mut hash, path.as_bytes());
+            }
+        }
+        match &descriptor.region {
+            Some(region) => mix(&mut hash, region.as_bytes()),
+            None => mix(&mut hash, b"-"),
+        }
+    }
+    hash
+}
+
+/// Build (once) and return the process-wide verified resolver. The initial
+/// blocking disk read (persisted snapshot) runs on tokio's blocking pool,
+/// never on the async executor and outside every per-name attempt window.
+pub(crate) async fn verified_resolver() -> Result<&'static VerifiedResolver, BootstrapDnsFailure> {
+    if RESOLVER.get().is_none() {
+        // Cold start only; a concurrent caller's load result is dropped by
+        // `get_or_init` (best-effort duplicate work, never a wrong answer).
+        #[cfg(not(test))]
+        let loaded = tokio::task::spawn_blocking(Persisted::load_cold)
+            .await
+            .unwrap_or_else(|_| None);
+        #[cfg(test)]
+        let loaded: Option<PersistedLoad> = None;
+        let _ = RESOLVER.get_or_init(move || {
             let catalog = catalog::embedded().map_err(|_| BootstrapDnsFailure::InvalidCatalog)?;
+            let selector = Selector::new(catalog.descriptors.clone(), SEED);
+            if let Some(loaded) = loaded {
+                selector.restore_persisted(loaded.entries, unix_now_ms());
+                return Ok(VerifiedResolver {
+                    selector,
+                    persisted: Some(Persisted {
+                        path: loaded.path,
+                        fingerprint: loaded.fingerprint,
+                        clock: unix_now_ms,
+                    }),
+                });
+            }
             Ok(VerifiedResolver {
-                selector: Selector::new(catalog.descriptors.clone(), SEED),
+                selector,
+                persisted: None,
             })
-        })
+        });
+    }
+    RESOLVER
+        .get()
+        .expect("initialized above")
         .as_ref()
         .map_err(|error| *error)
 }
@@ -135,10 +280,69 @@ impl VerifiedResolver {
     /// class. cancel-safe: YES — dropping the future releases the flight and
     /// its permits; a later call starts a fresh registration.
     pub(crate) async fn resolve(&self, name: &str) -> Result<Ipv4Addr, BootstrapDnsFailure> {
+        // The persisted snapshot lives in the ENGINE's own cache: the drive
+        // consults it BEFORE any endpoint attempt (zero-attempt fresh hits)
+        // and the flight publication gate serves the stale fallback from
+        // the same entries — this adapter adds no parallel cache, no
+        // wall-clock stamping, and no path that bypasses admission.
         match self.selector.resolve(name.to_owned(), None).await {
             Outcome::Verified(verified) => Ok(verified.address),
             Outcome::StaleIfError { address, .. } => Ok(address),
             outcome => Err(failure_class(outcome)),
+        }
+    }
+
+    /// Best-effort flush of the agreed positives to the default data dir;
+    /// a no-op without persistence (tests). Called by the preflight
+    /// resolution after a batch, so one startup performs at most one
+    /// filesystem write — ON TOKIO'S BLOCKING POOL: the entries are
+    /// exported under the engine's own short lock (no await while held)
+    /// and the file write never runs on the async executor nor inside any
+    /// per-name attempt window (it runs after the whole batch).
+    pub(in crate::startup::preflight) async fn persist_best_effort(&self) {
+        let Some(state) = &self.persisted else {
+            return;
+        };
+        let unix_now = (state.clock)();
+        let entries = self.selector.export_persisted(unix_now);
+        let path = state.path.clone();
+        let fingerprint = state.fingerprint;
+        // Best-effort: a classified write failure is dropped, never surfaced.
+        let _ = tokio::task::spawn_blocking(move || persist::save(&path, fingerprint, &entries))
+            .await;
+    }
+}
+
+#[cfg(test)]
+impl VerifiedResolver {
+    /// Test-only assembly with an explicit persistence target (leaf
+    /// DNS-CACHE-B2): the constructor LOADS the document at `path` itself
+    /// through the SAME `Persisted::load_cold_at` routine the production
+    /// cold start runs (plus `restore_persisted` into the ENGINE's cache)
+    /// under the injected fixed `clock`. A missing or rejected file yields
+    /// an empty engine cache (`unwrap_or_default` inside the routine),
+    /// exactly like production. Only the disk location, fingerprint, and
+    /// clock are injected; never a production construction path, and the
+    /// process-global default-path/embedded-catalog wrapper itself is NOT
+    /// exercised here (it stays `cfg(not(test))`). The visibility is exactly
+    /// the `select` scope: any wider (`preflight`) would leak the
+    /// less-visible `engine::Selector` in the signature, any narrower would
+    /// hide it from `select::tests`.
+    pub(in crate::startup::preflight::secure::select) fn for_test_with_persistence(
+        selector: Selector,
+        path: PathBuf,
+        fingerprint: u64,
+        clock: fn() -> u64,
+    ) -> Self {
+        let loaded = Persisted::load_cold_at(path.clone(), fingerprint, clock());
+        selector.restore_persisted(loaded.entries, clock());
+        Self {
+            selector,
+            persisted: Some(Persisted {
+                path,
+                fingerprint,
+                clock,
+            }),
         }
     }
 }
@@ -148,7 +352,10 @@ impl VerifiedResolver {
     /// Test-only assembly (leaf DNS-A3 campaign): a resolver over
     /// caller-built endpoints; never a production construction path.
     fn for_test(selector: Selector) -> Self {
-        Self { selector }
+        Self {
+            selector,
+            persisted: None,
+        }
     }
 }
 
@@ -293,7 +500,10 @@ mod verified_tests {
         client: Arc<dyn AttemptClient>,
     ) -> VerifiedResolver {
         let selector = Selector::with_parts(endpoints, SEED, Arc::new(FrozenClock), client);
-        VerifiedResolver { selector }
+        VerifiedResolver {
+            selector,
+            persisted: None,
+        }
     }
 
     /// Fake attempt client whose attempts park on an in-memory gate (no
@@ -421,3 +631,13 @@ mod verified_tests {
         );
     }
 }
+
+// The persisted document, file, and cache boundary tests live in the
+// allowed `persist/tests.rs` and `select/tests/cache.rs`; the engine-level
+// reload/stale scenarios live in `engine/attempt.rs`
+// (`persisted_cache_tests`, housed there only to respect the per-file line
+// bound). The two pure-glue seams that need the real embedded catalog —
+// the async `verified_resolver` cold start (spawn_blocking load) and the
+// `persist_best_effort` flush (spawn_blocking save) — are thin plumbing
+// over exactly those tested paths and are NOT directly exercised by any
+// test (production construction requires the embedded encrypted catalog).

@@ -530,8 +530,9 @@ async fn stale_cutoff_is_checked_when_the_failed_refresh_publishes() {
             selector.resolve("a.test".into(), None).await,
             verified(CACHED, 60)
         );
-        // The refresh starts one second inside the 30-day cutoff and fails by disagreement only
-        // after the entry is older than the cutoff: the age counts at publication, not at start.
+        // The refresh starts one second inside the 30-day cutoff and fails by
+        // disagreement only after the entry is older than the cutoff: the age
+        // counts at publication, not at start.
         clock.advance(THIRTY_DAYS_MS - 1_000);
         client.set_script(1, answer([6, 6, 6, 6], 60));
         client.set_script(2, answer([7, 7, 7, 7], 60));
@@ -543,8 +544,9 @@ async fn stale_cutoff_is_checked_when_the_failed_refresh_publishes() {
         until_calls(&client, 4).await;
         until_completed(&client, 3).await;
         settle().await;
-        // Past the cutoff (one second away) but inside the 1_500 ms attempt window, so the parked
-        // attempt still ends by disagreement and not by its own deadline.
+        // Past the cutoff (one second away) but inside the 1_500 ms attempt
+        // window, so the parked attempt still ends by disagreement and not by
+        // its own deadline.
         clock.advance(1_200);
         client.release_provider(1);
         assert_eq!(refresh.await.expect("refresh join"), Outcome::NoQuorum);
@@ -552,6 +554,147 @@ async fn stale_cutoff_is_checked_when_the_failed_refresh_publishes() {
             selector.cached_entry("a.test"),
             Some((Ipv4Addr::from(CACHED), 0))
         );
+    })
+    .await;
+}
+
+// Production-path persistence scenarios (leaf DNS-CACHE-B2): the ADAPTER
+// (`VerifiedResolver`) with its real persistence target in a temporary
+// directory, over the real engine selector. Every call below is the
+// production `resolve` / `persist_best_effort` code path; only the disk
+// location, fingerprint, clock, and transport are injected. No fixed
+// sleeps; oracles are attempt counts, typed outcomes, and on-disk bytes.
+// (Document/file/cache-boundary oracles: `persist/tests.rs`.)
+
+use crate::startup::preflight::resolve::persist;
+use crate::startup::preflight::secure::VerifiedResolver;
+
+const UNIX_NOW: u64 = 1_700_000_000_000;
+const FINGERPRINT: u64 = 9;
+/// Unique temporary directory per test process; never the real user dir.
+fn persisted_dir(tag: &str) -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "shaar-dns-cache-b2-adapter-{}-{}-{}",
+        std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed), tag
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    dir
+}
+
+/// Fixed test wall time (a plain fn: a fn POINTER once passed to the
+/// constructor) shared by the constructor's load/rebase and every assertion.
+fn test_now() -> u64 {
+    UNIX_NOW
+}
+
+/// A `VerifiedResolver` over two scripted endpoints whose persistence target
+/// is the document inside `dir`; the constructor LOADS that path itself via
+/// `Persisted::load_cold_at` — the exact cold-start routine the production
+/// cold start runs — under the fixed clock; entries are never passed in
+/// manually.
+fn persisted_resolver(
+    dir: &std::path::Path,
+) -> (VerifiedResolver, Arc<FakeClient>, std::path::PathBuf) {
+    let (selector, client, _clock) = make_selector(
+        vec![endpoint(1, 1), endpoint(2, 2)],
+        vec![(1, answer(CACHED, 60)), (2, answer(CACHED, 60))],
+    );
+    let path = dir.join(persist::FILE_NAME);
+    let resolver =
+        VerifiedResolver::for_test_with_persistence(selector, path.clone(), FINGERPRINT, test_now);
+    (resolver, client, path)
+}
+
+#[tokio::test]
+async fn a_reloaded_snapshot_answers_with_zero_upstream_attempts() {
+    bounded(async {
+        let dir = persisted_dir("reload");
+        let (first, client, path) = persisted_resolver(&dir);
+        assert_eq!(first.resolve("a.test").await, Ok(Ipv4Addr::from(CACHED)));
+        assert_eq!(client.call_count(), 2);
+        first.persist_best_effort().await;
+        assert!(path.is_file(), "flush wrote the snapshot");
+        // Raw on-disk oracle: name and pinned keys, stamped by the same fixed
+        // clock the constructor's rebase uses.
+        let raw = std::fs::read_to_string(&path).expect("raw snapshot");
+        assert!(raw.contains("a.test") && raw.contains("agreed_at_secs"), "{raw}");
+        let entries = persist::load(&path, FINGERPRINT, test_now()).expect("valid reload");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0], ("a.test".to_owned(), Ipv4Addr::from(CACHED), UNIX_NOW));
+        // A FRESH resolver over the SAME directory loads the file ITSELF —
+        // never a manual deserialize-and-pass — and answers with ZERO upstream
+        // attempts: the snapshot IS the engine cache.
+        let (second, client, _path) = persisted_resolver(&dir);
+        assert_eq!(second.resolve("a.test").await, Ok(Ipv4Addr::from(CACHED)));
+        assert_eq!(client.call_count(), 0);
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn corrupt_snapshots_fail_redacted_and_witness_resolution_still_works() {
+    bounded(async {
+        let rendered = |fingerprint: u64, agreed_at_ms: u64| {
+            let row = ("a.test".to_owned(), Ipv4Addr::from(CACHED), agreed_at_ms);
+            ktav::to_string(&persist::format::Document::new(fingerprint, &[row]))
+                .expect("renders")
+                .into_bytes()
+        };
+        let cases: Vec<(&str, Vec<u8>, persist::CacheIoStatus)> = vec![
+            (
+                "oversize",
+                vec![b'x'; persist::MAX_FILE_BYTES as usize + 1],
+                persist::CacheIoStatus::Oversize,
+            ),
+            ("invalid-format", b"version: 1\n".to_vec(), persist::CacheIoStatus::InvalidFormat),
+            // Rendered with a FOREIGN fingerprint (8), loaded for 9.
+            ("fingerprint-mismatch", rendered(8, UNIX_NOW), persist::CacheIoStatus::Mismatch),
+            // Agreed one second AFTER the fixed test clock.
+            (
+                "future-corrupt",
+                rendered(FINGERPRINT, UNIX_NOW + 1_000),
+                persist::CacheIoStatus::Mismatch,
+            ),
+        ];
+        for (tag, blob, expected) in cases {
+            let dir = persisted_dir(tag);
+            let path = dir.join(persist::FILE_NAME);
+            std::fs::write(&path, &blob).expect("corrupt snapshot write");
+            // The CONSTRUCTOR loads this corrupt file into an empty engine
+            // cache; the fixed redacted class is checked against the SAME
+            // injected clock, and its Debug render carries only the class.
+            let status = persist::load(&path, FINGERPRINT, test_now());
+            assert_eq!(status, Err(expected), "{tag}");
+            assert_eq!(format!("{status:?}"), format!("Err({expected:?})"), "{tag}");
+            // Resolution still works from the empty cache: two witnesses
+            // agree upstream, exactly like a first run.
+            let (resolver, client, _path) = persisted_resolver(&dir);
+            assert_eq!(resolver.resolve("a.test").await, Ok(Ipv4Addr::from(CACHED)), "{tag}");
+            assert_eq!(client.call_count(), 2, "{tag}");
+            std::fs::remove_dir_all(dir).expect("cleanup");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_missing_snapshot_leaves_b1_behavior_unchanged() {
+    bounded(async {
+        let dir = persisted_dir("missing");
+        let path = dir.join(persist::FILE_NAME);
+        assert_eq!(
+            persist::load(&path, FINGERPRINT, test_now()),
+            Err(persist::CacheIoStatus::Missing)
+        );
+        // The constructor loads the MISSING path itself (empty engine
+        // cache), and B1 behavior is identical: exactly the two witnesses.
+        let (resolver, client, _path) = persisted_resolver(&dir);
+        assert_eq!(resolver.resolve("a.test").await, Ok(Ipv4Addr::from(CACHED)));
+        assert_eq!(client.call_count(), 2);
+        std::fs::remove_dir_all(dir).expect("cleanup");
     })
     .await;
 }
