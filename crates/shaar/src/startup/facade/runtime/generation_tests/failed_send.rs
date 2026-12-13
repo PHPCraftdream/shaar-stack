@@ -311,9 +311,11 @@ async fn failed_send_host_join_pins_reservation_child() {
                 matches!(&error, SdkError::Setup(text) if text.contains("factory is gone")),
                 "{error:?}"
             );
+            // The fresh host may already be running; only its JOIN would be a
+            // further join, and none can happen before it ends.
             assert_eq!(
-                probe::class_receipt("host").2,
-                1,
+                probe::ROLE_JOINS.load(Ordering::SeqCst),
+                joins_before + 1,
                 "the second admission needed NO further host join to proceed"
             );
             let mut next = bounded("the blocked admission resolves in time", blocked)

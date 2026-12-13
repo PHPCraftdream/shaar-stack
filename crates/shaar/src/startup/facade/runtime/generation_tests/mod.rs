@@ -195,9 +195,11 @@ pub(super) fn peer_key(seed: u8) -> PeerKey {
     PeerKey::of(&Identity::from_seed([seed; 32]))
 }
 
-/// A forwarding Server bound to the shared loopback helper.
+/// A forwarding Server bound to the shared loopback helper, allowlisting
+/// only its paired Client's key (`seed + 1`, as `client_of` is seeded).
 pub(super) fn server_of(target: SocketAddr, seed: u8) -> Server {
     Server::builder(Identity::from_seed([seed; 32]))
+        .allow(AllowList::new([peer_key(seed.wrapping_add(1))]).expect("the allowlist builds"))
         .bind(loopback())
         .forward_to(target)
         .build()
