@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -25,14 +26,73 @@ mod health;
 mod quorum;
 mod rotation;
 
-// Physically located in the `persist` DIRECTORY (its entry bound had
-// room) but declared here: `VerifiedResolver`, `Selector`, `AnswerCache`,
-// and the shared fakes are visible only inside the `select` subtree, so
-// these relocated persistence modules must be part of this tree.
-#[path = "../../../persist/selector_tests.rs"]
-mod selector_tests;
-#[path = "../../../persist/restore_tests.rs"]
-mod restore_tests;
+// The relocated persistence test modules are NOT declared here anymore:
+// `persist/selector_tests.rs` and `persist/restore_tests.rs` are declared
+// by `preflight/persist/mod.rs` under `#[cfg(test)]`, with the select
+// types they exercise visible at exactly `pub(in crate::startup::preflight)`.
+
+// ---------------------------------------------------------------------------
+// Deterministic cold-load gate (leaf DNS-CACHE-B2): the blocking loader in
+// `load_and_restore` parks HERE while ITS snapshot path is armed, so the
+// redacted `Timeout` path is proven without any timing sleep — and the
+// gate is TEST-SPECIFIC: keyed to the arming test's unique temporary
+// snapshot path, so any concurrent load of a different path proceeds
+// immediately (never parked, never a spurious `Timeout`). `hold_if_armed`
+// runs on the blocking task; the guard releases the gate on drop so no
+// blocking-pool worker leaks. Visibility reaches only the preflight
+// subtree (the relocated `persist` test modules arm it).
+// ---------------------------------------------------------------------------
+
+pub(in crate::startup::preflight) static COLD_LOAD_GATE: Mutex<HashMap<PathBuf, Arc<Notify>>> =
+    Mutex::new(HashMap::new());
+
+/// Called at the top of the blocking cold load (`cfg(test)` only): parks
+/// the task ONLY while ITS snapshot path is armed; a path not present in
+/// the gate map returns immediately. Lost-wake discipline: the `Notified`
+/// is registered (`.enable()`) BEFORE the gate map is re-checked, so a
+/// release landing anywhere in between can never be lost. `Notify` is
+/// executor-agnostic, so `futures::executor::block_on` is safe here.
+pub(in crate::startup::preflight) fn hold_if_armed(snapshot_path: &Path) {
+    let notify = {
+        let gates = COLD_LOAD_GATE.lock().expect("gate lock");
+        match gates.get(snapshot_path) {
+            Some(notify) => Arc::clone(notify),
+            None => return,
+        }
+    };
+    futures::executor::block_on(async {
+        let mut notified = pin!(notify.notified());
+        notified.as_mut().enable();
+        if COLD_LOAD_GATE.lock().expect("gate lock").contains_key(snapshot_path) {
+            notified.await;
+        }
+    });
+}
+
+/// Arm the cold-load gate for exactly `snapshot_path` (the arming test's
+/// unique temporary snapshot path); the returned guard releases it on
+/// drop, so the parked blocking worker always wakes (never a leaked pool
+/// worker). Loads of any OTHER path never park.
+pub(in crate::startup::preflight) fn arm_cold_load_gate(snapshot_path: PathBuf) -> ColdLoadGateGuard {
+    COLD_LOAD_GATE
+        .lock()
+        .expect("gate lock")
+        .entry(snapshot_path)
+        .or_default();
+    ColdLoadGateGuard(snapshot_path)
+}
+
+/// Releases only ITS snapshot path's gate entry on drop.
+pub(in crate::startup::preflight) struct ColdLoadGateGuard(PathBuf);
+
+impl Drop for ColdLoadGateGuard {
+    fn drop(&mut self) {
+        let notify = COLD_LOAD_GATE.lock().expect("gate lock").remove(&self.0);
+        if let Some(notify) = notify {
+            notify.notify_waiters();
+        }
+    }
+}
 
 /// Hang guard: bounds every wrapped test future at 30s so a regression that
 /// deadlocks (e.g. a missed Notify release) fails fast instead of hanging

@@ -34,7 +34,7 @@ pub(super) const QUESTION_ID: u16 = 0x4a_61;
 /// The socket and header-list bounds below are hard-clamped to the frozen
 /// constants before use, so an internally raised value has no effect.
 #[derive(Clone)]
-pub(super) struct Limits {
+pub(in crate::startup::preflight) struct Limits {
     /// Absolute attempt duration covering connect, TLS, write, and read.
     pub(super) attempt: Duration,
     /// Requested maximum decoded h2 header-list bytes, clamped to
@@ -113,7 +113,7 @@ pub(super) enum Kind {
 /// Bounded failure codes of one attempt; `Display` and `Debug` never carry a
 /// name, address, key, or upstream text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum WireError {
+pub(in crate::startup::preflight) enum WireError {
     /// The numeric TCP dial or socket I/O failed before TLS.
     Connect,
     /// The TLS handshake failed for non-identity reasons.

@@ -68,7 +68,7 @@ fn process_budget() -> ProcessBudget {
     PROCESS_BUDGET.get_or_init(ProcessBudget::new).clone()
 }
 
-pub(super) trait Clock: Send + Sync + 'static {
+pub(in crate::startup::preflight) trait Clock: Send + Sync + 'static {
     fn now_ms(&self) -> u64;
     fn sleep_until_ms(&self, deadline_ms: u64) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
 }
@@ -109,7 +109,7 @@ impl Clock for SystemClock {
     }
 }
 
-pub(super) trait AttemptClient: Send + Sync + 'static {
+pub(in crate::startup::preflight) trait AttemptClient: Send + Sync + 'static {
     fn ask(
         &self,
         endpoint: &EndpointDesc,
@@ -178,7 +178,7 @@ impl Drop for NamePermit {
 }
 
 #[derive(Clone)]
-pub(super) struct Selector {
+pub(in crate::startup::preflight) struct Selector {
     shared: Arc<Mutex<Shared>>,
     endpoints: Arc<Vec<EndpointDesc>>,
     endpoints_valid: bool,
@@ -204,7 +204,7 @@ impl Drop for ProbeGuard {
     }
 }
 
-pub(super) struct ResolveFuture {
+pub(in crate::startup::preflight) struct ResolveFuture {
     inner: Pin<Box<dyn Future<Output = Outcome> + Send>>,
 }
 
@@ -227,7 +227,7 @@ impl Selector {
     }
 
     #[cfg(test)]
-    pub(super) fn with_parts(
+    pub(in crate::startup::preflight) fn with_parts(
         endpoints: Vec<EndpointDesc>,
         seed: u64,
         clock: Arc<dyn Clock>,
@@ -318,7 +318,7 @@ impl Selector {
     /// or traffic: an invalid name returns the redacted `Outcome::InvalidName`
     /// with zero side effects. Everything downstream keys on
     /// `canonical.as_str()`.
-    pub(super) fn resolve(&self, name: String, absolute_deadline_ms: Option<u64>) -> ResolveFuture {
+    pub(in crate::startup::preflight) fn resolve(&self, name: String, absolute_deadline_ms: Option<u64>) -> ResolveFuture {
         let selector = self.clone();
         ResolveFuture {
             inner: Box::pin(async move {

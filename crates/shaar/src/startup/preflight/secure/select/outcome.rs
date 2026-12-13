@@ -9,11 +9,11 @@ use std::net::Ipv4Addr;
 
 /// One verified address and its agreed lifetime in seconds.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct VerifiedAddress {
+pub(in crate::startup::preflight) struct VerifiedAddress {
     /// The address both independent witnesses agreed on.
-    pub(super) address: Ipv4Addr,
+    pub(in crate::startup::preflight) address: Ipv4Addr,
     /// The smaller of the agreeing answers' TTLs, capped by the cache bound.
-    pub(super) ttl_secs: u32,
+    pub(in crate::startup::preflight) ttl_secs: u32,
 }
 
 impl fmt::Debug for VerifiedAddress {
@@ -24,7 +24,7 @@ impl fmt::Debug for VerifiedAddress {
 
 /// Bounded cause for serving a stale agreed address.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum StaleCause {
+pub(in crate::startup::preflight) enum StaleCause {
     /// The refresh batch deadline elapsed.
     Deadline,
     /// Refresh attempts ran without an independent agreement.
@@ -46,7 +46,7 @@ impl fmt::Debug for StaleCause {
 
 /// The bounded selection result of one resolve.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Outcome {
+pub(in crate::startup::preflight) enum Outcome {
     /// Two independent witnesses agreed on one address.
     Verified(VerifiedAddress),
     /// Every configured endpoint is ineligible or cooling down.

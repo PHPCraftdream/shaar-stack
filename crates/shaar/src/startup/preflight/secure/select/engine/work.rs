@@ -81,14 +81,17 @@ impl Selector {
     /// import (SIGNED `i128`, so an entry OLDER than the clock's zero —
     /// uptime 0 with a 31-day-old snapshot — keeps its TRUE age) and its
     /// ORIGINAL Unix agreement SECONDS are stored verbatim inside the
-    /// entry for every future export. Only the shared selector mutex is
-    /// taken, never across an await.
-    pub(in crate::startup::preflight::secure::select) fn restore_persisted(
+    /// entry for every future export. Wall and engine times are sampled
+    /// TOGETHER by the caller at the persistence boundary (see
+    /// [`Selector::engine_now_ms`]); this method samples no clock of its
+    /// own. Only the shared selector mutex is taken, never across an
+    /// await.
+    pub(in crate::startup::preflight) fn restore_persisted(
         &self,
         entries: Vec<(String, std::net::Ipv4Addr, u64)>,
         unix_now_ms: u64,
+        engine_now_ms: u64,
     ) {
-        let engine_now_ms = self.clock.now_ms();
         let mut shared = self.shared.lock().expect("selector mutex poisoned");
         shared.cache.restore(entries, unix_now_ms, engine_now_ms);
     }
@@ -98,17 +101,28 @@ impl Selector {
     /// every LIVE entry through it; imported entries skip the rebase and
     /// export their SAVED original Unix seconds VERBATIM, whatever the
     /// current offset is (the exact counterpart of
-    /// [`Selector::restore_persisted`]). Rows that cannot convert to Unix
-    /// milliseconds are dropped (fail closed), never clamped. The shared
-    /// selector mutex is held only for the bounded copy; no await happens
-    /// while it is held.
-    pub(in crate::startup::preflight::secure::select) fn export_persisted(
+    /// [`Selector::restore_persisted`]). The caller samples wall and
+    /// engine times together (see [`Selector::engine_now_ms`]); this
+    /// method samples no clock of its own. Rows that cannot convert to
+    /// Unix milliseconds are dropped (fail closed), never clamped. The
+    /// shared selector mutex is held only for the bounded copy; no await
+    /// happens while it is held.
+    pub(in crate::startup::preflight) fn export_persisted(
         &self,
         unix_now_ms: u64,
+        engine_now_ms: u64,
     ) -> Vec<(String, std::net::Ipv4Addr, u64)> {
-        let engine_now_ms = self.clock.now_ms();
         let shared = self.shared.lock().expect("selector mutex poisoned");
         shared.cache.export(unix_now_ms, engine_now_ms)
+    }
+
+    /// The engine monotonic clock sample for the persistence boundary:
+    /// callers sample this immediately AFTER (restore) or BEFORE (export)
+    /// their `unix_now_ms()` wall sample so wall and monotonic times form
+    /// ONE explicit pair per restore/export, never two independent
+    /// samples taken inside and outside the engine.
+    pub(in crate::startup::preflight) fn engine_now_ms(&self) -> u64 {
+        self.clock.now_ms()
     }
 }
 

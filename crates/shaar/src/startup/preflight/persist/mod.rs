@@ -28,6 +28,19 @@ mod tests;
 #[path = "fieldset_tests.rs"]
 mod fieldset_tests;
 
+// Relocated persisted-selector test modules (leaf DNS-CACHE-B2): declared
+// HERE — never through `secure/select/tests/mod.rs` — so every persisted
+// load-path test lives in the persistence subtree. The select types they
+// exercise are visible at exactly `pub(in crate::startup::preflight)`,
+// and these modules never touch the real user data directory.
+#[cfg(test)]
+#[path = "selector_tests.rs"]
+mod selector_tests;
+
+#[cfg(test)]
+#[path = "restore_tests.rs"]
+mod restore_tests;
+
 use std::fmt;
 use std::net::Ipv4Addr;
 use std::path::Path;

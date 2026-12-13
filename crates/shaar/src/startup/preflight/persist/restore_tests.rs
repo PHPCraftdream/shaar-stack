@@ -1,24 +1,24 @@
 //! Restored-cache boundary tests (leaf DNS-CACHE-B2).
 //!
-//! Physical placement note: this file lives INSIDE the `persist` directory
-//! (its entry bound had room), but it is DECLARED by `select/tests/mod.rs`
-//! via an explicit `#[path]` attribute — `AnswerCache`, `Selector`, and
-//! the engine traits are visible only inside the `select` subtree, so the
-//! module must live in that tree even though the file sits in `persist/`.
+//! Declared by `preflight/persist/mod.rs` under `#[cfg(test)]` — never
+//! through `secure/select/tests/mod.rs`. The select types exercised here
+//! (`AnswerCache`, the engine `Selector` and traits) are visible at
+//! exactly `pub(in crate::startup::preflight)`.
 //!
-//! Relocated from `select/cache.rs` and `persist/file.rs` (both at their
-//! per-file line bounds): the reload/import boundary tests over the
-//! ENGINE's own `AnswerCache`, the end-to-end in-memory restart
-//! serialization through the real ktav document, and the pre-
-//! deserialization nesting-depth guard of the loader. In-memory or
-//! temporary-directory only; never the real user data dir.
+//! Contents: the reload/import boundary tests over the ENGINE's own
+//! `AnswerCache`, the end-to-end in-memory restart serialization through
+//! the real ktav document, the pre-deserialization nesting-depth guard of
+//! the loader, and the disk-level offset-shift regression over actual
+//! saved ktav text. In-memory or temporary-directory only; never the real
+//! user data dir.
 
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 
-use super::super::cache::AnswerCache;
-use super::super::engine::{AttemptClient, Clock, Selector};
 use crate::startup::preflight::resolve::persist;
+use crate::startup::preflight::secure::select::cache::AnswerCache;
+use crate::startup::preflight::secure::select::descriptor::EndpointDesc;
+use crate::startup::preflight::secure::select::engine::{AttemptClient, Clock, Selector};
 use crate::startup::preflight::secure::transport::{Limits, WireError};
 use crate::startup::preflight::secure::wire::AnswerSet;
 
@@ -196,7 +196,7 @@ fn restart_reexport_serializes_the_original_unix_agreement_seconds() {
     impl AttemptClient for NoAttempts {
         fn ask(
             &self,
-            _endpoint: &super::super::descriptor::EndpointDesc,
+            _endpoint: &EndpointDesc,
             _name: &str,
             _limits: Limits,
         ) -> std::pin::Pin<
@@ -213,14 +213,20 @@ fn restart_reexport_serializes_the_original_unix_agreement_seconds() {
         Selector::with_parts(Vec::new(), 0, Arc::new(ZeroClock), Arc::new(NoAttempts));
     // Import at uptime 0 with the ORIGINAL Unix agreement time; the
     // engine rebases it to a SIGNED coordinate below its clock's zero
-    // and stores the seconds verbatim inside the entry.
+    // and stores the seconds verbatim inside the entry. Wall and engine
+    // times are sampled together by the caller (the persistence
+    // boundary contract), the wall sample first, exactly as in
+    // production.
+    let engine_now = selector.engine_now_ms();
     selector.restore_persisted(
         vec![("a.test".to_owned(), address, UNIX_NOW_MS - AGE_MS)],
         UNIX_NOW_MS,
+        engine_now,
     );
-    // Re-export, serialize through the real persisted document, and
-    // validate it back at the fixed "now" (the agreement is before it).
-    let exported = selector.export_persisted(UNIX_NOW_MS);
+    // Re-export through the SAME explicit pair, serialize through the
+    // real persisted document, and validate it back at the fixed "now"
+    // (the agreement is before it).
+    let exported = selector.export_persisted(UNIX_NOW_MS, engine_now);
     let document = persist::format::Document::new(FP, &exported);
     let entries = document
         .clone()
@@ -244,6 +250,67 @@ fn restart_reexport_serializes_the_original_unix_agreement_seconds() {
         restored.export(UNIX_NOW_MS, 0),
         vec![("a.test".to_owned(), address, UNIX_NOW_MS - AGE_MS)]
     );
+}
+
+#[test]
+fn saved_ktav_text_preserves_original_seconds_across_an_offset_shift() {
+    // Disk-level regression (leaf DNS-CACHE-B2): the ACTUAL saved ktav
+    // text is read back and every ORIGINAL Unix agreement second must
+    // survive a restart/export in which the wall-minus-monotonic offset
+    // moves by exactly one second between the save and the reload. The
+    // old agreement ages 31, 8, and 3 days are all covered: 31 days is
+    // neither fresh nor stale, 8 days stales through B1, and 3 days is a
+    // fresh hit — none may move the persisted seconds. The initial
+    // snapshot is exported from LIVE cache entries (plain live
+    // agreements, not imported rows); the reloaded rows restore with a
+    // wall/monotonic pair one second later and re-export their ORIGINAL
+    // seconds verbatim, proving an offset shift never moves them.
+    const DAY_MS: u64 = 24 * 60 * 60 * 1_000;
+    let dir = std::env::temp_dir().join(format!(
+        "shaar-dns-cache-b2-disk-{}-offset",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let path = dir.join(persist::FILE_NAME);
+    let address = Ipv4Addr::new(5, 5, 5, 5);
+    let unix_at_save = 1_700_000_000_000;
+    let rows: Vec<_> = [31 * DAY_MS, 8 * DAY_MS, 3 * DAY_MS]
+        .into_iter()
+        .enumerate()
+        .map(|(index, age)| {
+            (
+                format!("n{index}.test"),
+                address,
+                unix_at_save - age,
+            )
+        })
+        .collect();
+    // LIVE agreements (plain inserts against the same wall/monotonic
+    // pair), then ONE explicit pair sampled together for the export —
+    // the caller-side sampling contract of the production flush.
+    let mut live = AnswerCache::new();
+    for (name, addr, agreed_unix_ms) in &rows {
+        live.insert(name, *addr, 60, *agreed_unix_ms);
+    }
+    let (unix_now, engine_now) = (unix_at_save, 0);
+    persist::save(&path, FP, &live.export(unix_now, engine_now)).expect("save");
+    // The actual saved text carries the original agreement SECONDS.
+    let text = std::fs::read_to_string(&path).expect("saved ktav text");
+    for (_, _, unix_ms) in &rows {
+        assert!(
+            text.contains(&format!("agreed_at_secs: {}", unix_ms / 1_000)),
+            "{text}"
+        );
+    }
+    // Restart: the wall now is one second LATER, so the reload's
+    // wall-minus-monotonic pair is one second later too — every row
+    // must still reload with its ORIGINAL seconds and re-export them.
+    let reloaded = persist::load(&path, FP, unix_at_save + 1_000).expect("valid reload");
+    assert_eq!(reloaded, rows);
+    let mut restarted = AnswerCache::new();
+    restarted.restore(reloaded, unix_at_save + 1_000, engine_now);
+    assert_eq!(restarted.export(unix_at_save + 1_000, engine_now), rows);
+    std::fs::remove_dir_all(dir).expect("cleanup");
 }
 
 // ---------------------------------------------------------------------------
@@ -326,6 +393,12 @@ fn depth_is_measured_on_the_parsed_ktav_structure_not_delimiters() {
     // A bracket inside a scalar value — quoted or raw — does not count,
     // and comment text never alters the parsed structure either.
     assert!(parse_within_depth_bound("note: \"[x]\"\n").is_ok());
+    // A PLAIN (unquoted) scalar containing brackets at structural depth
+    // exactly 2 (root = 0, the `a` table = 1, the `b` scalar leaf = 2):
+    // the brackets are value text, not structure.
+    let bracketed = "a: {b: \"[x]\"}\n";
+    assert!(ktav::parse(bracketed).is_ok(), "bracketed body must parse");
+    assert!(parse_within_depth_bound(bracketed).is_ok());
     assert!(parse_within_depth_bound("note:: [x] }\n").is_ok());
     assert!(parse_within_depth_bound("version: 1\n## ]\n## [\n").is_ok());
     assert!(parse_within_depth_bound("version: \"a.b.c\"\n").is_ok());

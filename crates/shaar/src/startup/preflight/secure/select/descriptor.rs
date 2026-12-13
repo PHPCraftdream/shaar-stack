@@ -56,19 +56,19 @@ impl CanonicalName {
 
 /// Stable provider identity of one catalog endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(in crate::startup::preflight::secure) struct ProviderId(
-    pub(in crate::startup::preflight::secure) u64,
+pub(in crate::startup::preflight) struct ProviderId(
+    pub(in crate::startup::preflight) u64,
 );
 
 /// Independent operator identity owning one or more providers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(in crate::startup::preflight::secure) struct OperatorId(
-    pub(in crate::startup::preflight::secure) u64,
+pub(in crate::startup::preflight) struct OperatorId(
+    pub(in crate::startup::preflight) u64,
 );
 
 /// The encrypted transport kind of one descriptor.
 #[derive(Clone, PartialEq, Eq)]
-pub(in crate::startup::preflight::secure) enum EndpointKind {
+pub(in crate::startup::preflight) enum EndpointKind {
     /// DNS over HTTP/2 `POST` to the configured fixed path.
     Doh { path: String },
     /// DNS over HTTP/2 `GET` to the configured fixed path.
@@ -79,21 +79,21 @@ pub(in crate::startup::preflight::secure) enum EndpointKind {
 
 /// One catalog encrypted resolver offered to the selector.
 #[derive(Clone, PartialEq, Eq)]
-pub(in crate::startup::preflight::secure) struct EndpointDesc {
+pub(in crate::startup::preflight) struct EndpointDesc {
     /// Stable provider identity.
-    pub(in crate::startup::preflight::secure) provider: ProviderId,
+    pub(in crate::startup::preflight) provider: ProviderId,
     /// Independent operator identity.
-    pub(in crate::startup::preflight::secure) operator: OperatorId,
+    pub(in crate::startup::preflight) operator: OperatorId,
     /// The catalog TLS name for SNI, certificate SAN, and DoH authority.
-    pub(in crate::startup::preflight::secure) tls_name: String,
+    pub(in crate::startup::preflight) tls_name: String,
     /// The numeric IPv4 literal; never a name, never looked up.
-    pub(in crate::startup::preflight::secure) ip: Ipv4Addr,
+    pub(in crate::startup::preflight) ip: Ipv4Addr,
     /// The encrypted transport port.
-    pub(in crate::startup::preflight::secure) port: u16,
+    pub(in crate::startup::preflight) port: u16,
     /// The encrypted transport kind.
-    pub(in crate::startup::preflight::secure) kind: EndpointKind,
+    pub(in crate::startup::preflight) kind: EndpointKind,
     /// Optional deployment region of this endpoint.
-    pub(in crate::startup::preflight::secure) region: Option<String>,
+    pub(in crate::startup::preflight) region: Option<String>,
 }
 
 /// Health and cache identity of one endpoint: provider plus transport family.
@@ -142,7 +142,7 @@ impl EndpointDesc {
     }
 
     /// Build the transport resolver of one attempt from the descriptor.
-    pub(in crate::startup::preflight::secure) fn resolver(&self) -> Resolver {
+    pub(super) fn resolver(&self) -> Resolver {
         let kind = match &self.kind {
             EndpointKind::Doh { path } => Kind::Doh { path: path.clone() },
             EndpointKind::DohGet { path } => Kind::DohGet { path: path.clone() },

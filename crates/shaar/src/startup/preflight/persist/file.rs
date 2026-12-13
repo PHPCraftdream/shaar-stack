@@ -287,7 +287,19 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             return;
         }
-        assert_eq!(load(&fifo, 7, 2_000_000_000_000), Err(Status::NotRegular));
+        // Bounded wait: the synchronous loader runs on a thread and the
+        // result arrives over a channel. If an open-first regression ever
+        // opens the FIFO (and blocks with no writer), the receive times out
+        // here instead of hanging the whole test harness.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let fifo_for_loader = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(load(&fifo_for_loader, 7, 2_000_000_000_000));
+        });
+        let outcome = receiver
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("loader must not block on a FIFO");
+        assert_eq!(outcome, Err(Status::NotRegular));
         std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 
