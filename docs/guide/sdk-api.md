@@ -99,7 +99,35 @@ let mut stream = running_client.connect().await?;      // AsyncRead + AsyncWrite
 | `ServiceStream` | One bidirectional byte stream. `shutdown()` finishes the sending side and keeps written bytes deliverable; dropping an unfinished stream resets it (QUIC-backed streams reset on drop — this includes what the Server's handlers receive, in both shapes; a composed Client's `connect()` returns the ordinary TCP wrapper with normal socket-drop semantics). |
 | `SdkError` | Wraps the config, identity, allowlist, startup, network, stream and local I/O errors (`From` for each); forwarding failures wrap as `SdkError::Forward(ForwardError)`, including `LimitReached` for the peer's stream-budget refusal (see the `shaar::network` wire protocol below). Plus `Setup(&'static str)` for builder misuse and `Closed`; `RolePanicked` is returned by `wait()` when the joined role thread panics after publishing `Ok(())`. Display names fields and stages only; exceptions: identity I/O errors forward the OS error's text, which may include a path, and `SdkError::Io` retains its `std::io::Error` as `source()`. |
 
-Network defaults: bootstrap entries of `network.mainline.bootstrap` may be `host:port`; the composed roles resolve host names concurrently at start (at most four at once) with a 5 s overall deadline, keeping the first usable IPv4 address from each successful resolution with the configured port, numeric entries first and duplicates dropped. The mode is `network.bootstrap_dns` (`verified` by default): the default resolves through the encrypted catalog and never calls the system resolver; only the explicit `system` mode does. Failed names are skipped while usable independent endpoints remain; otherwise start fails with the typed `StartupError::BootstrapDns(BootstrapDnsFailure)`, whose `Display` and `Debug` render only the class (`verified bootstrap DNS: <class>`; classes `NoEligibleOperators`, `Deadline`, `NoQuorum`, `Overloaded`, `Closed`, `InvalidName`, `InvalidCatalog`) and never a host name or address. In `system` mode `StartupError::BootstrapUnresolved` names the field only when no usable bootstrap endpoints remain.
+Network defaults: bootstrap entries of `network.mainline.bootstrap` may be `host:port`; the composed
+roles resolve host names concurrently at start (at most four at once); the encrypted stage has a
+5 s deadline, keeping the first usable IPv4 address from each successful resolution with the
+configured port. Numeric entries are first and duplicates dropped. The mode is `network.bootstrap_dns`
+(`auto` by default): the default resolves through the encrypted catalog and, for every name without
+a verified agreement, alone retries once through the system resolver under a separate 5 s budget
+(total lookup windows at most 10 s; the cold 1 s cache load and the awaited cache flush are
+outside this bound),
+so each successfully answered system-fallback name emits exactly one redacted line, routed to the
+installed `LogSink` — it reaches stderr only when no sink is installed:
+
+`shaar: bootstrap-dns-downgrade method=system
+reason=<no-agreement|deadline|no-resolver> role=<role>`
+
+and the resolved `NetworkSettings` carries the typed markers
+`bootstrap_dns_downgrades() -> &[BootstrapDnsDowngrade]` (one per downgraded name, method `System`
+plus that name's reason class and whether the system stage answered; a system lookup that failed is
+never represented by `method=system` telemetry); an agreed answer is never replaced and a fallback
+answer never enters the resolver's cache. The explicit `verified` mode is strict encrypted-only and
+never calls the system resolver; only the explicit `system` mode calls the system resolver
+exclusively, with no marker and no downgrade line in either. Failed names are skipped while usable
+independent endpoints remain; otherwise start fails with the typed
+`StartupError::BootstrapDns(BootstrapDnsFailure)`, whose `Display` and `Debug` render only the
+class (`verified bootstrap DNS: <class>`; classes `NoEligibleOperators`, `Deadline`, `NoQuorum`,
+`Overloaded`, `Closed`, `InvalidName`, `InvalidCatalog`) and never a host name or address. In
+`auto` mode, when BOTH stages leave no usable endpoint, start fails with
+`StartupError::BootstrapDnsLastResort { verified, system }`, naming each stage's redacted class
+(`system bootstrap DNS: <class>`). In `system` mode `StartupError::BootstrapUnresolved` names the
+field only when no usable bootstrap endpoints remain.
 
 The wire protocol is `shaar/tcp/2` (it adds the stream-budget refusal status 3, described under `shaar::network` below). `Session::open_stream` and `Session::serve_streams` are the network-layer calls behind the facade.
 

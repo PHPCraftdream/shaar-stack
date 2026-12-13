@@ -259,8 +259,14 @@ async fn failed_send_host_join_pins_reservation_child() {
             // joins it, and the flip publishes the completion record while
             // the admission still holds its armed reservation.
             drop(gate);
-            bounded("the old host join is receipted", async {
-                await_receipt(|| probe::ROLE_JOINS.load(Ordering::SeqCst) > joins_before).await
+            // The join receipt precedes the flip that publishes the completion
+            // record, so wait for the record itself before asserting on it.
+            bounded("the old host join and its completion record", async {
+                await_receipt(|| {
+                    probe::ROLE_JOINS.load(Ordering::SeqCst) > joins_before
+                        && host_joined_for_test(old_id)
+                })
+                .await
             })
             .await;
             assert!(
