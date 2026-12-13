@@ -15,9 +15,7 @@ use crate::path::AdapterError;
 use crate::startup::role::server::ServerRole;
 use crate::startup::role::{RoleEventLog, RoleOptions};
 
-use super::tests::{
-    echo_target, marked, standby_role_config, transit_listener, ScriptedAdapter,
-};
+use super::tests::{ScriptedAdapter, echo_target, marked, standby_role_config, transit_listener};
 
 /// Hard bound for one whole registry case.
 const CASE: Duration = Duration::from_secs(120);

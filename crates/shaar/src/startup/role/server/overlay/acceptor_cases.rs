@@ -613,7 +613,9 @@ async fn acceptor_fairness_oracle() {
             match message {
                 AcceptorMessage::Refused(id) if id.raw() == 3 => serviced3 += 1,
                 AcceptorMessage::Refused(id) if id.raw() == 4 => serviced4 += 1,
-                other => panic!("only rank-3/rank-4 refusals are expected after the gate: {other:?}"),
+                other => {
+                    panic!("only rank-3/rank-4 refusals are expected after the gate: {other:?}")
+                }
             }
         }
     })
