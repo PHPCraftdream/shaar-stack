@@ -144,6 +144,69 @@ impl VerifiedResolver {
 }
 
 #[cfg(test)]
+impl VerifiedResolver {
+    /// Test-only assembly (leaf DNS-A3 campaign): a resolver over
+    /// caller-built endpoints; never a production construction path.
+    fn for_test(selector: Selector) -> Self {
+        Self { selector }
+    }
+}
+
+/// cfg(test) helper of the A3 campaign: builds a verified resolver over the
+/// given endpoints whose real transport attempts trust only the per-endpoint
+/// root stores handed in here (the campaign fixtures' own throwaway CAs).
+/// The selector runs with its own isolated process budget, so campaign
+/// attempts never touch production health or the shared budget.
+#[cfg(test)]
+pub(in crate::startup::preflight::secure) fn a3_resolver_for_test(
+    endpoints: Vec<descriptor::EndpointDesc>,
+    roots_by_endpoint: std::collections::HashMap<(Ipv4Addr, u16), rustls::RootCertStore>,
+) -> VerifiedResolver {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Arc;
+
+    use super::transport::{Limits, WireError, ask_a};
+    use super::wire::AnswerSet;
+    use engine::{AttemptClient, SystemClock};
+
+    /// Real transport attempts whose TLS trust roots are the campaign
+    /// fixtures' own CAs; production roots are never consulted.
+    struct RootedAttempts {
+        roots_by_endpoint: std::collections::HashMap<(Ipv4Addr, u16), rustls::RootCertStore>,
+    }
+
+    impl AttemptClient for RootedAttempts {
+        fn ask(
+            &self,
+            endpoint: &descriptor::EndpointDesc,
+            name: &str,
+            mut limits: Limits,
+        ) -> Pin<Box<dyn Future<Output = Result<AnswerSet, WireError>> + Send>> {
+            let key = (endpoint.ip, endpoint.port);
+            let roots = match self.roots_by_endpoint.get(&key) {
+                Some(roots) => roots.clone(),
+                None => {
+                    // Fail closed: an endpoint without its explicitly
+                    // supplied throwaway test root never attempts a
+                    // connection and never falls back to the bundled
+                    // production roots.
+                    return Box::pin(async { Err(WireError::Identity) });
+                }
+            };
+            limits.extra_roots = Some(roots);
+            let resolver = endpoint.resolver();
+            let name = name.to_owned();
+            Box::pin(async move { ask_a(&resolver, &name, &limits).await })
+        }
+    }
+
+    let client: Arc<dyn AttemptClient> = Arc::new(RootedAttempts { roots_by_endpoint });
+    let selector = Selector::with_parts(endpoints, SEED, Arc::new(SystemClock::new()), client);
+    VerifiedResolver::for_test(selector)
+}
+
+#[cfg(test)]
 mod verified_tests {
     use std::future::Future;
     use std::net::Ipv4Addr;

@@ -3,7 +3,7 @@
 //! question they receive and count every open socket. Certificates are
 //! generated fresh per server; no port or identity is shared between tests.
 
-use std::net::{SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -15,10 +15,10 @@ use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
 /// The catalog TLS name every well-behaved fixture presents.
-pub(super) const TLS_NAME: &str = "resolver.dns-wire-tls.test";
+pub(in crate::startup::preflight::secure) const TLS_NAME: &str = "resolver.dns-wire-tls.test";
 
 /// The DoH path the good fixture serves.
-pub(super) const DOH_PATH: &str = "/dns-query";
+pub(in crate::startup::preflight::secure) const DOH_PATH: &str = "/dns-query";
 
 /// Behavior knobs of the loopback DoT fixture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,7 +45,7 @@ pub(super) enum DotMode {
 
 /// Behavior knobs of the loopback DoH fixture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum DohMode {
+pub(in crate::startup) enum DohMode {
     /// Answer with valid A records.
     Answer,
     /// Reply with an HTTP 302 redirect.
@@ -62,15 +62,18 @@ pub(super) enum DohMode {
     GetAnswer,
     /// Require POST and reject other methods.
     ExpectPost,
+    /// Answer the GET with one valid A record holding a loopback address the
+    /// production wire filter must drop.
+    LoopbackAnswer,
 }
 
 /// Recorded HTTP/2 request details from the DoH fixture.
 #[derive(Clone)]
-pub(super) struct DohRequestRecord {
+pub(in crate::startup::preflight::secure) struct DohRequestRecord {
     /// The HTTP method.
-    pub(super) method: String,
+    pub(in crate::startup::preflight::secure) method: String,
     /// The request URI, including its query string.
-    pub(super) uri: String,
+    pub(in crate::startup::preflight::secure) uri: String,
     /// Every raw accept header value, including duplicates.
     pub(super) accept: Vec<Vec<u8>>,
     /// The request body bytes after the stream ends.
@@ -81,23 +84,23 @@ pub(super) struct DohRequestRecord {
 
 /// A running loopback fixture: its address, its recorded questions, and the
 /// number of currently open accepted sockets.
-pub(super) struct FixtureServer {
+pub(in crate::startup::preflight::secure) struct FixtureServer {
     /// The numeric loopback dial address.
-    pub(super) addr: SocketAddrV4,
+    pub(in crate::startup::preflight::secure) addr: SocketAddrV4,
     /// The CA a well-behaved client trusts; the certificate this server
-    /// actually presents chains to it, except under `DotMode::Untrusted`,
-    /// where the presented leaf is signed by a different stranger CA.
-    pub(super) ca: CertificateDer<'static>,
+    /// actually presents chains to it, except under `DotMode::Untrusted`, where
+    /// the presented leaf is signed by a different stranger CA.
+    pub(in crate::startup::preflight::secure) ca: CertificateDer<'static>,
     /// Every DNS question the server received, in order.
-    pub(super) questions: Arc<Mutex<Vec<Vec<u8>>>>,
+    pub(in crate::startup::preflight::secure) questions: Arc<Mutex<Vec<Vec<u8>>>>,
     /// The count of accepted sockets that have not closed yet.
     pub(super) opens: Arc<AtomicUsize>,
     /// The full request URI seen by the DoH fixture (authority + path).
-    pub(super) requests: Arc<Mutex<Vec<String>>>,
+    pub(in crate::startup::preflight::secure) requests: Arc<Mutex<Vec<String>>>,
     /// Method, URI, accept header, and body bytes of every DoH request.
-    pub(super) request_details: Arc<Mutex<Vec<DohRequestRecord>>>,
+    pub(in crate::startup::preflight::secure) request_details: Arc<Mutex<Vec<DohRequestRecord>>>,
     /// The TLS SNI name seen at handshake on every accepted connection.
-    pub(super) sni: Arc<Mutex<Vec<String>>>,
+    pub(in crate::startup::preflight::secure) sni: Arc<Mutex<Vec<String>>>,
     /// The accept-loop task; aborted on drop so no listener task survives
     /// fixture teardown.
     pub(super) listener: tokio::task::JoinHandle<()>,
@@ -155,7 +158,9 @@ pub(super) fn generate_leaf(
 }
 
 /// The client-side root store trusting exactly the fixture CA.
-pub(super) fn fixture_roots(ca: &CertificateDer<'static>) -> rustls::RootCertStore {
+pub(in crate::startup::preflight::secure) fn fixture_roots(
+    ca: &CertificateDer<'static>,
+) -> rustls::RootCertStore {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(ca.clone()).expect("fixture CA is a valid root");
     roots
@@ -374,12 +379,25 @@ async fn push_frame(
 
 /// Start the loopback DoH fixture; behavior per `mode`.
 pub(super) async fn start_doh(mode: DohMode) -> FixtureServer {
+    start_doh_on(Ipv4Addr::LOCALHOST, TLS_NAME, mode).await
+}
+
+/// Start the DoH fixture bound to `host` presenting `tls_name`; the A3
+/// witnesses bind distinct 127/8 hosts. Behavior per `mode`.
+pub(in crate::startup::preflight::secure) async fn start_doh_on(
+    host: Ipv4Addr,
+    tls_name: &str,
+    mode: DohMode,
+) -> FixtureServer {
+    // This fixture must never bind publicly; both 127/8 witnesses are fine.
+    assert!(
+        host.is_loopback(),
+        "start_doh_on binds loopback addresses only"
+    );
     let (ca, ca_key) = generate_ca();
-    let (leaf, leaf_key) = generate_leaf(&ca, &ca_key, TLS_NAME, false);
+    let (leaf, leaf_key) = generate_leaf(&ca, &ca_key, tls_name, false);
     let acceptor = server_config(&leaf, &ca, &leaf_key);
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("loopback bind");
+    let listener = TcpListener::bind((host, 0)).await.expect("loopback bind");
     let addr = loopback_v4(listener.local_addr().expect("local addr"));
     let questions = Arc::new(Mutex::new(Vec::new()));
     let opens = Arc::new(AtomicUsize::new(0));
@@ -491,7 +509,8 @@ async fn handle_doh(
                 body: body_bytes.clone(),
                 ended_at_headers,
             });
-        let get_question = if mode == DohMode::GetAnswer
+        let get_mode = matches!(mode, DohMode::GetAnswer | DohMode::LoopbackAnswer);
+        let get_question = if get_mode
             && method == "GET"
             && request.uri.path() == DOH_PATH
             && accept_values.len() == 1
@@ -506,16 +525,16 @@ async fn handle_doh(
         } else {
             None
         };
-        let rejection = if mode == DohMode::GetAnswer && method != "GET" {
+        let rejection = if get_mode && method != "GET" {
             Some(http::StatusCode::METHOD_NOT_ALLOWED)
-        } else if mode == DohMode::GetAnswer && get_question.is_none() {
+        } else if get_mode && get_question.is_none() {
             Some(http::StatusCode::BAD_REQUEST)
         } else if mode == DohMode::ExpectPost && method != "POST" {
             Some(http::StatusCode::METHOD_NOT_ALLOWED)
         } else {
             None
         };
-        let question = if mode == DohMode::GetAnswer {
+        let question = if get_mode {
             get_question.unwrap_or_default()
         } else {
             body_bytes
@@ -523,8 +542,16 @@ async fn handle_doh(
         if rejection.is_none() {
             questions.lock().expect("fixture lock").push(question);
         }
+        // The answer octets: `LoopbackAnswer` serves a loopback address the
+        // production wire filter must refuse; every other good mode serves
+        // the fixed public address.
+        let (a, b, c, d) = if mode == DohMode::LoopbackAnswer {
+            (127, 0, 0, 1)
+        } else {
+            (1, 2, 3, 4)
+        };
         let reply = if rejection.is_none() {
-            build_reply(&questions, 1, 2, 3, 4, 120)
+            build_reply(&questions, a, b, c, d, 120)
         } else {
             Vec::new()
         };
@@ -564,6 +591,7 @@ async fn handle_doh(
             DohMode::Answer
             | DohMode::WrongContentType
             | DohMode::GetAnswer
+            | DohMode::LoopbackAnswer
             | DohMode::ExpectPost => {
                 send_stream.send_data(tokio_util::bytes::Bytes::from(reply), true)?;
             }
@@ -614,8 +642,8 @@ fn decode_base64url_no_pad(query: &str) -> Option<Vec<u8>> {
     Some(decoded)
 }
 
-/// Hand-encode a DNS response: id/flags, echoed question, and the given
-/// answer records (QNAME wire bytes, TTL, and A octets each).
+/// Hand-encode a DNS response: id/flags, echoed question, and the given answer
+/// records (QNAME wire bytes, TTL, and A octets each).
 pub(super) fn encode_response(
     id: u16,
     flags: u16,
