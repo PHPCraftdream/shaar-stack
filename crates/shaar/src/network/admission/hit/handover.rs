@@ -12,13 +12,13 @@ use std::{
 
 use iroh_base::PublicKey;
 use shaar_p2p::HitCounts;
-use tokio::{net::UdpSocket, sync::Semaphore};
+use tokio::net::UdpSocket;
 
 use super::{HitEndpoint, HitResume};
 use crate::identity::Identity;
 use crate::identity::PeerKey;
 use crate::network::signaling::spray;
-use crate::network::{Allowlist, Limits, NetworkError, Session};
+use crate::network::{AdmissionSlots, Allowlist, Limits, NetworkError, Session};
 
 /// Which end of the handshake this device is after a hit.
 pub(crate) enum Direction {
@@ -47,7 +47,7 @@ pub(crate) struct Handover {
     identity: Identity,
     allowed: Allowed,
     limits: Limits,
-    slots: Arc<Semaphore>,
+    slots: AdmissionSlots,
 }
 
 /// The handover's allowed-key storage. `Shared` is the role's own immutable
@@ -67,7 +67,7 @@ impl Handover {
         identity: &Identity,
         allowed: &[PublicKey],
         limits: Limits,
-        slots: Arc<Semaphore>,
+        slots: AdmissionSlots,
     ) -> Self {
         Self {
             identity: identity.clone(),
@@ -85,7 +85,7 @@ impl Handover {
         identity: &Identity,
         allowlist: Allowlist,
         limits: Limits,
-        slots: Arc<Semaphore>,
+        slots: AdmissionSlots,
     ) -> Self {
         Self {
             identity: identity.clone(),
@@ -166,17 +166,13 @@ impl Handover {
             Ok(allowlist) => allowlist,
             Err(error) => return (Err(error), HitCounts::default()),
         };
-        let mut endpoint = match HitEndpoint::bind(
-            &self.identity,
-            allowlist,
-            self.limits,
-            Arc::clone(&self.slots),
-        )
-        .await
-        {
-            Ok(endpoint) => endpoint,
-            Err(error) => return (Err(error), HitCounts::default()),
-        };
+        let mut endpoint =
+            match HitEndpoint::bind(&self.identity, allowlist, self.limits, self.slots.clone())
+                .await
+            {
+                Ok(endpoint) => endpoint,
+                Err(error) => return (Err(error), HitCounts::default()),
+            };
         if let Err(error) = endpoint.attach_shared(socket, peer, spray::is_datagram) {
             endpoint.close().await;
             return (Err(error), HitCounts::default());

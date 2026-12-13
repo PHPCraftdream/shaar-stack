@@ -21,6 +21,8 @@ use tokio::sync::watch;
 use super::super::cache::MAX_TTL_SECS;
 use super::super::descriptor::CanonicalName;
 use super::super::outcome::{Outcome, StaleCause, VerifiedAddress};
+#[cfg(test)]
+use super::Clock;
 use super::attempt::run_attempt;
 use super::plan::{Plan, Step, Witness, build_plan, common, independent, snapshot_candidates};
 use super::{BATCH_MS, MAX_NAME_ATTEMPTS, MAX_TOTAL_NAME_ATTEMPTS, Selector};
@@ -68,6 +70,83 @@ pub(super) fn timeout_outcome(selector: &Selector) -> Outcome {
     }
 }
 
+/// Test-facing frozen clock helper (relocated verbatim from the engine
+/// module's gate test to keep that file under its line bound): `now_ms`
+/// is always 0 and every sleep stays pending forever. `cfg(test)` only;
+/// reachable through the parent engine module exactly like the rest of
+/// this file.
+#[cfg(test)]
+pub(super) struct GateClock;
+
+#[cfg(test)]
+impl Clock for GateClock {
+    fn now_ms(&self) -> u64 {
+        0
+    }
+
+    fn sleep_until_ms(&self, _deadline_ms: u64) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(std::future::pending())
+    }
+}
+
+impl Selector {
+    /// Restore persisted positive entries into the engine's OWN shared
+    /// cache — the same cache every fresh hit and stale fallback of B1
+    /// reads — so persisted state participates only as the selector cache
+    /// and never bypasses admission (every lookup still goes through the
+    /// registered flight's epoch-gated cache check).
+    ///
+    /// The persisted Unix-millisecond rows enter the ENGINE cache through
+    /// the cache's ONE explicit conversion path: each row's engine
+    /// coordinate is rebased against the wall-minus-monotonic offset at
+    /// import (SIGNED `i128`, so an entry OLDER than the clock's zero —
+    /// uptime 0 with a 31-day-old snapshot — keeps its TRUE age) and its
+    /// ORIGINAL Unix agreement SECONDS are stored verbatim inside the
+    /// entry for every future export. Wall and engine times are sampled
+    /// TOGETHER by the caller at the persistence boundary (see
+    /// [`Selector::engine_now_ms`]); this method samples no clock of its
+    /// own. Only the shared selector mutex is taken, never across an
+    /// await.
+    pub(in crate::startup::preflight) fn restore_persisted(
+        &self,
+        entries: Vec<(String, std::net::Ipv4Addr, u64)>,
+        unix_now_ms: u64,
+        engine_now_ms: u64,
+    ) {
+        let mut shared = self.shared.lock().expect("selector mutex poisoned");
+        shared.cache.restore(entries, unix_now_ms, engine_now_ms);
+    }
+
+    /// Export the engine's shared cache for persistence. The cache samples
+    /// the wall-minus-monotonic offset ONCE per export batch and rebases
+    /// every LIVE entry through it; imported entries skip the rebase and
+    /// export their SAVED original Unix seconds VERBATIM, whatever the
+    /// current offset is (the exact counterpart of
+    /// [`Selector::restore_persisted`]). The caller samples wall and
+    /// engine times together (see [`Selector::engine_now_ms`]); this
+    /// method samples no clock of its own. Rows that cannot convert to
+    /// Unix milliseconds are dropped (fail closed), never clamped. The
+    /// shared selector mutex is held only for the bounded copy; no await
+    /// happens while it is held.
+    pub(in crate::startup::preflight) fn export_persisted(
+        &self,
+        unix_now_ms: u64,
+        engine_now_ms: u64,
+    ) -> Vec<(String, std::net::Ipv4Addr, u64)> {
+        let shared = self.shared.lock().expect("selector mutex poisoned");
+        shared.cache.export(unix_now_ms, engine_now_ms)
+    }
+
+    /// The engine monotonic clock sample for the persistence boundary:
+    /// callers sample this immediately AFTER (restore) or BEFORE (export)
+    /// their `unix_now_ms()` wall sample so wall and monotonic times form
+    /// ONE explicit pair per restore/export, never two independent
+    /// samples taken inside and outside the engine.
+    pub(in crate::startup::preflight) fn engine_now_ms(&self) -> u64 {
+        self.clock.now_ms()
+    }
+}
+
 /// The one shared drive future of a flight: fixed batch window, initial
 /// concurrent pair, hot-hedged third attempt, and witness agreement.
 /// Fresh cache hits are valid for seven days from live pair acceptance.
@@ -84,7 +163,7 @@ pub(super) async fn drive(
     }
     enum CacheCheck {
         Fresh(VerifiedAddress),
-        Miss(Option<(std::net::Ipv4Addr, u64)>),
+        Miss(Option<(std::net::Ipv4Addr, i128)>),
     }
     let (candidate, batch_deadline) = {
         let shared = selector_ref.shared.lock().expect("selector mutex poisoned");
@@ -506,7 +585,7 @@ impl Selector {
     // `pub(crate)` only because `select::tests` is a sibling of `engine`, so
     // `pub(super)` would hide this test-only accessor from it; the enclosing
     // `#[cfg(test)]` impl keeps production visibility unchanged.
-    pub(crate) fn cached_entry(&self, name: &str) -> Option<(std::net::Ipv4Addr, u64)> {
+    pub(crate) fn cached_entry(&self, name: &str) -> Option<(std::net::Ipv4Addr, i128)> {
         let shared = self.shared.lock().expect("selector mutex poisoned");
         shared.cache.snapshot(name)
     }

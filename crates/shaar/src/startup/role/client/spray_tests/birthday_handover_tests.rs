@@ -97,7 +97,7 @@ async fn hit_pair(peer_seed: u8, client_seed: u8) -> (Session, Session, Handover
             &identity(seed),
             &[identity(allowed).transport_key().public()],
             Limits::new(2).unwrap(),
-            Arc::new(tokio::sync::Semaphore::new(2)),
+            crate::network::AdmissionSlots::of(2),
         )
     };
     let bind = || async {

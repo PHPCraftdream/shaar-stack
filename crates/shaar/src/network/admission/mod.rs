@@ -7,16 +7,25 @@ use iroh::endpoint::{
 use iroh::{EndpointAddr, TransportAddr, endpoint::IncomingAddr};
 use iroh_base::PublicKey;
 use shaar_p2p::SignalingTransport;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::Semaphore;
 
 use crate::identity::{Identity, PeerKey};
 use crate::network::ports;
 
 use super::{
-    ALPN, FailureKind, NetworkError, STREAM_LIMIT, STREAM_TRANSPORT_LIMIT, Session,
-    session::ACCESS_DENIED,
+    ALPN, AdmissionPermit, AdmissionSlots, FailureKind, NetworkError, STREAM_LIMIT,
+    STREAM_TRANSPORT_LIMIT, Session, session::ACCESS_DENIED,
 };
 
+// The `AdmissionSlots`/`AdmissionPermit` newtypes are defined in the parent
+// `network` module (imported above) to keep this file under its line cap.
+// Pool close stays restricted to the admission subtree: only the endpoint
+// owners inside `network::admission` close the pool.
+impl AdmissionSlots {
+    pub(in crate::network::admission) fn close(&self) {
+        self.0.close();
+    }
+}
 mod policy;
 pub(super) use policy::native_ip;
 pub use policy::{Allowlist, Limits};
@@ -154,7 +163,7 @@ pub struct Endpoint {
     inner: iroh::Endpoint,
     address: SocketAddr,
     allowlist: Allowlist,
-    slots: Arc<Semaphore>,
+    slots: AdmissionSlots,
     custom: Option<Arc<SignalingTransport>>,
     /// Concurrent inbound handshakes allowed before authentication.
     pending_cap: usize,
@@ -246,8 +255,9 @@ use preflight_oracle::{count_admit_for_tests, signal_preflight_probe_for_tests};
 
 impl Endpoint {
     /// Narrow crate-private view of the already-bound admission pool, so
-    /// other components can share it instead of building a second pool.
-    pub(crate) fn admission_slots(&self) -> Arc<Semaphore> {
+    /// other components can share it instead of building a second pool. The
+    /// raw semaphore stays encapsulated in the `AdmissionSlots` handle.
+    pub(crate) fn admission_slots(&self) -> AdmissionSlots {
         self.slots.clone()
     }
 
@@ -294,7 +304,7 @@ impl Endpoint {
             allowlist,
             limits,
             custom,
-            Arc::new(Semaphore::new(limits.sessions)),
+            AdmissionSlots::of(limits.sessions),
             false,
         )
         .await
@@ -365,7 +375,7 @@ impl Endpoint {
         allowlist: Allowlist,
         limits: Limits,
         custom: Option<Arc<SignalingTransport>>,
-        slots: Arc<Semaphore>,
+        slots: AdmissionSlots,
         dual_stack: bool,
     ) -> Result<Self, NetworkError> {
         Self::validate_bind(address)?;
@@ -434,16 +444,12 @@ impl Endpoint {
         self.inner.watch_addr()
     }
 
-    fn admit(&self) -> Result<OwnedSemaphorePermit, NetworkError> {
+    fn admit(&self) -> Result<AdmissionPermit, NetworkError> {
         if self.inner.is_closed() {
             return Err(NetworkError::Closed);
         }
         // Non-queued acquisition: callers cannot create an unbounded waiter queue.
-        let permit = self
-            .slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| NetworkError::Capacity)?;
+        let permit = self.slots.try_admit().map_err(|_| NetworkError::Capacity)?;
         #[cfg(test)]
         count_admit_for_tests(self.address);
         Ok(permit)
@@ -454,7 +460,6 @@ impl Endpoint {
     fn has_capacity(&self) -> bool {
         !self.inner.is_closed() && self.slots.available_permits() > 0
     }
-
     /// Pins the exact TLS identity at a native address; does not enable early data.
     /// This authenticates the server, not its acceptance of a later TCP request.
     /// cancel-safe: NO — dropping the future abandons the attempt, releases its SDK
@@ -512,7 +517,7 @@ impl Endpoint {
     async fn finish_connect(
         &self,
         connection: iroh::endpoint::Connection,
-        admission: OwnedSemaphorePermit,
+        admission: AdmissionPermit,
         peer: PublicKey,
         source: IncomingAddr,
     ) -> Result<Session, NetworkError> {
@@ -545,8 +550,8 @@ impl Endpoint {
     /// refused immediately, and so is one that arrives while the session pool is
     /// saturated ([`NetworkError::Capacity`], before any handshake work); a peer
     /// that authenticates after the pool filled up meanwhile is closed with the
-    /// same error. Initials that arrive while no
-    /// accept poll is pending queue inside the transport under its own limits.
+    /// same error. Initials that arrive while no accept poll is pending
+    /// queue inside the transport under its own limits.
     /// Parked handshakes progress only while this future is polled; the
     /// endpoint retains them across calls, and `pending + live` stays within
     /// the transport's `connection_limit` headroom.
@@ -648,7 +653,7 @@ impl Endpoint {
     fn session(
         origin: super::session::Origin,
         connection: iroh::endpoint::Connection,
-        admission: OwnedSemaphorePermit,
+        admission: AdmissionPermit,
     ) -> Result<Session, NetworkError> {
         if connection.alpn() != ALPN {
             connection.close(VarInt::from_u32(2), b"");

@@ -2,14 +2,14 @@
 
 #![forbid(unsafe_code)]
 
-use std::{net::SocketAddr, path::Path, path::PathBuf, sync::Arc};
-
-use tokio::sync::Semaphore;
+use std::{net::SocketAddr, path::Path, path::PathBuf};
 
 use crate::{
     identity::Identity,
     identity::address_key::AddressKey,
-    network::{Allowlist, Limits, NetworkError, SignaledEndpoint},
+    network::{
+        AdmissionSlots, Allowlist, Limits, NetworkError, SignaledEndpoint, observe::SinkContext,
+    },
 };
 
 /// Where the composed startup takes the address key from: the facade
@@ -48,7 +48,11 @@ pub(crate) async fn load_address_key(source: AddressKeySource) -> Result<Option<
         AddressKeySource::None => Ok(None),
         AddressKeySource::Memory(key) => Ok(Some(key)),
         AddressKeySource::File(path) => {
-            tokio::task::spawn_blocking(move || AddressKey::load_blocking(&path))
+            // The blocking read carries the role's sink explicitly: the
+            // blocking thread has no thread-local role context of its own.
+            let context = SinkContext::capture();
+            let job = context.wrap_blocking(move || AddressKey::load_blocking(&path));
+            tokio::task::spawn_blocking(job)
                 .await
                 .map_err(|_| ())?
                 .map(Some)
@@ -63,7 +67,7 @@ pub(super) async fn bind(
     signaling: SocketAddr,
     allowlist: Allowlist,
     limits: Limits,
-    slots: Option<Arc<Semaphore>>,
+    slots: Option<AdmissionSlots>,
     #[cfg(test)] native: Option<SocketAddr>,
 ) -> Result<SignaledEndpoint, NetworkError> {
     // Signaling and native authentication derive from the exact supplied list.

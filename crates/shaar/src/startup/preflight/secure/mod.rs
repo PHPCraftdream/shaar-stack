@@ -11,8 +11,11 @@
 
 #[allow(dead_code)]
 mod catalog;
+// Widened to the whole preflight subtree ONLY so the relocated persistence
+// test modules (declared by `preflight/persist/mod.rs` under `#[cfg(test)]`)
+// can reach the select types; nothing goes past that bound.
 #[allow(dead_code)]
-mod select;
+pub(in crate::startup::preflight) mod select;
 
 // The verified bootstrap adapter is wired into the preflight resolution; the
 // failure class is the public typed payload of `StartupError::BootstrapDns`.
@@ -22,8 +25,9 @@ pub(crate) use select::verified_resolver;
 #[cfg(test)]
 pub(crate) use select::VerifiedResolver;
 
-mod transport;
-mod wire;
+// Widened like `select` for the relocated persistence test modules only.
+pub(in crate::startup::preflight) mod transport;
+pub(in crate::startup::preflight) mod wire;
 
 // Test-only campaign façade of leaf DNS-A3 (cold-start evidence): owns the
 // loopback DoH GET witnesses and the single permitted seam install. Never

@@ -545,7 +545,7 @@ async fn backend_metadata_exhaustion_is_capacity_not_a_generic_connect_failure()
             inner,
             address,
             allowlist: Allowlist::default(),
-            slots: Arc::new(Semaphore::new(1)),
+            slots: AdmissionSlots::of(1),
             custom: None,
             pending_cap: 1,
             pending: Pending::new(),

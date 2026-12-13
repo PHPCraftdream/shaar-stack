@@ -2,13 +2,12 @@ use std::{fmt, net::SocketAddr};
 
 use iroh_base::PublicKey;
 use shaar_p2p::{RelayAddr, RelayLease};
-use tokio::sync::Semaphore;
 #[cfg(test)]
 use tokio::sync::watch;
 
 use crate::{
     identity::Identity,
-    network::{Allowlist, Endpoint, Limits, NetworkError, Session},
+    network::{AdmissionSlots, Allowlist, Endpoint, Limits, NetworkError, Session},
 };
 
 #[cfg(test)]
@@ -111,7 +110,7 @@ impl SignaledEndpoint {
         signaling: SocketAddr,
         peers: &[PublicKey],
         limits: Limits,
-        slots: Option<std::sync::Arc<Semaphore>>,
+        slots: Option<AdmissionSlots>,
     ) -> Result<Self, NetworkError> {
         Self::bind_configured(
             identity,
@@ -134,7 +133,7 @@ impl SignaledEndpoint {
         signaling: SocketAddr,
         allowlist: Allowlist,
         limits: Limits,
-        slots: Option<std::sync::Arc<Semaphore>>,
+        slots: Option<AdmissionSlots>,
     ) -> Result<Self, NetworkError> {
         let peers: Vec<PublicKey> = allowlist.keys().map(PeerKey::to_iroh).collect();
         Self::bind_configured(
@@ -162,7 +161,7 @@ impl SignaledEndpoint {
         signaling: SocketAddr,
         allowlist: Allowlist,
         limits: Limits,
-        slots: Option<std::sync::Arc<Semaphore>>,
+        slots: Option<AdmissionSlots>,
     ) -> Result<Self, NetworkError> {
         let peers: Vec<PublicKey> = allowlist.keys().map(PeerKey::to_iroh).collect();
         Self::bind_configured(
@@ -215,7 +214,7 @@ impl SignaledEndpoint {
         allowlist: Option<Allowlist>,
         limits: Limits,
         discovery: Option<DiscoveryConfig>,
-        slots: Option<std::sync::Arc<Semaphore>>,
+        slots: Option<AdmissionSlots>,
     ) -> Result<Self, NetworkError> {
         let (native, dual_stack) = match native {
             #[cfg(test)]
@@ -240,7 +239,7 @@ impl SignaledEndpoint {
                 return Err(error);
             }
         };
-        let slots = slots.unwrap_or_else(|| std::sync::Arc::new(Semaphore::new(limits.sessions)));
+        let slots = slots.unwrap_or_else(|| AdmissionSlots::of(limits.sessions));
         let endpoint_result = Endpoint::bind_custom_shared(
             identity,
             native,
@@ -423,7 +422,7 @@ impl SignaledEndpoint {
     }
 
     /// Narrow crate-private view of the already-bound native/Ygg admission pool.
-    pub(crate) fn admission_slots(&self) -> std::sync::Arc<Semaphore> {
+    pub(crate) fn admission_slots(&self) -> AdmissionSlots {
         self.endpoint.admission_slots()
     }
 

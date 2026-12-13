@@ -11,6 +11,7 @@ use tokio::net::UdpSocket;
 
 use super::handover::{Direction, Handover, HitSink};
 use super::*;
+use crate::network::AdmissionSlots;
 
 fn identity(seed: u8) -> Identity {
     Identity::from_seed([seed; 32])
@@ -24,11 +25,11 @@ fn never(_: &[u8]) -> bool {
     false
 }
 
-fn pool(sessions: usize) -> Arc<Semaphore> {
-    Arc::new(Semaphore::new(sessions))
+fn pool(sessions: usize) -> AdmissionSlots {
+    AdmissionSlots::of(sessions)
 }
 
-async fn bind(seed: u8, allowed: &[PeerKey], slots: Arc<Semaphore>) -> HitEndpoint {
+async fn bind(seed: u8, allowed: &[PeerKey], slots: AdmissionSlots) -> HitEndpoint {
     HitEndpoint::bind(
         &identity(seed),
         Allowlist::new(allowed).unwrap(),
@@ -51,7 +52,7 @@ async fn socket() -> (UdpSocket, SocketAddrV4) {
 struct Pair {
     client: HitEndpoint,
     server: HitEndpoint,
-    client_slots: Arc<Semaphore>,
+    client_slots: AdmissionSlots,
     server_address: SocketAddrV4,
 }
 
@@ -341,7 +342,7 @@ async fn a_background_close_lets_go_of_the_socket_before_anything_yields() {
 
 /// Seeds of the two binding tests only (iroh-only identities, no transport claim): server 0xC4,
 /// allowed peer 0xC5, allowed-but-wrong 0xC6; cancellation server 0xC7, dialer 0xC8.
-fn handover_of(seed: u8, allowed: &[u8], slots: Arc<Semaphore>) -> Handover {
+fn handover_of(seed: u8, allowed: &[u8], slots: AdmissionSlots) -> Handover {
     let allowed: Vec<_> = allowed.iter().map(|seed| key(*seed).to_iroh()).collect();
     Handover::new(&identity(seed), &allowed, Limits::new(2).unwrap(), slots)
 }
@@ -368,7 +369,7 @@ async fn hit_accept_and_resume_reject_a_different_allowed_key() {
         let (server_socket, server_address) = socket().await;
         server.attach(server_socket, dialer_address, never).unwrap();
         // The wrong key is otherwise allowed: only the accept binding refuses it.
-        let wrong_dialer = handover_of(0xC6, &[0xC4], Arc::clone(&slots));
+        let wrong_dialer = handover_of(0xC6, &[0xC4], slots.clone());
         let (accepted, dialed) = tokio::join!(
             server.accept_expected(key(0xC5)),
             wrong_dialer.open_shared(
@@ -384,7 +385,7 @@ async fn hit_accept_and_resume_reject_a_different_allowed_key() {
         );
         rejected_dial(dialed.0).await;
         // The matching peer is accepted and carries the exact echo.
-        let good_dialer = handover_of(0xC5, &[0xC4], Arc::clone(&slots));
+        let good_dialer = handover_of(0xC5, &[0xC4], slots.clone());
         let (accepted, dialed) = tokio::join!(
             server.accept_expected(key(0xC5)),
             good_dialer.open_shared(
@@ -410,22 +411,14 @@ async fn hit_accept_and_resume_reject_a_different_allowed_key() {
         drop((client_session, server_session));
         // The resume keeps the socket and the peer; the accept binding stays with the session.
         let wrong_resume = server
-            .resume(Arc::new(handover_of(
-                0xC4,
-                &[0xC5, 0xC6],
-                Arc::clone(&slots),
-            )))
+            .resume(Arc::new(handover_of(0xC4, &[0xC5, 0xC6], slots.clone())))
             .expect("the server keeps its hit socket for a resume");
         let good_resume = server
-            .resume(Arc::new(handover_of(
-                0xC4,
-                &[0xC5, 0xC6],
-                Arc::clone(&slots),
-            )))
+            .resume(Arc::new(handover_of(0xC4, &[0xC5, 0xC6], slots.clone())))
             .expect("the server keeps its hit socket for a resume");
         server.close().await;
         // A wrong key during the server resume ends at the same terminal mismatch.
-        let wrong_resume_dialer = handover_of(0xC6, &[0xC4], Arc::clone(&slots));
+        let wrong_resume_dialer = handover_of(0xC6, &[0xC4], slots.clone());
         let (resumed, dialed) = tokio::join!(
             wrong_resume.open(Direction::resume_of(key(0xC5)), Duration::from_secs(15),),
             wrong_resume_dialer.open_shared(
@@ -475,10 +468,10 @@ async fn cancelled_hit_admission_returns_the_slot_without_delivery() {
         let (dialer_socket, dialer_address) = socket().await;
         let dialer_socket = Arc::new(dialer_socket);
         let remote_slots = pool(1);
-        let mut remote = bind(0xC7, &[key(0xC8)], Arc::clone(&remote_slots)).await;
+        let mut remote = bind(0xC7, &[key(0xC8)], remote_slots.clone()).await;
         let (remote_socket, remote_address) = socket().await;
         remote.attach(remote_socket, dialer_address, never).unwrap();
-        let mut dialer = bind(0xC8, &[key(0xC7)], Arc::clone(&slots)).await;
+        let mut dialer = bind(0xC8, &[key(0xC7)], slots.clone()).await;
         dialer
             .attach_shared(dialer_socket.clone(), remote_address, never)
             .unwrap();
@@ -529,7 +522,7 @@ async fn cancelled_hit_admission_returns_the_slot_without_delivery() {
         // (a session reaches it only after a completed handover). No claim is
         // made about the remote side after the dial endpoint is shut down.
         let (probe_socket, _) = socket().await;
-        let (sink, mut sink_rx) = HitSink::channel(handover_of(0xC8, &[0xC7], Arc::clone(&slots)));
+        let (sink, mut sink_rx) = HitSink::channel(handover_of(0xC8, &[0xC7], slots.clone()));
         {
             let mut deliver = std::pin::pin!(sink.deliver(
                 probe_socket,
@@ -580,7 +573,7 @@ async fn cancelled_hit_admission_returns_the_slot_without_delivery() {
         // A valid replacement delivered through the SAME sink is admitted and echoes
         // exactly: the sink's handover dials over the shared `slots` pool, the fresh
         // remote acceptor draws from `remote_slots`.
-        let mut remote = bind(0xC7, &[key(0xC8)], Arc::clone(&remote_slots)).await;
+        let mut remote = bind(0xC7, &[key(0xC8)], remote_slots.clone()).await;
         let (remote_socket, replacement_remote_address) = socket().await;
         let (replacement_socket, replacement_local_address) = socket().await;
         // Attach the remote acceptor to the REPLACEMENT socket's actual local
@@ -627,7 +620,7 @@ async fn cancelled_hit_admission_returns_the_slot_without_delivery() {
 async fn late_saturation_after_authentication_closes_with_the_closed_code() {
     tokio::time::timeout(Duration::from_secs(30), async {
         let server_slots = pool(1);
-        let mut server = bind(0xC2, &[key(0xC1)], Arc::clone(&server_slots)).await;
+        let mut server = bind(0xC2, &[key(0xC1)], server_slots.clone()).await;
         let mut client = bind(0xC1, &[key(0xC2)], pool(1)).await;
         let (client_socket, client_address) = socket().await;
         let (server_socket, server_address) = socket().await;
@@ -669,9 +662,7 @@ async fn late_saturation_after_authentication_closes_with_the_closed_code() {
             "the preflight took no permit"
         );
         // Saturate the pool while the authenticated handshake is parked, then resume.
-        let _permit = server_slots
-            .clone()
-            .try_acquire_owned()
+        let _permit = server_slots.try_admit()
             .expect("the last permit is free before the definitive admit");
         gate.release();
         let (accepted, server) = accepting.await.expect("the accept task did not panic");

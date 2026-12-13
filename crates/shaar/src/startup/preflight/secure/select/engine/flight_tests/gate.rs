@@ -24,7 +24,8 @@ impl super::super::super::Clock for GateClock {
 }
 
 /// A `syncwake.test` flight whose gate clock reads `now_ms`, plus a shared state whose cache
-/// holds that name's entry (accepted at `agreed_at_ms`, 60-second DNS TTL).
+/// holds that name's entry (accepted at `agreed_at_ms`, 60-second DNS TTL), seeded through
+/// B1's original LIVE-INSERT path — never the import path.
 fn gated(
     now_ms: u64,
     address: Ipv4Addr,
@@ -74,10 +75,14 @@ fn empty_state() -> FlightState {
 #[test]
 fn gate_applies_the_stale_cutoff_at_publication_time() {
     let address = Ipv4Addr::new(192, 0, 2, 7);
-    let agreed_at_ms = 1_000;
+    // B1's live coordinate: the gate tests seed and replace through
+    // `AnswerCache::insert` (the LIVE path, exactly like a fresh pair
+    // acceptance); the signed `PendingStale` payload converts only at the
+    // typed outcome boundary.
+    let agreed_at_ms = 1_000u64;
     let candidate = Outcome::PendingStale {
         address,
-        agreed_at_ms,
+        agreed_at_ms: i128::from(agreed_at_ms),
         cause: StaleCause::NoQuorum,
     };
     // (clock, replacing insert, closed, epoch bump, expected outcome).
@@ -113,6 +118,8 @@ fn gate_applies_the_stale_cutoff_at_publication_time() {
     for (now_ms, replacement, closed, epoch, expected) in scenarios {
         let (flight, mut shared) = gated(now_ms, address, agreed_at_ms, closed, epoch);
         if let Some(replacement) = replacement {
+            // The replacement agreement is one millisecond after the
+            // original, seeded through the same B1 live-insert path.
             shared
                 .cache
                 .insert("syncwake.test", replacement, 60, agreed_at_ms + 1);
@@ -128,7 +135,7 @@ fn gate_applies_the_stale_cutoff_at_publication_time() {
         if now_ms > agreed_at_ms + MAX_STALE_MS {
             assert_eq!(
                 shared.cache.snapshot("syncwake.test"),
-                Some((address, agreed_at_ms))
+                Some((address, i128::from(agreed_at_ms)))
             );
         }
     }

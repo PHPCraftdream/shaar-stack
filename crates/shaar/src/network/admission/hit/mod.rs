@@ -16,17 +16,15 @@ use iroh::{
 use shaar_p2p::{
     HitCounts, HitHandle, HitSilence, HitTransport, Reject, hit_custom_addr, hit_endpoint,
 };
+use tokio::net::UdpSocket;
 #[cfg(test)]
 use tokio::sync::Notify;
-use tokio::{
-    net::UdpSocket,
-    sync::{OwnedSemaphorePermit, Semaphore},
-};
 
 use super::ygg::custom_only_builder;
 use crate::identity::{Identity, PeerKey};
 use crate::network::{
-    ALPN, Allowlist, FailureKind, Limits, NetworkError, Session, session::ACCESS_DENIED,
+    ALPN, AdmissionPermit, AdmissionSlots, Allowlist, FailureKind, Limits, NetworkError, Session,
+    session::ACCESS_DENIED,
 };
 
 pub(crate) mod handover;
@@ -84,7 +82,7 @@ pub(crate) struct HitEndpoint {
     handle: HitHandle,
     peer: Option<SocketAddrV4>,
     allowlist: Allowlist,
-    slots: Arc<Semaphore>,
+    slots: AdmissionSlots,
     #[cfg(test)]
     gate: Option<AcceptGate>,
 }
@@ -97,7 +95,7 @@ impl HitEndpoint {
         identity: &Identity,
         allowlist: Allowlist,
         limits: Limits,
-        slots: Arc<Semaphore>,
+        slots: AdmissionSlots,
     ) -> Result<Self, NetworkError> {
         let (transport, handle) = HitTransport::new();
         let inner = custom_only_builder(identity, limits, true)
@@ -180,14 +178,11 @@ impl HitEndpoint {
         Ok(())
     }
 
-    fn admit(&self) -> Result<OwnedSemaphorePermit, NetworkError> {
+    fn admit(&self) -> Result<AdmissionPermit, NetworkError> {
         if self.inner.is_closed() {
             return Err(NetworkError::Closed);
         }
-        self.slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| NetworkError::Capacity)
+        self.slots.try_admit().map_err(|_| NetworkError::Capacity)
     }
 
     /// Read-only saturation probe for preflight: it takes and drops no permit.
@@ -312,7 +307,7 @@ impl HitEndpoint {
     fn session(
         origin: super::super::session::Origin,
         connection: iroh::endpoint::Connection,
-        admission: OwnedSemaphorePermit,
+        admission: AdmissionPermit,
     ) -> Result<Session, NetworkError> {
         let mut session = super::Endpoint::session(origin, connection, admission)?;
         session.direct_custom = true;
@@ -329,17 +324,12 @@ impl HitEndpoint {
     }
 
     /// The close of an endpoint that a session owned, started from the session's drop. A drop
-    /// inside a role runtime hands the close future to that role's cleanup facility, which the
-    /// role thread drains before it exits, so the joined teardown never cancels it. A drop
-    /// inside any other runtime detaches the spawned close on that runtime unjoined; a drop
-    /// outside a runtime has nothing to run it on, and the endpoint is dropped instead.
-    ///
-    /// REMAINING GAP (narrowed, not closed): a drop on a foreign thread with
-    /// no role context and no runtime abandons the close outright, and a drop
-    /// on a plain blocking-pool thread inside a role runtime detaches an
-    /// unjoined spawn on that runtime. The role-owned facility cannot reach
-    /// those threads without a process-global registry, which stays out of
-    /// scope.
+    /// inside a role runtime — on the role thread or on one of its wrapped blocking closures,
+    /// both of which run under the role's composite context — hands the close future to that
+    /// role's cleanup facility, which the role drains to completion before its joined
+    /// acknowledgement. A drop inside any other runtime detaches the spawned close on that
+    /// runtime unjoined; a drop on a foreign thread with no role context and no runtime
+    /// abandons the close outright, and the endpoint is dropped instead.
     pub(in crate::network) fn close_in_background(self) {
         // Detached before anything yields: a resume attaches a new endpoint to the same socket and
         // the two must never read it together.

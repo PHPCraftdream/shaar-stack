@@ -33,8 +33,15 @@ pub(crate) use standby::NativeObservation;
 pub(crate) use standby::{Route, StandbyError, StandbyOwner};
 
 #[cfg(test)]
-pub(crate) use model::{BackupId, RegistryBuilder};
-pub(crate) use model::{ConfigError, Mode, PathKind, PolicyConfig};
+pub(crate) use model::RegistryBuilder;
+pub(crate) use model::{BackupId, ConfigError, Mode, PathKind, PolicyConfig};
+pub(crate) use owner::{
+    AdapterError, AdapterRegistry, AdapterRegistryBuilder, AdmissionSlots, Bearer, OverlayAdapter,
+};
+// Test-only carrier-handshake names of the seam; no production module names
+// them, so the re-export stays gated like the other test-only re-exports.
+#[cfg(test)]
+pub(crate) use owner::{QuicHandshake, QuicPath};
 // Used only by the path trace fixtures via this re-export; kept gated so the
 // production build does not carry the unused re-export.
 #[cfg(test)]

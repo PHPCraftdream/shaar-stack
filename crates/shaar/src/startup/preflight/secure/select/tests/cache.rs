@@ -7,9 +7,8 @@ const THIRTY_DAYS_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
 const CACHED: [u8; 4] = [5, 5, 5, 5];
 
 /// Regression clock for the fixed-batch-deadline oracle: the first `now_ms`
-/// read (the leader drive's cache-snapshot read) returns 0, and every later
-/// read returns exactly 3500 — the observable batch window (3500ms) measured
-/// from that first read.
+/// read (the leader drive's cache-snapshot read) returns 0, every later read
+/// returns exactly 3500 — the observable batch window measured from it.
 struct ScriptedDeadlineClock {
     /// Per-INSTANCE read counter: every constructed clock starts fresh, so
     /// repeated or parallel invocations of the test each see the scripted
@@ -530,8 +529,9 @@ async fn stale_cutoff_is_checked_when_the_failed_refresh_publishes() {
             selector.resolve("a.test".into(), None).await,
             verified(CACHED, 60)
         );
-        // The refresh starts one second inside the 30-day cutoff and fails by disagreement only
-        // after the entry is older than the cutoff: the age counts at publication, not at start.
+        // The refresh starts one second inside the 30-day cutoff and fails by
+        // disagreement only after the entry is older than the cutoff: the age
+        // counts at publication, not at start.
         clock.advance(THIRTY_DAYS_MS - 1_000);
         client.set_script(1, answer([6, 6, 6, 6], 60));
         client.set_script(2, answer([7, 7, 7, 7], 60));
@@ -543,8 +543,9 @@ async fn stale_cutoff_is_checked_when_the_failed_refresh_publishes() {
         until_calls(&client, 4).await;
         until_completed(&client, 3).await;
         settle().await;
-        // Past the cutoff (one second away) but inside the 1_500 ms attempt window, so the parked
-        // attempt still ends by disagreement and not by its own deadline.
+        // Past the cutoff (one second away) but inside the 1_500 ms attempt
+        // window, so the parked attempt still ends by disagreement and not by
+        // its own deadline.
         clock.advance(1_200);
         client.release_provider(1);
         assert_eq!(refresh.await.expect("refresh join"), Outcome::NoQuorum);
@@ -555,3 +556,7 @@ async fn stale_cutoff_is_checked_when_the_failed_refresh_publishes() {
     })
     .await;
 }
+
+// The adapter cold-start persistence scenarios that lived here were
+// relocated (this file sat over its line bound) to
+// `persist/selector_tests.rs`, declared by `tests/mod.rs` via `#[path]`.

@@ -431,7 +431,7 @@ impl ClientRole {
                 &self.identity,
                 &[service_key],
                 self.limits,
-                Arc::new(tokio::sync::Semaphore::new(self.limits.sessions)),
+                crate::network::AdmissionSlots::of(self.limits.sessions),
             ));
             let built = match ygg_arc {
                 // Never dialed when absent: the standby gate blocks the fallback in `Mode::Signal`.

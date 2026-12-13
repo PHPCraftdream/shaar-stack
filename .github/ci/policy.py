@@ -66,6 +66,15 @@ SUITES = {
         "startup::role::server::dispatch::dispatch_tests::panic_cases::",
         "startup::role::server::dispatch::dispatch_tests::close_cases::",
     )),
+    # The B4 overlay ingress: the exact new overlay test modules only.
+    "server-overlay": ("shaar", (
+        "startup::role::server::overlay::acceptor_cases::",
+        "startup::role::server::overlay::dispatch_cases::",
+        "startup::role::server::overlay::pool_cases::",
+        "startup::role::server::overlay::registry_cases::",
+        "startup::role::server::overlay::role_cases::",
+        "startup::role::server::overlay::tests::",
+    )),
     "sdk-startup": ("shaar", ("startup::",)),
     "startup-dht-contract": ("shaar", (
         "startup::tests::role_tests::lifecycle_cases::efficiency::"
@@ -117,11 +126,16 @@ RULES = (
     ("crates/shaar/src/native_discovery/", ("native-discovery",)),
     ("crates/shaar/src/path/", ("sdk-path",)),
     ("crates/shaar/src/startup/preflight/secure/select/", ("sdk-startup",)),
+    ("crates/shaar/src/startup/preflight/persist/", ("sdk-startup",)),
     ("crates/shaar/src/startup/preflight/secure/catalog/", ("sdk-startup",)),
     ("crates/shaar/src/startup/role/server/dispatch/tests/", ("server-dispatch",)),
     (
         "crates/shaar/src/startup/role/server/dispatch/dispatch_tests.rs",
         ("server-dispatch",),
+    ),
+    (
+        "crates/shaar/src/startup/role/server/overlay/",
+        ("server-overlay",),
     ),
     ("crates/shaar/src/startup/role/server/dispatch/", ("server-dispatch", "sdk-startup")),
     ("crates/shaar/src/startup/preflight/secure/", ("sdk-startup",)),

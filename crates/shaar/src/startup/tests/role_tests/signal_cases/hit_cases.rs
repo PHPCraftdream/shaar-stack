@@ -5,13 +5,12 @@
 
 use std::net::{SocketAddr, SocketAddrV4};
 use std::num::NonZeroU32;
-use std::sync::Arc;
 use std::time::Duration;
 
 use iroh_base::PublicKey;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::oneshot;
 
 use crate::config::ServerConfig;
 use crate::identity::{Identity, PeerKey};
@@ -173,7 +172,7 @@ async fn hit_receiver_loop_serves_native_session_and_returns_exact_target_answer
             &client_identity,
             &[key(&server_identity)],
             limits,
-            Arc::new(Semaphore::new(1)),
+            crate::network::AdmissionSlots::of(1),
         );
         let (stop, stop_rx) = oneshot::channel();
         {
@@ -306,7 +305,7 @@ async fn hit_receiver_never_exceeds_session_cap() {
         &client_identity,
         &[server_key],
         limits,
-        Arc::new(Semaphore::new(2)),
+        crate::network::AdmissionSlots::of(2),
     );
     let (stop, stop_rx) = oneshot::channel();
     {
@@ -463,7 +462,7 @@ async fn parked_resume_does_not_block_the_next_hit_at_cap_one() {
             &client_identity,
             &[server_key],
             limits,
-            Arc::new(Semaphore::new(2)),
+            crate::network::AdmissionSlots::of(2),
         );
         let (stop, stop_rx) = oneshot::channel();
         {

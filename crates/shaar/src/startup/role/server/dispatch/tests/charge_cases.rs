@@ -12,7 +12,7 @@ use std::time::Duration;
 use shaar_ygg::{YggConfig, YggError, YggTransport};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::{Barrier, Notify, Semaphore};
+use tokio::sync::{Barrier, Notify};
 use tokio::time::timeout;
 
 use crate::config::{ServerConfig, ServerOverrides};
@@ -212,7 +212,7 @@ async fn run_native_and_hit_race() {
             &client,
             &[server_key.to_iroh()],
             limits,
-            Arc::new(Semaphore::new(2)),
+            crate::network::AdmissionSlots::of(2),
         );
         let ((server_socket, server_peer), (client_socket, client_peer)) =
             driven(&mut run, async { tokio::join!(udp_socket(), udp_socket()) }).await;

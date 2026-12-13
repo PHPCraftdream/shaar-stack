@@ -12,9 +12,9 @@ mod dialers;
 pub(in crate::startup) mod server;
 pub(in crate::startup) mod server_close;
 
-use crate::path::{ConfigError, Dialer, PolicyConfig, StandbyOwner};
 #[cfg(test)]
-use crate::path::{NativeObservation, PathKind};
+use crate::path::{BackupId, NativeObservation, PathKind};
+use crate::path::{ConfigError, Dialer, PolicyConfig, StandbyOwner};
 use crate::startup::StartupError;
 pub(crate) use client::OpenReply;
 use dialers::ErasedClientOwner;
@@ -97,6 +97,10 @@ pub(crate) enum RoleEvent {
     ListenerReady(std::net::SocketAddr),
     RouteActive(PathKind),
     SessionAdmitted(PathKind),
+    /// Test-only observation of a REAL overlay bearer refusal: a tracked
+    /// acceptor dropped the bearer before any handler or target (no recorded
+    /// provenance), so the rank is visible at the live loop.
+    OverlayRefused(BackupId),
     /// Test-only observation of a REAL typed admission denial
     /// (`NetworkError::AccessDenied`) at the server accept seam.
     AdmissionDenied(PathKind),
@@ -257,6 +261,38 @@ impl RoleEventLog {
             let _ = version.borrow_and_update();
             if let Some(event) = self.find(&pred) {
                 return event;
+            }
+            let _ = version.changed().await;
+        }
+    }
+
+    /// Cursor-aware bounded-wakeup wait: like `wait`, but only events at
+    /// index `>= cursor` (the bounded retained prefix) can match, so a fresh
+    /// event AFTER the cursor is required. The version mark is subscribed
+    /// BEFORE the scan, so an event recorded between scan and wait still
+    /// wakes this waiter. `cursor` must be `<= snapshot().len()` (the log
+    /// never shrinks its retained prefix). cancel-safe: YES.
+    pub(crate) async fn wait_after(
+        &self,
+        cursor: usize,
+        pred: impl Fn(&RoleEvent) -> bool,
+    ) -> RoleEvent {
+        let mut version = self.version.subscribe();
+        loop {
+            let _ = version.borrow_and_update();
+            {
+                let events = self
+                    .events
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(event) = events
+                    .iter()
+                    .skip(cursor)
+                    .copied()
+                    .find(|event| pred(event))
+                {
+                    return event;
+                }
             }
             let _ = version.changed().await;
         }

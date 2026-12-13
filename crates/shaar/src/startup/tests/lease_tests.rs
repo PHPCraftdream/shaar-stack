@@ -9,10 +9,10 @@ use futures::task::ArcWake;
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{Notify, watch};
 
 struct ChargedLink {
-    _permit: OwnedSemaphorePermit,
+    _permit: crate::network::AdmissionPermit,
 }
 
 impl RouteLink for ChargedLink {
@@ -25,7 +25,7 @@ impl RouteLink for ChargedLink {
 }
 
 struct ChargedDialer {
-    slots: Arc<Semaphore>,
+    slots: crate::network::AdmissionSlots,
     loss: watch::Receiver<bool>,
 }
 
@@ -34,9 +34,7 @@ impl Dialer for ChargedDialer {
 
     async fn dial(&mut self, _: Instant) -> Result<Self::Link, DialError> {
         Ok(ChargedLink {
-            _permit: Arc::clone(&self.slots)
-                .try_acquire_owned()
-                .map_err(|_| DialError)?,
+            _permit: self.slots.try_admit().map_err(|_| DialError)?,
         })
     }
 
@@ -68,12 +66,12 @@ impl ArcWake for WakeProbe {
 #[tokio::test(start_paused = true)]
 async fn pending_loss_releases_role_lease_retains_worker_and_keeps_timer_waker() {
     for worker_holds_old_link in [false, true] {
-        let slots = Arc::new(Semaphore::new(1));
+        let slots = crate::network::AdmissionSlots::of(1);
         let (loss, observed_loss) = watch::channel(false);
         let config = PolicyConfig::default();
         let mut owner = StandbyOwner::new(
             ChargedDialer {
-                slots: Arc::clone(&slots),
+                slots: slots.clone(),
                 loss: observed_loss,
             },
             MissingYggDialer,

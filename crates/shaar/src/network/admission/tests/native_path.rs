@@ -97,7 +97,7 @@ impl Fixture {
     }
 
     /// cancel-safe: NO — the caller must retain the permit and unpublished connection.
-    async fn handshake(&mut self) -> (iroh::endpoint::Connection, Session, OwnedSemaphorePermit) {
+    async fn handshake(&mut self) -> (iroh::endpoint::Connection, Session, AdmissionPermit) {
         let admission = self.client.admit().unwrap();
         let address = self
             .factory

@@ -5,7 +5,7 @@
 use super::server_close;
 use super::*;
 use crate::network::{Limits, NetworkError, observe};
-use crate::path::PathKind;
+use crate::path::{AdapterError, PathKind};
 use crate::startup::StartupError;
 use crate::startup::role::server::dispatch::{Dispatcher, admit_or_reject};
 #[cfg(test)]
@@ -26,11 +26,24 @@ pub(super) async fn drive_loop(
     let mut parked_wake = parts.parked_notify.subscribe();
     #[cfg(test)]
     super::super::emit_server_admission(parts);
+    // The endpoint slots borrow is retained here: the ONE admission pool
+    // this Server serves through is cloned from its native endpoint (its
+    // `_native_slots` binding documents the pool every adapter acceptance
+    // and carrier handshake shares), while the acceptor tasks themselves
+    // spawned earlier, at role START (`ServerRole::start`, ADAPTER-B4
+    // FOLLOW-UP-3), so this loop only receives their outcomes.
+    let _native_slots = parts
+        .endpoint
+        .as_ref()
+        .expect("server holds the native endpoint while live")
+        .admission_slots();
     loop {
         // Reap finished sessions without blocking on the accept arms.
         while let Some(joined) = parts.sessions.try_join_next() {
             match joined {
                 Ok(outcome) => {
+                    #[cfg(test)]
+                    parts.record_worker_label_for_tests(&outcome);
                     if server_close::reap_session(&outcome) {
                         parts.outcome = Some(StartupError::Close {
                             stage: "session-serve",
@@ -61,13 +74,23 @@ pub(super) async fn drive_loop(
         // publishes through `parked_wake`, whose select arm below forces a recompute.
         let parked = parts.hit_parked.load(std::sync::atomic::Ordering::Relaxed);
         let live_sessions = parts.sessions.len().saturating_sub(parked);
+        // The ONE admission pool this Server serves through is the retained
+        // `_native_slots` pool above;
+        // computed once above; every adapter acceptance and carrier handshake
+        // shares this exact pool and slot bound.
         tokio::select! {
-            biased;
+            // Default (unbiased) select order: tokio picks a uniformly random
+            // ready arm each poll, so no arm — including the acceptor channel
+            // and the shutdown arm — can structurally starve another. The
+            // acceptor channel is level-triggered (a message waits in the
+            // bounded channel), so a lost race only delays it by one poll.
             () = &mut *shutdown => break,
             // Bounded gate: sessions are reaped before admitting more.
             result = parts.sessions.join_next(), if live_sessions >= limits.sessions => {
                 match result {
                     Some(Ok(outcome)) => {
+                        #[cfg(test)]
+                        parts.record_worker_label_for_tests(&outcome);
                         if server_close::reap_session(&outcome) {
                             parts.outcome =
                                 Some(StartupError::Close { stage: "session-serve" });
@@ -81,6 +104,71 @@ pub(super) async fn drive_loop(
                     None => {}
                 }
             }
+            // The overlay adapter ingress (ADAPTER-B4): the tracked acceptor
+            // tasks report their completed outcomes through one bounded
+            // channel as one more arm of this select, so a pending acceptance
+            // or carrier handshake never pauses the native, Yggdrasil, hit,
+            // pump or shutdown arms. A full channel blocks only the one
+            // acceptor. The completed Session still goes through the SAME
+            // dispatcher ingress (`admit_or_reject` exactly once) and is
+            // served under its distinct `PathKind::Backup(id)` label. With
+            // the default-empty registry the guard is false and the loop is
+            // exactly the previous one.
+            offered = async {
+                parts.acceptor_rx
+                    .as_mut()
+                    .expect("acceptor arm is guarded")
+                    .recv()
+                    .await
+            }, if parts.acceptor_rx.is_some() && !parts.acceptors_down => match offered {
+                Some(super::overlay::AcceptorMessage::Session(id, Ok(session))) => {
+                    if let Some(admitted) = admit_or_reject(dispatcher, *session) {
+                        #[cfg(test)]
+                        emit(
+                            parts.events.as_ref(),
+                            RoleEvent::SessionAdmitted(PathKind::Backup(id)),
+                        );
+                        spawn_admitted(
+                            parts,
+                            dispatcher,
+                            PathKind::Backup(id),
+                            admitted,
+                            limits.sessions,
+                            false,
+                        );
+                    }
+                }
+                // `_id` is only the capacity event's label under test; the
+                // production capacity line carries no adapter id, so the
+                // binding is intentionally unused outside `cfg(test)`.
+                Some(super::overlay::AcceptorMessage::Session(_id, Err(AdapterError::Capacity))) => {
+                    #[cfg(test)]
+                    emit(
+                        parts.events.as_ref(),
+                        RoleEvent::AdmissionCapacity(PathKind::Backup(_id)),
+                    );
+                    observe::emit_str("shaar: rejected/failed session");
+                }
+                Some(super::overlay::AcceptorMessage::Session(_id, Err(_))) => {
+                    observe::emit_str("shaar: rejected/failed session");
+                }
+                // No carrier handshake, no authenticated Session, no recorded
+                // provenance: the bearer was dropped before any handler or
+                // target, exactly like an ingress refusal. `_id` is only the
+                // refusal event's label under test; the production refusal
+                // line carries no adapter id, so the binding is intentionally
+                // unused outside `cfg(test)`.
+                Some(super::overlay::AcceptorMessage::Refused(_id)) => {
+                    #[cfg(test)]
+                    emit(
+                        parts.events.as_ref(),
+                        RoleEvent::OverlayRefused(_id),
+                    );
+                }
+                // Every acceptor ended (closed adapters, senders dropped):
+                // disable the arm exactly like the hit arm below.
+                None => parts.acceptors_down = true,
+            },
             accepted = parts
                 .endpoint
                 .as_mut()

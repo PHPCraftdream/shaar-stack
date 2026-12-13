@@ -11,6 +11,7 @@ use tokio::net::UdpSocket;
 
 use super::handover::{Direction, Handover, HitSink};
 use super::*;
+use crate::network::AdmissionSlots;
 use crate::network::signaling::spray::{Mark, datagram, is_datagram};
 
 const TOKEN: [u8; 16] = [7; 16];
@@ -23,7 +24,7 @@ fn key(seed: u8) -> PublicKey {
     identity(seed).transport_key().public()
 }
 
-fn handover(seed: u8, allowed: u8, slots: Arc<Semaphore>) -> Handover {
+fn handover(seed: u8, allowed: u8, slots: AdmissionSlots) -> Handover {
     Handover::new(
         &identity(seed),
         &[key(allowed)],
@@ -74,14 +75,14 @@ async fn echo(a: &Session, b: &Session) {
 struct Opened {
     client: Session,
     server: Session,
-    client_slots: Arc<Semaphore>,
+    client_slots: AdmissionSlots,
     client_address: SocketAddrV4,
 }
 
 /// The two ends of a hit: the dial side with `key(0xD2)` as its peer, the accept side with
 /// `key(0xD1)` allowed, while each side's injector sends datagrams of the trial to the other.
 async fn open_pair() -> Opened {
-    let (client_slots, server_slots) = (Arc::new(Semaphore::new(2)), Arc::new(Semaphore::new(2)));
+    let (client_slots, server_slots) = (AdmissionSlots::of(2), AdmissionSlots::of(2));
     let client = handover(0xD1, 0xD2, client_slots.clone());
     let server = handover(0xD2, 0xD1, server_slots);
     let (client_socket, client_address) = socket().await;
@@ -185,7 +186,7 @@ async fn an_idle_hit_session_stays_alive_on_its_keep_alive() {
 
 #[tokio::test]
 async fn an_accept_side_that_hears_no_handshake_ends_with_its_socket_released() {
-    let handover = handover(0xD2, 0xD1, Arc::new(Semaphore::new(2)));
+    let handover = handover(0xD2, 0xD1, AdmissionSlots::of(2));
     let (mine, address) = socket().await;
     // A socket that nothing reads stands for a peer that never speaks.
     let (_silent, peer) = socket().await;
@@ -226,8 +227,7 @@ fn the_trial_shape_is_exact_and_no_other_payload_has_it() {
 #[tokio::test]
 async fn a_delivered_hit_reaches_the_receiver_and_a_failed_one_delivers_nothing() {
     tokio::time::timeout(Duration::from_secs(60), async {
-        let (client_slots, server_slots) =
-            (Arc::new(Semaphore::new(2)), Arc::new(Semaphore::new(2)));
+        let (client_slots, server_slots) = (AdmissionSlots::of(2), AdmissionSlots::of(2));
         let client = handover(0xD1, 0xD2, client_slots);
         let (sink, mut receiver) = HitSink::channel(handover(0xD2, 0xD1, server_slots));
         let (client_socket, client_address) = socket().await;
@@ -257,7 +257,7 @@ async fn a_delivered_hit_reaches_the_receiver_and_a_failed_one_delivers_nothing(
         drop((dialed, received));
         let (mine, _) = socket().await;
         let (_silent, peer) = socket().await;
-        let direct = handover(0xD2, 0xD1, Arc::new(Semaphore::new(2)));
+        let direct = handover(0xD2, 0xD1, AdmissionSlots::of(2));
         let failed = direct
             .open(mine, peer, Direction::Accept, Duration::from_millis(300))
             .await;
@@ -339,8 +339,8 @@ fn the_handover_line_names_the_outcome_and_the_time_and_nothing_else() {
 
 /// A hit pair whose sessions know the handover that made them, as the sink leaves them.
 async fn open_resumable_pair() -> (Session, Session) {
-    let client = Arc::new(handover(0xD1, 0xD2, Arc::new(Semaphore::new(2))));
-    let server = Arc::new(handover(0xD2, 0xD1, Arc::new(Semaphore::new(2))));
+    let client = Arc::new(handover(0xD1, 0xD2, AdmissionSlots::of(2)));
+    let server = Arc::new(handover(0xD2, 0xD1, AdmissionSlots::of(2)));
     let (client_socket, client_address) = socket().await;
     let (server_socket, server_address) = socket().await;
     let window = Duration::from_secs(15);
@@ -366,12 +366,12 @@ async fn kept_pair(server_allows: u8) -> (HitResume, HitResume) {
     let client = HitResume {
         socket: Arc::new(client_socket),
         peer: server_address,
-        handover: Arc::new(handover(0xD1, 0xD2, Arc::new(Semaphore::new(2)))),
+        handover: Arc::new(handover(0xD1, 0xD2, AdmissionSlots::of(2))),
     };
     let server = HitResume {
         socket: Arc::new(server_socket),
         peer: client_address,
-        handover: Arc::new(handover(0xD2, server_allows, Arc::new(Semaphore::new(2)))),
+        handover: Arc::new(handover(0xD2, server_allows, AdmissionSlots::of(2))),
     };
     (client, server)
 }

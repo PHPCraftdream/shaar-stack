@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
@@ -169,7 +169,7 @@ fn ingress_rejects_the_servers_own_key_even_when_it_is_allowlisted() {
     let server = marked(0x05);
     let client = marked(0x06);
     let (server_key, client_key) = (key_of(&server), key_of(&client));
-    let slots = Arc::new(Semaphore::new(4));
+    let slots = crate::network::AdmissionSlots::of(4);
     let allowlist = Allowlist::new(&[server_key, client_key]).expect("allowlist builds");
     let ingress = Ingress::new(&server, &slots, &allowlist);
     let origin = || Some(Origin::new(server_key, &slots));

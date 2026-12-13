@@ -14,9 +14,17 @@ use tokio::time::{Instant, sleep_until, timeout_at};
 use super::model::{ConfigError, Decision, Event, Millis, Mode, PathKind, PolicyConfig};
 use super::policy::PathPolicy;
 
-// The seam has no consumer yet (ADAPTER-B wires it), so it is not re-exported.
+// The seam is consumed by the server's overlay ingress (ADAPTER-B4) through
+// the path root re-exports below.
 mod adapter;
 mod adapter_registry;
+
+pub(crate) use adapter::{AdapterError, AdmissionSlots, Bearer, OverlayAdapter};
+// Test-only seam names: no library-crate consumer names them, so this
+// re-export stays gated like the other test-only re-exports.
+#[cfg(test)]
+pub(crate) use adapter::{QuicHandshake, QuicPath};
+pub(crate) use adapter_registry::{AdapterRegistry, AdapterRegistryBuilder};
 
 /// A dial ended without a connection. The policy only needs to know that it failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

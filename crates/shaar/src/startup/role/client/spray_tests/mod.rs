@@ -540,7 +540,7 @@ async fn hit_pair() -> (Session, Session) {
             &identity(seed),
             &[key(allowed)],
             Limits::new(2).unwrap(),
-            std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
+            crate::network::AdmissionSlots::of(2),
         )
     };
     let (client_socket, client_address) = loopback().await;

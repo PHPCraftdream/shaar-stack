@@ -61,7 +61,7 @@ impl YggFallback {
 
     /// Clone of the endpoint admission semaphore, to prove charges are released.
     #[cfg(test)]
-    pub(super) fn slots(&self) -> std::sync::Arc<tokio::sync::Semaphore> {
+    pub(super) fn slots(&self) -> crate::network::AdmissionSlots {
         self.endpoint.slots.clone()
     }
 

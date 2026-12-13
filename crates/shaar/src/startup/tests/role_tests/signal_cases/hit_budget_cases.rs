@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::oneshot;
 
 use crate::identity::PeerKey;
 use crate::network::{Allowlist, Handover, HitDirection, HitSink, Limits, NetworkError};
@@ -65,7 +65,7 @@ async fn hit_sessions_share_stream_budget_and_reopening_releases_charge() {
         &client_identity,
         &[server_key],
         limits,
-        Arc::new(Semaphore::new(2)),
+        crate::network::AdmissionSlots::of(2),
     );
     let (stop, stop_rx) = oneshot::channel();
     let native_port = server.native_addr().expect("server native address").port();
@@ -299,7 +299,7 @@ async fn hit_resume_replacement_forced_path_loss_keeps_budget_charge_until_escap
             &client_identity,
             &[server_key],
             limits,
-            Arc::new(Semaphore::new(2)),
+            crate::network::AdmissionSlots::of(2),
         ));
         let (client_socket, client_address) = socket().await;
         let (server_socket, server_address) = socket().await;
@@ -440,7 +440,7 @@ async fn held_native_or_ygg_refuses_hit_before_delivery() {
             &client_identity,
             &[server_key],
             Limits::new(1).unwrap(),
-            Arc::new(Semaphore::new(1)),
+            crate::network::AdmissionSlots::of(1),
         );
         let server_address = SocketAddr::from((
             [127, 0, 0, 1],
