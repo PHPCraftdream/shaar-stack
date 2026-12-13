@@ -111,13 +111,16 @@ fn the_handles_can_move_between_threads() {
 /// Client's key, and each Client dials its Server's BOUND loopback address
 /// (never a wildcard). Both pairs exchange the exact payload both ways, and
 /// each pair's Client key — pointed at the OTHER pair's Server and its bound
-/// listener — is refused there. Stopping one pair leaves the other pair
-/// serving.
+/// listener — is refused there with a typed
+/// `SdkError::Network(NetworkError::AccessDenied)` at Client start. Stopping
+/// one pair leaves the other pair serving. Each pair forwards to its OWN
+/// echo target, so accepted-connection counts attribute forwarded payload
+/// per Server.
 #[tokio::test]
 async fn two_allowlisted_pairs_exchange_exactly_and_stop_independently() {
-    let (target, _accepted) = echo_target().await;
-    let pair = |server_seed: u8, client_seed: u8| {
-        let target = target;
+    let (target_one, accepted_one) = echo_target().await;
+    let (target_two, accepted_two) = echo_target().await;
+    let pair = |server_seed: u8, client_seed: u8, target: SocketAddr| {
         async move {
             let server = timeout(
                 WAIT,
@@ -145,11 +148,12 @@ async fn two_allowlisted_pairs_exchange_exactly_and_stop_independently() {
             (server, client)
         }
     };
-    let (first_server, first_client) = pair(1, 2).await;
-    let (second_server, second_client) = pair(3, 4).await;
+    let (first_server, first_client) = pair(1, 2, target_one).await;
+    let (second_server, second_client) = pair(3, 4, target_two).await;
     let payload = b"two-pairs-exact-payload";
     // Exact payload both directions: the Client's bytes reach the echo
-    // target and its exact bytes come back through both Servers.
+    // target and its exact bytes come back through both Servers — exactly
+    // one accepted connection per target, never crossing pairs.
     assert_eq!(
         timeout(WAIT, exchange(&first_client, payload))
             .await
@@ -162,58 +166,79 @@ async fn two_allowlisted_pairs_exchange_exactly_and_stop_independently() {
             .expect("pair two exchanges in time"),
         payload
     );
+    assert_eq!(
+        accepted_one.load(Ordering::SeqCst),
+        1,
+        "pair one's target saw exactly its own connection"
+    );
+    assert_eq!(
+        accepted_two.load(Ordering::SeqCst),
+        1,
+        "pair two's target saw exactly its own connection"
+    );
     // Cross-pair identity: each pair's CLIENT key — allowlisted only on its
     // OWN Server — dials the OTHER pair's Server at the other's BOUND
     // listener. The mismatched key genuinely reaches the other Server (not
-    // its own), and the open must be refused. Mutation oracle: reverting
-    // either crossed Client to its authorized (own-server) key and address
-    // makes the corresponding refusal succeed, so both negative assertions
-    // fail under that mutation.
-    let crossed_one = Client::builder(identity(2), second_server.address())
-        .server_address(
-            second_server
-                .local_addr()
-                .expect("pair two's bound listener"),
-        )
-        .build()
-        .expect("the crossed Client builds")
-        .start()
-        .await
-        .expect("the crossed Client starts");
-    let crossed_two = Client::builder(identity(4), first_server.address())
-        .server_address(
-            first_server
-                .local_addr()
-                .expect("pair one's bound listener"),
-        )
-        .build()
-        .expect("the crossed Client builds")
-        .start()
-        .await
-        .expect("the crossed Client starts");
+    // its own): admission rejects after the handshake, the Client's `dial`
+    // helper treats `AccessDenied` as final, and `Client::start` surfaces it
+    // as `SdkError::Network(NetworkError::AccessDenied)` before the role is
+    // up. Mutation oracle: reverting either crossed Client to its authorized
+    // (own-server) key and address makes the corresponding start succeed, so
+    // both negative assertions fail under that mutation.
+    let crossed_one = timeout(
+        WAIT,
+        Client::builder(identity(2), second_server.address())
+            .server_address(
+                second_server
+                    .local_addr()
+                    .expect("pair two's bound listener"),
+            )
+            .build()
+            .expect("the crossed Client builds")
+            .start(),
+    )
+    .await
+    .expect("the crossed start resolves in time");
     assert!(
-        timeout(WAIT, crossed_one.connect())
-            .await
-            .expect("the cross-pair open resolves in time")
-            .is_err(),
-        "pair one's Client key cannot open a stream on pair two's Server"
+        matches!(
+            crossed_one,
+            Err(SdkError::Network(crate::network::NetworkError::AccessDenied))
+        ),
+        "pair one's Client key is refused by pair two's Server at start: {crossed_one:?}"
     );
+    let crossed_two = timeout(
+        WAIT,
+        Client::builder(identity(4), first_server.address())
+            .server_address(
+                first_server
+                    .local_addr()
+                    .expect("pair one's bound listener"),
+            )
+            .build()
+            .expect("the crossed Client builds")
+            .start(),
+    )
+    .await
+    .expect("the crossed start resolves in time");
     assert!(
-        timeout(WAIT, crossed_two.connect())
-            .await
-            .expect("the cross-pair open resolves in time")
-            .is_err(),
-        "pair two's Client key cannot open a stream on pair one's Server"
+        matches!(
+            crossed_two,
+            Err(SdkError::Network(crate::network::NetworkError::AccessDenied))
+        ),
+        "pair two's Client key is refused by pair one's Server at start: {crossed_two:?}"
     );
-    // The crossed Clients are shut down like any other role.
-    timeout(WAIT, crossed_one.shutdown())
-        .await
-        .expect("crossed Client one stops in time")
-        .expect("crossed Client one stops cleanly");
-    timeout(WAIT, crossed_two.shutdown())
-        .await
-        .expect("crossed Client two stops in time")
-        .expect("crossed Client two stops cleanly");
+    // The refusals forwarded no payload: neither target accepted anything
+    // beyond its own pair's single connection.
+    assert_eq!(
+        accepted_one.load(Ordering::SeqCst),
+        1,
+        "pair one's target saw no crossed traffic"
+    );
+    assert_eq!(
+        accepted_two.load(Ordering::SeqCst),
+        1,
+        "pair two's target saw no crossed traffic"
+    );
     // One role stop leaves the other pair serving: the whole first pair
     // stops and joins, then pair two exchanges the exact payload again.
     timeout(WAIT, first_client.shutdown())
@@ -230,6 +255,18 @@ async fn two_allowlisted_pairs_exchange_exactly_and_stop_independently() {
             .expect("pair two still exchanges in time"),
         payload,
         "the stopped pair left the other pair serving"
+    );
+    // The re-exchange is pair two's second forwarded connection; pair one's
+    // target stayed at one even after pair one stopped.
+    assert_eq!(
+        accepted_two.load(Ordering::SeqCst),
+        2,
+        "pair two's target counted its second accepted connection"
+    );
+    assert_eq!(
+        accepted_one.load(Ordering::SeqCst),
+        1,
+        "pair one's target never accepted crossed traffic"
     );
     timeout(WAIT, second_client.shutdown())
         .await

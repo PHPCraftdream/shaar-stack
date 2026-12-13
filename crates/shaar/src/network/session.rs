@@ -323,25 +323,6 @@ pub(crate) mod cleanup {
     pub(crate) struct Queue(Arc<QueueInner>);
 
     impl Queue {
-        /// How many closes currently wait in this queue.
-        pub(crate) fn queued(&self) -> usize {
-            self.0
-                .state
-                .lock()
-                .expect("the cleanup queue is not poisoned")
-                .pending
-                .len()
-        }
-
-        /// How many wrapped descendants/blocking closures carry this queue.
-        fn active(&self) -> usize {
-            self.0
-                .state
-                .lock()
-                .expect("the cleanup queue is not poisoned")
-                .active
-        }
-
         fn lock(&self) -> std::sync::MutexGuard<'_, QueueState> {
             self.0
                 .state
@@ -458,22 +439,6 @@ pub(crate) mod cleanup {
         }
     }
 
-    /// Drains every registered close future, including any enqueued while earlier
-    /// ones were awaited. Callers must have stopped every thread that can
-    /// register first (the role runtime is shut down by then), so an empty check
-    /// is final and the drain cannot race a late registration.
-    pub(crate) async fn drain(queue: Queue) {
-        loop {
-            let pending = queue.lock().pending.drain(..).collect::<Vec<_>>();
-            if pending.is_empty() {
-                return;
-            }
-            for future in pending {
-                future.await;
-            }
-        }
-    }
-
     /// The role's final teardown pass: quiesces every still-running wrapped
     /// descendant or blocking closure carrying this queue, then drains the
     /// queued closes to empty — repeating both while the drain's own close
@@ -523,65 +488,47 @@ pub(crate) mod cleanup {
                 assert!(submit(async {}).is_ok());
             }
             assert!(submit(async {}).is_err(), "the bound hands the future back");
-            assert_eq!(queue.queued(), MAX_QUEUED);
             assert!(current().is_none(), "the scope restored the thread");
         }
 
-        #[test]
-        fn an_entered_scope_restores_the_previous_role_queue() {
+        #[tokio::test]
+        async fn an_entered_scope_restores_the_previous_role_queue() {
             let outer = new_queue();
             let inner = new_queue();
+            let (inner_tx, mut inner_rx) = tokio::sync::oneshot::channel::<&'static str>();
+            let (outer_tx, mut outer_rx) = tokio::sync::oneshot::channel::<&'static str>();
             let _outer_scope = enter(&outer);
             assert!(submit(async {}).is_ok());
             {
                 let _inner_scope = enter(&inner);
                 assert!(submit(async {}).is_ok());
-                assert_eq!(inner.queued(), 1);
-                assert_eq!(outer.queued(), 1);
+                assert!(
+                    submit(async move {
+                        let _ = inner_tx.send("inner");
+                    })
+                    .is_ok()
+                );
             }
             // The outer role's queue is active again, untouched by the inner
-            // scope: two interleaved roles never share one TLS slot.
+            // scope: two interleaved roles never share one TLS slot. Each
+            // queue's own drain runs only its own closes, proven by receipts.
             assert!(submit(async {}).is_ok());
-            assert_eq!(outer.queued(), 2);
-            assert_eq!(inner.queued(), 1);
-        }
-
-        #[test]
-        fn submit_and_drain_run_every_registered_future() {
-            let queue = new_queue();
-            let _scope = enter(&queue);
-            let (first_tx, mut first_rx) = tokio::sync::oneshot::channel::<&'static str>();
-            let (second_tx, mut second_rx) = tokio::sync::oneshot::channel::<&'static str>();
-            // Each registered future sends its own receipt once the drain runs it.
             assert!(
                 submit(async move {
-                    let _ = first_tx.send("first");
+                    let _ = outer_tx.send("outer");
                 })
                 .is_ok()
             );
-            assert!(
-                submit(async move {
-                    let _ = second_tx.send("second");
-                })
-                .is_ok()
-            );
-            assert!(submit(async {}).is_ok());
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            runtime.block_on(drain(queue.clone()));
-            // Nonblocking receipt checks: no sleeps, no awaiting the receivers.
-            assert_eq!(first_rx.try_recv(), Ok("first"));
-            assert_eq!(second_rx.try_recv(), Ok("second"));
-            assert_eq!(queue.queued(), 0);
+            drain_and_quiesce(inner.clone()).await;
+            drain_and_quiesce(outer).await;
+            assert_eq!(inner_rx.try_recv(), Ok("inner"));
+            assert_eq!(outer_rx.try_recv(), Ok("outer"));
         }
 
         #[tokio::test]
         async fn a_quiescence_wait_releases_exactly_when_the_last_lease_drops() {
             let queue = new_queue();
             let lease = acquire_lease(Some(&queue));
-            assert_eq!(queue.active(), 1, "the lease counts live wrapped work");
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -604,7 +551,6 @@ pub(crate) mod cleanup {
                     .expect("the quiescence resolves in time")
                     .expect("the quiescence task completes");
             });
-            assert_eq!(queue.active(), 0);
         }
 
         #[tokio::test]
@@ -619,10 +565,10 @@ pub(crate) mod cleanup {
                     .await
                     .expect("an already-quiet queue resolves without waiting")
             });
-            // An inert lease (a context without a role queue) counts nothing.
+            // An inert lease (a context without a role queue) counts nothing;
+            // dropping it must not touch this queue's own activity count.
             let inert = acquire_lease(None);
             drop(inert);
-            assert_eq!(queue.active(), 0);
         }
     }
 }

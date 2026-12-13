@@ -159,7 +159,9 @@ impl<R> Running<R> {
         };
         let join_result = if self.lease.triggered() {
             match generation::await_host_teardown(self.lease.generation_id()).await {
-                Ok(host) if host == JoinResult::Clean => joined,
+                // A clean host join changes nothing; a panicked or failed host
+                // join outranks this role's own (already successful) join.
+                Ok(JoinResult::Clean) => joined,
                 Ok(host) => host,
                 Err(_) => {
                     // The supervisor ended without reporting the host join.

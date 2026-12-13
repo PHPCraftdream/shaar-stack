@@ -5,19 +5,16 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::oneshot;
-use tokio::time::timeout;
-
-use crate::startup::facade::runtime::probe;
 
 use super::{JoinResult, Ready, Running, Stop, spawn};
 use crate::identity::Identity;
 use crate::network::observe::{self, SinkContext, SinkHandle};
+use crate::network::{Allowlist, Endpoint, Limits};
 use crate::startup::facade::SdkError;
 use crate::startup::facade::{AllowList, Client, RunningClient, RunningServer, Server};
 
@@ -536,17 +533,64 @@ fn sink_free_run_starts_nothing() {
 #[tokio::test]
 #[ignore = "runs only as a spawned child process"]
 async fn sink_free_run_starts_nothing_child() {
-    use super::generation_tests::{echo_target, server_of};
+    use super::generation_tests::{echo_target, peer_key};
     marker("run-only");
     assert_eq!(counters(), (0, 0, 0, 0, 0), "the child starts fresh");
     let target = echo_target();
-    let outcome = tokio::time::timeout(
-        WAIT,
-        server_of(target, 0xD8).run(tokio::time::sleep(Duration::from_millis(100))),
-    )
+    // Reserve a free loopback port so the child KNOWS the Server's bind
+    // address up front (a port-0 bind would keep the address unknowable
+    // until after `run` has already started serving).
+    let reserved = std::net::TcpListener::bind("127.0.0.1:0").expect("a free loopback port");
+    let address = reserved.local_addr().expect("the reserved port");
+    drop(reserved);
+    let server = Server::builder(Identity::from_seed([0xD8; 32]))
+        .bind(address)
+        .forward_to(target)
+        .build()
+        .expect("the Server builds");
+    // Receipt-driven completion: a plain client-side Endpoint on the CALLER's
+    // runtime dials the Server's bound address and the FIRST completed
+    // handshake — the Server's actual in-process serving behavior — releases
+    // the oneshot that ends the run round. Each attempt is individually
+    // bounded so the probe keeps retrying until the Server is up, and the
+    // outer `timeout(WAIT, ...)` stays the hang guard: no fixed delay is ever
+    // an oracle for the round's completion.
+    let (served_tx, served_rx) = tokio::sync::oneshot::channel::<()>();
+    let serving_probe = tokio::spawn(async move {
+        let endpoint = Endpoint::bind(
+            &Identity::from_seed([0xD9; 32]),
+            "127.0.0.1:0".parse().expect("loopback bind"),
+            Allowlist::default(),
+            Limits::new(1).expect("the probe limits build"),
+        )
+        .await
+        .expect("the probe endpoint binds");
+        let server_key = peer_key(0xD8);
+        loop {
+            match tokio::time::timeout(
+                Duration::from_secs(2),
+                endpoint.connect(server_key, address),
+            )
+            .await
+            {
+                Ok(Ok(_session)) => break,
+                // The Server is not up yet (or that attempt failed): retry
+                // until a handshake really completes.
+                _ => tokio::task::yield_now().await,
+            }
+        }
+        let _ = served_tx.send(());
+        endpoint.close().await;
+    });
+    let outcome = tokio::time::timeout(WAIT, server.run(async {
+        served_rx
+            .await
+            .expect("the probe handshake confirms the Server serves")
+    }))
     .await
     .expect("the run-only round ends in time");
     assert!(outcome.is_ok(), "the run-only round serves: {outcome:?}");
+    serving_probe.await.expect("the serving probe ends");
     assert_eq!(
         counters(),
         (0, 0, 0, 0, 0),

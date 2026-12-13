@@ -106,11 +106,6 @@ impl SinkContext {
         self
     }
 
-    /// Installs this context on a newly started runtime worker thread.
-    pub(crate) fn install(&self) {
-        CURRENT_SINK.with(|slot| *slot.borrow_mut() = self.0.clone());
-    }
-
     /// Enters this context on the current thread for one scope: the sink and,
     /// when present, the role cleanup queue replace the thread values, and
     /// both are restored on guard drop.
@@ -120,7 +115,7 @@ impl SinkContext {
         let cleanup = self
             .1
             .as_ref()
-            .map(|queue| crate::network::cleanup::enter(queue));
+            .map(crate::network::cleanup::enter);
         SinkGuard {
             sink: Some(previous),
             _cleanup: cleanup,

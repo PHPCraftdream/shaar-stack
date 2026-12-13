@@ -3,7 +3,7 @@
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::thread::ThreadId;
@@ -304,10 +304,6 @@ fn one_shared_multithread_runtime_reuses_worker_and_blocking_threads() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .max_blocking_threads(1)
-        .on_thread_start({
-            let context = context_a.clone();
-            move || context.install()
-        })
         .enable_all()
         .build()
         .expect("the shared runtime starts");
@@ -476,10 +472,16 @@ async fn five_live_thread_ceiling_child() {
     let blocking_live = Arc::new(AtomicUsize::new(0));
     let blocking_peak = Arc::new(AtomicUsize::new(0));
     let entry_ids: Arc<Mutex<Vec<ThreadId>>> = Arc::new(Mutex::new(Vec::new()));
-    let slot = |live: &Arc<AtomicUsize>, peak: &Arc<AtomicUsize>, entered_tx, gate| {
+    // The slot fixture owns its own entry-ids clone; the role build closure
+    // below moves its own.
+    let slot_entries = Arc::clone(&entry_ids);
+    let slot = move |live: &Arc<AtomicUsize>,
+                peak: &Arc<AtomicUsize>,
+                entered_tx: oneshot::Sender<()>,
+                gate: std::sync::mpsc::Receiver<()>| {
         let live = Arc::clone(live);
         let peak = Arc::clone(peak);
-        let entry_ids = Arc::clone(&entry_ids);
+        let entry_ids = Arc::clone(&slot_entries);
         tokio::task::spawn_blocking(move || {
             // CLOSURE entry receipt (RAII; distinct from the OS hook class).
             let _exit = probe::note_blocking_enter();
@@ -600,9 +602,11 @@ async fn five_live_thread_ceiling_child() {
     running.request_stop();
     let outcome = timeout(WAIT, running.wait())
         .await
-        .expect("the ceiling role joins")
-        .expect("the ceiling role ends cleanly");
-    assert!(outcome.is_ok());
+        .expect("the ceiling role joins");
+    assert!(
+        outcome.is_ok(),
+        "the ceiling role ends cleanly: {outcome:?}"
+    );
     // After the gates opened, all four closures entered and exited the
     // blocking class, and every entry ThreadId was really seen by the tokio
     // on_thread_start hook.

@@ -257,7 +257,12 @@ fn ensure_host(inner: &mut GenInner) -> Result<(), SdkError> {
         return Err(SdkError::Setup("could not register the shared host"));
     }
     inner.factory = Some(factory_tx);
-    let _ = join_rx;
+    // The receiver half of the host join is intentionally dropped here: the
+    // supervisor's registered flip owns the `join_tx`, and the durable
+    // per-generation completion record (see `host_generation_joined`) is the
+    // only join result any caller may observe. An explicit `drop` keeps that
+    // ownership decision visible; `let _ =` would read as an accident.
+    drop(join_rx);
     note_phase(inner);
     Ok(())
 }
@@ -401,44 +406,53 @@ impl Drop for IngressLease {
 /// generation's infrastructure cannot be provided at all.
 pub(super) async fn admit(job: RoleTask, lease: &Arc<Lease>) -> Result<(), SdkError> {
     loop {
-        let mut guard = lock();
-        let inner = guard.as_mut().expect("the generation is installed");
-        if inner.draining {
-            let draining_id = inner.generation_id;
-            drop(guard);
-            // Receipt: this admission future was POLLED while the generation
-            // was draining (test-only restart evidence; no production effect).
-            #[cfg(test)]
-            probe::note_admission_drain_poll();
-            // Claims nothing: the durable teardown owner (the supervisor's
-            // flip, or the finalize-on-record reservation drop) resets the
-            // generation to idle; this waiter only observes its OWN
-            // generation's flip, so a cancelled admission cannot strand
-            // `draining`.
-            let _ = await_host_teardown(draining_id).await;
-            continue;
-        }
-        if inner.factory.is_none() {
-            ensure_host(inner)?;
-        }
-        let sender = inner.factory.as_ref().expect("the host is up").clone();
-        // The draining check and the live reservation happen under ONE lock:
-        // no draining flip can slip between admission and the reservation.
-        // The lease is stamped with THIS generation's ID while the same lock
-        // is held, so its handle can only ever await this generation's
-        // teardown — even if a delayed wait races a newer generation.
-        lease.stamp(inner.generation_id);
-        let reservation = IngressLease::reserve(inner);
-        drop(guard);
-        // Cancellation-safe ownership: the reservation travels inside the
-        // job and disarms exactly when the HOST runs the job (the job's role
-        // lease then owns the live unit). A cancelled admission, a refused
-        // send, or a host that dies before dequeuing drops the job with its
-        // armed reservation, so the live count can never leak.
-        let owned: RoleTask = Box::new(move |local: &LocalSet| {
-            reservation.disarm();
-            job(local);
-        });
+        // EVERY read and mutation under the generation mutex happens inside
+        // this one lexical block, which returns the owned ingress sender, the
+        // role task carrying the armed reservation, and the stamped
+        // generation ID. The guard ends with the block — structurally,
+        // before the bounded `send` below — so no lock is ever held across
+        // an await point of the admission.
+        let (sender, owned, generation_id) = {
+            let mut guard = lock();
+            let inner = guard.as_mut().expect("the generation is installed");
+            if inner.draining {
+                let draining_id = inner.generation_id;
+                drop(guard);
+                // Receipt: this admission future was POLLED while the generation
+                // was draining (test-only restart evidence; no production effect).
+                #[cfg(test)]
+                probe::note_admission_drain_poll();
+                // Claims nothing: the durable teardown owner (the supervisor's
+                // flip, or the finalize-on-record reservation drop) resets the
+                // generation to idle; this waiter only observes its OWN
+                // generation's flip, so a cancelled admission cannot strand
+                // `draining`.
+                let _ = await_host_teardown(draining_id).await;
+                continue;
+            }
+            if inner.factory.is_none() {
+                ensure_host(inner)?;
+            }
+            let sender = inner.factory.as_ref().expect("the host is up").clone();
+            // The draining check and the live reservation happen under ONE lock:
+            // no draining flip can slip between admission and the reservation.
+            // The lease is stamped with THIS generation's ID while the same lock
+            // is held, so its handle can only ever await this generation's
+            // teardown — even if a delayed wait races a newer generation.
+            lease.stamp(inner.generation_id);
+            let reservation = IngressLease::reserve(inner);
+            let generation_id = inner.generation_id;
+            // Cancellation-safe ownership: the reservation travels inside the
+            // job and disarms exactly when the HOST runs the job (the job's role
+            // lease then owns the live unit). A cancelled admission, a refused
+            // send, or a host that dies before dequeuing drops the job with its
+            // armed reservation, so the live count can never leak.
+            let owned: RoleTask = Box::new(move |local: &LocalSet| {
+                reservation.disarm();
+                job(local);
+            });
+            (sender, owned, generation_id)
+        };
         return match sender.send(owned).await {
             Ok(()) => Ok(()),
             Err(_) => {
@@ -450,6 +464,13 @@ pub(super) async fn admit(job: RoleTask, lease: &Arc<Lease>) -> Result<(), SdkEr
                     let inner = guard.as_mut().expect("the generation is installed");
                     inner.factory = None;
                 }
+                // Await THIS exact generation's durable completion/join before
+                // giving up: if the armed reservation drop outlived the flip,
+                // its finalize-on-record path has already reset the generation,
+                // and otherwise the supervisor's flip resolves here, so the
+                // caller observes `Setup` only after the failed generation's
+                // teardown is settled — never mid-drain.
+                let _ = await_host_teardown(generation_id).await;
                 Err(SdkError::Setup("the shared role factory is gone"))
             }
         };
@@ -561,24 +582,31 @@ impl Drop for RoleLease {
 /// and observes the flip, so cancelling it or racing it with a new `start`
 /// cannot strand the generation in `draining` or lose a flip.
 pub(super) async fn await_host_teardown(expected: u64) -> Result<JoinResult, SdkError> {
-    let waiter = {
-        let mut guard = lock();
-        let inner = guard.as_mut().expect("the generation is installed");
-        if !inner.draining {
-            return Ok(join_of(inner, expected));
-        }
-        // Registered while still holding the lock: the flip takes the same
-        // lock before sending, so this receipt cannot be missed. The waiter
-        // only observes A flip — the ID lookup below decides whether it was
-        // the EXPECTED generation's.
-        let (flip_tx, flip_rx) = oneshot::channel::<()>();
-        inner.idle_waiters.push(flip_tx);
-        flip_rx
-    };
-    let _ = waiter.await;
-    let guard = lock();
-    let inner = guard.as_ref().expect("the generation is installed");
-    Ok(join_of(inner, expected))
+    loop {
+        let waiter = {
+            let mut guard = lock();
+            let inner = guard.as_mut().expect("the generation is installed");
+            // The only success condition is the EXPECTED generation's own
+            // durable completion record: returning `join_of` merely because
+            // the state is not draining would resolve before that generation
+            // has actually joined (e.g. an `admit` bounded-send failure whose
+            // host is still draining out, or a fresh generation already
+            // started after finalize). Not on record yet: register a oneshot
+            // waiter under the same lock, so the publication in
+            // `host_generation_joined` — which takes the same lock before
+            // releasing waiters — can never be missed.
+            if inner.completions.contains_key(&expected) {
+                return Ok(join_of(inner, expected));
+            }
+            let (flip_tx, flip_rx) = oneshot::channel::<()>();
+            inner.idle_waiters.push(flip_tx);
+            flip_rx
+        };
+        let _ = waiter.await;
+        // The wake may come from a drain finalize whose completion is not yet
+        // (or never will be) on record for `expected`; loop and re-check /
+        // re-register under the lock instead of assuming the join landed.
+    }
 }
 
 /// The durable join result of generation `expected`: its own completion
@@ -635,10 +663,17 @@ fn host_generation_joined(result: JoinResult, generation_id: u64) {
         // armed reservation is still pending; that drop finds the record
         // and finalizes the idle reset.
         inner.completions.insert(generation_id, result);
-        if !inner.draining {
-            return;
+        // ALWAYS release the waiters after publishing the completion — also
+        // when not draining — so a waiter for this exact generation (e.g. the
+        // `admit` bounded-send failure path) resolves against the record even
+        // though the finalize-on-record reservation drop still owns the idle
+        // reset. `finalize_drain` (and thus the ID bump and waiter takeover)
+        // stays exclusive to the draining case.
+        if inner.draining {
+            finalize_drain(inner)
+        } else {
+            std::mem::take(&mut inner.idle_waiters)
         }
-        finalize_drain(inner)
     };
     for waiter in waiters {
         let _ = waiter.send(());

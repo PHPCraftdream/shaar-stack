@@ -8,7 +8,8 @@
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -17,6 +18,7 @@ use tokio::time::timeout;
 
 use super::{Ready, Running, Stop, spawn};
 use crate::identity::{Identity, PeerKey};
+use crate::network::NetworkError;
 use crate::startup::facade::SdkError;
 use crate::startup::facade::runtime::probe;
 use crate::startup::facade::{AllowList, Client, RunningClient, RunningServer, Server};
@@ -80,11 +82,21 @@ fn counters() -> (usize, usize, usize, usize, usize) {
 /// survives caller-runtime destruction in the caller-independence test.
 /// Shared with the sibling `tests` module (its moved run-only child).
 pub(super) fn echo_target() -> SocketAddr {
+    counted_echo_target().0
+}
+
+/// The same echo target with one receipt per ACCEPTED TCP connection, so a
+/// test can assert an exact forward count per Server (a crossed connection
+/// that never gets admitted must never reach the target).
+fn counted_echo_target() -> (SocketAddr, Arc<AtomicUsize>) {
+    let accepted = Arc::new(AtomicUsize::new(0));
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("the echo target binds");
     let address = listener.local_addr().expect("the echo target address");
+    let counter = Arc::clone(&accepted);
     std::thread::spawn(move || {
         use std::io::{Read, Write};
         for socket in listener.incoming().flatten() {
+            counter.fetch_add(1, Ordering::SeqCst);
             let mut socket = socket;
             let mut request = Vec::new();
             let _ = socket.read_to_end(&mut request);
@@ -92,7 +104,7 @@ pub(super) fn echo_target() -> SocketAddr {
             let _ = socket.flush();
         }
     });
-    address
+    (address, accepted)
 }
 
 /// A wildcards-free loopback bind address for a Server under test.
@@ -209,12 +221,14 @@ fn distinct_roles_exchange_and_stop_independently() {
 async fn distinct_roles_loopback_child() {
     marker("loopback");
     assert!(probe::pin_test_layout(1, 2), "the private layout is pinned");
-    let target = echo_target();
+    // Each pair gets its OWN counted forwarding target, so the accepted
+    // connection count is a deterministic per-Server payload witness.
+    let (target_a, accepted_a) = counted_echo_target();
+    let (target_b, accepted_b) = counted_echo_target();
     // Each pair: a real Server bound to its own loopback listener (never a
     // wildcard), admitting only its own Client's key, and a real Client
     // dialing that Server's BOUND address.
-    let pair = |server_seed: u8, client_seed: u8| {
-        let target = target;
+    let pair = |server_seed: u8, client_seed: u8, target: SocketAddr| {
         async move {
             let server = timeout(
                 WAIT,
@@ -241,8 +255,8 @@ async fn distinct_roles_loopback_child() {
             (server, client)
         }
     };
-    let (server_a, client_a) = pair(0xE1, 0xE2).await;
-    let (server_b, client_b) = pair(0xE3, 0xE4).await;
+    let (server_a, client_a) = pair(0xE1, 0xE2, target_a).await;
+    let (server_b, client_b) = pair(0xE3, 0xE4, target_b).await;
     assert_eq!(
         exchange(&client_a).await,
         PAYLOAD,
@@ -253,38 +267,55 @@ async fn distinct_roles_loopback_child() {
         PAYLOAD,
         "pair B exchanges exactly"
     );
-    // Crossed client: the allowlist is validated by the SERVER's admission
-    // during the handshake (a Client's `start` never consults the Server's
-    // allowlist), so the crossed Client legitimately starts and the refusal
-    // surfaces at its first `connect` — an async fn, not a closure future,
-    // so the borrowed Server never appears inside a returned future.
-    async fn crossed_client(client_seed: u8, server: &RunningServer) -> RunningClient {
-        Client::builder(Identity::from_seed([client_seed; 32]), server.address())
-            .server_address(server.local_addr().expect("the bound listener"))
-            .build()
-            .expect("the crossed Client builds")
-            .start()
-            .await
-            .expect("the crossed Client starts")
+    // Before any crossed attempt: each target saw exactly its own pair's one
+    // accepted exchange, so a crossed connection cannot be blamed later.
+    assert_eq!(accepted_a.load(Ordering::SeqCst), 1, "pair A pre-cross");
+    assert_eq!(accepted_b.load(Ordering::SeqCst), 1, "pair B pre-cross");
+    // Crossed client: these Clients use the DIRECT shape, whose `start` dials
+    // its Server (see `client::direct`). The allowlist is enforced on the
+    // SERVER side of that dial once the connection is established, the `dial`
+    // helper (`client::dial`) treats `AccessDenied` as final, and `Client::start`
+    // surfaces it as `SdkError::Network(NetworkError::AccessDenied)` before the
+    // role is up — exactly the typed refusal asserted on the same receipt in
+    // `startup/facade/tests/direct/exchange.rs`. There is no later-connect
+    // shape: the assertion is the exact variant at `Client::start`.
+    for (started, what) in [
+        (
+            Client::builder(Identity::from_seed([0xE2; 32]), server_b.address())
+                .server_address(server_b.local_addr().expect("pair B's bound listener"))
+                .build()
+                .expect("the crossed Client builds")
+                .start()
+                .await,
+            "pair A's key against pair B's Server",
+        ),
+        (
+            Client::builder(Identity::from_seed([0xE4; 32]), server_a.address())
+                .server_address(server_a.local_addr().expect("pair A's bound listener"))
+                .build()
+                .expect("the crossed Client builds")
+                .start()
+                .await,
+            "pair B's key against pair A's Server",
+        ),
+    ] {
+        assert!(
+            matches!(started, Err(SdkError::Network(NetworkError::AccessDenied))),
+            "{what} is refused at Client start with the typed access denial: {started:?}"
+        );
     }
-    let crossed_a = crossed_client(0xE2, &server_b).await;
-    let crossed_b = crossed_client(0xE4, &server_a).await;
-    assert!(
-        timeout(WAIT, crossed_a.connect())
-            .await
-            .expect("resolves in time")
-            .is_err(),
-        "pair A's key cannot open a stream on pair B's Server"
+    // Deterministic payload witness: each Server forwarded exactly its own
+    // pair's one exchange; the refused crossed starts delivered nothing.
+    assert_eq!(
+        accepted_a.load(Ordering::SeqCst),
+        1,
+        "pair A's target saw exactly pair A's exchange"
     );
-    assert!(
-        timeout(WAIT, crossed_b.connect())
-            .await
-            .expect("resolves in time")
-            .is_err(),
-        "pair B's key cannot open a stream on pair A's Server"
+    assert_eq!(
+        accepted_b.load(Ordering::SeqCst),
+        1,
+        "pair B's target saw exactly pair B's exchange"
     );
-    crossed_a.shutdown().await.expect("crossed A stops");
-    crossed_b.shutdown().await.expect("crossed B stops");
     // Stopping pair A entirely leaves pair B still exchanging.
     client_a.shutdown().await.expect("A's Client stops cleanly");
     server_a.shutdown().await.expect("A's Server stops cleanly");
@@ -295,6 +326,10 @@ async fn distinct_roles_loopback_child() {
     );
     client_b.shutdown().await.expect("B's Client stops cleanly");
     server_b.shutdown().await.expect("B's Server stops cleanly");
+    // Final witness: pair A forwarded its one exchange and nothing else; pair
+    // B forwarded its two (the pre-stop exchange and the post-stop one).
+    assert_eq!(accepted_a.load(Ordering::SeqCst), 1);
+    assert_eq!(accepted_b.load(Ordering::SeqCst), 2);
 }
 
 #[test]
@@ -374,32 +409,42 @@ async fn lifecycle_restart_never_overlaps_child() {
     // The next role starts while the old generation drains: the admission
     // observes `draining` and waits the teardown out. The admission's POLLED
     // receipt (a probe hook inside the draining branch of the admission)
-    // arrives before the hold opens — a receipt, not a delay.
-    let restart = tokio::spawn(spawn("gen-lifecycle-c", None, waiter_ready()));
-    timeout(
-        WAIT,
-        await_receipt(|| probe::ADMISSION_DRAIN_POLLS.load(Ordering::SeqCst) >= 1),
-    )
-    .await
-    .expect("the restart admission is polled while the old generation drains");
-    // The deterministic teardown hold releases only now, after the restart
-    // admission was PROVEN to have been polled inside the draining window.
-    let _ = gate_tx.send(());
-    for role in running.iter_mut() {
-        timeout(WAIT, role.wait())
+    // arrives before the hold opens — a receipt, not a delay. The admission
+    // future is a caller-thread fixture and `tokio::spawn` would demand
+    // `Send` from it, so it is driven as a LOCAL task on this thread.
+    let local = tokio::task::LocalSet::new();
+    let restarted = local
+        .run_until(async {
+            let restart =
+                tokio::task::spawn_local(spawn("gen-lifecycle-c", None, waiter_ready()));
+            timeout(
+                WAIT,
+                await_receipt(|| probe::ADMISSION_DRAIN_POLLS.load(Ordering::SeqCst) >= 1),
+            )
             .await
-            .expect("the joined stop resolves")
-            .expect("the old role ends cleanly");
-    }
-    let phases = probe::phases();
-    assert!(
-        phases.contains(&"draining"),
-        "the old generation drained between the roles: {phases:?}"
-    );
-    let mut restarted = timeout(WAIT, restart)
-        .await
-        .expect("the restart admission resolves in time")
-        .expect("the restarted role starts after the drain");
+            .expect("the restart admission is polled while the old generation drains");
+            // The deterministic teardown hold releases only now, after the
+            // restart admission was PROVEN to have been polled inside the
+            // draining window.
+            let _ = gate_tx.send(());
+            for role in running.iter_mut() {
+                timeout(WAIT, role.wait())
+                    .await
+                    .expect("the joined stop resolves")
+                    .expect("the old role ends cleanly");
+            }
+            let phases = probe::phases();
+            assert!(
+                phases.contains(&"draining"),
+                "the old generation drained between the roles: {phases:?}"
+            );
+            timeout(WAIT, restart)
+                .await
+                .expect("the restart admission resolves in time")
+                .expect("the restarted role starts after the drain")
+        })
+        .await;
+    let mut restarted = restarted.expect("the restarted role starts after the drain");
     // A restart runs on a fresh generation: a second host thread, after the
     // first generation fully drained, and never a role OS thread. The
     // runtime-thread starts only grow: task workers and blocking-pool
