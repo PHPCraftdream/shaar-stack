@@ -22,13 +22,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 
 use crate::identity::PeerKey;
 use crate::network::{AdmissionSlots, Allowlist, Limits, NetworkError};
-use crate::path::AdapterError;
 use crate::startup::role::RoleEvent;
 use crate::startup::role::RoleEventLog;
 use crate::startup::role::RoleOptions;
@@ -51,82 +49,6 @@ const HOUR_HANDSHAKE: Duration = Duration::from_secs(3600);
 /// a still-pending acceptor, so only the acceptor's own stop arm can release
 /// the gate inside this window.
 const GATE_DEADLINE: Duration = Duration::from_secs(2);
-
-/// Turns red if the live start transfer (`overlay.take().build()` in
-/// `ServerRole::start`) is deleted, if the role's registry is not empty
-/// after start, if a LIVE late registration is not refused with the typed
-/// `AdapterError::ClosedRegistry` (without consuming the role), if a
-/// registration AFTER `shutdown` is not refused the same way (the shutdown
-/// marker must close the registry even before any builder-consumption), or
-/// if the original adapter 3 does not come back to the role's returned
-/// registry after `shutdown`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_started_role_holds_the_registry_and_refuses_late_registration() {
-    timeout(CASE, the_started_role_holds_the_registry())
-        .await
-        .expect("the registry-transfer case finishes in time");
-}
-
-async fn the_started_role_holds_the_registry() {
-    let server = marked(0x41);
-    let client = marked(0x42);
-    let client_key = PeerKey::of(&client);
-    let (transit, transit_port) = transit_listener(0xF4).await;
-    let (target, _accepts, _accept_loop) = echo_target().await;
-    let events = RoleEventLog::new();
-    let mut role = ServerRole::with_events(
-        standby_role_config(target, transit_port),
-        &server,
-        Allowlist::new(&[client_key]).expect("the allowlist builds"),
-        Limits::new(4).expect("the limits build"),
-        RoleOptions::default(),
-        events,
-    )
-    .expect("the standby role builds");
-    role.with_overlay_adapter(Box::new(ScriptedAdapter::bytes(3, b"x").0))
-        .expect("the standby role registers adapter 3");
-    role.start().await.expect("the real role starts");
-    // After start the builder was consumed by the live transfer: the role's
-    // own registry is EMPTY, and the adapter lives in the spawned acceptor.
-    let ids = role.overlay_ids_for_tests();
-    assert!(
-        ids.is_empty(),
-        "the role registry is empty after start: {ids:?}"
-    );
-    // A LIVE late registration is refused with the typed closed-registry
-    // error; the role is retained (`&mut self`), so it still serves.
-    let error = role
-        .with_overlay_adapter(Box::new(ScriptedAdapter::bytes(4, b"x").0))
-        .expect_err("a live late registration is refused");
-    assert!(
-        matches!(error, AdapterError::ClosedRegistry),
-        "unexpected late-registration error: {error:?}"
-    );
-    assert!(
-        role.native_addr().is_some(),
-        "the refused registration did not consume the role"
-    );
-    role.shutdown()
-        .await
-        .expect("the started role closes cleanly");
-    // The acceptor owned adapter 3, closed it on stop, and returned the
-    // exact object to the role's returned registry: id 3 is back.
-    let returned = role.overlay_returned_ids_for_tests();
-    assert!(
-        returned.iter().any(|id| id.raw() == 3),
-        "the returned registry holds id 3 again: {returned:?}"
-    );
-    // A registration AFTER shutdown is refused with the same typed error:
-    // shutdown closed the registry, whatever the builder slot now holds.
-    let error = role
-        .with_overlay_adapter(Box::new(ScriptedAdapter::bytes(4, b"x").0))
-        .expect_err("a post-shutdown registration is refused");
-    assert!(
-        matches!(error, AdapterError::ClosedRegistry),
-        "unexpected post-shutdown registration error: {error:?}"
-    );
-    transit.close().await.expect("the transit listener closes");
-}
 
 /// Turns red if the two adapters collapsed onto one label, if either admitted
 /// session missed the shared handler, or if the labels are not exactly 3 and 4.
@@ -668,9 +590,16 @@ async fn pending_handshake_interleaving() {
                 // that already answered is never selected for polling again.
                 outcome = &mut shutdown, if !shutdown_done => {
                     shutdown_done = true;
+                    // The shutdown RESULT is part of the oracle: a shutdown
+                    // that completes with an error despite the released gate
+                    // must fail the case, not hide behind the gate check.
+                    assert!(
+                        matches!(outcome, Ok(())),
+                        "shutdown failed despite the loop break: {outcome:?}"
+                    );
                     assert!(
                         pending_gate.released(),
-                        "shutdown completed without releasing the pending drop gate: {outcome:?}"
+                        "shutdown completed without releasing the pending drop gate"
                     );
                 }
             }

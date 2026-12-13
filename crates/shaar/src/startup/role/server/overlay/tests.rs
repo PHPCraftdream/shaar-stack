@@ -18,7 +18,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout};
 
 use crate::config::{ServerConfig, ServerOverrides};
 use crate::identity::{Identity, PeerKey};
@@ -36,6 +36,10 @@ use crate::startup::role::{RoleEventLog, RoleOptions, StreamHandler};
 
 /// Bounded wait for one fixture step.
 pub(super) const WAIT: Duration = Duration::from_secs(20);
+
+/// Short per-accept bound while draining the echo target's listener backlog
+/// after the stop signal: a timeout means the backlog is currently drained.
+const BACKLOG_DRAIN: Duration = Duration::from_millis(50);
 
 /// A unique cohort for the overlay fixtures (crate-wide seed discipline):
 /// identities are `from_seed([0xB4, 0x20, seed, 0, ..])`.
@@ -131,7 +135,8 @@ pub(super) enum ExchangeAttempt {
 
 /// One OPEN attempt over one session, classified as the explicit
 /// [`ExchangeAttempt`] receipt above. No application bytes are written: the
-/// OPEN exchange is entirely inside `open_stream`.
+/// OPEN exchange is entirely inside `open_stream`. Ambiguous failures: the
+/// client cannot distinguish `open_bi`, OPEN-write, and status-read failures — only a typed status 3 refusal is distinguishable.
 pub(super) async fn refusal_receipt(client: &Session) -> ExchangeAttempt {
     match client.open_stream().await {
         Ok(_stream) => ExchangeAttempt::OpenedReady,
@@ -522,9 +527,10 @@ pub(super) fn standby_role_config(target: SocketAddr, transit_port: u16) -> Serv
 /// with exactly the bytes it sent before its half-close (the same pattern the
 /// role fixtures use). The accept loop owns its connection handlers in a
 /// [`tokio::task::JoinSet`] (never detached tasks) and exits when the stop
-/// watch flips; [`stop_echo_target`] closes acceptance, joins the loop and
-/// drains every handler, so a case that reads the counter afterwards observes
-/// a final, frozen count with no pending accept or handler left.
+/// watch flips — draining the listener backlog first (drained sockets count
+/// as accepts, unserved); [`stop_echo_target`] closes acceptance, joins the
+/// loop and drains every handler, so a case that reads the counter afterwards
+/// observes a final, frozen count with no pending accept or handler left.
 pub(super) struct EchoTarget {
     /// The stop signal: flipping it to `true` breaks the accept loop.
     stop: watch::Sender<bool>,
@@ -545,7 +551,24 @@ pub(super) async fn echo_target() -> (SocketAddr, Arc<AtomicUsize>, EchoTarget) 
         let mut handlers = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
-                _ = stop_rx.changed() => break,
+                _ = stop_rx.changed() => {
+                    // On stop, drain the listener BACKLOG without serving it:
+                    // each drained socket counts as a target accept and is
+                    // dropped unopened, so the frozen counter is honest; a
+                    // drain timeout means the backlog is currently empty
+                    // (late kernel arrivals after it stay uncounted, so the
+                    // exact drained count is a floor, never an overclaim).
+                    loop {
+                        match timeout(BACKLOG_DRAIN, listener.accept()).await {
+                            Ok(Ok((mut stream, _))) => {
+                                counted.fetch_add(1, Ordering::SeqCst);
+                                drop(stream);
+                            }
+                            _ => break,
+                        }
+                    }
+                    break;
+                }
                 accepted = listener.accept() => match accepted {
                     Ok((mut stream, _)) => {
                         counted.fetch_add(1, Ordering::SeqCst);

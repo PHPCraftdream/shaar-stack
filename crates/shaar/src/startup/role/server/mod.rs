@@ -575,6 +575,8 @@ impl ServerRole {
         // The registry is closed from the FIRST shutdown step onward, before
         // any phase branch: a shutdown before the start transfer must leave
         // `with_overlay_adapter` refused, even with the builder still held.
+        // Regression: `a_shutdown_before_start_closes_the_registry` in
+        // `overlay/role_cases.rs` turns red if this assignment is removed.
         self.registry_closed = true;
         // Incomplete cleanup leaves the phase `Starting`, so command/join
         // routes stay owned for retry; the result is cached once.

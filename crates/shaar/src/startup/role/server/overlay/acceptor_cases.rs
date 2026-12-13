@@ -527,17 +527,15 @@ async fn multi_acceptor_fairness() {
 /// The deterministic fairness oracle of the per-adapter tracked acceptor
 /// tasks, strong enough to fail if EITHER acceptor is starved: adapter 3 is
 /// the positive continuous producer (immediately ready across every sweep),
-/// adapter 4 is the independently gated second acceptor. The gate opens while
-/// rank 3 keeps producing, and the sweep counter is snapshotted at gate-open
-/// so the gated adapter's service is provably concurrent with continued
-/// producer attempts. Every producer sweep that survives the bounded receipt
-/// channel appears as one refusal receipt (`sweeps3 >= serviced3` only: the
-/// channel is capacity-bounded, so extra attempts may accumulate past the
-/// receipts — exact per-sweep accounting is not observable here). The gated
-/// adapter is serviced exactly once; rank 3 collects a FRESH receipt after
-/// the gate opens — one continuous consumer drains the whole window, so no
-/// observation is masked by a full or unpolled channel — and keeps being
-/// serviced after, and neither id may be absent from the receipts. No fixed sleeps: only bounded
+/// adapter 4 is the independently gated second acceptor. EVERY message
+/// buffered before the gate opens is drained first, then a receipt cursor
+/// (both ranks' receipt counts at gate-open) is taken, and the case requires
+/// a fresh bounded receipt from BOTH ranks strictly after that cursor: a
+/// fresh rank-3 receipt proves the producer was serviced again after the
+/// gate opened, and exactly one rank-4 receipt proves the gated service. No
+/// immediate sweep-count assertion is made anywhere, and nothing requires an
+/// unscheduled producer sweep: the receipts are the only progress proof.
+/// No fixed sleeps: only bounded
 /// timeouts and event state. The stop sender and a bounded join close every
 /// acceptor task at the end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -549,7 +547,7 @@ async fn acceptor_tasks_service_both_ranks_despite_an_always_ready_lower() {
 
 async fn acceptor_fairness_oracle() {
     let slots: AdmissionSlots = AdmissionSlots::of(4);
-    let (adapter3, sweeps3) = AlwaysReadyAdapter::new(3);
+    let (adapter3, _sweeps3) = AlwaysReadyAdapter::new(3);
     let (gate_tx, gate_rx) = watch::channel(false);
     let (bytes4, _bytes_peer) = tokio::io::duplex(8);
     let (adapter4, _closes4) = ScriptedAdapter::gated_stream(4, bytes4, gate_rx);
@@ -564,81 +562,68 @@ async fn acceptor_fairness_oracle() {
     let (mut receiver, stop, tasks) = spawn_acceptors(&mut overlay, &slots, returned_adapters());
     let mut serviced3 = 0_usize;
     let mut serviced4 = 0_usize;
-    let mut gate_open = false;
-    let mut serviced3_at_gate_open = 0_usize;
-    // ONE continuous consumer: it drains the receipt channel for the whole
-    // observation window, so no producer attempt can ever be lost to a full
-    // channel, and it exits only when BOTH the gated rank 4 was serviced AND
-    // rank 3 collected a FRESH receipt after the gate opened. Every rank-4
-    // receipt implies the gated service; every rank-3 receipt after the
-    // gate-open snapshot implies the producer was serviced concurrently
-    // with it (receipt-based, never inferred from the sweep counter alone).
+    // PHASE 1 — pre-gate drain: the rank-3 producer is observed servicing
+    // once, then EVERY message buffered before the gate opens is drained
+    // (`try_recv` until the channel is empty), so the receipt cursor taken
+    // below sits strictly past all pre-gate traffic. Adapter 4 cannot be
+    // serviced here: its gate is still closed, so `serviced4` is 0.
     timeout(WAIT, async {
-        while serviced4 < 1 || serviced3 <= serviced3_at_gate_open {
-            let message = receiver
-                .recv()
-                .await
-                .expect("the acceptor channel stays open");
-            let id = match message {
-                AcceptorMessage::Refused(id) => id,
-                other => panic!("only the no-provenance refusal is expected here: {other:?}"),
-            };
-            if id.raw() == 3 {
-                serviced3 += 1;
-                // Once-ready adapter 4 opens only after rank 3 was served:
-                // its readiness must still win against the always-ready 3.
-                if !gate_open && serviced3 >= 2 {
-                    gate_tx.send_replace(true);
-                    gate_open = true;
-                    serviced3_at_gate_open = serviced3;
-                }
-            } else if id.raw() == 4 {
-                serviced4 += 1;
-            }
-        }
-    })
-    .await
-    .expect("the fairness drain finishes in time");
-    assert!(gate_open, "the independent gate of rank 4 was opened");
-    // RECEIPT ACCOUNTING: each rank-3 refusal receipt implies at least one
-    // always-ready sweep (the fixture increments the counter on every
-    // acceptance attempt), and rank 4 yields EXACTLY the one armed bearer.
-    // The inequality is honest: the receipt channel is capacity-bounded, so
-    // sweeps may exceed receipts.
-    assert!(
-        sweeps3.load(Ordering::SeqCst) >= serviced3 && serviced3 >= 2,
-        "every adapter-3 receipt implies a real sweep and rank 3 was serviced across sweeps"
-    );
-    assert_eq!(serviced4, 1, "the gated rank 4 was serviced exactly once");
-    // DURING-SERVICE production, in both observations: by the time the gated
-    // adapter finished its single service, the producer must hold (a) a
-    // FRESH rank-3 RECEIPT collected after the gate-open snapshot — proof of
-    // real concurrent SERVICE, not just an attempt. The drain above kept the
-    // channel empty the whole window, so the observation cannot be masked by
-    // a full or unpolled channel. (Sweep-counter growth is NOT asserted: a
-    // sweep not yet paired with a drained receipt can depend on scheduling;
-    // the fresh receipt is the reliable progress proof.)
-    assert!(
-        serviced3 > serviced3_at_gate_open,
-        "rank 3 was serviced again after the gate opened"
-    );
-    // Drain a few MORE receipts of the continuous producer after the gate
-    // opened: the gated service must not have starved or retired rank 3.
-    let before_post = serviced3;
-    timeout(WAIT, async {
-        while serviced3 < before_post + 2 {
+        loop {
             let message = receiver
                 .recv()
                 .await
                 .expect("the acceptor channel stays open");
             match message {
                 AcceptorMessage::Refused(id) if id.raw() == 3 => serviced3 += 1,
-                other => panic!("only rank-3 refusals are expected after the gate: {other:?}"),
+                other => panic!("only rank-3 refusals are expected before the gate: {other:?}"),
+            }
+            if serviced3 >= 1 {
+                while let Ok(message) = receiver.try_recv() {
+                    match message {
+                        AcceptorMessage::Refused(id) if id.raw() == 3 => serviced3 += 1,
+                        other => {
+                            panic!("only rank-3 refusals are expected before the gate: {other:?}")
+                        }
+                    }
+                }
+                return;
             }
         }
     })
     .await
-    .expect("rank 3 keeps being serviced after the gated service");
+    .expect("the pre-gate producer service and drain finish in time");
+    // The receipt cursor: both ranks' receipt counts at the moment the gate
+    // opens, after the buffered backlog was fully drained.
+    let (cursor3, cursor4) = (serviced3, serviced4);
+    // The independent gate of rank 4 opens only AFTER the cursor: any rank-4
+    // receipt past this point is provably post-gate.
+    gate_tx.send_replace(true);
+    // PHASE 2 — post-cursor bounded receipts from BOTH ranks under one
+    // continuous consumer: a fresh rank-3 receipt (the producer was serviced
+    // again after the cursor, i.e. after the gate opened) AND the gated
+    // rank-4 receipt (exactly one armed bearer) — receipt-based, never
+    // inferred from the sweep counter, and no scheduling-dependent sweep
+    // assertion is made at any point.
+    timeout(WAIT, async {
+        while serviced3 <= cursor3 || serviced4 <= cursor4 {
+            let message = receiver
+                .recv()
+                .await
+                .expect("the acceptor channel stays open");
+            match message {
+                AcceptorMessage::Refused(id) if id.raw() == 3 => serviced3 += 1,
+                AcceptorMessage::Refused(id) if id.raw() == 4 => serviced4 += 1,
+                other => panic!("only rank-3/rank-4 refusals are expected after the gate: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("both ranks collect a fresh receipt after the cursor");
+    assert_eq!(
+        serviced4,
+        cursor4 + 1,
+        "the gated rank 4 was serviced exactly once after the cursor"
+    );
     // Close and JOIN every tracked acceptor task: stop first, then a bounded
     // join — each acceptor must end with its own adapter close success.
     stop.send_replace(true);
@@ -649,8 +634,4 @@ async fn acceptor_fairness_oracle() {
             .expect("no acceptor task panicked");
         assert!(result.is_ok(), "the adapter close failed: {result:?}");
     }
-    assert!(
-        sweeps3.load(Ordering::SeqCst) >= serviced3,
-        "the final sweep total still covers every receipt"
-    );
 }

@@ -54,6 +54,8 @@ mod dispatch_cases;
 #[cfg(test)]
 mod pool_cases;
 #[cfg(test)]
+mod registry_cases;
+#[cfg(test)]
 mod role_cases;
 #[cfg(test)]
 mod tests;
