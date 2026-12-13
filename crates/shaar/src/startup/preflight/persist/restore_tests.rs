@@ -286,6 +286,9 @@ fn saved_ktav_text_preserves_original_seconds_across_an_offset_shift() {
         "shaar-dns-cache-b2-disk-{}-offset",
         std::process::id()
     ));
+    // A fresh directory: a stale output left by an earlier run must never
+    // mask a save that silently does nothing.
+    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("temp dir");
     // DISTINCT temp targets: the starting snapshot is saved to the INPUT
     // path and the shifted re-export to the OUTPUT path.
@@ -434,15 +437,16 @@ fn depth_is_measured_on_the_parsed_ktav_structure_not_delimiters() {
     // brackets. (A mid-scalar bracket fixture like `a: {b: x[y]}` is
     // INVALID here: the vendored `midvalue_braces.rs` fixtures prove a
     // crossed `]` inside an inline compound body is UnterminatedInline-
-    // Compound, not scalar text.) Structural depth: root = 0, the `a`
-    // block object = 1, the `b` scalar leaf = 2 — exactly at the bound.
-    let nested = "a: {\n  b: plain unquoted scalar\n}\n";
+    // Compound, not scalar text.) The guard counts OBJECTS and arrays only
+    // (root = 0, `a` = 1, `b` = 2): objects at levels 0 to 2 are the bound,
+    // a scalar leaf never adds a level.
+    let nested = "a: {\n  b: {\n    c: x[y] plain unquoted scalar\n  }\n}\n";
     assert!(ktav::parse(nested).is_ok(), "nested body must parse");
     assert!(parse_within_depth_bound(nested).is_ok());
-    // The companion fixture one level deeper parses as a legal ktav
-    // document (root = 0, `a` = 1, `b` = 2, scalar `c` = 3) but exceeds
-    // the depth bound of 2: the GUARD rejects it — not the parser.
-    let deeper = "a: {\n  b: {\n    c: plain unquoted scalar\n  }\n}\n";
+    // The companion fixture one object level deeper parses as a legal ktav
+    // document (root = 0, `a` = 1, `b` = 2, `c` = 3) but its third nested
+    // object exceeds the bound of 2: the GUARD rejects it, not the parser.
+    let deeper = "a: {\n  b: {\n    c: {\n      d: x[y] plain unquoted scalar\n    }\n  }\n}\n";
     assert!(ktav::parse(deeper).is_ok(), "deeper body must parse");
     assert_eq!(
         parse_within_depth_bound(deeper),
