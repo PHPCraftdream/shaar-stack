@@ -72,7 +72,7 @@ async fn bind_hybrid_client(seed: u8, allowed: &[PeerKey]) -> Endpoint {
 }
 
 async fn bind_pair(server_seed: u8, client_seed: u8) -> (Endpoint, Endpoint, SocketAddr) {
-    let mut server = bind_hybrid_server(server_seed, key(client_seed)).await;
+    let server = bind_hybrid_server(server_seed, key(client_seed)).await;
     let client = bind_hybrid_client(client_seed, &[]).await;
     let address = server.local_addr();
     (server, client, address)
@@ -143,10 +143,9 @@ async fn classical_and_hybrid_peers_never_complete_a_handshake_in_either_role() 
             .await
             .unwrap();
         let remote = EndpointAddr::from_parts(key(67).to_iroh(), [TransportAddr::Ip(address)]);
-        let (accepted, connected) = tokio::time::timeout(
-            Duration::from_secs(20),
-            tokio::join!(server.accept(), classical.connect(remote, ALPN)),
-        )
+        let (accepted, connected) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(server.accept(), classical.connect(remote, ALPN))
+        })
         .await
         .expect("incompatible-group handshake must fail, not stall");
         // No session exists: the product server must surface its typed handshake-stage
@@ -164,7 +163,7 @@ async fn classical_and_hybrid_peers_never_complete_a_handshake_in_either_role() 
             "the server must report its typed handshake-stage failure"
         );
         match connected {
-            Err(iroh::endpoint::ConnectError::Connecting { source }) => {
+            Err(iroh::endpoint::ConnectError::Connecting { source, .. }) => {
                 // A timeout cause is rejected outright; otherwise either a TLS-stage
                 // handshake failure or a NON-timeout transport/alert cause is accepted
                 // (the exact no-common-group cause is not exposed, and a generic one is
@@ -214,7 +213,6 @@ async fn classical_and_hybrid_peers_never_complete_a_handshake_in_either_role() 
         let accepted = accepted.expect("hybrid control A must admit");
         let connected = connected.expect("hybrid control A must connect");
         assert_eq!(accepted.peer_id(), key(68));
-        assert_eq!(connected.peer_id(), key(67));
         assert_eq!(connected.remote_id(), key(67).to_iroh());
         assert_eq!(
             connection_group(&accepted.connection),
@@ -239,16 +237,15 @@ async fn classical_and_hybrid_peers_never_complete_a_handshake_in_either_role() 
             .unwrap();
         let client = bind_hybrid_client(68, &[key(67)]).await;
         let server_address = classical_server.bound_sockets()[0];
-        let (accepted, connected) = tokio::time::timeout(
-            Duration::from_secs(20),
+        let (accepted, connected) = tokio::time::timeout(Duration::from_secs(20), async {
             tokio::join!(
                 async {
                     let incoming = classical_server.accept().await.unwrap();
                     incoming.await
                 },
                 client.connect(key(67), server_address),
-            ),
-        )
+            )
+        })
         .await
         .expect("incompatible-group handshake must fail, not stall");
         assert!(accepted.is_err(), "no session may exist");
@@ -258,7 +255,7 @@ async fn classical_and_hybrid_peers_never_complete_a_handshake_in_either_role() 
         // no-common-group. Wrong-key, ALPN and capacity cannot arise here (identities,
         // ALPN and a real reachable socket are used), and a local reject is refused.
         match accepted {
-            Err(iroh::endpoint::ConnectingError::ConnectionError { source }) => {
+            Err(iroh::endpoint::ConnectingError::ConnectionError { source, .. }) => {
                 assert!(
                     !matches!(source, iroh::endpoint::ConnectionError::TimedOut),
                     "the failure must not be an idle timeout"
@@ -314,13 +311,12 @@ async fn classical_and_hybrid_peers_never_complete_a_handshake_in_either_role() 
         let connected = connected.expect("hybrid control B must connect");
         assert_eq!(connected.peer_id(), key(67));
         assert_eq!(accepted.remote_id(), key(68).to_iroh());
-        assert_eq!(connected.remote_id(), key(67).to_iroh());
         assert_eq!(
             connection_group(&accepted),
             rustls::NamedGroup::X25519MLKEM768
         );
         assert_eq!(
-            connection_group(&connected),
+            negotiated_group(&connected),
             rustls::NamedGroup::X25519MLKEM768
         );
         tokio::join!(raw_server.close(), client.close());
