@@ -9,16 +9,65 @@ use std::str::FromStr;
 
 use super::super::error::{ConfigError, ValidationKind};
 
-/// How the composed startup resolves bootstrap host names. `Verified` (the
-/// default) resolves through the embedded encrypted-resolver catalog only and
-/// never falls back to the system resolver; `System` is the only mode that
-/// invokes the system resolver.
+/// How the composed startup resolves bootstrap host names. `Auto` (the
+/// default) resolves through the embedded encrypted-resolver catalog and,
+/// for every name without a verified agreement, alone retries once through
+/// the system resolver; `Verified` resolves through the catalog only and
+/// never falls back; `System` is the only mode that calls the system
+/// resolver exclusively.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BootstrapDns {
     /// Encrypted catalog resolution (two independent witnesses agree).
     Verified,
     /// Plain system resolver lookup.
     System,
+    /// Encrypted catalog first; every name without a verified agreement is
+    /// retried alone through the system resolver (the last resort). An
+    /// agreed answer is never replaced and never retried.
+    Auto,
+}
+
+/// Why one bootstrap name was downgraded to the system last resort. The
+/// reason is a fixed class only: never a host name, address, or upstream
+/// text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootstrapDnsDowngradeReason {
+    /// The encrypted stage ran but no independent pair agreed.
+    NoAgreement,
+    /// The encrypted stage's shared deadline elapsed first.
+    Deadline,
+    /// No usable encrypted resolver existed at all (ineligible operators or
+    /// a rejected catalog), so nothing could be verified.
+    NoResolver,
+}
+
+impl BootstrapDnsDowngradeReason {
+    /// The redacted line spelling of the reason.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NoAgreement => "no-agreement",
+            Self::Deadline => "deadline",
+            Self::NoResolver => "no-resolver",
+        }
+    }
+}
+
+/// The typed downgrade marker carried on the resolved [`NetworkSettings`]
+/// (see the `bootstrap_dns_downgrades` accessor): ONE marker per downgraded
+/// bootstrap name in `Auto` mode, in configuration order, at most the
+/// bootstrap bound of four. `method` is always `System` — inspected
+/// descriptors support only DoH and DoT, so there is no plain-catalog tier
+/// and no other fallback. No host name, address, or upstream text is kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BootstrapDnsDowngrade {
+    /// The resolver that produced the downgraded answers.
+    pub method: BootstrapDns,
+    /// Why the encrypted stage did not answer this name.
+    pub reason: BootstrapDnsDowngradeReason,
+    /// Whether the system stage actually ANSWERED this name. A system
+    /// lookup that failed did not answer and is never represented by the
+    /// `method=system` telemetry as an answer.
+    pub answered: bool,
 }
 
 /// Parses the `network.bootstrap_dns` spelling; the rejected text is never
@@ -30,6 +79,7 @@ pub(crate) fn parse_bootstrap_dns(
     match text {
         "verified" => Ok(BootstrapDns::Verified),
         "system" => Ok(BootstrapDns::System),
+        "auto" => Ok(BootstrapDns::Auto),
         _ => Err(ConfigError::validation(field, ValidationKind::InvalidEnum)),
     }
 }

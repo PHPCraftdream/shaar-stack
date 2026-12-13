@@ -27,8 +27,9 @@ fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(5)
 }
 
-/// One network file with an optional `bootstrap_dns` mode line (`None` is the
-/// default, which must be `verified`).
+/// One network file with an optional `bootstrap_dns` mode line (`None` is
+/// the absent field: the production default is `auto`, covered by the
+/// downgrade tests; these helpers pass the strict mode explicitly).
 fn network_with_mode(mode: Option<&str>, entries: &[&str]) -> NetworkSettings {
     let mut lines = String::new();
     for entry in entries {
@@ -54,9 +55,11 @@ fn network_with_mode(mode: Option<&str>, entries: &[&str]) -> NetworkSettings {
         .clone()
 }
 
-/// Default settings: the mode must be the implicit `verified`.
+/// Default-mode settings for the STRICT encrypted stage: the mode is the
+/// explicit `verified` (the implicit default is `auto`, covered by the
+/// downgrade tests).
 fn network(entries: &[&str]) -> NetworkSettings {
-    let settings = network_with_mode(None, entries);
+    let settings = network_with_mode(Some("verified"), entries);
     assert_eq!(settings.bootstrap_dns(), BootstrapDns::Verified);
     settings
 }
@@ -129,21 +132,24 @@ fn wrong_handler<'a>(
 async fn numeric_only_settings_are_left_unchanged_in_both_modes() {
     let verified_calls = Cell::new(0);
     let system_calls = Cell::new(0);
-    for mode in [None, Some("system"), Some("verified")] {
+    let auto_calls = Cell::new(0);
+    for mode in [None, Some("system"), Some("verified"), Some("auto")] {
         let settings = network_with_mode(mode, &["192.0.2.10:6881"]);
         let resolved = dispatch_mode(
             Some(&settings),
             deadline(),
             spy_handler(&verified_calls),
             spy_handler(&system_calls),
+            spy_handler(&auto_calls),
         )
         .await;
         assert_eq!(resolved, Ok(None), "mode {mode:?}");
     }
     let verified = spy_handler(&verified_calls);
     let system = spy_handler(&system_calls);
+    let auto = spy_handler(&auto_calls);
     assert_eq!(
-        dispatch_mode(None, deadline(), verified, system).await,
+        dispatch_mode(None, deadline(), verified, system, auto).await,
         Ok(None)
     );
     assert_eq!(
@@ -155,6 +161,11 @@ async fn numeric_only_settings_are_left_unchanged_in_both_modes() {
         system_calls.get(),
         0,
         "a numeric entry must not be looked up"
+    );
+    assert_eq!(
+        auto_calls.get(),
+        0,
+        "a numeric entry must not reach the auto last resort"
     );
 }
 
@@ -170,6 +181,7 @@ async fn explicit_system_mode_resolves_every_host_after_the_numeric_entries() {
         deadline(),
         wrong_handler(&wrong),
         |network, deadline| async move { resolve_with(&network, deadline, table).await },
+        wrong_handler(&wrong),
     )
     .await
     .unwrap()
@@ -203,6 +215,7 @@ async fn failed_system_hosts_are_skipped_and_duplicates_dropped() {
         deadline(),
         wrong_handler(&wrong),
         |network, deadline| async move { resolve_with(&network, deadline, table).await },
+        wrong_handler(&wrong),
     )
     .await
     .unwrap()
@@ -210,6 +223,10 @@ async fn failed_system_hosts_are_skipped_and_duplicates_dropped() {
     assert_eq!(
         resolved.mainline().unwrap().bootstrap(),
         [v4(192, 0, 2, 10, 6881)]
+    );
+    assert!(
+        resolved.bootstrap_dns_downgrades().is_empty(),
+        "system mode never carries a downgrade marker"
     );
 }
 
@@ -225,6 +242,7 @@ async fn no_usable_system_entry_fails_with_a_redacted_error() {
         deadline(),
         wrong_handler(&wrong),
         |network, deadline| async move { resolve_with(&network, deadline, table).await },
+        wrong_handler(&wrong),
     )
     .await
     .unwrap_err();
@@ -254,6 +272,7 @@ async fn a_system_lookup_that_never_answers_ends_at_the_shared_deadline() {
             })
             .await
         },
+        wrong_handler(&wrong),
     )
     .await
     .unwrap()
@@ -283,6 +302,7 @@ async fn the_explicit_system_mode_dispatches_the_real_system_lookup() {
             })
             .await
         },
+        wrong_handler(&wrong),
     )
     .await
     .unwrap()
@@ -313,6 +333,7 @@ async fn dispatch_verified(
         Some(settings),
         deadline(),
         |network, deadline| async move { resolve_verified_with(&network, deadline, seam).await },
+        wrong_handler(&wrong),
         wrong_handler(&wrong),
     )
     .await;
@@ -366,12 +387,13 @@ async fn verified_failures_keep_the_numeric_entries_when_they_remain() {
 }
 
 #[tokio::test]
-async fn default_mode_without_quorum_returns_the_typed_error_and_no_system_call() {
+async fn verified_mode_without_quorum_returns_the_typed_error_and_no_system_call() {
+    // The strict `verified` mode never falls back: the system and auto
+    // handlers are counting spies — a silent fallback would call either and
+    // return a different error, so all three assertions pin the contract.
     let settings = network(&["gone.example:6881"]);
-    // The configured default dispatches the verified handler; the system
-    // handler is a counting spy: a silent fallback would call it and return
-    // a different error, so both assertions pin the contract exactly.
     let system_calls = Cell::new(0);
+    let auto_calls = Cell::new(0);
     let error = dispatch_mode(
         Some(&settings),
         deadline(),
@@ -379,6 +401,7 @@ async fn default_mode_without_quorum_returns_the_typed_error_and_no_system_call(
             Err(StartupError::BootstrapDns(BootstrapDnsFailure::NoQuorum))
         },
         spy_handler(&system_calls),
+        spy_handler(&auto_calls),
     )
     .await
     .unwrap_err();
@@ -389,7 +412,12 @@ async fn default_mode_without_quorum_returns_the_typed_error_and_no_system_call(
     assert_eq!(
         system_calls.get(),
         0,
-        "the default mode never dispatches system"
+        "the strict verified mode never dispatches system"
+    );
+    assert_eq!(
+        auto_calls.get(),
+        0,
+        "the strict verified mode never dispatches auto"
     );
     // Every sentinel class: configured host name, a would-be answer address,
     // and upstream-error text — absent from Display AND Debug.

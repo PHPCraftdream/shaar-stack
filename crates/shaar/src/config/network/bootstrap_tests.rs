@@ -190,23 +190,18 @@ fn assert_redacted(err: &ConfigError, forbidden: &[&str]) {
 }
 
 #[test]
-fn bootstrap_dns_defaults_to_verified_and_accepts_both_spellings() {
-    // Omitted: the shared default is `verified` for both roles.
+fn bootstrap_dns_defaults_to_auto_and_accepts_all_spellings() {
+    // Omitted: the shared default is `auto` for both roles.
     let text = server_mode_text("");
     let cfg = ServerConfig::from_text(&text, &ServerOverrides::default()).unwrap();
-    assert_eq!(
-        cfg.network().unwrap().bootstrap_dns(),
-        BootstrapDns::Verified
-    );
+    assert_eq!(cfg.network().unwrap().bootstrap_dns(), BootstrapDns::Auto);
     let text = client_mode_text("");
     let cfg = ClientConfig::from_text(&text, &ClientOverrides::default()).unwrap();
-    assert_eq!(
-        cfg.network().unwrap().bootstrap_dns(),
-        BootstrapDns::Verified
-    );
+    assert_eq!(cfg.network().unwrap().bootstrap_dns(), BootstrapDns::Auto);
 
     // Explicit spellings round-trip for both roles.
     let spellings = [
+        ("auto", BootstrapDns::Auto),
         ("verified", BootstrapDns::Verified),
         ("system", BootstrapDns::System),
     ];
