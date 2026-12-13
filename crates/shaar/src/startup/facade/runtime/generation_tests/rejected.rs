@@ -35,7 +35,10 @@ fn streams_conflict_leaves_companion_threads_absent_child() {
     let rejected =
         ProgramBudget::install(totals(Some(9), Some(6))).expect_err("the stream field conflicts");
     assert_eq!(rejected, BudgetError::ConflictingProgramStreams);
-    assert!(rejected.to_string().contains("program_streams"), "{rejected}");
+    assert!(
+        rejected.to_string().contains("program_streams"),
+        "{rejected}"
+    );
     // The rejected pair's companion thread field stayed absent: a DIFFERENT
     // total (nine, not the rejected six) installs freshly.
     assert!(
@@ -49,7 +52,10 @@ fn streams_conflict_leaves_companion_threads_absent_child() {
         "the original stream field is retained",
     );
     // The installed nine now shares.
-    assert!(ProgramBudget::install(totals(None, Some(9))).is_ok(), "the nine shares");
+    assert!(
+        ProgramBudget::install(totals(None, Some(9))).is_ok(),
+        "the nine shares"
+    );
 }
 
 #[test]
@@ -69,7 +75,10 @@ fn threads_conflict_leaves_companion_streams_absent_child() {
     let rejected =
         ProgramBudget::install(totals(Some(9), Some(4))).expect_err("the thread field conflicts");
     assert_eq!(rejected, BudgetError::ConflictingProgramThreads);
-    assert!(rejected.to_string().contains("program_threads"), "{rejected}");
+    assert!(
+        rejected.to_string().contains("program_threads"),
+        "{rejected}"
+    );
     // The rejected pair's companion stream field stayed absent: a DIFFERENT
     // total (twelve, not the rejected nine) installs freshly.
     assert!(
@@ -83,5 +92,8 @@ fn threads_conflict_leaves_companion_streams_absent_child() {
         "the original thread field is retained",
     );
     // The installed twelve now shares.
-    assert!(ProgramBudget::install(totals(Some(12), None)).is_ok(), "the twelve shares");
+    assert!(
+        ProgramBudget::install(totals(Some(12), None)).is_ok(),
+        "the twelve shares"
+    );
 }

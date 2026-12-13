@@ -152,16 +152,14 @@ fn supervise(receiver: Receiver<Reaping>, supervisor: Sender<Reaping>) {
                 }
             }
             Reaping::Exited { id } => match waiting.remove(&id) {
-                Some((handle, joined, host_done, flip)) => {
-                    stranded.extend(dispatch_role_join(
-                        handle,
-                        joined,
-                        host_done,
-                        flip,
-                        &mut helpers,
-                        &supervisor,
-                    ))
-                }
+                Some((handle, joined, host_done, flip)) => stranded.extend(dispatch_role_join(
+                    handle,
+                    joined,
+                    host_done,
+                    flip,
+                    &mut helpers,
+                    &supervisor,
+                )),
                 None => {
                     exited.insert(id);
                 }
@@ -266,7 +264,11 @@ fn dispatch_role_join(
         note_thread_end("shaar-role-join");
         // Final work of the helper: hand the result and the flip back; the
         // supervisor joins this thread's actual exit before flipping.
-        let _ = helper_supervisor.send(Reaping::HelperDone { id: helper_id, result, flip });
+        let _ = helper_supervisor.send(Reaping::HelperDone {
+            id: helper_id,
+            result,
+            flip,
+        });
     };
     match spawn_join_helper(job) {
         Some(helper) => {

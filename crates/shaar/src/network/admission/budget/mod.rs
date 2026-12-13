@@ -260,11 +260,7 @@ impl Budget {
     /// (writing nothing), so the transaction's failure modes are unchanged —
     /// only the earlier, cheaper refusal point is not provably the one that
     /// fires.
-    pub(crate) fn check_registration(
-        &self,
-        key: [u8; 32],
-        weight: u32,
-    ) -> Result<(), BudgetError> {
+    pub(crate) fn check_registration(&self, key: [u8; 32], weight: u32) -> Result<(), BudgetError> {
         let inner = self.lock();
         if weight == 0 {
             return Err(BudgetError::ZeroWeight);
@@ -278,8 +274,7 @@ impl Budget {
                 return Err(BudgetError::ConflictingWeight);
             }
         }
-        if !same_weight_reserved
-            && inner.registered_weight_sum + u64::from(weight) > MAX_WEIGHT_SUM
+        if !same_weight_reserved && inner.registered_weight_sum + u64::from(weight) > MAX_WEIGHT_SUM
         {
             return Err(BudgetError::WeightSumOverflow);
         }

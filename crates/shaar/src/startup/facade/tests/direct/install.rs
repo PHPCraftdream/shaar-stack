@@ -583,7 +583,10 @@ fn isolated_handle_build_does_not_block_process_install_child() {
         .budget(handle, 1)
         .build()
         .expect("the Server builds with the isolated uncapped handle");
-    assert!(!server.has_stream_budget(), "the isolated handle gates nothing");
+    assert!(
+        !server.has_stream_budget(),
+        "the isolated handle gates nothing"
+    );
     ProgramBudget::install(ProgramTotals::new(Some(NonZeroU32::new(2).unwrap())))
         .expect("the process-wide stream total installs after the isolated build");
 }

@@ -101,7 +101,10 @@ async fn threads_only_sizes_and_stays_uncapped_child() {
     marker("threads-size");
     ProgramBudget::install(totals(None, Some(6))).expect("the threads-only total installs");
     let server = server_of(echo_target(), 0xD4);
-    assert!(!server.has_stream_budget(), "a threads-only total never gates streams");
+    assert!(
+        !server.has_stream_budget(),
+        "a threads-only total never gates streams"
+    );
     let server = server.start().await.expect("the Server starts");
     let client = client_of(&server, 0xD5).await;
     assert_eq!(exchange(&client).await, super::PAYLOAD);
@@ -128,12 +131,23 @@ async fn capped_sinkless_run_refuses_without_sdk_threads_child() {
     let outcome = bounded("the refusal resolves", server.run(async {})).await;
     let error = outcome.expect_err("a declared program_threads refuses the sink-free run");
     assert!(
-        matches!(&error, SdkError::Budget(BudgetError::SinkFreeRunThreadsInstalled)),
+        matches!(
+            &error,
+            SdkError::Budget(BudgetError::SinkFreeRunThreadsInstalled)
+        ),
         "{error:?}"
     );
     assert!(error.to_string().contains("program_threads"), "{error}");
-    assert_eq!(probe::RUNTIME_STARTS.load(Ordering::SeqCst), 0, "no SDK runtime started");
-    assert_eq!(probe::HOST_THREAD_STARTS.load(Ordering::SeqCst), 0, "no SDK host started");
+    assert_eq!(
+        probe::RUNTIME_STARTS.load(Ordering::SeqCst),
+        0,
+        "no SDK runtime started"
+    );
+    assert_eq!(
+        probe::HOST_THREAD_STARTS.load(Ordering::SeqCst),
+        0,
+        "no SDK host started"
+    );
     assert_eq!(
         probe::WORKER_THREAD_STARTS.load(Ordering::SeqCst),
         0,
@@ -166,8 +180,16 @@ async fn caller_runtime_run_claims_the_startup_slot_child() {
         BudgetError::ProgramThreadsAfterStart,
         "the caller-runtime run claimed the startup slot"
     );
-    assert_eq!(probe::RUNTIME_STARTS.load(Ordering::SeqCst), 0, "no SDK runtime");
-    assert_eq!(probe::HOST_THREAD_STARTS.load(Ordering::SeqCst), 0, "no SDK host");
+    assert_eq!(
+        probe::RUNTIME_STARTS.load(Ordering::SeqCst),
+        0,
+        "no SDK runtime"
+    );
+    assert_eq!(
+        probe::HOST_THREAD_STARTS.load(Ordering::SeqCst),
+        0,
+        "no SDK host"
+    );
 }
 
 #[test]
@@ -265,16 +287,16 @@ async fn four_thread_ceiling_child() {
     let gate = probe::arm_helper_exit_gate();
     let mut shutdown = std::pin::pin!(server.shutdown());
     let waker = std::task::Waker::noop();
-    let polled = shutdown.as_mut().poll(&mut std::task::Context::from_waker(waker));
+    let polled = shutdown
+        .as_mut()
+        .poll(&mut std::task::Context::from_waker(waker));
     assert!(
         polled.is_pending(),
         "the teardown completed while its helper was still held"
     );
     bounded(
         "the helper parks at the helper-exit gate",
-        super::await_receipt(|| {
-            probe::HELPER_EXIT_GATE_ENTRIES.load(Ordering::SeqCst) == 1
-        }),
+        super::await_receipt(|| probe::HELPER_EXIT_GATE_ENTRIES.load(Ordering::SeqCst) == 1),
     )
     .await;
     // While held: the helper is live, idle is NOT published, and no second
@@ -304,7 +326,9 @@ async fn four_thread_ceiling_child() {
     // host start; dropping it cancels a pre-admission wait, so nothing was
     // reserved.
     let mut early = std::pin::pin!(server_of(echo_target(), 0xD6).start());
-    let polled = early.as_mut().poll(&mut std::task::Context::from_waker(waker));
+    let polled = early
+        .as_mut()
+        .poll(&mut std::task::Context::from_waker(waker));
     assert!(
         polled.is_pending(),
         "the early second start bypassed the held teardown"
@@ -338,14 +362,29 @@ async fn four_thread_ceiling_child() {
     server.shutdown().await.expect("the second Server stops");
     // Joined teardown receipts of BOTH generations precede every read below.
     let (_, blocking_peak, blocking_starts) = probe::class_receipt("blocking");
-    assert_eq!(blocking_peak, 1, "never more than one concurrent blocking closure");
+    assert_eq!(
+        blocking_peak, 1,
+        "never more than one concurrent blocking closure"
+    );
     assert_eq!(
         blocking_starts, 6,
         "three closures per saturation round, both generations saturated"
     );
-    assert_eq!(probe::sizing_receipt(), Some((1, 1)), "one worker, one blocking slot");
-    assert_eq!(probe::SUPERVISOR_STARTS.load(Ordering::SeqCst), 1, "one supervisor");
-    assert_eq!(probe::HOST_THREAD_STARTS.load(Ordering::SeqCst), 2, "two hosts started");
+    assert_eq!(
+        probe::sizing_receipt(),
+        Some((1, 1)),
+        "one worker, one blocking slot"
+    );
+    assert_eq!(
+        probe::SUPERVISOR_STARTS.load(Ordering::SeqCst),
+        1,
+        "one supervisor"
+    );
+    assert_eq!(
+        probe::HOST_THREAD_STARTS.load(Ordering::SeqCst),
+        2,
+        "two hosts started"
+    );
     // Both generations size (1, 1) and BOTH runtime-thread classes fire
     // tokio's shared `on_thread_start`: one task worker plus one
     // blocking-pool thread (started by the saturation round's closures)
@@ -353,8 +392,14 @@ async fn four_thread_ceiling_child() {
     assert_eq!(probe::WORKER_THREAD_STARTS.load(Ordering::SeqCst), 4);
     assert!(probe::class_receipt("supervisor").1 <= 1, "supervisor peak");
     assert!(probe::class_receipt("host").1 <= 1, "host peak");
-    assert!(probe::class_receipt("runtime-thread").1 <= 2, "worker + blocking slot");
-    assert!(probe::class_receipt("join-helper").1 <= 1, "one transient helper");
+    assert!(
+        probe::class_receipt("runtime-thread").1 <= 2,
+        "worker + blocking slot"
+    );
+    assert!(
+        probe::class_receipt("join-helper").1 <= 1,
+        "one transient helper"
+    );
     assert_eq!(
         probe::host_events(),
         ["start", "end", "start", "end"],
@@ -367,9 +412,20 @@ async fn four_thread_ceiling_child() {
         2,
         "one host-join helper per generation"
     );
-    assert_eq!(probe::class_receipt("join-helper").0, 0, "no helper live after the restart");
-    assert_eq!(probe::SUPERVISOR_STARTS.load(Ordering::SeqCst), 1, "one supervisor overall");
-    assert!(probe::sdk_thread_peak() <= 4, "the T=4 ceiling across the restart");
+    assert_eq!(
+        probe::class_receipt("join-helper").0,
+        0,
+        "no helper live after the restart"
+    );
+    assert_eq!(
+        probe::SUPERVISOR_STARTS.load(Ordering::SeqCst),
+        1,
+        "one supervisor overall"
+    );
+    assert!(
+        probe::sdk_thread_peak() <= 4,
+        "the T=4 ceiling across the restart"
+    );
 }
 
 /// Builds one saturation-round Server plus its observation channels: the
@@ -400,9 +456,7 @@ fn saturating_server(
     let handler_gate = Arc::clone(&gate_slot);
     let handler_excess = Arc::clone(&excess_entered);
     let server = Server::builder(Identity::from_seed([seed; 32]))
-        .allow(
-            AllowList::new([peer_key(seed.wrapping_add(1))]).expect("the allowlist builds"),
-        )
+        .allow(AllowList::new([peer_key(seed.wrapping_add(1))]).expect("the allowlist builds"))
         .bind(super::loopback())
         .handler(move |_peer: PeerKey, mut stream: ServiceStream| {
             let armed = Arc::clone(&handler_armed);
@@ -482,7 +536,10 @@ async fn drive_saturation_round(seed: u8) -> RunningServer {
     let mut stream = bounded("connect resolves in time", client.connect())
         .await
         .expect("connect succeeds");
-    stream.write_all(super::PAYLOAD).await.expect("the payload is sent");
+    stream
+        .write_all(super::PAYLOAD)
+        .await
+        .expect("the payload is sent");
     stream.shutdown().await.expect("the write side closes");
     // The gated closure holds the slot; the excess closures are submitted.
     bounded("the gated closure enters", entered)
@@ -553,8 +610,13 @@ async fn installed_total_sizes_gated_client_start_child() {
     // refuses silently under an installed total (`claim_generation_start`
     // returns `false`), so there is no claim receipt to await here.
     let waker = std::task::Waker::noop();
-    let polled = start.as_mut().poll(&mut std::task::Context::from_waker(waker));
-    assert!(polled.is_pending(), "the start ended before its admission gate");
+    let polled = start
+        .as_mut()
+        .poll(&mut std::task::Context::from_waker(waker));
+    assert!(
+        polled.is_pending(),
+        "the start ended before its admission gate"
+    );
     // Before the gate opens: no generation sized, nothing started, no cap
     // ignored — the start cannot even bind while parked at admission.
     assert_eq!(
@@ -562,13 +624,20 @@ async fn installed_total_sizes_gated_client_start_child() {
         None,
         "no generation is sized before the gate opens",
     );
-    assert_eq!(probe::RUNTIME_STARTS.load(Ordering::SeqCst), 0, "nothing started while gated");
+    assert_eq!(
+        probe::RUNTIME_STARTS.load(Ordering::SeqCst),
+        0,
+        "nothing started while gated"
+    );
     let _ = gate_tx.send(());
     // The capped start dials the CLOSED probe port on the shared, sized
     // generation: the typed outcome is the direct connect error.
     let outcome = bounded("the gated start resolves", start.as_mut()).await;
     assert!(
-        matches!(&outcome, Err(SdkError::Network(NetworkError::Connect { .. }))),
+        matches!(
+            &outcome,
+            Err(SdkError::Network(NetworkError::Connect { .. }))
+        ),
         "the start dials a closed port, so it fails typed Connect: {outcome:?}"
     );
     assert_eq!(
@@ -576,7 +645,11 @@ async fn installed_total_sizes_gated_client_start_child() {
         Some(sized(6)),
         "the installed total sized the generation, never the default split",
     );
-    assert_eq!(probe::RUNTIME_STARTS.load(Ordering::SeqCst), 1, "exactly one generation");
+    assert_eq!(
+        probe::RUNTIME_STARTS.load(Ordering::SeqCst),
+        1,
+        "exactly one generation"
+    );
     // The installed total shares: an equal declaration succeeds.
     assert!(
         ProgramBudget::install(totals(None, Some(6))).is_ok(),

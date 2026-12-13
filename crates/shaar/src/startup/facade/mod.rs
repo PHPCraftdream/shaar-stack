@@ -34,12 +34,12 @@ use crate::network::{ForwardError, NetworkError, ServiceStream};
 use crate::path::PathKind;
 use crate::startup::StartupError;
 
-pub use budget::{BudgetError, ProgramBudget, ProgramTotals, ServerActivation, ServerBudget};
-pub(crate) use budget::{attach_builder_budget, attach_config_budget};
-#[cfg(test)]
-pub(crate) use budget::budget_test_hooks;
 pub use crate::identity::{KeyError, PeerKey};
 pub use crate::network::observe::LogSink;
+#[cfg(test)]
+pub(crate) use budget::budget_test_hooks;
+pub use budget::{BudgetError, ProgramBudget, ProgramTotals, ServerActivation, ServerBudget};
+pub(crate) use budget::{attach_builder_budget, attach_config_budget};
 #[cfg(test)]
 pub(crate) use client::tracked_open;
 pub use client::{Client, ClientBuilder, RunningClient};

@@ -6,9 +6,7 @@
 
 use super::{echo_target, loopback, marker, peer_key, run_child, server_of, totals};
 use crate::identity::Identity;
-use crate::startup::facade::{
-    AllowList, BudgetError, ProgramBudget, SdkError, Server,
-};
+use crate::startup::facade::{AllowList, BudgetError, ProgramBudget, SdkError, Server};
 
 const CONFLICT_CHILD: &str = concat!(
     "startup::facade::runtime::generation_tests::atomic::",
@@ -29,10 +27,13 @@ fn conflicting_weight_build_installs_nothing() {
 #[ignore = "runs only as a spawned child process"]
 fn conflicting_weight_build_installs_nothing_child() {
     marker("atomic-weight");
-    let handle = ProgramBudget::install(totals(Some(8), None))
-        .expect("the streams-only total installs");
+    let handle =
+        ProgramBudget::install(totals(Some(8), None)).expect("the streams-only total installs");
     let first = server_of(echo_target(), 0xD4);
-    assert!(first.has_stream_budget(), "the first build registers weight 1");
+    assert!(
+        first.has_stream_budget(),
+        "the first build registers weight 1"
+    );
     let rejected = Server::builder(Identity::from_seed([0xD4; 32]))
         .allow(AllowList::new([peer_key(0xD5)]).expect("the allowlist builds"))
         .bind(loopback())

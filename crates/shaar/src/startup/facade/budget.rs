@@ -40,7 +40,10 @@ pub struct ProgramTotals {
 impl ProgramTotals {
     /// Creates the program-wide stream total without a thread total.
     pub const fn new(streams: Option<NonZeroU32>) -> Self {
-        Self { streams, threads: None }
+        Self {
+            streams,
+            threads: None,
+        }
     }
 }
 
@@ -243,14 +246,16 @@ impl ProgramBudget {
     pub(crate) fn isolated(total: Option<NonZeroU32>) -> Result<Self, BudgetError> {
         let budget = RegistryBudget::new(total.map(NonZeroU32::get)).map_err(BudgetError::from)?;
         let totals = Arc::new(Mutex::new(ProgramTotals::new(total)));
-        Ok(Self { budget, total: totals })
+        Ok(Self {
+            budget,
+            total: totals,
+        })
     }
     /// Installs the totals per-field (NEITHER field on conflict; omitted
     /// inherits) through the shared transactional commit; atomic.
     pub fn install(totals: ProgramTotals) -> Result<Self, BudgetError> {
         let mut state = BudgetState::lock();
-        let (handle, _) =
-            commit_install_and_attach(&mut state, None, None, Some(totals), 1, None)?;
+        let (handle, _) = commit_install_and_attach(&mut state, None, None, Some(totals), 1, None)?;
         Ok(handle.expect("an install always resolves the process budget"))
     }
 
@@ -267,7 +272,11 @@ impl ProgramBudget {
     }
     /// Whether this handle's totals carry a stream account.
     pub(crate) fn has_stream_account(&self) -> bool {
-        self.total.lock().unwrap_or_else(|p| p.into_inner()).streams.is_some()
+        self.total
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .streams
+            .is_some()
     }
     /// Test-only oracle: the current charge count of one registered key's account, exactly
     /// as the budget registry reports it. Used by the dispatch fixtures to observe real
@@ -383,11 +392,16 @@ fn commit_install_and_attach(
         None => (state.budget.clone(), weight, false),
     };
     let process_installed = handle.as_ref().is_some_and(|process| {
-        state.budget.as_ref().is_some_and(|b| Arc::ptr_eq(&b.total, &process.total))
+        state
+            .budget
+            .as_ref()
+            .is_some_and(|b| Arc::ptr_eq(&b.total, &process.total))
     });
     if slow.is_some() {
         let known = if explicit_given {
-            handle.as_ref().is_some_and(ProgramBudget::has_stream_account)
+            handle
+                .as_ref()
+                .is_some_and(ProgramBudget::has_stream_account)
         } else {
             streams.is_some()
         };
@@ -414,8 +428,7 @@ fn commit_install_and_attach(
         // A fresh registry for a fresh install; `Some(0)` totals are
         // unreachable (the fields are `NonZeroU32`).
         None => ProgramBudget {
-            budget: RegistryBudget::new(streams.map(NonZeroU32::get))
-                .map_err(BudgetError::from)?,
+            budget: RegistryBudget::new(streams.map(NonZeroU32::get)).map_err(BudgetError::from)?,
             total: Arc::new(Mutex::new(ProgramTotals::new(streams))),
         },
     };
@@ -427,7 +440,10 @@ fn commit_install_and_attach(
     // registry needs the raise.
     if capped && key.is_none() {
         if state.budget.is_some() && state.streams != streams {
-            process.budget.set_total(streams.map(NonZeroU32::get)).map_err(BudgetError::from)?;
+            process
+                .budget
+                .set_total(streams.map(NonZeroU32::get))
+                .map_err(BudgetError::from)?;
         }
         finalize_totals(state, &process, streams, threads, totals.is_some())?;
         return Ok((Some(process), None));
@@ -457,10 +473,8 @@ fn commit_install_and_attach(
         .budget
         .check_registration(*key.as_bytes(), weight)
         .map_err(BudgetError::from)?;
-    let registered =
-        ServerBudget::register_on(&target, key, weight, capped)?.expect(
-            "the planned cap exists, so the registration is live",
-        );
+    let registered = ServerBudget::register_on(&target, key, weight, capped)?
+        .expect("the planned cap exists, so the registration is live");
     let registered = match slow {
         Some((soft, rate)) => registered.with_slow_policy(soft, rate),
         None => registered,
@@ -550,11 +564,19 @@ pub(crate) fn attach_config_budget(
         // Unreachable through the parser, which refuses a lone field.
         _ => return Err(SdkError::Budget(BudgetError::SlowPolicyNeedsBudget)),
     };
-    let totals = config.program_streams().map(|streams| ProgramTotals::new(Some(streams)));
+    let totals = config
+        .program_streams()
+        .map(|streams| ProgramTotals::new(Some(streams)));
     // The configured `weight` rides on the shared transaction: a duplicate
     // identity re-registering under a different weight is refused typed.
-    attach_builder_budget(None, slow, totals, config.weight().get(), &PeerKey::of(identity))
-        .map_err(SdkError::Budget)
+    attach_builder_budget(
+        None,
+        slow,
+        totals,
+        config.weight().get(),
+        &PeerKey::of(identity),
+    )
+    .map_err(SdkError::Budget)
 }
 
 /// Registered process budget binding for one Server identity. Opaque: the
@@ -613,9 +635,16 @@ impl ServerBudget {
         if !streams_known {
             return Ok(None);
         }
-        let registration =
-            budget.budget.register(*key.as_bytes(), weight).map_err(BudgetError::from)?;
-        Ok(Some(Self { budget: budget.budget.clone(), key: *key, registration, slow: None }))
+        let registration = budget
+            .budget
+            .register(*key.as_bytes(), weight)
+            .map_err(BudgetError::from)?;
+        Ok(Some(Self {
+            budget: budget.budget.clone(),
+            key: *key,
+            registration,
+            slow: None,
+        }))
     }
 
     /// Attaches the optional slowdown policy (soft unpaced share, paced-band byte rate) to
@@ -649,7 +678,9 @@ impl ServerBudget {
     /// activation refcount), exactly like the composed role's lifecycle. Activate once for
     /// a whole serving lifetime; per-session serving goes through [`ServerBudget::serve_target`].
     pub fn activate(&self) -> Result<ServerActivation, BudgetError> {
-        self.activate_for_role().map(|activation| ServerActivation { _activation: activation })
+        self.activate_for_role().map(|activation| ServerActivation {
+            _activation: activation,
+        })
     }
 
     /// Role-internal activation returning the raw network guard, so the

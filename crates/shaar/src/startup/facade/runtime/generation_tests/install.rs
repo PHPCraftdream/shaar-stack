@@ -88,7 +88,10 @@ fn totals_declaration_matrix_child() {
         "a streams-only install with no thread total installs"
     );
     let streams_only = server_of(echo_target(), 0xD4);
-    assert!(streams_only.has_stream_budget(), "the stream declaration admits Servers");
+    assert!(
+        streams_only.has_stream_budget(),
+        "the stream declaration admits Servers"
+    );
     assert!(
         ProgramBudget::install(totals(None, None)).is_ok(),
         "an empty declaration inherits both installed fields and shares"
@@ -134,8 +137,8 @@ fn field_reconciliation_is_atomic_child() {
         streams_conflict.to_string().contains("program_streams"),
         "{streams_conflict}"
     );
-    let threads_conflict = ProgramBudget::install(totals(Some(8), Some(4)))
-        .expect_err("the thread field conflicts");
+    let threads_conflict =
+        ProgramBudget::install(totals(Some(8), Some(4))).expect_err("the thread field conflicts");
     assert_eq!(threads_conflict, BudgetError::ConflictingProgramThreads);
     assert!(
         threads_conflict.to_string().contains("program_threads"),
@@ -165,7 +168,10 @@ fn too_small_threads_install_neither_field_child() {
     let rejected = ProgramBudget::install(totals(Some(4), Some(3)))
         .expect_err("a thread total below four is refused");
     assert_eq!(rejected, BudgetError::ProgramThreadsTooSmall);
-    assert!(rejected.to_string().contains("program_threads"), "{rejected}");
+    assert!(
+        rejected.to_string().contains("program_threads"),
+        "{rejected}"
+    );
     assert!(
         ProgramBudget::install(totals(Some(8), Some(4))).is_ok(),
         "the rejected pair installed neither field: a different stream total installs"
@@ -191,7 +197,10 @@ fn install_after_uncapped_server_refused() {
 async fn install_after_uncapped_server_refused_child() {
     marker("mark");
     let uncapped = server_of(echo_target(), 0xD4);
-    assert!(!uncapped.has_stream_budget(), "no stream cap is installed yet");
+    assert!(
+        !uncapped.has_stream_budget(),
+        "no stream cap is installed yet"
+    );
     // A NEW thread total serializes against the first START, not the build.
     assert!(
         ProgramBudget::install(totals(None, Some(4))).is_ok(),
@@ -202,7 +211,10 @@ async fn install_after_uncapped_server_refused_child() {
     let streams_add = ProgramBudget::install(totals(Some(4), Some(4)))
         .expect_err("a stream add after the built Server is refused");
     assert_eq!(streams_add, BudgetError::ProgramStreamsAfterServerBuilt);
-    assert!(streams_add.to_string().contains("program_streams"), "{streams_add}");
+    assert!(
+        streams_add.to_string().contains("program_streams"),
+        "{streams_add}"
+    );
     assert_eq!(
         ProgramBudget::install(totals(None, Some(6))).unwrap_err(),
         BudgetError::ConflictingProgramThreads
@@ -382,7 +394,10 @@ fn threads_only_then_streams_merge_child() {
         "the stream declaration merges into the threads-only budget"
     );
     let merged = server_of(echo_target(), 0xD4);
-    assert!(merged.has_stream_budget(), "the merged stream total admits Servers");
+    assert!(
+        merged.has_stream_budget(),
+        "the merged stream total admits Servers"
+    );
     assert_eq!(
         ProgramBudget::install(totals(Some(5), None)).unwrap_err(),
         BudgetError::ConflictingProgramStreams,
@@ -454,7 +469,10 @@ fn builder_slowdown_refusal_does_not_poison_child() {
         "the refused slowdown build did not block the stream install"
     );
     let server = server_of(echo_target(), 0xD6);
-    assert!(server.has_stream_budget(), "the installed stream total admits Servers");
+    assert!(
+        server.has_stream_budget(),
+        "the installed stream total admits Servers"
+    );
 }
 
 #[test]
@@ -477,7 +495,10 @@ fn zero_weight_refusal_does_not_poison_child() {
         .forward_to(echo_target())
         .build()
         .expect_err("a zero weight is refused");
-    assert!(matches!(&error, SdkError::Budget(BudgetError::ZeroWeight)), "{error:?}");
+    assert!(
+        matches!(&error, SdkError::Budget(BudgetError::ZeroWeight)),
+        "{error:?}"
+    );
     assert!(
         ProgramBudget::install(totals(Some(2), None)).is_ok(),
         "the zero-weight refusal did not block the stream install"
@@ -565,7 +586,10 @@ async fn program_totals_zero_weight_installs_nothing_child() {
         .program_totals(totals(None, Some(6)))
         .build()
         .expect_err("a zero weight is refused before anything installs");
-    assert!(matches!(&error, SdkError::Budget(BudgetError::ZeroWeight)), "{error:?}");
+    assert!(
+        matches!(&error, SdkError::Budget(BudgetError::ZeroWeight)),
+        "{error:?}"
+    );
     // The refused build installed neither totals field and marked nothing.
     assert!(
         ProgramBudget::install(totals(Some(2), None)).is_ok(),
@@ -617,8 +641,13 @@ async fn concurrent_client_start_claims_or_sizes_child() {
     while !budget_test_hooks::generation_started() {
         polls += 1;
         assert!(polls < 10_000, "the start never reached its admission gate");
-        let polled = start.as_mut().poll(&mut std::task::Context::from_waker(waker));
-        assert!(polled.is_pending(), "the start ended before claiming the slot");
+        let polled = start
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(waker));
+        assert!(
+            polled.is_pending(),
+            "the start ended before claiming the slot"
+        );
     }
     let refused = ProgramBudget::install(totals(None, Some(6)))
         .expect_err("the claimed slot refuses a new thread total");
@@ -629,7 +658,10 @@ async fn concurrent_client_start_claims_or_sizes_child() {
     // outcome is the direct connect error (the dial retries, then reports).
     let outcome = bounded("the parked start resolves", start.as_mut()).await;
     assert!(
-        matches!(&outcome, Err(SdkError::Network(NetworkError::Connect { .. }))),
+        matches!(
+            &outcome,
+            Err(SdkError::Network(NetworkError::Connect { .. }))
+        ),
         "the start dials a closed port, so it fails typed Connect: {outcome:?}"
     );
     assert_eq!(
@@ -637,7 +669,11 @@ async fn concurrent_client_start_claims_or_sizes_child() {
         Some(uncap_sized()),
         "the generation was default-sized, never sized to an ignored cap"
     );
-    assert_eq!(probe::RUNTIME_STARTS.load(Ordering::SeqCst), 1, "exactly one generation");
+    assert_eq!(
+        probe::RUNTIME_STARTS.load(Ordering::SeqCst),
+        1,
+        "exactly one generation"
+    );
     // The claim is durable: a second install attempt is still refused.
     assert_eq!(
         ProgramBudget::install(totals(None, Some(6))).unwrap_err(),

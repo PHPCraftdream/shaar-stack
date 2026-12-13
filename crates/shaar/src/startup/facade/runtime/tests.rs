@@ -485,7 +485,7 @@ async fn exchange(client: &RunningClient) -> Vec<u8> {
 /// the child-process tests of `generation_tests::threads`, never in-process.
 #[test]
 fn the_configured_thread_total_splits_like_the_spec() {
-    use super::generation::{sized_to_total, TotalTooSmall};
+    use super::generation::{TotalTooSmall, sized_to_total};
     // W = min(P, ceil((T-2)/2)); B = min(512, T-2-W), checked wide math.
     assert_eq!(
         sized_to_total(7, 8),
