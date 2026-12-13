@@ -11,9 +11,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use super::{bounded, client_of, echo_target, exchange, loopback, marker, peer_key};
-use super::{closed_port, run_child, server_of, sized, totals, uncap_sized};
+use super::{closed_port, drive_until_sized, run_child, server_of, sized, totals, uncap_sized};
 use crate::identity::Identity;
-use crate::network::NetworkError;
 use crate::startup::facade::budget_test_hooks;
 use crate::startup::facade::runtime::probe;
 use crate::startup::facade::{AllowList, BudgetError, Client, ProgramBudget, SdkError, Server};
@@ -521,10 +520,11 @@ fn program_totals_slow_refusal_installs_nothing() {
     run_child(PT_SLOW_CHILD, "pt-slow");
 }
 
-/// `.program_totals(threads-only)` followed by a refused `.slow(..)`: the
-/// preflight refuses BEFORE `ProgramBudget::install`, so the proposed thread
-/// total installs NOTHING — proven by the later stream install succeeding and
-/// the started runtime keeping the DEFAULT split, never the proposed `T = 6`.
+/// `.program_totals(threads-only, proposed T = 6)` followed by a refused
+/// `.slow(..)`: the preflight refuses BEFORE `ProgramBudget::install`, so the
+/// proposed thread total installs NOTHING — proven by a DIFFERENT thread total
+/// `T = 8` installing cleanly and sizing the started runtime to
+/// `Some(sized(8))`, never the proposed six.
 #[tokio::test]
 #[ignore = "runs only as a spawned child process"]
 async fn program_totals_slow_refusal_installs_nothing_child() {
@@ -544,23 +544,24 @@ async fn program_totals_slow_refusal_installs_nothing_child() {
         matches!(&error, SdkError::Budget(BudgetError::SlowPolicyNeedsBudget)),
         "{error:?}"
     );
-    // The refused build installed neither totals field and marked nothing.
+    // The refused build installed neither totals field and marked nothing: a
+    // DIFFERENT thread total (eight, not the proposed six) installs freshly.
     assert!(
-        ProgramBudget::install(totals(Some(2), None)).is_ok(),
-        "the refused build blocked no stream install"
+        ProgramBudget::install(totals(None, Some(8))).is_ok(),
+        "the refused build blocked the different thread total"
     );
     let server = server_of(echo_target(), 0xD6)
         .start()
         .await
         .expect("the Server starts");
-    let client = client_of(&server, 0xD5).await;
+    let client = client_of(&server, 0xD7).await;
     assert_eq!(exchange(&client).await, super::PAYLOAD);
     client.shutdown().await.expect("the Client stops");
     server.shutdown().await.expect("the Server stops");
     assert_eq!(
         probe::sizing_receipt(),
-        Some(uncap_sized()),
-        "the proposed threads-only total never installed or sized the runtime"
+        Some(sized(8)),
+        "the runtime was sized to the retry total, never the proposed six"
     );
 }
 
@@ -569,10 +570,11 @@ fn program_totals_zero_weight_installs_nothing() {
     run_child(PT_ZERO_CHILD, "pt-zero");
 }
 
-/// `.program_totals(threads-only)` with a zero-weight explicit handle: the
-/// preflight rejects the weight BEFORE the totals install, so the proposed
-/// thread total installs NOTHING — proven by the later stream install and the
-/// started runtime keeping the DEFAULT split, never the proposed `T = 6`.
+/// `.program_totals(threads-only, proposed T = 6)` with a zero-weight explicit
+/// handle: the preflight rejects the weight BEFORE the totals install, so the
+/// proposed thread total installs NOTHING — proven by a DIFFERENT thread total
+/// `T = 8` installing cleanly and sizing the started runtime to
+/// `Some(sized(8))`, never the proposed six.
 #[tokio::test]
 #[ignore = "runs only as a spawned child process"]
 async fn program_totals_zero_weight_installs_nothing_child() {
@@ -590,23 +592,24 @@ async fn program_totals_zero_weight_installs_nothing_child() {
         matches!(&error, SdkError::Budget(BudgetError::ZeroWeight)),
         "{error:?}"
     );
-    // The refused build installed neither totals field and marked nothing.
+    // The refused build installed neither totals field and marked nothing: a
+    // DIFFERENT thread total (eight, not the proposed six) installs freshly.
     assert!(
-        ProgramBudget::install(totals(Some(2), None)).is_ok(),
-        "the refused build blocked no stream install"
+        ProgramBudget::install(totals(None, Some(8))).is_ok(),
+        "the refused build blocked the different thread total"
     );
     let server = server_of(echo_target(), 0xD6)
         .start()
         .await
         .expect("the Server starts");
-    let client = client_of(&server, 0xD5).await;
+    let client = client_of(&server, 0xD7).await;
     assert_eq!(exchange(&client).await, super::PAYLOAD);
     client.shutdown().await.expect("the Client stops");
     server.shutdown().await.expect("the Server stops");
     assert_eq!(
         probe::sizing_receipt(),
-        Some(uncap_sized()),
-        "the proposed threads-only total never installed or sized the runtime"
+        Some(sized(8)),
+        "the runtime was sized to the retry total, never the proposed six"
     );
 }
 
@@ -649,21 +652,13 @@ async fn concurrent_client_start_claims_or_sizes_child() {
             "the start ended before claiming the slot"
         );
     }
-    let refused = ProgramBudget::install(totals(None, Some(6)))
+    // T=5 sizes differently from the uncapped default for EVERY host parallelism.
+    let refused = ProgramBudget::install(totals(None, Some(5)))
         .expect_err("the claimed slot refuses a new thread total");
     assert_eq!(refused, BudgetError::ProgramThreadsAfterStart);
     assert!(refused.to_string().contains("program_threads"), "{refused}");
     let _ = gate_tx.send(());
-    // The uncapped Client start dials the CLOSED probe port: the typed
-    // outcome is the direct connect error (the dial retries, then reports).
-    let outcome = bounded("the parked start resolves", start.as_mut()).await;
-    assert!(
-        matches!(
-            &outcome,
-            Err(SdkError::Network(NetworkError::Connect { .. }))
-        ),
-        "the start dials a closed port, so it fails typed Connect: {outcome:?}"
-    );
+    drive_until_sized(start.as_mut()).await;
     assert_eq!(
         probe::sizing_receipt(),
         Some(uncap_sized()),
@@ -676,7 +671,7 @@ async fn concurrent_client_start_claims_or_sizes_child() {
     );
     // The claim is durable: a second install attempt is still refused.
     assert_eq!(
-        ProgramBudget::install(totals(None, Some(6))).unwrap_err(),
+        ProgramBudget::install(totals(None, Some(5))).unwrap_err(),
         BudgetError::ProgramThreadsAfterStart
     );
 }

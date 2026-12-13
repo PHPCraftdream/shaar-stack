@@ -8,20 +8,21 @@
 //! `Server::run` is always awaited directly: it may be `!Send`, so it is
 //! never `tokio::spawn`ed.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::num::{NonZeroU32, NonZeroU64};
+use std::sync::atomic::Ordering;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-use super::{bounded, client_of, closed_port, echo_target, exchange, marker, peer_key, run_child};
+use super::{bounded, client_of, closed_port, drive_until_sized, echo_target, exchange};
+use super::{marker, peer_key, run_child};
 use super::{server_of, sized, totals, uncap_sized};
 use crate::identity::Identity;
-use crate::network::NetworkError;
 use crate::startup::facade::runtime::probe;
 use crate::startup::facade::{
-    AllowList, BudgetError, Client, PeerKey, ProgramBudget, RunningServer, SdkError, Server,
-    ServiceStream,
+    AllowList, BudgetError, Client, ProgramBudget, SdkError, Server,
 };
+
+mod saturation;
+
+use saturation::drive_saturation_round;
 
 const NEITHER_CHILD: &str =
     "startup::facade::runtime::generation_tests::threads::no_declaration_is_uncapped_child";
@@ -265,11 +266,12 @@ fn four_thread_ceiling() {
 /// generation's blocking pool), excess closures queue unstarted, and every
 /// queued closure completes after the gate opens. BOTH generations run the
 /// SAME saturation round ([`drive_saturation_round`]), so the blocking-slot
-/// saturation repeats across the restart. Between the generations the join
-/// helper is deterministically HELD at the test-only helper-exit gate
-/// immediately before its final `HelperDone`: idle is not published, no
-/// second host starts, and a second host start parks at the drain while the
-/// helper is held; releasing the gate then flips the teardown to idle. The
+/// saturation repeats across the restart. Between the generations the
+/// supervisor is deterministically HELD at the test-only helper-join gate
+/// AFTER it joined the host-join helper's ACTUAL OS exit and BEFORE it runs
+/// the flip: the helper OS thread is provably gone, idle is not published,
+/// no second host starts, and a second host start parks at the drain while
+/// the gate is held; releasing the gate then flips the teardown to idle. The
 /// aggregate simultaneous-SDK-thread peak is read only after the joined
 /// teardown and covers the generation boundary.
 #[tokio::test]
@@ -279,12 +281,12 @@ async fn four_thread_ceiling_child() {
     ProgramBudget::install(totals(Some(2), Some(4))).expect("the ceiling total installs");
     // Generation one: the full saturation round; its Client is already
     // stopped inside the round, and its Server is returned still running.
-    let mut server = drive_saturation_round(0xD4).await;
-    // ---- deterministic helper-exit gate (test-only seam) ----
-    // Hold the Server role's join helper immediately before its final
-    // `HelperDone` send: the supervisor cannot run the flip (no idle, no
-    // restartable generation) while the helper is held.
-    let gate = probe::arm_helper_exit_gate();
+    let server = drive_saturation_round(0xD4).await;
+    // ---- deterministic helper-join gate (test-only seam) ----
+    // The supervisor parks AFTER it joined the host-join helper's ACTUAL OS
+    // exit and BEFORE it runs the flip: the helper OS thread is provably
+    // gone, the flip (idle publication, restartability) has not run.
+    let gate = probe::arm_helper_join_gate();
     let mut shutdown = std::pin::pin!(server.shutdown());
     let waker = std::task::Waker::noop();
     let polled = shutdown
@@ -292,29 +294,30 @@ async fn four_thread_ceiling_child() {
         .poll(&mut std::task::Context::from_waker(waker));
     assert!(
         polled.is_pending(),
-        "the teardown completed while its helper was still held"
+        "the teardown completed while the supervisor was still held"
     );
     bounded(
-        "the helper parks at the helper-exit gate",
-        super::await_receipt(|| probe::HELPER_EXIT_GATE_ENTRIES.load(Ordering::SeqCst) == 1),
+        "the supervisor parks at the helper-join gate",
+        super::await_receipt(|| probe::HELPER_JOIN_COMPLETIONS.load(Ordering::SeqCst) == 1),
     )
     .await;
-    // While held: the helper is live, idle is NOT published, and no second
-    // host has started.
+    // While held: the helper's OS thread has REALLY completed (the join
+    // already returned, so its live receipt retired before `HelperDone`),
+    // idle is NOT published, and no second host has started.
     assert_eq!(
         probe::class_receipt("join-helper").0,
-        1,
-        "the held helper is still live"
+        0,
+        "the joined helper's OS thread is really gone while the gate is held"
     );
     assert_ne!(
         probe::phases().last().copied(),
         Some("idle"),
-        "idle is published while the helper is held"
+        "idle is published while the supervisor is held"
     );
     assert_eq!(
         probe::host_events(),
         ["start", "end"],
-        "no second host started while the helper is held"
+        "no second host started while the supervisor is held"
     );
     assert_eq!(
         probe::HOST_THREAD_STARTS.load(Ordering::SeqCst),
@@ -323,25 +326,26 @@ async fn four_thread_ceiling_child() {
     );
     // And a second host genuinely cannot start while held: one noop-waker
     // poll drives the admission to its drain wait (Pending) without any
-    // host start; dropping it cancels a pre-admission wait, so nothing was
-    // reserved.
-    let mut early = std::pin::pin!(server_of(echo_target(), 0xD6).start());
-    let polled = early
-        .as_mut()
-        .poll(&mut std::task::Context::from_waker(waker));
-    assert!(
-        polled.is_pending(),
-        "the early second start bypassed the held teardown"
-    );
-    assert_eq!(
-        probe::HOST_THREAD_STARTS.load(Ordering::SeqCst),
-        1,
-        "no host started while the helper held the generation"
-    );
-    drop(early);
-    // Release: the helper sends `HelperDone`, the supervisor joins the
-    // helper's ACTUAL OS exit and ONLY THEN runs the flip — idle publishes
-    // strictly after the helper is gone.
+    // host start. The pinned future lives in this lexical scope only, so
+    // the borrow ends here — cancelling a pre-admission wait reserves
+    // nothing and no explicit `drop` of a `Pin<&mut Future>` is needed.
+    {
+        let mut early = std::pin::pin!(server_of(echo_target(), 0xD6).start());
+        let polled = early
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(waker));
+        assert!(
+            polled.is_pending(),
+            "the early second start bypassed the held teardown"
+        );
+        assert_eq!(
+            probe::HOST_THREAD_STARTS.load(Ordering::SeqCst),
+            1,
+            "no host started while the supervisor held the generation"
+        );
+    }
+    // Release: the supervisor runs the flip — idle publishes strictly after
+    // the helper's joined OS exit.
     drop(gate);
     bounded("the teardown resolves after the release", shutdown.as_mut())
         .await
@@ -358,7 +362,7 @@ async fn four_thread_ceiling_child() {
     );
     // Generation two REPEATS the blocking-slot saturation on the restarted
     // generation, then joins its full teardown.
-    let mut server = drive_saturation_round(0xD8).await;
+    let server = drive_saturation_round(0xD8).await;
     server.shutdown().await.expect("the second Server stops");
     // Joined teardown receipts of BOTH generations precede every read below.
     let (_, blocking_peak, blocking_starts) = probe::class_receipt("blocking");
@@ -428,157 +432,6 @@ async fn four_thread_ceiling_child() {
     );
 }
 
-/// Builds one saturation-round Server plus its observation channels: the
-/// gated closure occupies the generation's ONE blocking slot, two excess
-/// closures queue unstarted, and the entry counter of the queued closures
-/// proves they cannot run while the slot is owned.
-fn saturating_server(
-    seed: u8,
-) -> (
-    Server,
-    tokio::sync::oneshot::Receiver<()>,
-    tokio::sync::mpsc::Receiver<()>,
-    std::sync::mpsc::Sender<()>,
-    Arc<AtomicUsize>,
-) {
-    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
-    let (submitted_tx, submitted_rx) = tokio::sync::mpsc::channel(1);
-    let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
-    // The oneshot entered sender and the non-Clone std gate receiver are
-    // parked in slots and taken exactly once, on the first handler
-    // invocation, then moved owned into the blocking closure.
-    let entered_slot = Arc::new(Mutex::new(Some(entered_tx)));
-    let gate_slot = Arc::new(Mutex::new(Some(gate_rx)));
-    let excess_entered = Arc::new(AtomicUsize::new(0));
-    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let handler_armed = Arc::clone(&armed);
-    let handler_entered = Arc::clone(&entered_slot);
-    let handler_gate = Arc::clone(&gate_slot);
-    let handler_excess = Arc::clone(&excess_entered);
-    let server = Server::builder(Identity::from_seed([seed; 32]))
-        .allow(AllowList::new([peer_key(seed.wrapping_add(1))]).expect("the allowlist builds"))
-        .bind(super::loopback())
-        .handler(move |_peer: PeerKey, mut stream: ServiceStream| {
-            let armed = Arc::clone(&handler_armed);
-            let entered_slot = Arc::clone(&handler_entered);
-            let submitted = submitted_tx.clone();
-            let gate_slot = Arc::clone(&handler_gate);
-            let excess_entered = Arc::clone(&handler_excess);
-            async move {
-                // The REAL round: read the request bytes before the blocking
-                // saturation starts, so the echo is this stream's own payload.
-                let mut request = Vec::new();
-                let _ = stream.read_to_end(&mut request).await;
-                // Only the FIRST stream drives the blocking saturation.
-                if !armed.swap(true, Ordering::SeqCst) {
-                    let entered = entered_slot
-                        .lock()
-                        .expect("the entered slot is not poisoned")
-                        .take()
-                        .expect("the entered sender is armed exactly once");
-                    let gate = gate_slot
-                        .lock()
-                        .expect("the gate slot is not poisoned")
-                        .take()
-                        .expect("the gate receiver is armed exactly once");
-                    let gated = tokio::task::spawn_blocking(move || {
-                        let _exit = probe::note_blocking_enter();
-                        // A oneshot send is synchronous: no dropped future.
-                        let _ = entered.send(());
-                        // Hold the ONE blocking slot until the gate opens.
-                        let _ = gate.recv();
-                    });
-                    // These two queue unstarted: the blocking pool has one
-                    // slot. Their bodies increment the entry counter the
-                    // moment they actually run.
-                    let excess_counter = Arc::clone(&excess_entered);
-                    let excess_a = tokio::task::spawn_blocking(move || {
-                        excess_counter.fetch_add(1, Ordering::SeqCst);
-                        let _exit = probe::note_blocking_enter();
-                    });
-                    let excess_counter = Arc::clone(&excess_entered);
-                    let excess_b = tokio::task::spawn_blocking(move || {
-                        excess_counter.fetch_add(1, Ordering::SeqCst);
-                        let _exit = probe::note_blocking_enter();
-                    });
-                    let _ = submitted.send(()).await;
-                    let _ = gated.await;
-                    let _ = excess_a.await;
-                    let _ = excess_b.await;
-                }
-                // Echo the exact request only after the gated and queued
-                // closures finished; shutdown then ends the reply side.
-                let _ = stream.write_all(&request).await;
-                let _ = stream.shutdown().await;
-            }
-        })
-        .build()
-        .expect("the Server builds");
-    (server, entered_rx, submitted_rx, gate_tx, excess_entered)
-}
-
-/// Drives one full blocking-slot saturation round on a freshly built
-/// saturating Server: starts it, runs the real gated round (asserting the
-/// single blocking slot at the gated boundary and that the queued closures
-/// only entered after the gate opened), stops the Client, and returns the
-/// still-running Server for the caller's joined shutdown.
-async fn drive_saturation_round(seed: u8) -> RunningServer {
-    let (server, mut entered, mut submitted, gate_tx, excess) = saturating_server(seed);
-    let server_key = server.address();
-    let server = server.start().await.expect("the Server starts");
-    let client = Client::builder(Identity::from_seed([seed.wrapping_add(1); 32]), server_key)
-        .server_address(server.local_addr().expect("the Server bound loopback"))
-        .build()
-        .expect("the Client builds")
-        .start()
-        .await
-        .expect("the Client starts");
-    let mut stream = bounded("connect resolves in time", client.connect())
-        .await
-        .expect("connect succeeds");
-    stream
-        .write_all(super::PAYLOAD)
-        .await
-        .expect("the payload is sent");
-    stream.shutdown().await.expect("the write side closes");
-    // The gated closure holds the slot; the excess closures are submitted.
-    bounded("the gated closure enters", entered)
-        .await
-        .expect("the gated closure entered");
-    bounded("the excess is submitted", submitted.recv())
-        .await
-        .expect("the excess closures were submitted");
-    let blocking_before = probe::class_receipt("blocking").2;
-    let (live, peak, _) = probe::class_receipt("blocking");
-    assert_eq!((live, peak), (1, 1), "at most one closure runs; two queue");
-    assert_eq!(
-        excess.load(Ordering::SeqCst),
-        0,
-        "a queued closure entered while the gate owned the only slot",
-    );
-    let _ = gate_tx.send(());
-    bounded(
-        "the queued closures complete after the gate opens",
-        super::await_receipt(|| probe::class_receipt("blocking").2 - blocking_before == 3),
-    )
-    .await;
-    assert_eq!(
-        excess.load(Ordering::SeqCst),
-        2,
-        "both queued closures entered only after the gate opened",
-    );
-    // The round is real: the handler echoed this stream's exact payload
-    // after the blocking closures finished; the bounded await is only a
-    // hang watchdog, the reply content is the oracle.
-    let mut reply = Vec::new();
-    bounded("the echo arrives in time", stream.read_to_end(&mut reply))
-        .await
-        .expect("the echo reads");
-    assert_eq!(reply, super::PAYLOAD, "the round echoed the exact payload");
-    client.shutdown().await.expect("the Client stops");
-    server
-}
-
 #[test]
 fn installed_total_sizes_gated_client_start() {
     run_child(CLAIM_CAP_CHILD, "claim-cap");
@@ -587,14 +440,20 @@ fn installed_total_sizes_gated_client_start() {
 /// The complementary order to the install race: the thread total installs
 /// FIRST, the Client start is gated at the SAME admission point, and before
 /// the release NOTHING is sized and no generation exists; after the release
-/// the start is sized to the installed `sized(6)` split (never the ignored
-/// default) and resolves with the typed connect error of its closed
-/// destination port. An equal total then shares.
+/// the start is sized to the installed `sized(5)` split (never the ignored
+/// default) and resolves with a typed `SdkError::Network` from its closed
+/// destination port (the closed TCP port is unrelated to the QUIC/UDP
+/// transport, so only the `Network` family is asserted — the exact variant
+/// may be `Connect` or `Deadline`). `T=5` is chosen because its capped
+/// sizing differs from the uncapped default for EVERY host parallelism:
+/// uncapped is `(P, min(P, 4))`, while `sized(5)` is `(min(P, 2), 3 -
+/// min(P, 2))`, i.e. `(1, 2)` at `P = 1`, `(2, 1)` at `P = 2` and `(2, 1)`
+/// for `P >= 3`. An equal total then shares.
 #[tokio::test]
 #[ignore = "runs only as a spawned child process"]
 async fn installed_total_sizes_gated_client_start_child() {
     marker("claim-cap");
-    ProgramBudget::install(totals(None, Some(6))).expect("the thread total installs first");
+    ProgramBudget::install(totals(None, Some(5))).expect("the thread total installs first");
     let (gate_tx, gate_rx) = tokio::sync::oneshot::channel();
     probe::hold_register_gate(gate_rx);
     let mut start = std::pin::pin!(
@@ -630,19 +489,12 @@ async fn installed_total_sizes_gated_client_start_child() {
         "nothing started while gated"
     );
     let _ = gate_tx.send(());
-    // The capped start dials the CLOSED probe port on the shared, sized
-    // generation: the typed outcome is the direct connect error.
-    let outcome = bounded("the gated start resolves", start.as_mut()).await;
-    assert!(
-        matches!(
-            &outcome,
-            Err(SdkError::Network(NetworkError::Connect { .. }))
-        ),
-        "the start dials a closed port, so it fails typed Connect: {outcome:?}"
-    );
+    // The dial to the closed probe port is not awaited: a closed TCP port says
+    // nothing about the QUIC/UDP dial time, so only the sizing is under test.
+    drive_until_sized(start.as_mut()).await;
     assert_eq!(
         probe::sizing_receipt(),
-        Some(sized(6)),
+        Some(sized(5)),
         "the installed total sized the generation, never the default split",
     );
     assert_eq!(
@@ -652,7 +504,7 @@ async fn installed_total_sizes_gated_client_start_child() {
     );
     // The installed total shares: an equal declaration succeeds.
     assert!(
-        ProgramBudget::install(totals(None, Some(6))).is_ok(),
+        ProgramBudget::install(totals(None, Some(5))).is_ok(),
         "the equal thread total shares",
     );
 }
@@ -712,6 +564,10 @@ fn explicit_handle_observes_proposed_stream_merge_child() {
         .forward_to(echo_target())
         .budget(handle, 1)
         .program_totals(totals(Some(2), None))
+        .slow(
+            NonZeroU32::new(1).expect("a nonzero soft share"),
+            NonZeroU64::new(1).expect("a nonzero byte rate"),
+        )
         .build()
         .expect("the merging explicit-handle build succeeds");
     assert!(

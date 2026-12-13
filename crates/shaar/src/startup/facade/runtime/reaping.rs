@@ -178,6 +178,13 @@ fn supervise(receiver: Receiver<Reaping>, supervisor: Sender<Reaping>) {
                     Some(helper) => helper.join().is_ok(),
                     None => false,
                 };
+                // TEST-ONLY determinism gate: parks AFTER the helper's
+                // actual OS join has returned and BEFORE the flip, so a
+                // test can hold the post-join, pre-flip state (the helper
+                // OS thread is really gone, idle unpublished, no restart)
+                // without touching production behavior.
+                #[cfg(test)]
+                super::probe::hold_after_helper_join(flip.is_some());
                 if joined_cleanly {
                     if let Some(flip) = flip {
                         flip(result);
@@ -202,9 +209,8 @@ type WaitingRole = (
 /// Joins a thread and reports its panic status; the optional `host_done`
 /// receipt completes after the join really returned. The helper performs NO
 /// flip: `join_role` returns the result, and the helper retires its own
-/// thread-end receipt after the test gate, just before sending `HelperDone`
-/// so the SUPERVISOR joins the helper's actual OS
-/// exit before any flip can publish idle.
+/// thread-end receipt just before sending `HelperDone`, so the SUPERVISOR
+/// joins the helper's actual OS exit before any flip can publish idle.
 fn join_role(
     handle: JoinHandle<()>,
     joined: oneshot::Sender<JoinResult>,
@@ -254,13 +260,9 @@ fn dispatch_role_join(
             .take()
             .expect("the join helper owns its role");
         let result = join_role(handle, joined, host_done);
-        // TEST-ONLY determinism gate: parks immediately before the final
-        // `HelperDone` send, so a test can hold the supervisor's pre-flip
-        // state (idle unpublished, no restart) while the helper is alive.
-        #[cfg(test)]
-        super::probe::hold_before_helper_done(flip.is_some());
-        // The helper stays counted live through the gate; the receipt only
-        // retires once the gate is released, just before `HelperDone`.
+        // The helper retires its live receipt now: the flip-join gate held
+        // by the SUPERVISOR (after its own OS join) needs no helper-side
+        // parking, and the live count stays honest until the real exit.
         note_thread_end("shaar-role-join");
         // Final work of the helper: hand the result and the flip back; the
         // supervisor joins this thread's actual exit before flipping.

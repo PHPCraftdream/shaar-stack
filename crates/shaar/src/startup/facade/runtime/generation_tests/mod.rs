@@ -60,6 +60,29 @@ pub(super) async fn bounded<T>(what: &'static str, future: impl Future<Output = 
     timeout(WAIT, future).await.expect(what)
 }
 
+/// Drives a released Client start until its generation sizing is receipted, and no
+/// further: the dial that follows is not awaited (a closed TCP port says nothing about
+/// the QUIC/UDP dial time). The start is polled until it ends on its own, if ever.
+pub(super) async fn drive_until_sized<F: Future>(mut start: Pin<&mut F>) {
+    let mut ended = false;
+    bounded("the released start sizes its generation", async {
+        loop {
+            if probe::sizing_receipt().is_some() {
+                break;
+            }
+            assert!(!ended, "the start ended without sizing a generation");
+            tokio::select! {
+                biased;
+                _ = start.as_mut(), if !ended => {
+                    ended = true;
+                }
+                () = tokio::task::yield_now() => {}
+            }
+        }
+    })
+    .await;
+}
+
 /// The declared totals pair for one child scenario.
 pub(super) fn totals(streams: Option<u32>, threads: Option<u32>) -> ProgramTotals {
     ProgramTotals {

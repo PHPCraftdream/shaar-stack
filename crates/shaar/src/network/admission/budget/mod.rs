@@ -269,10 +269,11 @@ impl Budget {
             inner.accounts.get(&key),
             Some(account) if account.reserved && account.weight == weight,
         );
-        if let Some(account) = inner.accounts.get(&key) {
-            if account.reserved && account.weight != weight {
-                return Err(BudgetError::ConflictingWeight);
-            }
+        if let Some(account) = inner.accounts.get(&key)
+            && account.reserved
+            && account.weight != weight
+        {
+            return Err(BudgetError::ConflictingWeight);
         }
         if !same_weight_reserved && inner.registered_weight_sum + u64::from(weight) > MAX_WEIGHT_SUM
         {

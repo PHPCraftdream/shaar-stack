@@ -400,49 +400,53 @@ pub(in crate::startup::facade) fn hold_before_host_exit() {
     }
 }
 
-/// The test gate that parks one join helper immediately before its final
-/// `HelperDone` send, so a test can hold the supervisor's PRE-flip state
-/// deterministically: idle is not published and no generation can restart
-/// while the helper is held. Dropping the armed guard releases the gate: an
-/// unwinding test can never leave a helper parked.
-static HELPER_EXIT_GATE: Mutex<Option<std::sync::mpsc::Receiver<()>>> = Mutex::new(None);
-/// Receipts of helpers actually parked at the armed exit gate.
-pub(in crate::startup::facade) static HELPER_EXIT_GATE_ENTRIES: AtomicUsize = AtomicUsize::new(0);
+/// The test gate that parks the SUPERVISOR after it joined a flip-carrying
+/// join helper's actual OS exit and before it runs the flip, so a test can
+/// hold the supervisor's post-join, pre-flip state deterministically: the
+/// helper OS thread is provably gone (the join already returned), idle is
+/// not yet published, and no generation can restart while the gate is held.
+/// Dropping the armed guard releases the gate: an unwinding test can never
+/// leave the supervisor parked.
+static HELPER_JOIN_GATE: Mutex<Option<std::sync::mpsc::Receiver<()>>> = Mutex::new(None);
+/// Receipts of supervisor helper-join completions that reached the armed
+/// gate; the helper's OS join has ALREADY returned when this increments.
+pub(in crate::startup::facade) static HELPER_JOIN_COMPLETIONS: AtomicUsize = AtomicUsize::new(0);
 
-/// Arms the helper-exit gate; the returned guard's Drop releases it.
-pub(in crate::startup::facade) fn arm_helper_exit_gate() -> HelperExitGate {
+/// Arms the helper-join gate; the returned guard's Drop releases it.
+pub(in crate::startup::facade) fn arm_helper_join_gate() -> HelperJoinGate {
     let (sender, receiver) = std::sync::mpsc::channel();
-    HELPER_EXIT_GATE
+    HELPER_JOIN_GATE
         .lock()
-        .expect("the helper exit gate is not poisoned")
+        .expect("the helper join gate is not poisoned")
         .replace(receiver);
-    HelperExitGate(sender)
+    HelperJoinGate(sender)
 }
 
-/// The RAII release side of the helper-exit gate: dropping it opens the gate.
-pub(in crate::startup::facade) struct HelperExitGate(std::sync::mpsc::Sender<()>);
+/// The RAII release side of the helper-join gate: dropping it opens the gate.
+pub(in crate::startup::facade) struct HelperJoinGate(std::sync::mpsc::Sender<()>);
 
-impl Drop for HelperExitGate {
+impl Drop for HelperJoinGate {
     fn drop(&mut self) {
         let _ = self.0.send(());
     }
 }
 
-/// Parks the calling helper at the armed gate immediately before its final
-/// `HelperDone` send; a no-op when none is armed or when the helper carries
-/// no flip (only the host-join helper owns the teardown publication, so only
-/// it is held — the generation's idle flip cannot publish while held). The
-/// gate lock is released before the blocking wait.
-pub(in crate::startup::facade) fn hold_before_helper_done(carries_flip: bool) {
+/// Parks the SUPERVISOR at the armed gate after joining a flip-carrying
+/// helper's actual OS exit and before running its flip; a no-op when none
+/// is armed or when the helper carries no flip (only the host-join helper
+/// owns the teardown publication, so only it is held — the generation's
+/// idle flip cannot publish while held). The gate lock is released before
+/// the blocking wait.
+pub(in crate::startup::facade) fn hold_after_helper_join(carries_flip: bool) {
     if !carries_flip {
         return;
     }
-    let receiver = HELPER_EXIT_GATE
+    let receiver = HELPER_JOIN_GATE
         .lock()
-        .expect("the helper exit gate is not poisoned")
+        .expect("the helper join gate is not poisoned")
         .take();
     if let Some(receiver) = receiver {
-        HELPER_EXIT_GATE_ENTRIES.fetch_add(1, Ordering::SeqCst);
+        HELPER_JOIN_COMPLETIONS.fetch_add(1, Ordering::SeqCst);
         let _ = receiver.recv();
     }
 }

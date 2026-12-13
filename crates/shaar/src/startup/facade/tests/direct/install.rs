@@ -45,11 +45,17 @@ const INTERLEAVE_CHILD: &str =
     "startup::facade::tests::direct::install::interleaved_uncapped_and_streams_child";
 const SERIALIZE_CHILD: &str =
     "startup::facade::tests::direct::install::serialized_mark_blocks_install_until_released_child";
-const ISOLATED_NO_MARK_CHILD: &str =
-    "startup::facade::tests::direct::install::isolated_handle_build_does_not_block_install_child";
-const INSTALL_MERGE_CHILD: &str = concat!(
+const ISOLATED_NO_MARK_CHILD: &str = concat!(
     "startup::facade::tests::direct::install::",
-    "install_only_totals_commit_in_both_merge_orders_child"
+    "isolated_handle_build_does_not_block_process_install_child"
+);
+const INSTALL_MERGE_STREAMS_FIRST_CHILD: &str = concat!(
+    "startup::facade::tests::direct::install::",
+    "install_only_totals_streams_first_merge_child"
+);
+const INSTALL_MERGE_THREADS_FIRST_CHILD: &str = concat!(
+    "startup::facade::tests::direct::install::",
+    "install_only_totals_threads_first_merge_child"
 );
 
 /// Marks the child role so an ignored child test never runs by accident in the parent.
@@ -592,63 +598,90 @@ fn isolated_handle_build_does_not_block_process_install_child() {
 }
 
 #[test]
-fn install_only_totals_commit_in_both_merge_orders() {
-    run_child(INSTALL_MERGE_CHILD, "install-merge");
+fn install_only_totals_streams_first_merge() {
+    run_child(INSTALL_MERGE_STREAMS_FIRST_CHILD, "install-merge-s");
 }
 
-/// An INSTALL-ONLY transaction carries no identity: a streams-total install
-/// (including one merging into a threads-only budget, in BOTH orders)
-/// commits the totals without registering anything and without marking an
-/// uncapped Server — a spurious mark would refuse the second-order stream
-/// merge with `ProgramStreamsAfterServerBuilt`, and a restored identity
-/// requirement would panic the capped install outright.
 #[test]
-#[ignore = "runs only as a spawned child process"]
-fn install_only_totals_commit_in_both_merge_orders_child() {
-    assert_eq!(std::env::var(CHILD_ENV).as_deref(), Ok("install-merge"));
-    // Order one: threads-only install first, then the stream merge.
-    ProgramBudget::install(ProgramTotals {
-        streams: None,
-        threads: NonZeroU32::new(6),
-    })
-    .expect("the threads-only total installs");
-    ProgramBudget::install(ProgramTotals {
-        streams: NonZeroU32::new(2),
-        threads: None,
-    })
-    .expect("the stream merge commits without identity or mark");
-    // Equal stream re-install shares; a conflicting one is refused typed.
+fn install_only_totals_threads_first_merge() {
+    run_child(INSTALL_MERGE_THREADS_FIRST_CHILD, "install-merge-t");
+}
+
+/// An INSTALL-ONLY transaction carries no identity: each merge order runs in
+/// its OWN fresh child process (no installed threads reused, no global state
+/// cross-contamination) and commits the totals without registering anything
+/// or marking an uncapped Server — a spurious mark would refuse the stream
+/// merge with `ProgramStreamsAfterServerBuilt`, and a restored identity
+/// requirement would panic the capped install outright. Each child asserts
+/// both final fields via the install API: an equal re-install shares, a
+/// conflicting value per field is refused with the field's own typed error.
+///
+/// Shared body for both merge orders, parameterized by which field installs
+/// first; the child process calling it still runs its own marker check and
+/// its own installs.
+fn install_only_merge_child_body(streams_first: bool, marker: &str) {
+    assert_eq!(std::env::var(CHILD_ENV).as_deref(), Ok(marker));
+    let so = |s: u32| ProgramTotals { streams: NonZeroU32::new(s), threads: None };
+    let to = |t: u32| ProgramTotals { streams: None, threads: NonZeroU32::new(t) };
+    // Each order installs its own field alone first, then merges the other.
+    let ((first, first_label), (second, second_label)) = if streams_first {
+        (
+            (so(2), "the streams-only total installs"),
+            (to(6), "the threads merge commits without identity or mark"),
+        )
+    } else {
+        (
+            (to(6), "the threads-only total installs"),
+            (so(2), "the streams merge commits without identity or mark"),
+        )
+    };
+    ProgramBudget::install(first).expect(first_label);
+    ProgramBudget::install(second).expect(second_label);
+    // The merged field is pinned at its merged value: a conflicting value for
+    // it is refused with the field's own typed error, then the other pinned
+    // field likewise.
+    let (conflicting, expected, other, other_expected) = if streams_first {
+        (
+            so(3),
+            BudgetError::ConflictingProgramStreams,
+            to(7),
+            BudgetError::ConflictingProgramThreads,
+        )
+    } else {
+        (
+            to(7),
+            BudgetError::ConflictingProgramThreads,
+            so(3),
+            BudgetError::ConflictingProgramStreams,
+        )
+    };
+    assert_eq!(ProgramBudget::install(conflicting).unwrap_err(), expected);
+    assert_eq!(ProgramBudget::install(other).unwrap_err(), other_expected);
+    // The equal pair re-install shares the installed budget, and nothing was
+    // marked uncapped by either install: a plain builder Server joins it.
     assert!(
-        ProgramBudget::install(ProgramTotals::new(NonZeroU32::new(2))).is_ok(),
-        "the equal stream total shares"
+        ProgramBudget::install(ProgramTotals { streams: NonZeroU32::new(2), threads: NonZeroU32::new(6) })
+            .is_ok(),
+        "the equal pair re-install shares"
     );
-    assert_eq!(
-        ProgramBudget::install(ProgramTotals::new(NonZeroU32::new(3))).unwrap_err(),
-        BudgetError::ConflictingProgramStreams
-    );
-    // Order two: the stream field is pinned, and a threads-only install
-    // merges into the now-capped budget.
-    assert!(
-        ProgramBudget::install(ProgramTotals {
-            streams: None,
-            threads: NonZeroU32::new(6),
-        })
-        .is_ok(),
-        "the threads-only merge commits into the capped budget"
-    );
-    assert_eq!(
-        ProgramBudget::install(ProgramTotals {
-            streams: None,
-            threads: NonZeroU32::new(7),
-        })
-        .unwrap_err(),
-        BudgetError::ConflictingProgramThreads
-    );
-    // Nothing was marked uncapped by either install: a plain builder Server
-    // joins the installed budget.
     let server = builder().build().expect("a Server builds");
     assert!(
         server.has_stream_budget(),
         "a Server built after install-only totals joins the budget"
     );
+}
+
+/// The streams-first order in its own fresh child process.
+#[test]
+#[ignore = "runs only as a spawned child process"]
+fn install_only_totals_streams_first_merge_child() {
+    install_only_merge_child_body(true, "install-merge-s");
+}
+
+/// The reverse order in its own fresh child process: threads-only first, then
+/// the streams merge; the same both-fields API assertions apply.
+#[test]
+#[ignore = "runs only as a spawned child process"]
+fn install_only_totals_threads_first_merge_child() {
+    install_only_merge_child_body(false, "install-merge-t");
 }
