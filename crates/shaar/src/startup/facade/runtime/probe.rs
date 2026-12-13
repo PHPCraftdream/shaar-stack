@@ -33,6 +33,12 @@ pub(in crate::startup::facade) static TEST_LAYOUT: Mutex<Option<(usize, usize)>>
 static PHASE_LOG: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 /// Live and peak thread counts per probe class, with the observed thread ids.
 static CLASS_STATS: Mutex<BTreeMap<&'static str, ClassStats>> = Mutex::new(BTreeMap::new());
+/// Aggregate simultaneous SDK OS-thread lifetimes across ALL classes
+/// (supervisor, host, runtime workers and blocking threads, join helpers,
+/// roles). Blocking-closure receipts are not OS threads and are excluded.
+static SDK_THREADS_LIVE: AtomicUsize = AtomicUsize::new(0);
+/// The aggregate peak, read only after a joined teardown.
+static SDK_THREADS_PEAK: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Default)]
 struct ClassStats {
@@ -86,6 +92,17 @@ pub(in crate::startup::facade) fn note_thread_start(name: &str) {
     stats.seen.push(id);
     stats.starts += 1;
     stats.peak = stats.peak.max(stats.live.len());
+    let live = SDK_THREADS_LIVE.fetch_add(1, Ordering::SeqCst) + 1;
+    SDK_THREADS_PEAK.fetch_max(live, Ordering::SeqCst);
+}
+
+/// The aggregate peak of simultaneous SDK OS-thread lifetimes (receipts, not
+/// a timing oracle); meaningful only after every role, host and runtime is
+/// really joined. The supervisor publishes idle only after joining a
+/// helper's ACTUAL OS exit, so a restarted generation cannot overlap any
+/// helper, and the peak stays the honest bound at the generation boundary.
+pub(in crate::startup::facade) fn sdk_thread_peak() -> usize {
+    SDK_THREADS_PEAK.load(Ordering::SeqCst)
 }
 
 /// Signals that one named thread really ended (live-count receipt).
@@ -101,6 +118,7 @@ pub(in crate::startup::facade) fn note_thread_end(name: &str) {
     if let Some(stats) = classes.get_mut(class) {
         stats.live.retain(|live| *live != id);
     }
+    SDK_THREADS_LIVE.fetch_sub(1, Ordering::SeqCst);
 }
 
 /// The live/peak/starts receipt of one probe class, in a stable order.
@@ -143,6 +161,11 @@ pub(in crate::startup::facade) fn note_sizing(workers: usize, blocking: usize) {
 }
 
 static SIZING: Mutex<Option<(usize, usize)>> = Mutex::new(None);
+
+/// The last recorded `(workers, blocking)` sizing receipt.
+pub(in crate::startup::facade) fn sizing_receipt() -> Option<(usize, usize)> {
+    *SIZING.lock().expect("the sizing receipt is not poisoned")
+}
 
 /// Appends one lifecycle phase receipt (drained to the last 256 entries).
 pub(in crate::startup::facade) fn note_phase(phase: &'static str) {

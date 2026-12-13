@@ -27,9 +27,18 @@ use crate::startup::facade::runtime::generation::{
 };
 use crate::startup::facade::runtime::probe;
 
-const INTERLEAVE_CHILD: &str = "startup::facade::runtime::generation_tests::failed_send::failed_send_gate_serializes_concurrent_admission_child";
-const STALE_CHILD: &str = "startup::facade::runtime::generation_tests::failed_send::stale_failed_send_after_flip_is_rejected_child";
-const PIN_CHILD: &str = "startup::facade::runtime::generation_tests::failed_send::failed_send_host_join_pins_reservation_child";
+const INTERLEAVE_CHILD: &str = concat!(
+    "startup::facade::runtime::generation_tests::failed_send::",
+    "failed_send_gate_serializes_concurrent_admission_child",
+);
+const STALE_CHILD: &str = concat!(
+    "startup::facade::runtime::generation_tests::failed_send::",
+    "stale_failed_send_after_flip_is_rejected_child",
+);
+const PIN_CHILD: &str = concat!(
+    "startup::facade::runtime::generation_tests::failed_send::",
+    "failed_send_host_join_pins_reservation_child",
+);
 /// The low-bound poll ceiling for a draining admission parked on the state
 /// watch: receipt plus a bounded tail, never a hot loop.
 const MAX_WAIT_DRAIN_POLLS: usize = 3;
@@ -259,8 +268,10 @@ async fn failed_send_host_join_pins_reservation_child() {
             // joins it, and the flip publishes the completion record while
             // the admission still holds its armed reservation.
             drop(gate);
-            bounded("the old host join is receipted", async {
-                await_receipt(|| probe::ROLE_JOINS.load(Ordering::SeqCst) > joins_before).await
+            // The join receipt precedes the flip, so wait for the completion
+            // record itself, not the join counter.
+            bounded("the old host join publishes its completion", async {
+                await_receipt(|| host_joined_for_test(old_id)).await
             })
             .await;
             assert!(

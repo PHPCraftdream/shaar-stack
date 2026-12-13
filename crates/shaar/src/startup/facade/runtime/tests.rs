@@ -227,8 +227,17 @@ async fn cancelled_wait_retains_outcome_until_submitted_blocking_work_exits_chil
 /// A role thread that unwinds after it is up ends without an outcome: the
 /// handle must refuse connections from then on, with no stop requested and
 /// no `wait` called.
+#[test]
+fn a_role_that_unwinds_after_ready_counts_as_ended() {
+    run_child(UNWIND_CHILD, "unwind");
+}
+
+/// Child: the scenario touches the process-global generation and spawn, so
+/// it runs in a fresh process against a pristine installer and generation.
 #[tokio::test]
-async fn a_role_that_unwinds_after_ready_counts_as_ended() {
+#[ignore = "runs only as a spawned child process"]
+async fn a_role_that_unwinds_after_ready_counts_as_ended_child() {
+    marker("unwind");
     let mut running = spawn(
         "unwind-test",
         None,
@@ -256,8 +265,17 @@ async fn a_role_that_unwinds_after_ready_counts_as_ended() {
 }
 
 /// Cancelling `wait` while the role still runs loses nothing either.
+#[test]
+fn a_wait_cancelled_while_the_role_runs_resumes_after_request_stop() {
+    run_child(WAIT_RESUME_CHILD, "wait-resume");
+}
+
+/// Child: the scenario touches the process-global generation and spawn, so
+/// it runs in a fresh process against a pristine installer and generation.
 #[tokio::test]
-async fn a_wait_cancelled_while_the_role_runs_resumes_after_request_stop() {
+#[ignore = "runs only as a spawned child process"]
+async fn a_wait_cancelled_while_the_role_runs_resumes_after_request_stop_child() {
+    marker("wait-resume");
     let mut running = spawn(
         "join-resume-running",
         None,
@@ -287,8 +305,18 @@ async fn a_wait_cancelled_while_the_role_runs_resumes_after_request_stop() {
 /// inside the synchronous build (the queued close's `submit` succeeds only
 /// because the context is entered), so the close queued before the panic is
 /// drained on the panic path before the joined acknowledgement.
+#[test]
+fn a_panic_in_build_reports_closed_and_the_generation_recovers() {
+    run_child(BUILD_PANIC_CHILD, "build-panic");
+}
+
+/// Child: the scenario touches the process-global generation and spawn, so
+/// it runs in a fresh process against a pristine installer and generation;
+/// the private layout stays pinned for the blocking-gate oracle.
 #[tokio::test]
-async fn a_panic_in_build_reports_closed_and_the_generation_recovers() {
+#[ignore = "runs only as a spawned child process"]
+async fn a_panic_in_build_reports_closed_and_the_generation_recovers_child() {
+    marker("build-panic");
     pin_layout();
     let slot: Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<&'static str>>>> =
         Arc::new(std::sync::Mutex::new(None));
@@ -350,6 +378,15 @@ async fn a_panic_in_build_reports_closed_and_the_generation_recovers() {
 /// Client's key and an explicit loopback bind, never a wildcard.
 #[test]
 fn caller_runtime_destruction_and_entered_single_thread_caller() {
+    run_child(CALLER_RUNTIME_CHILD, "caller-runtime");
+}
+
+/// Child: the scenario touches the process-global generation and spawn, so
+/// it runs in a fresh process against a pristine installer and generation.
+#[test]
+#[ignore = "runs only as a spawned child process"]
+fn caller_runtime_destruction_and_entered_single_thread_caller_child() {
+    marker("caller-runtime");
     let first = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -444,12 +481,11 @@ async fn exchange(client: &RunningClient) -> Vec<u8> {
 
 /// The configured-T sizing rule, exercised directly on the pure split; the
 /// supervisor and the host are reserved first, and totals below the minimum
-/// four are rejected. The public `program_threads` refusal itself is covered
-/// by `tests::direct::install` and `reaping`.
+/// four are rejected. The process-global installer itself is covered only by
+/// the child-process tests of `generation_tests::threads`, never in-process.
 #[test]
 fn the_configured_thread_total_splits_like_the_spec() {
-    use super::generation::TotalTooSmall;
-    use super::generation::{configure_total_threads, sized_to_total};
+    use super::generation::{sized_to_total, TotalTooSmall};
     // W = min(P, ceil((T-2)/2)); B = min(512, T-2-W), checked wide math.
     assert_eq!(
         sized_to_total(7, 8),
@@ -473,10 +509,6 @@ fn the_configured_thread_total_splits_like_the_spec() {
     assert_eq!(sized_to_total(2, 3), Err(TotalTooSmall));
     assert_eq!(sized_to_total(1, 3), Err(TotalTooSmall));
     assert_eq!(sized_to_total(0, 5), Err(TotalTooSmall));
-    // The crate-internal total installs once and refuses conflicts.
-    assert!(configure_total_threads(9));
-    assert!(configure_total_threads(9));
-    assert!(!configure_total_threads(10));
 }
 
 /// A role that is ready at once and serves until it is stopped.
@@ -505,7 +537,26 @@ fn waiter_ready_build() -> WaiterReadyBuild {
 const CHILD_DEADLINE: Duration = Duration::from_secs(120);
 const CHILD_ENV: &str = "SHAAR_RUNTIME_TESTS_CHILD";
 const RUN_ONLY_CHILD: &str = "startup::facade::runtime::tests::sink_free_run_starts_nothing_child";
-const CANCELLED_WAIT_CHILD: &str = "startup::facade::runtime::tests::cancelled_wait_retains_outcome_until_submitted_blocking_work_exits_child";
+const CANCELLED_WAIT_CHILD: &str = concat!(
+    "startup::facade::runtime::tests::cancelled_wait_retains_outcome_until_submitted_",
+    "blocking_work_exits_child"
+);
+const UNWIND_CHILD: &str = concat!(
+    "startup::facade::runtime::tests::",
+    "a_role_that_unwinds_after_ready_counts_as_ended_child"
+);
+const WAIT_RESUME_CHILD: &str = concat!(
+    "startup::facade::runtime::tests::",
+    "a_wait_cancelled_while_the_role_runs_resumes_after_request_stop_child"
+);
+const BUILD_PANIC_CHILD: &str = concat!(
+    "startup::facade::runtime::tests::",
+    "a_panic_in_build_reports_closed_and_the_generation_recovers_child"
+);
+const CALLER_RUNTIME_CHILD: &str = concat!(
+    "startup::facade::runtime::tests::",
+    "caller_runtime_destruction_and_entered_single_thread_caller_child"
+);
 
 fn run_child(name: &str, marker: &str) {
     let executable = std::env::current_exe().expect("locate the test harness executable");

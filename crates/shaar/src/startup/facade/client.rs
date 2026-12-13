@@ -1,5 +1,5 @@
 //! The Client facade: build a Client from typed values or from a configuration
-//! file, run it on a thread of its own and open streams to the Server.
+//! file, run it through the shared generation and open streams to the Server.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -11,7 +11,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 
 use super::runtime::{self, Ready, Running};
-use super::text::{Network, Text};
+use super::{Network, Text};
 use super::{OpenedStream, StreamPath};
 use super::{PeerKey, SdkError};
 use crate::config::{ClientConfig, ClientOverrides, Fallback, load_client};
@@ -27,7 +27,7 @@ const MAX_FORWARDS: usize = 16;
 const MAX_ATTEMPTS: u32 = 3;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const BACKOFF: Duration = Duration::from_millis(250);
-/// Queued `connect` calls waiting for the role thread.
+/// Queued `connect` calls waiting for the role.
 const OPEN_QUEUE: usize = 8;
 
 /// Collects the settings of a [`Client`]; every value is validated by
@@ -234,9 +234,9 @@ impl Client {
         &self.config
     }
 
-    /// Runs the Client on a thread of its own and returns once it is up.
-    /// cancel-safe: NO — startup cancellation does not guarantee the role
-    /// thread has ended: it is asked to stop but may outlive this future.
+    /// Runs the Client through the shared generation and returns once it is up.
+    /// cancel-safe: NO — startup cancellation does not guarantee the role has
+    /// ended: it is asked to stop but may outlive this future.
     pub async fn start(self) -> Result<RunningClient, SdkError> {
         let server = self.server();
         let running = runtime::spawn(
@@ -292,7 +292,7 @@ impl Client {
 struct Up {
     /// The loopback listener, when there is one.
     listen: Option<SocketAddr>,
-    /// Direct shape: requests to the role thread, which owns the session.
+    /// Direct shape: open requests to the role, which owns the session.
     opener: Option<mpsc::Sender<Open>>,
     /// Composed shape: tracked open requests to the role loop
     /// (`connect_with_path`); absent in the direct shape.
@@ -473,7 +473,7 @@ async fn direct(
     outcome
 }
 
-/// A Client running on its own thread.
+/// A Client running through the shared generation; the handle is `Send`.
 #[derive(Debug)]
 pub struct RunningClient {
     server: PeerKey,
@@ -577,9 +577,9 @@ impl RunningClient {
 
     /// Resolves when the Client ends on its own, with its outcome, exactly
     /// once; a call after the outcome was returned yields
-    /// [`SdkError::Closed`]. The role thread is joined before the outcome is
-    /// returned, and both the outcome and the join are retained across
-    /// cancellation, so a cancelled wait can be resumed.
+    /// [`SdkError::Closed`]. The role is joined through the shared generation
+    /// before the outcome is returned, and both the outcome and the join are
+    /// retained across cancellation, so a cancelled wait can be resumed.
     /// cancel-safe: YES — the outcome is kept until it is received.
     pub async fn wait(&mut self) -> Result<(), SdkError> {
         self.running.wait().await

@@ -45,6 +45,8 @@ const INTERLEAVE_CHILD: &str =
     "startup::facade::tests::direct::install::interleaved_uncapped_and_streams_child";
 const SERIALIZE_CHILD: &str =
     "startup::facade::tests::direct::install::serialized_mark_blocks_install_until_released_child";
+const ISOLATED_NO_MARK_CHILD: &str =
+    "startup::facade::tests::direct::install::isolated_handle_build_does_not_block_install_child";
 
 /// Marks the child role so an ignored child test never runs by accident in the parent.
 pub(super) const CHILD_ENV: &str = "SHAAR_PROGRAM_BUDGET_CHILD";
@@ -169,7 +171,7 @@ fn file_config_explicit_streams_installs_budget_in_a_fresh_process() {
 enum BuildOutcome {
     /// The Server was built with (true) or without (false) a stream budget.
     Built(bool),
-    /// Attachment was refused because a Server was built before the install.
+    /// The new stream total was refused because a Server was built first.
     RefusedBeforeInstall,
     /// The explicit total conflicted with what the other side pinned down.
     RefusedConflict,
@@ -208,7 +210,7 @@ fn interleaved_uncapped_and_streams_child() {
                     assert!(
                         matches!(
                             &error,
-                            SdkError::Budget(BudgetError::ServerBuiltBeforeInstall)
+                            SdkError::Budget(BudgetError::ProgramStreamsAfterServerBuilt)
                         ),
                         "{error}"
                     );
@@ -223,7 +225,7 @@ fn interleaved_uncapped_and_streams_child() {
                 Err(error) => {
                     if matches!(
                         &error,
-                        SdkError::Budget(BudgetError::ServerBuiltBeforeInstall)
+                        SdkError::Budget(BudgetError::ProgramStreamsAfterServerBuilt)
                     ) {
                         BuildOutcome::RefusedBeforeInstall
                     } else {
@@ -317,9 +319,9 @@ fn serialized_mark_blocks_install_until_released_child() {
             result_rx
                 .recv()
                 .expect("install finished after the guard was released"),
-            Err(BudgetError::ServerBuiltBeforeInstall)
+            Err(BudgetError::ProgramStreamsAfterServerBuilt)
         ),
-        "the install is refused once the mark is set"
+        "the stream install is refused once the mark is set"
     );
     // With the mark settled, the real `from_config` path deterministically
     // builds an uncapped Server (seed 0xD0, unused anywhere else in the test
@@ -333,7 +335,8 @@ fn serialized_mark_blocks_install_until_released_child() {
     );
     assert_eq!(
         ProgramBudget::install(ProgramTotals::new(NonZeroU32::new(8))).unwrap_err(),
-        BudgetError::ServerBuiltBeforeInstall
+        BudgetError::ProgramStreamsAfterServerBuilt,
+        "the stream field stays refused after the settled mark"
     );
 }
 
@@ -349,11 +352,11 @@ fn install_shares_conflicts_and_attaches_child() {
     );
     assert_eq!(
         ProgramBudget::install(ProgramTotals::new(NonZeroU32::new(3))).unwrap_err(),
-        BudgetError::ConflictingTotals
+        BudgetError::ConflictingProgramStreams
     );
-    assert_eq!(
-        ProgramBudget::install(ProgramTotals::new(None)).unwrap_err(),
-        BudgetError::ConflictingTotals
+    assert!(
+        ProgramBudget::install(ProgramTotals::new(None)).is_ok(),
+        "an omitted stream field inherits the installed total"
     );
     let server = builder().build().expect("a Server builds");
     assert!(
@@ -370,7 +373,8 @@ fn late_install_is_refused_child() {
     assert!(!server.has_stream_budget(), "no budget is installed yet");
     assert_eq!(
         ProgramBudget::install(ProgramTotals::new(NonZeroU32::new(2))).unwrap_err(),
-        BudgetError::ServerBuiltBeforeInstall
+        BudgetError::ProgramStreamsAfterServerBuilt,
+        "the stream field is refused field-specifically after the built Server"
     );
 }
 
@@ -405,7 +409,7 @@ fn config_without_streams_inherits_the_install_child() {
     );
     assert_eq!(
         ProgramBudget::install(ProgramTotals::new(NonZeroU32::new(3))).unwrap_err(),
-        BudgetError::ConflictingTotals,
+        BudgetError::ConflictingProgramStreams,
         "the inherited total is two, not an uncapped process"
     );
 }
@@ -451,7 +455,7 @@ fn file_install_then_sdk_conflict_child() {
     let install_error = ProgramBudget::install(ProgramTotals::new(NonZeroU32::new(2))).unwrap_err();
     assert_eq!(
         install_error,
-        BudgetError::ConflictingTotals,
+        BudgetError::ConflictingProgramStreams,
         "the conflicting SDK install is refused against the file-installed total"
     );
     // The Display names the field the file total pins down.
@@ -555,4 +559,27 @@ async fn file_config_explicit_streams_installs_budget_child() {
         server.has_stream_budget(),
         "the file total installs a budget"
     );
+}
+
+#[test]
+fn isolated_handle_build_does_not_block_process_install() {
+    run_child(ISOLATED_NO_MARK_CHILD, "isolated-no-mark");
+}
+
+/// A test-only `isolated` handle is NOT the process-installed budget: a Server
+/// built with it must not mark the global state, so the process-wide stream
+/// total still installs afterwards (the stale behavior refused it with
+/// `BudgetError::ProgramStreamsAfterServerBuilt`).
+#[test]
+#[ignore = "runs only as a spawned child process"]
+fn isolated_handle_build_does_not_block_process_install_child() {
+    assert_eq!(std::env::var(CHILD_ENV).as_deref(), Ok("isolated-no-mark"));
+    let handle = ProgramBudget::isolated(None).expect("the isolated uncapped budget builds");
+    let server = builder()
+        .budget(handle, 1)
+        .build()
+        .expect("the Server builds with the isolated uncapped handle");
+    assert!(!server.has_stream_budget(), "the isolated handle gates nothing");
+    ProgramBudget::install(ProgramTotals::new(NonZeroU32::new(2).unwrap()))
+        .expect("the process-wide stream total installs after the isolated build");
 }

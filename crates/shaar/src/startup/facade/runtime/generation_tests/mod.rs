@@ -5,10 +5,13 @@
 //! uncontaminated. No sleep is an oracle: every wait is bounded.
 
 mod failed_send;
+mod install;
 mod lifecycle;
+mod threads;
 
 use std::future::Future;
 use std::net::SocketAddr;
+use std::num::NonZeroU32;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -22,7 +25,9 @@ use crate::identity::{Identity, PeerKey};
 use crate::network::NetworkError;
 use crate::startup::facade::SdkError;
 use crate::startup::facade::runtime::probe;
-use crate::startup::facade::{AllowList, Client, RunningClient, RunningServer, Server};
+use crate::startup::facade::{
+    AllowList, Client, ProgramTotals, RunningClient, RunningServer, Server,
+};
 use crate::startup::tests::child_support::run_bounded_child;
 
 const WAIT: Duration = Duration::from_secs(30);
@@ -42,15 +47,40 @@ const FAILURES_CHILD: &str =
     "startup::facade::runtime::generation_tests::failures_and_panics_child";
 
 /// Bounded receipt wait: polls until it holds; the bound only guards a hang.
-async fn await_receipt(check: impl Fn() -> bool) {
+pub(super) async fn await_receipt(check: impl Fn() -> bool) {
     while !check() {
         tokio::task::yield_now().await;
     }
 }
 
 /// A bounded watchdog around one future: the bound only guards a hang.
-async fn bounded<T>(what: &'static str, future: impl Future<Output = T>) -> T {
+pub(super) async fn bounded<T>(what: &'static str, future: impl Future<Output = T>) -> T {
     timeout(WAIT, future).await.expect(what)
+}
+
+/// The declared totals pair for one child scenario.
+pub(super) fn totals(streams: Option<u32>, threads: Option<u32>) -> ProgramTotals {
+    ProgramTotals {
+        streams: streams.map(|value| NonZeroU32::new(value).expect("a nonzero stream total")),
+        threads: threads.map(|value| NonZeroU32::new(value).expect("a nonzero thread total")),
+    }
+}
+
+/// The worker/blocking split of `T` for this process' parallelism.
+pub(super) fn sized(total: u32) -> (usize, usize) {
+    let parallelism = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1);
+    let workers = parallelism.min(((total as usize) - 2).div_ceil(2));
+    (workers, (total as usize) - 2 - workers)
+}
+
+/// The default sizing with no configured total.
+pub(super) fn uncap_sized() -> (usize, usize) {
+    let parallelism = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1);
+    (parallelism, parallelism.min(4))
 }
 
 /// Only the two typed `AccessDenied` errors count; a generic `SdkError::Closed`
@@ -239,7 +269,7 @@ type WaiterBuild = Box<
         + 'static,
 >;
 
-fn waiter_ready() -> WaiterBuild {
+pub(super) fn waiter_ready() -> WaiterBuild {
     Box::new(move |stop: Stop, mut ready: Ready<()>| {
         Box::pin(async move {
             // Synthetic roles end on the stop signal, never detached.
