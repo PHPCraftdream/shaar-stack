@@ -8,9 +8,7 @@ use shaar_ygg::{YggBridge, YggCarrier, YggPump};
 
 #[cfg(test)]
 use super::PendingHandshake;
-use super::{
-    AdmissionPermit, Pending, park_handshake,
-};
+use super::{AdmissionPermit, Pending, park_handshake};
 use crate::network::{
     ALPN, AdmissionSlots, Allowlist, FailureKind, Limits, NetworkError, STREAM_TRANSPORT_LIMIT,
     Session, session::ACCESS_DENIED,

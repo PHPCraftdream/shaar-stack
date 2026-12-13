@@ -13,7 +13,7 @@ use crate::identity::{Identity, PeerKey};
 use crate::network::ports;
 
 use super::{
-    AdmissionPermit, AdmissionSlots, ALPN, FailureKind, NetworkError, STREAM_LIMIT,
+    ALPN, AdmissionPermit, AdmissionSlots, FailureKind, NetworkError, STREAM_LIMIT,
     STREAM_TRANSPORT_LIMIT, Session, session::ACCESS_DENIED,
 };
 

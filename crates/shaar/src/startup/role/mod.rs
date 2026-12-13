@@ -12,9 +12,9 @@ mod dialers;
 pub(in crate::startup) mod server;
 pub(in crate::startup) mod server_close;
 
-use crate::path::{ConfigError, Dialer, PolicyConfig, StandbyOwner};
 #[cfg(test)]
 use crate::path::{BackupId, NativeObservation, PathKind};
+use crate::path::{ConfigError, Dialer, PolicyConfig, StandbyOwner};
 use crate::startup::StartupError;
 pub(crate) use client::OpenReply;
 use dialers::ErasedClientOwner;

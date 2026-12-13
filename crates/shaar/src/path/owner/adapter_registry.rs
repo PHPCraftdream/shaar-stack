@@ -69,7 +69,10 @@ impl AdapterRegistry {
     /// How many adapters are enabled.
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "constructed by carrier adapters and by tests only")
+        expect(
+            dead_code,
+            reason = "constructed by carrier adapters and by tests only"
+        )
     )]
     pub(crate) fn len(&self) -> usize {
         self.adapters.len()

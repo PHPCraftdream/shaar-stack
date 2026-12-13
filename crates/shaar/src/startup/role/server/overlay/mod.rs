@@ -115,7 +115,9 @@ pub(in crate::startup::role) fn return_adapter(
     id: BackupId,
     adapter: Box<dyn OverlayAdapter>,
 ) {
-    slot.lock().expect("the returned-adapter slot locks").push((id, adapter));
+    slot.lock()
+        .expect("the returned-adapter slot locks")
+        .push((id, adapter));
 }
 
 /// One completed overlay turn, as reported by an acceptor task.

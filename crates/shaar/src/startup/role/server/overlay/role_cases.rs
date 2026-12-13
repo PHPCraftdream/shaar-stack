@@ -87,7 +87,10 @@ async fn the_started_role_holds_the_registry() {
     // After start the builder was consumed by the live transfer: the role's
     // own registry is EMPTY, and the adapter lives in the spawned acceptor.
     let ids = role.overlay_ids_for_tests();
-    assert!(ids.is_empty(), "the role registry is empty after start: {ids:?}");
+    assert!(
+        ids.is_empty(),
+        "the role registry is empty after start: {ids:?}"
+    );
     // A LIVE late registration is refused with the typed closed-registry
     // error; the role is retained (`&mut self`), so it still serves.
     let error = role

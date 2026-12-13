@@ -33,13 +33,19 @@ pub(crate) enum AdapterError {
     /// The adapter, or the consumed capability, is closed.
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "constructed by carrier adapters and by tests only")
+        expect(
+            dead_code,
+            reason = "constructed by carrier adapters and by tests only"
+        )
     )]
     Closed,
     /// The adapter has no free slot for another bearer.
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "constructed by carrier adapters and by tests only")
+        expect(
+            dead_code,
+            reason = "constructed by carrier adapters and by tests only"
+        )
     )]
     Capacity,
     /// The adapter cannot take this bearer kind.
@@ -98,7 +104,10 @@ pub(crate) enum Bearer {
     /// A generic byte stream over the future backup bearer.
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "constructed by carrier adapters and by tests only")
+        expect(
+            dead_code,
+            reason = "constructed by carrier adapters and by tests only"
+        )
     )]
     Bytes(Box<dyn ByteStream>),
     /// One private owned capability to run the bounded QUIC handshake that
@@ -106,7 +115,10 @@ pub(crate) enum Bearer {
     /// no credential; it can be consumed exactly once.
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "constructed by carrier adapters and by tests only")
+        expect(
+            dead_code,
+            reason = "constructed by carrier adapters and by tests only"
+        )
     )]
     Quic(QuicPath),
 }
@@ -138,7 +150,10 @@ impl QuicPath {
     /// Wraps the carrier's own bounded admission handshake.
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "constructed by carrier adapters and by tests only")
+        expect(
+            dead_code,
+            reason = "constructed by carrier adapters and by tests only"
+        )
     )]
     pub(crate) fn new(handshake: QuicHandshake) -> Self {
         Self { handshake }

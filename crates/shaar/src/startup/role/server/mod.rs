@@ -418,12 +418,11 @@ impl ServerRole {
                             .as_ref()
                             .expect("server holds the native endpoint while live")
                             .admission_slots();
-                        let (receiver, stop, tasks) =
-                            overlay::spawn_acceptors(
-                                &mut parts.overlay,
-                                &native_slots,
-                                parts.overlay_returned.clone(),
-                            );
+                        let (receiver, stop, tasks) = overlay::spawn_acceptors(
+                            &mut parts.overlay,
+                            &native_slots,
+                            parts.overlay_returned.clone(),
+                        );
                         parts.acceptor_rx = Some(receiver);
                         parts.acceptor_stop = Some(stop);
                         parts.acceptors = tasks;

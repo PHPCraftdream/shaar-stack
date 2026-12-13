@@ -25,12 +25,12 @@ use crate::startup::role::server::ServerRole;
 use crate::startup::role::server::dispatch::{Dispatcher, ServicePlan, admit_or_reject};
 use crate::startup::role::server::serve::drive_loop;
 
-use super::{returned_adapters, spawn_acceptors};
 use super::tests::{
     GateFlag, ScriptedAdapter, WAIT, client_endpoint, echo_target, exchange, fixture_parts,
     gated_pending_handshake, marked, pong_handler, probing_handshake, shared_endpoint,
     standby_role_config, transit_listener, yielding_handshake,
 };
+use super::{returned_adapters, spawn_acceptors};
 
 /// Hard bound for the live target-plan case.
 const CASE: Duration = Duration::from_secs(120);

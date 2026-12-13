@@ -16,9 +16,9 @@ use iroh::{
 use shaar_p2p::{
     HitCounts, HitHandle, HitSilence, HitTransport, Reject, hit_custom_addr, hit_endpoint,
 };
+use tokio::net::UdpSocket;
 #[cfg(test)]
 use tokio::sync::Notify;
-use tokio::net::UdpSocket;
 
 use super::ygg::custom_only_builder;
 use crate::identity::{Identity, PeerKey};

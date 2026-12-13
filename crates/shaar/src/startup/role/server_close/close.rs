@@ -444,11 +444,7 @@ pub(in crate::startup::role) async fn close_parts(
     // lock-and-release per entry, never held across an await).
     for (id, mut adapter) in parts.overlay.take_adapters() {
         let close_failed = adapter.close().await.is_err();
-        crate::startup::role::server::overlay::return_adapter(
-            &parts.overlay_returned,
-            id,
-            adapter,
-        );
+        crate::startup::role::server::overlay::return_adapter(&parts.overlay_returned, id, adapter);
         if close_failed {
             first_error.get_or_insert(StartupError::Close {
                 stage: "overlay-close",

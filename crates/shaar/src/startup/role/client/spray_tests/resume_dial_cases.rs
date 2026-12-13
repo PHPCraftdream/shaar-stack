@@ -19,10 +19,7 @@ use std::{
 };
 
 use iroh_base::PublicKey;
-use tokio::{
-    net::UdpSocket,
-    sync::watch,
-};
+use tokio::{net::UdpSocket, sync::watch};
 
 use super::*;
 use crate::identity::{Identity, PeerKey};
