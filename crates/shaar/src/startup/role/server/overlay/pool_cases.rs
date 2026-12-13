@@ -15,8 +15,8 @@
 //! under `tokio::time::timeout`.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
@@ -30,7 +30,7 @@ use crate::startup::role::RoleOptions;
 use crate::startup::role::server::ServerRole;
 
 use super::tests::{
-    WAIT, ScriptedAdapter, client_endpoint, echo_target, marked, pong_handler, probing_handshake,
+    ScriptedAdapter, WAIT, client_endpoint, echo_target, marked, pong_handler, probing_handshake,
     shared_endpoint, standby_role_config, transit_listener, try_exchange, yielding_handshake,
 };
 
@@ -216,7 +216,9 @@ async fn foreign_pool_only_refusal() {
         events.clone(),
     )
     .expect("the standby role builds")
-    .with_overlay_adapter(Box::new(ScriptedAdapter::quic(3, yielding_handshake(rx3)).0))
+    .with_overlay_adapter(Box::new(
+        ScriptedAdapter::quic(3, yielding_handshake(rx3)).0,
+    ))
     .expect("adapter 3 registers")
     .with_handler(pong_handler(Arc::clone(&calls)));
     role.start().await.expect("the real role starts");

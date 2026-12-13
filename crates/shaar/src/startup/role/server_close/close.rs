@@ -117,8 +117,7 @@ pub(in crate::startup::role) struct ServerParts {
     /// The tracked acceptor tasks, at most `MAX_BACKUPS` (8) of them (one per
     /// registered adapter); joined under a shared total deadline by the
     /// joined close, with aborted handles sharing one abort-grace deadline.
-    pub(in crate::startup::role) acceptors:
-        crate::startup::role::server::overlay::AcceptorTasks,
+    pub(in crate::startup::role) acceptors: crate::startup::role::server::overlay::AcceptorTasks,
     /// Set once every acceptor ended, which disables the acceptor arm of the
     /// accept loop, exactly like `hits_down` for the hit arm.
     pub(in crate::startup::role) acceptors_down: bool,
@@ -345,8 +344,7 @@ pub(in crate::startup::role) async fn close_parts(
     let acceptor_deadline = tokio::time::Instant::now() + OVERLAY_ACCEPTOR_TOTAL_BOUND;
     let abort_grace_deadline = acceptor_deadline + OVERLAY_ACCEPTOR_ABORT_GRACE;
     for mut task in parts.acceptors.drain(..) {
-        let close_failed = match tokio::time::timeout_at(acceptor_deadline, &mut task).await
-        {
+        let close_failed = match tokio::time::timeout_at(acceptor_deadline, &mut task).await {
             // Total deadline exceeded: the acceptor's own close hung.
             // Degrade to abort — the adapter stays unclosed — and record it
             // truthfully. The aborted handle is not discarded while its

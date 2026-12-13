@@ -5,8 +5,8 @@
 //! close runs every adapter close exactly once. (The positive dispatch and
 //! refusal cases live in `role_cases` on the real `ServerRole` path.)
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tokio::sync::{Semaphore, watch};
@@ -20,10 +20,10 @@ use crate::startup::role::server::dispatch::{Dispatcher, ServicePlan, admit_or_r
 use crate::startup::role::server::serve::drive_loop;
 
 use super::tests::{
-    WAIT, ScriptedAdapter, client_endpoint, fixture_parts, marked, pong_handler, probing_handshake,
+    ScriptedAdapter, WAIT, client_endpoint, fixture_parts, marked, pong_handler, probing_handshake,
     shared_endpoint,
 };
-use super::{spawn_acceptors, AcceptorMessage};
+use super::{AcceptorMessage, spawn_acceptors};
 
 /// Turns red if an adapter could obtain a second admission slot while a
 /// native session holds the one shared final slot: the shared pool must
@@ -170,12 +170,7 @@ async fn shared_slot_competition() {
         let admitted_events = events
             .snapshot()
             .into_iter()
-            .filter(|event| {
-                matches!(
-                    event,
-                    crate::startup::role::RoleEvent::SessionAdmitted(_)
-                )
-            })
+            .filter(|event| matches!(event, crate::startup::role::RoleEvent::SessionAdmitted(_)))
             .count();
         assert_eq!(admitted_events, 1, "no second session was admitted");
         let _ = shutdown_tx.send(());
@@ -188,11 +183,7 @@ async fn shared_slot_competition() {
     // Only now may the dialing side go away, so the sole permit stays held
     // through every capacity assertion above.
     drop(native_client_session.take());
-    assert_eq!(
-        parts.sessions.len(),
-        1,
-        "only the native session is live"
-    );
+    assert_eq!(parts.sessions.len(), 1, "only the native session is live");
     while let Some(joined) = timeout(WAIT, parts.sessions.join_next())
         .await
         .expect("the native session drains in time")
@@ -244,12 +235,9 @@ async fn joined_adapter_close() {
         builder.build(),
         watch::channel(false),
     );
-    let outcome = timeout(
-        WAIT,
-        crate::startup::role::server_close::close_parts(parts),
-    )
-    .await
-    .expect("the joined close finishes in time");
+    let outcome = timeout(WAIT, crate::startup::role::server_close::close_parts(parts))
+        .await
+        .expect("the joined close finishes in time");
     assert!(outcome.is_ok(), "{outcome:?}");
     assert_eq!(
         closes_first.load(Ordering::SeqCst),

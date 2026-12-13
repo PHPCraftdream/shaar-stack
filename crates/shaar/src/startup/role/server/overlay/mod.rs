@@ -232,11 +232,7 @@ pub(in crate::startup::role) async fn acceptor_task(
 pub(in crate::startup::role) fn spawn_acceptors(
     overlay: &mut crate::path::AdapterRegistry,
     slots: &std::sync::Arc<tokio::sync::Semaphore>,
-) -> (
-    AcceptorReceiver,
-    watch::Sender<bool>,
-    AcceptorTasks,
-) {
+) -> (AcceptorReceiver, watch::Sender<bool>, AcceptorTasks) {
     let (results, receiver) = mpsc::channel(ACCEPTOR_CHANNEL_CAP);
     let (stop, stop_rx) = watch::channel(false);
     let mut tasks = AcceptorTasks::new();

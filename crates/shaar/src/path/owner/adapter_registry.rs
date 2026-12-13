@@ -138,7 +138,9 @@ impl AdapterRegistry {
         &mut self,
         index: usize,
     ) -> Option<(BackupId, &mut (dyn OverlayAdapter + 'static))> {
-        self.adapters.get_mut(index).map(|(id, adapter)| (*id, adapter.as_mut()))
+        self.adapters
+            .get_mut(index)
+            .map(|(id, adapter)| (*id, adapter.as_mut()))
     }
 
     /// The ids of every registered adapter, ascending rank order (test

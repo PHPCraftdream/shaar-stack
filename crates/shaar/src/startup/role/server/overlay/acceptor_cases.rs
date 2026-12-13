@@ -16,8 +16,8 @@
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use tokio::sync::{Semaphore, oneshot, watch};
@@ -33,7 +33,7 @@ use crate::startup::role::RoleOptions;
 use crate::startup::role::server::ServerRole;
 
 use super::tests::{
-    WAIT, AlwaysReadyAdapter, client_endpoint, echo_target, exchange, marked, standby_role_config,
+    AlwaysReadyAdapter, WAIT, client_endpoint, echo_target, exchange, marked, standby_role_config,
     transit_listener,
 };
 

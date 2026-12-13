@@ -9,8 +9,8 @@
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use shaar_ygg::{YggConfig, YggError, YggTransport};
@@ -31,7 +31,7 @@ use crate::startup::role::server::ServerParts;
 use crate::startup::role::server::ServerRole;
 use crate::startup::role::{RoleEventLog, RoleOptions, StreamHandler};
 
-use super::{spawn_acceptors, AcceptorMessage};
+use super::{AcceptorMessage, spawn_acceptors};
 
 /// Bounded wait for one fixture step.
 pub(super) const WAIT: Duration = Duration::from_secs(20);
@@ -56,7 +56,9 @@ pub(super) async fn shared_endpoint(
     SignaledEndpoint::bind_native_for_tests_with_allowlist(
         identity,
         "127.0.0.1:0".parse().expect("the loopback bind address"),
-        "127.0.0.1:0".parse().expect("the loopback signaling address"),
+        "127.0.0.1:0"
+            .parse()
+            .expect("the loopback signaling address"),
         Allowlist::new(allowed).expect("the allowlist builds"),
         limits,
         Some(slots),
@@ -131,7 +133,10 @@ pub(super) async fn exchange(client: &mut Session, request: &[u8]) -> Vec<u8> {
     stream.write_all(request).await.expect("the client writes");
     stream.shutdown().await.expect("the client half-closes");
     let mut reply = Vec::new();
-    stream.read_to_end(&mut reply).await.expect("the client reads");
+    stream
+        .read_to_end(&mut reply)
+        .await
+        .expect("the client reads");
     reply
 }
 
@@ -182,10 +187,8 @@ pub(super) fn probing_handshake(
             let mut endpoint = shared_endpoint(&probe_identity, &[dialer_key], limits, slots).await;
             let address = endpoint.local_addr();
             let mut dialer = client_endpoint(&dialer_identity, &[probe_key], limits).await;
-            let (accepted, _dialed) = tokio::join!(
-                endpoint.accept(),
-                dialer.connect(probe_key, address),
-            );
+            let (accepted, _dialed) =
+                tokio::join!(endpoint.accept(), dialer.connect(probe_key, address),);
             match accepted {
                 Ok(session) => Ok(session),
                 Err(NetworkError::Capacity) => Err(AdapterError::Capacity),
@@ -253,7 +256,11 @@ impl ScriptedAdapter {
 
     /// One adapter that yields one `Bytes` bearer of `payload` at once.
     pub(super) fn bytes(id: u8, payload: &[u8]) -> (Self, Arc<AtomicUsize>) {
-        Self::gated_stream(id, std::io::Cursor::new(payload.to_vec()), watch::channel(true).1)
+        Self::gated_stream(
+            id,
+            std::io::Cursor::new(payload.to_vec()),
+            watch::channel(true).1,
+        )
     }
 
     /// One adapter that yields one `Bytes` bearer carrying `stream` at once.
@@ -382,7 +389,10 @@ impl OverlayAdapter for ScriptedAdapter {
 /// A currently free loopback TCP port for the signaling bind.
 pub(super) fn reserve_tcp_port() -> u16 {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("the signaling probe binds");
-    listener.local_addr().expect("the signaling probe address").port()
+    listener
+        .local_addr()
+        .expect("the signaling probe address")
+        .port()
 }
 
 /// A currently free loopback UDP port for the mainline bind.

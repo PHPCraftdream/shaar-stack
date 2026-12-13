@@ -17,8 +17,8 @@
 //! observation under `tokio::time::timeout`.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tokio::sync::{Semaphore, mpsc, oneshot};
@@ -33,9 +33,9 @@ use crate::startup::role::RoleOptions;
 use crate::startup::role::server::ServerRole;
 
 use super::tests::{
-    WAIT, ScriptedAdapter, client_endpoint, echo_target, exchange, marked,
-    signaling_pending_handshake, pong_handler, shared_endpoint, standby_role_config,
-    transit_listener, try_exchange, yielding_handshake,
+    ScriptedAdapter, WAIT, client_endpoint, echo_target, exchange, marked, pong_handler,
+    shared_endpoint, signaling_pending_handshake, standby_role_config, transit_listener,
+    try_exchange, yielding_handshake,
 };
 
 /// Hard bound for one whole live-role case.
@@ -115,9 +115,13 @@ async fn two_adapter_dispatch() {
         events.clone(),
     )
     .expect("the standby role builds")
-    .with_overlay_adapter(Box::new(ScriptedAdapter::quic(3, yielding_handshake(rx3)).0))
+    .with_overlay_adapter(Box::new(
+        ScriptedAdapter::quic(3, yielding_handshake(rx3)).0,
+    ))
     .expect("adapter 3 registers")
-    .with_overlay_adapter(Box::new(ScriptedAdapter::quic(4, yielding_handshake(rx4)).0))
+    .with_overlay_adapter(Box::new(
+        ScriptedAdapter::quic(4, yielding_handshake(rx4)).0,
+    ))
     .expect("adapter 4 registers")
     .with_handler(pong_handler(Arc::clone(&calls)));
     role.start().await.expect("the real role starts");
@@ -147,16 +151,14 @@ async fn two_adapter_dispatch() {
                 client3.connect(server_key, carrier_address),
                 carrier.accept(),
             );
-            let client_session3 =
-                client_session3.expect("client 3 dials the carrier endpoint");
+            let client_session3 = client_session3.expect("client 3 dials the carrier endpoint");
             tx3.try_send(server_session3.expect("the carrier accepts 3"))
                 .expect("handshake 3 receives its session");
             let (client_session4, server_session4) = tokio::join!(
                 client4.connect(server_key, carrier_address),
                 carrier.accept(),
             );
-            let client_session4 =
-                client_session4.expect("client 4 dials the carrier endpoint");
+            let client_session4 = client_session4.expect("client 4 dials the carrier endpoint");
             tx4.try_send(server_session4.expect("the carrier accepts 4"))
                 .expect("handshake 4 receives its session");
             (client_session3, client_session4)
@@ -221,7 +223,11 @@ async fn two_adapter_dispatch() {
         })
         .collect();
     labels.sort_unstable();
-    assert_eq!(labels, vec![3, 4], "the exact worker-completion labels: {labels:?}");
+    assert_eq!(
+        labels,
+        vec![3, 4],
+        "the exact worker-completion labels: {labels:?}"
+    );
     assert_eq!(
         accepts.load(Ordering::SeqCst),
         0,
@@ -271,9 +277,13 @@ async fn refusal_scenario(handler: bool, server_seed: u8, transit_port: u16) {
         events.clone(),
     )
     .expect("the standby role builds")
-    .with_overlay_adapter(Box::new(ScriptedAdapter::quic(5, yielding_handshake(rx5)).0))
+    .with_overlay_adapter(Box::new(
+        ScriptedAdapter::quic(5, yielding_handshake(rx5)).0,
+    ))
     .expect("adapter 5 registers")
-    .with_overlay_adapter(Box::new(ScriptedAdapter::quic(7, yielding_handshake(rx7)).0))
+    .with_overlay_adapter(Box::new(
+        ScriptedAdapter::quic(7, yielding_handshake(rx7)).0,
+    ))
     .expect("adapter 7 registers")
     .with_overlay_adapter(Box::new(ScriptedAdapter::stream(9, bytes_client).0))
     .expect("adapter 9 registers");
@@ -286,8 +296,13 @@ async fn refusal_scenario(handler: bool, server_seed: u8, transit_port: u16) {
         .expect("the live role exposes its admission pool");
     // A foreign Server's own session: recorded provenance of another local
     // Server (the stranger's endpoint and its own pool).
-    let mut foreign =
-        shared_endpoint(&stranger, &[client_key], limits, Arc::new(Semaphore::new(4))).await;
+    let mut foreign = shared_endpoint(
+        &stranger,
+        &[client_key],
+        limits,
+        Arc::new(Semaphore::new(4)),
+    )
+    .await;
     // This Server's own pool with a peer OUTSIDE the dispatcher allowlist.
     let mut own_shared = shared_endpoint(&server, &[extra_key], limits, slots).await;
     let foreign_address = foreign.local_addr();
@@ -307,16 +322,14 @@ async fn refusal_scenario(handler: bool, server_seed: u8, transit_port: u16) {
                 foreign_client.connect(stranger_key, foreign_address),
                 foreign.accept(),
             );
-            let dialed_foreign =
-                dialed_foreign.expect("the client dials the foreign server");
+            let dialed_foreign = dialed_foreign.expect("the client dials the foreign server");
             tx5.try_send(foreign_session.expect("the foreign server accepts"))
                 .expect("handshake 5 receives its session");
             let (dialed_own, own_session) = tokio::join!(
                 extra_client.connect(server_key, own_shared_address),
                 own_shared.accept(),
             );
-            let dialed_own =
-                dialed_own.expect("the extra peer dials the shared endpoint");
+            let dialed_own = dialed_own.expect("the extra peer dials the shared endpoint");
             tx7.try_send(own_session.expect("the shared endpoint accepts"))
                 .expect("handshake 7 receives its session");
             (dialed_foreign, dialed_own)
@@ -339,10 +352,7 @@ async fn refusal_scenario(handler: bool, server_seed: u8, transit_port: u16) {
         // `run` future so a real OPEN is actually attempted; the terminal
         // `closed()` observation below is only separate confirmation.
         timeout(WAIT, async {
-            for (label, refused) in [
-                ("foreign", &mut dialed_foreign),
-                ("own", &mut dialed_own),
-            ] {
+            for (label, refused) in [("foreign", &mut dialed_foreign), ("own", &mut dialed_own)] {
                 let mut attempt = std::pin::pin!(try_exchange(refused, b"refused"));
                 let outcome = tokio::select! {
                     attempt = &mut attempt => attempt,
@@ -457,7 +467,9 @@ async fn target_plan_reaches_the_target() {
         events.clone(),
     )
     .expect("the standby role builds")
-    .with_overlay_adapter(Box::new(ScriptedAdapter::quic(3, yielding_handshake(rx3)).0))
+    .with_overlay_adapter(Box::new(
+        ScriptedAdapter::quic(3, yielding_handshake(rx3)).0,
+    ))
     .expect("adapter 3 registers");
     role.start().await.expect("the real role starts");
     let slots = role
@@ -643,4 +655,3 @@ async fn pending_handshake_interleaving() {
     role.shutdown().await.expect("the role closes");
     transit.close().await.expect("the transit listener closes");
 }
-

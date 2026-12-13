@@ -43,10 +43,7 @@ pub(crate) enum AdapterError {
     /// The remote identity does not match the expected peer.
     #[cfg_attr(
         not(test),
-        expect(
-            dead_code,
-            reason = "built and matched only by the path adapter tests"
-        )
+        expect(dead_code, reason = "built and matched only by the path adapter tests")
     )]
     PeerMismatch,
     /// The peer was denied by the adapter's own admission.
@@ -58,10 +55,7 @@ pub(crate) enum AdapterError {
     /// The handshake bytes or the negotiated protocol were invalid.
     #[cfg_attr(
         not(test),
-        expect(
-            dead_code,
-            reason = "built and matched only by the path adapter tests"
-        )
+        expect(dead_code, reason = "built and matched only by the path adapter tests")
     )]
     Protocol,
     /// The adapter's circuit or retry budget is spent.
@@ -525,11 +519,10 @@ mod adapter_tests {
         ));
         assert_eq!(Instant::now(), deadline);
 
-        let handshake: QuicHandshake = Box::new(
-            move |_deadline: Instant, _slots: super::AdmissionSlots| {
+        let handshake: QuicHandshake =
+            Box::new(move |_deadline: Instant, _slots: super::AdmissionSlots| {
                 Box::pin(std::future::ready(Err(AdapterError::Protocol)))
-            },
-        );
+            });
         let capability = Bearer::Quic(super::QuicPath::new(handshake));
         let Bearer::Quic(path) = capability else {
             unreachable!("constructed a quic bearer");

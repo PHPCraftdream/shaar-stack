@@ -24,9 +24,9 @@ use super::server_close::{RELAY_RESERVE_ATTEMPTS, ServerCloseContinuation, reser
 use crate::config::{Fallback, ServerConfig};
 use crate::identity::{AddressKey, Identity, PeerKey};
 use crate::network::{Allowlist, Limits, SignaledEndpoint};
-use crate::path::{AdapterError, AdapterRegistryBuilder, BackupId, OverlayAdapter};
 #[cfg(test)]
 use crate::path::PathKind;
+use crate::path::{AdapterError, AdapterRegistryBuilder, BackupId, OverlayAdapter};
 use crate::startup::StartupError;
 use crate::startup::facade::{BudgetError, SdkError, ServerBudget, attach_config_budget};
 use crate::startup::preflight::{preflight_server, resolve::resolve_network};
@@ -50,8 +50,7 @@ mod serve;
 /// unbounded. Defined here (not in the private `server_close` module) so the
 /// close path references it through this module path.
 #[cfg(test)]
-pub(in crate::startup::role) type WorkerLabelLog =
-    std::sync::Arc<std::sync::Mutex<Vec<PathKind>>>;
+pub(in crate::startup::role) type WorkerLabelLog = std::sync::Arc<std::sync::Mutex<Vec<PathKind>>>;
 
 /// Retained server phase; owners live in the phase, so cancellation loses nothing.
 enum ServerPhase {
