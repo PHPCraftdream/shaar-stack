@@ -60,13 +60,15 @@ impl AdmissionSlots {
 /// permit, held for the lifetime of one authenticated [`Session`] (dropping it
 /// releases the slot). No raw permit accessor is exposed — the permit moves
 /// straight into a `Session` at construction.
-pub(crate) struct AdmissionPermit(OwnedSemaphorePermit);
+pub(crate) struct AdmissionPermit {
+    _permit: OwnedSemaphorePermit,
+}
 
 impl AdmissionPermit {
     /// Wraps the raw owned permit exactly once, at acquisition. Private to the
     /// `network` module subtree: only the admission acquisition paths wrap one.
     fn of_raw(permit: OwnedSemaphorePermit) -> Self {
-        Self(permit)
+        Self { _permit: permit }
     }
 }
 // The handover of a birthday-trial hit into a session (leaf BDAY-2c), used by both roles.

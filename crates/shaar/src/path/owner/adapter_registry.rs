@@ -63,7 +63,7 @@ pub(crate) struct AdapterRegistry {
 // Production use (ADAPTER-B4): the live ingress drives `is_empty`, `len` and
 // `take_adapters` (one acceptor task per moved-out adapter), and a close that
 // starts before the acceptors were spawned drives `iter_mut` over any adapters
-// still here; only `contains`, `get_mut`, `slot_mut` and `ids` stay test-only
+// still here; only `contains`, `get_mut` and `ids` stay test-only
 // and carry their own scoped `expect(dead_code)` below.
 impl AdapterRegistry {
     /// How many adapters are enabled.
@@ -117,7 +117,7 @@ impl AdapterRegistry {
         not(test),
         expect(
             dead_code,
-            reason = "exercised by the path adapter tests; the accept loop uses the fair `slot_mut` cursor instead"
+            reason = "exercised by the path adapter tests; the accept loops own their adapters directly"
         )
     )]
     pub(crate) fn get_mut(&mut self, id: BackupId) -> Option<&mut (dyn OverlayAdapter + 'static)> {
@@ -136,25 +136,6 @@ impl AdapterRegistry {
     /// before the acceptors were spawned closes the adapters still here.
     pub(crate) fn take_adapters(&mut self) -> Vec<(BackupId, Box<dyn OverlayAdapter>)> {
         std::mem::take(&mut self.adapters)
-    }
-
-    /// The adapter at `index` with its id, for a fair rotation sweep of the
-    /// registry: the sweep visits every position once per turn, so a
-    /// continuously ready lower rank cannot starve a higher one.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the live acceptors own their adapters directly; exercised by the overlay tests"
-        )
-    )]
-    pub(crate) fn slot_mut(
-        &mut self,
-        index: usize,
-    ) -> Option<(BackupId, &mut (dyn OverlayAdapter + 'static))> {
-        self.adapters
-            .get_mut(index)
-            .map(|(id, adapter)| (*id, adapter.as_mut()))
     }
 
     /// The ids of every registered adapter, ascending rank order (test

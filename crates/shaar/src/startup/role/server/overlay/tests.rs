@@ -118,12 +118,12 @@ pub(super) enum ExchangeAttempt {
     /// `open_stream` answered the typed `ForwardError::LimitReached` (wire
     /// status 3): the peer's stream budget refused the OPEN. This alone is
     /// the positive typed refusal receipt.
-    TypedLimitRefusal(String),
+    TypedLimitRefusal,
     /// `open_stream` answered any other error. The failing stage is
     /// unobservable, so this is NOT a refusal proof by itself; refusal is
     /// proven server-side: zero handler entries, zero target accepts, plus
     /// the terminal close of the dialed session.
-    AmbiguousOpenFailure(String),
+    AmbiguousOpenFailure,
     /// `open_stream` SUCCEEDED (the server sent READY): the request reached
     /// the service, so this is a failed oracle. The caller must panic.
     OpenedReady,
@@ -135,10 +135,8 @@ pub(super) enum ExchangeAttempt {
 pub(super) async fn refusal_receipt(client: &Session) -> ExchangeAttempt {
     match client.open_stream().await {
         Ok(_stream) => ExchangeAttempt::OpenedReady,
-        Err(error @ ForwardError::LimitReached) => {
-            ExchangeAttempt::TypedLimitRefusal(format!("{error:?}"))
-        }
-        Err(error) => ExchangeAttempt::AmbiguousOpenFailure(format!("{error:?}")),
+        Err(ForwardError::LimitReached) => ExchangeAttempt::TypedLimitRefusal,
+        Err(_) => ExchangeAttempt::AmbiguousOpenFailure,
     }
 }
 
@@ -578,7 +576,7 @@ pub(super) async fn stop_echo_target(target: EchoTarget) {
         .await
         .expect("the echo accept loop joins");
     while let Some(handler) = handlers.join_next().await {
-        let _ = handler.expect("the echo connection handler joins");
+        handler.expect("the echo connection handler joins");
     }
 }
 
@@ -605,16 +603,14 @@ fn adapters_require_standby_and_reject_reserved_ids() {
     let error = {
         let mut role = role_with("signal");
         role.with_overlay_adapter(Box::new(ScriptedAdapter::bytes(5, b"x").0))
-            .err()
-            .expect("the signal fallback refuses adapters")
+            .expect_err("the signal fallback refuses adapters")
     };
     assert!(matches!(error, AdapterError::InvalidConfig(_)), "{error:?}");
     for raw in [BackupId::YGGDRASIL.raw(), 2_u8] {
         let error = {
             let mut role = role_with("standby");
             role.with_overlay_adapter(Box::new(ScriptedAdapter::bytes(raw, b"x").0))
-                .err()
-                .expect("the reserved backup id is refused")
+                .expect_err("the reserved backup id is refused")
         };
         assert!(matches!(error, AdapterError::InvalidConfig(_)), "{error:?}");
     }

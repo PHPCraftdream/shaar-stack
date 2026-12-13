@@ -284,8 +284,8 @@ async fn foreign_pool_only_refusal() {
         // answered READY, so the request reached the service and the
         // oracle fails — no application write is issued for it.
         match receipt {
-            ExchangeAttempt::TypedLimitRefusal(_) => {}
-            ExchangeAttempt::AmbiguousOpenFailure(_) => {}
+            ExchangeAttempt::TypedLimitRefusal => {}
+            ExchangeAttempt::AmbiguousOpenFailure => {}
             ExchangeAttempt::OpenedReady => panic!(
                 "the foreign-pool open_stream succeeded (server sent READY): the request reached the service"
             ),

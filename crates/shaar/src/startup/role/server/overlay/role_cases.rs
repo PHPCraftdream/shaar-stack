@@ -418,8 +418,8 @@ async fn refusal_scenario(handler: bool, server_seed: u8, transit_port: u16) {
                 // `open_stream` means the server answered READY, so the
                 // request reached the service and the oracle fails.
                 match receipt {
-                    ExchangeAttempt::TypedLimitRefusal(_) => {}
-                    ExchangeAttempt::AmbiguousOpenFailure(_) => {}
+                    ExchangeAttempt::TypedLimitRefusal => {}
+                    ExchangeAttempt::AmbiguousOpenFailure => {}
                     ExchangeAttempt::OpenedReady => panic!(
                         "the {label} open_stream succeeded (server sent READY): the request reached the service"
                     ),

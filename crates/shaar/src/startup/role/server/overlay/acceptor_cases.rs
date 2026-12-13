@@ -462,11 +462,8 @@ async fn multi_acceptor_fairness() {
                 tokio::select! {
                     data = &mut exchange, if reply.is_none() => {
                         reply = Some(data);
-                        if refusal.is_some() {
-                            return (
-                                reply.expect("the pong reply"),
-                                refusal.expect("the fresh refusal"),
-                            );
+                        if let Some(fresh) = refusal.take() {
+                            return (reply.take().expect("the pong reply"), fresh);
                         }
                     }
                     event = events.wait_after(exchange_cursor, |event| matches!(
@@ -474,11 +471,8 @@ async fn multi_acceptor_fairness() {
                         RoleEvent::OverlayRefused(id) if id.raw() == 3
                     )), if refusal.is_none() => {
                         refusal = Some(event);
-                        if reply.is_some() {
-                            return (
-                                reply.expect("the pong reply"),
-                                refusal.expect("the fresh refusal"),
-                            );
+                        if let Some(pong) = reply.take() {
+                            return (pong, refusal.take().expect("the fresh refusal"));
                         }
                     }
                     outcome = &mut run => {
