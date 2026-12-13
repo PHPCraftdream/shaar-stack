@@ -353,8 +353,14 @@ impl ScriptedAdapter {
     }
 }
 
-/// A deterministically ALWAYS-ready adapter: every acceptance attempt
-/// completes at once with a fresh `Bytes` bearer (the duplex halves are
+/// The pause of one acceptance of [`AlwaysReadyAdapter`]. A real adapter always waits
+/// for I/O; an unpaced producer monopolised the workers on a loaded runner (a run with
+/// six million rejected sessions and a 389 MB captured log) and starved the QUIC
+/// handshake of the case under test, so the pressure stays continuous but cooperative.
+const PRODUCER_PERIOD: Duration = Duration::from_millis(1);
+
+/// A continuously ready adapter: every acceptance attempt completes after one
+/// [`PRODUCER_PERIOD`] with a fresh `Bytes` bearer (the duplex halves are
 /// dropped immediately, so the bearer reads EOF), counting each attempt in
 /// `sweeps`. It is the starvation pressure of the acceptor fairness
 /// oracle: a lower rank that stays ready across every sweep.
@@ -398,7 +404,10 @@ impl OverlayAdapter for AlwaysReadyAdapter {
     ) -> Pin<Box<dyn Future<Output = Result<Bearer, AdapterError>> + Send + '_>> {
         self.sweeps.fetch_add(1, Ordering::SeqCst);
         let (_peer, served) = tokio::io::duplex(8);
-        Box::pin(async move { Ok(Bearer::Bytes(Box::new(served))) })
+        Box::pin(async move {
+            tokio::time::sleep(PRODUCER_PERIOD).await;
+            Ok(Bearer::Bytes(Box::new(served)))
+        })
     }
 
     fn close(&mut self) -> Pin<Box<dyn Future<Output = Result<(), AdapterError>> + Send + '_>> {
