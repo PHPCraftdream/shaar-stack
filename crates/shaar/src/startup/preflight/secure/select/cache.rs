@@ -29,20 +29,11 @@ struct Entry {
     /// application freshness so a fresh hit never reports weekly freshness
     /// (or an extended TTL) through `VerifiedAddress.ttl_secs`.
     ttl_expiry_ms: i128,
-}
-
-/// Eviction policy of one cache instance. The B1 default (`new`) — and the
-/// STEADY STATE of a cache with NO imported snapshot — expires the SOONEST
-/// DNS-TTL expiry. A NON-EMPTY imported snapshot flips the instance to the
-/// persisted oldest-agreement order inside [`AnswerCache::restore`] and KEEPS
-/// it for the lifetime of that cache, so a reload never discards the newest
-/// agreement — neither during the import itself nor on any later cap insert
-/// (a new tiny-TTL agreement must never be evicted before an older one).
-/// An empty import changes nothing: no snapshot preserves B1 exactly.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Eviction {
-    TtlExpiry,
-    OldestAgreement,
+    /// The persisted Unix agreement SECONDS of an IMPORTED entry, stored
+    /// verbatim and re-exported UNCHANGED on every future export — whatever
+    /// the wall-minus-monotonic offset does between import and export.
+    /// `None` for live agreements, which rebase at export time.
+    saved_unix_secs: Option<u64>,
 }
 
 /// The bounded positive cache keyed by queried name. Visibility reaches the
@@ -51,14 +42,12 @@ enum Eviction {
 /// tests exercise its exact boundary semantics.
 pub(in crate::startup::preflight) struct AnswerCache {
     entries: HashMap<String, Entry>,
-    eviction: Eviction,
 }
 
 impl AnswerCache {
     pub(in crate::startup::preflight) fn new() -> Self {
         Self {
             entries: HashMap::new(),
-            eviction: Eviction::TtlExpiry,
         }
     }
 
@@ -123,11 +112,35 @@ impl AnswerCache {
         let Some(ttl_expiry_ms) = agreed_at_ms.checked_add(u64::from(capped_secs) * 1_000) else {
             return;
         };
-        self.store(name, address, i128::from(agreed_at_ms), i128::from(ttl_expiry_ms));
+        self.store(name, address, i128::from(agreed_at_ms), i128::from(ttl_expiry_ms), None);
+    }
+
+    /// The ONE explicit conversion path from a VALIDATED persisted row's
+    /// `u64` Unix-millisecond timestamp to the ENGINE cache's signed `i128`
+    /// coordinate: the row enters the cache here, rebased by the
+    /// wall-minus-monotonic offset captured at import, and nowhere else.
+    /// A negative result is legitimate: an entry agreed before the clock's
+    /// zero keeps its true (signed) age.
+    fn engine_coordinate(unix_agreed_ms: u64, offset_ms: i128) -> i128 {
+        i128::from(unix_agreed_ms) - offset_ms
+    }
+
+    /// The wall-minus-monotonic offset (Unix now minus engine now), sampled
+    /// ONCE per import and ONCE per export batch: every row of the batch
+    /// converts through the SAME value.
+    fn wall_minus_monotonic_offset(unix_now_ms: u64, engine_now_ms: u64) -> i128 {
+        i128::from(unix_now_ms.saturating_sub(engine_now_ms))
     }
 
     /// Bounded insertion shared by live agreements and restored entries.
-    fn store(&mut self, name: &str, address: Ipv4Addr, agreed_at_ms: i128, ttl_expiry_ms: i128) {
+    fn store(
+        &mut self,
+        name: &str,
+        address: Ipv4Addr,
+        agreed_at_ms: i128,
+        ttl_expiry_ms: i128,
+        saved_unix_secs: Option<u64>,
+    ) {
         if self.entries.len() >= MAX_ENTRIES && !self.entries.contains_key(name) {
             self.evict_one();
         }
@@ -137,33 +150,23 @@ impl AnswerCache {
                 address,
                 agreed_at_ms,
                 ttl_expiry_ms,
+                saved_unix_secs,
             },
         );
     }
 
-    /// Drop one entry at the cache cap, by the instance's policy: the B1
-    /// default expires the SOONEST DNS-TTL expiry; the persisted-snapshot
-    /// policy drops the OLDEST AGREEMENT first, ties broken by the soonest
-    /// DNS TTL expiry so equal-age entries stay deterministic. Under the
-    /// persisted policy the key is deliberately NOT the bare TTL expiry: a
-    /// NEW agreement can carry a tiny DNS TTL whose absolute expiry is
-    /// earlier than an OLD agreement's capped expiry, and expiring by TTL
-    /// alone would discard the newest agreement data (exactly what persisted
-    /// snapshots must not lose). `agreed_at_ms` stays reserved for
-    /// age/freshness and stale decisions only; this is eviction policy, not
-    /// freshness.
+    /// Drop one entry at the cache cap: ALWAYS B1's original policy — the
+    /// entry with the SOONEST DNS-TTL expiry goes first, for live caches
+    /// and imported-into caches alike (there is NO persistent eviction
+    /// state; the import's oldest-first ordering lives only inside the
+    /// import, and the export's newest-16 truncation lives only inside the
+    /// export).
     fn evict_one(&mut self) {
-        let victim = match self.eviction {
-            Eviction::TtlExpiry => self
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.ttl_expiry_ms),
-            Eviction::OldestAgreement => self
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| (entry.agreed_at_ms, entry.ttl_expiry_ms)),
-        }
-        .map(|(name, _)| name.clone());
+        let victim = self
+            .entries
+            .iter()
+            .min_by_key(|(_, entry)| entry.ttl_expiry_ms)
+            .map(|(name, _)| name.clone());
         if let Some(name) = victim {
             self.entries.remove(&name);
         }
@@ -174,56 +177,85 @@ impl AnswerCache {
         self.entries.clear();
     }
 
-    /// Export every entry for persistence: (name, address, live agreement
-    /// time in ENGINE-clock milliseconds — the engine's export entry point
-    /// rebases this onto Unix milliseconds before anything reaches disk).
-    /// The coordinate is SIGNED: an imported entry older than the clock's
-    /// zero exports back to its ORIGINAL Unix time through that rebasing.
-    /// The agreed DNS TTL is deliberately NOT exported: the persisted
-    /// schema's approved field set is version, catalog fingerprint,
-    /// canonical name, public IPv4, and Unix agreement seconds only, so a
-    /// reload cannot reproduce the TTL countdown and uses the capped
-    /// maximum instead (documented reload gap).
-    pub(in crate::startup::preflight) fn export(&self) -> Vec<(String, Ipv4Addr, i128)> {
-        self.entries
+    /// Export entries for persistence as persisted Unix-millisecond rows.
+    /// The wall-minus-monotonic offset is sampled ONCE per export batch and
+    /// every LIVE entry rebases through that single value; IMPORTED entries
+    /// skip the rebase entirely and export their SAVED original Unix
+    /// seconds VERBATIM — an offset that drifted between import and export
+    /// never moves them. When there are more than [`MAX_ENTRIES`] rows, the
+    /// entries with the OLDEST Unix agreement times are dropped first (the
+    /// newest 16 agreements survive); this ordering lives ONLY here, never
+    /// as cache state. The agreed DNS TTL is deliberately NOT exported: the
+    /// persisted schema's approved field set is version, catalog
+    /// fingerprint, canonical name, public IPv4, and Unix agreement seconds
+    /// only, so a reload cannot reproduce the TTL countdown and uses the
+    /// capped maximum instead (documented reload gap).
+    pub(in crate::startup::preflight) fn export(
+        &self,
+        unix_now_ms: u64,
+        engine_now_ms: u64,
+    ) -> Vec<(String, Ipv4Addr, u64)> {
+        let offset = Self::wall_minus_monotonic_offset(unix_now_ms, engine_now_ms);
+        let mut rows: Vec<_> = self
+            .entries
             .iter()
-            .map(|(name, entry)| (name.clone(), entry.address, entry.agreed_at_ms))
-            .collect()
+            .filter_map(|(name, entry)| {
+                let unix_ms = match entry.saved_unix_secs {
+                    Some(secs) => secs.checked_mul(1_000)?,
+                    None => u64::try_from(entry.agreed_at_ms + offset).ok()?,
+                };
+                Some((name.clone(), entry.address, unix_ms))
+            })
+            .collect();
+        // Stable sort oldest-first, then drop from the front until bound.
+        rows.sort_by_key(|(_, _, unix_ms)| *unix_ms);
+        if rows.len() > MAX_ENTRIES {
+            rows.drain(..rows.len() - MAX_ENTRIES);
+        }
+        rows
     }
 
-    /// Restore persisted entries; each one goes through the same bounded
-    /// insertion as a live agreement (the TTL-expiry overflow fails closed
-    /// per entry) and keeps its ORIGINAL agreement time as a SIGNED
-    /// coordinate, so the fresh window ends exactly where it would have
-    /// ended without the restart — even when the entry predates the engine
-    /// clock's zero (a true age of 31 days against uptime 0 is neither fresh
-    /// nor clamped). The DNS TTL is not a persisted field, so the reported
-    /// countdown restarts from the capped maximum (documented reload gap).
-    /// An empty import (e.g. a missing or rejected snapshot file loaded by
-    /// `load_cold`) changes nothing at all and the cache keeps B1's
-    /// soonest-TTL-expiry eviction. A NON-EMPTY import applies the
-    /// oldest-agreement eviction order while placing the snapshot entries
-    /// (so the import itself never drops the newest agreement) and KEEPS
-    /// that policy for the lifetime of this cache: every subsequent cap
-    /// insert evicts the OLDEST AGREEMENT first, so a new tiny-TTL agreement
-    /// can never be evicted before an older imported one.
+    /// Import persisted entries. The rows enter through the ONE explicit
+    /// conversion path ([`AnswerCache::engine_coordinate`]): each engine
+    /// coordinate preserves the row's true age (SIGNED, so a snapshot entry
+    /// older than the clock's zero — a true age of 31 days against uptime 0
+    /// — is neither fresh nor clamped) and its ORIGINAL Unix seconds are
+    /// stored verbatim inside the entry for every future export. The DNS
+    /// TTL is not a persisted field, so the reported countdown restarts
+    /// from the capped maximum (documented reload gap). The import itself
+    /// sorts OLDEST-FIRST and keeps only the NEWEST [`MAX_ENTRIES`]
+    /// agreements before insertion; this ordering exists ONLY inside the
+    /// import — the cache's own eviction stays B1's soonest-TTL-expiry,
+    /// exactly like a never-imported cache, and an empty import changes
+    /// nothing at all.
     pub(in crate::startup::preflight) fn restore(
         &mut self,
-        entries: Vec<(String, Ipv4Addr, i128)>,
+        entries: Vec<(String, Ipv4Addr, u64)>,
+        unix_now_ms: u64,
+        engine_now_ms: u64,
     ) {
         if entries.is_empty() {
             return;
         }
-        // The persisted policy stays ACTIVE after the import: a later live
-        // insert at the cap must still preserve the newest agreement.
-        self.eviction = Eviction::OldestAgreement;
-        for (name, address, agreed_at_ms) in entries {
+        let offset = Self::wall_minus_monotonic_offset(unix_now_ms, engine_now_ms);
+        // Import-only ordering: oldest agreements first, newest
+        // `MAX_ENTRIES` kept. Never a cache-wide eviction policy.
+        let mut rows = entries;
+        rows.sort_by_key(|(_, _, agreed_unix_ms)| *agreed_unix_ms);
+        if rows.len() > MAX_ENTRIES {
+            rows.drain(..rows.len() - MAX_ENTRIES);
+        }
+        for (name, address, agreed_unix_ms) in rows {
+            let agreed_at_ms = Self::engine_coordinate(agreed_unix_ms, offset);
             let Some(ttl_expiry_ms) =
                 agreed_at_ms.checked_add(i128::from(MAX_TTL_SECS) * 1_000)
             else {
                 continue;
             };
-            self.store(&name, address, agreed_at_ms, ttl_expiry_ms);
+            // The persisted Unix SECONDS are kept verbatim (floor of the
+            // persisted milliseconds); `u64` division cannot overflow.
+            let saved_unix_secs = Some(agreed_unix_ms / 1_000);
+            self.store(&name, address, agreed_at_ms, ttl_expiry_ms, saved_unix_secs);
         }
     }
 }
@@ -234,19 +266,6 @@ mod tests {
 
     use super::*;
     use crate::startup::preflight::resolve::persist;
-
-    /// Convert an engine-coordinate export into persisted Unix-millisecond
-    /// `Exported` rows (what `Selector::export_persisted` does for the real
-    /// flush); test-local, fail-closed per row.
-    fn unix_exported(cache: &AnswerCache) -> Vec<persist::Exported> {
-        cache
-            .export()
-            .into_iter()
-            .filter_map(|(name, address, agreed)| {
-                u64::try_from(agreed).ok().map(|ms| (name, address, ms))
-            })
-            .collect()
-    }
 
     const NAME: &str = "peer.example.test";
 
@@ -307,65 +326,122 @@ mod tests {
     }
 
     #[test]
-    fn restore_evicts_by_oldest_agreement_and_keeps_it_for_live_inserts() {
-        // Regression for the persisted-snapshot eviction loss: eviction
-        // drops the OLDEST AGREEMENT — never a NEWER agreement whose tiny
-        // DNS TTL merely has the soonest ABSOLUTE expiry (a NEW agreement
-        // can carry a tiny DNS TTL whose absolute expiry is earlier than an
-        // OLD agreement's capped expiry) — BOTH while placing an imported
-        // snapshot at the cap AND on every later live insert of a cache
-        // with a nonempty imported snapshot. `agreed_at_ms` stays reserved
-        // for age/freshness and stale decisions only; this is eviction
-        // policy, not freshness.
+    fn b1_survivor_the_newest_small_ttl_entry_is_evicted_even_after_a_nonempty_restore() {
+        // B1 survivor regression: the cache's OWN eviction is ALWAYS B1's
+        // soonest-DNS-TTL-expiry — including AFTER a non-empty import: the
+        // newest-small-TTL entry (soonest absolute expiry) is the import's
+        // cap-insert victim, and later live inserts evict by the same
+        // policy. Imported oldest-first selection happens ONLY inside the
+        // import; no persistent eviction state exists.
         let mut cache = AnswerCache::new();
-        // The oldest agreement, with the FULL capped DNS TTL (late expiry).
-        cache.insert("oldest.test", Ipv4Addr::new(1, 0, 0, 1), 300, 0);
-        // A newer agreement with a one-second TTL: its expiry (1_000 +
-        // 1_000) is the SOONEST absolute expiry in the cache.
-        cache.insert("soonest.test", Ipv4Addr::new(2, 0, 0, 1), 1, 1_000);
-        // Fill to the cap with mid-age agreements.
-        for index in 0..(MAX_ENTRIES - 2) as u8 {
-            cache.insert(
-                &format!("mid{index}.test"),
-                Ipv4Addr::new(3, index, 0, 1),
-                300,
-                2_000,
-            );
+        for index in 0..(MAX_ENTRIES - 1) as u8 {
+            cache.insert(&format!("old{index}.test"), Ipv4Addr::new(index, 0, 0, 1), 300, 0);
         }
+        // The newest agreement with the tiniest TTL has the SOONEST absolute
+        // expiry (290_000 + 1_000 < 300_000).
+        cache.insert("new.test", Ipv4Addr::new(9, 9, 9, 1), 1, 290_000);
         assert_eq!(cache.entries.len(), MAX_ENTRIES);
-        // Importing one snapshot entry at the cap evicts the OLDEST
-        // AGREEMENT (`oldest.test`), not the soonest-expiry `soonest.test`.
-        cache.restore(vec![("imp.test".to_owned(), Ipv4Addr::new(8, 8, 8, 8), 3_000)]);
+        // Non-empty import at the cap: B1 eviction picks `new.test`, NOT an
+        // older agreement (the removed oldest-agreement policy would have
+        // spared it and dropped `old0.test` instead).
+        cache.restore(
+            vec![("imp.test".to_owned(), Ipv4Addr::new(8, 8, 8, 8), 292_000)],
+            292_000,
+            292_000,
+        );
         assert_eq!(cache.entries.len(), MAX_ENTRIES);
-        assert!(cache.snapshot("oldest.test").is_none());
-        assert!(cache.snapshot("soonest.test").is_some());
+        assert!(cache.snapshot("new.test").is_none());
         assert!(cache.snapshot("imp.test").is_some());
-        // The policy OUTLIVES the import: a cap-triggered LIVE insert in
-        // the restored cache still evicts the OLDEST AGREEMENT
-        // (`soonest.test`, agreed 1_000), NOT a newer agreement whose tiny
-        // DNS TTL merely has the soonest absolute expiry. The NEWEST
-        // agreement (`late.test`, agreed 304_000, one-second TTL — absolute
-        // expiry 305_000) and the imported entry both SURVIVE.
-        cache.insert("late.test", Ipv4Addr::new(9, 9, 9, 2), 1, 304_000);
+        let old_survivors = (0..(MAX_ENTRIES - 1) as u8)
+            .filter(|index| cache.snapshot(&format!("old{index}.test")).is_some())
+            .count();
+        assert_eq!(old_survivors, MAX_ENTRIES - 1);
+        // The eviction policy did NOT change after the import: a later cap
+        // insert still evicts the soonest expiry (an `old` entry at 300_000),
+        // and both the imported entry and the new agreement survive.
+        cache.insert("late.test", Ipv4Addr::new(9, 9, 9, 2), 300, 293_000);
         assert_eq!(cache.entries.len(), MAX_ENTRIES);
-        assert!(cache.snapshot("soonest.test").is_none());
         assert!(cache.snapshot("late.test").is_some());
         assert!(cache.snapshot("imp.test").is_some());
-        // The export retains the ORIGINAL snapshot data at its ORIGINAL
-        // signed agreement coordinate.
-        assert!(cache
-            .export()
-            .contains(&("imp.test".to_owned(), Ipv4Addr::new(8, 8, 8, 8), 3_000)));
+        // The imported entry exports its SAVED original Unix seconds.
+        let exported = cache.export(292_000, 292_000);
+        assert!(exported.contains(&("imp.test".to_owned(), Ipv4Addr::new(8, 8, 8, 8), 292_000)));
+    }
+
+    #[test]
+    fn import_keeps_only_the_newest_agreements_before_insertion() {
+        // The import's oldest-first sort and newest-16 truncation live only
+        // inside the import: a snapshot longer than the bound loses its
+        // OLDEST agreements during the import itself, and the cache's own
+        // eviction stays B1's soonest-TTL-expiry afterwards.
+        let mut cache = AnswerCache::new();
+        let entries: Vec<_> = (0..MAX_ENTRIES as u64 + 2)
+            .map(|index| {
+                (
+                    format!("n{index}.test"),
+                    Ipv4Addr::new(192, 0, 2, index as u8),
+                    1_000 + index,
+                )
+            })
+            .collect();
+        cache.restore(entries, 1_002, 1_002);
+        assert_eq!(cache.entries.len(), MAX_ENTRIES);
+        // The two OLDEST snapshot agreements were dropped INSIDE the import.
+        assert!(cache.snapshot("n0.test").is_none() && cache.snapshot("n1.test").is_none());
+        assert!(cache.snapshot(&format!("n{}.test", MAX_ENTRIES as u64 + 1)).is_some());
+        // Post-import eviction is untouched B1: the cap insert evicts the
+        // soonest DNS-TTL expiry (the oldest kept agreement at 300_000),
+        // never "the oldest agreement" as a policy.
+        cache.insert("late.test", Ipv4Addr::new(9, 9, 9, 3), 1, 1_018);
+        assert!(cache.snapshot("n2.test").is_none());
+        assert!(cache.snapshot("late.test").is_some());
+    }
+
+    #[test]
+    fn imported_seconds_do_not_move_when_the_clock_offset_drifts_between_import_and_export() {
+        // Regression for the offset-drift finding: the persisted Unix
+        // agreement SECONDS live inside every imported entry and re-export
+        // VERBATIM, so a wall-minus-monotonic offset that moves by 1_000 ms
+        // between import and export never moves them (a rebase would shift
+        // the export by exactly 1_000 — the caught mutation). Imported age
+        // after uptime zero included: both rows sit BEFORE the clock's
+        // zero; the 8-day row is past the fresh window, the 3-day row is a
+        // fresh hit with the restarted TTL already elapsed.
+        const UNIX_AT_IMPORT: u64 = 1_700_000_000_000;
+        const DAY_MS: u64 = 24 * 60 * 60 * 1_000;
+        let address = Ipv4Addr::new(5, 5, 5, 5);
+        let mut cache = AnswerCache::new();
+        cache.restore(
+            vec![
+                ("stale.test".to_owned(), address, UNIX_AT_IMPORT - 8 * DAY_MS),
+                ("fresh.test".to_owned(), address, UNIX_AT_IMPORT - 3 * DAY_MS),
+            ],
+            UNIX_AT_IMPORT,
+            0,
+        );
+        // Ages after uptime zero: 8 days is NOT fresh, 3 days is — with the
+        // restarted capped TTL already fully elapsed (0 whole seconds).
+        assert_eq!(cache.get("stale.test", 0), None);
+        assert_eq!(cache.get("fresh.test", 0), Some((address, 0)));
+        assert_eq!(cache.snapshot("stale.test"), Some((address, -i128::from(8 * DAY_MS))));
+        // Export AFTER the offset moved by exactly 1_000 ms: the saved
+        // agreement seconds do not move.
+        let exported = cache.export(UNIX_AT_IMPORT + 1_000, 0);
+        assert_eq!(
+            exported,
+            vec![
+                ("stale.test".to_owned(), address, UNIX_AT_IMPORT - 8 * DAY_MS),
+                ("fresh.test".to_owned(), address, UNIX_AT_IMPORT - 3 * DAY_MS),
+            ]
+        );
     }
 
     #[test]
     fn empty_restore_keeps_b1_ttl_expiry_eviction() {
-        // Regression for the missing-snapshot cold start: production
-        // `load_cold` yields EMPTY entries, which still flow through
-        // `restore_persisted` into `restore`. An empty import must NOT
-        // activate the persisted oldest-agreement policy — only a non-empty
-        // imported snapshot may — so this cache keeps B1's soonest-TTL-
-        // expiry eviction exactly like the untouched `new()` default.
+        // Regression for the missing-snapshot cold start: an empty import
+        // (production `load_and_restore` on a missing/rejected file)
+        // changes NOTHING — no snapshot preserves B1 exactly, including
+        // its soonest-TTL-expiry eviction; no eviction state exists.
         let mut cache = AnswerCache::new();
         for index in 0..(MAX_ENTRIES - 1) as u8 {
             cache.insert(&format!("old{index}.test"), Ipv4Addr::new(index, 0, 0, 1), 300, 0);
@@ -375,7 +451,7 @@ mod tests {
         cache.insert("new.test", Ipv4Addr::new(9, 9, 9, 1), 1, 290_000);
         assert_eq!(cache.entries.len(), MAX_ENTRIES - 1);
         // Missing-snapshot path: an empty restore changes nothing.
-        cache.restore(Vec::new());
+        cache.restore(Vec::new(), 0, 0);
         // The cap-triggered insert evicts the soonest expiry — `new.test` —
         // proving the B1 policy is still active, not oldest-agreement.
         cache.insert("latest.test", Ipv4Addr::new(9, 9, 9, 2), 60, 300_000);
@@ -413,11 +489,9 @@ mod tests {
         assert_eq!(old_survivors, MAX_ENTRIES - 1);
     }
 
-    // Relocated from `engine/attempt.rs` (which sits at its file line bound):
-    // reload-cache boundary tests over the ENGINE's own `AnswerCache`. The
-    // exported live cache round-trips through the ktav document keeping its
-    // ORIGINAL agreement time, so the fresh window ends exactly where it
-    // would have without a restart. In-memory only: no filesystem, no timing.
+    // Relocated from `engine/attempt.rs` (at its file line bound): reload-cache
+    // boundary tests over the ENGINE's own `AnswerCache`, round-tripping the
+    // ktav document with the ORIGINAL agreement time. In-memory only.
 
     /// Fixed "now" for document validation (Unix ms); agreement timestamps
     /// at or before it are accepted, anything later rejects the document.
@@ -435,18 +509,22 @@ mod tests {
             live.snapshot("a.test"),
             Some((Ipv4Addr::from([5, 5, 5, 5]), 10_123_456))
         );
-        let document = persist::format::Document::new(FP, &unix_exported(&live));
+        let document = persist::format::Document::new(FP, &live.export(10_123_456, 10_123_456));
         // Mutation caught: stamping restored entries with the reload time
         // (or misconverting seconds/milliseconds) would break the exact
         // values below.
-        let reloaded_entries =
-            document.validated(FP, NOW_MS).expect("valid document");
+        let reloaded_entries = document.validated(FP, NOW_MS).expect("valid document");
         let mut reloaded = AnswerCache::new();
-        reloaded.restore(reloaded_entries);
-        // The sub-second remainder is dropped, everything else is identical.
+        reloaded.restore(reloaded_entries, NOW_MS, NOW_MS);
+        // The sub-second remainder is dropped, everything else is identical;
+        // and the imported seconds re-export VERBATIM.
         assert_eq!(
             reloaded.snapshot("a.test"),
             Some((Ipv4Addr::from([5, 5, 5, 5]), 10_123_000))
+        );
+        assert_eq!(
+            reloaded.export(NOW_MS, NOW_MS),
+            vec![("a.test".to_owned(), Ipv4Addr::from([5, 5, 5, 5]), 10_123_000)]
         );
         // The fresh window still ends EXACTLY one week after the original
         // agreement: one millisecond before is a hit, at the boundary a miss.
@@ -468,24 +546,35 @@ mod tests {
     }
 
     #[test]
-    fn restore_applies_the_same_invariants_as_a_live_agreement() {
-        // Mutation caught: a restore that bypassed the bounded insertion
-        // would admit TTL-expiry overflows a live agreement can't produce.
+    fn restore_applies_the_same_bounded_insertion_as_a_live_agreement() {
+        // An imported entry goes through the same bounded insertion as a
+        // live agreement and keeps its ORIGINAL agreement coordinate;
+        // its saved Unix seconds re-export verbatim while a LIVE entry
+        // exports rebased through the sampled offset.
         let mut cache = AnswerCache::new();
-        cache.restore(vec![
-            ("good.test".to_owned(), Ipv4Addr::new(192, 0, 2, 2), 1_000_000),
-            (
-                "overflow.test".to_owned(),
-                Ipv4Addr::new(192, 0, 2, 3),
-                i128::MAX - 500,
-            ),
-        ]);
-        // The overflowing TTL expiry fails closed per entry.
-        assert_eq!(cache.snapshot("overflow.test"), None);
-        // The good entry keeps its ORIGINAL agreement time.
+        cache.restore(
+            vec![("good.test".to_owned(), Ipv4Addr::new(192, 0, 2, 2), 1_000_000)],
+            1_000_000,
+            1_000_000,
+        );
+        // The entry keeps its ORIGINAL agreement time, and the restarted
+        // capped DNS TTL countdown reports the full 300 seconds.
         assert_eq!(
             cache.snapshot("good.test"),
             Some((Ipv4Addr::new(192, 0, 2, 2), 1_000_000))
+        );
+        assert_eq!(
+            cache.get("good.test", 1_000_000),
+            Some((Ipv4Addr::new(192, 0, 2, 2), 300))
+        );
+        cache.insert("live.test", Ipv4Addr::new(192, 0, 2, 3), 60, 1_000_500);
+        // The imported seconds export verbatim; the live entry rebases.
+        assert_eq!(
+            cache.export(1_000_500, 1_000_500),
+            vec![
+                ("good.test".to_owned(), Ipv4Addr::new(192, 0, 2, 2), 1_000_000),
+                ("live.test".to_owned(), Ipv4Addr::new(192, 0, 2, 3), 1_000_500),
+            ]
         );
     }
 
@@ -497,12 +586,12 @@ mod tests {
         // and seconds.
         let mut cache = AnswerCache::new();
         cache.insert("a.test", Ipv4Addr::from([5, 5, 5, 5]), 60, 10_123_456);
-        let exported = cache.export();
-        assert_eq!(exported.len(), 1);
-        assert_eq!(exported[0].0, "a.test");
-        assert_eq!(exported[0].1, Ipv4Addr::from([5, 5, 5, 5]));
-        assert_eq!(exported[0].2, 10_123_456);
-        let document = persist::format::Document::new(FP, &unix_exported(&cache));
+        let exported = cache.export(10_123_456, 10_123_456);
+        assert_eq!(
+            &exported[0],
+            &("a.test".to_owned(), Ipv4Addr::from([5, 5, 5, 5]), 10_123_456)
+        );
+        let document = persist::format::Document::new(FP, &exported);
         // The serialized schema pins the exact approved key set; the round
         // trip below proves the document parses back into exactly those
         // fields.
@@ -522,17 +611,14 @@ mod tests {
 
     #[test]
     fn restart_reexport_serializes_the_original_unix_agreement_seconds() {
-        // The persisted boundary of the snapshot, end to end in memory: a
-        // signed coordinate imported at engine uptime 0 (an 8-day-old
-        // snapshot, agreed before the engine clock's zero) is re-exported
-        // through the ENGINE's `export_persisted` (the production flush
-        // path), serialized through the real ktav `Document::new`,
-        // validated back, restored into a fresh ENGINE cache, and still
-        // carries the ORIGINAL Unix agreement seconds (`UNIX_NOW_MS - age`,
-        // floored to whole seconds — trivially whole here, so the assert is
-        // exact). A clamped rebase would have re-exported `UNIX_NOW_MS`
-        // (age 0); no filesystem is needed to prove the serialization
-        // boundary itself.
+        // The persisted boundary of the snapshot, end to end in memory: an
+        // 8-day-old snapshot agreed before the engine clock's zero is
+        // re-exported through the ENGINE's `export_persisted` (the
+        // production flush path), serialized through the real ktav
+        // `Document::new`, validated back, restored into a fresh ENGINE
+        // cache, and still carries the ORIGINAL Unix agreement seconds. A
+        // clamped rebase would have re-exported `UNIX_NOW_MS` (age 0); no
+        // filesystem is needed to prove the serialization boundary itself.
         use std::sync::Arc;
 
         use super::super::engine::{AttemptClient, Clock, Selector};
@@ -578,7 +664,8 @@ mod tests {
         let selector =
             Selector::with_parts(Vec::new(), 0, Arc::new(ZeroClock), Arc::new(NoAttempts));
         // Import at uptime 0 with the ORIGINAL Unix agreement time; the
-        // engine rebases it to a SIGNED coordinate below its clock's zero.
+        // engine rebases it to a SIGNED coordinate below its clock's zero
+        // and stores the seconds verbatim inside the entry.
         selector.restore_persisted(
             vec![("a.test".to_owned(), address, UNIX_NOW_MS - AGE_MS)],
             UNIX_NOW_MS,
@@ -591,24 +678,23 @@ mod tests {
             .clone()
             .validated(FP, UNIX_NOW_MS)
             .expect("valid document");
-        // Exactly `UNIX_NOW - age` in whole seconds, serialized back as
-        // milliseconds — no clamping, no stamping with the flush time.
+        // Exactly `UNIX_NOW - age` in whole seconds — no clamping, no stamping.
         assert_eq!(
             entries,
             vec![("a.test".to_owned(), address, UNIX_NOW_MS - AGE_MS)]
         );
-        // The validated rows restore into a fresh ENGINE cache with the
-        // ORIGINAL signed agreement coordinate intact.
+        // The validated rows restore into a fresh ENGINE cache rebased
+        // against uptime 0: the signed coordinate and the saved seconds
+        // stay intact.
         let mut restored = AnswerCache::new();
-        restored.restore(
-            entries
-                .into_iter()
-                .map(|(name, address, agreed_at_ms)| (name, address, i128::from(agreed_at_ms)))
-                .collect(),
-        );
+        restored.restore(entries, UNIX_NOW_MS, 0);
         assert_eq!(
             restored.snapshot("a.test"),
-            Some((address, i128::from(UNIX_NOW_MS - AGE_MS)))
+            Some((address, -i128::from(AGE_MS)))
+        );
+        assert_eq!(
+            restored.export(UNIX_NOW_MS, 0),
+            vec![("a.test".to_owned(), address, UNIX_NOW_MS - AGE_MS)]
         );
     }
 }

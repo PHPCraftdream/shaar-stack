@@ -7,9 +7,8 @@ const THIRTY_DAYS_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
 const CACHED: [u8; 4] = [5, 5, 5, 5];
 
 /// Regression clock for the fixed-batch-deadline oracle: the first `now_ms`
-/// read (the leader drive's cache-snapshot read) returns 0, and every later
-/// read returns exactly 3500 — the observable batch window (3500ms) measured
-/// from that first read.
+/// read (the leader drive's cache-snapshot read) returns 0, every later read
+/// returns exactly 3500 — the observable batch window measured from it.
 struct ScriptedDeadlineClock {
     /// Per-INSTANCE read counter: every constructed clock starts fresh, so
     /// repeated or parallel invocations of the test each see the scripted
@@ -560,17 +559,24 @@ async fn stale_cutoff_is_checked_when_the_failed_refresh_publishes() {
 
 // Production-path persistence scenarios (leaf DNS-CACHE-B2): the ADAPTER
 // (`VerifiedResolver`) with its real persistence target in a temporary
-// directory, over the real engine selector. Every call below is the
-// production `resolve` / `persist_best_effort` code path; only the disk
-// location, fingerprint, clock, and transport are injected. No fixed
-// sleeps; oracles are attempt counts, typed outcomes, and on-disk bytes.
-// (Document/file/cache-boundary oracles: `persist/tests.rs`.)
+// directory, over the real engine selector — the production `resolve` /
+// `persist_best_effort` code path. Only disk location and transport are
+// injected; fingerprint and wall clock are derived inside the ONE
+// `load_and_restore` exactly as in production, so fixtures use the REAL
+// `catalog_fingerprint()` and an explicitly captured current Unix time.
 
 use crate::startup::preflight::resolve::persist;
 use crate::startup::preflight::secure::VerifiedResolver;
+use super::super::{catalog_fingerprint, unix_now_ms};
 
-const UNIX_NOW: u64 = 1_700_000_000_000;
-const FINGERPRINT: u64 = 9;
+/// Captured current wall Unix time (ms) for fixture rows and assertions.
+fn captured_now() -> u64 {
+    unix_now_ms()
+}
+/// Real embedded-catalog fingerprint; the persisted cache is bound to it.
+fn fixture_fingerprint() -> u64 {
+    catalog_fingerprint().expect("embedded catalog")
+}
 /// Unique temporary directory per test process; never the real user dir.
 fn persisted_dir(tag: &str) -> std::path::PathBuf {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -583,18 +589,10 @@ fn persisted_dir(tag: &str) -> std::path::PathBuf {
     dir
 }
 
-/// Fixed test wall time (a plain fn: a fn POINTER once passed to the
-/// constructor) shared by the constructor's load/rebase and every assertion.
-fn test_now() -> u64 {
-    UNIX_NOW
-}
-
-/// A `VerifiedResolver` over two scripted endpoints whose persistence target
-/// is the document inside `dir`; the constructor LOADS that path itself via
-/// `Persisted::load_cold_at` — the exact cold-start routine the production
-/// cold start runs — under the fixed clock; entries are never passed in
-/// manually.
-fn persisted_resolver(
+/// A `VerifiedResolver` over two scripted endpoints whose persistence data
+/// directory is `dir` — the ONLY persistence parameter; the constructor
+/// drives the SAME path-only async `load_and_restore` as production.
+async fn persisted_resolver(
     dir: &std::path::Path,
 ) -> (VerifiedResolver, Arc<FakeClient>, std::path::PathBuf) {
     let (selector, client, _clock) = make_selector(
@@ -603,7 +601,7 @@ fn persisted_resolver(
     );
     let path = dir.join(persist::FILE_NAME);
     let resolver =
-        VerifiedResolver::for_test_with_persistence(selector, path.clone(), FINGERPRINT, test_now);
+        VerifiedResolver::for_test_with_persistence(selector, dir.to_path_buf()).await;
     (resolver, client, path)
 }
 
@@ -611,22 +609,25 @@ fn persisted_resolver(
 async fn a_reloaded_snapshot_answers_with_zero_upstream_attempts() {
     bounded(async {
         let dir = persisted_dir("reload");
-        let (first, client, path) = persisted_resolver(&dir);
+        let captured = captured_now();
+        let (first, client, path) = persisted_resolver(&dir).await;
         assert_eq!(first.resolve("a.test").await, Ok(Ipv4Addr::from(CACHED)));
         assert_eq!(client.call_count(), 2);
         first.persist_best_effort().await;
         assert!(path.is_file(), "flush wrote the snapshot");
-        // Raw on-disk oracle: name and pinned keys, stamped by the same fixed
-        // clock the constructor's rebase uses.
+        // Raw oracle: name and pinned keys; stamp is flush-time wall now.
         let raw = std::fs::read_to_string(&path).expect("raw snapshot");
         assert!(raw.contains("a.test") && raw.contains("agreed_at_secs"), "{raw}");
-        let entries = persist::load(&path, FINGERPRINT, test_now()).expect("valid reload");
+        let flushed_by = captured_now();
+        let entries = persist::load(&path, fixture_fingerprint(), captured_now())
+            .expect("valid reload");
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0], ("a.test".to_owned(), Ipv4Addr::from(CACHED), UNIX_NOW));
-        // A FRESH resolver over the SAME directory loads the file ITSELF —
-        // never a manual deserialize-and-pass — and answers with ZERO upstream
-        // attempts: the snapshot IS the engine cache.
-        let (second, client, _path) = persisted_resolver(&dir);
+        assert_eq!(entries[0].0, "a.test");
+        assert_eq!(entries[0].1, Ipv4Addr::from(CACHED));
+        assert!(entries[0].2 >= captured && entries[0].2 <= flushed_by);
+        // A FRESH resolver over the SAME directory loads the file ITSELF
+        // and answers with ZERO attempts: the snapshot IS the engine cache.
+        let (second, client, _path) = persisted_resolver(&dir).await;
         assert_eq!(second.resolve("a.test").await, Ok(Ipv4Addr::from(CACHED)));
         assert_eq!(client.call_count(), 0);
         std::fs::remove_dir_all(dir).expect("cleanup");
@@ -650,12 +651,12 @@ async fn corrupt_snapshots_fail_redacted_and_witness_resolution_still_works() {
                 persist::CacheIoStatus::Oversize,
             ),
             ("invalid-format", b"version: 1\n".to_vec(), persist::CacheIoStatus::InvalidFormat),
-            // Rendered with a FOREIGN fingerprint (8), loaded for 9.
-            ("fingerprint-mismatch", rendered(8, UNIX_NOW), persist::CacheIoStatus::Mismatch),
-            // Agreed one second AFTER the fixed test clock.
+            // Rendered with a FOREIGN fingerprint (8) vs the real one.
+            ("fingerprint-mismatch", rendered(8, captured_now()), persist::CacheIoStatus::Mismatch),
+            // At least 60s AFTER the load's wall now: stays future.
             (
                 "future-corrupt",
-                rendered(FINGERPRINT, UNIX_NOW + 1_000),
+                rendered(fixture_fingerprint(), captured_now() + 65_000),
                 persist::CacheIoStatus::Mismatch,
             ),
         ];
@@ -664,14 +665,13 @@ async fn corrupt_snapshots_fail_redacted_and_witness_resolution_still_works() {
             let path = dir.join(persist::FILE_NAME);
             std::fs::write(&path, &blob).expect("corrupt snapshot write");
             // The CONSTRUCTOR loads this corrupt file into an empty engine
-            // cache; the fixed redacted class is checked against the SAME
-            // injected clock, and its Debug render carries only the class.
-            let status = persist::load(&path, FINGERPRINT, test_now());
+            // cache; the class is checked against the REAL clock and fp.
+            let status = persist::load(&path, fixture_fingerprint(), captured_now());
             assert_eq!(status, Err(expected), "{tag}");
             assert_eq!(format!("{status:?}"), format!("Err({expected:?})"), "{tag}");
             // Resolution still works from the empty cache: two witnesses
-            // agree upstream, exactly like a first run.
-            let (resolver, client, _path) = persisted_resolver(&dir);
+            // agree upstream, like a first run.
+            let (resolver, client, _path) = persisted_resolver(&dir).await;
             assert_eq!(resolver.resolve("a.test").await, Ok(Ipv4Addr::from(CACHED)), "{tag}");
             assert_eq!(client.call_count(), 2, "{tag}");
             std::fs::remove_dir_all(dir).expect("cleanup");
@@ -686,12 +686,12 @@ async fn a_missing_snapshot_leaves_b1_behavior_unchanged() {
         let dir = persisted_dir("missing");
         let path = dir.join(persist::FILE_NAME);
         assert_eq!(
-            persist::load(&path, FINGERPRINT, test_now()),
+            persist::load(&path, fixture_fingerprint(), captured_now()),
             Err(persist::CacheIoStatus::Missing)
         );
-        // The constructor loads the MISSING path itself (empty engine
-        // cache), and B1 behavior is identical: exactly the two witnesses.
-        let (resolver, client, _path) = persisted_resolver(&dir);
+        // The SAME async load path over the MISSING path: B1 behavior is
+        // identical, exactly the two witnesses.
+        let (resolver, client, _path) = persisted_resolver(&dir).await;
         assert_eq!(resolver.resolve("a.test").await, Ok(Ipv4Addr::from(CACHED)));
         assert_eq!(client.call_count(), 2);
         std::fs::remove_dir_all(dir).expect("cleanup");

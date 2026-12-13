@@ -138,23 +138,6 @@ impl<R: Read> Read for CountingReader<R> {
 }
 
 #[test]
-fn the_default_path_is_the_data_dir_document_file() {
-    // Mutation caught: a path change (or a name without the pinned file
-    // name) would orphan the previous document across an upgrade. Pure
-    // path computation only: nothing is read or written here, and tests
-    // never use this path for I/O. `identity::default_data_dir` is PURE
-    // environment-derived path computation (no I/O), so the test FAILS
-    // EXPLICITLY when the directory cannot be resolved — it never passes
-    // silently.
-    let dir = crate::identity::default_data_dir()
-        .expect("default data dir must resolve from the process environment");
-    assert_eq!(
-        super::default_path().as_deref(),
-        Some(dir.join(super::FILE_NAME).as_path())
-    );
-}
-
-#[test]
 fn interrupted_write_invokes_the_real_replacement_flow_at_its_seam() {
     let dir = temp_dir("interrupted");
     let path = dir.join(FILE_NAME);
@@ -238,8 +221,9 @@ fn failure_statuses_are_fixed_and_redacted_and_distinguishable() {
         Status::InvalidFormat,
         Status::Mismatch,
         Status::Io,
+        Status::Timeout,
     ];
-    let names = ["Missing", "Oversize", "InvalidFormat", "Mismatch", "Io"];
+    let names = ["Missing", "Oversize", "InvalidFormat", "Mismatch", "Io", "Timeout"];
     for (class, name) in classes.iter().zip(names) {
         let shown = class.to_string();
         // Redaction oracles: neither rendering may carry a path separator,
@@ -253,8 +237,9 @@ fn failure_statuses_are_fixed_and_redacted_and_distinguishable() {
     let path = dir.join(super::FILE_NAME);
     // A missing file is not a failure of the run: fixed Missing class.
     assert_eq!(file::load(&path, 7, NOW_MS), Err(Status::Missing));
-    // A directory target is likewise Missing (never opened as a document).
-    assert_eq!(file::load(&dir, 7, NOW_MS), Err(Status::Missing));
+    // A directory target is the fixed rejected-kind class (checked from
+    // symlink metadata BEFORE opening, identically on Windows and Unix).
+    assert_eq!(file::load(&dir, 7, NOW_MS), Err(Status::Io));
     // An oversize blob is classified Oversize, not InvalidFormat or Io.
     let blob = vec![b'x'; MAX_FILE_BYTES as usize + 1];
     fs::write(&path, &blob).expect("oversize write");
@@ -348,7 +333,9 @@ fn missing_or_directory_targets_load_to_none() {
     // Mutation caught: treating a missing file as an error would turn the
     // best-effort cold start into a failure path; the oracle is `Missing`.
     assert_eq!(file::load(&path, 7, NOW_MS), Err(super::CacheIoStatus::Missing));
-    assert_eq!(file::load(&dir, 7, NOW_MS), Err(super::CacheIoStatus::Missing));
+    // A directory is NOT Missing: it is the fixed rejected-kind class
+    // (`Io`) agreed for every non-regular target on both platforms.
+    assert_eq!(file::load(&dir, 7, NOW_MS), Err(super::CacheIoStatus::Io));
     fs::remove_dir_all(dir).expect("cleanup");
 }
 

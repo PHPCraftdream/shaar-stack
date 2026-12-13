@@ -75,55 +75,40 @@ impl Selector {
     /// and never bypasses admission (every lookup still goes through the
     /// registered flight's epoch-gated cache check).
     ///
-    /// Timestamps are REBASED from the persisted Unix-millisecond domain
-    /// onto this selector's monotonic clock so each entry's AGE is kept
-    /// exactly: the one-week fresh window and the 30-day stale cutoff both
-    /// end where they would have ended without the restart. The engine cache
-    /// stores each agreement as a SIGNED (i128) coordinate against this
-    /// clock, so an entry OLDER than the clock's zero (uptime 0 with a
-    /// 31-day-old snapshot) keeps its TRUE age: never clamped to zero, never
-    /// a fresh hit, and the stale gate sees the original age. `unix_now_ms`
-    /// is the wall-clock moment of the rebasing; only the shared selector
-    /// mutex is taken, never across an await.
+    /// The persisted Unix-millisecond rows enter the ENGINE cache through
+    /// the cache's ONE explicit conversion path: each row's engine
+    /// coordinate is rebased against the wall-minus-monotonic offset at
+    /// import (SIGNED `i128`, so an entry OLDER than the clock's zero —
+    /// uptime 0 with a 31-day-old snapshot — keeps its TRUE age) and its
+    /// ORIGINAL Unix agreement SECONDS are stored verbatim inside the
+    /// entry for every future export. Only the shared selector mutex is
+    /// taken, never across an await.
     pub(in crate::startup::preflight::secure::select) fn restore_persisted(
         &self,
         entries: Vec<(String, std::net::Ipv4Addr, u64)>,
         unix_now_ms: u64,
     ) {
-        let offset = i128::from(unix_now_ms.saturating_sub(self.clock.now_ms()));
-        let rebased = entries
-            .into_iter()
-            .map(|(name, address, agreed_unix_ms)| {
-                (name, address, i128::from(agreed_unix_ms) - offset)
-            })
-            .collect();
+        let engine_now_ms = self.clock.now_ms();
         let mut shared = self.shared.lock().expect("selector mutex poisoned");
-        shared.cache.restore(rebased);
+        shared.cache.restore(entries, unix_now_ms, engine_now_ms);
     }
 
-    /// Export the engine's shared cache for persistence, rebasing the
-    /// ENGINE-clock agreement coordinates back onto Unix milliseconds (the
-    /// exact inverse of [`Selector::restore_persisted`], with the same
-    /// offset convention): each entry exports back to its ORIGINAL Unix
-    /// time, including imported entries whose coordinate is negative. An
-    /// agreement that cannot convert back to Unix milliseconds is dropped
-    /// (fail closed), never clamped. The shared selector mutex is held only
-    /// for the bounded copy; no await happens while it is held.
+    /// Export the engine's shared cache for persistence. The cache samples
+    /// the wall-minus-monotonic offset ONCE per export batch and rebases
+    /// every LIVE entry through it; imported entries skip the rebase and
+    /// export their SAVED original Unix seconds VERBATIM, whatever the
+    /// current offset is (the exact counterpart of
+    /// [`Selector::restore_persisted`]). Rows that cannot convert to Unix
+    /// milliseconds are dropped (fail closed), never clamped. The shared
+    /// selector mutex is held only for the bounded copy; no await happens
+    /// while it is held.
     pub(in crate::startup::preflight::secure::select) fn export_persisted(
         &self,
         unix_now_ms: u64,
     ) -> Vec<(String, std::net::Ipv4Addr, u64)> {
-        let offset = i128::from(unix_now_ms.saturating_sub(self.clock.now_ms()));
+        let engine_now_ms = self.clock.now_ms();
         let shared = self.shared.lock().expect("selector mutex poisoned");
-        shared
-            .cache
-            .export()
-            .into_iter()
-            .filter_map(|(name, address, agreed_engine_ms)| {
-                let agreed_unix_ms = agreed_engine_ms.checked_add(offset)?;
-                u64::try_from(agreed_unix_ms).ok().map(|ms| (name, address, ms))
-            })
-            .collect()
+        shared.cache.export(unix_now_ms, engine_now_ms)
     }
 }
 

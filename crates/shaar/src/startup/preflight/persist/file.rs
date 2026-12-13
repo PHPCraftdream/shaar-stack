@@ -15,8 +15,10 @@
 //! (`save_with_hook`) runs a caller hook — receiving the temp path —
 //! between the temp write and the rename, so a crash/truncation is
 //! simulated at the EXACT interruption point of the real replacement flow.
-//! Reads reject anything that is not a regular file and never read more
-//! than the byte bound plus one (the proof-of-oversize byte); no
+//! Reads check the file kind via `symlink_metadata` BEFORE opening (only a
+//! regular file is admitted; a directory, symlink, or FIFO is rejected as
+//! a fixed class without ever being opened, on every platform) and never
+//! read more than the byte bound plus one (the proof-of-oversize byte); no
 //! permission, ACL, or other privileged work is performed.
 
 use std::fs;
@@ -27,77 +29,42 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use super::format::Document;
 use super::{Exported, MAX_FILE_BYTES, CacheIoStatus as Status};
 
-/// Maximum structural nesting the loader admits BEFORE deserialization.
-/// The bound covers ktav's TWO nesting mechanisms, not just delimiter
-/// counts: brackets (`{`/`[`, with quoted strings and backslash escapes
-/// respected) AND dotted keys — ktav nests through `a.b` key paths with
-/// zero brackets, so key dots outside string values count exactly like an
-/// open bracket, ONE level per dot at the current local key. Depth 2 is the
-/// documented shape exactly: the `entries` array (1) and the inline entry
-/// maps (2). This is a cheap pre-ktav guard (a hostile document with
-/// pathological nesting must fail closed as a fixed class, not stress the
-/// deserializer), not a replacement parser.
+/// Maximum structural depth the loader admits BEFORE deserialization,
+/// measured on the PARSED ktav structure (real `ktav::parse` `Value` tree),
+/// never on raw delimiters. The documented depth-2 shape: the document root
+/// object sits at 0, the `entries` array at 1, and each entry map at 2.
+/// ktav nests through BOTH brackets and dotted keys, and the parser merges
+/// dotted keys into nested objects, so one walk over the parsed tree counts
+/// both mechanisms exactly; scalar values (including brackets inside a
+/// quoted or raw `key::` literal) and comment text are leaves and can never
+/// contribute depth. This is a cheap pre-deserialization guard (a hostile
+/// document with pathological nesting must fail closed as a fixed class),
+/// not a replacement parser.
 const MAX_NESTING_DEPTH: usize = 2;
 
-/// Whether `text` nests deeper than [`MAX_NESTING_DEPTH`] by EITHER
-/// mechanism: bracket structure outside quoted strings and comments, or
-/// dots in KEY position (between a structural boundary and the key's `:`
-/// separator — dots after the separator are scalar value content such as
-/// `9.9.9.9` or `a.test` and never nest). Comments (`##`) and raw (`key::`)
-/// or quoted literal VALUES never alter nesting: a `[` or `]` inside them
-/// is literal text. The effective level is the bracket depth plus the
-/// CURRENT key's dot count, reset at every new key position (line, comma,
-/// opener) so sibling dotted keys never accumulate across the document.
+/// Whether `text` nests deeper than [`MAX_NESTING_DEPTH`]: the maximum
+/// object/array nesting LEVEL of the parsed `ktav::Value` tree exceeds the
+/// bound. A parse failure is NOT a depth violation (the deserializer below
+/// classifies it); only a successfully parsed tree that nests too deep
+/// rejects here.
 fn exceeds_nesting_depth(text: &str) -> bool {
-    let chars: Vec<char> = text.chars().collect();
-    let mut depth: usize = 0;
-    let mut key_dots: usize = 0;
-    let mut in_string = false;
-    let mut escaped = false;
-    // A `##` comment or a `key::` raw literal value: literal text to EOL,
-    // nothing inside nests (not even bracket characters).
-    let mut skip_line = false;
-    // True until the current entry's key separator has been seen; reset by
-    // every structural boundary (line, comma, opener) that starts a new
-    // key position.
-    let mut in_key = true;
-    for index in 0..chars.len() {
-        let ch = chars[index];
-        if skip_line && ch == '\n' { skip_line = false; in_key = true; key_dots = 0; }
-        if skip_line || in_string {
-            if in_string && escaped {
-                escaped = false;
-            } else if in_string && ch == '\\' {
-                escaped = true;
-            } else if in_string && ch == '"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => { in_string = true; escaped = false; }
-            '#' if chars.get(index + 1) == Some(&'#') => skip_line = true,
-            '\n' | ',' => { in_key = true; key_dots = 0; }
-            '{' | '[' => {
-                depth += 1;
+    let Ok(root) = ktav::parse(text) else {
+        return false;
+    };
+    let mut stack = vec![(root, 0usize)];
+    while let Some((value, depth)) = stack.pop() {
+        match value {
+            ktav::Value::Object(map) => {
                 if depth > MAX_NESTING_DEPTH {
                     return true;
                 }
-                in_key = true;
-                key_dots = 0;
+                stack.extend(map.into_iter().map(|(_, child)| (child, depth + 1)));
             }
-            '}' | ']' => { depth = depth.saturating_sub(1); in_key = false; }
-            ':' if in_key => {
-                in_key = false;
-                skip_line = chars.get(index + 1) == Some(&':');
-            }
-            // A key dot nests ONE level; the local key's dots sit on TOP of
-            // the bracket depth and never accumulate across sibling keys.
-            '.' if in_key => {
-                key_dots += 1;
-                if depth + key_dots > MAX_NESTING_DEPTH {
+            ktav::Value::Array(items) => {
+                if depth > MAX_NESTING_DEPTH {
                     return true;
                 }
+                stack.extend(items.into_iter().map(|child| (child, depth + 1)));
             }
             _ => {}
         }
@@ -107,20 +74,26 @@ fn exceeds_nesting_depth(text: &str) -> bool {
 
 /// Load and validate the persisted document with a fixed, redacted failure
 /// class ([`Status`]); at most [`MAX_FILE_BYTES`] plus one byte are ever
-/// read from disk. The classes distinguish: missing file, oversize,
-/// invalid format (UTF-8/ktav), validation mismatch, and I/O.
+/// read from disk. The file KIND is checked from its symlink metadata
+/// BEFORE anything is opened: a missing path is `Missing`, any non-regular
+/// target (directory, symlink, FIFO) is the fixed rejected-kind class `Io`
+/// on every platform, and only a regular file is opened and read. The
+/// remaining classes distinguish oversize, invalid format (UTF-8, ktav
+/// structure depth, parse), and validation mismatch.
 pub(crate) fn load(path: &Path, fingerprint: u64, now_ms: u64) -> Result<Vec<Exported>, Status> {
-    let file = fs::File::open(path).map_err(|error| {
+    let meta = fs::symlink_metadata(path).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             Status::Missing
         } else {
             Status::Io
         }
     })?;
-    if !file.metadata().map_err(|_| Status::Io)?.is_file() {
-        return Err(Status::Missing);
+    if !meta.is_file() {
+        // Wrong kind (directory, symlink, FIFO, ...): rejected WITHOUT
+        // opening it, identically on Windows and Unix.
+        return Err(Status::Io);
     }
-    read_bounded(file, fingerprint, now_ms)
+    read_bounded(fs::File::open(path).map_err(|_| Status::Io)?, fingerprint, now_ms)
 }
 
 /// The bounded read of [`load`], split out at crate visibility so the test
@@ -265,30 +238,29 @@ mod tests {
     #[test]
     fn nesting_beyond_the_bound_is_invalid_format() {
         // Mutation caught: `extra` is an UNKNOWN field serde silently
-        // ignores, so WITHOUT the pre-deserialization nesting gate this
-        // depth-4 document (entries array, entry map, extra array, extra
-        // map) would parse; the guard alone rejects it with the redacted
-        // fixed class BEFORE the parser runs.
+        // ignores, so WITHOUT the pre-deserialization depth gate this
+        // depth-3 document (root, extra array, x object, y object) would
+        // parse; the guard alone rejects it with the redacted fixed class
+        // BEFORE the deserializer runs.
         let path = temp_path("deep");
         let body = "version: 1\nfingerprint: 7\nentries: \
             [{name: \"a.test\", address: \"9.9.9.9\", agreed_at_secs: 1}]\n\
-            extra: [{x: [{y: 1}]}]\n";
+            extra: [{x: {y: 1}}]\n";
         std::fs::write(&path, body).expect("temp write");
         assert_eq!(
             load(&path, 7, 2_000_000_000_000),
             Err(Status::InvalidFormat)
         );
         // Boundary sanity: the same base document plus an exactly-depth-2
-        // unknown `extra` array parses (the guard rejects only nesting beyond
-        // the bound of 2).
+        // unknown `extra` array parses (the gate rejects only nesting
+        // beyond the bound of 2).
         let ok_body = "version: 1\nfingerprint: 7\nentries: \
             [{name: \"a.test\", address: \"9.9.9.9\", agreed_at_secs: 1}]\n\
             extra: [{y: 1}]\n";
         std::fs::write(&path, ok_body).expect("temp write");
         assert!(load(&path, 7, 2_000_000_000_000).is_ok());
-        // Dotted-key nesting AT THE LOADER: an unknown dotted key inside an
-        // entry map is bracket depth 2 plus ONE key dot (level 3) with zero
-        // brackets, beyond the bound (ktav would ignore it).
+        // A dotted key INSIDE an entry map (map depth 2 + the merged key
+        // tables `x` at 3) is beyond the bound with zero extra brackets.
         let dotted = "version: 1\nfingerprint: 7\nentries: \
             [{name: \"a.test\", address: \"9.9.9.9\", agreed_at_secs: 1, x.y: 2}]\n";
         std::fs::write(&path, dotted).expect("temp write");
@@ -297,49 +269,54 @@ mod tests {
     }
 
     #[test]
-    fn dotted_keys_count_as_nesting_like_brackets_do() {
-        // ktav nests through DOTTED KEY paths (`a.b` creates nested tables)
-        // with zero brackets, so a delimiter-only depth count would admit
-        // unbounded structural depth. The key-level model: one level per dot
-        // AT THE CURRENT LOCAL KEY, added to the bracket depth — top-level
-        // `a.b` sits exactly at the bound of 2, `a.b.c` is level 3 and
-        // rejected (an `a.b.c` key can never fit the depth-2 schema).
-        assert!(!exceeds_nesting_depth("version: 1\na.b: 1\n"));
-        assert!(exceeds_nesting_depth("version: 1\na.b.c: 1\n"));
-        // …and a dotted key INSIDE an entry map (bracket depth 2 + the key
-        // dots) exceeds the bound just the same.
-        assert!(exceeds_nesting_depth(
-            "entries: [{name: \"a.test\", x.y.z: 1}]\n"
-        ));
-        // Sibling dotted keys never ACCUMULATE: each key's dots reset at its
-        // own key position, so many depth-2 dotted keys in a row stay legal.
+    fn depth_is_measured_on_the_parsed_ktav_structure_not_delimiters() {
+        // The stated limit is structural depth 2: document root = 0, the
+        // `entries` array = 1, entry maps = 2. The gate walks the REAL
+        // `ktav::parse` tree (dotted keys merge into nested objects; scalar
+        // leaves, quoted strings, raw `key::` bodies, and comment text
+        // contribute nothing), so:
+        // … a dotted key landing exactly AT the limit is accepted …
+        assert!(!exceeds_nesting_depth("version: 1\na.b.c: 1\n"));
+        assert!(!exceeds_nesting_depth("a: {b: {c: 1}}\n"));
+        // … one level past it is rejected, via either mechanism …
+        assert!(exceeds_nesting_depth("a: {b: {c: {d: 1}}}\n"));
+        assert!(exceeds_nesting_depth("extra.foo.bar: {leaf: 1}\n"));
+        // Sibling dotted keys never accumulate: many depth-2 dotted keys in
+        // a row stay legal.
         assert!(!exceeds_nesting_depth("a.b: 1\nc.d: 1\ne.f: 1\n"));
-        // Dots in VALUE position never count: the pinned schema's own
-        // dotted scalar values (`a.test`, `9.9.9.9`) parse at depth 2.
+        // The schema's own shape parses exactly at the bound.
         assert!(!exceeds_nesting_depth(
             "version: 1\nfingerprint: 7\nentries: \
              [{name: \"a.test\", address: \"9.9.9.9\", agreed_at_secs: 1}]\n"
         ));
-        // A dot inside a quoted string (even in key position context) is
-        // string content, not a key separator.
+        // Dots in VALUE position are scalar content (`a.test`, `9.9.9.9`).
+        assert!(!exceeds_nesting_depth("version: a.test\n"));
+        // A bracket inside a scalar value — quoted or raw — does not count,
+        // and comment text never alters the parsed structure either.
+        assert!(!exceeds_nesting_depth("note: \"[x]\"\n"));
+        assert!(!exceeds_nesting_depth("note:: [x] }\n"));
+        assert!(!exceeds_nesting_depth("version: 1\n## ]\n## [\n"));
         assert!(!exceeds_nesting_depth("version: \"a.b.c\"\n"));
-        // Escape sequences keep the string state intact.
         assert!(!exceeds_nesting_depth(
             "version: \"quote \\\" then a.b.c dots\"\n"
         ));
-        // COMMENTS never alter nesting in either direction: a `]` or `[`
-        // inside a `##` comment line is literal text (an unguarded scanner
-        // would miscount the bracket and corrupt the depth).
-        assert!(!exceeds_nesting_depth("version: 1\n## ]\n## [\n"));
-        // A RAW (`key::`) literal value is likewise literal to EOL: bracket
-        // characters inside it do not open or close any structure.
-        assert!(!exceeds_nesting_depth("note:: [x] }\n"));
-        // Same for a QUOTED value holding brackets.
-        assert!(!exceeds_nesting_depth("note: \"[x]\"\n"));
-        // Nested table-in-table is EXACTLY the depth-2 bound; one more
-        // bracket level is over the bound.
+        // A plain one-level table is fine; only the third level rejects.
         assert!(!exceeds_nesting_depth("a: {b: 1}\n"));
-        assert!(exceeds_nesting_depth("a: {b: {c: 1}}\n"));
+    }
+
+    /// A non-regular target at the path is the fixed rejected-kind class on
+    /// EVERY platform (checked from symlink metadata before opening): the
+    /// same expectation holds on Windows and Unix for a directory.
+    #[test]
+    fn non_regular_targets_are_rejected_without_being_opened() {
+        let dir = temp_path("kind");
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        assert_eq!(load(&dir, 7, 2_000_000_000_000), Err(Status::Io));
+        assert_eq!(
+            load(&dir.join("absent.ktav"), 7, 2_000_000_000_000),
+            Err(Status::Missing)
+        );
+        std::fs::remove_dir(&dir).expect("cleanup");
     }
 
     /// Structured invalid documents rendered through the real `ktav`

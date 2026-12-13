@@ -24,9 +24,13 @@ pub(crate) mod format;
 #[path = "tests.rs"]
 mod tests;
 
+#[cfg(test)]
+#[path = "fieldset_tests.rs"]
+mod fieldset_tests;
+
 use std::fmt;
 use std::net::Ipv4Addr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Persisted document file name under the default data directory.
 pub(crate) const FILE_NAME: &str = "bootstrap-dns-v1.ktav";
@@ -55,6 +59,10 @@ pub(crate) enum CacheIoStatus {
     Mismatch,
     /// Any other filesystem error while reading or writing.
     Io,
+    /// The bounded cold read did not finish within its fixed short limit;
+    /// like every other class it is redacted and the caller proceeds from
+    /// an empty cache.
+    Timeout,
 }
 
 impl fmt::Display for CacheIoStatus {
@@ -65,6 +73,7 @@ impl fmt::Display for CacheIoStatus {
             Self::InvalidFormat => "persisted document unparseable",
             Self::Mismatch => "persisted document rejected",
             Self::Io => "persisted document io error",
+            Self::Timeout => "persisted document read timeout",
         };
         f.write_str(text)
     }
@@ -73,15 +82,6 @@ impl fmt::Display for CacheIoStatus {
 /// One exported positive: name, address, live agreement time in Unix
 /// milliseconds. The DNS TTL is not exported (not an approved field).
 pub(crate) type Exported = (String, Ipv4Addr, u64);
-
-/// The default persisted-file path; `None` when the data directory cannot
-/// be resolved (best-effort: persistence is skipped entirely). Pure path
-/// computation: it never creates, reads, or writes anything, so a test may
-/// compare it (tests still write only their own temporary directories).
-pub(crate) fn default_path() -> Option<PathBuf> {
-    let dir = crate::identity::default_data_dir().ok()?;
-    Some(dir.join(FILE_NAME))
-}
 
 /// Load usable persisted entries for `fingerprint` as of `now_ms` (Unix
 /// milliseconds; agreement timestamps in the future reject the document)
