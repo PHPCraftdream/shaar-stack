@@ -477,8 +477,7 @@ async fn pending_handshake_cap_bounds_silent_initials() {
 async fn an_unoffered_alpn_cannot_produce_an_sdk_session() {
     tokio::time::timeout(Duration::from_secs(25), async {
         let mut server = bind(67, &[key(68)], 1).await;
-        let raw = iroh::Endpoint::builder(presets::Minimal)
-            .secret_key(identity(68).transport_key())
+        let raw = pq_peer_builder(&identity(68))
             .clear_ip_transports()
             .bind_addr("127.0.0.1:0")
             .unwrap()
@@ -529,8 +528,7 @@ async fn invalid_addresses_fail_before_admission_or_socket_binding() {
 #[tokio::test(flavor = "multi_thread")]
 async fn backend_metadata_exhaustion_is_capacity_not_a_generic_connect_failure() {
     tokio::time::timeout(Duration::from_secs(15), async {
-        let inner = iroh::Endpoint::builder(presets::Minimal)
-            .secret_key(identity(68).transport_key())
+        let inner = pq_peer_builder(&identity(68))
             .clear_ip_transports()
             .bind_addr("127.0.0.1:0")
             .unwrap()

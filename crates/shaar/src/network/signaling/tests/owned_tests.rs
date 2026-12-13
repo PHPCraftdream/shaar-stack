@@ -9,7 +9,7 @@ use crate::network::{ALPN, FailureKind, Session};
 use futures::StreamExt;
 use iroh::{
     EndpointAddr, TransportAddr,
-    endpoint::{QuicTransportConfig, presets},
+    endpoint::QuicTransportConfig,
 };
 use std::{cell::Cell, time::Duration};
 use tokio::{
@@ -304,8 +304,7 @@ async fn native_app_and_both_joined_backends_close_with_sessions_and_factories_r
 
 /// cancel-safe: NO — the fixture retains its owner until explicit Iroh and carrier close.
 async fn custom_client(owner: &Owned, identity: &Identity) -> iroh::Endpoint {
-    iroh::Endpoint::builder(presets::Minimal)
-        .secret_key(identity.transport_key())
+    crate::network::admission::pq_peer_builder(identity)
         .alpns(vec![ALPN.to_vec()])
         .clear_ip_transports()
         .clear_relay_transports()
@@ -474,8 +473,7 @@ async fn high_pto_close_joins_native_socket_with_connecting_and_endpoint_aliases
         let transport = QuicTransportConfig::builder()
             .initial_rtt(Duration::from_secs(10))
             .build();
-        let endpoint = iroh::Endpoint::builder(presets::Minimal)
-            .secret_key(identity.transport_key())
+        let endpoint = crate::network::admission::pq_peer_builder(&identity)
             .alpns(vec![ALPN.to_vec()])
             .clear_ip_transports()
             .clear_relay_transports()
