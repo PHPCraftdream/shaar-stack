@@ -26,8 +26,8 @@ pub use load::{
     load_server_with_endpoint_overrides,
 };
 pub use network::{
-    BootstrapDns, MainlineNetwork, NetworkSettings, RelayPeerId, RelayPeerIdError,
-    SignalingNetwork, YggNetwork,
+    BootstrapDns, BootstrapDnsDowngrade, BootstrapDnsDowngradeReason, MainlineNetwork,
+    NetworkSettings, RelayPeerId, RelayPeerIdError, SignalingNetwork, YggNetwork,
 };
 pub use raw::{Fallback, PublishAddress};
 pub use server::{ServerConfig, ServerEndpointOverrides, ServerOverrides};

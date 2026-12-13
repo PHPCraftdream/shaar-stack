@@ -20,7 +20,9 @@ use super::raw::{parse_socket_addr, require_dial_destination};
 use crate::native_discovery::runtime::publisher::relay::{MAX_RELAYS, RelayUrl};
 
 mod bootstrap;
-pub use bootstrap::{BootstrapDns, BootstrapHost};
+pub use bootstrap::{
+    BootstrapDns, BootstrapDnsDowngrade, BootstrapDnsDowngradeReason, BootstrapHost,
+};
 
 /// The libp2p peer identity of the configured signaling relay, as the base58 text of
 /// the configuration. The backend identity type is reachable only inside the crate.
@@ -89,7 +91,7 @@ const MAX_YGG_PEERS: usize = 4;
 pub(crate) struct NetworkFile {
     #[serde(default)]
     mainline: Option<MainlineFile>,
-    /// How bootstrap host names are resolved; omitted means `verified`.
+    /// How bootstrap host names are resolved; omitted means `auto`.
     #[serde(default)]
     bootstrap_dns: Option<String>,
     #[serde(default)]
@@ -138,8 +140,13 @@ pub struct NetworkSettings {
     mainline: Option<MainlineNetwork>,
     signaling: Option<SignalingNetwork>,
     ygg: Option<YggNetwork>,
-    /// Bootstrap resolution mode; `Verified` never touches the system resolver.
+    /// Bootstrap resolution mode; `Auto` retries unagreed names through the
+    /// system resolver once, `Verified` never touches the system resolver.
     bootstrap_dns: BootstrapDns,
+    /// Typed downgrade markers of the `Auto` last resort: one per downgraded
+    /// name (at most the bootstrap bound), in configuration order; empty
+    /// unless the system stage was attempted for at least one name.
+    downgrades: Vec<BootstrapDnsDowngrade>,
 }
 
 impl fmt::Debug for NetworkSettings {
@@ -150,6 +157,7 @@ impl fmt::Debug for NetworkSettings {
             .field("signaling", &self.signaling)
             .field("ygg", &self.ygg.as_ref().map(|y| y.peers.len()))
             .field("bootstrap_dns", &self.bootstrap_dns)
+            .field("downgrades", &self.downgrades.len())
             .finish()
     }
 }
@@ -170,9 +178,24 @@ impl NetworkSettings {
         self.ygg.as_ref()
     }
 
-    /// How bootstrap host names are resolved (`verified` by default).
+    /// How bootstrap host names are resolved (`auto` by default).
     pub fn bootstrap_dns(&self) -> BootstrapDns {
         self.bootstrap_dns
+    }
+
+    /// The typed markers of the `Auto` last resort: one per downgraded
+    /// bootstrap name, in configuration order (at most the bootstrap bound);
+    /// always empty in the strict `verified` and exclusive `system` modes.
+    pub fn bootstrap_dns_downgrades(&self) -> &[BootstrapDnsDowngrade] {
+        &self.downgrades
+    }
+
+    /// How many names were downgraded to the system last resort. Test-only:
+    /// production paths read the typed markers through
+    /// [`NetworkSettings::bootstrap_dns_downgrades`] instead.
+    #[cfg(test)]
+    pub(crate) fn bootstrap_dns_downgraded_count(&self) -> usize {
+        self.downgrades.len()
     }
 
     /// The same settings with another Mainline section (bootstrap resolution).
@@ -182,7 +205,15 @@ impl NetworkSettings {
             signaling: self.signaling.clone(),
             ygg: self.ygg.clone(),
             bootstrap_dns: self.bootstrap_dns,
+            downgrades: self.downgrades.clone(),
         }
+    }
+
+    /// The same settings carrying the typed downgrade markers of the `Auto`
+    /// system last resort: one per downgraded name, in configuration order.
+    pub(crate) fn with_downgrades(mut self, downgrades: Vec<BootstrapDnsDowngrade>) -> Self {
+        self.downgrades = downgrades;
+        self
     }
 }
 
@@ -313,7 +344,7 @@ pub(crate) fn parse(raw: Option<NetworkFile>) -> Result<Option<NetworkSettings>,
     };
     let bootstrap_dns = match raw.bootstrap_dns.as_deref() {
         Some(text) => bootstrap::parse_bootstrap_dns(FIELD_BOOTSTRAP_DNS, text)?,
-        None => BootstrapDns::Verified,
+        None => BootstrapDns::Auto,
     };
     let mainline = match raw.mainline {
         Some(mainline) => Some(parse_mainline(mainline)?),
@@ -347,6 +378,7 @@ pub(crate) fn parse(raw: Option<NetworkFile>) -> Result<Option<NetworkSettings>,
         signaling,
         ygg,
         bootstrap_dns,
+        downgrades: Vec::new(),
     }))
 }
 
