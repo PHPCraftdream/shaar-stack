@@ -46,8 +46,14 @@ impl YggEndpoint {
         limits: Limits,
     ) -> Result<(Self, YggPump), NetworkError> {
         // Fresh per-endpoint admission pool; a shared pool opts in explicitly.
-        Self::bind_shared_slots(identity, bridge, allowlist, limits, AdmissionSlots::of(limits.sessions))
-            .await
+        Self::bind_shared_slots(
+            identity,
+            bridge,
+            allowlist,
+            limits,
+            AdmissionSlots::of(limits.sessions),
+        )
+        .await
     }
 
     /// Binds over a caller-provided admission pool shared with the native and

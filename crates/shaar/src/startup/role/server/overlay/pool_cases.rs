@@ -225,7 +225,8 @@ async fn foreign_pool_only_refusal() {
     role.start().await.expect("the real role starts");
     // Same server key, same allowlisted peer — only the pool differs: the
     // endpoint carries a FRESH encapsulated pool instead of the role's.
-    let mut foreign_pool = shared_endpoint(&server, &[client_key], limits, AdmissionSlots::of(4)).await;
+    let mut foreign_pool =
+        shared_endpoint(&server, &[client_key], limits, AdmissionSlots::of(4)).await;
     let foreign_pool_address = foreign_pool.local_addr();
     let client = client_endpoint(&client_identity, &[server_key], limits).await;
 

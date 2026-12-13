@@ -23,14 +23,13 @@ use crate::config::{ServerConfig, ServerOverrides};
 use crate::identity::{Identity, PeerKey};
 use crate::network::{Allowlist, Endpoint, Limits, NetworkError, Session, SignaledEndpoint};
 use crate::path::{
-    AdapterError, AdapterRegistry, AdmissionSlots, BackupId, Bearer,
-    OverlayAdapter, QuicHandshake, QuicPath,
+    AdapterError, AdapterRegistry, AdmissionSlots, BackupId, Bearer, OverlayAdapter, QuicHandshake,
+    QuicPath,
 };
 use crate::startup::resources::SharedResources;
 use crate::startup::role::server::ServerParts;
 use crate::startup::role::server::ServerRole;
 use crate::startup::role::{RoleEventLog, RoleOptions, StreamHandler};
-
 
 /// Bounded wait for one fixture step.
 pub(super) const WAIT: Duration = Duration::from_secs(20);
@@ -125,10 +124,7 @@ pub(super) enum ExchangeAttempt {
 
 /// One refused OPEN attempt over one session, reported as the explicit
 /// [`ExchangeAttempt`] receipt above.
-pub(super) async fn refusal_receipt(
-    client: &Session,
-    request: &[u8],
-) -> ExchangeAttempt {
+pub(super) async fn refusal_receipt(client: &Session, request: &[u8]) -> ExchangeAttempt {
     let mut stream = match client.open_stream().await {
         Ok(stream) => stream,
         Err(error) => return ExchangeAttempt::OpenRejected(format!("{error:?}")),
@@ -151,7 +147,7 @@ pub(super) async fn refusal_receipt(
             return ExchangeAttempt::ReadFailed {
                 written,
                 error: format!("{error:?}"),
-            }
+            };
         }
     }
     assert!(
@@ -210,7 +206,7 @@ struct Gate(GateFlag);
 
 impl Drop for Gate {
     fn drop(&mut self) {
-        self.0 .0.store(true, Ordering::SeqCst);
+        self.0.0.store(true, Ordering::SeqCst);
     }
 }
 
@@ -440,10 +436,7 @@ impl OverlayAdapter for ScriptedAdapter {
                 // The watch sender is dropped only when the whole case ends;
                 // a dropped sender therefore means the bearer can never be
                 // armed, so the acceptance answers `Closed` explicitly.
-                release
-                    .changed()
-                    .await
-                    .map_err(|_| AdapterError::Closed)?;
+                release.changed().await.map_err(|_| AdapterError::Closed)?;
             }
             self.bearer.take().ok_or(AdapterError::Closed)
         })

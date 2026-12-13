@@ -201,9 +201,7 @@ impl ServerRole {
     /// the pool the hit handover shares since B1 — for fixtures and oracles.
     /// `Err(())` outside Live or without the owned endpoint.
     #[cfg(test)]
-    pub(crate) fn admission_slots_for_tests(
-        &self,
-    ) -> Result<crate::network::AdmissionSlots, ()> {
+    pub(crate) fn admission_slots_for_tests(&self) -> Result<crate::network::AdmissionSlots, ()> {
         match &self.phase {
             ServerPhase::Live(parts) => match parts.endpoint.as_ref() {
                 Some(endpoint) => Ok(endpoint.admission_slots()),

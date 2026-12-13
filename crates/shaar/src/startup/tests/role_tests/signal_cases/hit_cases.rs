@@ -11,7 +11,7 @@ use std::time::Duration;
 use iroh_base::PublicKey;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
-use tokio::sync::{oneshot};
+use tokio::sync::oneshot;
 
 use crate::config::ServerConfig;
 use crate::identity::{Identity, PeerKey};

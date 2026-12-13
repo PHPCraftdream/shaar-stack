@@ -83,10 +83,7 @@ async fn the_started_role_holds_the_registry() {
         Err(AdapterError::InvalidConfig(_)) => {}
         Err(error) => panic!("unexpected late-registration error: {error:?}"),
         Ok(rebuilt) => {
-            rebuilt
-                .shutdown()
-                .await
-                .expect("the rebuilt role closes");
+            rebuilt.shutdown().await.expect("the rebuilt role closes");
             panic!("a registration after start was accepted");
         }
     }
@@ -600,8 +597,11 @@ async fn pending_handshake_interleaving() {
     )
     .expect("the standby role builds")
     .with_overlay_adapter(Box::new(
-        ScriptedAdapter::quic(3, signaling_pending_handshake(handshake_started_tx, pending_gate.clone()))
-            .0,
+        ScriptedAdapter::quic(
+            3,
+            signaling_pending_handshake(handshake_started_tx, pending_gate.clone()),
+        )
+        .0,
     ))
     .expect("adapter 3 registers");
     role.start().await.expect("the real role starts");

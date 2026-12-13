@@ -16,7 +16,10 @@
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot, watch};
@@ -25,17 +28,19 @@ use tokio::time::timeout;
 
 use crate::identity::PeerKey;
 use crate::network::{Allowlist, Limits};
-use crate::path::{AdapterError, AdapterRegistryBuilder, AdmissionSlots, BackupId, Bearer, OverlayAdapter};
+use crate::path::{
+    AdapterError, AdapterRegistryBuilder, AdmissionSlots, BackupId, Bearer, OverlayAdapter,
+};
 use crate::startup::role::RoleEvent;
 use crate::startup::role::RoleEventLog;
 use crate::startup::role::RoleOptions;
 use crate::startup::role::server::ServerRole;
 
-use super::{AcceptorMessage, spawn_acceptors};
 use super::tests::{
     AlwaysReadyAdapter, ScriptedAdapter, WAIT, client_endpoint, echo_target, exchange, marked,
     pong_handler, shared_endpoint, standby_role_config, transit_listener, yielding_handshake,
 };
+use super::{AcceptorMessage, spawn_acceptors};
 
 /// Hard bound for one whole live-role case.
 const CASE: Duration = Duration::from_secs(120);
@@ -79,10 +84,7 @@ impl OverlayAdapter for StartProbeAdapter {
             while !*release.borrow_and_update() {
                 // The watch sender lives in the case; a dropped sender means
                 // the bearer can never be armed, so answer `Closed`.
-                release
-                    .changed()
-                    .await
-                    .map_err(|_| AdapterError::Closed)?;
+                release.changed().await.map_err(|_| AdapterError::Closed)?;
             }
             let (_peer, served) = tokio::io::duplex(8);
             Ok(Bearer::Bytes(Box::new(served)))

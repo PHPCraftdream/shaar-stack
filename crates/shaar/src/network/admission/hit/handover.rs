@@ -166,17 +166,13 @@ impl Handover {
             Ok(allowlist) => allowlist,
             Err(error) => return (Err(error), HitCounts::default()),
         };
-        let mut endpoint = match HitEndpoint::bind(
-            &self.identity,
-            allowlist,
-            self.limits,
-            self.slots.clone(),
-        )
-        .await
-        {
-            Ok(endpoint) => endpoint,
-            Err(error) => return (Err(error), HitCounts::default()),
-        };
+        let mut endpoint =
+            match HitEndpoint::bind(&self.identity, allowlist, self.limits, self.slots.clone())
+                .await
+            {
+                Ok(endpoint) => endpoint,
+                Err(error) => return (Err(error), HitCounts::default()),
+            };
         if let Err(error) = endpoint.attach_shared(socket, peer, spray::is_datagram) {
             endpoint.close().await;
             return (Err(error), HitCounts::default());

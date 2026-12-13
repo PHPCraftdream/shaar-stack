@@ -227,8 +227,7 @@ fn the_trial_shape_is_exact_and_no_other_payload_has_it() {
 #[tokio::test]
 async fn a_delivered_hit_reaches_the_receiver_and_a_failed_one_delivers_nothing() {
     tokio::time::timeout(Duration::from_secs(60), async {
-        let (client_slots, server_slots) =
-            (AdmissionSlots::of(2), AdmissionSlots::of(2));
+        let (client_slots, server_slots) = (AdmissionSlots::of(2), AdmissionSlots::of(2));
         let client = handover(0xD1, 0xD2, client_slots);
         let (sink, mut receiver) = HitSink::channel(handover(0xD2, 0xD1, server_slots));
         let (client_socket, client_address) = socket().await;

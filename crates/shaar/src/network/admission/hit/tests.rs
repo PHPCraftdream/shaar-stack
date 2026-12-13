@@ -411,18 +411,10 @@ async fn hit_accept_and_resume_reject_a_different_allowed_key() {
         drop((client_session, server_session));
         // The resume keeps the socket and the peer; the accept binding stays with the session.
         let wrong_resume = server
-            .resume(Arc::new(handover_of(
-                0xC4,
-                &[0xC5, 0xC6],
-                slots.clone(),
-            )))
+            .resume(Arc::new(handover_of(0xC4, &[0xC5, 0xC6], slots.clone())))
             .expect("the server keeps its hit socket for a resume");
         let good_resume = server
-            .resume(Arc::new(handover_of(
-                0xC4,
-                &[0xC5, 0xC6],
-                slots.clone(),
-            )))
+            .resume(Arc::new(handover_of(0xC4, &[0xC5, 0xC6], slots.clone())))
             .expect("the server keeps its hit socket for a resume");
         server.close().await;
         // A wrong key during the server resume ends at the same terminal mismatch.

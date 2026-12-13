@@ -19,11 +19,11 @@ use crate::startup::role::RoleEventLog;
 use crate::startup::role::server::dispatch::{Dispatcher, ServicePlan, admit_or_reject};
 use crate::startup::role::server::serve::drive_loop;
 
+use super::spawn_acceptors;
 use super::tests::{
     GateFlag, ScriptedAdapter, WAIT, client_endpoint, fixture_parts, gated_pending_handshake,
     marked, pong_handler, probing_handshake, shared_endpoint,
 };
-use super::spawn_acceptors;
 
 /// Turns red if an adapter could obtain a second admission slot while a
 /// native session holds the one shared final slot: the shared pool must
@@ -225,8 +225,7 @@ async fn joined_adapter_close() {
     // the bearer is never armed into a future (the acceptors never spawned),
     // so the gate itself stays unobserved here — the live interleaving case
     // in `role_cases` proves the pending future's cleanup through it.
-    let (first, closes_first) =
-        ScriptedAdapter::quic(3, gated_pending_handshake(GateFlag::new()));
+    let (first, closes_first) = ScriptedAdapter::quic(3, gated_pending_handshake(GateFlag::new()));
     let (second, closes_second) = ScriptedAdapter::bytes(4, b"unused");
     let mut builder = AdapterRegistryBuilder::new();
     builder

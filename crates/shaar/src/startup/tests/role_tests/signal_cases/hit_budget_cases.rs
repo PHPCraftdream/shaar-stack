@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::{oneshot};
+use tokio::sync::oneshot;
 
 use crate::identity::PeerKey;
 use crate::network::{Allowlist, Handover, HitDirection, HitSink, Limits, NetworkError};

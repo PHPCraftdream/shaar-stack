@@ -34,8 +34,7 @@ impl Dialer for ChargedDialer {
 
     async fn dial(&mut self, _: Instant) -> Result<Self::Link, DialError> {
         Ok(ChargedLink {
-            _permit: self.slots.try_admit()
-                .map_err(|_| DialError)?,
+            _permit: self.slots.try_admit().map_err(|_| DialError)?,
         })
     }
 

@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{oneshot};
+use tokio::sync::oneshot;
 
 // Seed cohort: server 0x41, transit 0x42, Ygg dial client 0x43, hit dial side 0x44; the hit
 // accept side is the ACTUAL Server identity.

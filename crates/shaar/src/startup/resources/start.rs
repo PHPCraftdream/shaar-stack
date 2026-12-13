@@ -526,14 +526,8 @@ async fn run_startup(
         let bind_result = match shared_slots.as_ref() {
             // Shared admission pool with the native/signaling endpoint.
             Some(slots) => {
-                YggEndpoint::bind_shared_slots(
-                    identity,
-                    &bridge,
-                    allowlist,
-                    limits,
-                    slots.clone(),
-                )
-                .await
+                YggEndpoint::bind_shared_slots(identity, &bridge, allowlist, limits, slots.clone())
+                    .await
             }
             None => YggEndpoint::bind(identity, &bridge, allowlist, limits).await,
         };

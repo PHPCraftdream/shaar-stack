@@ -18,16 +18,13 @@ use shaar_p2p::{
 };
 #[cfg(test)]
 use tokio::sync::Notify;
-use tokio::{
-    net::UdpSocket,
-    sync::OwnedSemaphorePermit,
-};
+use tokio::{net::UdpSocket, sync::OwnedSemaphorePermit};
 
 use super::ygg::custom_only_builder;
 use crate::identity::{Identity, PeerKey};
 use crate::network::{
-    ALPN, AdmissionSlots, Allowlist, FailureKind, Limits, NetworkError, session::ACCESS_DENIED,
-    Session,
+    ALPN, AdmissionSlots, Allowlist, FailureKind, Limits, NetworkError, Session,
+    session::ACCESS_DENIED,
 };
 
 pub(crate) mod handover;
