@@ -194,7 +194,10 @@ async fn crossed_start_is_refused(
             // An error or an empty end of stream both mean refusal; the
             // accepted counts below are the payload oracle.
             if let Ok(reply) = reply {
-                assert!(reply.is_empty(), "{what} delivered a crossed payload: {reply:?}");
+                assert!(
+                    reply.is_empty(),
+                    "{what} delivered a crossed payload: {reply:?}"
+                );
             }
         }
     }

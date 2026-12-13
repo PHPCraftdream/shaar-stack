@@ -348,8 +348,7 @@ pub(in crate::startup::facade) fn host_events() -> Vec<&'static str> {
 /// gate in its Drop: an unwinding test can never leave the host parked.
 static HOST_EXIT_GATE: Mutex<Option<std::sync::mpsc::Receiver<()>>> = Mutex::new(None);
 /// Receipts of hosts actually parked at the armed exit gate.
-pub(in crate::startup::facade) static HOST_EXIT_GATE_ENTRIES: AtomicUsize =
-    AtomicUsize::new(0);
+pub(in crate::startup::facade) static HOST_EXIT_GATE_ENTRIES: AtomicUsize = AtomicUsize::new(0);
 
 /// Arms the host-exit gate; the returned guard's Drop releases it.
 pub(in crate::startup::facade) fn arm_host_exit_gate() -> HostExitGate {

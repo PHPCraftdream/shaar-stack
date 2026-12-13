@@ -452,9 +452,7 @@ pub(super) async fn admit(mut job: Option<RoleTask>, lease: &Arc<Lease>) -> Resu
                 // so no job is dropped and backpressure is preserved.
                 let outcome = match sender.try_send(owned) {
                     Ok(()) => Ok(()),
-                    Err(mpsc::error::TrySendError::Full(returned)) => {
-                        sender.send(returned).await
-                    }
+                    Err(mpsc::error::TrySendError::Full(returned)) => sender.send(returned).await,
                     Err(mpsc::error::TrySendError::Closed(returned)) => {
                         Err(mpsc::error::SendError(returned))
                     }
