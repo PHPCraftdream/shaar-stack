@@ -2,9 +2,8 @@ use std::fmt;
 
 use futures::Stream;
 use iroh::endpoint::{Connection, ConnectionError, VarInt};
-use tokio::sync::OwnedSemaphorePermit;
 
-use super::{NetworkError, admission::AdmissionSlots};
+use super::{AdmissionPermit, AdmissionSlots, NetworkError};
 use crate::identity::PeerKey;
 
 pub(crate) const ACCESS_DENIED: u32 = 1;
@@ -41,7 +40,7 @@ impl Origin {
 pub struct Session {
     pub(super) connection: Connection,
     pub(super) streams: tokio::sync::Semaphore,
-    pub(super) _admission: OwnedSemaphorePermit,
+    pub(super) _admission: AdmissionPermit,
     /// Set only by the hit endpoint: its one custom path is the direct path of the session.
     pub(super) direct_custom: bool,
     /// When a hit session was established; `None` for every other session.

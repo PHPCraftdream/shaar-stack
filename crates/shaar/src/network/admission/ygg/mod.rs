@@ -5,11 +5,12 @@ use iroh::endpoint::{NetReportConfig, PortmapperConfig, QuicTransportConfig, Var
 use iroh::{EndpointAddr, TransportAddr, endpoint::IncomingAddr};
 use iroh_base::{CustomAddr, PublicKey};
 use shaar_ygg::{YggBridge, YggCarrier, YggPump};
-use tokio::sync::OwnedSemaphorePermit;
 
 #[cfg(test)]
 use super::PendingHandshake;
-use super::{Pending, park_handshake};
+use super::{
+    AdmissionPermit, Pending, park_handshake,
+};
 use crate::network::{
     ALPN, AdmissionSlots, Allowlist, FailureKind, Limits, NetworkError, STREAM_TRANSPORT_LIMIT,
     Session, session::ACCESS_DENIED,
@@ -117,7 +118,7 @@ impl YggEndpoint {
             .map_err(NetworkError::signaling_operation)
     }
 
-    fn admit(&self) -> Result<OwnedSemaphorePermit, NetworkError> {
+    fn admit(&self) -> Result<AdmissionPermit, NetworkError> {
         if self.closed || self.inner.is_closed() {
             return Err(NetworkError::Closed);
         }

@@ -18,12 +18,12 @@ use shaar_p2p::{
 };
 #[cfg(test)]
 use tokio::sync::Notify;
-use tokio::{net::UdpSocket, sync::OwnedSemaphorePermit};
+use tokio::net::UdpSocket;
 
 use super::ygg::custom_only_builder;
 use crate::identity::{Identity, PeerKey};
 use crate::network::{
-    ALPN, AdmissionSlots, Allowlist, FailureKind, Limits, NetworkError, Session,
+    ALPN, AdmissionPermit, AdmissionSlots, Allowlist, FailureKind, Limits, NetworkError, Session,
     session::ACCESS_DENIED,
 };
 
@@ -178,7 +178,7 @@ impl HitEndpoint {
         Ok(())
     }
 
-    fn admit(&self) -> Result<OwnedSemaphorePermit, NetworkError> {
+    fn admit(&self) -> Result<AdmissionPermit, NetworkError> {
         if self.inner.is_closed() {
             return Err(NetworkError::Closed);
         }
@@ -307,7 +307,7 @@ impl HitEndpoint {
     fn session(
         origin: super::super::session::Origin,
         connection: iroh::endpoint::Connection,
-        admission: OwnedSemaphorePermit,
+        admission: AdmissionPermit,
     ) -> Result<Session, NetworkError> {
         let mut session = super::Endpoint::session(origin, connection, admission)?;
         session.direct_custom = true;

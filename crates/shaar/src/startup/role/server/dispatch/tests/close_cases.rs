@@ -303,7 +303,7 @@ async fn hit_resume_rejects_foreign_server_provenance_before_service() {
         &server_a,
         &[client_key.to_iroh()],
         limits,
-        Arc::clone(&server_slots),
+        server_slots.clone(),
     ));
     let client_handover = Handover::new(
         &client,

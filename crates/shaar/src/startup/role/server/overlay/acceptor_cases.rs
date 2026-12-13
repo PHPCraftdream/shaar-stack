@@ -133,8 +133,8 @@ async fn acceptor_starts_at_start() {
         RoleOptions::default(),
         events.clone(),
     )
-    .expect("the standby role builds")
-    .with_overlay_adapter(Box::new(StartProbeAdapter {
+    .expect("the standby role builds");
+    role.with_overlay_adapter(Box::new(StartProbeAdapter {
         id: BackupId::new(3).expect("a valid fixture id"),
         accepted: Some(accepted_tx),
         release: release_rx,
@@ -196,9 +196,9 @@ async fn acceptor_flood_native_fairness() {
         RoleOptions::default(),
         events.clone(),
     )
-    .expect("the standby role builds")
-    .with_overlay_adapter(Box::new(adapter3))
-    .expect("adapter 3 registers");
+    .expect("the standby role builds");
+    role.with_overlay_adapter(Box::new(adapter3))
+        .expect("adapter 3 registers");
     role.start().await.expect("the real role starts");
     let native_address = SocketAddr::from((
         [127, 0, 0, 1],
@@ -300,7 +300,11 @@ async fn acceptor_flood_native_fairness() {
 /// positively observed producing; then adapter 4 must be admitted under its
 /// exact `Backup(4)` label, served by the shared handler with the exact
 /// `pong:four` dispatch receipt, while adapter 3 keeps sweeping during and
-/// after the gated service. No fixed sleeps: bounded event waits only.
+/// after the gated service. The sweep counter is read only where `run` is
+/// actively polled (before the gate, through the admission event wait, and
+/// before/after the gated service), and a fresh `Backup(4)` admission event
+/// is required under that polled window. No fixed sleeps: bounded event
+/// waits only, always selecting on the live `run`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_continuously_producing_acceptor_does_not_starve_a_gated_second_acceptor() {
     timeout(CASE, multi_acceptor_fairness())
@@ -331,11 +335,11 @@ async fn multi_acceptor_fairness() {
         events.clone(),
     )
     .expect("the standby role builds")
-    .with_overlay_adapter(Box::new(adapter3))
-    .expect("adapter 3 registers")
-    .with_overlay_adapter(Box::new(adapter4))
-    .expect("adapter 4 registers")
     .with_handler(pong_handler(Arc::clone(&calls)));
+    role.with_overlay_adapter(Box::new(adapter3))
+        .expect("adapter 3 registers");
+    role.with_overlay_adapter(Box::new(adapter4))
+        .expect("adapter 4 registers");
     role.start().await.expect("the real role starts");
     // The carrier endpoint is bound over the ROLE's own admission pool, so
     // the server-side session of the fixture dial carries the role's exact
@@ -370,8 +374,35 @@ async fn multi_acceptor_fairness() {
         })
         .await
         .expect("the continuous producer produces in time");
+        // Snapshot the producer's sweep counter at gate-open: the gated
+        // admission below is awaited under an actively polled `run`, so any
+        // counter growth past this snapshot is producer activity concurrent
+        // with the gated service path, never a counter read while `run`
+        // was left unpolled.
+        let sweeps_at_gate_open = sweeps.load(Ordering::SeqCst);
         // The independent gate of adapter 4 opens mid-flood.
         gate_tx.send_replace(true);
+        // A FRESH rank-3 refusal receipt AFTER the gate opened, observed while
+        // `run` stays actively polled: the producer's bearer was really
+        // serviced by the live loop in the gated window, not merely attempted.
+        let sweeps_at_fresh_refusal = sweeps.load(Ordering::SeqCst);
+        timeout(WAIT, async {
+            tokio::select! {
+                event = events.wait(|event| matches!(
+                    event,
+                    RoleEvent::OverlayRefused(id) if id.raw() == 3
+                )) => event,
+                outcome = &mut run => {
+                    panic!("the loop ended before the fresh rank-3 refusal: {outcome:?}")
+                }
+            }
+        })
+        .await
+        .expect("rank 3 collects a fresh refusal receipt after the gate opens");
+        assert!(
+            sweeps.load(Ordering::SeqCst) > sweeps_at_fresh_refusal,
+            "the producer kept attempting after the fresh rank-3 refusal receipt"
+        );
         // Feed adapter 4's armed carrier handshake over the ROLE pool.
         let feeder = async {
             let (dialed, accepted) = tokio::join!(
@@ -408,6 +439,13 @@ async fn multi_acceptor_fairness() {
         })
         .await
         .expect("adapter 4 is admitted despite the continuous flood");
+        // FRESH producer activity concurrent with the gated admission: the
+        // event wait above kept `run` polled, so the producer really kept
+        // sweeping while adapter 4's session reached the shared ingress.
+        assert!(
+            sweeps.load(Ordering::SeqCst) > sweeps_at_gate_open,
+            "the producer stayed active through the gated admission"
+        );
         // EXACT dispatch receipt of the gated acceptor: the shared handler
         // answered exactly once, with the exact echo reply.
         assert_eq!(
@@ -420,14 +458,22 @@ async fn multi_acceptor_fairness() {
             1,
             "the shared handler served exactly one session (the gated adapter's)"
         );
-        // The continuous producer kept producing DURING the gated service.
-        let sweeps_at_admission = sweeps.load(Ordering::SeqCst);
+        // The continuous producer kept producing DURING the gated service:
+        // the counter is only read where `run` is polled — before the
+        // exchange (snapshot) and after it, in a wait that selects on `run`
+        // so the accept loop is never left unpolled across the window.
+        let sweeps_before_service = sweeps.load(Ordering::SeqCst);
         timeout(WAIT, async {
             loop {
-                if sweeps.load(Ordering::SeqCst) > sweeps_at_admission {
+                if sweeps.load(Ordering::SeqCst) > sweeps_before_service {
                     return;
                 }
-                tokio::task::yield_now().await;
+                tokio::select! {
+                    () = tokio::task::yield_now() => {}
+                    outcome = &mut run => {
+                        panic!("the loop ended before the producer resumed: {outcome:?}")
+                    }
+                }
             }
         })
         .await
@@ -471,8 +517,10 @@ async fn multi_acceptor_fairness() {
 /// channel appears as one refusal receipt (`sweeps3 >= serviced3` only: the
 /// channel is capacity-bounded, so extra attempts may accumulate past the
 /// receipts — exact per-sweep accounting is not observable here). The gated
-/// adapter is serviced exactly once, rank 3 keeps being serviced after, and
-/// neither id may be absent from the receipts. No fixed sleeps: only bounded
+/// adapter is serviced exactly once; rank 3 collects a FRESH receipt after
+/// the gate opens — one continuous consumer drains the whole window, so no
+/// observation is masked by a full or unpolled channel — and keeps being
+/// serviced after, and neither id may be absent from the receipts. No fixed sleeps: only bounded
 /// timeouts and event state. The stop sender and a bounded join close every
 /// acceptor task at the end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -500,9 +548,17 @@ async fn acceptor_fairness_oracle() {
     let mut serviced3 = 0_usize;
     let mut serviced4 = 0_usize;
     let mut gate_open = false;
+    let mut serviced3_at_gate_open = 0_usize;
     let mut sweeps_at_gate_open = 0_usize;
+    // ONE continuous consumer: it drains the receipt channel for the whole
+    // observation window, so no producer attempt can ever be lost to a full
+    // channel, and it exits only when BOTH the gated rank 4 was serviced AND
+    // rank 3 collected a FRESH receipt after the gate opened. Every rank-4
+    // receipt implies the gated service; every rank-3 receipt after the
+    // gate-open snapshot implies the producer was serviced concurrently
+    // with it (receipt-based, never inferred from the sweep counter alone).
     timeout(WAIT, async {
-        while serviced4 < 1 {
+        while serviced4 < 1 || serviced3 <= serviced3_at_gate_open {
             let message = receiver
                 .recv()
                 .await
@@ -518,6 +574,7 @@ async fn acceptor_fairness_oracle() {
                 if !gate_open && serviced3 >= 2 {
                     gate_tx.send_replace(true);
                     gate_open = true;
+                    serviced3_at_gate_open = serviced3;
                     sweeps_at_gate_open = sweeps3.load(Ordering::SeqCst);
                 }
             } else if id.raw() == 4 {
@@ -538,9 +595,17 @@ async fn acceptor_fairness_oracle() {
         "every adapter-3 receipt implies a real sweep and rank 3 was serviced across sweeps"
     );
     assert_eq!(serviced4, 1, "the gated rank 4 was serviced exactly once");
-    // DURING-SERVICE production: the gate opened while rank 3 produced; by
-    // the time the gated adapter finished its single service, the producer
-    // must have attempted at least once more than at the gate-open snapshot.
+    // DURING-SERVICE production, in both observations: by the time the gated
+    // adapter finished its single service, the producer must hold (a) a
+    // FRESH rank-3 RECEIPT collected after the gate-open snapshot — proof of
+    // real concurrent SERVICE, not just an attempt — and (b) a sweep count
+    // strictly past the gate-open snapshot — proof of continued ATTEMPTS.
+    // The drain above kept the channel empty the whole window, so neither
+    // observation can be masked by a full or unpolled channel.
+    assert!(
+        serviced3 > serviced3_at_gate_open,
+        "rank 3 was serviced again after the gate opened"
+    );
     assert!(
         sweeps3.load(Ordering::SeqCst) > sweeps_at_gate_open,
         "the continuous producer kept attempting across the gated service"

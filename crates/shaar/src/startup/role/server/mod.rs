@@ -46,9 +46,8 @@ mod serve;
 /// Bounded test-only log of the EXACT worker-completion labels: attached to
 /// the live parts (and shared with the owning `ServerRole`), populated from
 /// each joined session task's `(kind, result)` outcome, capped at
-/// [`super::server_close::WORKER_LABEL_LOG_CAP`] entries so it can never grow
-/// unbounded. Defined here (not in the private `server_close` module) so the
-/// close path references it through this module path.
+/// [`super::server_close::WORKER_LABEL_LOG_CAP`]. Defined here (not in the
+/// private `server_close` module) so the close path references it here.
 #[cfg(test)]
 pub(in crate::startup::role) type WorkerLabelLog = std::sync::Arc<std::sync::Mutex<Vec<PathKind>>>;
 
@@ -79,9 +78,20 @@ pub struct ServerRole {
     budget: Option<ServerBudget>,
     /// Adapters registered on the role thread; built into the live parts'
     /// registry before intake starts. `None` once `start` transferred the
-    /// builder into the live parts: from then on registration is refused,
-    /// because a late-registered adapter would never be consumed.
+    /// builder into the live parts: registration is then refused with a typed
+    /// `AdapterError::ClosedRegistry`, because a late-registered adapter
+    /// would never be consumed. After `shutdown`, the closed adapter objects
+    /// live again in the slot below (see its qualifier).
     overlay: Option<AdapterRegistryBuilder>,
+    /// The ServerRole-owned shared slot the closed adapters return to: each
+    /// acceptor returns its adapter here after its own close, and a close of
+    /// adapters never handed to acceptors returns them here too. So after
+    /// `shutdown` the returned registry holds the registered objects for
+    /// acceptors whose close completed and returned — an acceptor aborted
+    /// after the bounded join deadline cannot return its object. The `Arc` is
+    /// cloned into the live parts at start; the inner lock is only ever taken
+    /// for a synchronous push, never across an await.
+    overlay_returned: overlay::ReturnedAdapters,
     #[cfg(test)]
     events: Option<RoleEventLog>,
     /// Test-only bounded log of the exact worker-completion labels, shared
@@ -161,6 +171,7 @@ impl ServerRole {
             address_key: None,
             budget,
             overlay: Some(AdapterRegistryBuilder::new()),
+            overlay_returned: overlay::returned_adapters(),
             #[cfg(test)]
             events: None,
             #[cfg(test)]
@@ -202,7 +213,10 @@ impl ServerRole {
     /// Registers one overlay adapter on the role thread, before any start
     /// I/O and before intake starts. Only a `Fallback::Standby` composition
     /// accepts adapters, and the carrier-owned backup ids (Yggdrasil, relay)
-    /// are reserved.
+    /// are reserved. Once `start` transferred the registry into the live
+    /// parts (or the role already closed), registration is refused with the
+    /// typed [`AdapterError::ClosedRegistry`] — the role is not consumed, so
+    /// the caller keeps its handle.
     #[cfg_attr(
         not(test),
         expect(
@@ -211,13 +225,11 @@ impl ServerRole {
         )
     )]
     pub(crate) fn with_overlay_adapter(
-        mut self,
+        &mut self,
         adapter: Box<dyn OverlayAdapter>,
-    ) -> Result<Self, AdapterError> {
+    ) -> Result<(), AdapterError> {
         let Some(builder) = self.overlay.as_mut() else {
-            return Err(AdapterError::InvalidConfig(
-                "the role already started: its adapter registry was transferred",
-            ));
+            return Err(AdapterError::ClosedRegistry);
         };
         if self.config.fallback() != Fallback::Standby {
             return Err(AdapterError::InvalidConfig(
@@ -228,8 +240,7 @@ impl ServerRole {
         if adapter.id() == BackupId::YGGDRASIL || adapter.id() == relay {
             return Err(AdapterError::InvalidConfig("the backup id is reserved"));
         }
-        builder.register(adapter)?;
-        Ok(self)
+        builder.register(adapter)
     }
 
     /// Native (IPv4) endpoint address once started; `None` before start and
@@ -332,24 +343,25 @@ impl ServerRole {
                         #[cfg(test)]
                         self.events.clone(),
                     );
-                    // Share the bounded worker-label log with the live parts:
-                    // joined session tasks record their exact labels there.
+                    // The bounded worker-label log is shared with the live
+                    // parts; joined session tasks record their labels there.
                     #[cfg(test)]
                     {
                         parts.worker_labels = self.worker_labels.clone();
                     }
                     parts.budget = self.budget.take();
                     // The adapters registered on the role thread freeze into
-                    // the live registry here, before the intake starts. The
+                    // the live registry here, before intake starts. The
                     // builder is TAKEN, so a later registration is refused:
-                    // an adapter registered after the transfer would sit in a
-                    // builder no start ever consumes again.
+                    // a post-transfer adapter would never be consumed.
                     parts.overlay = self
                         .overlay
                         .take()
                         .map(|builder| builder.build())
                         .unwrap_or_else(|| AdapterRegistryBuilder::new().build());
                     parts.payload = payload;
+                    // The returned-adapter slot is shared with the live parts.
+                    parts.overlay_returned = self.overlay_returned.clone();
                     let outcome = match transferred {
                         Some((endpoint, relay_ops)) => {
                             // Starting the keeper does not wait, so the phase
@@ -392,16 +404,14 @@ impl ServerRole {
                         unreachable!("re-seated admitted phase")
                     };
                     // The acceptor tasks spawn at role START, not at the
-                    // first `run` poll (ADAPTER-B4 FOLLOW-UP-3): with the
-                    // native endpoint on the parts, ONE tracked acceptor task
-                    // per registered adapter is spawned exactly once,
-                    // reporting through one bounded channel tracked on the
-                    // parts. The guard makes it idempotent, so a cancelled
-                    // waiter re-seated here (or in `run` later) never loses a
+                    // first `run` poll (ADAPTER-B4 FOLLOW-UP-3): ONE tracked
+                    // acceptor task per registered adapter, spawned exactly
+                    // once, reporting through one bounded channel tracked on
+                    // the parts. The guard makes it idempotent, so a cancelled
+                    // waiter re-seated here (or in `run`) never loses a
                     // channel or spawns twice; the startup-failure closes
-                    // below (transfer failure BEFORE this point, relay-reserve
-                    // failure AFTER it) close through the same tracked
-                    // acceptor state either way.
+                    // (transfer failure BEFORE this point, relay-reserve
+                    // failure AFTER) close through the same state either way.
                     if !parts.overlay.is_empty() && parts.acceptor_rx.is_none() {
                         let native_slots = parts
                             .endpoint
@@ -409,7 +419,11 @@ impl ServerRole {
                             .expect("server holds the native endpoint while live")
                             .admission_slots();
                         let (receiver, stop, tasks) =
-                            overlay::spawn_acceptors(&mut parts.overlay, &native_slots);
+                            overlay::spawn_acceptors(
+                                &mut parts.overlay,
+                                &native_slots,
+                                parts.overlay_returned.clone(),
+                            );
                         parts.acceptor_rx = Some(receiver);
                         parts.acceptor_stop = Some(stop);
                         parts.acceptors = tasks;
@@ -419,11 +433,10 @@ impl ServerRole {
                     // the role lives); the record is stopped only when the
                     // whole role drops the stored receiver. Each attempt
                     // checks `has_reservation` first and pauses on the
-                    // controller's own scale; state lives in `parts`.
+                    // controller's own scale.
                     let mut reserve_failed = false;
-                    // Relay-optional composition (L0): without configured relay
-                    // settings the reservation phase does not exist — go live
-                    // without any reserve attempt.
+                    // Relay-less composition (L0): without configured relay
+                    // settings, go live without any reserve attempt.
                     while let Some(relay_addr) = parts.relay_addr {
                         // An already-active record short-circuits for free.
                         if parts
@@ -537,8 +550,7 @@ impl ServerRole {
         // Relay-less compositions answer authenticated punch offers over the
         // retained Yggdrasil bridge (leaf L4), a pinned relay over the carrier
         // side channel (leaf L4b); the responder owns burst execution END TO
-        // END, off the accept loop and capped (Finding 1): the accept loop
-        // never runs a probe burst.
+        // END, off the accept loop and capped (Finding 1).
         if parts.punch_task.is_none() {
             server_close::spawn_responders(parts, &self.identity, &self.allowlist, self.limits);
         }
@@ -639,6 +651,17 @@ impl ServerRole {
         }
     }
 
+    /// Test-only observation of the ids in the RETURNED adapter slot: red if
+    /// the closed adapters never come back to the role after `shutdown`.
+    pub(crate) fn overlay_returned_ids_for_tests(&self) -> Vec<BackupId> {
+        self.overlay_returned
+            .lock()
+            .expect("the returned-adapter slot locks")
+            .iter()
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
     /// Test-only observation of the exact worker-completion labels, recorded
     /// from each joined session task's `(kind, result)` outcome in both the
     /// normal loop and the joined close; bounded, and readable after shutdown
@@ -670,9 +693,8 @@ fn attach_budget(
     })
 }
 
-// Named `budget_identity_tests` so the spawned `--ignored --exact` child
-// names in `tests.rs` (`startup::role::server::budget_identity_tests::...`)
-// match the real nested test paths.
+// Named `budget_identity_tests` so the spawned `--ignored --exact` child names
+// in `tests.rs` match the real nested test paths.
 #[cfg(test)]
 #[path = "tests.rs"]
 mod budget_identity_tests;

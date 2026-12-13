@@ -8,6 +8,7 @@ mod error;
 mod forwarding;
 mod session;
 pub(crate) mod signaling;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub use admission::{Allowlist, Endpoint, Limits};
 // Narrow crate-private re-export: the composed startup builds the custom-only
@@ -16,8 +17,58 @@ pub(crate) use admission::ygg::YggEndpoint;
 // The slotless punch probe capability the server-side responders drive.
 pub(crate) use admission::ProbeHandle;
 // The encapsulated shared admission-pool handle, flowed across every
-// endpoint/accessor/hand-over/provenance boundary (ADAPTER-B4).
-pub(crate) use admission::AdmissionSlots;
+// endpoint/accessor/hand-over/provenance boundary (ADAPTER-B4). Defined here
+// (not in `admission`) so the module stays under its line cap; the raw
+// semaphore stays encapsulated.
+/// The ONE shared final-admission pool the Server hands across every admission
+/// boundary (native endpoint, hit handover, Yggdrasil endpoint, adapter acceptance
+/// and carrier handshake). A newtype over the raw pool `Arc`, wrapped EXACTLY once
+/// at construction (`of`): every further share is a plain `Clone` with the same pointer
+/// identity (`pool_token`); no raw pool access or permit acquire is exposed beyond `try_admit`.
+#[derive(Clone)]
+pub(crate) struct AdmissionSlots(std::sync::Arc<Semaphore>);
+
+impl AdmissionSlots {
+    /// One fresh pool with `sessions` final admission permits: the single
+    /// wrap point of the raw semaphore `Arc`.
+    pub(crate) fn of(sessions: usize) -> Self {
+        Self(std::sync::Arc::new(Semaphore::new(sessions)))
+    }
+    /// The non-queued final admission: no unbounded waiter queue through it.
+    pub(crate) fn try_admit(&self) -> Result<AdmissionPermit, tokio::sync::TryAcquireError> {
+        std::sync::Arc::clone(&self.0)
+            .try_acquire_owned()
+            .map(AdmissionPermit::of_raw)
+    }
+    pub(crate) fn available_permits(&self) -> usize {
+        self.0.available_permits()
+    }
+    /// Test oracle only: whether the pool was closed (`close`); not part of
+    /// the admission API, so it stays under `cfg(test)`.
+    #[cfg(test)]
+    pub(crate) fn is_closed(&self) -> bool {
+        self.0.is_closed()
+    }
+    pub(crate) fn pool_token(&self) -> usize {
+        std::sync::Arc::as_ptr(&self.0) as *const u8 as usize
+    }
+}
+
+// The ownership of one admitted slot: a Session holds exactly one for its
+// lifetime; the raw permit never leaves the admission subtree.
+/// The ownership of one admitted session slot: a newtype over the raw tokio
+/// permit, held for the lifetime of one authenticated [`Session`] (dropping it
+/// releases the slot). No raw permit accessor is exposed — the permit moves
+/// straight into a `Session` at construction.
+pub(crate) struct AdmissionPermit(OwnedSemaphorePermit);
+
+impl AdmissionPermit {
+    /// Wraps the raw owned permit exactly once, at acquisition. Private to the
+    /// `network` module subtree: only the admission acquisition paths wrap one.
+    fn of_raw(permit: OwnedSemaphorePermit) -> Self {
+        Self(permit)
+    }
+}
 // The handover of a birthday-trial hit into a session (leaf BDAY-2c), used by both roles.
 pub(crate) use admission::budget::{
     Activation, Budget as RegistryBudget, BudgetError as RegistryBudgetError, Registration,

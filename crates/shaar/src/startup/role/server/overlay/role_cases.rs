@@ -7,11 +7,12 @@
 //! late registration is refused, both admitted adapters carry their exact
 //! worker labels, every unauthenticated bearer (foreign provenance,
 //! non-allowlisted peer, raw `Bytes`) is refused before ANY service in BOTH
-//! service shapes (fixed TCP target and handler), and an admitted overlay
-//! session really reaches the configured TCP target.
+//! service shapes (fixed TCP target and handler). (The live fixed-TARGET
+//! plan forwarding case now lives in `dispatch_cases`.)
 //!
 //! Identity cohort 0xB4/0x20/0x4x; Yggdrasil transit listener seeds 0xF4
-//! through 0xF8 (unused as transit seeds anywhere else in the crate; seed
+//! through 0xF6 and 0xF8 (seed 0xF7 moved with the target-plan case to
+//! `dispatch_cases`; no seed is reused anywhere else in the crate; seed
 //! 0xF9 stays claimed by `startup/tests/resources`, which already uses it).
 //! No fixed sleeps: every wait is a bounded event, close or EOF
 //! observation under `tokio::time::timeout`.
@@ -35,16 +36,28 @@ use crate::startup::role::server::ServerRole;
 
 use super::tests::{
     ExchangeAttempt, GateFlag, ScriptedAdapter, WAIT, client_endpoint, echo_target, exchange,
-    marked, pong_handler, refusal_receipt, shared_endpoint, signaling_pending_handshake,
+    marked, pong_handler, refusal_receipt, shared_endpoint, signaling_pending_handshake_until,
     standby_role_config, transit_listener, yielding_handshake,
 };
 
 /// Hard bound for one whole live-role case.
 const CASE: Duration = Duration::from_secs(120);
+/// The controlled pending-handshake deadline of the interleaving case: one
+/// hour, far past every case bound, so the stop-arm removal (not a five
+/// second expiration) must release the pending future's drop gate.
+const HOUR_HANDSHAKE: Duration = Duration::from_secs(3600);
+/// Strict bound for observing the pending handshake's drop-gate release: far
+/// under the five seconds `close_parts` needs to reach its fallback abort of
+/// a still-pending acceptor, so only the acceptor's own stop arm can release
+/// the gate inside this window.
+const GATE_DEADLINE: Duration = Duration::from_secs(2);
 
 /// Turns red if the live start transfer (`overlay.take().build()` in
-/// `ServerRole::start`) is deleted, or if a registration could sneak into the
-/// unconsumable builder after start.
+/// `ServerRole::start`) is deleted, if the role's registry is not empty
+/// after start, if a LIVE late registration is not refused with the typed
+/// `AdapterError::ClosedRegistry` (without consuming the role), or if the
+/// original adapter 3 does not come back to the role's returned registry
+/// after `shutdown`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_started_role_holds_the_registry_and_refuses_late_registration() {
     timeout(CASE, the_started_role_holds_the_registry())
@@ -67,26 +80,37 @@ async fn the_started_role_holds_the_registry() {
         RoleOptions::default(),
         events,
     )
-    .expect("the standby role builds")
-    .with_overlay_adapter(Box::new(ScriptedAdapter::bytes(3, b"x").0))
-    .expect("the standby role registers adapter 3");
+    .expect("the standby role builds");
+    role.with_overlay_adapter(Box::new(ScriptedAdapter::bytes(3, b"x").0))
+        .expect("the standby role registers adapter 3");
     role.start().await.expect("the real role starts");
+    // After start the builder was consumed by the live transfer: the role's
+    // own registry is EMPTY, and the adapter lives in the spawned acceptor.
     let ids = role.overlay_ids_for_tests();
+    assert!(ids.is_empty(), "the role registry is empty after start: {ids:?}");
+    // A LIVE late registration is refused with the typed closed-registry
+    // error; the role is retained (`&mut self`), so it still serves.
+    let error = role
+        .with_overlay_adapter(Box::new(ScriptedAdapter::bytes(4, b"x").0))
+        .expect_err("a live late registration is refused");
     assert!(
-        ids.iter().any(|id| id.raw() == 3),
-        "the start transfer installed the adapter: {ids:?}"
+        matches!(error, AdapterError::ClosedRegistry),
+        "unexpected late-registration error: {error:?}"
+    );
+    assert!(
+        role.native_addr().is_some(),
+        "the refused registration did not consume the role"
     );
     role.shutdown()
         .await
         .expect("the started role closes cleanly");
-    match role.with_overlay_adapter(Box::new(ScriptedAdapter::bytes(4, b"x").0)) {
-        Err(AdapterError::InvalidConfig(_)) => {}
-        Err(error) => panic!("unexpected late-registration error: {error:?}"),
-        Ok(rebuilt) => {
-            rebuilt.shutdown().await.expect("the rebuilt role closes");
-            panic!("a registration after start was accepted");
-        }
-    }
+    // The acceptor owned adapter 3, closed it on stop, and returned the
+    // exact object to the role's returned registry: id 3 is back.
+    let returned = role.overlay_returned_ids_for_tests();
+    assert!(
+        returned.iter().any(|id| id.raw() == 3),
+        "the returned registry holds id 3 again: {returned:?}"
+    );
     transit.close().await.expect("the transit listener closes");
 }
 
@@ -121,15 +145,15 @@ async fn two_adapter_dispatch() {
         events.clone(),
     )
     .expect("the standby role builds")
-    .with_overlay_adapter(Box::new(
+    .with_handler(pong_handler(Arc::clone(&calls)));
+    role.with_overlay_adapter(Box::new(
         ScriptedAdapter::quic(3, yielding_handshake(rx3)).0,
     ))
-    .expect("adapter 3 registers")
-    .with_overlay_adapter(Box::new(
+    .expect("adapter 3 registers");
+    role.with_overlay_adapter(Box::new(
         ScriptedAdapter::quic(4, yielding_handshake(rx4)).0,
     ))
-    .expect("adapter 4 registers")
-    .with_handler(pong_handler(Arc::clone(&calls)));
+    .expect("adapter 4 registers");
     role.start().await.expect("the real role starts");
     // The carrier endpoint is bound over the ROLE's own admission pool, so the
     // server-side sessions of the fixture dials carry the role's exact
@@ -282,17 +306,17 @@ async fn refusal_scenario(handler: bool, server_seed: u8, transit_port: u16) {
         RoleOptions::default(),
         events.clone(),
     )
-    .expect("the standby role builds")
-    .with_overlay_adapter(Box::new(
+    .expect("the standby role builds");
+    role.with_overlay_adapter(Box::new(
         ScriptedAdapter::quic(5, yielding_handshake(rx5)).0,
     ))
-    .expect("adapter 5 registers")
-    .with_overlay_adapter(Box::new(
+    .expect("adapter 5 registers");
+    role.with_overlay_adapter(Box::new(
         ScriptedAdapter::quic(7, yielding_handshake(rx7)).0,
     ))
-    .expect("adapter 7 registers")
-    .with_overlay_adapter(Box::new(ScriptedAdapter::stream(9, bytes_client).0))
-    .expect("adapter 9 registers");
+    .expect("adapter 7 registers");
+    role.with_overlay_adapter(Box::new(ScriptedAdapter::stream(9, bytes_client).0))
+        .expect("adapter 9 registers");
     if handler {
         role = role.with_handler(pong_handler(Arc::clone(&calls)));
     }
@@ -354,34 +378,35 @@ async fn refusal_scenario(handler: bool, server_seed: u8, transit_port: u16) {
         .await
         .expect("the refusal feeder finishes in time");
         // While the live loop is still polled, each refused dialed session
-        // must refuse a REAL service OPEN plus a bounded exchange: neither
-        // the handler nor the target may ever see the OPEN of a refused
-        // provenance or a nonallowlisted peer. The pinned futures race the
-        // `run` future so a real OPEN is actually attempted; the terminal
-        // `closed()` observation below is only separate confirmation.
+        // must refuse a REAL service OPEN: the typed `LimitReached`, or an
+        // ambiguous `open_stream` failure proven as refusal server-side
+        // below (zero handler entries, zero target accepts, terminal
+        // close). The pinned futures race the `run` future so a real OPEN
+        // is actually attempted; the `closed()` observation below is only
+        // separate confirmation.
         timeout(WAIT, async {
             for (label, refused) in [("foreign", &mut dialed_foreign), ("own", &mut dialed_own)] {
-                let mut attempt = std::pin::pin!(refusal_receipt(refused, b"refused"));
+                let mut attempt = std::pin::pin!(refusal_receipt(refused));
                 let receipt = tokio::select! {
                     receipt = &mut attempt => receipt,
                     outcome = &mut run => {
                         panic!("the loop ended during the {label} refusal: {outcome:?}")
                     }
                 };
-                // POSITIVE refusal receipt: either the OPEN itself was
-                // rejected with a real error, or the request bytes were
-                // fully accepted locally by `write_all` (local acceptance
-                // only — it does not prove the server received them) and
-                // the terminal session read ended cleanly with zero reply.
+                // POSITIVE refusal receipt: either the typed
+                // `LimitReached` (wire status 3), or an untyped
+                // `AmbiguousOpenFailure` (ForwardError does not
+                // distinguish the open_bi / OPEN write / status read
+                // stages), whose refusal is proven SERVER-SIDE below:
+                // zero handler entries, zero target accepts, plus the
+                // terminal close of the dialed session. A successful
+                // `open_stream` means the server answered READY, so the
+                // request reached the service and the oracle fails.
                 match receipt {
-                    ExchangeAttempt::OpenRejected(_) => {}
-                    ExchangeAttempt::ReadFailed { written, .. } => panic!(
-                        "the {label} refusal is unconcluded: {written} bytes written locally, but the terminal read errored"
-                    ),
-                    ExchangeAttempt::WrittenNoReply { written } => assert_eq!(
-                        written,
-                        b"refused".len(),
-                        "the {label} OPEN write receipt is complete"
+                    ExchangeAttempt::TypedLimitRefusal(_) => {}
+                    ExchangeAttempt::AmbiguousOpenFailure(_) => {}
+                    ExchangeAttempt::OpenedReady => panic!(
+                        "the {label} open_stream succeeded (server sent READY): the request reached the service"
                     ),
                 }
             }
@@ -456,108 +481,6 @@ async fn both_service_shapes() {
     transit.close().await.expect("the transit listener closes");
 }
 
-/// Turns red if an admitted overlay session is not forwarded to the
-/// configured fixed TCP target: the echo target must accept exactly one
-/// connection and echo the client's request back through the overlay session.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_admitted_overlay_session_reaches_the_configured_target() {
-    timeout(CASE, target_plan_reaches_the_target())
-        .await
-        .expect("the target-plan case finishes in time");
-}
-
-async fn target_plan_reaches_the_target() {
-    let server = marked(0x4D);
-    let client_identity = marked(0x4E);
-    let server_key = PeerKey::of(&server);
-    let client_key = PeerKey::of(&client_identity);
-    let limits = Limits::new(4).expect("the limits build");
-
-    let (tx3, rx3) = mpsc::channel(1);
-    let (target, accepts) = echo_target().await;
-    let (transit, transit_port) = transit_listener(0xF7).await;
-    let events = RoleEventLog::new();
-    // NO `with_handler`: the role serves the configured `ServicePlan::Target`.
-    let mut role = ServerRole::with_events(
-        standby_role_config(target, transit_port),
-        &server,
-        Allowlist::new(&[client_key]).expect("the allowlist builds"),
-        limits,
-        RoleOptions::default(),
-        events.clone(),
-    )
-    .expect("the standby role builds")
-    .with_overlay_adapter(Box::new(
-        ScriptedAdapter::quic(3, yielding_handshake(rx3)).0,
-    ))
-    .expect("adapter 3 registers");
-    role.start().await.expect("the real role starts");
-    let slots = role
-        .admission_slots_for_tests()
-        .expect("the live role exposes its admission pool");
-    let mut carrier = shared_endpoint(&server, &[client_key], limits, slots).await;
-    let carrier_address = carrier.local_addr();
-    let client = client_endpoint(&client_identity, &[server_key], limits).await;
-
-    let (stop_tx, stop_rx) = oneshot::channel::<()>();
-    {
-        let mut shutdown = std::pin::pin!(async move {
-            let _ = stop_rx.await;
-        });
-        let mut run = std::pin::pin!(role.run(&mut shutdown));
-        let feeder = async {
-            let (client_session, server_session) = tokio::join!(
-                client.connect(server_key, carrier_address),
-                carrier.accept(),
-            );
-            let client_session = client_session.expect("the client dials the carrier endpoint");
-            tx3.try_send(server_session.expect("the carrier accepts 3"))
-                .expect("handshake 3 receives its session");
-            client_session
-        };
-        tokio::pin!(feeder);
-        let mut client_session = timeout(WAIT, async {
-            tokio::select! {
-                session = &mut feeder => session,
-                outcome = &mut run => {
-                    panic!("the loop ended before the adapter: {outcome:?}")
-                }
-            }
-        })
-        .await
-        .expect("the carrier feeder finishes in time");
-        timeout(WAIT, async {
-            tokio::select! {
-                event = events.wait(|event| matches!(
-                    event,
-                    RoleEvent::SessionAdmitted(crate::path::PathKind::Backup(id)) if id.raw() == 3
-                )) => event,
-                outcome = &mut run => {
-                    panic!("the loop ended before adapter 3: {outcome:?}")
-                }
-            }
-        })
-        .await
-        .expect("adapter 3 is admitted in time");
-        // The admitted overlay session is forwarded to the fixed echo target.
-        assert_eq!(
-            exchange(&mut client_session, b"echo-me").await,
-            b"echo-me",
-            "the target answered through the overlay session"
-        );
-        let _ = stop_tx.send(());
-        let outcome = timeout(WAIT, &mut run).await.expect("the loop breaks");
-        assert!(outcome.is_ok(), "the loop ended with an error: {outcome:?}");
-    }
-    assert_eq!(
-        accepts.load(Ordering::SeqCst),
-        1,
-        "the admitted session reached the configured target exactly once"
-    );
-    role.shutdown().await.expect("the role closes");
-    transit.close().await.expect("the transit listener closes");
-}
-
 /// Turns red if a pending overlay carrier handshake pauses any other arm of
 /// the accept loop: the case FIRST positively observes that the QUIC child
 /// handshake has started (a oneshot signal sent from inside the spawned
@@ -565,7 +488,15 @@ async fn target_plan_reaches_the_target() {
 /// concurrently, and only then does the native dial run. While the handshake
 /// stays pending, a dialed NATIVE session must still be admitted and served
 /// through the configured target, and the shutdown signal must still break
-/// the loop.
+/// the loop. The pending-future drop-gate oracle observes the gate's release
+/// under a STRICT deadline far shorter than `close_parts`' five-second
+/// fallback abort of a still-pending acceptor, while the actual
+/// `role.shutdown()` future is polled concurrently through `tokio::select!`:
+/// if shutdown finishes first the gate must already be released (asserted),
+/// otherwise the gate must release before the short deadline and the
+/// shutdown then finishes under the normal bounded wait. Removing the
+/// acceptor's stop arm therefore fails the short gate wait BEFORE the
+/// bounded task abort can release the gate and mask the regression.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pending_overlay_handshake_does_not_pause_the_native_arm() {
     timeout(CASE, pending_handshake_interleaving())
@@ -595,15 +526,17 @@ async fn pending_handshake_interleaving() {
         RoleOptions::default(),
         events.clone(),
     )
-    .expect("the standby role builds")
-    .with_overlay_adapter(Box::new(
-        ScriptedAdapter::quic(
-            3,
-            signaling_pending_handshake(handshake_started_tx, pending_gate.clone()),
-        )
-        .0,
-    ))
-    .expect("adapter 3 registers");
+    .expect("the standby role builds");
+    let (pending_adapter, _pending_closes) = ScriptedAdapter::quic(
+        3,
+        signaling_pending_handshake_until(
+            handshake_started_tx,
+            pending_gate.clone(),
+            tokio::time::Instant::now() + HOUR_HANDSHAKE,
+        ),
+    );
+    role.with_overlay_adapter(Box::new(pending_adapter))
+        .expect("adapter 3 registers");
     role.start().await.expect("the real role starts");
     let native_address = SocketAddr::from((
         [127, 0, 0, 1],
@@ -637,6 +570,12 @@ async fn pending_handshake_interleaving() {
         })
         .await
         .expect("the QUIC child handshake starts in time");
+        // The gate is still HELD while the handshake stays pending: it must
+        // not have been released by any deadline expiry before the exchange.
+        assert!(
+            !pending_gate.released(),
+            "the pending handshake released its gate before the native exchange"
+        );
         // The native dial completes while the overlay handshake stays pending.
         let mut client_session = timeout(WAIT, async {
             tokio::select! {
@@ -679,17 +618,38 @@ async fn pending_handshake_interleaving() {
         1,
         "the native session reached the configured target exactly once"
     );
-    role.shutdown().await.expect("the role closes");
     // POSITIVE pending-future cleanup: the joined close cancelled the
     // acceptor's pending handshake select arm, so the future's own drop gate
-    // must release — observed under a bounded event wait, never a fixed
-    // sleep, so the case cannot hang.
-    timeout(WAIT, async {
-        while !pending_gate.released() {
-            tokio::task::yield_now().await;
+    // must release. The observation runs under a deadline STRICTLY SHORTER
+    // than `close_parts`' five-second fallback abort of a still-pending
+    // acceptor, with the real `shutdown` future polled concurrently: if the
+    // stop arm is removed, the gate stays held past this deadline and the
+    // case fails BEFORE the bounded abort could release it and mask the
+    // regression. Bounded event wait only — never a fixed sleep.
+    let mut shutdown = std::pin::pin!(role.shutdown());
+    timeout(GATE_DEADLINE, async {
+        loop {
+            if pending_gate.released() {
+                return;
+            }
+            tokio::select! {
+                () = tokio::task::yield_now() => {}
+                outcome = &mut shutdown => {
+                    assert!(
+                        pending_gate.released(),
+                        "shutdown completed without releasing the pending drop gate: {outcome:?}"
+                    );
+                    return;
+                }
+            }
         }
     })
     .await
-    .expect("the pending carrier future was dropped by the shutdown");
+    .expect(
+        "the stop arm released the pending carrier's drop gate before close's five-second fallback abort",
+    );
+    shutdown
+        .await
+        .expect("the role closes after the gate release");
     transit.close().await.expect("the transit listener closes");
 }

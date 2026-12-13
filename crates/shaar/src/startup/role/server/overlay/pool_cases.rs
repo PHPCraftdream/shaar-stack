@@ -80,9 +80,9 @@ async fn live_role_shared_slot_capacity() {
         events.clone(),
     )
     .expect("the standby role builds")
-    .with_overlay_adapter(Box::new(adapter8))
-    .expect("the standby role registers adapter 8")
     .with_handler(pong_handler(Arc::clone(&calls)));
+    role.with_overlay_adapter(Box::new(adapter8))
+        .expect("the standby role registers adapter 8");
     role.start().await.expect("the real role starts");
     let native_address = SocketAddr::from((
         [127, 0, 0, 1],
@@ -217,11 +217,11 @@ async fn foreign_pool_only_refusal() {
         events.clone(),
     )
     .expect("the standby role builds")
-    .with_overlay_adapter(Box::new(
+    .with_handler(pong_handler(Arc::clone(&calls)));
+    role.with_overlay_adapter(Box::new(
         ScriptedAdapter::quic(3, yielding_handshake(rx3)).0,
     ))
-    .expect("adapter 3 registers")
-    .with_handler(pong_handler(Arc::clone(&calls)));
+    .expect("adapter 3 registers");
     role.start().await.expect("the real role starts");
     // Same server key, same allowlisted peer — only the pool differs: the
     // endpoint carries a FRESH encapsulated pool instead of the role's.
@@ -257,10 +257,10 @@ async fn foreign_pool_only_refusal() {
         })
         .await
         .expect("the foreign-pool dial completes in time");
-        // First drive a REAL service OPEN plus a bounded exchange while the
-        // live loop is polled: the pinned future races `run`, so the OPEN is
-        // actually attempted against the foreign-pool session and must fail.
-        let mut attempt = std::pin::pin!(refusal_receipt(&dialed, b"foreign-pool"));
+        // First drive a REAL service OPEN while the live loop is polled:
+        // the pinned future races `run`, so the OPEN is actually attempted
+        // against the foreign-pool session and must fail.
+        let mut attempt = std::pin::pin!(refusal_receipt(&dialed));
         let receipt = timeout(WAIT, async {
             tokio::select! {
                 receipt = &mut attempt => receipt,
@@ -271,20 +271,19 @@ async fn foreign_pool_only_refusal() {
         })
         .await
         .expect("the foreign-pool OPEN attempt finishes in time");
-        // POSITIVE refusal receipt: a real OPEN error, or the request bytes
-        // fully accepted locally by `write_all` with a clean terminal read
-        // and zero reply. An ambiguous write or read failure is impossible:
-        // the receipt helper panics or reports `ReadFailed` instead of
-        // guessing. The write receipt is local acceptance only.
+        // POSITIVE refusal receipt: either the typed `LimitReached` (wire
+        // status 3), or an untyped `AmbiguousOpenFailure` (ForwardError
+        // does not distinguish the open_bi / OPEN write / status read
+        // stages), whose refusal is proven SERVER-SIDE below: zero handler
+        // entries, zero target accepts, plus the terminal close of the
+        // dialed session. A successful `open_stream` means the server
+        // answered READY, so the request reached the service and the
+        // oracle fails — no application write is issued for it.
         match receipt {
-            ExchangeAttempt::OpenRejected(_) => {}
-            ExchangeAttempt::ReadFailed { written, .. } => panic!(
-                "the foreign-pool refusal is unconcluded: {written} bytes written locally, but the terminal read errored"
-            ),
-            ExchangeAttempt::WrittenNoReply { written } => assert_eq!(
-                written,
-                b"foreign-pool".len(),
-                "the foreign-pool OPEN write receipt is complete"
+            ExchangeAttempt::TypedLimitRefusal(_) => {}
+            ExchangeAttempt::AmbiguousOpenFailure(_) => {}
+            ExchangeAttempt::OpenedReady => panic!(
+                "the foreign-pool open_stream succeeded (server sent READY): the request reached the service"
             ),
         }
         // Separately confirm the terminal close of the refused session.

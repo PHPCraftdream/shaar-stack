@@ -71,8 +71,17 @@ use super::dispatch::Rejection;
 
 /// Bound of one adapter acceptance attempt, per acceptor turn.
 pub(in crate::startup::role) const ACCEPT_WINDOW: Duration = Duration::from_secs(5);
-/// Bound of one bearer's carrier handshake.
+/// Bound of one bearer's carrier handshake. Production keeps the five-second
+/// window; test builds widen it to one hour so a test that injects its own
+/// hour-long deadline into the carrier future cannot have the OUTER wrapper
+/// here expire first and mask the behavior under test (e.g. the stop arm in
+/// `acceptor_task`) — with the wrapper widened, only removing that arm keeps
+/// a pending handshake's drop gate held beyond the tests' bounded waits.
+#[cfg(not(test))]
 pub(in crate::startup::role) const HANDSHAKE_WINDOW: Duration = Duration::from_secs(5);
+/// The test-build widening of [`HANDSHAKE_WINDOW`]: one hour.
+#[cfg(test)]
+pub(in crate::startup::role) const HANDSHAKE_WINDOW: Duration = Duration::from_secs(3600);
 /// Bounded pause after a `Capacity` answer or a bounded deadline miss, so a
 /// saturated or silent adapter does not spin its acceptor task.
 pub(in crate::startup::role) const IDLE_WINDOW: Duration = Duration::from_millis(10);
@@ -84,13 +93,39 @@ pub(in crate::startup::role) const IDLE_WINDOW: Duration = Duration::from_millis
 /// registrations at that same 8.
 pub(in crate::startup::role) const ACCEPTOR_CHANNEL_CAP: usize = 8;
 
+/// The ServerRole-owned shared slot the closed adapters return to. Each
+/// acceptor owns its adapter outright while live; when its own close
+/// completes it pushes the object back here, so after `shutdown` the role
+/// can observe the exact registered adapter objects again. The lock is
+/// taken only for a synchronous push of one entry — never held across an
+/// await — and holds at most `MAX_BACKUPS` (8) entries.
+pub(in crate::startup::role) type ReturnedAdapters =
+    std::sync::Arc<std::sync::Mutex<Vec<(BackupId, Box<dyn OverlayAdapter>)>>>;
+
+/// A fresh, empty returned-adapter slot.
+pub(in crate::startup::role) fn returned_adapters() -> ReturnedAdapters {
+    std::sync::Arc::new(std::sync::Mutex::new(Vec::new()))
+}
+
+/// Returns one closed adapter to the shared ServerRole-owned slot. Called
+/// synchronously after the adapter's own close resolved, so the lock is
+/// never held across an await.
+pub(in crate::startup::role) fn return_adapter(
+    slot: &ReturnedAdapters,
+    id: BackupId,
+    adapter: Box<dyn OverlayAdapter>,
+) {
+    slot.lock().expect("the returned-adapter slot locks").push((id, adapter));
+}
+
 /// One completed overlay turn, as reported by an acceptor task.
 #[derive(Debug)]
 pub(in crate::startup::role) enum AcceptorMessage {
     /// A carrier handshake finished: admit once or classify the refusal.
     /// A `Capacity` error is the adapter's own admission answer and is
     /// surfaced so the loop can emit the capacity event, like any other arm.
-    Session(BackupId, Result<Session, AdapterError>),
+    /// The session is boxed to keep this large enum's variant size bounded.
+    Session(BackupId, Result<Box<Session>, AdapterError>),
     /// A bearer without a carrier handshake: dropped before any service.
     Refused(BackupId),
 }
@@ -146,13 +181,14 @@ async fn send_or_stop(
 /// send stays interruptible by stop. `Deadline`/`Closed` answers just continue
 /// the loop (a fresh bounded attempt each turn, no per-turn recreated future
 /// polled by hand: the task awaits the real future). On stop the adapter is
-/// closed and the task ends.
+/// closed and the object returns to the ServerRole-owned slot; the task ends.
 pub(in crate::startup::role) async fn acceptor_task(
     id: BackupId,
     mut adapter: Box<dyn OverlayAdapter>,
     slots: AdmissionSlots,
     stop: watch::Receiver<bool>,
     results: mpsc::Sender<AcceptorMessage>,
+    returned: ReturnedAdapters,
 ) -> Result<(), AdapterError> {
     loop {
         tokio::select! {
@@ -176,7 +212,7 @@ pub(in crate::startup::role) async fn acceptor_task(
                         };
                         // A full channel blocks only this acceptor.
                         if !send_or_stop(stop.clone(), &results,
-                            AcceptorMessage::Session(id, result)).await
+                            AcceptorMessage::Session(id, result.map(Box::new))).await
                         {
                             break;
                         }
@@ -222,10 +258,15 @@ pub(in crate::startup::role) async fn acceptor_task(
     }
     // The acceptor owns its adapter and closes it exactly here, idempotently;
     // the joined close records the close result through the task's output.
+    // After the close resolves (success or failure), the adapter object
+    // itself returns to the ServerRole-owned slot: the returned registry
+    // again holds the exact registered object, id included. The push is a
+    // synchronous lock-and-release, never held across an await.
     let result = adapter.close().await;
     if result.is_err() {
         crate::network::observe::emit_str("shaar: rejected/failed session");
     }
+    return_adapter(returned, id, adapter);
     result
 }
 
@@ -237,6 +278,7 @@ pub(in crate::startup::role) async fn acceptor_task(
 pub(in crate::startup::role) fn spawn_acceptors(
     overlay: &mut crate::path::AdapterRegistry,
     slots: &AdmissionSlots,
+    returned: ReturnedAdapters,
 ) -> (AcceptorReceiver, watch::Sender<bool>, AcceptorTasks) {
     let (results, receiver) = mpsc::channel(ACCEPTOR_CHANNEL_CAP);
     let (stop, stop_rx) = watch::channel(false);
@@ -248,6 +290,7 @@ pub(in crate::startup::role) fn spawn_acceptors(
             slots.clone(),
             stop_rx.clone(),
             results.clone(),
+            returned.clone(),
         )));
     }
     (receiver, stop, tasks)

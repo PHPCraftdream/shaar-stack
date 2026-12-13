@@ -9,10 +9,10 @@ use futures::task::ArcWake;
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use tokio::sync::{Notify, OwnedSemaphorePermit, watch};
+use tokio::sync::{Notify, watch};
 
 struct ChargedLink {
-    _permit: OwnedSemaphorePermit,
+    _permit: crate::network::AdmissionPermit,
 }
 
 impl RouteLink for ChargedLink {

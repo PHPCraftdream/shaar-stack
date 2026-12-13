@@ -7,42 +7,23 @@ use iroh::endpoint::{
 use iroh::{EndpointAddr, TransportAddr, endpoint::IncomingAddr};
 use iroh_base::PublicKey;
 use shaar_p2p::SignalingTransport;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::Semaphore;
 
 use crate::identity::{Identity, PeerKey};
 use crate::network::ports;
 
 use super::{
-    ALPN, FailureKind, NetworkError, STREAM_LIMIT, STREAM_TRANSPORT_LIMIT, Session,
-    session::ACCESS_DENIED,
+    AdmissionPermit, AdmissionSlots, ALPN, FailureKind, NetworkError, STREAM_LIMIT,
+    STREAM_TRANSPORT_LIMIT, Session, session::ACCESS_DENIED,
 };
 
-/// The ONE shared final-admission pool the Server hands across every admission
-/// boundary (native endpoint, hit handover, Yggdrasil endpoint, adapter acceptance
-/// and carrier handshake). A newtype over the raw pool `Arc`, wrapped EXACTLY once
-/// at construction (`of`): every further share is a plain `Clone` with the same pointer
-/// identity (`pool_token`); no raw pool access or permit acquire is exposed beyond `try_admit`.
-#[derive(Clone)]
-pub(crate) struct AdmissionSlots(std::sync::Arc<Semaphore>);
-
+// The `AdmissionSlots`/`AdmissionPermit` newtypes are defined in the parent
+// `network` module (imported above) to keep this file under its line cap.
+// Pool close stays restricted to the admission subtree: only the endpoint
+// owners inside `network::admission` close the pool.
 impl AdmissionSlots {
-    /// One fresh pool with `sessions` final admission permits: the single
-    /// wrap point of the raw semaphore `Arc`.
-    pub(crate) fn of(sessions: usize) -> Self {
-        Self(std::sync::Arc::new(Semaphore::new(sessions)))
-    }
-    /// The non-queued final admission: no unbounded waiter queue through it.
-    pub(crate) fn try_admit(&self) -> Result<OwnedSemaphorePermit, tokio::sync::TryAcquireError> {
-        std::sync::Arc::clone(&self.0).try_acquire_owned()
-    }
-    pub(crate) fn available_permits(&self) -> usize {
-        self.0.available_permits()
-    }
-    pub(crate) fn close(&self) {
+    pub(in crate::network::admission) fn close(&self) {
         self.0.close();
-    }
-    pub(crate) fn pool_token(&self) -> usize {
-        std::sync::Arc::as_ptr(&self.0) as *const u8 as usize
     }
 }
 mod policy;
@@ -463,7 +444,7 @@ impl Endpoint {
         self.inner.watch_addr()
     }
 
-    fn admit(&self) -> Result<OwnedSemaphorePermit, NetworkError> {
+    fn admit(&self) -> Result<AdmissionPermit, NetworkError> {
         if self.inner.is_closed() {
             return Err(NetworkError::Closed);
         }
@@ -536,7 +517,7 @@ impl Endpoint {
     async fn finish_connect(
         &self,
         connection: iroh::endpoint::Connection,
-        admission: OwnedSemaphorePermit,
+        admission: AdmissionPermit,
         peer: PublicKey,
         source: IncomingAddr,
     ) -> Result<Session, NetworkError> {
@@ -672,7 +653,7 @@ impl Endpoint {
     fn session(
         origin: super::session::Origin,
         connection: iroh::endpoint::Connection,
-        admission: OwnedSemaphorePermit,
+        admission: AdmissionPermit,
     ) -> Result<Session, NetworkError> {
         if connection.alpn() != ALPN {
             connection.close(VarInt::from_u32(2), b"");

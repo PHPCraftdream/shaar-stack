@@ -21,7 +21,7 @@ use std::{
 use iroh_base::PublicKey;
 use tokio::{
     net::UdpSocket,
-    sync::{Semaphore, watch},
+    sync::watch,
 };
 
 use super::*;

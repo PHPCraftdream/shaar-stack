@@ -122,7 +122,7 @@ pub(super) async fn drive_loop(
                     .await
             }, if parts.acceptor_rx.is_some() && !parts.acceptors_down => match offered {
                 Some(super::overlay::AcceptorMessage::Session(id, Ok(session))) => {
-                    if let Some(admitted) = admit_or_reject(dispatcher, session) {
+                    if let Some(admitted) = admit_or_reject(dispatcher, *session) {
                         #[cfg(test)]
                         emit(
                             parts.events.as_ref(),
@@ -154,8 +154,17 @@ pub(super) async fn drive_loop(
                 }
                 // No carrier handshake, no authenticated Session, no recorded
                 // provenance: the bearer was dropped before any handler or
-                // target, exactly like an ingress refusal.
-                Some(super::overlay::AcceptorMessage::Refused(_id)) => {}
+                // target, exactly like an ingress refusal. `_id` is only the
+                // refusal event's label under test; the production refusal
+                // line carries no adapter id, so the binding is intentionally
+                // unused outside `cfg(test)`.
+                Some(super::overlay::AcceptorMessage::Refused(_id)) => {
+                    #[cfg(test)]
+                    emit(
+                        parts.events.as_ref(),
+                        RoleEvent::OverlayRefused(_id),
+                    );
+                }
                 // Every acceptor ended (closed adapters, senders dropped):
                 // disable the arm exactly like the hit arm below.
                 None => parts.acceptors_down = true,

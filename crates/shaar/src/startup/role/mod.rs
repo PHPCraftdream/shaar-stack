@@ -14,7 +14,7 @@ pub(in crate::startup) mod server_close;
 
 use crate::path::{ConfigError, Dialer, PolicyConfig, StandbyOwner};
 #[cfg(test)]
-use crate::path::{NativeObservation, PathKind};
+use crate::path::{BackupId, NativeObservation, PathKind};
 use crate::startup::StartupError;
 pub(crate) use client::OpenReply;
 use dialers::ErasedClientOwner;
@@ -97,6 +97,10 @@ pub(crate) enum RoleEvent {
     ListenerReady(std::net::SocketAddr),
     RouteActive(PathKind),
     SessionAdmitted(PathKind),
+    /// Test-only observation of a REAL overlay bearer refusal: a tracked
+    /// acceptor dropped the bearer before any handler or target (no recorded
+    /// provenance), so the rank is visible at the live loop.
+    OverlayRefused(BackupId),
     /// Test-only observation of a REAL typed admission denial
     /// (`NetworkError::AccessDenied`) at the server accept seam.
     AdmissionDenied(PathKind),

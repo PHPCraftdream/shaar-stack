@@ -2,28 +2,38 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The ADAPTER-B4 detached unit cases: an adapter competes for the one
 //! shared final admission slot over the shared dispatcher, and the joined
-//! close runs every adapter close exactly once. (The positive dispatch and
-//! refusal cases live in `role_cases` on the real `ServerRole` path.)
+//! close runs every adapter close exactly once. It also carries the live
+//! fixed-TARGET-plan case: an admitted overlay session on the REAL
+//! `ServerRole` path is forwarded to the configured TCP target (transit
+//! listener seed 0xF7). (The other
+//! positive dispatch and refusal cases live in `role_cases`.)
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use tokio::sync::watch;
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::timeout;
 
 use crate::identity::PeerKey;
 use crate::network::{AdmissionSlots, Allowlist, Limits};
 use crate::path::{AdapterRegistryBuilder, PathKind};
+use crate::startup::role::RoleEvent;
 use crate::startup::role::RoleEventLog;
+use crate::startup::role::RoleOptions;
+use crate::startup::role::server::ServerRole;
 use crate::startup::role::server::dispatch::{Dispatcher, ServicePlan, admit_or_reject};
 use crate::startup::role::server::serve::drive_loop;
 
-use super::spawn_acceptors;
+use super::{returned_adapters, spawn_acceptors};
 use super::tests::{
-    GateFlag, ScriptedAdapter, WAIT, client_endpoint, fixture_parts, gated_pending_handshake,
-    marked, pong_handler, probing_handshake, shared_endpoint,
+    GateFlag, ScriptedAdapter, WAIT, client_endpoint, echo_target, exchange, fixture_parts,
+    gated_pending_handshake, marked, pong_handler, probing_handshake, shared_endpoint,
+    standby_role_config, transit_listener, yielding_handshake,
 };
+
+/// Hard bound for the live target-plan case.
+const CASE: Duration = Duration::from_secs(120);
 
 /// Turns red if an adapter could obtain a second admission slot while a
 /// native session holds the one shared final slot: the shared pool must
@@ -88,7 +98,8 @@ async fn shared_slot_competition() {
             .as_ref()
             .expect("the fixture holds its endpoint")
             .admission_slots();
-        let (receiver, stop, tasks) = spawn_acceptors(&mut parts.overlay, &native_slots);
+        let returned = returned_adapters();
+        let (receiver, stop, tasks) = spawn_acceptors(&mut parts.overlay, &native_slots, returned);
         parts.acceptor_rx = Some(receiver);
         parts.acceptor_stop = Some(stop);
         parts.acceptors = tasks;
@@ -254,4 +265,106 @@ async fn joined_adapter_close() {
         1,
         "the second adapter closed once"
     );
+}
+
+/// Turns red if an admitted overlay session is not forwarded to the
+/// configured fixed TCP target: the echo target must accept exactly one
+/// connection and echo the client's request back through the overlay session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_admitted_overlay_session_reaches_the_configured_target() {
+    timeout(CASE, target_plan_reaches_the_target())
+        .await
+        .expect("the target-plan case finishes in time");
+}
+
+async fn target_plan_reaches_the_target() {
+    let server = marked(0x4D);
+    let client_identity = marked(0x4E);
+    let server_key = PeerKey::of(&server);
+    let client_key = PeerKey::of(&client_identity);
+    let limits = Limits::new(4).expect("the limits build");
+
+    let (tx3, rx3) = mpsc::channel(1);
+    let (target, accepts) = echo_target().await;
+    let (transit, transit_port) = transit_listener(0xF7).await;
+    let events = RoleEventLog::new();
+    // NO `with_handler`: the role serves the configured `ServicePlan::Target`.
+    let mut role = ServerRole::with_events(
+        standby_role_config(target, transit_port),
+        &server,
+        Allowlist::new(&[client_key]).expect("the allowlist builds"),
+        limits,
+        RoleOptions::default(),
+        events.clone(),
+    )
+    .expect("the standby role builds");
+    role.with_overlay_adapter(Box::new(
+        ScriptedAdapter::quic(3, yielding_handshake(rx3)).0,
+    ))
+    .expect("adapter 3 registers");
+    role.start().await.expect("the real role starts");
+    let slots = role
+        .admission_slots_for_tests()
+        .expect("the live role exposes its admission pool");
+    let mut carrier = shared_endpoint(&server, &[client_key], limits, slots).await;
+    let carrier_address = carrier.local_addr();
+    let client = client_endpoint(&client_identity, &[server_key], limits).await;
+
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    {
+        let mut shutdown = std::pin::pin!(async move {
+            let _ = stop_rx.await;
+        });
+        let mut run = std::pin::pin!(role.run(&mut shutdown));
+        let feeder = async {
+            let (client_session, server_session) = tokio::join!(
+                client.connect(server_key, carrier_address),
+                carrier.accept(),
+            );
+            let client_session = client_session.expect("the client dials the carrier endpoint");
+            tx3.try_send(server_session.expect("the carrier accepts 3"))
+                .expect("handshake 3 receives its session");
+            client_session
+        };
+        tokio::pin!(feeder);
+        let mut client_session = timeout(WAIT, async {
+            tokio::select! {
+                session = &mut feeder => session,
+                outcome = &mut run => {
+                    panic!("the loop ended before the adapter: {outcome:?}")
+                }
+            }
+        })
+        .await
+        .expect("the carrier feeder finishes in time");
+        timeout(WAIT, async {
+            tokio::select! {
+                event = events.wait(|event| matches!(
+                    event,
+                    RoleEvent::SessionAdmitted(crate::path::PathKind::Backup(id)) if id.raw() == 3
+                )) => event,
+                outcome = &mut run => {
+                    panic!("the loop ended before adapter 3: {outcome:?}")
+                }
+            }
+        })
+        .await
+        .expect("adapter 3 is admitted in time");
+        // The admitted overlay session is forwarded to the fixed echo target.
+        assert_eq!(
+            exchange(&mut client_session, b"echo-me").await,
+            b"echo-me",
+            "the target answered through the overlay session"
+        );
+        let _ = stop_tx.send(());
+        let outcome = timeout(WAIT, &mut run).await.expect("the loop breaks");
+        assert!(outcome.is_ok(), "the loop ended with an error: {outcome:?}");
+    }
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        1,
+        "the admitted session reached the configured target exactly once"
+    );
+    role.shutdown().await.expect("the role closes");
+    transit.close().await.expect("the transit listener closes");
 }

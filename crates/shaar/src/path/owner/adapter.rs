@@ -31,8 +31,16 @@ pub(crate) enum AdapterError {
     /// The deadline of the dial, the acceptance or the close passed.
     Deadline,
     /// The adapter, or the consumed capability, is closed.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "constructed by carrier adapters and by tests only")
+    )]
     Closed,
     /// The adapter has no free slot for another bearer.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "constructed by carrier adapters and by tests only")
+    )]
     Capacity,
     /// The adapter cannot take this bearer kind.
     #[expect(
@@ -66,6 +74,11 @@ pub(crate) enum AdapterError {
     CircuitLimit,
     /// Registration: the same backup id was already registered.
     Duplicate(BackupId),
+    /// Registration: the role's adapter registry was already consumed by the
+    /// start transfer (or the role already closed), so the registry is closed
+    /// to late registration. Distinct from [`AdapterError::InvalidConfig`]:
+    /// the id and the configuration are fine, the lifecycle is not.
+    ClosedRegistry,
     /// Registration: the id or the configuration was invalid before any I/O.
     InvalidConfig(&'static str),
     /// Admission: the backup id is not in the enabled registry.
@@ -83,10 +96,18 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> ByteStream for T {}
 /// through the carrier's own admission. Nothing here routes payload directly.
 pub(crate) enum Bearer {
     /// A generic byte stream over the future backup bearer.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "constructed by carrier adapters and by tests only")
+    )]
     Bytes(Box<dyn ByteStream>),
     /// One private owned capability to run the bounded QUIC handshake that
     /// yields the actual admitted [`Session`]. It is not an address and carries
     /// no credential; it can be consumed exactly once.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "constructed by carrier adapters and by tests only")
+    )]
     Quic(QuicPath),
 }
 
@@ -115,6 +136,10 @@ pub(crate) struct QuicPath {
 
 impl QuicPath {
     /// Wraps the carrier's own bounded admission handshake.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "constructed by carrier adapters and by tests only")
+    )]
     pub(crate) fn new(handshake: QuicHandshake) -> Self {
         Self { handshake }
     }

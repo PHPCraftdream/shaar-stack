@@ -17,11 +17,13 @@ use shaar_ygg::{YggConfig, YggError, YggTransport};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio::time::{Instant, timeout};
+use tokio::time::Instant;
 
 use crate::config::{ServerConfig, ServerOverrides};
 use crate::identity::{Identity, PeerKey};
-use crate::network::{Allowlist, Endpoint, Limits, NetworkError, Session, SignaledEndpoint};
+use crate::network::{
+    Allowlist, Endpoint, ForwardError, Limits, NetworkError, Session, SignaledEndpoint,
+};
 use crate::path::{
     AdapterError, AdapterRegistry, AdmissionSlots, BackupId, Bearer, OverlayAdapter, QuicHandshake,
     QuicPath,
@@ -101,60 +103,42 @@ pub(super) fn pong_handler(calls: Arc<AtomicUsize>) -> StreamHandler {
     })
 }
 
-/// The positive receipt of one refused OPEN attempt, so a refusal oracle can
-/// never treat an ambiguous helper error as proof: either the `open_stream`
-/// itself failed with a REAL error, or the request bytes were locally
-/// accepted by `write_all` (local acceptance only — not proof the server
-/// received them) and the terminal session read ended cleanly with zero
-/// reply. A failed write is neither: the future panics; a failed terminal
-/// read is reported as [`ExchangeAttempt::ReadFailed`], not as proof.
+/// The classified outcome of one OPEN attempt against a session that must be
+/// refused. `Session::open_stream` can fail at the `open_bi`, at the OPEN
+/// write, or at the status read, and `ForwardError` does NOT distinguish
+/// which stage failed; only the decoded wire status `3` is a typed refusal
+/// (`ForwardError::LimitReached`, preserved by the client API even when the
+/// peer closes right after refusing). A clean successful `open_stream` means
+/// the server answered READY, so the request REACHED the service: that can
+/// never be a refusal and the caller must fail the test — no application
+/// write is issued and no "no reply" is called a refusal.
 #[derive(Debug)]
 pub(super) enum ExchangeAttempt {
-    /// `open_stream` answered a real error (the refusal rejected the OPEN).
-    OpenRejected(String),
-    /// The request was handed to the session in full and the bounded
-    /// exchange produced no reply: the OPEN was attempted, `write_all`
-    /// accepted the bytes locally, the terminal read ended cleanly (EOF or
-    /// session close) and the reply was exactly zero bytes.
-    WrittenNoReply { written: usize },
-    /// The request was written locally, but the terminal session read
-    /// errored: zero reply is unobservable, so this is NOT a refusal proof.
-    ReadFailed { written: usize, error: String },
+    /// `open_stream` answered the typed `ForwardError::LimitReached` (wire
+    /// status 3): the peer's stream budget refused the OPEN. This alone is
+    /// the positive typed refusal receipt.
+    TypedLimitRefusal(String),
+    /// `open_stream` answered any other error. The failing stage is
+    /// unobservable, so this is NOT a refusal proof by itself; refusal is
+    /// proven server-side: zero handler entries, zero target accepts, plus
+    /// the terminal close of the dialed session.
+    AmbiguousOpenFailure(String),
+    /// `open_stream` SUCCEEDED (the server sent READY): the request reached
+    /// the service, so this is a failed oracle. The caller must panic.
+    OpenedReady,
 }
 
-/// One refused OPEN attempt over one session, reported as the explicit
-/// [`ExchangeAttempt`] receipt above.
-pub(super) async fn refusal_receipt(client: &Session, request: &[u8]) -> ExchangeAttempt {
-    let mut stream = match client.open_stream().await {
-        Ok(stream) => stream,
-        Err(error) => return ExchangeAttempt::OpenRejected(format!("{error:?}")),
-    };
-    let written = match stream.write_all(request).await {
-        Ok(()) => request.len(),
-        Err(error) => panic!(
-            "cannot conclude a refusal: the OPEN succeeded but the request write failed: {error}"
-        ),
-    };
-    let _ = stream.shutdown().await;
-    let mut reply = Vec::new();
-    // A refused session closes terminally, so a clean read ends by EOF or
-    // the session's close with exactly zero reply; the caller bounds the
-    // whole attempt by a timeout. A read error is NOT classifiable here.
-    let read = stream.read_to_end(&mut reply).await;
-    match read {
-        Ok(_) => {}
-        Err(error) => {
-            return ExchangeAttempt::ReadFailed {
-                written,
-                error: format!("{error:?}"),
-            };
+/// One OPEN attempt over one session, classified as the explicit
+/// [`ExchangeAttempt`] receipt above. No application bytes are written: the
+/// OPEN exchange is entirely inside `open_stream`.
+pub(super) async fn refusal_receipt(client: &Session) -> ExchangeAttempt {
+    match client.open_stream().await {
+        Ok(_stream) => ExchangeAttempt::OpenedReady,
+        Err(error @ ForwardError::LimitReached) => {
+            ExchangeAttempt::TypedLimitRefusal(format!("{error:?}"))
         }
+        Err(error) => ExchangeAttempt::AmbiguousOpenFailure(format!("{error:?}")),
     }
-    assert!(
-        reply.is_empty(),
-        "a refused session answered service bytes: {reply:?}"
-    );
-    ExchangeAttempt::WrittenNoReply { written }
 }
 
 /// One request over one session, answered to the end; the positive cases
@@ -222,18 +206,24 @@ pub(super) fn gated_pending_handshake(flag: GateFlag) -> QuicHandshake {
 }
 
 /// [`gated_pending_handshake`] plus the start signal sent from INSIDE the
-/// spawned carrier future: the live-role interleaving case positively
-/// observes that the child handshake started, stays pending, and that its
-/// gate releases when shutdown/cancel destroys the future.
-pub(super) fn signaling_pending_handshake(
+/// spawned carrier future, with a controlled, test-injected
+/// deadline: the future stays gated-pending until the EXACT `deadline`
+/// passed here (not the acceptor's fixed five-second handshake window), so
+/// a role case whose stop-arm removal is under test cannot pass because the
+/// deadline merely expired. On expiry it answers `Deadline` like any
+/// bounded handshake would.
+pub(super) fn signaling_pending_handshake_until(
     started: oneshot::Sender<()>,
     flag: GateFlag,
+    deadline: Instant,
 ) -> QuicHandshake {
-    Box::new(move |_deadline: Instant, _slots: AdmissionSlots| {
+    Box::new(move |_passed: Instant, _slots: AdmissionSlots| {
         Box::pin(async move {
             let _gate = Gate(flag);
             let _ = started.send(());
-            std::future::pending::<Result<Session, AdapterError>>().await
+            tokio::time::sleep_until(deadline).await;
+            let expired: Result<Session, AdapterError> = Err(AdapterError::Deadline);
+            expired
         })
     })
 }
@@ -577,21 +567,25 @@ fn adapters_require_standby_and_reject_reserved_ids() {
         )
         .expect("the role builds")
     };
-    let error = role_with("signal")
-        .with_overlay_adapter(Box::new(ScriptedAdapter::bytes(5, b"x").0))
-        .err()
-        .expect("the signal fallback refuses adapters");
+    let error = {
+        let mut role = role_with("signal");
+        role.with_overlay_adapter(Box::new(ScriptedAdapter::bytes(5, b"x").0))
+            .err()
+            .expect("the signal fallback refuses adapters")
+    };
     assert!(matches!(error, AdapterError::InvalidConfig(_)), "{error:?}");
     for raw in [BackupId::YGGDRASIL.raw(), 2_u8] {
-        let error = role_with("standby")
-            .with_overlay_adapter(Box::new(ScriptedAdapter::bytes(raw, b"x").0))
-            .err()
-            .expect("the reserved backup id is refused");
+        let error = {
+            let mut role = role_with("standby");
+            role.with_overlay_adapter(Box::new(ScriptedAdapter::bytes(raw, b"x").0))
+                .err()
+                .expect("the reserved backup id is refused")
+        };
         assert!(matches!(error, AdapterError::InvalidConfig(_)), "{error:?}");
     }
+    let mut role = role_with("standby");
     assert!(
-        role_with("standby")
-            .with_overlay_adapter(Box::new(ScriptedAdapter::bytes(5, b"x").0))
+        role.with_overlay_adapter(Box::new(ScriptedAdapter::bytes(5, b"x").0))
             .is_ok(),
         "a non-reserved id registers on a standby role"
     );

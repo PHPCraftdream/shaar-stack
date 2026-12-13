@@ -29,7 +29,7 @@ use super::fallback::YggFallback;
 use super::tests::{config, dialer, identity, listener};
 use crate::identity::Identity;
 use crate::identity::PeerKey;
-use crate::network::{Endpoint, ForwardStats, Session};
+use crate::network::{AdmissionSlots, Endpoint, ForwardStats, Session};
 use crate::path::{DialError, Dialer, PolicyConfig};
 
 use servers::{NativeServer, YggServer};

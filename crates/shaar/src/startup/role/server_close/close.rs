@@ -105,6 +105,16 @@ pub(in crate::startup::role) struct ServerParts {
     /// acceptors were spawned (e.g. a native-transfer startup failure)
     /// closes the adapters still here directly.
     pub(in crate::startup::role) overlay: AdapterRegistry,
+    /// The ServerRole-owned shared slot the closed adapters return to
+    /// (ADAPTER-B4 FOLLOW-UP): each acceptor returns its closed adapter here
+    /// after its own close, and this direct-close branch returns the adapters
+    /// it closes too. So after `shutdown` the role's returned registry holds
+    /// the registered adapter objects for acceptors whose close completed and
+    /// returned; an acceptor aborted after the bounded join deadline cannot
+    /// return its object. The slot is an `Arc` clone of
+    /// the role's field; the lock is never held across an await.
+    pub(in crate::startup::role) overlay_returned:
+        crate::startup::role::server::overlay::ReturnedAdapters,
     /// The ONE bounded channel from the tracked acceptor tasks to the accept
     /// loop (ADAPTER-B4); `None` until role START spawned the acceptors, kept
     /// across a cancelled `start` or `run` waiter so the next resume loses no
@@ -181,6 +191,7 @@ impl ServerParts {
             parked_notify: watch::channel(0).0,
             mapping: None,
             overlay: AdapterRegistryBuilder::new().build(),
+            overlay_returned: crate::startup::role::server::overlay::returned_adapters(),
             acceptor_rx: None,
             acceptor_stop: None,
             acceptors: crate::startup::role::server::overlay::AcceptorTasks::new(),
@@ -428,8 +439,17 @@ pub(in crate::startup::role) async fn close_parts(
     }
     // Joined adapter close in rank order; each adapter's close is idempotent
     // and resumable, so a cancelled continuation keeps the recorded progress.
-    for adapter in parts.overlay.iter_mut() {
-        if adapter.close().await.is_err() {
+    // Each closed adapter object returns to the ServerRole-owned slot, so the
+    // returned registry holds it again after the shutdown (synchronous
+    // lock-and-release per entry, never held across an await).
+    for (id, mut adapter) in parts.overlay.take_adapters() {
+        let close_failed = adapter.close().await.is_err();
+        crate::startup::role::server::overlay::return_adapter(
+            &parts.overlay_returned,
+            id,
+            adapter,
+        );
+        if close_failed {
             first_error.get_or_insert(StartupError::Close {
                 stage: "overlay-close",
             });

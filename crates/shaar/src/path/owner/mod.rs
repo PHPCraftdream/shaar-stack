@@ -19,9 +19,11 @@ use super::policy::PathPolicy;
 mod adapter;
 mod adapter_registry;
 
-pub(crate) use adapter::{
-    AdapterError, AdmissionSlots, Bearer, OverlayAdapter, QuicHandshake, QuicPath,
-};
+pub(crate) use adapter::{AdapterError, AdmissionSlots, Bearer, OverlayAdapter};
+// Test-only seam names: no library-crate consumer names them, so this
+// re-export stays gated like the other test-only re-exports.
+#[cfg(test)]
+pub(crate) use adapter::{QuicHandshake, QuicPath};
 pub(crate) use adapter_registry::{AdapterRegistry, AdapterRegistryBuilder};
 
 /// A dial ended without a connection. The policy only needs to know that it failed.

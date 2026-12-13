@@ -19,7 +19,6 @@ use iroh_base::PublicKey;
 use shaar_ygg::{YggBridge, YggConfig, YggTransport};
 use std::net::SocketAddr;
 use std::net::SocketAddrV4;
-use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
