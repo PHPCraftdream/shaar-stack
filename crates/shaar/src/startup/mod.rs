@@ -16,6 +16,7 @@ pub(crate) mod ygg_start;
 
 pub use facade::{BudgetError, ServerBudget};
 pub use preflight::BootstrapDnsFailure;
+pub use preflight::resolve::BootstrapSystemFailure;
 pub use preflight::MAX_STARTUP_APP_PEERS;
 #[cfg(test)]
 pub(crate) use preflight::{preflight_client, preflight_server};
@@ -124,6 +125,13 @@ pub enum StartupError {
     /// Carries only the redacted [`BootstrapDnsFailure`] class: no host name,
     /// address, or upstream text.
     BootstrapDns(BootstrapDnsFailure),
+    /// `Auto` bootstrap DNS failed in BOTH stages with no usable endpoint
+    /// left: the encrypted stage and the system last resort each name only
+    /// their redacted class — no host name, address, or upstream text.
+    BootstrapDnsLastResort {
+        verified: BootstrapDnsFailure,
+        system: BootstrapSystemFailure,
+    },
     /// The configuration's program budget fields could not be attached:
     /// a typed [`BudgetError`] (the `program_threads` refusal, a
     /// `program_streams` conflict, a registration or activation failure).
@@ -162,6 +170,9 @@ impl fmt::Display for StartupError {
                 "no bootstrap host of `network.mainline.bootstrap` could be resolved"
             ),
             Self::BootstrapDns(class) => write!(f, "{class}"),
+            Self::BootstrapDnsLastResort { verified, system } => {
+                write!(f, "{verified}; {system}")
+            }
             Self::Budget(error) => write!(f, "program budget: {error}"),
         }
     }

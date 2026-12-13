@@ -106,7 +106,8 @@ fn client_role_config_with_bootstrap_name(
         .expect("reserved signaling bind");
     let text = format!(
         "server: {server_key_hex}\nlisten: 127.0.0.1:0\nfallback: {fallback}\n\
-         network: {{\n    mainline: {{\n        bind: {mainline_bind}\n        bootstrap: [\n    \
+         network: {{\n    bootstrap_dns: verified\n    mainline: {{\n        bind: \
+         {mainline_bind}\n        bootstrap: [\n    \
          {bootstrap_name}:{bootstrap_port}\n        ]\n    }}\n    signaling: {{\n        \
          bind: {signaling_bind}\n    relay: {relay_id}\n        relay_address: \
          {relay_address}\n    }}\n    \
@@ -307,7 +308,7 @@ async fn known_and_cold_startup_measure_first_target_bytes_without_ready_route_b
                     assert_eq!(
                         network.bootstrap_dns(),
                         BootstrapDns::Verified,
-                        "the cold cohort uses the configured default mode"
+                        "the cold cohort explicitly chooses strict encrypted resolution"
                     );
                     assert!(
                         mainline.bootstrap().is_empty(),
