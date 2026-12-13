@@ -10,6 +10,8 @@
 //!
 //! A production lookup (`start`) re-walks only after an exact typed cache miss: at most three
 //! further walks, one per five-second pause, never past sixty seconds from the first walk.
+//! The growth-classified miss (the same typed miss seen while the ordinary DHT routing table
+//! strictly grew) re-walks at once, without a pause; both discriminants share the walk budget.
 //! Every completed walk emits its own line, a pending interim miss is retracted before the
 //! next walk or finalized on the deadline, and the last walk's terminal answer is what a
 //! later dial collects. The generic `spawn` seam keeps its one-shot, no-retry semantics; the

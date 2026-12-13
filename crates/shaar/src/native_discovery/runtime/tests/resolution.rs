@@ -337,11 +337,14 @@ async fn real_empty_get_is_a_cache_miss_and_signed_invalid_profile_cannot_poison
         served.get() >= 1,
         "the walk must not end before its first empty batch is served: {empty:?}"
     );
+    // The walk may carry either miss discriminant: the growth-classified miss is
+    // the same empty-record miss, annotated when the ordinary routing table
+    // strictly grew between the walk's baseline and post-receipt readings.
     assert!(matches!(
         empty,
         Err(RuntimeError::Resolve(ResolveError::Policy(
             RecordError::CacheMiss
-        )))
+        ) | ResolveError::CacheMissAfterGrowth)
     ));
     drop(request);
 

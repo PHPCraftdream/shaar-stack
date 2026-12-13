@@ -3,6 +3,9 @@
 #![forbid(unsafe_code)]
 
 mod lookup;
+#[cfg(test)]
+#[path = "growth_tests.rs"]
+mod growth_tests;
 
 use iroh_base::EndpointId;
 use n0_mainline::{OwnedDhtHandle, OwnedQueryCompletion};
@@ -27,6 +30,12 @@ const DELIVERY_RESULTS: usize = 8;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ResolveError {
     Policy(RecordError),
+    /// The exact empty-record cache miss, observed while the ordinary DHT routing
+    /// table strictly grew between the walk's concurrent baseline reading and the
+    /// post-receipt reading: the same empty walk (it renders as the identical
+    /// `policy:CacheMiss` trace token), annotated so the held lookup may walk again
+    /// at once — the table was still filling while the record was still absent.
+    CacheMissAfterGrowth,
     Decode(DecodeError),
     NoNetworkCompletion,
     DeadlineExceeded,

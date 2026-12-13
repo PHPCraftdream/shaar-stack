@@ -123,6 +123,9 @@ RULES = (
      ("native-discovery", "startup-dht-contract")),
     ("crates/shaar/src/native_discovery/runtime/tests/fixture/",
      ("native-discovery", "startup-dht-contract")),
+    # The growth-miss case module stays on the existing native-discovery suite.
+    ("crates/shaar/src/native_discovery/runtime/owner/resolver/growth_tests.rs",
+     ("native-discovery",)),
     ("crates/shaar/src/native_discovery/", ("native-discovery",)),
     ("crates/shaar/src/path/", ("sdk-path",)),
     ("crates/shaar/src/startup/preflight/secure/select/", ("sdk-startup",)),

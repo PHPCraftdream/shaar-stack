@@ -69,6 +69,9 @@ pub(super) fn trace_token(error: &RuntimeError) -> String {
         RuntimeError::Put(OwnedPutError::Put(error)) => put_token(error),
         RuntimeError::Put(_) | RuntimeError::PutFailed => "put".to_owned(),
         RuntimeError::Resolve(ResolveError::Policy(error)) => format!("policy:{error:?}"),
+        // The growth-classified miss renders exactly like its plain sibling: the
+        // trace keeps the one `policy:CacheMiss` token for every empty-record miss.
+        RuntimeError::Resolve(ResolveError::CacheMissAfterGrowth) => "policy:CacheMiss".to_owned(),
         RuntimeError::Resolve(ResolveError::Decode(_)) => "undecodable".to_owned(),
         RuntimeError::Resolve(ResolveError::NoNetworkCompletion) => "incomplete".to_owned(),
         RuntimeError::Resolve(ResolveError::DeadlineExceeded) | RuntimeError::DeadlineExceeded => {
