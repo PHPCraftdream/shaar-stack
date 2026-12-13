@@ -325,9 +325,12 @@ async fn distinct_roles_exchange_and_stop_independently_child() {
     // The role itself submitted the excess closures on the SHARED runtime,
     // after both gated entries: the receipt proves the submissions happened
     // while both B slots remain gated, so both queue unstarted.
-    bounded("the excess submissions receipt arrives", excess_submitted_rx)
-        .await
-        .expect("the role submitted the excess closures");
+    bounded(
+        "the excess submissions receipt arrives",
+        excess_submitted_rx,
+    )
+    .await
+    .expect("the role submitted the excess closures");
     // Deterministic quiet point: both slot entries and both excess
     // submissions receipted, so a queued entry cannot arrive late.
     bounded("the runtime-thread live receipt settles in time", async {
@@ -385,9 +388,10 @@ async fn distinct_roles_exchange_and_stop_independently_child() {
     // the peak would read 4. Mutation oracle: raising the blocking ceiling
     // (or dropping the B=2 backpressure) makes a third blocking thread spawn
     // immediately at submission, so this post-join peak assertion fails.
-    bounded("the runtime-thread live count settles after the joins", async {
-        await_class_live(1).await
-    })
+    bounded(
+        "the runtime-thread live count settles after the joins",
+        async { await_class_live(1).await },
+    )
     .await;
     // `runtime-thread` starts count OS thread starts, not blocking closure
     // admissions: one worker plus at most the two blocking OS threads, so no
@@ -403,7 +407,10 @@ async fn distinct_roles_exchange_and_stop_independently_child() {
     );
     // --- Teardown: every role stops and joins cleanly. ---
     client_b.shutdown().await.expect("the Client B stops");
-    client_a2.shutdown().await.expect("the second Client A stops");
+    client_a2
+        .shutdown()
+        .await
+        .expect("the second Client A stops");
     server_a.shutdown().await.expect("the Server A stops");
     server_b.shutdown().await.expect("the Server B stops");
 }

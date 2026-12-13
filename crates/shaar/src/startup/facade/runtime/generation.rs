@@ -30,7 +30,7 @@ const FACTORY_BOUND: usize = 8;
 
 /// One generation's shared lifecycle state.
 struct GenInner {
-/// Admitted roles not yet finished; `ready` announced a boot.
+    /// Admitted roles not yet finished; `ready` announced a boot.
     live: usize,
     /// Admitted roles that announced a successful boot.
     ready: usize,
@@ -83,8 +83,10 @@ fn note_phase(inner: &GenInner) {
     let phase = phase_of(inner);
     #[cfg(test)]
     probe::note_phase(match phase {
-        Phase::Idle => "idle", Phase::Starting => "starting",
-        Phase::Running => "running", Phase::Draining => "draining",
+        Phase::Idle => "idle",
+        Phase::Starting => "starting",
+        Phase::Running => "running",
+        Phase::Draining => "draining",
     });
     // The versioned publication; a failed send only means no waiters.
     let _ = inner.state.send((inner.generation_id, phase));
@@ -604,13 +606,21 @@ pub(super) async fn await_host_teardown(expected: u64) -> Result<JoinResult, Sdk
 
 /// A fresh state-watch receiver baselined at the live version.
 fn state_rx() -> watch::Receiver<(u64, Phase)> {
-    lock().as_ref().expect("the generation is installed").state.subscribe()
+    lock()
+        .as_ref()
+        .expect("the generation is installed")
+        .state
+        .subscribe()
 }
 
 /// TEST-ONLY: whether generation `id` already holds a completion record.
 #[cfg(test)]
 pub(super) fn host_joined_for_test(id: u64) -> bool {
-    lock().as_ref().expect("the generation is installed").completions.contains_key(&id)
+    lock()
+        .as_ref()
+        .expect("the generation is installed")
+        .completions
+        .contains_key(&id)
 }
 
 /// The durable join result of generation `expected`: its own record, or a

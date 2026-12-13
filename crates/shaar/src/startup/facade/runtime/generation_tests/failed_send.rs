@@ -23,7 +23,7 @@ use std::sync::atomic::Ordering;
 use super::{await_receipt, bounded, marker, run_child, spawn, waiter_ready};
 use crate::startup::facade::SdkError;
 use crate::startup::facade::runtime::generation::{
-    current_generation_id_for_test, fail_send, factory_alive, host_joined_for_test,
+    current_generation_id_for_test, factory_alive, fail_send, host_joined_for_test,
 };
 use crate::startup::facade::runtime::probe;
 
