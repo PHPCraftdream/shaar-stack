@@ -1,11 +1,7 @@
-//! Observable tests of the floor/pool scheduler: exact integral shares with an empty pool,
-//! membership recomputation before releases, bounded pool occupancy, generation-isolated
-//! restarts, exact round-robin pool rotation under sustained equal demand with an idle fourth
-//! key toggling across releases, work-conserving use of free capacity by a sole demanding key,
-//! rebalance survival of running streams, restored floor room admitting directly while
-//! preserving demand, demand-preserving floor grants with a fresh-lower-pass pool reclaim, and
-//! the corrected equal-weight floor expectation. Rotation loops and every demand-recording
-//! assertion run on explicit pinned `Instant`s.
+//! Observable tests of the floor/pool scheduler: exact shares, membership recomputation,
+//! generation-isolated restarts, equal-demand pool rotation with an idle key toggling,
+//! rebalance survival of running streams, and demand preserved by floor grants. Rotation loops
+//! and every demand-recording assertion run on explicit pinned `Instant`s.
 
 use std::time::{Duration, Instant};
 

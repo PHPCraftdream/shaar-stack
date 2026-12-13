@@ -340,16 +340,13 @@ fn the_pool_counter_stays_bounded_under_pseudo_random_interleaving() {
     // Total 3, weights 3:1:1:1: floors floor(9/6)=1 and 0/0/0, pool = 3 - 1 = 2.
     assert_eq!(budget.quota(heavy), Some(1));
     assert_eq!(budget.test_pool(), (0, 2));
-    // Occupy the heavy floor and both pool slots so the interleaving starts contended.
+    // Fill the program: the heavy floor, one heavy pool charge and one light pool charge.
     let now = Instant::now();
     let (heavy_floor, _admission) = budget
         .try_charge_at(heavy, now)
         .expect("the heavy floor share");
-    let mut floor_held = vec![heavy_floor];
-    let mut pool_held = vec![
-        take_pool(&budget, heavy, now),
-        take_pool(&budget, order[1], now),
-    ];
+    let heavy_extra = take_pool(&budget, heavy, now);
+    let light_pool = take_pool(&budget, order[1], now);
     assert_eq!(budget.test_pool(), (2, 2));
     for key in &order {
         assert!(matches!(
@@ -357,13 +354,43 @@ fn the_pool_counter_stays_bounded_under_pseudo_random_interleaving() {
             Err(BudgetError::LimitReached)
         ));
     }
+    // The unused-floor case of the original counterexample, reached by construction. Both
+    // heavy guards end: the first drop takes the heavy key from 2 charges to 1 (above its
+    // floor of 1, so one pool slot frees: pool 2 -> 1), the second takes it to 0 (no slot).
+    // Key 3 then wins the freed slot (pass 0 and the lowest key among the pass-0
+    // demanders), so the pool is full again while only 2 of the 3 program charges are held:
+    // key 4 can be refused only by the pool counter, never by the program cap.
+    drop(heavy_floor);
+    drop(heavy_extra);
+    assert_eq!(budget.test_pool(), (1, 2));
+    let mut held: Vec<([u8; 32], ChargeGuard)> = vec![(order[1], light_pool)];
+    held.push((order[2], take_pool(&budget, order[2], now)));
+    assert_eq!(budget.test_pool(), (2, 2));
+    assert_eq!(budget.total_charges(), 2);
+    assert!(matches!(
+        budget.try_charge_at(order[3], now),
+        Err(BudgetError::LimitReached)
+    ));
+    assert_eq!(
+        budget.total_charges(),
+        2,
+        "refused by the full pool while the program cap still has room"
+    );
+    // The unused heavy floor is still admitted directly and takes no pool slot.
+    let (floor_again, admission) = budget
+        .try_charge_at(heavy, now)
+        .expect("the unused heavy floor");
+    assert_eq!((admission.before, admission.quota), (0, 1));
+    held.push((heavy, floor_again));
+    assert_eq!(budget.test_pool(), (2, 2));
+    assert_eq!(budget.total_charges(), 3);
     // Deterministic pseudo-random interleaving: a 64-bit LCG decides each step's operation
-    // (open versus release) and its key. The heavy floor stream is NOT held for the whole
-    // run — releases pick from the combined floor-and-pool set, so the floor charge itself
-    // is randomly released and (when its key wins a later floor admission) retaken. Floor
-    // guards are tracked separately from pool guards, and after EVERY operation the pool
-    // counter must equal the number of outstanding pool guards and stay within the pool.
-    // No threads, no sleeps, fully reproducible; all attempts use the pinned `now`.
+    // (open versus release) and its key; a release drops any held guard, so floors are
+    // released and retaken at random. A guard is not tied to a slot kind (a key above its
+    // floor frees a pool slot whichever of its guards ends), so after EVERY operation the
+    // pool counter must equal the sum over the keys of the live charges above the floor,
+    // and the program total must equal the held guards and stay within the cap. No threads,
+    // no sleeps, fully reproducible; all attempts use the pinned `now`.
     let mut state = 0x1234_5678_9abc_def0_u64;
     for _ in 0..600 {
         state = state
@@ -371,44 +398,33 @@ fn the_pool_counter_stays_bounded_under_pseudo_random_interleaving() {
             .wrapping_add(1_442_695_040_888_963_407);
         let key = order[(state >> 33) as usize % 4];
         if (state >> 32) & 1 == 0 {
-            if let Ok((guard, admission)) = budget.try_charge_at(key, now) {
-                // Classify the new guard by its admission: a charge taken below the
-                // floor is a floor guard; one taken at or above it holds a pool slot.
-                // Floors are stable here (no reweight), so the classification never
-                // changes while the guard is alive.
-                if admission.before < admission.quota {
-                    floor_held.push(guard);
-                } else {
-                    pool_held.push(guard);
-                }
+            if let Ok((guard, _admission)) = budget.try_charge_at(key, now) {
+                held.push((key, guard));
             }
-        } else {
-            let floor_count = floor_held.len();
-            let total_held = floor_count + pool_held.len();
-            if total_held > 0 {
-                let pick = (state >> 40) as usize % total_held;
-                if pick < floor_count {
-                    drop(floor_held.remove(pick));
-                } else {
-                    drop(pool_held.remove(pick - floor_count));
-                }
-            }
+        } else if !held.is_empty() {
+            let pick = (state >> 40) as usize % held.len();
+            drop(held.remove(pick));
         }
-        // Invariant after every operation: pool counter == outstanding pool guards and
-        // the counter never exceeds the pool.
+        let expected: u64 = order
+            .iter()
+            .map(|owner| {
+                let live = held.iter().filter(|(held_key, _)| held_key == owner).count() as u64;
+                live.saturating_sub(u64::from(budget.quota(*owner).unwrap_or(0)))
+            })
+            .sum();
         assert_eq!(
             budget.test_pool().0,
-            pool_held.len() as u64,
-            "the pool counter equals the outstanding pool guards"
+            expected,
+            "the pool counter equals the live charges above the floors"
         );
         assert!(
             budget.test_pool().0 <= u64::from(budget.test_pool().1),
             "the pool counter never exceeds the pool"
         );
+        assert_eq!(budget.total_charges(), held.len() as u64);
         assert!(budget.total_charges() <= 3, "the total is never exceeded");
     }
-    drop(floor_held);
-    drop(pool_held);
+    drop(held);
     drop(joined);
     assert_eq!(budget.total_charges(), 0);
 }

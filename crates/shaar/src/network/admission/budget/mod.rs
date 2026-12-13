@@ -249,7 +249,7 @@ impl Inner {
 }
 
 /// Shared above-floor refusal classification for both capped entry points — the charging path
-/// ([`Budget::charge_at`]) and the read-only probe ([`Budget::has_room`]). The refusal
+/// ([`Budget::charge_at`]) and the charge-free probe ([`Budget::has_room`]). The refusal
 /// qualifies as demand exactly when its cause is a full shared pool (`pool_in_use >= pool`)
 /// or the candidate losing the `(pass, key)` minimum comparison against the fresh demand
 /// front (ties by ascending key bytes). A full program total alone never qualifies: with
