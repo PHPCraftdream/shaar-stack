@@ -228,32 +228,30 @@ async fn distinct_roles_loopback_child() {
     // Each pair: a real Server bound to its own loopback listener (never a
     // wildcard), admitting only its own Client's key, and a real Client
     // dialing that Server's BOUND address.
-    let pair = |server_seed: u8, client_seed: u8, target: SocketAddr| {
-        async move {
-            let server = timeout(
-                WAIT,
-                Server::builder(Identity::from_seed([server_seed; 32]))
-                    .allow(AllowList::new([peer_key(client_seed)]).expect("the allowlist builds"))
-                    .bind(loopback())
-                    .forward_to(target)
-                    .build()
-                    .expect("the Server builds")
-                    .start(),
-            )
-            .await
-            .expect("the Server starts in time")
-            .expect("the Server starts");
-            let bound = server.local_addr().expect("the Server bound loopback");
-            assert_ne!(bound.port(), 0, "the Server bound a real listener");
-            let client = Client::builder(Identity::from_seed([client_seed; 32]), server.address())
-                .server_address(bound)
+    let pair = |server_seed: u8, client_seed: u8, target: SocketAddr| async move {
+        let server = timeout(
+            WAIT,
+            Server::builder(Identity::from_seed([server_seed; 32]))
+                .allow(AllowList::new([peer_key(client_seed)]).expect("the allowlist builds"))
+                .bind(loopback())
+                .forward_to(target)
                 .build()
-                .expect("the Client builds")
-                .start()
-                .await
-                .expect("the Client starts");
-            (server, client)
-        }
+                .expect("the Server builds")
+                .start(),
+        )
+        .await
+        .expect("the Server starts in time")
+        .expect("the Server starts");
+        let bound = server.local_addr().expect("the Server bound loopback");
+        assert_ne!(bound.port(), 0, "the Server bound a real listener");
+        let client = Client::builder(Identity::from_seed([client_seed; 32]), server.address())
+            .server_address(bound)
+            .build()
+            .expect("the Client builds")
+            .start()
+            .await
+            .expect("the Client starts");
+        (server, client)
     };
     let (server_a, client_a) = pair(0xE1, 0xE2, target_a).await;
     let (server_b, client_b) = pair(0xE3, 0xE4, target_b).await;
@@ -415,8 +413,7 @@ async fn lifecycle_restart_never_overlaps_child() {
     let local = tokio::task::LocalSet::new();
     let restarted = local
         .run_until(async {
-            let restart =
-                tokio::task::spawn_local(spawn("gen-lifecycle-c", None, waiter_ready()));
+            let restart = tokio::task::spawn_local(spawn("gen-lifecycle-c", None, waiter_ready()));
             timeout(
                 WAIT,
                 await_receipt(|| probe::ADMISSION_DRAIN_POLLS.load(Ordering::SeqCst) >= 1),

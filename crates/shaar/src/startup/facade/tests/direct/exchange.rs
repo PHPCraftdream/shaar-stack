@@ -202,7 +202,9 @@ async fn two_allowlisted_pairs_exchange_exactly_and_stop_independently() {
     assert!(
         matches!(
             crossed_one,
-            Err(SdkError::Network(crate::network::NetworkError::AccessDenied))
+            Err(SdkError::Network(
+                crate::network::NetworkError::AccessDenied
+            ))
         ),
         "pair one's Client key is refused by pair two's Server at start: {crossed_one:?}"
     );
@@ -223,7 +225,9 @@ async fn two_allowlisted_pairs_exchange_exactly_and_stop_independently() {
     assert!(
         matches!(
             crossed_two,
-            Err(SdkError::Network(crate::network::NetworkError::AccessDenied))
+            Err(SdkError::Network(
+                crate::network::NetworkError::AccessDenied
+            ))
         ),
         "pair two's Client key is refused by pair one's Server at start: {crossed_two:?}"
     );

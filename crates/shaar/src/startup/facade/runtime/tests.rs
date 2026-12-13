@@ -582,11 +582,14 @@ async fn sink_free_run_starts_nothing_child() {
         let _ = served_tx.send(());
         endpoint.close().await;
     });
-    let outcome = tokio::time::timeout(WAIT, server.run(async {
-        served_rx
-            .await
-            .expect("the probe handshake confirms the Server serves")
-    }))
+    let outcome = tokio::time::timeout(
+        WAIT,
+        server.run(async {
+            served_rx
+                .await
+                .expect("the probe handshake confirms the Server serves")
+        }),
+    )
     .await
     .expect("the run-only round ends in time");
     assert!(outcome.is_ok(), "the run-only round serves: {outcome:?}");

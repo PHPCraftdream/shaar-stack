@@ -112,10 +112,7 @@ impl SinkContext {
     pub(crate) fn enter(&self) -> SinkGuard {
         let previous =
             CURRENT_SINK.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), self.0.clone()));
-        let cleanup = self
-            .1
-            .as_ref()
-            .map(crate::network::cleanup::enter);
+        let cleanup = self.1.as_ref().map(crate::network::cleanup::enter);
         SinkGuard {
             sink: Some(previous),
             _cleanup: cleanup,

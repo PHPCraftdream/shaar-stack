@@ -476,9 +476,9 @@ async fn five_live_thread_ceiling_child() {
     // below moves its own.
     let slot_entries = Arc::clone(&entry_ids);
     let slot = move |live: &Arc<AtomicUsize>,
-                peak: &Arc<AtomicUsize>,
-                entered_tx: oneshot::Sender<()>,
-                gate: std::sync::mpsc::Receiver<()>| {
+                     peak: &Arc<AtomicUsize>,
+                     entered_tx: oneshot::Sender<()>,
+                     gate: std::sync::mpsc::Receiver<()>| {
         let live = Arc::clone(live);
         let peak = Arc::clone(peak);
         let entry_ids = Arc::clone(&slot_entries);
