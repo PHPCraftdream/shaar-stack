@@ -1,53 +1,76 @@
-//! Dedicated runtime thread for the retained roles.
+//! The shared generation runtime for the retained roles.
 //!
 //! The roles are intentionally not `Send`, so they cannot be spawned onto the
-//! caller's executor. `spawn` runs one role future on its own thread with a
-//! small multi-thread runtime (the role future is driven by `block_on` on that
-//! thread, the `Send` workers it spawns run on the runtime's workers) and gives
-//! back a `Send` handle. The process-wide supervisor dispatches each exit-time
-//! join to a short-lived helper; none exists while a role is running.
+//! caller's executor. `spawn` admits a role future into the ONE process-wide
+//! generation: a single host thread drives all role futures on its `LocalSet`
+//! (the `Send` workers they spawn run on the generation's one shared runtime),
+//! and gives back a `Send` handle. The process-wide supervisor owns the host
+//! thread from the first moment and dispatches its exit-time join to a
+//! short-lived helper; the helper's flip publishes the join result and idle
+//! for the generation on the supervisor thread, so the reset-to-idle is
+//! durable and no caller owns it.
+//!
+//! The MK-F2 per-role cleanup facility is preserved: each role gets its own
+//! cleanup queue, carried by its composite [`SinkContext`] and entered
+//! around every role poll, drop and wrapped blocking closure (restoring the
+//! previous thread value), so `network::cleanup::submit` on any role thread
+//! queues into that role's queue. The role task drains the queue to
+//! completion after the role future ends — also on the panic path — BEFORE
+//! its joined receipt and the lease drop that may start the host teardown,
+//! so the joined acknowledgement always follows the drained closes. The
+//! queue's per-role activity leases also count the role's wrapped SDK
+//! descendants and blocking closures: before the final drain the role task
+//! quiesces them, and a wrapped child that submits a cleanup after the main
+//! role future ended is still awaited. Raw Tokio tasks an application spawns
+//! on its own runtime carry no context or lease and are explicitly outside
+//! the role's ownership. A sink-free [`Server::run`] round uses no SDK
+//! executor or thread at all (it serves on the caller's runtime).
 
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use futures::FutureExt;
 use tokio::sync::oneshot;
+use tokio::task::LocalSet;
 
 use super::SdkError;
-use crate::network::cleanup;
 use crate::network::observe::{SinkContext, SinkHandle};
 
 #[cfg(test)]
 mod cleanup_tests;
+mod generation;
+#[cfg(test)]
+mod generation_tests;
 #[cfg(test)]
 pub(super) mod probe;
 mod reaping;
 #[cfg(test)]
 mod tests;
 
-use reaping::{Reaping, ThreadExit, next_role_id, supervisor};
+use generation::{Lease, RoleLease, RoleTask};
 
-/// Worker threads of the role runtime: the role future is driven on its own
-/// thread; these run the spawned stream workers and timers.
-const WORKER_THREADS: usize = 2;
-
-/// Handle to a role running on its own thread.
+/// Handle to a role running in the shared generation.
 pub(super) struct Running<R> {
     stop: Option<oneshot::Sender<()>>,
     done: Option<oneshot::Receiver<Result<(), SdkError>>>,
-    /// Completes when a short-lived helper dispatched by the shared supervisor
-    /// has joined the role thread and reports whether it panicked. The handle
-    /// is handed to the supervisor before the boot is awaited, so a refused
-    /// supervisor fails `start` and never a later joined `wait`; the receiver
-    /// is kept until it completes.
+    /// The role-side join receipt (the role task's own completion, including
+    /// a contained panic). For the role that triggered the generation drain,
+    /// the acknowledgement additionally follows the host/runtime teardown.
     joining: Option<oneshot::Receiver<JoinResult>>,
     /// The role outcome once received; held until a `wait` call has seen the
-    /// role thread end and returned it exactly once.
+    /// role end and returned it exactly once.
     outcome: Option<Result<(), SdkError>>,
+    /// The role join result once consumed from `joining`: retained across a
+    /// cancellation that happens while awaiting the host completion, so a
+    /// resumed `wait` cannot mistake an already-taken receipt for `Clean`.
+    join_taken: Option<JoinResult>,
+    /// The shared lifecycle lease of this role.
+    lease: Arc<Lease>,
     pub(super) ready: R,
 }
 
-/// Result of joining a role thread.
+/// Result of joining a role.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum JoinResult {
     Clean,
@@ -57,11 +80,11 @@ pub(super) enum JoinResult {
 impl<R> Running<R> {
     /// Whether the role must no longer serve `connect`: it was asked to stop,
     /// or it has ended on its own. The stop sender leaves `stop` on the first
-    /// `request_stop`; the role thread sends its outcome when the role ends,
+    /// `request_stop`; the host sends the role's outcome when the role ends,
     /// so a non-empty `done` (or an outcome already received by `wait`) means
-    /// the role is over. A role thread that unwinds sends nothing, but its
-    /// stop receiver is dropped, which the retained sender sees. A running
-    /// role has sent nothing and keeps an open `stop`.
+    /// the role is over. A role that unwinds sends nothing, but its stop
+    /// receiver is dropped, which the retained sender sees. A running role
+    /// has sent nothing and keeps an open `stop`.
     pub(super) fn stopping(&self) -> bool {
         self.stop.as_ref().is_none_or(oneshot::Sender::is_closed)
             || self.outcome.is_some()
@@ -100,20 +123,33 @@ impl<R> Running<R> {
         true
     }
 
-    /// Resolves after the role thread is joined, returning the role's outcome.
-    /// A post-outcome panic takes precedence only over a successful outcome.
-    /// The outcome and the join are kept in `self` across cancellation.
+    /// Resolves after the role is joined, returning the role's outcome. A
+    /// post-outcome panic takes precedence only over a successful outcome.
+    /// When this role's finish triggered the generation drain, the host and
+    /// the shared runtime are joined first: the last-role acknowledgement
+    /// never precedes the teardown. The outcome and the joins are kept in
+    /// `self` across cancellation.
     /// cancel-safe: YES — a dropped call is resumed by the next one, which
     /// returns the original outcome.
     pub(super) async fn wait(&mut self) -> Result<(), SdkError> {
         if !self.receive_outcome().await {
             return Err(SdkError::Closed);
         }
-        let join_result = if let Some(joined) = self.joining.as_mut() {
+        let joined = if let Some(taken) = self.join_taken {
+            // A cancelled earlier `wait` already consumed the receipt while
+            // awaiting the host completion: the join result is retained.
+            taken
+        } else if let Some(joined) = self.joining.as_mut() {
             match joined.await {
-                Ok(result) => result,
+                Ok(result) => {
+                    self.joining = None;
+                    // Stored BEFORE the host teardown await: a cancellation
+                    // there keeps the consumed join result in `self`.
+                    self.join_taken = Some(result);
+                    result
+                }
                 Err(_) => {
-                    // The supervisor ended without reporting the join.
+                    // The host ended without reporting the join.
                     self.outcome = None;
                     return Err(SdkError::Closed);
                 }
@@ -121,7 +157,19 @@ impl<R> Running<R> {
         } else {
             JoinResult::Clean
         };
-        self.joining = None;
+        let join_result = if self.lease.triggered() {
+            match generation::await_host_teardown(self.lease.generation_id()).await {
+                Ok(host) if host == JoinResult::Clean => joined,
+                Ok(host) => host,
+                Err(_) => {
+                    // The supervisor ended without reporting the host join.
+                    self.outcome = None;
+                    return Err(SdkError::Closed);
+                }
+            }
+        } else {
+            joined
+        };
         match (
             self.outcome.take().unwrap_or(Err(SdkError::Closed)),
             join_result,
@@ -140,7 +188,7 @@ impl<R> std::fmt::Debug for Running<R> {
 
 impl<R> Drop for Running<R> {
     fn drop(&mut self) {
-        // Best effort: ask the role to stop; the supervisor joins the thread.
+        // Best effort: ask the role to stop; the generation joins the host.
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
@@ -150,16 +198,28 @@ impl<R> Drop for Running<R> {
 /// What a role announces once it has started.
 type Boot<R> = Result<R, SdkError>;
 
-/// Runs `build` on a new thread. `build` receives the stop signal and a
-/// `ready` callback and returns the role future, which must call `ready` once
-/// the role is up; it ends when the role is shut down.
-/// cancel-safe: NO — startup cancellation does not guarantee the thread has
-/// ended before the future is dropped, but the thread is never detached: its
-/// OS handle is handed to the process-wide supervisor immediately, and the
-/// supervisor continues the cleanup of a cancelled boot on its own.
+/// The test-only post-outcome panic hook, contained and mapped to a panicked
+/// join; always clean outside tests.
+fn post_outcome_join() -> JoinResult {
+    #[cfg(test)]
+    {
+        if probe::post_outcome_panicked() {
+            return JoinResult::Panicked;
+        }
+    }
+    JoinResult::Clean
+}
+
+/// Admits `build` into the shared generation. `build` receives the stop
+/// signal and a `ready` callback and returns the role future, which must call
+/// `ready` once the role is up; it ends when the role is shut down.
+/// cancel-safe: NO — startup cancellation does not guarantee the role has
+/// ended before the future is dropped, but nothing is detached: the stop
+/// sender drop asks the role to end, the generation tracks it as live until
+/// its task really ends, and the host/runtime teardown follows the last end.
 ///
 /// If the boot handshake yields a startup error, `spawn` waits for the
-/// supervisor's join of the role thread before returning the error.
+/// role's join receipt before returning the error.
 pub(super) async fn spawn<R, B, F>(
     name: &str,
     sink: Option<SinkHandle>,
@@ -170,128 +230,144 @@ where
     B: FnOnce(Stop, Ready<R>) -> F + Send + 'static,
     F: Future<Output = Result<(), SdkError>>,
 {
-    let supervisor_tx = supervisor()?;
     let (stop_tx, stop_rx) = oneshot::channel();
     let (boot_tx, boot_rx) = oneshot::channel::<Boot<R>>();
     let (done_tx, done_rx) = oneshot::channel();
     let (joined_tx, joined_rx) = oneshot::channel();
-    let id = next_role_id();
-    let context = SinkContext::from_sink_option(sink);
-    let thread_name = name.to_owned();
-    let exit_tx = supervisor_tx.clone();
-    let thread = std::thread::Builder::new()
-        .name(thread_name.clone())
-        .spawn(move || {
-            reaping::note_thread_start(&thread_name);
-            let _exit = ThreadExit::new(id, exit_tx);
-            context.install();
-            let cleanup_queue = cleanup::new_queue();
-            cleanup::install(&cleanup_queue);
-            // The drain runtime is a prerequisite: a role may queue close
-            // futures that only a dedicated runtime can drain after the role
-            // runtime is dropped. If either runtime fails to build, the role
-            // never runs and boot reports the same setup failure.
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(WORKER_THREADS)
-                .on_thread_start({
-                    let worker_context = context.clone();
-                    let worker_cleanup = Arc::clone(&cleanup_queue);
-                    move || {
-                        worker_context.install();
-                        cleanup::install(&worker_cleanup);
-                    }
-                })
-                .enable_all()
-                .build();
-            let drain_runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build();
-            match (runtime, drain_runtime) {
-                (Ok(runtime), Ok(drain_runtime)) => {
-                    let ready = Ready {
-                        boot: Some(boot_tx),
-                    };
-                    // The build closure itself may also unwind after it has
-                    // queued cleanup futures (the queue is already installed
-                    // here); catch that panic too so the queued closes are
-                    // still drained on this thread before the original panic
-                    // resumes. A build panic never announces a boot outcome:
-                    // `boot_tx` drops with the panicking closure, so `spawn`
-                    // observes the boot as closed exactly as before.
-                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        let role = build(Stop(stop_rx), ready);
-                        runtime.block_on(context.clone().wrap(role))
-                    }));
-                    match outcome {
-                        Ok(outcome) => {
-                            // The outcome must be observable before teardown
-                            // completes: send it before dropping the runtime,
-                            // whose drop joins blocking closures that may
-                            // themselves wait for the outcome.
-                            let _ = done_tx.send(outcome);
-                            // Dropping the runtime ends every worker before
-                            // it returns: leftover tasks are dropped
-                            // synchronously on the workers and blocking
-                            // closures are joined, so no registration can
-                            // race the drain below.
-                            drop(runtime);
-                            drain_runtime.block_on(cleanup::drain(Arc::clone(&cleanup_queue)));
-                            #[cfg(test)]
-                            probe::panic_after_outcome_if_armed();
-                        }
-                        Err(payload) => {
-                            // A role thread that unwinds sends no outcome
-                            // (its stop receiver drop already signals the
-                            // end). Drop the runtime so blocking closures
-                            // are joined, drain the queued closes, then
-                            // resume the original panic.
-                            drop(runtime);
-                            drain_runtime.block_on(cleanup::drain(Arc::clone(&cleanup_queue)));
-                            std::panic::resume_unwind(payload);
-                        }
-                    }
-                }
-                _ => {
-                    let _ = boot_tx.send(Err(SdkError::Setup("could not start the runtime")));
-                    let _ = done_tx.send(Err(SdkError::Setup("could not start the runtime")));
-                }
-            }
-        })
-        .map_err(|_| SdkError::Setup("could not start the role thread"))?;
+    // This role's own cleanup queue: the F2 per-role facility. It is
+    // attached to the role's composite sink context and entered around every
+    // role poll and blocking closure, so each role owns exactly one queue.
+    let queue = crate::network::cleanup::new_queue();
+    let drain_queue = queue.clone();
+    let context = SinkContext::from_sink_option(sink).for_role(queue);
+    let lease = generation::new_lease();
+    let handle_lease = Arc::clone(&lease);
+    // A second handle for the admission: `admit` stamps the lease with the
+    // generation ID it reserved under the generation lock, so the role's
+    // handles can only ever await THEIR OWN generation's teardown.
+    let admit_lease = Arc::clone(&lease);
+    // The role name stays on the boot request for receipts only; roles no
+    // longer own OS threads, so it names nothing at the thread factory.
+    let _ = name;
     #[cfg(test)]
     probe::await_register_release().await;
-    let registered = supervisor_tx
-        .send(Reaping::Register {
-            id,
-            handle: thread,
-            joined: joined_tx,
-        })
-        .is_ok();
+    let job: RoleTask = Box::new(move |local: &LocalSet| {
+        let role_lease = RoleLease::adopt(&lease);
+        local.spawn_local(async move {
+            // A panicking role future — or a panicking `build` closure — is
+            // contained here: the host thread (and so every other live role)
+            // survives, and the join reports the panic.
+            let joined = std::panic::AssertUnwindSafe(async {
+                // The SYNCHRONOUS `build` call itself runs inside the role's
+                // composite context: its queue registration, sink visibility
+                // and any panic unwinding (which drops the scope guard and
+                // the closure's captures) all happen with the context
+                // entered on the role thread.
+                let role = {
+                    let _build_scope = context.enter();
+                    build(
+                        Stop(stop_rx),
+                        Ready {
+                            boot: Some(boot_tx),
+                            lease: Arc::clone(&lease),
+                        },
+                    )
+                };
+                match std::panic::AssertUnwindSafe(context.clone().wrap(role))
+                    .catch_unwind()
+                    .await
+                {
+                    Ok(outcome) => {
+                        // The outcome must be observable before the
+                        // generation teardown: send it before the lease drop
+                        // that may drain the shared runtime whose blocking
+                        // closures can wait for the outcome.
+                        let _ = done_tx.send(outcome);
+                        // The test-only post-outcome panic hook; a contained
+                        // panic there still reports a panicked join.
+                        post_outcome_join()
+                    }
+                    Err(_) => JoinResult::Panicked,
+                }
+            })
+            .catch_unwind()
+            .await
+            .unwrap_or(JoinResult::Panicked);
+            // The F2 per-role teardown runs BEFORE this role's joined receipt
+            // and before the lease drop that may start the host teardown:
+            // every queued session close (also ones queued while this very
+            // drain runs) is awaited to completion, on the panic path too —
+            // a contained panic can never skip it. The drain is a SCOPED
+            // future: the composite role context is entered inside each
+            // poll (and around the future's destruction), never held across
+            // an `.await`, and the drain acquires NO activity lease for
+            // itself — it must stay invisible to the very quiescence count
+            // it is draining. The role's own wrapped future already
+            // released its lease, so the quiescence here waits only for the
+            // role's still-running wrapped SDK descendants and blocking
+            // closures, repeating with the drain while those create more
+            // wrapped work or queue more closes.
+            context
+                .clone()
+                .wrap_scope(crate::network::cleanup::drain_and_quiesce(drain_queue))
+                .await;
+            // Release the role's own captured composite context explicitly:
+            // quiescence above guarantees every wrapped child future and
+            // blocking closure (and so every cloned child context) has
+            // already dropped, and dropping this last clone here releases
+            // the role's sink BEFORE the lease drop below and before the
+            // joined receipt — so sink release strictly precedes joined
+            // receipt.
+            drop(context);
+            // The lease drop runs first: when this is the last live role it
+            // drains the generation (and marks this handle as the drain
+            // trigger), so the joined receipt below can only be observed
+            // after the teardown began. A contained panic cannot skip it:
+            // it is caught above, never here.
+            drop(role_lease);
+            let _ = joined_tx.send(joined);
+        });
+    });
+    generation::admit(job, &admit_lease).await?;
     match boot_rx.await {
-        Ok(Ok(ready)) if registered => Ok(Running {
+        Ok(Ok(ready)) => Ok(Running {
             stop: Some(stop_tx),
             done: Some(done_rx),
             joining: Some(joined_rx),
             outcome: None,
+            join_taken: None,
+            lease: handle_lease,
             ready,
         }),
-        Ok(Ok(_)) => Err(SdkError::Setup("could not register the role thread")),
         Ok(Err(error)) => {
-            if registered {
-                let _ = joined_rx.await;
+            let _ = joined_rx.await;
+            // A failed boot waits for the host join before returning when its
+            // own end drained the generation.
+            if handle_lease.triggered() {
+                let _ = generation::await_host_teardown(handle_lease.generation_id()).await;
             }
             Err(error)
         }
         Err(_) => {
-            if registered {
-                let _ = joined_rx.await;
+            // Distinguish a lost boot handshake (the role task ran and its
+            // join receipt still arrived, e.g. a panicking `build` closure)
+            // from a host that died before running the job: only the latter
+            // waits for the host join and reports the typed factory failure.
+            let job_ran = joined_rx.await.is_ok();
+            if job_ran {
+                return Err(SdkError::Closed);
             }
-            Err(SdkError::Closed)
+            let _ = generation::await_host_teardown(admit_lease.generation_id()).await;
+            if generation::factory_alive() {
+                Err(SdkError::Closed)
+            } else {
+                Err(SdkError::Setup("the shared role factory is gone"))
+            }
         }
     }
 }
 
-/// The stop signal of a role thread; completes when `shutdown` is requested or
+/// The stop signal of a role; completes when `shutdown` is requested or
 /// the handle is dropped.
 pub(super) struct Stop(oneshot::Receiver<()>);
 
@@ -306,6 +382,9 @@ impl Stop {
 /// Announces the started role (or its start failure) to `spawn`.
 pub(super) struct Ready<R> {
     boot: Option<oneshot::Sender<Boot<R>>>,
+    /// The role's lifecycle lease: a successful announcement feeds the
+    /// generation's `running` phase.
+    lease: Arc<Lease>,
 }
 
 impl<R> Ready<R> {
@@ -315,6 +394,9 @@ impl<R> Ready<R> {
     }
 
     pub(super) fn announce(&mut self, value: Boot<R>) {
+        if value.is_ok() {
+            self.lease.mark_announced();
+        }
         if let Some(boot) = self.boot.take() {
             let _ = boot.send(value);
         }

@@ -2,31 +2,241 @@
 //!
 //! Counters track real thread starts and role joins; join-helper starts are
 //! transient and occur only after role exit.
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread::ThreadId;
 
 use tokio::sync::oneshot;
 
 pub(in crate::startup::facade) static SUPERVISOR_STARTS: AtomicUsize = AtomicUsize::new(0);
+pub(in crate::startup::facade) static HOST_THREAD_STARTS: AtomicUsize = AtomicUsize::new(0);
+pub(in crate::startup::facade) static WORKER_THREAD_STARTS: AtomicUsize = AtomicUsize::new(0);
 pub(in crate::startup::facade) static ROLE_THREAD_STARTS: AtomicUsize = AtomicUsize::new(0);
-pub(in crate::startup::facade) static ROLE_JOINER_THREAD_STARTS: AtomicUsize = AtomicUsize::new(0);
+pub(in crate::startup::facade) static ROLE_JOINER_THREAD_STARTS: AtomicUsize =
+    AtomicUsize::new(0);
 pub(in crate::startup::facade) static ROLE_JOINS: AtomicUsize = AtomicUsize::new(0);
+pub(in crate::startup::facade) static RUNTIME_STARTS: AtomicUsize = AtomicUsize::new(0);
+pub(in crate::startup::facade) static RUNTIME_FAILURES: AtomicUsize = AtomicUsize::new(0);
+/// Receipts that an admission future was POLLED while the generation was
+/// draining: the restart evidence that a newer `spawn` waited out a live
+/// teardown, without any delay oracle.
+pub(in crate::startup::facade) static ADMISSION_DRAIN_POLLS: AtomicUsize =
+    AtomicUsize::new(0);
 pub(in crate::startup::facade) static POST_OUTCOME_PANICS: AtomicUsize = AtomicUsize::new(0);
 static FORCED_HELPER_FAILURES: Mutex<usize> = Mutex::new(0);
 static PANIC_AFTER_OUTCOME: AtomicBool = AtomicBool::new(false);
-/// The test gate that parks `spawn` between thread creation and its
-/// registration, so a test can let the role thread exit first.
-static REGISTER_GATE: Mutex<Option<oneshot::Receiver<()>>> = Mutex::new(None);
+/// The pinned private topology layout: `(workers, blocking)` = (1, 2).
+pub(in crate::startup::facade) static TEST_LAYOUT: Mutex<Option<(usize, usize)>> =
+    Mutex::new(None);
+/// The lifecycle phase receipt log, in order, capped at the last 256 entries.
+static PHASE_LOG: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+/// Live and peak thread counts per probe class, with the observed thread ids.
+static CLASS_STATS: Mutex<BTreeMap<&'static str, ClassStats>> = Mutex::new(BTreeMap::new());
 
-/// Counts a real thread start at the plain-thread factory: one supervisor,
-/// one role thread per spawn, or one transient join helper per exit.
+#[derive(Default)]
+struct ClassStats {
+    live: Vec<ThreadId>,
+    peak: usize,
+    starts: usize,
+    /// Every ThreadId this class ever STARTED: the OS-thread lifecycle
+    /// receipt, kept even after the thread stopped.
+    seen: Vec<ThreadId>,
+}
+
+/// Maps a thread name to its probe class.
+fn class_of(name: &str) -> &'static str {
+    match name {
+        "shaar-role-supervisor" => "supervisor",
+        "shaar-gen-host" => "host",
+        "shaar-role-join" => "join-helper",
+        // The shared runtime's threads: task workers AND blocking-pool
+        // threads fire the SAME tokio `on_thread_start`/`on_thread_stop`
+        // hooks and share the runtime's thread name, so their OS lifetimes
+        // are one class (distinct from the blocking CLOSURE entry class).
+        "shaar-gen-worker" => "runtime-thread",
+        _ => "role",
+    }
+}
+
+/// Counts a real thread start at the plain-thread factory or a tokio
+/// `on_thread_start` hook: one supervisor, one shared host for the whole
+/// generation, one transient join helper per exit, or one shared-runtime
+/// thread (task workers and blocking-pool threads share the
+/// `runtime-thread` class).
 pub(in crate::startup::facade) fn note_thread_start(name: &str) {
-    let counter = match name {
-        "shaar-role-supervisor" => &SUPERVISOR_STARTS,
-        "shaar-role-join" => &ROLE_JOINER_THREAD_STARTS,
+    let class = class_of(name);
+    let counter = match class {
+        "supervisor" => &SUPERVISOR_STARTS,
+        "host" => &HOST_THREAD_STARTS,
+        "runtime-thread" => &WORKER_THREAD_STARTS,
+        "join-helper" => &ROLE_JOINER_THREAD_STARTS,
         _ => &ROLE_THREAD_STARTS,
     };
     counter.fetch_add(1, Ordering::SeqCst);
+    let id = std::thread::current().id();
+    let mut classes = CLASS_STATS.lock().expect("the class stats are not poisoned");
+    let stats = classes.entry(class).or_default();
+    stats.live.push(id);
+    stats.seen.push(id);
+    stats.starts += 1;
+    stats.peak = stats.peak.max(stats.live.len());
+}
+
+/// Signals that one named thread really ended (live-count receipt).
+pub(in crate::startup::facade) fn note_thread_end(name: &str) {
+    let class = class_of(name);
+    let id = std::thread::current().id();
+    let mut classes = CLASS_STATS.lock().expect("the class stats are not poisoned");
+    if let Some(stats) = classes.get_mut(class) {
+        stats.live.retain(|live| *live != id);
+    }
+}
+
+/// The live/peak/starts receipt of one probe class, in a stable order.
+pub(in crate::startup::facade) fn class_receipt(
+    class: &str,
+) -> (usize, usize, usize) {
+    let classes = CLASS_STATS.lock().expect("the class stats are not poisoned");
+    classes
+        .get(class)
+        .map(|stats| (stats.live.len(), stats.peak, stats.starts))
+        .unwrap_or((0, 0, 0))
+}
+
+/// Every ThreadId a probe class ever started (its OS-thread lifecycle
+/// receipt): a closure-entry ThreadId found here proves the tokio
+/// start/stop hooks really observed that OS thread.
+pub(in crate::startup::facade) fn runtime_thread_ids(class: &str) -> Vec<ThreadId> {
+    let classes = CLASS_STATS.lock().expect("the class stats are not poisoned");
+    classes
+        .get(class)
+        .map(|stats| stats.seen.clone())
+        .unwrap_or_default()
+}
+
+/// Records one shared-runtime construction attempt receipt.
+pub(in crate::startup::facade) fn note_runtime_start() {
+    RUNTIME_STARTS.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Records one shared-runtime build failure receipt.
+pub(in crate::startup::facade) fn note_runtime_failure() {
+    RUNTIME_FAILURES.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Records the worker/blocking sizing of the shared runtime.
+pub(in crate::startup::facade) fn note_sizing(workers: usize, blocking: usize) {
+    *SIZING.lock().expect("the sizing receipt is not poisoned") = Some((workers, blocking));
+}
+
+/// The pinned sizing receipt of the last generation's runtime.
+pub(in crate::startup::facade) fn sizing() -> Option<(usize, usize)> {
+    *SIZING.lock().expect("the sizing receipt is not poisoned")
+}
+
+static SIZING: Mutex<Option<(usize, usize)>> = Mutex::new(None);
+
+/// Appends one lifecycle phase receipt (drained to the last 256 entries).
+pub(in crate::startup::facade) fn note_phase(phase: &'static str) {
+    let mut log = PHASE_LOG.lock().expect("the phase log is not poisoned");
+    log.push(phase);
+    let excess = log.len().saturating_sub(256);
+    log.drain(..excess);
+}
+
+/// The lifecycle phase receipts observed so far.
+pub(in crate::startup::facade) fn phases() -> Vec<&'static str> {
+    PHASE_LOG
+        .lock()
+        .expect("the phase log is not poisoned")
+        .clone()
+}
+
+/// Pins the private test topology layout: supervisor=1, host=1, one worker,
+/// two blocking slots. Returns `false` when a different layout was pinned.
+pub(in crate::startup::facade) fn pin_test_layout(workers: usize, blocking: usize) -> bool {
+    let mut layout = TEST_LAYOUT.lock().expect("the layout is not poisoned");
+    if let Some(existing) = layout.as_ref() {
+        return *existing == (workers, blocking);
+    }
+    *layout = Some((workers, blocking));
+    true
+}
+
+/// The forced host-thread-spawn failures: each of the next `count` host
+/// spawns is refused, as if the OS refused the thread.
+static FORCE_HOST_SPAWN: AtomicUsize = AtomicUsize::new(0);
+/// The forced shared-runtime build failures.
+static FORCE_RUNTIME_BUILD: AtomicUsize = AtomicUsize::new(0);
+
+/// The next `count` host thread spawns fail, as if the OS refused the thread.
+pub(in crate::startup::facade) fn force_host_spawn_failures(count: usize) {
+    FORCE_HOST_SPAWN.store(count, Ordering::SeqCst);
+}
+
+/// Consumes one forced host spawn failure, if any is left.
+pub(in crate::startup::facade) fn host_spawn_forced_to_fail() -> bool {
+    consume_forced(&FORCE_HOST_SPAWN)
+}
+
+/// The next `count` shared-runtime builds fail.
+pub(in crate::startup::facade) fn force_runtime_build_failures(count: usize) {
+    FORCE_RUNTIME_BUILD.store(count, Ordering::SeqCst);
+}
+
+/// Consumes one forced runtime build failure, if any is left.
+pub(in crate::startup::facade) fn runtime_build_forced_to_fail() -> bool {
+    consume_forced(&FORCE_RUNTIME_BUILD)
+}
+
+fn consume_forced(counter: &AtomicUsize) -> bool {
+    let left = counter.load(Ordering::SeqCst);
+    if left == 0 {
+        return false;
+    }
+    counter.store(left - 1, Ordering::SeqCst);
+    true
+}
+
+/// Records one admission poll observed while the generation was draining.
+pub(in crate::startup::facade) fn note_admission_drain_poll() {
+    ADMISSION_DRAIN_POLLS.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Registers one SDK blocking-closure admission on its blocking thread (the
+/// saturation test instruments every closure through this hook, so the
+/// `blocking` class receipts cover the SDK blocking pool) and returns the
+/// RAII exit receipt: its Drop retires the admission when the closure's work
+/// is really over — after the closure body, including its own cleanup — and
+/// a closure that never runs, or is cancelled, retires exactly once.
+/// Measurement boundary: these receipts count CLOSURE admissions and exits,
+/// keyed by the executing thread id; they are NOT an OS thread start/stop
+/// hook, so the `blocking` class measures executor closure activity, not
+/// worker-thread lifetimes.
+pub(in crate::startup::facade) fn note_blocking_enter() -> BlockingReceipt {
+    let id = std::thread::current().id();
+    let mut classes = CLASS_STATS.lock().expect("the class stats are not poisoned");
+    let stats = classes.entry("blocking").or_default();
+    stats.live.push(id);
+    stats.starts += 1;
+    stats.peak = stats.peak.max(stats.live.len());
+    BlockingReceipt(id)
+}
+
+/// The exit receipt of one blocking-closure admission (see
+/// [`note_blocking_enter`]); the Drop fires after the closure's work and its
+/// context/sink restoration order is the closure body's own.
+pub(in crate::startup::facade) struct BlockingReceipt(ThreadId);
+
+impl Drop for BlockingReceipt {
+    fn drop(&mut self) {
+        let id = self.0;
+        let mut classes = CLASS_STATS.lock().expect("the class stats are not poisoned");
+        if let Some(stats) = classes.get_mut("blocking") {
+            stats.live.retain(|live| *live != id);
+        }
+    }
 }
 
 /// Counts a real role-thread join, whether performed by a helper or fallback.
@@ -56,23 +266,19 @@ pub(in crate::startup::facade) fn arm_panic_after_outcome() {
     PANIC_AFTER_OUTCOME.store(true, Ordering::SeqCst);
 }
 
-/// Triggers the armed post-outcome panic from the role thread.
-pub(in crate::startup::facade) fn panic_after_outcome_if_armed() {
-    if PANIC_AFTER_OUTCOME.swap(false, Ordering::SeqCst) {
-        POST_OUTCOME_PANICS.fetch_add(1, Ordering::SeqCst);
-        panic!("test hook: panic after role outcome");
-    }
+/// Triggers the armed post-outcome panic from the role side; `true` when the
+/// hook fired (the panic is contained here, the caller maps the join result).
+pub(in crate::startup::facade) fn post_outcome_panicked() -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if PANIC_AFTER_OUTCOME.swap(false, Ordering::SeqCst) {
+            POST_OUTCOME_PANICS.fetch_add(1, Ordering::SeqCst);
+            panic!("test hook: panic after role outcome");
+        }
+    }))
+    .is_err()
 }
 
-/// Arms the register gate; the next `spawn` parks until it is released.
-pub(in crate::startup::facade) fn hold_register_gate(receiver: oneshot::Receiver<()>) {
-    REGISTER_GATE
-        .lock()
-        .expect("the register gate is not poisoned")
-        .replace(receiver);
-}
-
-/// Parks at the armed register gate, if any; resolves immediately
+/// Parks at the armed admission gate, if any; resolves immediately
 /// otherwise. The lock is never held across the await.
 pub(in crate::startup::facade) async fn await_register_release() {
     let receiver = REGISTER_GATE
@@ -82,4 +288,16 @@ pub(in crate::startup::facade) async fn await_register_release() {
     if let Some(receiver) = receiver {
         let _ = receiver.await;
     }
+}
+
+/// The test gate that parks `spawn` before its admission, so a test can
+/// prove that nothing (supervisor, host, runtime) starts before admission.
+static REGISTER_GATE: Mutex<Option<oneshot::Receiver<()>>> = Mutex::new(None);
+
+/// Arms the admission gate; the next `spawn` parks until it is released.
+pub(in crate::startup::facade) fn hold_register_gate(receiver: oneshot::Receiver<()>) {
+    REGISTER_GATE
+        .lock()
+        .expect("the register gate is not poisoned")
+        .replace(receiver);
 }

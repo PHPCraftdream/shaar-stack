@@ -72,22 +72,38 @@ pub(crate) fn current_sink() -> Option<SinkHandle> {
     CURRENT_SINK.with(|slot| slot.borrow().clone())
 }
 
-/// A snapshot of the current role's sink, carried across Tokio task and blocking boundaries.
+/// A snapshot of the current role's sink and its cleanup queue, carried
+/// across Tokio task and blocking boundaries. The queue half is what makes
+/// the per-role session-close facility reachable from wrapped descendants
+/// and blocking jobs; a context captured without a role queue carries the
+/// sink only. Wrapping a future or a blocking closure additionally acquires
+/// one per-role activity lease on the carried queue, so the role runtime
+/// quiesces still-running wrapped SDK descendants and blocking closures
+/// before its final drain. Tasks an application spawns as raw Tokio tasks on
+/// its own runtime are NOT SDK children: they carry no context and no lease
+/// and are explicitly outside the role's ownership.
 #[derive(Clone, Default)]
-pub(crate) struct SinkContext(Option<SinkHandle>);
+pub(crate) struct SinkContext(Option<SinkHandle>, Option<crate::network::cleanup::Queue>);
 
 impl SinkContext {
     pub(crate) fn capture() -> Self {
-        Self(current_sink())
+        Self(current_sink(), crate::network::cleanup::current())
     }
 
     #[cfg(test)]
     pub(crate) fn from_sink(sink: SinkHandle) -> Self {
-        Self(Some(sink))
+        Self(Some(sink), None)
     }
 
     pub(crate) fn from_sink_option(sink: Option<SinkHandle>) -> Self {
-        Self(sink)
+        Self(sink, None)
+    }
+
+    /// Attaches one role's cleanup queue, making this context composite: its
+    /// every scope also makes `cleanup::submit` queue into that role's queue.
+    pub(crate) fn for_role(mut self, queue: crate::network::cleanup::Queue) -> Self {
+        self.1 = Some(queue);
+        self
     }
 
     /// Installs this context on a newly started runtime worker thread.
@@ -95,32 +111,95 @@ impl SinkContext {
         CURRENT_SINK.with(|slot| *slot.borrow_mut() = self.0.clone());
     }
 
-    /// Restores the prior thread value when its scoped poll or closure exits.
+    /// Enters this context on the current thread for one scope: the sink and,
+    /// when present, the role cleanup queue replace the thread values, and
+    /// both are restored on guard drop.
     pub(crate) fn enter(&self) -> SinkGuard {
         let previous =
             CURRENT_SINK.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), self.0.clone()));
-        SinkGuard(Some(previous))
+        let cleanup = self
+            .1
+            .as_ref()
+            .map(|queue| crate::network::cleanup::enter(queue));
+        SinkGuard {
+            sink: Some(previous),
+            _cleanup: cleanup,
+        }
     }
 
     /// Carries this context for each poll, including migration between runtime worker threads.
+    /// The wrapped future's destruction — on completion or on cancellation —
+    /// runs inside the composite context too, and the wrap acquires one
+    /// per-role activity lease: still-running wrapped descendants count as
+    /// live wrapped work of the role until they are really dropped.
     pub(crate) fn wrap<F: Future>(self, future: F) -> ContextFuture<F> {
+        let lease = crate::network::cleanup::acquire_lease(self.1.as_ref());
         ContextFuture {
             context: self,
             future: Some(Box::pin(future)),
+            _lease: lease,
         }
     }
 
     /// Carries this context through a blocking closure and restores a reused thread afterward.
-    // Production blocking edges adopt it with the shared runtime (leaf F3); tests use it today.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// The construction acquires one per-role activity lease. The closure's
+    /// captured values always drop UNDER the role scope — both when the
+    /// closure is dropped before it ever runs and at the end of a real
+    /// invocation — and the lease is released only after the thread values
+    /// are restored and every captured sink context is gone, so the role's
+    /// quiescence never signals while a sink context survives.
     pub(crate) fn wrap_blocking<F, R>(self, job: F) -> impl FnOnce() -> R + Send + 'static
     where
         F: FnOnce() -> R + Send + 'static,
         R: Send + 'static,
     {
+        let lease = crate::network::cleanup::acquire_lease(self.1.as_ref());
+        // The holder has NO `Drop` impl, so an invocation can destructure it
+        // by value; the un-invoked drop path is owned by the `ScopedJob`
+        // field, whose destructor enters the role scope around the captured
+        // closure's own values. Holder fields drop in declaration order:
+        // context, scoped job (under its own role scope), lease last.
+        let scoped_context = self.clone();
+        let guarded = GuardedJob {
+            context: self,
+            job: Some(ScopedJob {
+                context: scoped_context,
+                job: Some(job),
+            }),
+            lease,
+        };
         move || {
-            let _guard = self.enter();
-            job()
+            let GuardedJob { context, job, lease } = guarded;
+            let job = job
+                .expect("a blocking closure is invoked at most once")
+                .into_inner();
+            let result = {
+                let _scope = context.enter();
+                job()
+                // The guard restores the thread's sink and queue on drop
+                // here, and the consumed `job`'s captured values are gone
+                // once the call returned — still under the scope.
+            };
+            // The captured context clone drops BEFORE the lease: the role's
+            // quiescence is signalled only when no sink context of this
+            // closure survives and the thread values are restored.
+            drop(context);
+            // Released last: the role's wrapped activity ends only after
+            // the restoration and the context release above.
+            drop(lease);
+            result
+        }
+    }
+
+    /// The role teardown's own future wrapper: like [`Self::wrap`], each
+    /// poll — and the inner future's destruction — runs under the captured
+    /// context, but WITHOUT an activity lease, so the drain never counts as
+    /// wrapped activity of the very role it is draining and no TLS guard
+    /// ever lives across an `.await`.
+    pub(crate) fn wrap_scope<F: Future>(self, future: F) -> ScopeFuture<F> {
+        ScopeFuture {
+            context: self,
+            future: Some(Box::pin(future)),
         }
     }
 
@@ -131,21 +210,29 @@ impl SinkContext {
 }
 
 /// Restores the context that was active before a scoped poll or closure.
-pub(crate) struct SinkGuard(Option<Option<SinkHandle>>);
+pub(crate) struct SinkGuard {
+    sink: Option<Option<SinkHandle>>,
+    _cleanup: Option<crate::network::cleanup::CleanupGuard>,
+}
 
 impl Drop for SinkGuard {
     fn drop(&mut self) {
-        if let Some(previous) = self.0.take() {
+        // The cleanup guard restores its queue first; the sink value follows.
+        drop(self._cleanup.take());
+        if let Some(previous) = self.sink.take() {
             CURRENT_SINK.with(|slot| *slot.borrow_mut() = previous);
         }
     }
 }
 
-/// A future whose each poll — and its destruction on cancellation — runs
-/// under one captured role context.
+/// A future whose each poll — and its destruction on completion or on
+/// cancellation — runs under one captured role context. The held activity
+/// lease counts the wrapped future as live role work until it is really
+/// dropped, after the inner future's own destruction.
 pub(crate) struct ContextFuture<F> {
     context: SinkContext,
     future: Option<Pin<Box<F>>>,
+    _lease: crate::network::cleanup::ActivityLease,
 }
 
 impl<F: Future> Future for ContextFuture<F> {
@@ -169,6 +256,73 @@ impl<F> Drop for ContextFuture<F> {
             drop(future);
         }
     }
+}
+
+/// The lease-less companion of [`ContextFuture`]: the drain of a role's
+/// cleanup queue runs under the role context per poll (and under it on
+/// destruction), while staying invisible to the role's own quiescence
+/// count.
+pub(crate) struct ScopeFuture<F> {
+    context: SinkContext,
+    future: Option<Pin<Box<F>>>,
+}
+
+impl<F: Future> Future for ScopeFuture<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let future = this
+            .future
+            .as_mut()
+            .expect("a scoped future is polled before its drop");
+        let _guard = this.context.enter();
+        future.as_mut().poll(cx)
+    }
+}
+
+impl<F> Drop for ScopeFuture<F> {
+    fn drop(&mut self) {
+        if let Some(future) = self.future.take() {
+            let _guard = self.context.enter();
+            drop(future);
+        }
+    }
+}
+
+/// The captured blocking closure of [`SinkContext::wrap_blocking`], held so
+/// a drop BEFORE invocation still releases the captured closure's own
+/// values under the role scope.
+struct ScopedJob<F> {
+    context: SinkContext,
+    job: Option<F>,
+}
+
+impl<F> ScopedJob<F> {
+    /// Takes the closure out for a real invocation (no scope is entered).
+    fn into_inner(mut self) -> F {
+        self.job.take().expect("the closure is still held")
+    }
+}
+
+impl<F> Drop for ScopedJob<F> {
+    fn drop(&mut self) {
+        // The captured closure's own values drop under the role scope, so a
+        // sink-carrying capture observes the composite context even when the
+        // wrapping closure was dropped before it ever ran.
+        let _scope = self.context.enter();
+        drop(self.job.take());
+    }
+}
+
+/// The context, the captured closure and the activity lease of one wrapped
+/// blocking closure. No `Drop` impl: an invocation destructures it by
+/// value, while an un-invoked drop relies on the field order (context,
+/// scoped job, lease last).
+struct GuardedJob<F> {
+    context: SinkContext,
+    job: Option<ScopedJob<F>>,
+    lease: crate::network::cleanup::ActivityLease,
 }
 
 pub fn emit(line: String) {

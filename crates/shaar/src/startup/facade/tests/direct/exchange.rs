@@ -107,6 +107,132 @@ fn the_handles_can_move_between_threads() {
     assert_send::<Client>();
 }
 
+/// TWO actual Servers and TWO Clients: each Server allowlists only its own
+/// Client's key, and each Client dials its Server's BOUND loopback address
+/// (never a wildcard). Both pairs exchange the exact payload both ways, and
+/// each pair's Client key — pointed at the OTHER pair's Server and its bound
+/// listener — is refused there. Stopping one pair leaves the other pair
+/// serving.
+#[tokio::test]
+async fn two_allowlisted_pairs_exchange_exactly_and_stop_independently() {
+    let (target, _accepted) = echo_target().await;
+    let pair = |server_seed: u8, client_seed: u8| {
+        let target = target;
+        async move {
+            let server = timeout(
+                WAIT,
+                Server::builder(identity(server_seed))
+                    .allow(AllowList::new([key(client_seed)]).expect("the allowlist builds"))
+                    .bind(loopback())
+                    .forward_to(target)
+                    .build()
+                    .expect("the Server builds")
+                    .start(),
+            )
+            .await
+            .expect("the Server starts in time")
+            .expect("the Server starts");
+            // The BOUND loopback address of this Server, not a wildcard.
+            let bound = server.local_addr().expect("the Server bound loopback");
+            assert_ne!(bound.port(), 0);
+            let client = Client::builder(identity(client_seed), server.address())
+                .server_address(bound)
+                .build()
+                .expect("the Client builds")
+                .start()
+                .await
+                .expect("the Client starts");
+            (server, client)
+        }
+    };
+    let (first_server, first_client) = pair(1, 2).await;
+    let (second_server, second_client) = pair(3, 4).await;
+    let payload = b"two-pairs-exact-payload";
+    // Exact payload both directions: the Client's bytes reach the echo
+    // target and its exact bytes come back through both Servers.
+    assert_eq!(
+        timeout(WAIT, exchange(&first_client, payload))
+            .await
+            .expect("pair one exchanges in time"),
+        payload
+    );
+    assert_eq!(
+        timeout(WAIT, exchange(&second_client, payload))
+            .await
+            .expect("pair two exchanges in time"),
+        payload
+    );
+    // Cross-pair identity: each pair's CLIENT key — allowlisted only on its
+    // OWN Server — dials the OTHER pair's Server at the other's BOUND
+    // listener. The mismatched key genuinely reaches the other Server (not
+    // its own), and the open must be refused. Mutation oracle: reverting
+    // either crossed Client to its authorized (own-server) key and address
+    // makes the corresponding refusal succeed, so both negative assertions
+    // fail under that mutation.
+    let crossed_one = Client::builder(identity(2), second_server.address())
+        .server_address(second_server.local_addr().expect("pair two's bound listener"))
+        .build()
+        .expect("the crossed Client builds")
+        .start()
+        .await
+        .expect("the crossed Client starts");
+    let crossed_two = Client::builder(identity(4), first_server.address())
+        .server_address(first_server.local_addr().expect("pair one's bound listener"))
+        .build()
+        .expect("the crossed Client builds")
+        .start()
+        .await
+        .expect("the crossed Client starts");
+    assert!(
+        timeout(WAIT, crossed_one.connect())
+            .await
+            .expect("the cross-pair open resolves in time")
+            .is_err(),
+        "pair one's Client key cannot open a stream on pair two's Server"
+    );
+    assert!(
+        timeout(WAIT, crossed_two.connect())
+            .await
+            .expect("the cross-pair open resolves in time")
+            .is_err(),
+        "pair two's Client key cannot open a stream on pair one's Server"
+    );
+    // The crossed Clients are shut down like any other role.
+    timeout(WAIT, crossed_one.shutdown())
+        .await
+        .expect("crossed Client one stops in time")
+        .expect("crossed Client one stops cleanly");
+    timeout(WAIT, crossed_two.shutdown())
+        .await
+        .expect("crossed Client two stops in time")
+        .expect("crossed Client two stops cleanly");
+    // One role stop leaves the other pair serving: the whole first pair
+    // stops and joins, then pair two exchanges the exact payload again.
+    timeout(WAIT, first_client.shutdown())
+        .await
+        .expect("pair one's Client stops in time")
+        .expect("pair one's Client stops cleanly");
+    timeout(WAIT, first_server.shutdown())
+        .await
+        .expect("pair one's Server stops in time")
+        .expect("pair one's Server stops cleanly");
+    assert_eq!(
+        timeout(WAIT, exchange(&second_client, payload))
+            .await
+            .expect("pair two still exchanges in time"),
+        payload,
+        "the stopped pair left the other pair serving"
+    );
+    timeout(WAIT, second_client.shutdown())
+        .await
+        .expect("pair two's Client stops in time")
+        .expect("pair two's Client stops cleanly");
+    timeout(WAIT, second_server.shutdown())
+        .await
+        .expect("pair two's Server stops in time")
+        .expect("pair two's Server stops cleanly");
+}
+
 /// Two-stream soft/hard-share oracle against a started Server: holds one
 /// stream running below the soft share, then exchanges `payload` on a
 /// second stream at the hard share and returns that exchange's elapsed
