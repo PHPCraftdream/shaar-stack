@@ -319,8 +319,7 @@ fn saved_ktav_text_preserves_original_seconds_across_an_offset_shift() {
     persist::file::save(&output_path, &shifted_document).expect("save shifted");
     // A no-op output save fails right here: the output file must exist
     // and its ACTUAL raw ktav text is what is checked below.
-    let shifted_text =
-        std::fs::read_to_string(&output_path).expect("output must be a real save");
+    let shifted_text = std::fs::read_to_string(&output_path).expect("output must be a real save");
     // EVERY complete `agreed_at_secs:` field line in the OUTPUT text is
     // compared against the EXACT expected original digits (a whole-line
     // token comparison, never a substring probe): a rebase mutates each

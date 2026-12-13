@@ -21,11 +21,11 @@ use tokio::sync::watch;
 use super::super::cache::MAX_TTL_SECS;
 use super::super::descriptor::CanonicalName;
 use super::super::outcome::{Outcome, StaleCause, VerifiedAddress};
+#[cfg(test)]
+use super::Clock;
 use super::attempt::run_attempt;
 use super::plan::{Plan, Step, Witness, build_plan, common, independent, snapshot_candidates};
 use super::{BATCH_MS, MAX_NAME_ATTEMPTS, MAX_TOTAL_NAME_ATTEMPTS, Selector};
-#[cfg(test)]
-use super::Clock;
 
 /// Wrap the shared flight poll with one caller's independent deadline. An
 /// already-expired caller returns `Deadline` (or `Closed` when the sticky
@@ -84,10 +84,7 @@ impl Clock for GateClock {
         0
     }
 
-    fn sleep_until_ms(
-        &self,
-        _deadline_ms: u64,
-    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+    fn sleep_until_ms(&self, _deadline_ms: u64) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(std::future::pending())
     }
 }
