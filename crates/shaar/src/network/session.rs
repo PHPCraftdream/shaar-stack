@@ -463,7 +463,7 @@ pub(crate) mod cleanup {
                 if state.try_finish_quiescent() {
                     return;
                 }
-                state.pending.drain(..).collect::<Vec<_>>()
+                std::mem::take(&mut state.pending)
             };
             for future in pending {
                 future.await;
