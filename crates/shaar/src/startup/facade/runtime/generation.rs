@@ -363,8 +363,8 @@ impl Drop for IngressLease {
                     inner.drain.notify_one();
                     Vec::new()
                 } else {
-                // Already draining with no record: this generation's
-                // pending flip owns the finalize; or already idle.
+                    // Already draining with no record: this generation's
+                    // pending flip owns the finalize; or already idle.
                     note_phase(inner);
                     Vec::new()
                 }
@@ -420,7 +420,10 @@ pub(super) fn simulate_failed_send_for_test(old_id: u64) -> bool {
 /// TEST-ONLY seam: the CURRENT generation's ID under the lock.
 #[cfg(test)]
 pub(super) fn current_generation_id_for_test() -> u64 {
-    lock().as_ref().expect("the generation is installed").generation_id
+    lock()
+        .as_ref()
+        .expect("the generation is installed")
+        .generation_id
 }
 
 /// Admits one boot job: waits out a drain, keeps one host alive, stays in
