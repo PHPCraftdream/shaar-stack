@@ -16,55 +16,58 @@ use crate::network::{FailureKind, Session};
 /// Why an adapter registration, dial, acceptance or close failed. Carrier
 /// causes are carried only as the Sha'ar-owned [`FailureKind`]; addresses,
 /// credentials and peer prose are never stored or exposed.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "exercised by the path adapter tests; carriers wire it in later leaves"
-    )
-)]
+///
+/// Production consumes the enum (registry, dispatch and the server close), but
+/// several variants stay reserved for the carrier leaves and are never built
+/// anywhere in this scope; those carry their own scoped expectations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AdapterError {
     /// The bearer or its handshake failed; the cause is classified.
-    #[cfg_attr(
-        test,
-        expect(dead_code, reason = "reserved for carrier implementations")
+    #[expect(
+        dead_code,
+        reason = "reserved for carrier implementations; never built in this scope"
     )]
     Unavailable(FailureKind),
     /// The deadline of the dial, the acceptance or the close passed.
     Deadline,
     /// The adapter, or the consumed capability, is closed.
-    #[cfg_attr(
-        test,
-        expect(dead_code, reason = "reserved for carrier implementations")
-    )]
     Closed,
     /// The adapter has no free slot for another bearer.
-    #[cfg_attr(
-        test,
-        expect(dead_code, reason = "reserved for carrier implementations")
-    )]
     Capacity,
     /// The adapter cannot take this bearer kind.
-    #[cfg_attr(
-        test,
-        expect(dead_code, reason = "reserved for carrier implementations")
+    #[expect(
+        dead_code,
+        reason = "reserved for carrier implementations; never built in this scope"
     )]
     Unsupported,
     /// The remote identity does not match the expected peer.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "built and matched only by the path adapter tests"
+        )
+    )]
     PeerMismatch,
     /// The peer was denied by the adapter's own admission.
-    #[cfg_attr(
-        test,
-        expect(dead_code, reason = "reserved for carrier implementations")
+    #[expect(
+        dead_code,
+        reason = "reserved for carrier implementations; never built in this scope"
     )]
     AccessDenied,
     /// The handshake bytes or the negotiated protocol were invalid.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "built and matched only by the path adapter tests"
+        )
+    )]
     Protocol,
     /// The adapter's circuit or retry budget is spent.
-    #[cfg_attr(
-        test,
-        expect(dead_code, reason = "reserved for carrier implementations")
+    #[expect(
+        dead_code,
+        reason = "reserved for carrier implementations; never built in this scope"
     )]
     CircuitLimit,
     /// Registration: the same backup id was already registered.
@@ -84,13 +87,6 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> ByteStream for T {}
 /// What one adapter dial or inbound acceptance returns. It is a raw capability
 /// that is consumed by exactly one bounded handshake; consuming it still goes
 /// through the carrier's own admission. Nothing here routes payload directly.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "exercised by the path adapter tests; carriers wire it in later leaves"
-    )
-)]
 pub(crate) enum Bearer {
     /// A generic byte stream over the future backup bearer.
     Bytes(Box<dyn ByteStream>),
@@ -104,36 +100,44 @@ pub(crate) enum Bearer {
 /// one, and the path code never constructs a `Session` itself.
 pub(crate) type QuicHandshakeFuture =
     Pin<Box<dyn Future<Output = Result<Session, AdapterError>> + Send + 'static>>;
-pub(crate) type QuicHandshake = Box<dyn FnOnce(Instant) -> QuicHandshakeFuture + Send + 'static>;
+/// The exact admission-pool capability the Server hands to every adapter
+/// acceptance and carrier handshake (ADAPTER-B4): a clone of its native
+/// endpoint's admission slots, so carrier session construction shares the
+/// one pool and the one final admission slot with the native path.
+///
+/// Precise remaining design limitation, kept deliberately: this alias is the
+/// raw `Arc<Semaphore>`, and a private acquire-only token wrapper here cannot
+/// fix that, because the token would have to unwrap back into the same
+/// `Arc` at every boundary the carrier touches. The native network layer
+/// (`network/admission`) constructs, clones and inspects the raw pool itself —
+/// the endpoint binder takes the `Arc` and mutates permits, and `Session`
+/// construction records the pool's `Arc` allocation as its provenance token —
+/// so any wrapper would hand the carrier the very `Arc` it is meant to hide.
+/// A carrier can therefore still clone the pool, read `available_permits`,
+/// `try_acquire` a permit directly, or pass a foreign pool to `Session`
+/// construction. Preventing that requires reshaping `network/admission`
+/// (an owner-held pool with an acquire-only handle across that layer), which
+/// is outside the ADAPTER-B4 scope. Carriers see exactly the same capability
+/// the native path uses; no narrower seam exists inside this scope.
+pub(crate) type AdmissionSlots = std::sync::Arc<tokio::sync::Semaphore>;
+pub(crate) type QuicHandshake =
+    Box<dyn FnOnce(Instant, AdmissionSlots) -> QuicHandshakeFuture + Send + 'static>;
 
 /// Private owned capability of one future backup carrier.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "exercised by the path adapter tests; carriers wire it in later leaves"
-    )
-)]
 pub(crate) struct QuicPath {
     handshake: QuicHandshake,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "exercised by the path adapter tests; carriers wire it in later leaves"
-    )
-)]
 impl QuicPath {
     /// Wraps the carrier's own bounded admission handshake.
     pub(crate) fn new(handshake: QuicHandshake) -> Self {
         Self { handshake }
     }
 
-    /// Consumes the capability into a bounded handshake ending at `deadline`.
-    pub(crate) fn handshake(self, deadline: Instant) -> QuicHandshakeFuture {
-        let handshake = (self.handshake)(deadline);
+    /// Consumes the capability into a bounded handshake ending at `deadline`;
+    /// `slots` is the Server's exact admission pool for session construction.
+    pub(crate) fn handshake(self, deadline: Instant, slots: AdmissionSlots) -> QuicHandshakeFuture {
+        let handshake = (self.handshake)(deadline, slots);
         Box::pin(async move {
             tokio::time::timeout_at(deadline, handshake)
                 .await
@@ -149,15 +153,11 @@ impl QuicPath {
 /// seam exposes a deadline-bound dial of the expected peer, an inbound
 /// acceptance and a joined, idempotent, resumable close. The real Yggdrasil
 /// carrier keeps its own `Dialer` and does not implement this trait today; no
-/// carrier routes bytes through it yet.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "exercised by the path adapter tests; carriers wire it in later leaves"
-    )
-)]
-pub(crate) trait OverlayAdapter {
+/// carrier routes bytes through it yet. Production drives `id`, `accept` and
+/// `close`; `dial` stays test-only until a carrier dials through the seam.
+/// Every implementor is `Send` and every returned future is `Send`, so the
+/// live role can move one boxed adapter into its own tracked acceptor task.
+pub(crate) trait OverlayAdapter: Send {
     /// The stable backup id this adapter is registered under.
     fn id(&self) -> BackupId;
 
@@ -165,24 +165,35 @@ pub(crate) trait OverlayAdapter {
     /// completed for a different peer answers `PeerMismatch` and is dropped, not
     /// returned. cancel-safe: yes — a cancelled dial is abandoned inside the
     /// adapter.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "no production caller dials through the seam yet; the tests do"
+        )
+    )]
     fn dial(
         &mut self,
         expected: PeerKey,
         deadline: Instant,
-    ) -> Pin<Box<dyn Future<Output = Result<Bearer, AdapterError>> + '_>>;
+    ) -> Pin<Box<dyn Future<Output = Result<Bearer, AdapterError>> + Send + '_>>;
 
     /// Waits for one inbound bearer and returns it newly owned; the answer is
-    /// deadline-bound. Acceptance still goes through the adapter's own
-    /// admission, so an unadmitted payload stream is never exposed.
+    /// deadline-bound. `slots` is the Server's exact admission pool, handed
+    /// through this boundary so the carrier's own admission shares the one
+    /// pool and the one final admission slot with the native path. Acceptance
+    /// still goes through the adapter's own admission, so an unadmitted
+    /// payload stream is never exposed.
     /// cancel-safe: yes — a cancelled acceptance leaves no partial bearer.
     fn accept(
         &mut self,
         deadline: Instant,
-    ) -> Pin<Box<dyn Future<Output = Result<Bearer, AdapterError>> + '_>>;
+        slots: AdmissionSlots,
+    ) -> Pin<Box<dyn Future<Output = Result<Bearer, AdapterError>> + Send + '_>>;
 
     /// Releases everything the adapter owns, joined. Must tolerate repeated
     /// calls and an interrupted close must remain resumable by another call.
-    fn close(&mut self) -> Pin<Box<dyn Future<Output = Result<(), AdapterError>> + '_>>;
+    fn close(&mut self) -> Pin<Box<dyn Future<Output = Result<(), AdapterError>> + Send + '_>>;
 }
 
 /// Registers `adapter` in `builder`, rejecting invalid ids, duplicates and sets
@@ -282,6 +293,11 @@ mod adapter_tests {
         }
     }
 
+    /// One free-slot pool for the fixture handshakes.
+    fn test_slots() -> super::AdmissionSlots {
+        std::sync::Arc::new(tokio::sync::Semaphore::new(1))
+    }
+
     fn expected_peer() -> PeerKey {
         PeerKey::of(&Identity::from_seed([0x11; 32]))
     }
@@ -295,7 +311,7 @@ mod adapter_tests {
             &mut self,
             expected: PeerKey,
             deadline: Instant,
-        ) -> Pin<Box<dyn Future<Output = Result<Bearer, AdapterError>> + '_>> {
+        ) -> Pin<Box<dyn Future<Output = Result<Bearer, AdapterError>> + Send + '_>> {
             Box::pin(async move {
                 if !self.enabled {
                     return Err(AdapterError::NotEnabled(self.id));
@@ -316,7 +332,8 @@ mod adapter_tests {
         fn accept(
             &mut self,
             deadline: Instant,
-        ) -> Pin<Box<dyn Future<Output = Result<Bearer, AdapterError>> + '_>> {
+            _slots: super::AdmissionSlots,
+        ) -> Pin<Box<dyn Future<Output = Result<Bearer, AdapterError>> + Send + '_>> {
             Box::pin(async move {
                 if !self.enabled {
                     return Err(AdapterError::NotEnabled(self.id));
@@ -330,7 +347,7 @@ mod adapter_tests {
             })
         }
 
-        fn close(&mut self) -> Pin<Box<dyn Future<Output = Result<(), AdapterError>> + '_>> {
+        fn close(&mut self) -> Pin<Box<dyn Future<Output = Result<(), AdapterError>> + Send + '_>> {
             Box::pin(async move {
                 if self.closed {
                     return Ok(());
@@ -445,7 +462,10 @@ mod adapter_tests {
             adapters[2].dial(expected_peer(), deadline).await,
             Err(AdapterError::PeerMismatch)
         ));
-        let mut offer = adapters[0].accept(deadline).await.expect("accept");
+        let mut offer = adapters[0]
+            .accept(deadline, test_slots())
+            .await
+            .expect("accept");
         let Bearer::Bytes(ref mut stream) = offer else {
             panic!("expected byte bearer");
         };
@@ -456,7 +476,7 @@ mod adapter_tests {
             .expect("read payload");
         assert_eq!(accepted_payload, b"adapter-payload");
         assert!(matches!(
-            adapters[1].accept(deadline).await,
+            adapters[1].accept(deadline, test_slots()).await,
             Err(AdapterError::NotEnabled(BackupId::RELAY))
         ));
         let target = Instant::now() + Duration::from_millis(10);
@@ -493,26 +513,29 @@ mod adapter_tests {
         ));
         assert_eq!(Instant::now(), deadline);
 
-        let pending: QuicHandshake = Box::new(move |_deadline: Instant| {
-            Box::pin(std::future::pending::<Result<Session, AdapterError>>())
-        });
+        let pending: QuicHandshake =
+            Box::new(move |_deadline: Instant, _slots: super::AdmissionSlots| {
+                Box::pin(std::future::pending::<Result<Session, AdapterError>>())
+            });
         let path = super::QuicPath::new(pending);
         let deadline = Instant::now() + Duration::from_millis(7);
         assert!(matches!(
-            path.handshake(deadline).await,
+            path.handshake(deadline, test_slots()).await,
             Err(AdapterError::Deadline)
         ));
         assert_eq!(Instant::now(), deadline);
 
-        let handshake: QuicHandshake = Box::new(move |_deadline: Instant| {
-            Box::pin(std::future::ready(Err(AdapterError::Protocol)))
-        });
+        let handshake: QuicHandshake = Box::new(
+            move |_deadline: Instant, _slots: super::AdmissionSlots| {
+                Box::pin(std::future::ready(Err(AdapterError::Protocol)))
+            },
+        );
         let capability = Bearer::Quic(super::QuicPath::new(handshake));
         let Bearer::Quic(path) = capability else {
             unreachable!("constructed a quic bearer");
         };
         let outcome = path
-            .handshake(Instant::now() + Duration::from_millis(10))
+            .handshake(Instant::now() + Duration::from_millis(10), test_slots())
             .await;
         assert!(matches!(outcome, Err(AdapterError::Protocol)));
     }

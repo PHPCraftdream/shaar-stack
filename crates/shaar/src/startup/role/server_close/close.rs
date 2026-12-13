@@ -13,7 +13,7 @@ use crate::network::{
     Activation, ForwardError, HitDirection, RESUME_WINDOW, ServeReport, Session, SignaledEndpoint,
     YggEndpoint, may_resume,
 };
-use crate::path::PathKind;
+use crate::path::{AdapterRegistry, AdapterRegistryBuilder, PathKind};
 use crate::startup::StartupError;
 use crate::startup::facade::ServerBudget;
 use crate::startup::resources::{SharedResources, SharedResourcesStart};
@@ -26,6 +26,18 @@ type StopWatch = (
     tokio::sync::watch::Sender<bool>,
     tokio::sync::watch::Receiver<bool>,
 );
+
+/// Bounded test-only log of the EXACT worker-completion labels: attached to
+/// the live parts (and shared with the owning `ServerRole`), populated from
+/// each joined session task's `(kind, result)` outcome, capped at
+/// [`WORKER_LABEL_LOG_CAP`] entries so it can never grow unbounded. The type
+/// itself lives on the server module (`crate::startup::role::server::
+/// WorkerLabelLog`), which this private module references through that path.
+#[cfg(test)]
+use crate::startup::role::server::WorkerLabelLog;
+/// Hard cap of the test-only worker label log.
+#[cfg(test)]
+pub(in crate::startup::role) const WORKER_LABEL_LOG_CAP: usize = 64;
 
 /// Everything the live role owns, kept together so cancellation strands nothing.
 pub(in crate::startup::role) struct ServerParts {
@@ -84,6 +96,40 @@ pub(in crate::startup::role) struct ServerParts {
     /// The keeper of the router mapping of the endpoint's port (leaf PORT-1, step 3c); stopped,
     /// which deletes the mapping, by the joined close, and ended by `Drop` otherwise.
     pub(in crate::startup::role) mapping: Option<crate::network::ports::mapping::Keeper>,
+    /// The frozen registry of the registered overlay adapters (ADAPTER-B4);
+    /// empty by default, so a Server without adapters behaves as before.
+    /// Once the role START spawned the acceptor tasks (ADAPTER-B4
+    /// FOLLOW-UP-3), the adapters have
+    /// MOVED into those tasks (each acceptor owns and closes its adapter),
+    /// so this registry is empty then; a close that starts before the
+    /// acceptors were spawned (e.g. a native-transfer startup failure)
+    /// closes the adapters still here directly.
+    pub(in crate::startup::role) overlay: AdapterRegistry,
+    /// The ONE bounded channel from the tracked acceptor tasks to the accept
+    /// loop (ADAPTER-B4); `None` until role START spawned the acceptors, kept
+    /// across a cancelled `start` or `run` waiter so the next resume loses no
+    /// channel.
+    pub(in crate::startup::role) acceptor_rx:
+        Option<crate::startup::role::server::overlay::AcceptorReceiver>,
+    /// The stop watch of the tracked acceptor tasks; signalled by the joined
+    /// close, after which every acceptor closes its own adapter and ends.
+    pub(in crate::startup::role) acceptor_stop: Option<tokio::sync::watch::Sender<bool>>,
+    /// The tracked acceptor tasks, at most `MAX_BACKUPS` (8) of them (one per
+    /// registered adapter); joined under a shared total deadline by the
+    /// joined close, with aborted handles sharing one abort-grace deadline.
+    pub(in crate::startup::role) acceptors:
+        crate::startup::role::server::overlay::AcceptorTasks,
+    /// Set once every acceptor ended, which disables the acceptor arm of the
+    /// accept loop, exactly like `hits_down` for the hit arm.
+    pub(in crate::startup::role) acceptors_down: bool,
+    /// The tracked carrier handshakes of the accept loop (ADAPTER-B4):
+    /// bounded at spawn by the session cap; the joined close aborts and
+    /// joins them with a bounded per-child wait, and a degraded drop aborts
+    /// them when the set itself drops. The live loop no longer spawns into
+    /// this set (the acceptor tasks own the handshakes now), but the bounded
+    /// close drain over it is kept, so the close totals stay as bounded.
+    pub(in crate::startup::role) overlay_children:
+        crate::startup::role::server::overlay::HandshakeSet,
     /// The stream-budget registration of this Server key, when a program budget is on. The two
     /// budget fields come last, so that a drop releases them after the session set.
     pub(in crate::startup::role) budget: Option<ServerBudget>,
@@ -94,6 +140,11 @@ pub(in crate::startup::role) struct ServerParts {
     pub(in crate::startup::role) force_next_hit_path_loss: bool,
     #[cfg(test)]
     pub(in crate::startup::role) events: Option<RoleEventLog>,
+    /// Test-only bounded log of the exact worker-completion labels, recorded
+    /// from each joined session task's `(kind, result)` outcome; the owning
+    /// `ServerRole` holds a clone so its test accessor reads it after close.
+    #[cfg(test)]
+    pub(in crate::startup::role) worker_labels: WorkerLabelLog,
 }
 
 impl ServerParts {
@@ -130,10 +181,36 @@ impl ServerParts {
             hit_parked: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             parked_notify: watch::channel(0).0,
             mapping: None,
+            overlay: AdapterRegistryBuilder::new().build(),
+            acceptor_rx: None,
+            acceptor_stop: None,
+            acceptors: crate::startup::role::server::overlay::AcceptorTasks::new(),
+            acceptors_down: false,
+            overlay_children: crate::startup::role::server::overlay::HandshakeSet::new(),
             #[cfg(test)]
             force_next_hit_path_loss: false,
             #[cfg(test)]
             events,
+            #[cfg(test)]
+            worker_labels: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        }
+    }
+
+    /// Records one joined session task's exact worker-completion label into
+    /// the bounded test-only log; beyond the cap the entry is dropped, so the
+    /// log can never grow unbounded.
+    #[cfg(test)]
+    pub(in crate::startup::role) fn record_worker_label_for_tests(
+        &self,
+        outcome: &(PathKind, Result<ServeReport, ForwardError>),
+    ) {
+        let (kind, _result) = outcome;
+        let mut labels = self
+            .worker_labels
+            .lock()
+            .expect("the worker label log locks");
+        if labels.len() < WORKER_LABEL_LOG_CAP {
+            labels.push(*kind);
         }
     }
 }
@@ -169,6 +246,17 @@ impl Drop for ServerParts {
         if let Some(task) = self.punch_task.take() {
             task.abort();
         }
+        // Degraded drop, same abort-only rule for the tracked acceptor
+        // tasks (ADAPTER-B4 FOLLOW-UP-3): signal the acceptor stop first,
+        // so every acceptor that still observes it closes its own adapter
+        // and ends, then abort every REMAINING handle, so a degraded drop
+        // can never detach an acceptor indefinitely.
+        if let Some(stop) = self.acceptor_stop.take() {
+            let _ = stop.send(true);
+        }
+        for task in self.acceptors.drain(..) {
+            task.abort();
+        }
         // Sync best-effort only: dropping `start` hands close to the owner task.
         if self.joined {
             return;
@@ -200,6 +288,23 @@ pub(in crate::startup::role) fn reap_session(
     matches!(result, Err(ForwardError::TaskFailure))
 }
 
+/// Bounded per-child wait when the joined close drains the tracked carrier
+/// handshakes: a stuck handshake degrades to abort-only.
+const OVERLAY_CHILD_JOIN_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
+/// Bounded TOTAL wait for the whole tracked-handshake drain, so close stays
+/// bounded no matter how many children are tracked; the unjoined remainder is
+/// already aborted above and aborts with the set on drop.
+const OVERLAY_CHILD_DRAIN_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
+/// Bounded shared abort grace for the acceptor join: after the TOTAL join
+/// deadline expires, every acceptor still running is aborted once, and the
+/// aborted handles are joined under ONE shared deadline (total bound plus
+/// this grace), so the abort-join wait is bounded globally — never multiplied
+/// per task.
+const OVERLAY_ACCEPTOR_ABORT_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+/// Bounded TOTAL wait for the whole acceptor join, so close stays bounded no
+/// matter how many (at most `MAX_BACKUPS` = 8) acceptors are tracked.
+const OVERLAY_ACCEPTOR_TOTAL_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Joined owned close: watch stop, session drain, reservation release while
 /// signaling is alive, owner restore, then the ordered composition shutdown.
 /// The first truthful error wins.
@@ -216,14 +321,74 @@ pub(in crate::startup::role) async fn close_parts(
         task.abort();
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), task).await;
     }
-    // Watch-driven stop, best-effort.
+    // Watch-driven stop, best-effort: the session arms and, separately, the
+    // tracked overlay acceptor tasks (each then closes its own adapter).
     if let Some((stop_tx, _)) = parts.stop.take() {
         let _ = stop_tx.send(true);
+    }
+    if let Some(stop) = parts.acceptor_stop.take() {
+        let _ = stop.send(true);
+    }
+    // Drop the acceptor channel receiver first: any acceptor still trying to
+    // report sees the closed channel and ends instead of blocking on it, and
+    // stop-cancellation during a pending accept/handshake is normal, never a
+    // close failure.
+    parts.acceptor_rx.take();
+    // Join the tracked acceptor tasks under a SHARED total deadline: the
+    // whole join phase — every task together — must finish within the total
+    // bound. Every acceptor closes its own adapter on the stop signal; a
+    // task that panicked, reported a close failure, or whose own close hung
+    // past the shared deadline (degraded to abort, adapter unclosed) is
+    // recorded truthfully. Aborted handles are then joined under ONE shared
+    // abort-grace deadline, so the grace is bounded globally rather than
+    // multiplied per task.
+    let acceptor_deadline = tokio::time::Instant::now() + OVERLAY_ACCEPTOR_TOTAL_BOUND;
+    let abort_grace_deadline = acceptor_deadline + OVERLAY_ACCEPTOR_ABORT_GRACE;
+    for mut task in parts.acceptors.drain(..) {
+        let close_failed = match tokio::time::timeout_at(acceptor_deadline, &mut task).await
+        {
+            // Total deadline exceeded: the acceptor's own close hung.
+            // Degrade to abort — the adapter stays unclosed — and record it
+            // truthfully. The aborted handle is not discarded while its
+            // task still runs: the join waits out the abort's completion
+            // under the SHARED abort-grace deadline, so no acceptor is
+            // detached silently and no per-task grace stacks up. That
+            // attempted join is bounded, not guaranteed: if a task
+            // ignores the abort until the shared grace deadline expires,
+            // the join gives up and this handle is dropped (detaching the
+            // task after abort was requested — it is not retained for
+            // `ServerParts::Drop` to observe), and a task that
+            // suppresses cancellation in ways `abort` cannot reach is not
+            // claimed to end with the runtime.
+            Err(_) => {
+                task.abort();
+                let _ = tokio::time::timeout_at(abort_grace_deadline, &mut task).await;
+                true
+            }
+            // The bounded join already completed with a `JoinError` (the
+            // acceptor panicked or was cancelled): the handle is finished,
+            // so polling it a second time after `abort` would be unsound.
+            // Record the failure directly, with no abort and no re-poll.
+            Ok(Err(_)) => true,
+            // Unexpected acceptor panic.
+            Ok(Ok(Err(_))) => true,
+            // The acceptor's own `adapter.close` reported a failure.
+            Ok(Ok(Ok(Err(_)))) => true,
+            // The acceptor closed its adapter and ended cleanly.
+            Ok(Ok(Ok(Ok(())))) => false,
+        };
+        if close_failed {
+            first_error.get_or_insert(StartupError::Close {
+                stage: "overlay-acceptor",
+            });
+        }
     }
     // Joined drain: first fatal error wins; every session emits its line.
     while let Some(joined) = parts.sessions.join_next().await {
         match joined {
             Ok(outcome) => {
+                #[cfg(test)]
+                parts.record_worker_label_for_tests(&outcome);
                 if reap_session(&outcome) {
                     first_error.get_or_insert(StartupError::Close {
                         stage: "session-drain",
@@ -239,6 +404,41 @@ pub(in crate::startup::role) async fn close_parts(
     }
     // Every session has joined: the account stops counting toward the shares.
     drop(parts.activation.take());
+    // Tracked overlay carrier handshakes: abort, then join with a bounded
+    // per-child wait AND a bounded total wait, so the close is demonstrably
+    // bounded no matter how many children were tracked; a stuck carrier
+    // handshake degrades to abort-only. An unjoined remainder (Drop, or the
+    // total bound exceeded) aborts with the set itself.
+    parts.overlay_children.abort_all();
+    let drain_deadline = tokio::time::Instant::now() + OVERLAY_CHILD_DRAIN_BOUND;
+    loop {
+        let joined = match tokio::time::timeout(
+            OVERLAY_CHILD_JOIN_BOUND.min(OVERLAY_CHILD_DRAIN_BOUND),
+            tokio::time::timeout_at(drain_deadline, parts.overlay_children.join_next()),
+        )
+        .await
+        {
+            // Total bound exceeded: stop joining, the abort above holds.
+            Err(_) | Ok(Err(_)) => break,
+            // Set drained: every child was joined.
+            Ok(Ok(None)) => break,
+            Ok(Ok(Some(joined))) => joined,
+        };
+        if joined.is_err() {
+            first_error.get_or_insert(StartupError::Close {
+                stage: "overlay-handshake",
+            });
+        }
+    }
+    // Joined adapter close in rank order; each adapter's close is idempotent
+    // and resumable, so a cancelled continuation keeps the recorded progress.
+    for adapter in parts.overlay.iter_mut() {
+        if adapter.close().await.is_err() {
+            first_error.get_or_insert(StartupError::Close {
+                stage: "overlay-close",
+            });
+        }
+    }
     // Delete the router mapping of the endpoint's port, within the keeper's short bound.
     if let Some(keeper) = parts.mapping.take() {
         keeper.stop().await;

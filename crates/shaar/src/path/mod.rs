@@ -32,9 +32,13 @@ pub(crate) use owner::{DialError, Dialer};
 pub(crate) use standby::NativeObservation;
 pub(crate) use standby::{Route, StandbyError, StandbyOwner};
 
+pub(crate) use model::{BackupId, ConfigError, Mode, PathKind, PolicyConfig};
 #[cfg(test)]
-pub(crate) use model::{BackupId, RegistryBuilder};
-pub(crate) use model::{ConfigError, Mode, PathKind, PolicyConfig};
+pub(crate) use model::RegistryBuilder;
+pub(crate) use owner::{
+    AdapterError, AdapterRegistry, AdapterRegistryBuilder, AdmissionSlots, Bearer, OverlayAdapter,
+    QuicHandshake, QuicPath,
+};
 // Used only by the path trace fixtures via this re-export; kept gated so the
 // production build does not carry the unused re-export.
 #[cfg(test)]

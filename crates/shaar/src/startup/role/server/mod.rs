@@ -21,9 +21,10 @@ use shaar_p2p::RelayAddr;
 
 pub(super) use super::server_close::ServerParts;
 use super::server_close::{RELAY_RESERVE_ATTEMPTS, ServerCloseContinuation, reserve_pause};
-use crate::config::ServerConfig;
+use crate::config::{Fallback, ServerConfig};
 use crate::identity::{AddressKey, Identity, PeerKey};
 use crate::network::{Allowlist, Limits, SignaledEndpoint};
+use crate::path::{AdapterError, AdapterRegistryBuilder, BackupId, OverlayAdapter};
 #[cfg(test)]
 use crate::path::PathKind;
 use crate::startup::StartupError;
@@ -39,7 +40,18 @@ use crate::startup::role::{RoleOptions, StreamHandler, server_close};
 mod test_seams;
 
 pub(in crate::startup) mod dispatch;
+pub(in crate::startup::role) mod overlay;
 mod serve;
+
+/// Bounded test-only log of the EXACT worker-completion labels: attached to
+/// the live parts (and shared with the owning `ServerRole`), populated from
+/// each joined session task's `(kind, result)` outcome, capped at
+/// [`super::server_close::WORKER_LABEL_LOG_CAP`] entries so it can never grow
+/// unbounded. Defined here (not in the private `server_close` module) so the
+/// close path references it through this module path.
+#[cfg(test)]
+pub(in crate::startup::role) type WorkerLabelLog =
+    std::sync::Arc<std::sync::Mutex<Vec<PathKind>>>;
 
 /// Retained server phase; owners live in the phase, so cancellation loses nothing.
 enum ServerPhase {
@@ -66,8 +78,18 @@ pub struct ServerRole {
     address_key: Option<AddressKey>,
     /// The facade's stream-budget registration; moves into the live parts at start.
     budget: Option<ServerBudget>,
+    /// Adapters registered on the role thread; built into the live parts'
+    /// registry before intake starts. `None` once `start` transferred the
+    /// builder into the live parts: from then on registration is refused,
+    /// because a late-registered adapter would never be consumed.
+    overlay: Option<AdapterRegistryBuilder>,
     #[cfg(test)]
     events: Option<RoleEventLog>,
+    /// Test-only bounded log of the exact worker-completion labels, shared
+    /// with the live parts at start so the accessor below reads it even after
+    /// shutdown consumed the parts.
+    #[cfg(test)]
+    worker_labels: WorkerLabelLog,
     phase: ServerPhase,
 }
 
@@ -139,8 +161,11 @@ impl ServerRole {
             handler: None,
             address_key: None,
             budget,
+            overlay: Some(AdapterRegistryBuilder::new()),
             #[cfg(test)]
             events: None,
+            #[cfg(test)]
+            worker_labels: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             phase: ServerPhase::New,
         }
     }
@@ -173,6 +198,39 @@ impl ServerRole {
     pub(crate) fn with_address_key(mut self, key: AddressKey) -> Self {
         self.address_key = Some(key);
         self
+    }
+
+    /// Registers one overlay adapter on the role thread, before any start
+    /// I/O and before intake starts. Only a `Fallback::Standby` composition
+    /// accepts adapters, and the carrier-owned backup ids (Yggdrasil, relay)
+    /// are reserved.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "a live carrier registers adapters; the composed CLI wires none yet"
+        )
+    )]
+    pub(crate) fn with_overlay_adapter(
+        mut self,
+        adapter: Box<dyn OverlayAdapter>,
+    ) -> Result<Self, AdapterError> {
+        let Some(builder) = self.overlay.as_mut() else {
+            return Err(AdapterError::InvalidConfig(
+                "the role already started: its adapter registry was transferred",
+            ));
+        };
+        if self.config.fallback() != Fallback::Standby {
+            return Err(AdapterError::InvalidConfig(
+                "overlay adapters require the standby fallback",
+            ));
+        }
+        let relay = BackupId::new(2).expect("the reserved relay rank is nonzero");
+        if adapter.id() == BackupId::YGGDRASIL || adapter.id() == relay {
+            return Err(AdapterError::InvalidConfig("the backup id is reserved"));
+        }
+        builder.register(adapter)?;
+        Ok(self)
     }
 
     /// Native (IPv4) endpoint address once started; `None` before start and
@@ -275,7 +333,23 @@ impl ServerRole {
                         #[cfg(test)]
                         self.events.clone(),
                     );
+                    // Share the bounded worker-label log with the live parts:
+                    // joined session tasks record their exact labels there.
+                    #[cfg(test)]
+                    {
+                        parts.worker_labels = self.worker_labels.clone();
+                    }
                     parts.budget = self.budget.take();
+                    // The adapters registered on the role thread freeze into
+                    // the live registry here, before the intake starts. The
+                    // builder is TAKEN, so a later registration is refused:
+                    // an adapter registered after the transfer would sit in a
+                    // builder no start ever consumes again.
+                    parts.overlay = self
+                        .overlay
+                        .take()
+                        .map(|builder| builder.build())
+                        .unwrap_or_else(|| AdapterRegistryBuilder::new().build());
                     parts.payload = payload;
                     let outcome = match transferred {
                         Some((endpoint, relay_ops)) => {
@@ -318,6 +392,29 @@ impl ServerRole {
                     let ServerPhase::Admitted(parts) = &mut self.phase else {
                         unreachable!("re-seated admitted phase")
                     };
+                    // The acceptor tasks spawn at role START, not at the
+                    // first `run` poll (ADAPTER-B4 FOLLOW-UP-3): with the
+                    // native endpoint on the parts, ONE tracked acceptor task
+                    // per registered adapter is spawned exactly once,
+                    // reporting through one bounded channel tracked on the
+                    // parts. The guard makes it idempotent, so a cancelled
+                    // waiter re-seated here (or in `run` later) never loses a
+                    // channel or spawns twice; the startup-failure closes
+                    // below (transfer failure BEFORE this point, relay-reserve
+                    // failure AFTER it) close through the same tracked
+                    // acceptor state either way.
+                    if !parts.overlay.is_empty() && parts.acceptor_rx.is_none() {
+                        let native_slots = parts
+                            .endpoint
+                            .as_ref()
+                            .expect("server holds the native endpoint while live")
+                            .admission_slots();
+                        let (receiver, stop, tasks) =
+                            overlay::spawn_acceptors(&mut parts.overlay, &native_slots);
+                        parts.acceptor_rx = Some(receiver);
+                        parts.acceptor_stop = Some(stop);
+                        parts.acceptors = tasks;
+                    }
                     // Grounded in the carrier controller: a cancelled waiter
                     // parks its in-flight reserve here (no abandonment while
                     // the role lives); the record is stopped only when the
@@ -531,6 +628,27 @@ impl ServerRole {
             }
             _ => None,
         }
+    }
+
+    /// Test-only observation of the LIVE adapter registry ids: red if the
+    /// start transfer (`overlay.take().build()`) is deleted or if a late
+    /// registration could sneak into an unconsumable builder.
+    pub(crate) fn overlay_ids_for_tests(&self) -> Vec<BackupId> {
+        match &self.phase {
+            ServerPhase::Admitted(parts) | ServerPhase::Live(parts) => parts.overlay.ids(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Test-only observation of the exact worker-completion labels, recorded
+    /// from each joined session task's `(kind, result)` outcome in both the
+    /// normal loop and the joined close; bounded, and readable after shutdown
+    /// because the log lives on the role, not on the consumed parts.
+    pub(crate) fn worker_labels_for_tests(&self) -> Vec<PathKind> {
+        self.worker_labels
+            .lock()
+            .expect("the worker label log locks")
+            .clone()
     }
 }
 
