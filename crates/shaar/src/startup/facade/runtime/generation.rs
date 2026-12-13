@@ -472,7 +472,8 @@ pub(super) async fn admit(mut job: Option<RoleTask>, lease: &Arc<Lease>) -> Resu
                         // The host cannot serve this generation again;
                         // `draining` holds later admissions until this exact
                         // generation's completion lands, then the rejected
-                        // job's reservation drop (or the flip) finalizes idle.                        inner.draining = true;
+                        // job's reservation drop (or the flip) finalizes idle.
+                        inner.draining = true;
                         #[cfg(test)]
                         probe::note_failed_send_drain();
                         note_phase(inner);
