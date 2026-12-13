@@ -63,7 +63,11 @@ pub(in crate::startup::preflight) fn hold_if_armed(snapshot_path: &Path) {
     futures::executor::block_on(async {
         let mut notified = pin!(notify.notified());
         notified.as_mut().enable();
-        if COLD_LOAD_GATE.lock().expect("gate lock").contains_key(snapshot_path) {
+        if COLD_LOAD_GATE
+            .lock()
+            .expect("gate lock")
+            .contains_key(snapshot_path)
+        {
             notified.await;
         }
     });
@@ -73,7 +77,9 @@ pub(in crate::startup::preflight) fn hold_if_armed(snapshot_path: &Path) {
 /// unique temporary snapshot path); the returned guard releases it on
 /// drop, so the parked blocking worker always wakes (never a leaked pool
 /// worker). Loads of any OTHER path never park.
-pub(in crate::startup::preflight) fn arm_cold_load_gate(snapshot_path: PathBuf) -> ColdLoadGateGuard {
+pub(in crate::startup::preflight) fn arm_cold_load_gate(
+    snapshot_path: PathBuf,
+) -> ColdLoadGateGuard {
     COLD_LOAD_GATE
         .lock()
         .expect("gate lock")

@@ -35,7 +35,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use crate::startup::preflight::secure::select::{catalog_fingerprint, unix_now_ms};
 use crate::startup::preflight::resolve::persist;
 use crate::startup::preflight::secure::VerifiedResolver;
 use crate::startup::preflight::secure::select::descriptor::{
@@ -43,6 +42,7 @@ use crate::startup::preflight::secure::select::descriptor::{
 };
 use crate::startup::preflight::secure::select::engine::{AttemptClient, Clock, Selector};
 use crate::startup::preflight::secure::select::outcome::{Outcome, StaleCause, VerifiedAddress};
+use crate::startup::preflight::secure::select::{catalog_fingerprint, unix_now_ms};
 use crate::startup::preflight::secure::transport::{Limits, WireError};
 use crate::startup::preflight::secure::wire::AnswerSet;
 
@@ -103,10 +103,7 @@ impl Clock for StepClock {
         self.0.load(Ordering::Relaxed)
     }
 
-    fn sleep_until_ms(
-        &self,
-        deadline_ms: u64,
-    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+    fn sleep_until_ms(&self, deadline_ms: u64) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         if self.now_ms() >= deadline_ms {
             Box::pin(std::future::ready(()))
         } else {
@@ -393,8 +390,7 @@ async fn a_blocked_cold_load_reports_redacted_timeout_and_resolution_proceeds() 
         // releases the gate on drop, so the parked blocking-pool worker
         // always wakes.
         let snapshot = dir.join(persist::FILE_NAME);
-        let guard =
-            crate::startup::preflight::secure::select::tests::arm_cold_load_gate(snapshot);
+        let guard = crate::startup::preflight::secure::select::tests::arm_cold_load_gate(snapshot);
         let (resolver, client, _path, status) = persisted_resolver(&dir).await;
         assert_eq!(status, Some(persist::CacheIoStatus::Timeout));
         assert_eq!(resolver.cached_entry("a.test"), None);
@@ -448,7 +444,11 @@ async fn restored_stale_serves_through_b1_with_its_original_age() {
         StepClock::at(40 * DAY_MS),
     );
     let engine_now = selector.engine_now_ms();
-    selector.restore_persisted(vec![fresh_entry(address, 20 * DAY_MS)], UNIX_NOW, engine_now);
+    selector.restore_persisted(
+        vec![fresh_entry(address, 20 * DAY_MS)],
+        UNIX_NOW,
+        engine_now,
+    );
     assert_eq!(
         resolved(&selector).await,
         Outcome::StaleIfError {
@@ -481,7 +481,11 @@ async fn imported_31_day_age_at_zero_uptime_is_neither_fresh_nor_stale() {
         StepClock::at(0),
     );
     let engine_now = selector.engine_now_ms();
-    selector.restore_persisted(vec![fresh_entry(address, 31 * DAY_MS)], UNIX_NOW, engine_now);
+    selector.restore_persisted(
+        vec![fresh_entry(address, 31 * DAY_MS)],
+        UNIX_NOW,
+        engine_now,
+    );
     let outcome = resolved(&selector).await;
     assert_ne!(
         outcome,

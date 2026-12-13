@@ -56,15 +56,11 @@ impl CanonicalName {
 
 /// Stable provider identity of one catalog endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(in crate::startup::preflight) struct ProviderId(
-    pub(in crate::startup::preflight) u64,
-);
+pub(in crate::startup::preflight) struct ProviderId(pub(in crate::startup::preflight) u64);
 
 /// Independent operator identity owning one or more providers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(in crate::startup::preflight) struct OperatorId(
-    pub(in crate::startup::preflight) u64,
-);
+pub(in crate::startup::preflight) struct OperatorId(pub(in crate::startup::preflight) u64);
 
 /// The encrypted transport kind of one descriptor.
 #[derive(Clone, PartialEq, Eq)]

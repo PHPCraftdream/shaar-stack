@@ -199,9 +199,8 @@ fn restart_reexport_serializes_the_original_unix_agreement_seconds() {
             _endpoint: &EndpointDesc,
             _name: &str,
             _limits: Limits,
-        ) -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<AnswerSet, WireError>> + Send>,
-        > {
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<AnswerSet, WireError>> + Send>>
+        {
             Box::pin(async { Err(WireError::Connect) })
         }
     }
@@ -209,8 +208,7 @@ fn restart_reexport_serializes_the_original_unix_agreement_seconds() {
     const UNIX_NOW_MS: u64 = 1_700_000_000_000;
     const AGE_MS: u64 = 8 * 24 * 60 * 60 * 1_000;
     let address = Ipv4Addr::new(5, 5, 5, 5);
-    let selector =
-        Selector::with_parts(Vec::new(), 0, Arc::new(ZeroClock), Arc::new(NoAttempts));
+    let selector = Selector::with_parts(Vec::new(), 0, Arc::new(ZeroClock), Arc::new(NoAttempts));
     // Import at uptime 0 with the ORIGINAL Unix agreement time; the
     // engine rebases it to a SIGNED coordinate below its clock's zero
     // and stores the seconds verbatim inside the entry. Wall and engine
@@ -277,13 +275,7 @@ fn saved_ktav_text_preserves_original_seconds_across_an_offset_shift() {
     let rows: Vec<_> = [31 * DAY_MS, 8 * DAY_MS, 3 * DAY_MS]
         .into_iter()
         .enumerate()
-        .map(|(index, age)| {
-            (
-                format!("n{index}.test"),
-                address,
-                unix_at_save - age,
-            )
-        })
+        .map(|(index, age)| (format!("n{index}.test"), address, unix_at_save - age))
         .collect();
     // LIVE agreements (plain inserts against the same wall/monotonic
     // pair), then ONE explicit pair sampled together for the export —
