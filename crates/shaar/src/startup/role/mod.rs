@@ -285,7 +285,12 @@ impl RoleEventLog {
                     .events
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(event) = events.iter().skip(cursor).copied().find(|event| pred(event)) {
+                if let Some(event) = events
+                    .iter()
+                    .skip(cursor)
+                    .copied()
+                    .find(|event| pred(event))
+                {
                     return event;
                 }
             }
