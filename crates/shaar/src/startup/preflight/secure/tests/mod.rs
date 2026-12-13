@@ -2,7 +2,9 @@
 //! only, real time, fresh certificates and ports per test.
 
 mod catalog_transport;
-mod fixtures;
+// Reusable fixture machinery: `pub(super)` so the cfg(test) A3 campaign
+// façade (`super::a3`) can start and observe the loopback witnesses.
+pub(super) mod fixtures;
 mod prefix;
 mod transport;
 mod wire;
