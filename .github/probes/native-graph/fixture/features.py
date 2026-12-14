@@ -304,7 +304,7 @@ def _candidate_matches_control(parsed, unitsets):
     if registry_key is None and not present:
         _need(xf == cf, "candidate package features differ from approved route")
         if closure:
-            ygg_closure.check_units(unitsets["approved_route"], unitsets["candidate"])
+            ygg_closure.check_units(unitsets["approved_route"], unitsets["candidate"], u2=ygg_closure.u2_active(raw[0]))
         else:
             _need(unitsets["approved_route"] == unitsets["candidate"],
                   "candidate compiler units differ from approved route")
@@ -363,7 +363,7 @@ def _candidate_matches_control(parsed, unitsets):
                       key=lambda item: json.dumps(item, sort_keys=True))
     forms = _sorted_forms(unitsets["approved_route"]), _sorted_forms(unitsets["candidate"])
     if closure:
-        ygg_closure.check_units(*forms)
+        ygg_closure.check_units(*forms, u2=ygg_closure.u2_active(raw[0]))
     else:
         _need(forms[0] == forms[1], "candidate compiler units differ beyond the approved multibase transition")
 

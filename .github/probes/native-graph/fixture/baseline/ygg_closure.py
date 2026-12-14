@@ -618,6 +618,9 @@ def undo_u1(parsed, unitsets):
     return dict(parsed, candidate=tuple(fields)), dict(unitsets, candidate=kept)
 
 
+def u2_active(parsed):
+    return all(key in parsed["candidate"][4] for key in U2_NEW_KEYS.values())
+
 def _label(form):
     name, version = form["package"][:2]
     return name + "@" + version + " " + str(form.get("target")) + " " + str(form.get("context"))
