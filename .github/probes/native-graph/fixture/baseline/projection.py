@@ -1,8 +1,88 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 """Source-bound development-edge projection for baseline/normal consumers."""
 import hashlib
+import json
 from pathlib import Path
 import tomllib
+
+# Approved patched crates.io packages: the metadata declaration keeps the
+# crates.io version pin while the resolved target is the prepared path the root
+# [patch.crates-io] entry names. No other source-less identity is admitted, and
+# every name carries its own fail-closed prepared-source proof.
+SOURCE_LESS_PATCHES = {("n0-future", "0.3.2"), ("serde_bencode", "0.2.4"), ("noq", "1.3.0")}
+NOQ_FEATURES = ["rustls"]
+NOQ_GATE_FEATURE = "shaar-native-gate"
+NOQ_RECIPE = ("actor_shutdown.rs", "ingress_budget.rs", "policy.py", "runtime.py")
+
+
+def _tree_digest(root: Path) -> str:
+    """Prepared-source tree digest; the same construction as the fixture evidence tree."""
+    files = {}
+    for path in sorted(root.rglob("*")):
+        if path.is_symlink():
+            raise ValueError("symlink in prepared backend source")
+        if path.is_file():
+            files[path.relative_to(root).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return hashlib.sha256(json.dumps(files, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def verify_noq_provenance(root: Path, prepared: Path) -> dict:
+    """Prove the root noq patch target is the approved prepared backend source as data."""
+    from baseline import backend_sources
+    source = backend_sources.SOURCES["noq"]
+    if (backend_sources.version("noq") != "1.3.0" or source["old_tree"] != source["new_tree"]
+            or source["old_manifest"] != source["new_manifest"]):
+        raise ValueError("approved noq source identity drift")
+    receipt = root / "target/backend/provenance.json"
+    for path in (root / "target", root / "target/backend", prepared.parent, prepared):
+        if path.is_symlink():
+            raise ValueError("linked noq provenance path")
+    if not prepared.is_dir():
+        raise ValueError("prepared noq source missing")
+    manifest = prepared / "Cargo.toml"
+    if manifest.is_symlink() or not manifest.is_file():
+        raise ValueError("prepared noq manifest missing or linked")
+    manifest_bytes = manifest.read_bytes()
+    if hashlib.sha256(manifest_bytes).hexdigest() != source["new_manifest"]:
+        raise ValueError("prepared noq manifest mismatch")
+    if _tree_digest(prepared) != source["new_tree"]:
+        raise ValueError("prepared noq source tree mismatch")
+    if receipt.is_symlink() or not receipt.is_file():
+        raise ValueError("noq provenance receipt missing or linked")
+    raw = receipt.read_bytes()
+    try:
+        document = json.loads(raw)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("noq provenance receipt invalid") from exc
+    if not isinstance(document, dict) or document.get("version") != "1.3.0":
+        raise ValueError("noq provenance version mismatch")
+    archives = document.get("archives")
+    if not isinstance(archives, dict) or archives.get("noq") != source["archive"]:
+        raise ValueError("noq provenance archive mismatch")
+    if (document.get("fixture_feature") != NOQ_GATE_FEATURE
+            or document.get("fixture_feature_default_enabled") is not False):
+        raise ValueError("noq native gate provenance mismatch")
+    recipes = {name: hashlib.sha256((root / ".github/scripts/backend" / name).read_bytes()).hexdigest()
+               for name in NOQ_RECIPE}
+    if document.get("patch_sources") != recipes or document.get("patch_sha256") != recipes["policy.py"]:
+        raise ValueError("noq patch source provenance mismatch")
+    return {"prepared_manifest_path": str(manifest),
+            "prepared_manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
+            "prepared_receipt_path": str(receipt), "prepared_receipt_sha256": hashlib.sha256(raw).hexdigest(),
+            "archive_sha256": source["archive"]}
+
+
+def _root_patch(context, root: Path) -> dict:
+    """The product root [patch.crates-io] table, identified by the projection context."""
+    binding = context.get("product_root_manifest")
+    if not isinstance(binding, dict):
+        raise ValueError("patched registry identity requires root manifest context")
+    path = root / "Cargo.toml"
+    if (path.is_symlink() or not path.is_file()
+            or path.resolve() != Path(binding.get("path", "")).resolve()):
+        raise ValueError("patched registry identity root manifest mismatch")
+    return tomllib.loads(path.read_text(encoding="utf-8")).get("patch", {}).get("crates-io", {})
+
 
 def prove_dev_projection(owner_identity, target_identity, context, *, target_retained=False, registry, generated_paths) -> dict:
     """Prove a removed lock edge is dev-only from both Cargo graphs and manifest."""
@@ -84,8 +164,7 @@ def prove_dev_projection(owner_identity, target_identity, context, *, target_ret
         if (dep.get("name") != target["name"] or dep.get("kind") != "dev"
                 or (dep.get("source") != target.get("source")
                     and not (target.get("source") is None and dep.get("source") == registry
-                             and (target.get("name"), target.get("version")) in
-                             {("n0-future", "0.3.2"), ("serde_bencode", "0.2.4")}))):
+                             and (target.get("name"), target.get("version")) in SOURCE_LESS_PATCHES))):
             raise ValueError("metadata declaration does not corroborate dev projection")
     edge_conditions = {conditions(k.get("target")) for k in edges[0]["dep_kinds"]}
     if len(edge_conditions) != len(edges[0]["dep_kinds"]):
@@ -140,7 +219,7 @@ def prove_dev_projection(owner_identity, target_identity, context, *, target_ret
         else:
             if source is None:
                 name, approved_version = target.get("name"), target.get("version")
-                if ((name, approved_version) not in {("n0-future", "0.3.2"), ("serde_bencode", "0.2.4")}
+                if ((name, approved_version) not in SOURCE_LESS_PATCHES
                         or declaration.get("source") != registry):
                     raise ValueError("registry projection dependency source mismatch")
                 if (declaration.get("path") not in (None, "")
@@ -169,13 +248,24 @@ def prove_dev_projection(owner_identity, target_identity, context, *, target_ret
                     raise ValueError("approved patch path mismatch")
                 if "version" in patch and patch["version"] not in (approved_version, "=" + approved_version):
                     raise ValueError("approved patch version mismatch")
-                archive_key = "future_archive" if name == "n0-future" else "bencode_archive"
-                archive = context.get(archive_key)
-                if not isinstance(archive, str) or not archive:
-                    raise ValueError(archive_key + " context required")
-                from prepare import verify_bencode_provenance, verify_future_provenance
-                verifier = verify_future_provenance if name == "n0-future" else verify_bencode_provenance
-                source_proof = verifier(Path(archive), workspace_root)
+                if name == "noq":
+                    # The patched backend source is proven from fixed digests and the
+                    # root patch path; the declared rustls feature must match on both
+                    # the metadata declaration and the manifest spec.
+                    if (sorted(declaration.get("features") or []) != NOQ_FEATURES
+                            or sorted(spec.get("features") or []) != NOQ_FEATURES
+                            or declaration.get("uses_default_features") is not False
+                            or spec.get("default-features", True) is not False):
+                        raise ValueError("noq rustls feature declaration mismatch")
+                    source_proof = verify_noq_provenance(workspace_root, generated)
+                else:
+                    archive_key = "future_archive" if name == "n0-future" else "bencode_archive"
+                    archive = context.get(archive_key)
+                    if not isinstance(archive, str) or not archive:
+                        raise ValueError(archive_key + " context required")
+                    from prepare import verify_bencode_provenance, verify_future_provenance
+                    verifier = verify_future_provenance if name == "n0-future" else verify_bencode_provenance
+                    source_proof = verifier(Path(archive), workspace_root)
                 if Path(source_proof["prepared_manifest_path"]).resolve() != Path(target["manifest_path"]).resolve():
                     raise ValueError("approved provenance target manifest mismatch")
                 patch_proof = {**source_proof, "root_manifest_path": str(root_path),
@@ -184,6 +274,12 @@ def prove_dev_projection(owner_identity, target_identity, context, *, target_ret
                     or declaration.get("path") not in (None, "")
                     or spec.get("registry") not in (None, "crates-io")):
                 raise ValueError("registry projection dependency source mismatch")
+            elif (target.get("name"), target.get("version")) in SOURCE_LESS_PATCHES:
+                # A role without the root patch (the pinned baseline) resolves the approved
+                # name from the registry; once the root patch names it, the resolved target
+                # must be the prepared path package, never the plain registry package.
+                if target["name"] in _root_patch(context, workspace_root):
+                    raise ValueError("approved patched target resolved to the plain registry package")
     return {"owner": list(owner_identity), "target": list(target_identity), "manifest_path": str(manifest_path),
             "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(), "alias": alias,
             "target_conditions": sorted(edge_conditions), **patch_proof}

@@ -286,11 +286,11 @@ def _candidate_matches_control(parsed, unitsets):
     """Admit only the approved multibase transition and the declared Yggdrasil closure."""
     from baseline import backend_sources, ygg_closure
     parsed, unitsets = backend_sources.comparison_inputs(parsed, unitsets)
-    bound, bound_units = ygg_closure.comparison_inputs(parsed, unitsets)
-    undone = ygg_closure.bind_u1(bound, bound_units, raw=(parsed, unitsets))
+    raw, bound = (parsed, unitsets), ygg_closure.comparison_inputs(parsed, unitsets)
+    undone = ygg_closure.bind_u1(*bound, raw=raw)
     if not undone:
-        ygg_closure.check_edges(parsed["approved_route"], parsed["candidate"])
-    parsed, unitsets = undone or (bound, bound_units)
+        ygg_closure.check_edges(raw[0]["approved_route"], raw[0]["candidate"])
+    parsed, unitsets = undone or bound
     cf, xf = parsed["approved_route"][4], parsed["candidate"][4]
     closure = ygg_closure.present(xf)
     if closure:

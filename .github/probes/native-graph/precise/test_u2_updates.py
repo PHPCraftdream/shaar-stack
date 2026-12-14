@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import copy
+import re
 import unittest
 
 from precise import updates
 import graph
+from baseline import ygg_closure as ygg
 
 
 def _lock_bytes(packages):
@@ -321,6 +323,248 @@ class U2StandaloneVariantTests(unittest.TestCase):
         report = updates.audit_u2_lock_delta(_lock_bytes(ygg_before),
                                              _lock_bytes(ygg_after), variant="ygg")
         self.assertEqual(len(report["added"]), 3)
+
+
+class U2ClosureBindingTests(unittest.TestCase):
+    """The Yggdrasil closure admits only the exact precise U2 identity pairs."""
+
+    @staticmethod
+    def _parsed(feats):
+        return (None, {}, {}, None, dict(feats), {}, {}, "")
+
+    def _inputs(self):
+        old, new = ygg.U2_OLD_KEYS, ygg.U2_NEW_KEYS
+        return ({"approved_route": self._parsed({old["url"]: ("default",), old["form_urlencoded"]: ()}),
+                 "candidate": self._parsed({new["url"]: ("default",), new["form_urlencoded"]: (),
+                                            new["serde_json"]: ()})},
+                {"approved_route": [], "candidate": []})
+
+    def test_pairs_are_exactly_the_precise_u2_identities(self):
+        def identities(table):
+            return {key[0]: key[:2] + (key[2] + ":" + record["checksum"],)
+                    for key, record in table.items()}
+        removed, added = identities(updates.U2_REMOVED_PACKAGES), identities(updates.U2_ADDED_PACKAGES)
+        self.assertEqual(ygg.U2_PAIRS, {name: (removed[name], added[name]) for name in removed})
+
+    def test_reviewed_u2_identities_are_canonicalized_onto_the_control(self):
+        parsed, units = self._inputs()
+        normalized, normalized_units = ygg.comparison_inputs(parsed, units)
+        control = parsed["approved_route"][4]
+        self.assertEqual(normalized["candidate"][4], {**control, ygg.U2_OLD_KEYS["serde_json"]: ()})
+        self.assertEqual(normalized_units, units)
+
+    def test_u2_checksum_partial_and_control_drift_are_rejected(self):
+        old, new = ygg.U2_OLD_KEYS, ygg.U2_NEW_KEYS
+
+        def wrong_checksum(feats):
+            feats.pop(new["url"])
+            feats[new["url"][:2] + (graph.REGISTRY + ":" + "0" * 64,)] = ()
+
+        for mutate, message in (
+                (wrong_checksum, "U2 candidate identity set is not the reviewed new identity set"),
+                (lambda feats: feats.pop(new["form_urlencoded"]),
+                 "U2 candidate identity set is not the reviewed new identity set"),
+                (lambda feats: feats.update({old["url"]: ()}),
+                 "U2 candidate identity set is not the reviewed new identity set")):
+            parsed, units = self._inputs()
+            mutate(parsed["candidate"][4])
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                ygg.comparison_inputs(parsed, units)
+        parsed, units = self._inputs()
+        parsed["approved_route"][4][new["url"]] = ()
+        with self.assertRaisesRegex(ValueError, "U2 control identity set is not the reviewed old identity set"):
+            ygg.comparison_inputs(parsed, units)
+
+    def test_u2_edge_retarget_is_canonicalized_only_with_the_exact_identity(self):
+        old, new = ygg.U2_OLD_KEYS, ygg.U2_NEW_KEYS
+
+        def parsed(version, feats):
+            packages = {"shaar": {"name": "shaar", "version": "0.1.0"},
+                        "url": {"name": "url", "version": version}}
+            nodes = {"shaar": {"deps": [{"pkg": "url", "dep_kinds": [{"kind": None}]}]},
+                     "url": {"deps": []}}
+            return (None, packages, nodes, {"id": "shaar"}, dict(feats), {}, {}, "")
+
+        control, candidate = parsed("2.5.8", {old["url"]: ()}), parsed("2.5.9", {new["url"]: ()})
+        ygg.check_edges(control, candidate)
+        with self.assertRaisesRegex(ValueError, "unapproved dependency edge removal: shaar -> url"):
+            ygg.check_edges(control, parsed("2.5.9", {}))
+
+    def test_control_comparison_checks_raw_edges_before_u2_normalization(self):
+        import features
+
+        old, new, registry = ygg.U2_OLD_KEYS, ygg.U2_NEW_KEYS, graph.REGISTRY
+        closure = {key + (registry + ":" + checksum,): () for key, checksum in ygg.REG.items()}
+        closure.update({key + ("path:prepared:" + key[0] + "@" + key[1] + ":archive="
+                               + ygg.PREPARED_ARCHIVE + ":recipe=" + ygg.PREPARED_RECIPE,): ()
+                        for key in ygg.PREPARED.items()})
+        closure[ygg.WORKSPACE + ("path:workspace:" + "@".join(ygg.WORKSPACE),)] = ()
+
+        def parsed(feats, syn):
+            packages = {"shaar": {"name": "shaar", "version": "0.1.0"},
+                        "stable": {"name": "syn", "version": "2.0.118"},
+                        "helper": {"name": "data-encoding-macro-internal", "version": "0.1.19"},
+                        "target": {"name": "syn", "version": syn}}
+            nodes = {"shaar": {"deps": [{"pkg": "stable", "dep_kinds": [{"kind": None}]},
+                                        {"pkg": "helper", "dep_kinds": [{"kind": None}]}]},
+                     "stable": {"deps": []},
+                     "helper": {"deps": [{"pkg": "target", "dep_kinds": [{"kind": None}]}]},
+                     "target": {"deps": []}}
+            return (None, packages, nodes, {"id": "shaar"}, dict(feats), {}, {}, "")
+
+        control = parsed({old["url"]: ("default",), old["form_urlencoded"]: ()}, "3.0.9")
+        candidate = parsed({new["url"]: ("default",), new["form_urlencoded"]: (),
+                            new["serde_json"]: (), **closure}, "2.0.119")
+        units = {"approved_route": [], "candidate": []}
+        features._candidate_matches_control(
+            {"approved_route": control, "candidate": candidate}, units)
+        wrong = copy.deepcopy(({"approved_route": control, "candidate": candidate}, units))
+        wrong[0]["candidate"][1]["target"]["version"] = "2.0.118"
+        with self.assertRaisesRegex(ValueError, "unapproved dependency edge removal: "
+                                                "data-encoding-macro-internal -> syn"):
+            features._candidate_matches_control(*wrong)
+
+
+class U2ConsumerLockGuardTests(unittest.TestCase):
+    """The candidate product audit pins the exact U2 lock records."""
+
+    def _audit(self, records):
+        base = {"name": "u2-base", "version": "1.0.0", "source": graph.REGISTRY,
+                "checksum": "base", "dependencies": []}
+        product = [dict(base)] + [dict(record) for record in records]
+        product.append({"name": "shaar", "version": "0.1.0", "dependencies": []})
+        consumer = [dict(package) for package in product]
+        consumer.append({"name": "native-graph-normal-consumer", "version": "0.0.0",
+                         "dependencies": ["shaar"]})
+        product_bytes = _lock_bytes(product)
+        graph.audit_u2_product_lock(product_bytes)
+        return graph.audit_consumer_lock(product_bytes, _lock_bytes(consumer))
+
+    def test_exact_product_and_consumer_locks_pass(self):
+        report = self._audit(updates.U2_ADDED_PACKAGES.values())
+        self.assertEqual(report["consumer_only"],
+                         [("native-graph-normal-consumer", "0.0.0", "path")])
+
+    def test_simultaneous_product_and_consumer_drift_is_rejected(self):
+        def records():
+            return [dict(record) for record in updates.U2_ADDED_PACKAGES.values()]
+
+        cases = {
+            "checksum": (lambda items: items[0].update(checksum="0" * 64),
+                         "U2 product lock record mismatch"),
+            "dependencies": (lambda items: items[0].update(dependencies=[]),
+                             "U2 product lock record mismatch"),
+            "version": (lambda items: items[0].update(version="9.9.9"),
+                        "U2 product lock must carry exactly the reviewed added identity set"),
+            "extra-old": (lambda items: items.append(
+                dict(updates.U2_REMOVED_PACKAGES[("url", "2.5.8", graph.REGISTRY)])),
+                "U2 removed identity still in the product lock"),
+            "partial-set": (lambda items: items.pop(),
+                            "U2 product lock must carry exactly the reviewed added identity set"),
+            # Every moved package keeps its name but loses its reviewed version,
+            # so no exact triple matches and name-based presence must reject it.
+            "every-version": (lambda items: [item.update(version="9.9.9") for item in items],
+                              "U2 product lock must carry exactly the reviewed added identity set"),
+            "old-only": (lambda items: (items.clear(), items.extend(
+                dict(record) for record in updates.U2_REMOVED_PACKAGES.values())),
+                "U2 product lock must carry exactly the reviewed added identity set"),
+        }
+        for label, (mutate, message) in cases.items():
+            items = records()
+            mutate(items)
+            with self.subTest(label), self.assertRaisesRegex(ValueError, message):
+                self._audit(items)
+
+
+class U2HistoricalLockProjectionTests(unittest.TestCase):
+    """Old-only U2 locks (baseline/control) must project normally."""
+
+    @staticmethod
+    def _old_only_locks():
+        base = {"name": "u2-base", "version": "1.0.0", "source": graph.REGISTRY,
+                "checksum": "base", "dependencies": []}
+        product = [dict(base)] + [dict(record) for record in updates.U2_REMOVED_PACKAGES.values()]
+        product.append({"name": "shaar", "version": "0.1.0", "dependencies": []})
+        consumer = [dict(package) for package in product]
+        consumer.append({"name": "native-graph-normal-consumer", "version": "0.0.0",
+                         "dependencies": ["shaar"]})
+        return product, consumer
+
+    def test_old_only_baseline_control_projection_succeeds_without_candidate_audit(self):
+        product, consumer = self._old_only_locks()
+        report = graph.audit_consumer_lock(_lock_bytes(product), _lock_bytes(consumer))
+        self.assertEqual(report["consumer_only"],
+                         [("native-graph-normal-consumer", "0.0.0", "path")])
+        self.assertEqual(report["removed_projection_packages"], [])
+        self.assertEqual(report["proven_projection_edges"], [])
+        self.assertEqual(report["metadata_sha256"], {})
+        with self.assertRaisesRegex(ValueError, "U2 product lock must carry exactly the reviewed "
+                                                "added identity set"):
+            graph.audit_u2_product_lock(_lock_bytes(product))
+
+
+class U2RustlsPqFeatureTests(unittest.TestCase):
+    """PQ-S1 admits aws_lc_rs only on the exact observed rustls lock identity."""
+
+    _RUSTLS = ("rustls", "0.23.46", graph.REGISTRY + ":"
+               + "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf")
+    _CHANGED = _RUSTLS[:2] + (graph.REGISTRY + ":" + "0" * 64,)
+    _CONTROL = ("ring", "std", "tls12")
+
+    @classmethod
+    def _unit(cls, feats, identity=None):
+        return {"package": identity or cls._RUSTLS, "target": "rustls", "kind": ["lib"],
+                "crate_types": ["lib"], "context": "target",
+                "triple": "x86_64-unknown-linux-gnu", "features": list(feats),
+                "dependencies": [], "owner": "shaar-ygg"}
+
+    @staticmethod
+    def _parsed(feats):
+        return (None, {}, {}, None, dict(feats), {}, {}, "")
+
+    @staticmethod
+    def _closure():
+        closure = {key + (graph.REGISTRY + ":" + checksum,): ()
+                   for key, checksum in ygg.REG.items()}
+        for name, version in ygg.PREPARED.items():
+            closure[(name, version, "path:prepared:" + name + "@" + version + ":archive="
+                     + ygg.PREPARED_ARCHIVE + ":recipe=" + ygg.PREPARED_RECIPE)] = ()
+        closure[ygg.WORKSPACE + ("path:workspace:" + "@".join(ygg.WORKSPACE),)] = ()
+        return closure
+
+    @staticmethod
+    def _source_message(identity):
+        return ("unapproved rustls aws_lc_rs source identity: " + re.escape(identity[2]))
+
+    def test_aws_lc_rs_addition_passes_metadata_and_units(self):
+        control = {self._RUSTLS: self._CONTROL}
+        candidate = {**self._closure(), self._RUSTLS: ("aws_lc_rs",) + self._CONTROL}
+        self.assertEqual(ygg.reduce_metadata(self._parsed(control),
+                                             self._parsed(candidate)), control)
+        ygg.check_units([self._unit(self._CONTROL)],
+                        [self._unit(("aws_lc_rs",) + self._CONTROL)])
+
+    def test_unapproved_rustls_feature_fails_metadata_and_units(self):
+        control = {self._RUSTLS: self._CONTROL}
+        feats = ("prefer-post-quantum",) + self._CONTROL
+        candidate = {**self._closure(), self._RUSTLS: feats}
+        with self.assertRaisesRegex(
+                ValueError, r"unapproved feature change: rustls \+prefer-post-quantum -"):
+            ygg.reduce_metadata(self._parsed(control), self._parsed(candidate))
+        with self.assertRaisesRegex(
+                ValueError, r"unapproved unit feature change: rustls@0.23.46 rustls target "
+                            r"\+prefer-post-quantum -"):
+            ygg.check_units([self._unit(self._CONTROL)], [self._unit(feats)])
+
+    def test_aws_lc_rs_on_another_checksum_fails_specifically(self):
+        # Same name/version, changed checksum: the allowance must not generalize.
+        control = {self._CHANGED: self._CONTROL}
+        candidate = {**self._closure(), self._CHANGED: ("aws_lc_rs",) + self._CONTROL}
+        with self.assertRaisesRegex(ValueError, self._source_message(self._CHANGED)):
+            ygg.reduce_metadata(self._parsed(control), self._parsed(candidate))
+        with self.assertRaisesRegex(ValueError, self._source_message(self._CHANGED)):
+            ygg.check_units([self._unit(self._CONTROL, self._CHANGED)],
+                            [self._unit(("aws_lc_rs",) + self._CONTROL, self._CHANGED)])
 
 
 if __name__ == "__main__":
