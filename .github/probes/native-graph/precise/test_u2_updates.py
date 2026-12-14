@@ -399,6 +399,9 @@ class U2ClosureBindingTests(unittest.TestCase):
                                + ygg.PREPARED_ARCHIVE + ":recipe=" + ygg.PREPARED_RECIPE,): ()
                         for key in ygg.PREPARED.items()})
         closure[ygg.WORKSPACE + ("path:workspace:" + "@".join(ygg.WORKSPACE),)] = ()
+        # The candidate carries the NEW identity of a moved package, never the old one.
+        moved = {key[:2] for key in old.values()}
+        closure = {key: value for key, value in closure.items() if key[:2] not in moved}
 
         def parsed(feats, syn):
             packages = {"shaar": {"name": "shaar", "version": "0.1.0"},
