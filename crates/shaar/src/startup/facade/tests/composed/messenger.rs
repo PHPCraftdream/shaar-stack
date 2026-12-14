@@ -110,7 +110,8 @@ async fn start_peer(tag: u8, allow: Vec<PeerKey>, probe: Probe) -> Peer {
 fn target(peer: &Peer) -> PeerTarget {
     PeerTarget::direct(
         peer.address(),
-        peer.local_addr().expect("a started Peer has a bound address"),
+        peer.local_addr()
+            .expect("a started Peer has a bound address"),
     )
 }
 
@@ -129,7 +130,8 @@ fn assert_reply(reply: &[u8], client: PeerKey, payload: &[u8]) {
     expected.push(b'|');
     expected.extend_from_slice(payload);
     assert_eq!(
-        reply, expected.as_slice(),
+        reply,
+        expected.as_slice(),
         "reply must carry the authenticated client key and the exact payload"
     );
     assert_eq!(reply.len(), 64 + 1 + payload.len());
@@ -159,7 +161,10 @@ async fn distinct_direct_targets_open_concurrently_and_reuse_one_client_per_targ
 
     assert_eq!(a.address(), key(A));
     let bound = a.local_addr().expect("a started Server has an address");
-    assert!(bound.ip().is_loopback(), "the fixture binds loopback: {bound}");
+    assert!(
+        bound.ip().is_loopback(),
+        "the fixture binds loopback: {bound}"
+    );
     assert_ne!(bound.port(), 0, "the fixture binds an ephemeral port");
 
     let at = target(&a);
@@ -167,12 +172,8 @@ async fn distinct_direct_targets_open_concurrently_and_reuse_one_client_per_targ
     let ct = target(&c);
     // `connect` takes `&self`: these four opens borrow `a` and `b` immutably
     // at the same time, which a `&mut self` open could not compile.
-    let (ab_one, ab_two, ac, ba) = tokio::join!(
-        a.connect(bt),
-        a.connect(bt),
-        a.connect(ct),
-        b.connect(at),
-    );
+    let (ab_one, ab_two, ac, ba) =
+        tokio::join!(a.connect(bt), a.connect(bt), a.connect(ct), b.connect(at),);
     let ab_one = ab_one.expect("A's first stream to B opens");
     let ab_two = ab_two.expect("A's second stream to B opens");
     let ac = ac.expect("A's stream to C opens");
@@ -363,10 +364,16 @@ async fn stopping_b_leaves_an_open_a_to_c_stream_usable_and_allows_a_new_open() 
         .expect("the new A->C open succeeds after B stopped");
     let mut stream = opened.into_stream();
     let exchange = async {
-        stream.write_all(new_payload).await.expect("new request write");
+        stream
+            .write_all(new_payload)
+            .await
+            .expect("new request write");
         stream.shutdown().await.expect("new request finish");
         let mut reply = Vec::new();
-        stream.read_to_end(&mut reply).await.expect("new reply read");
+        stream
+            .read_to_end(&mut reply)
+            .await
+            .expect("new reply read");
         reply
     };
     let reply = timeout(WAIT, exchange)
@@ -420,7 +427,10 @@ async fn the_destination_limit_is_typed_and_checked_before_any_client_starts() {
     );
     assert_eq!(a.destination_count(), MAX_PEERS, "no lane was added");
     assert!(error.to_string().contains("16"), "{error}");
-    assert!(error.to_string().contains("distinct destination Clients"), "{error}");
+    assert!(
+        error.to_string().contains("distinct destination Clients"),
+        "{error}"
+    );
 
     stop(&mut a).await;
 }

@@ -33,7 +33,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tokio::sync::{mpsc, oneshot, watch, OnceCell};
+use tokio::sync::{OnceCell, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use super::Server;
@@ -69,7 +69,10 @@ impl fmt::Display for PeerError {
                 f.write_str("only Direct targets are supported by a composed Peer in this slice")
             }
             Self::LimitReached { limit } => {
-                write!(f, "the Peer holds at most {limit} distinct destination Clients")
+                write!(
+                    f,
+                    "the Peer holds at most {limit} distinct destination Clients"
+                )
             }
         }
     }
@@ -211,7 +214,11 @@ impl Peer {
             .await?
             .clone();
         let (reply, answer) = oneshot::channel();
-        handle.opens.send(reply).await.map_err(|_| SdkError::Closed)?;
+        handle
+            .opens
+            .send(reply)
+            .await
+            .map_err(|_| SdkError::Closed)?;
         answer.await.map_err(|_| SdkError::Closed)?
     }
 
@@ -326,10 +333,7 @@ impl Peer {
 }
 
 /// Builds and starts one Direct Client with a clone of the Peer identity.
-async fn start_client(
-    identity: &Identity,
-    target: PeerTarget,
-) -> Result<RunningClient, SdkError> {
+async fn start_client(identity: &Identity, target: PeerTarget) -> Result<RunningClient, SdkError> {
     Client::builder(identity.clone(), target.key())
         .server_address(target.address())
         .network(Network::Direct)
