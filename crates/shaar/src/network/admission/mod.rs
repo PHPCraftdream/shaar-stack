@@ -63,6 +63,26 @@ fn bind_attempts(identity: &Identity, address: SocketAddr) -> Vec<SocketAddr> {
         .collect()
 }
 
+/// The ONE shared peer endpoint TLS policy (PQ-S1): every peer-facing endpoint starts from
+/// the ring provider and replaces the key-exchange groups with ONLY the AWS-LC post-quantum
+/// hybrid `X25519MLKEM768`. The provider stays per endpoint and is wrapped in an `Arc` for
+/// the iroh builder; no process-global provider is installed. Mixing ring cipher suites,
+/// random and keys with the AWS-LC hybrid group is an allowed cross-provider composition
+/// (rustls `crypto::CryptoProvider` field docs). Boundary note: the iroh builder feeds this
+/// provider into ALL of the endpoint's TLS roles, including the default DNS resolver client
+/// config and the relay/pkarr HTTPS paths built at bind; under the Minimal preset no such
+/// lookup traffic runs; the explicit-ring secure-DNS and pkarr HTTP clients stay untouched.
+pub(in crate::network) fn pq_peer_builder(identity: &Identity) -> iroh::endpoint::Builder {
+    let mut provider = rustls::crypto::ring::default_provider();
+    provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+    iroh::Endpoint::builder(presets::Minimal)
+        .crypto_provider(Arc::new(provider))
+        .secret_key(identity.transport_key())
+}
+
+#[cfg(test)]
+#[path = "tests/hybrid.rs"]
+mod hybrid_tests;
 #[cfg(test)]
 #[path = "tests/base.rs"]
 mod tests;
@@ -332,8 +352,7 @@ impl Endpoint {
             .datagram_receive_buffer_size(None)
             .datagram_send_buffer_size(0)
             .build();
-        let builder = iroh::Endpoint::builder(presets::Minimal)
-            .secret_key(identity.transport_key())
+        let builder = pq_peer_builder(identity)
             .alpns(vec![ALPN.to_vec()])
             .clear_ip_transports()
             .bind_addr(address)

@@ -4413,6 +4413,7 @@ dependencies = [
  "n0-future",
  "n0-mainline",
  "netwatch",
+ "noq",
  "rcgen 0.13.2",
  "reqwest",
  "rpassword",

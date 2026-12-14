@@ -1,7 +1,7 @@
 use std::{net::IpAddr, sync::Arc, time::Duration};
 
 use crate::identity::{Identity, PeerKey};
-use iroh::endpoint::{NetReportConfig, PortmapperConfig, QuicTransportConfig, VarInt, presets};
+use iroh::endpoint::{NetReportConfig, PortmapperConfig, QuicTransportConfig, VarInt};
 use iroh::{EndpointAddr, TransportAddr, endpoint::IncomingAddr};
 use iroh_base::{CustomAddr, PublicKey};
 use shaar_ygg::{YggBridge, YggCarrier, YggPump};
@@ -363,8 +363,7 @@ pub(super) fn custom_only_builder(
         transport
     }
     .build();
-    iroh::Endpoint::builder(presets::Minimal)
-        .secret_key(identity.transport_key())
+    super::pq_peer_builder(identity)
         .alpns(vec![ALPN.to_vec()])
         .clear_ip_transports()
         .portmapper_config(PortmapperConfig::Disabled)
