@@ -384,6 +384,8 @@ fn custom_mapped(address: std::net::SocketAddr) -> bool {
 mod accept_tests;
 mod fallback;
 #[cfg(test)]
+mod partial_trace;
+#[cfg(test)]
 mod standby_tests;
 #[cfg(test)]
 pub(in crate::network) use standby_tests::block::NativeGate;

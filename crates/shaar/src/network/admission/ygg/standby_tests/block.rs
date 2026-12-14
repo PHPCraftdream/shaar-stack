@@ -3,20 +3,114 @@
 #![forbid(unsafe_code)]
 //! One-client loopback UDP gate for real silent native packet loss.
 
+use std::io;
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::net::UdpSocket;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+/// Per-direction relay counters, the first receive error and task completion.
+struct GateState {
+    client_passed: AtomicUsize,
+    client_dropped: AtomicUsize,
+    server_passed: AtomicUsize,
+    server_dropped: AtomicUsize,
+    errors: AtomicUsize,
+    first_error: Mutex<Option<GateError>>,
+    finished: AtomicBool,
+}
+
+impl GateState {
+    fn new() -> Self {
+        Self {
+            client_passed: AtomicUsize::new(0),
+            client_dropped: AtomicUsize::new(0),
+            server_passed: AtomicUsize::new(0),
+            server_dropped: AtomicUsize::new(0),
+            errors: AtomicUsize::new(0),
+            first_error: Mutex::new(None),
+            finished: AtomicBool::new(false),
+        }
+    }
+
+    /// Records one receive error before the relay keeps its existing panic.
+    fn fail(&self, direction: &'static str, error: &io::Error, local: SocketAddr) {
+        self.errors.fetch_add(1, Ordering::SeqCst);
+        let mut first = self.first_error.lock().unwrap_or_else(PoisonError::into_inner);
+        if first.is_none() {
+            *first = Some(GateError {
+                direction,
+                os_code: error.raw_os_error(),
+                local,
+            });
+        }
+    }
+}
+
+/// One direction, raw OS code and local address of a gate receive error.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::network) struct GateError {
+    pub(in crate::network) direction: &'static str,
+    pub(in crate::network) os_code: Option<i32>,
+    pub(in crate::network) local: SocketAddr,
+}
+
+/// Relay counters and task state read at one checkpoint; observation only.
+#[derive(Clone, Copy, Debug, Default)]
+pub(in crate::network) struct GateSnapshot {
+    pub(in crate::network) client_passed: usize,
+    pub(in crate::network) client_dropped: usize,
+    pub(in crate::network) server_passed: usize,
+    pub(in crate::network) server_dropped: usize,
+    pub(in crate::network) errors: usize,
+    pub(in crate::network) finished: bool,
+    pub(in crate::network) error: Option<GateError>,
+}
+
+/// Cloneable read handle of a running gate, kept by the failure-only trace.
+#[derive(Clone)]
+pub(in crate::network) struct GateHandle {
+    state: Arc<GateState>,
+}
+
+impl GateHandle {
+    pub(in crate::network) fn snapshot(&self) -> GateSnapshot {
+        let error = *self
+            .state
+            .first_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        GateSnapshot {
+            client_passed: self.state.client_passed.load(Ordering::SeqCst),
+            client_dropped: self.state.client_dropped.load(Ordering::SeqCst),
+            server_passed: self.state.server_passed.load(Ordering::SeqCst),
+            server_dropped: self.state.server_dropped.load(Ordering::SeqCst),
+            errors: self.state.errors.load(Ordering::SeqCst),
+            finished: self.state.finished.load(Ordering::SeqCst),
+            error,
+        }
+    }
+}
+
+/// Marks the relay task as finished on a normal end and on a panic unwind.
+struct Finished(Arc<GateState>);
+
+impl Drop for Finished {
+    fn drop(&mut self) {
+        self.0.finished.store(true, Ordering::SeqCst);
+    }
+}
+
 pub(in crate::network) struct NativeGate {
     pub(in crate::network) address: SocketAddr,
     blocked: Arc<AtomicBool>,
     stop: oneshot::Sender<()>,
     task: JoinHandle<(usize, usize)>,
+    state: Arc<GateState>,
 }
 
 impl NativeGate {
@@ -30,42 +124,66 @@ impl NativeGate {
             .await
             .expect("gate back binds");
         let address = front.local_addr().expect("gate address");
+        let back_address = back.local_addr().expect("gate back address");
         let blocked = Arc::new(AtomicBool::new(false));
-        let state = Arc::clone(&blocked);
+        let state = Arc::new(GateState::new());
+        let gate = Arc::clone(&state);
+        let signal = Arc::clone(&blocked);
         let (stop, mut stopped) = oneshot::channel();
         let task = tokio::spawn(async move {
+            let _finished = Finished(Arc::clone(&gate));
             let mut from_client = vec![0_u8; 65_536];
             let mut from_server = vec![0_u8; 65_536];
             let mut client = None;
-            let (mut passed, mut dropped) = (0, 0);
             loop {
                 tokio::select! {
                     biased;
                     _ = &mut stopped => break,
                     received = front.recv_from(&mut from_client) => {
-                        let (size, source) = received.expect("gate receives client packet");
+                        let (size, source) = received.unwrap_or_else(|error| {
+                            gate.fail("c2s", &error, address);
+                            panic!("gate receives client packet: {error:?}")
+                        });
                         assert!(source.ip().is_loopback());
-                        assert_eq!(*client.get_or_insert(source), source, "one pinned client per gate");
-                        if state.load(Ordering::SeqCst) {
-                            dropped += 1;
+                        assert_eq!(
+                            *client.get_or_insert(source),
+                            source,
+                            "one pinned client per gate"
+                        );
+                        if signal.load(Ordering::SeqCst) {
+                            gate.client_dropped.fetch_add(1, Ordering::SeqCst);
                         } else {
-                            back.send_to(&from_client[..size], upstream).await.expect("gate passes upstream");
-                            passed += 1;
+                            back.send_to(&from_client[..size], upstream)
+                                .await
+                                .expect("gate passes upstream");
+                            gate.client_passed.fetch_add(1, Ordering::SeqCst);
                         }
                     }
                     received = back.recv_from(&mut from_server) => {
-                        let (size, source) = received.expect("gate receives server packet");
+                        let (size, source) = received.unwrap_or_else(|error| {
+                            gate.fail("s2c", &error, back_address);
+                            panic!("gate receives server packet: {error:?}")
+                        });
                         assert_eq!(source, upstream, "only the owned upstream may reply");
-                        if state.load(Ordering::SeqCst) {
-                            dropped += 1;
+                        if signal.load(Ordering::SeqCst) {
+                            gate.server_dropped.fetch_add(1, Ordering::SeqCst);
                         } else {
-                            front.send_to(&from_server[..size], client.expect("client preceded reply")).await
+                            front
+                                .send_to(
+                                    &from_server[..size],
+                                    client.expect("client preceded reply"),
+                                )
+                                .await
                                 .expect("gate passes downstream");
-                            passed += 1;
+                            gate.server_passed.fetch_add(1, Ordering::SeqCst);
                         }
                     }
                 }
             }
+            let passed = gate.client_passed.load(Ordering::SeqCst)
+                + gate.server_passed.load(Ordering::SeqCst);
+            let dropped = gate.client_dropped.load(Ordering::SeqCst)
+                + gate.server_dropped.load(Ordering::SeqCst);
             (passed, dropped)
         });
         Self {
@@ -73,6 +191,7 @@ impl NativeGate {
             blocked,
             stop,
             task,
+            state,
         }
     }
 
@@ -81,6 +200,13 @@ impl NativeGate {
         let started = Instant::now();
         self.blocked.store(true, Ordering::SeqCst);
         started
+    }
+
+    /// Read handle of the relay counters; it never drives the relay.
+    pub(in crate::network) fn handle(&self) -> GateHandle {
+        GateHandle {
+            state: Arc::clone(&self.state),
+        }
     }
 
     /// cancel-safe: NO — consumes the join handle; callers retain this stop to completion.
