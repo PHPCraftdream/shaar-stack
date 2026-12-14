@@ -3,6 +3,8 @@
 
 Everything derives from the precise-update tables; nothing outside those exact
 declarations is admitted."""
+import json
+
 from precise.updates import (U1_ADDED_PACKAGES, U1_EDGE_CHANGES, U1_EDGE_RETARGETS,
                              U1_REMOVED_PACKAGES)
 
@@ -78,3 +80,39 @@ def _u1_name_edge_added(source, target):
         return True
     return any(_u1_record_edge((source[0], version), target, _U1_ADDED_BY_KEY)
                for version in {key[1] for key in U1_ADDED_KEYS if key[0] == source[0]})
+
+
+# PQ-S1 (task #548): shaar -> rustls -> aws-lc-rs -> aws-lc-sys. aws-lc-sys builds with
+# cmake and cc on the host, so these units are new, and libc gains a second host instance
+# (cc -> jobserver -> libc, without extra_traits). Identities from the unit capture of
+# the native-graph evidence of CI run 49339893842.
+PQ_S1_SHARED_UNITS = frozenset({
+    ("aws-lc-rs", "1.18.2", "host"), ("aws-lc-rs", "1.18.2", "target"),
+    ("aws-lc-sys", "0.46.0", "host"), ("aws-lc-sys", "0.46.0", "target"),
+    ("cmake", "0.1.58", "host"), ("dunce", "1.0.5", "host"),
+    ("fs_extra", "1.3.0", "host"), ("jobserver", "0.1.35", "host"),
+    ("libc", "0.2.191", "host"), ("pkg-config", "0.3.34", "host"),
+})
+
+
+def variant_suffix(form):
+    """Feature-set suffix that tells apart two instances of one unit identity."""
+    return "|" + json.dumps(sorted(form["features"]))
+
+
+def index_units(forms, role, volatile, need, label):
+    """Index units by identity; a repeated identity is split by its feature set, never merged."""
+    groups = {}
+    for form in forms:
+        key = json.dumps({k: v for k, v in form.items() if k not in volatile}, sort_keys=True)
+        groups.setdefault(key, []).append(form)
+    index = {}
+    for key, members in groups.items():
+        if len(members) == 1:
+            index[key] = members[0]
+            continue
+        for form in members:
+            split = key + variant_suffix(form)
+            need(split not in index, role + " units share one identity: " + label(form))
+            index[split] = form
+    return index

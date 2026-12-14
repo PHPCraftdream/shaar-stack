@@ -627,5 +627,33 @@ class U2RustlsPqFeatureTests(unittest.TestCase):
                             [self._unit(("aws_lc_rs",) + self._CONTROL, self._CHANGED)])
 
 
+class U2PqUnitIndexTests(unittest.TestCase):
+    """A repeated unit identity is told apart by its features, never merged or guessed."""
+
+    @staticmethod
+    def _form(features, name="libc", version="0.2.191", sha="0"):
+        return {"package": (name, version, graph.REGISTRY + ":" + "1" * 64),
+                "target": "build-script-build", "kind": ["custom-build"],
+                "crate_types": ["bin"], "context": "host", "triple": "x86_64-unknown-linux-gnu",
+                "features": list(features), "dependencies": [], "owner": "shaar", "sha256": sha}
+
+    def test_an_approved_second_feature_instance_is_admitted(self):
+        control = [self._form(("default", "extra_traits", "std"))]
+        candidate = [self._form(("default", "extra_traits", "std")), self._form(("default", "std"))]
+        ygg.check_units(control, candidate)
+
+    def test_a_second_instance_with_the_same_features_still_collides(self):
+        two = [self._form(("default", "std"), sha="a"), self._form(("default", "std"), sha="b")]
+        with self.assertRaisesRegex(ValueError, "candidate units share one identity: libc@0.2.191"):
+            ygg.check_units([self._form(("default", "std"))], two)
+
+    def test_an_unapproved_second_instance_is_refused(self):
+        control = [self._form(("a",), name="zzz", version="1.0.0")]
+        candidate = [self._form(("a",), name="zzz", version="1.0.0"),
+                     self._form(("b",), name="zzz", version="1.0.0")]
+        with self.assertRaisesRegex(ValueError, "unapproved candidate unit: zzz@1.0.0"):
+            ygg.check_units(control, candidate)
+
+
 if __name__ == "__main__":
     unittest.main()

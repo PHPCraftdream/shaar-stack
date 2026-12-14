@@ -7,8 +7,8 @@ additions awaiting CI evidence. The closure is all or nothing.
 """
 import json
 
-from precise.u1_edges import (U1_ADDED_KEYS, U1_NOISE_EDGE_NEW, U1_NOISE_EDGE_OLD,
-                              U1_REMOVED_KEYS, _U1_ADDED_BY_KEY, _u1_edge_added,
+from precise.u1_edges import (PQ_S1_SHARED_UNITS, U1_ADDED_KEYS, U1_NOISE_EDGE_NEW,
+                              U1_NOISE_EDGE_OLD, index_units, variant_suffix, U1_REMOVED_KEYS, _U1_ADDED_BY_KEY, _u1_edge_added,
                               _u1_edge_removed, _u1_name_edge_added, _u1_spec_matches,
                               _u1_specs)
 from precise.updates import (U1_ADDED_PACKAGES, U1_EDGE_CHECKSUMS, U1_FEATURE_ADDS,
@@ -177,7 +177,7 @@ NEW_SHARED_UNITS = frozenset({
     ('toml_edit', '0.25.17+spec-1.1.0', 'target'),
     ('toml_parser', '1.1.5+spec-1.1.0', 'target'),
     ('winnow', '1.0.4', 'target'),
-})
+}) | PQ_S1_SHARED_UNITS
 
 CLOSURE = frozenset(REG) | frozenset(PREPARED.items()) | {WORKSPACE}
 NEW_UNIT_PACKAGES = CLOSURE | FIRST_UNITS
@@ -622,16 +622,7 @@ def _label(form):
     return name + "@" + version + " " + str(form.get("target")) + " " + str(form.get("context"))
 
 def _index(forms, role):
-    index = {}
-    for form in forms:
-        key = json.dumps({k: v for k, v in form.items() if k not in _VOLATILE}, sort_keys=True)
-        other = index.get(key, form)
-        diff = {k: [str(other.get(k))[:160], str(form.get(k))[:160]]
-                for k in _VOLATILE if other.get(k) != form.get(k)}
-        _need(key not in index, role + " units share one identity: " + _label(form)
-              + " differing " + json.dumps(diff))
-        index[key] = form
-    return index
+    return index_units(forms, role, _VOLATILE, _need, _label)
 
 def _edges(form):
     return {(dep["alias"], tuple(dep["kind"]), tuple(dep["unit"]["package"][:2]),
@@ -643,9 +634,11 @@ def _edges(form):
 def check_units(control, candidate, u1=False, u2=False):
     """Candidate units must embed the control units; every extra is declared."""
     before, after = _index(control, "control"), _index(candidate, "candidate")
-    problems = []
+    problems, matched = [], set()
     for key, old in before.items():
-        new = after.get(key)
+        used = key if key in after else key + variant_suffix(old)
+        new = after.get(used)
+        matched.add(used)
         if new is None:
             if not (u1 and tuple(old["package"][:2]) in U1_REMOVED_KEYS | U1_UNIT_DROPS):
                 problems.append("control unit missing from candidate: " + _label(old))
@@ -689,7 +682,7 @@ def check_units(control, candidate, u1=False, u2=False):
                         or (u1 and _u1_name_edge_added(ident, owner))):
                     problems.append("unapproved unit dependency: " + _label(old) + " -> " + owner[0])
     for key, unit in after.items():
-        if key not in before:
+        if key not in before and key not in matched:
             ident = tuple(unit["package"][:2])
             if not (ident in NEW_UNIT_PACKAGES or ident in SDK_FIRST_UNITS
                     or ident + (unit.get("context"),) in NEW_SHARED_UNITS
