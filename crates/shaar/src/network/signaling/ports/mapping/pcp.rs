@@ -68,7 +68,9 @@ pub(super) fn decode_announce(reply: &[u8]) -> Result<u32, AnnounceError> {
     if reply[4..8].iter().any(|byte| *byte != 0) || reply[12..].iter().any(|byte| *byte != 0) {
         return Err(AnnounceError::Malformed);
     }
-    Ok(u32::from_be_bytes([reply[8], reply[9], reply[10], reply[11]]))
+    Ok(u32::from_be_bytes([
+        reply[8], reply[9], reply[10], reply[11],
+    ]))
 }
 
 fn mapped(address: IpAddr) -> [u8; 16] {
@@ -77,7 +79,6 @@ fn mapped(address: IpAddr) -> [u8; 16] {
         IpAddr::V6(ip) => ip.octets(),
     }
 }
-
 
 /// The MAP request for a UDP mapping of `internal` to `suggested` (zero: any) for `lifetime`
 /// seconds, made by the host with address `client`; a lifetime of zero deletes the mapping.

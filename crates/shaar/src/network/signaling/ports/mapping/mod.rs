@@ -344,15 +344,15 @@ async fn fact_exchange<T>(
     let socket = UdpSocket::bind(SocketAddr::new(bind_ip, 0))
         .await
         .map_err(|_| FactError::Io)?;
-    socket.send_to(request, gateway).await.map_err(|_| FactError::Io)?;
+    socket
+        .send_to(request, gateway)
+        .await
+        .map_err(|_| FactError::Io)?;
     let mut buffer = [0_u8; 128];
-    let (length, source) = timeout_at(
-        Instant::now() + FIRST_WAIT,
-        socket.recv_from(&mut buffer),
-    )
-    .await
-    .map_err(|_| FactError::Silent)?
-    .map_err(|_| FactError::Io)?;
+    let (length, source) = timeout_at(Instant::now() + FIRST_WAIT, socket.recv_from(&mut buffer))
+        .await
+        .map_err(|_| FactError::Silent)?
+        .map_err(|_| FactError::Io)?;
     if source != gateway {
         return Err(FactError::WrongSource);
     }
@@ -390,7 +390,12 @@ fn decode_pcp_fact(reply: &[u8]) -> Result<PcpAnnouncement, FactError> {
 
 /// Queries NAT-PMP for the external IPv4 address; this read-only query does not map or delete.
 pub async fn query_natpmp_external(gateway: SocketAddr) -> Result<Ipv4Addr, FactError> {
-    fact_exchange(gateway, &natpmp::external_address_request(), decode_natpmp_fact).await
+    fact_exchange(
+        gateway,
+        &natpmp::external_address_request(),
+        decode_natpmp_fact,
+    )
+    .await
 }
 
 /// Selects the local source address for the route to a gateway without sending a datagram.
@@ -406,7 +411,6 @@ async fn local_address_for(gateway: SocketAddr) -> Result<IpAddr, FactError> {
     socket.connect(gateway).await.map_err(|_| FactError::Io)?;
     Ok(socket.local_addr().map_err(|_| FactError::Io)?.ip())
 }
-
 
 /// Queries PCP ANNOUNCE for router presence and epoch only; no external tuple is returned.
 pub async fn query_pcp_announce(gateway: SocketAddr) -> Result<PcpAnnouncement, FactError> {

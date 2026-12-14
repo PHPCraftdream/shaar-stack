@@ -45,15 +45,24 @@ async fn pcp_announce_is_presence_and_epoch_only_and_lower_epoch_resets() {
 fn address_comparison_is_private_and_does_not_format_addresses() {
     let ip = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
     let other = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
-    assert_eq!(compare_router_vote(Some(ip), Some(ip)), AddressComparison::Match);
-    assert_eq!(compare_router_vote(Some(ip), Some(other)), AddressComparison::Mismatch);
-    assert_eq!(compare_router_vote(None, Some(ip)), AddressComparison::Unknown);
-    assert_eq!(compare_router_vote(Some(ip), None), AddressComparison::Unknown);
     assert_eq!(
-        compare_router_vote(
-            Some(ip),
-            Some(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)))
-        ),
+        compare_router_vote(Some(ip), Some(ip)),
+        AddressComparison::Match
+    );
+    assert_eq!(
+        compare_router_vote(Some(ip), Some(other)),
+        AddressComparison::Mismatch
+    );
+    assert_eq!(
+        compare_router_vote(None, Some(ip)),
+        AddressComparison::Unknown
+    );
+    assert_eq!(
+        compare_router_vote(Some(ip), None),
+        AddressComparison::Unknown
+    );
+    assert_eq!(
+        compare_router_vote(Some(ip), Some(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)))),
         AddressComparison::Unknown
     );
     assert_eq!(
@@ -78,7 +87,11 @@ fn address_comparison_is_private_and_does_not_format_addresses() {
         ),
         AddressComparison::Unknown
     );
-    let formatted = format!("{:?} {}", AddressComparison::Match, AddressComparison::Match);
+    let formatted = format!(
+        "{:?} {}",
+        AddressComparison::Match,
+        AddressComparison::Match
+    );
     assert_eq!(formatted, "match match");
 }
 
@@ -112,8 +125,7 @@ async fn strict_query_errors_never_yield_a_fact() {
         Err(FactError::WrongVersion)
     );
 
-    let wrong_opcode = fake(|_, _| vec![vec![0, 129, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]])
-        .await;
+    let wrong_opcode = fake(|_, _| vec![vec![0, 129, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]]).await;
     assert_eq!(
         query_natpmp_external(wrong_opcode.address).await,
         Err(FactError::WrongOpcode)
@@ -139,8 +151,7 @@ async fn strict_query_errors_never_yield_a_fact() {
 
     let truncated_pcp = fake(|_, _| {
         vec![vec![
-            2, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            2, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         ]]
     })
     .await;
@@ -176,8 +187,7 @@ async fn strict_query_errors_never_yield_a_fact() {
         Err(FactError::Refused(2))
     );
 
-    let refused = fake(|_, _| vec![vec![0, 128, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0]])
-        .await;
+    let refused = fake(|_, _| vec![vec![0, 128, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0]]).await;
     assert_eq!(
         query_natpmp_external(refused.address).await,
         Err(FactError::Refused(2))
