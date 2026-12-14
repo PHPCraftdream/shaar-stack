@@ -54,7 +54,8 @@ static SEARCH_INVOCATIONS: std::sync::OnceLock<
 > = std::sync::OnceLock::new();
 
 #[cfg(test)]
-type DatagramLog = std::collections::HashMap<(SocketAddr, SocketAddr), std::collections::VecDeque<SocketAddr>>;
+type DatagramLog =
+    std::collections::HashMap<(SocketAddr, SocketAddr), std::collections::VecDeque<SocketAddr>>;
 #[cfg(test)]
 static TEST_DATAGRAMS: std::sync::OnceLock<std::sync::Mutex<DatagramLog>> =
     std::sync::OnceLock::new();
