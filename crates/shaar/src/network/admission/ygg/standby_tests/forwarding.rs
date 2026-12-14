@@ -10,7 +10,7 @@
 
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -20,7 +20,7 @@ use tokio::net::UdpSocket;
 use tokio::time::{Instant, timeout};
 
 use super::super::YggEndpoint;
-use super::super::partial_trace::{PartialTrace, Phase, await_second_admission};
+use super::super::partial_trace::{FailureTimeline, Phase, await_second_admission};
 use super::super::tests::Frames;
 use super::{
     CountedFallback, Endpoint, NativeDial, NativeServer, Probe, Target, YggFallback, YggServer,
@@ -586,59 +586,6 @@ async fn silent_native_packet_loss_measures_twenty_first_byte_failovers() {
     })
     .await
     .expect("fixed-size packet-loss campaign stays bounded");
-}
-
-/// Failure-only timeline of a functional positive: the marks (time since the start) and the
-/// worst lateness of a 50 ms runtime timer are printed only when the test panics, so that a
-/// connection lost to idle time under load names its stall. Holds no waits of its own.
-struct FailureTimeline {
-    start: Instant,
-    marks: Vec<(&'static str, Duration)>,
-    worst_lag_ms: Arc<AtomicU64>,
-    meter: tokio::task::JoinHandle<()>,
-    partial: PartialTrace,
-}
-
-impl FailureTimeline {
-    fn start() -> Self {
-        let start = Instant::now();
-        let worst_lag_ms = Arc::new(AtomicU64::new(0));
-        let seen = Arc::clone(&worst_lag_ms);
-        let meter = tokio::spawn(async move {
-            loop {
-                let due = Instant::now() + Duration::from_millis(50);
-                tokio::time::sleep_until(due).await;
-                let late = Instant::now().saturating_duration_since(due).as_millis();
-                seen.fetch_max(u64::try_from(late).unwrap_or(u64::MAX), Ordering::Relaxed);
-            }
-        });
-        Self {
-            start,
-            marks: Vec::new(),
-            worst_lag_ms,
-            meter,
-            partial: PartialTrace::new(start),
-        }
-    }
-
-    fn mark(&mut self, label: &'static str) {
-        self.marks.push((label, self.start.elapsed()));
-    }
-}
-
-impl Drop for FailureTimeline {
-    fn drop(&mut self) {
-        self.meter.abort();
-        if std::thread::panicking() {
-            let partial = self.partial.finish();
-            eprintln!(
-                "PARTIAL-PROXY-TRACE total={:?} worst_runtime_lag_ms={} marks={:?} {partial}",
-                self.start.elapsed(),
-                self.worst_lag_ms.load(Ordering::Relaxed),
-                self.marks
-            );
-        }
-    }
 }
 
 /// A one-address proxy is deliberately NOT an endpoint-wide network block.
