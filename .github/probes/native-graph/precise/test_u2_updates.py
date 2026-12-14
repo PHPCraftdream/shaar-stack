@@ -631,11 +631,11 @@ class U2PqUnitIndexTests(unittest.TestCase):
     """A repeated unit identity is told apart by its features, never merged or guessed."""
 
     @staticmethod
-    def _form(features, name="libc", version="0.2.191", sha="0"):
+    def _form(features, name="libc", version="0.2.191", sha="0", deps=()):
         return {"package": (name, version, graph.REGISTRY + ":" + "1" * 64),
                 "target": "build-script-build", "kind": ["custom-build"],
                 "crate_types": ["bin"], "context": "host", "triple": "x86_64-unknown-linux-gnu",
-                "features": list(features), "dependencies": [], "owner": "shaar", "sha256": sha}
+                "features": list(features), "dependencies": list(deps), "owner": "shaar", "sha256": sha}
 
     def test_an_approved_second_feature_instance_is_admitted(self):
         control = [self._form(("default", "extra_traits", "std"))]
@@ -653,6 +653,30 @@ class U2PqUnitIndexTests(unittest.TestCase):
                      self._form(("b",), name="zzz", version="1.0.0")]
         with self.assertRaisesRegex(ValueError, "unapproved candidate unit: zzz@1.0.0"):
             ygg.check_units(control, candidate)
+
+
+    @staticmethod
+    def _dep(name, version):
+        return {"alias": name, "kind": ["lib"],
+                "unit": {"package": (name, version, graph.REGISTRY + ":" + "2" * 64),
+                         "target": name}}
+
+    def test_the_reviewed_syn_retarget_is_a_unit_edge_only_under_u2(self):
+        name, version = "data-encoding-macro-internal", "0.1.19"
+        control = [self._form((), name, version, deps=[self._dep("syn", "3.0.9")])]
+        candidate = [self._form((), name, version, deps=[self._dep("syn", "2.0.119")])]
+        ygg.check_units(control, candidate, u2=True)
+        with self.assertRaisesRegex(ValueError, "control dependency missing from candidate"):
+            ygg.check_units(control, candidate)
+
+    def test_the_reviewed_pq_s1_features_and_unit_edges_are_admitted(self):
+        before = self._form((), "cc", "1.9.0")
+        after = self._form(("parallel",), "cc", "1.9.0",
+                           deps=[self._dep("jobserver", "0.1.35"), self._dep("libc", "0.2.191")])
+        ygg.check_units([before], [after])
+        wrong = self._form(("parallel", "unknown"), "cc", "1.9.0")
+        with self.assertRaisesRegex(ValueError, "unapproved unit feature change: cc@1.9.0"):
+            ygg.check_units([before], [wrong])
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@ additions awaiting CI evidence. The closure is all or nothing.
 """
 import json
 
-from precise.u1_edges import (PQ_S1_SHARED_UNITS, U1_ADDED_KEYS, U1_NOISE_EDGE_NEW,
+from precise.u1_edges import (PQ_S1_FEATURE_ADDS, PQ_S1_SHARED_UNITS, PQ_S1_UNIT_EDGES, U1_ADDED_KEYS, U1_NOISE_EDGE_NEW,
                               U1_NOISE_EDGE_OLD, index_units, variant_suffix, U1_REMOVED_KEYS, _U1_ADDED_BY_KEY, _u1_edge_added,
                               _u1_edge_removed, _u1_name_edge_added, _u1_spec_matches,
                               _u1_specs)
@@ -75,7 +75,7 @@ FEATURE_ADDS = {  # a 3-tuple key binds its entry to one exact source and checks
     ('hex', '0.4.3'): frozenset(('default',)),
     ('log', '0.4.34'): frozenset(('alloc', 'std')),
     ('num-traits', '0.2.19'): frozenset(('i128',)),
-    ('rustls', '0.23.46', _REGISTRY + ':48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf'): frozenset(('aws_lc_rs',)),
+    ('rustls', '0.23.46', _REGISTRY + ':48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf'): frozenset(('aws-lc-rs', 'aws_lc_rs')),
     ('time', '0.3.55'): frozenset(('formatting', 'local-offset', 'macros', 'parsing')),
     ('tokio', '1.54.1'): frozenset(('full', 'parking_lot', 'process', 'signal', 'signal-hook-registry')),
     ('toml_datetime', '1.1.2+spec-1.1.0'): frozenset(('serde',)),
@@ -88,6 +88,7 @@ FEATURE_ADDS = {  # a 3-tuple key binds its entry to one exact source and checks
     ('yasna', '0.6.0'): frozenset(('std', 'time')),
     ('zerocopy', '0.8.63'): frozenset(('simd',)),
 }
+FEATURE_ADDS.update(PQ_S1_FEATURE_ADDS)
 
 # Native payload-loss observation uses the already locked production-transitive Stream trait.
 NATIVE_OBSERVER_EDGE = (('shaar', '0.1.0'), ('futures', '0.3.34'))
@@ -134,7 +135,7 @@ UNIT_EDGES = frozenset({
     (('shaar-ygg-core', '0.1.0'), ('zeroize', '1.9.1')),
     (('time', '0.3.55'), ('libc', '0.2.191')),
     (('tokio', '1.54.1'), ('parking_lot', '0.12.5')),
-})
+}) | PQ_S1_UNIT_EDGES
 
 FIRST_UNITS = frozenset({
     ('asn1-rs', '0.7.2'),
@@ -673,12 +674,15 @@ def check_units(control, candidate, u1=False, u2=False):
                               and any(key[0] == ident[0] for key in U1_ADDED_KEYS))
         had, has = _edges(old), _edges(new)
         gone = U1_UNIT_EDGE_DROPS.get(ident, frozenset()) if u1 else frozenset()
+        retarget = u2 and ident == U2_EDGE_RETARGET[0]
+        gone = gone | {U2_EDGE_RETARGET[1]} if retarget else gone
         if not paired_replacement and any(edge[2] not in gone for edge in had - has):
             problems.append("control dependency missing from candidate: " + _label(old))
         if not paired_replacement:
             for _, _, owner, _ in has - had:
                 if not (owner in NEW_UNIT_PACKAGES or owner in SDK_FIRST_UNITS
                         or (ident, owner) in UNIT_EDGES or (ident, owner) in SDK_UNIT_EDGES
+                        or (retarget and owner == U2_EDGE_RETARGET[2])
                         or (u1 and _u1_name_edge_added(ident, owner))):
                     problems.append("unapproved unit dependency: " + _label(old) + " -> " + owner[0])
     for key, unit in after.items():

@@ -92,6 +92,19 @@ PQ_S1_SHARED_UNITS = frozenset({
     ("cmake", "0.1.58", "host"), ("dunce", "1.0.5", "host"),
     ("fs_extra", "1.3.0", "host"), ("jobserver", "0.1.35", "host"),
     ("libc", "0.2.191", "host"), ("pkg-config", "0.3.34", "host"),
+    # Windows hosts only: jobserver -> getrandom 0.4.3 -> cfg-if.
+    ("cfg-if", "1.0.5", "host"), ("getrandom", "0.4.3", "host"),
+})
+# The reviewed feature growth and unit edges of the same route (rustls gains aws-lc-rs and
+# aws_lc_rs, rustls-webpki aws-lc-rs, cc the parallel feature through jobserver and libc).
+PQ_S1_FEATURE_ADDS = {
+    ("cc", "1.9.0"): frozenset(("parallel",)),
+    ("rustls-webpki", "0.103.16"): frozenset(("aws-lc-rs",)),
+}
+PQ_S1_UNIT_EDGES = frozenset({
+    (("cc", "1.9.0"), ("jobserver", "0.1.35")), (("cc", "1.9.0"), ("libc", "0.2.191")),
+    (("rustls", "0.23.46"), ("aws-lc-rs", "1.18.2")),
+    (("rustls-webpki", "0.103.16"), ("aws-lc-rs", "1.18.2")),
 })
 
 
