@@ -31,12 +31,53 @@ pub(super) enum Reply {
     NatPmpOnly,
 }
 
+/// A read-only reply containing only router presence and uptime.
+pub(super) fn announce_request(client: IpAddr) -> [u8; HEADER_LEN] {
+    let mut request = [0_u8; HEADER_LEN];
+    request[0] = VERSION;
+    request[8..24].copy_from_slice(&mapped(client));
+    request
+}
+
+/// Why an ANNOUNCE response cannot supply a router-presence fact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AnnounceError {
+    Malformed,
+    WrongVersion,
+    WrongOpcode,
+    Refused(u8),
+}
+
+/// Decodes a strict ANNOUNCE response to presence and epoch only.
+pub(super) fn decode_announce(reply: &[u8]) -> Result<u32, AnnounceError> {
+    if reply.len() != HEADER_LEN {
+        return Err(AnnounceError::Malformed);
+    }
+    if reply[0] != VERSION {
+        return Err(AnnounceError::WrongVersion);
+    }
+    if reply[1] != RESPONSE {
+        return Err(AnnounceError::WrongOpcode);
+    }
+    if reply[2] != 0 {
+        return Err(AnnounceError::Malformed);
+    }
+    if reply[3] != 0 {
+        return Err(AnnounceError::Refused(reply[3]));
+    }
+    if reply[4..8].iter().any(|byte| *byte != 0) || reply[12..].iter().any(|byte| *byte != 0) {
+        return Err(AnnounceError::Malformed);
+    }
+    Ok(u32::from_be_bytes([reply[8], reply[9], reply[10], reply[11]]))
+}
+
 fn mapped(address: IpAddr) -> [u8; 16] {
     match address {
         IpAddr::V4(ip) => ip.to_ipv6_mapped().octets(),
         IpAddr::V6(ip) => ip.octets(),
     }
 }
+
 
 /// The MAP request for a UDP mapping of `internal` to `suggested` (zero: any) for `lifetime`
 /// seconds, made by the host with address `client`; a lifetime of zero deletes the mapping.

@@ -668,3 +668,5 @@ async fn a_renewal_uses_the_nonce_of_the_mapping_it_renews() {
 }
 
 mod outcome_tests;
+mod facts_tests;
+
