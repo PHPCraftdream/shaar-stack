@@ -211,7 +211,7 @@ pub(super) async fn forward_exact(session: &Session, payload: &[u8]) -> ForwardS
 pub(super) async fn forward_exact_traced(
     session: &Session,
     payload: &[u8],
-    mut trace: Option<&mut PartialTrace>,
+    trace: Option<&mut PartialTrace>,
 ) -> ForwardStats {
     let (app, bridge) = tcp_pair().await;
     let (mut read, mut write) = app.into_split();
