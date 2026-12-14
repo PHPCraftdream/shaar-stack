@@ -187,8 +187,8 @@ async fn stop_closes_active_tcp_workers_and_joins_their_results() {
         );
         let report = report.unwrap();
         assert_eq!(report.completed, 0);
-        // Stop aborts and joins the worker before the session closes, so the
-        // worker is cancelled and never fails on its own teardown.
+        // An error the stop's own teardown causes in a worker is counted as a cancel,
+        // so the worker never shows up as failed.
         assert_eq!(report.cancelled, 1, "{report:?}");
         assert_eq!(report.failed, 0, "{report:?}");
         assert!(
