@@ -209,7 +209,7 @@ impl Peer {
                     .lock()
                     .expect("the peer lane join lock")
                     .replace(join);
-                Ok(LaneHandle { opens, stop })
+                Ok::<_, SdkError>(LaneHandle { opens, stop })
             })
             .await?
             .clone();
