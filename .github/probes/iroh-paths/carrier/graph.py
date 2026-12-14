@@ -222,7 +222,7 @@ def observation_reference(repo, root):
     if original.decode().count(anchor) != 1 or b"dev-dependencies.serde_json" in original:
         raise ValueError("SDK observation feature anchor changed")
     transformed = original.decode().replace(anchor, 'features = ["tls-ring", "unstable-custom-transports", "qlog"]', 1)
-    transformed += '\n[dev-dependencies.serde_json]\nversion = "=1.0.154"\ndefault-features = false\nfeatures = ["std"]\n'
+    transformed += '\n[dev-dependencies.serde_json]\nversion = "=1.0.157"\ndefault-features = false\nfeatures = ["std"]\n'
     manifest.write_bytes(transformed.encode())
     derived, receipt = derive_lock(lock.decode(), reviewed.decode())
     (root / "Cargo.lock").write_bytes(derived.encode())
