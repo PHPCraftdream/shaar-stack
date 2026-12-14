@@ -9,6 +9,9 @@
 //!   a `program_threads` total is installed (then it refuses typed).
 //! - [`Handler`] serves the streams of admitted clients in the application;
 //!   [`ServiceStream`](crate::network::ServiceStream) is the byte stream.
+//! - [`Peer`] starts one Server and opens streams to up to [`MAX_PEERS`] distinct
+//!   Direct destinations, reusing one Client per destination and joining every
+//!   Client with the Server on one stop request.
 //!
 //! Both network shapes are supported: [`Network::Direct`] (one QUIC socket, the
 //! Client needs the Server's address) and the composed shape
@@ -46,7 +49,9 @@ pub use client::{Client, ClientBuilder, RunningClient};
 #[doc(hidden)]
 pub use peers::{AllowAction, allowlist_command};
 pub use peers::{AllowList, AllowListError};
-pub use server::{Handler, RunningServer, Server, ServerBuilder};
+pub use server::{
+    Handler, MAX_PEERS, Peer, PeerError, PeerTarget, RunningServer, Server, ServerBuilder,
+};
 
 /// What the Server does with an admitted stream.
 #[derive(Clone)]
@@ -261,6 +266,8 @@ pub enum SdkError {
     Budget(BudgetError),
     /// Opening or serving a stream failed.
     Forward(ForwardError),
+    /// A Peer destination was refused before any I/O.
+    Peer(PeerError),
     /// A local socket operation failed.
     Io(std::io::Error),
     /// The builder was misused; the text names what is missing.
@@ -301,6 +308,7 @@ impl fmt::Display for SdkError {
             Self::Budget(error) => write!(f, "budget: {error}"),
             Self::Network(error) => write!(f, "network: {error}"),
             Self::Forward(error) => write!(f, "stream: {error}"),
+            Self::Peer(error) => write!(f, "peer: {error}"),
             Self::Io(error) => write!(f, "local I/O: {}", error.kind()),
             Self::Setup(message) => f.write_str(message),
             Self::Closed => f.write_str("the Server or Client has ended"),
@@ -319,6 +327,7 @@ impl std::error::Error for SdkError {
             Self::Budget(error) => Some(error),
             Self::Network(error) => Some(error),
             Self::Forward(error) => Some(error),
+            Self::Peer(error) => Some(error),
             Self::Io(error) => Some(error),
             Self::Setup(_) | Self::Closed | Self::RolePanicked => None,
         }
