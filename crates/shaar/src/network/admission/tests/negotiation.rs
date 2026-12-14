@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #![forbid(unsafe_code)]
 
+#[path = "negotiation_trace.rs"]
+mod negotiation_trace;
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -22,6 +25,7 @@ use crate::network::{ForwardStats, Limits, NetworkError, Session};
 use crate::path::{DialError, Dialer, Negotiating, Negotiation, PathKind, PathOwner, PolicyConfig};
 
 use super::negotiation_frames::{Frames, observe, require_native_delivery};
+use self::negotiation_trace::Trace;
 
 fn loopback() -> SocketAddr {
     "127.0.0.1:0".parse().expect("loopback")
@@ -416,7 +420,8 @@ async fn signaling_paths_carry_zero_application_frames_during_native_promotion()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_loss_is_observed_while_the_same_signaling_connection_stays_alive() {
-    timeout(Duration::from_secs(40), async {
+    let trace = Trace::capture();
+    let result = timeout(Duration::from_secs(40), async {
         let (a, b) = (Identity::generate(), Identity::generate());
         let client = SignaledEndpoint::bind(
             &a,
@@ -449,11 +454,13 @@ async fn native_loss_is_observed_while_the_same_signaling_connection_stays_alive
         let mut sent = Frames::new(&control);
         let mut received = Frames::new(&accepted);
         let gate = client.native_packet_gate();
+        let mut recorder = trace.recorder(&control, &accepted, Arc::clone(&gate));
         control
             .connection
             .ensure_native_path(native[1])
             .await
             .expect("native path added to SAME connection");
+        recorder.phase("native path open");
         let payload = b"native-path-positive";
         let send = async {
             let (mut tx, mut rx) = control
@@ -477,6 +484,7 @@ async fn native_loss_is_observed_while_the_same_signaling_connection_stays_alive
         };
         tokio::join!(send, echo);
         require_native_delivery(&mut sent, &mut received, &control, &accepted).await;
+        recorder.phase("echo and attribution");
         let custom_pings = |session: &Session| {
             session
                 .connection
@@ -495,31 +503,26 @@ async fn native_loss_is_observed_while_the_same_signaling_connection_stays_alive
         let describe = || control.connection.paths().iter().map(|path| {
             (path.remote_addr().clone(), path.is_selected(), path.rtt(), path.stats().frame_rx.ping)
         }).collect::<Vec<_>>();
-        eprintln!("P10 control pre-block endpoint_ip_gate=true paths={:?}", describe());
-        assert!(control.connection.paths().iter().any(|path| path.is_ip()), "Native positive requires an open IP path");
+        recorder.phase("pre-block snapshot");
+        assert!(
+            control.connection.paths().iter().any(|path| path.is_ip()),
+            "Native positive requires an open IP path"
+        );
         let allowed = gate.counts();
         assert!(allowed[0] > 0 && allowed[1] > 0);
-        // Worst lateness of a 50 ms timer since the block: a stall of this runtime longer than the
-        // path idle time kills the signaling path too, and the failure line tells it apart.
         let timer_lag = Arc::new(AtomicU64::new(0));
-        let meter: JoinHandle<()> = tokio::spawn({
-            let timer_lag = Arc::clone(&timer_lag);
-            async move {
-                loop {
-                    let started = Instant::now();
-                    sleep(Duration::from_millis(50)).await;
-                    let late = started.elapsed().saturating_sub(Duration::from_millis(50));
-                    timer_lag.fetch_max(u64::try_from(late.as_millis()).unwrap_or(u64::MAX), Ordering::Relaxed);
-                }
-            }
-        });
+        let heartbeat = recorder.begin_heartbeat(Arc::clone(&timer_lag)).await;
+        recorder.phase("before gate-on");
         let blocked_at = Instant::now();
         gate.set_blocked(true);
+        recorder.mark_gate_on();
+        recorder.phase("after gate-on");
         let loss = timeout(Duration::from_secs(9), control.native_lost()).await;
-        if loss.is_err() {
-            eprintln!("P10 control loss timeout elapsed={:?} endpoint_ip_gate=true close={:?} custom_pings_before={before} after={} paths={:?} counts={:?} timer_lag_ms={}",
-                blocked_at.elapsed(), control.connection.close_reason(), custom_pings(&control), describe(), gate.counts(), timer_lag.load(Ordering::Relaxed));
-        }
+        recorder.phase(if loss.is_ok() {
+            "native-loss return"
+        } else {
+            "native-loss deadline"
+        });
         loss.expect("actual native-path loss is observable without connection closure");
         assert!(blocked_at.elapsed() <= Duration::from_secs(9));
         assert!(control.connection.close_reason().is_none());
@@ -548,9 +551,18 @@ async fn native_loss_is_observed_while_the_same_signaling_connection_stays_alive
             }
         })
         .await;
+        recorder.phase(if fresh.is_ok() {
+            "fresh PING"
+        } else {
+            "fresh PING deadline"
+        });
         assert!(
             fresh.is_ok(),
-            "no fresh signaling control while Native was blocked: before={before} after={} elapsed={:?} paths={:?} close={:?}/{:?} timer_lag_ms={} timeline={timeline:?}",
+            concat!(
+                "no fresh signaling control while Native was blocked: before={before} ",
+                "after={} elapsed={:?} paths={:?} close={:?}/{:?} timer_lag_ms={} ",
+                "timeline={timeline:?}"
+            ),
             custom_pings(&control),
             blocked_at.elapsed(),
             describe(),
@@ -558,7 +570,7 @@ async fn native_loss_is_observed_while_the_same_signaling_connection_stays_alive
             accepted.connection.close_reason(),
             timer_lag.load(Ordering::Relaxed)
         );
-        meter.abort();
+        heartbeat.abort();
         // Re-entry after loss must immediately observe the current state.
         timeout(Duration::from_secs(1), control.native_lost())
             .await
@@ -566,7 +578,11 @@ async fn native_loss_is_observed_while_the_same_signaling_connection_stays_alive
         sent.checkpoint(&control);
         received.checkpoint(&accepted);
         let counts = gate.counts();
-        assert!(counts[2] > 0 && counts[3] > 0, "real Native packets were dropped in BOTH directions");
+        assert!(
+            counts[2] > 0 && counts[3] > 0,
+            "real Native packets were dropped in BOTH directions"
+        );
+        recorder.phase("before intentional close");
         control.close();
         accepted.close();
         let (left, right) = tokio::join!(client.close(), server.close());
@@ -574,8 +590,12 @@ async fn native_loss_is_observed_while_the_same_signaling_connection_stays_alive
         right.expect("server joins");
         sent.finish().await;
         received.finish().await;
+        recorder.shutdown(heartbeat).await;
         ports_released(native, signaling).await;
     })
-    .await
-    .expect("control-alive native-loss regression is bounded");
+    .await;
+    if result.is_err() {
+        trace.print_outer();
+    }
+    result.expect("control-alive native-loss regression is bounded");
 }
