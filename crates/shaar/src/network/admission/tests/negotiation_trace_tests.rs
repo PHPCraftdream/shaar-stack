@@ -72,7 +72,9 @@ fn capacity_keeps_the_first_and_terminal_entries() {
     let mut filled = Record::new("trace_test", 3, started);
     for step in 0..u64::try_from(HEARTBEAT_SAMPLES).expect("small capacity") + 2 {
         let stamp = Duration::from_millis(step);
-        filled.heartbeat.observe(started, started + stamp, started + stamp, Duration::ZERO);
+        filled
+            .heartbeat
+            .observe(started, started + stamp, started + stamp, Duration::ZERO);
     }
     let expected = concat!(
         "{\"test\":\"trace_test\",\"capacity\":3,\"dropped\":0,",
@@ -116,9 +118,15 @@ fn capacity_keeps_the_first_and_terminal_entries() {
     let server_path = "Custom(2)".to_owned();
     let client_open = |count: u64| [(client_path.clone(), count)];
     let server_open = |count: u64| [(server_path.clone(), count)];
-    moving.heartbeat.observe_rx(&client_open(1), &server_open(2), 40);
-    moving.heartbeat.observe_rx(&client_open(3), &server_open(2), 90);
-    moving.heartbeat.observe_rx(&client_open(3), &server_open(5), 140);
+    moving
+        .heartbeat
+        .observe_rx(&client_open(1), &server_open(2), 40);
+    moving
+        .heartbeat
+        .observe_rx(&client_open(3), &server_open(2), 90);
+    moving
+        .heartbeat
+        .observe_rx(&client_open(3), &server_open(5), 140);
     moving
         .heartbeat
         .observe_rx(&[("Custom(9)".to_owned(), 7)], &server_open(5), 190);

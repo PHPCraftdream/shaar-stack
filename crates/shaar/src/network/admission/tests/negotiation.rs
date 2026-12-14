@@ -24,8 +24,8 @@ use crate::network::signaling::SignaledEndpoint;
 use crate::network::{ForwardStats, Limits, NetworkError, Session};
 use crate::path::{DialError, Dialer, Negotiating, Negotiation, PathKind, PathOwner, PolicyConfig};
 
-use super::negotiation_frames::{Frames, observe, require_native_delivery};
 use self::negotiation_trace::Trace;
+use super::negotiation_frames::{Frames, observe, require_native_delivery};
 
 fn loopback() -> SocketAddr {
     "127.0.0.1:0".parse().expect("loopback")
@@ -500,9 +500,21 @@ async fn native_loss_is_observed_while_the_same_signaling_connection_stays_alive
             () = control.native_lost() => panic!("healthy Native was reported lost"),
             () = async {} => {}
         }
-        let describe = || control.connection.paths().iter().map(|path| {
-            (path.remote_addr().clone(), path.is_selected(), path.rtt(), path.stats().frame_rx.ping)
-        }).collect::<Vec<_>>();
+        let describe = || {
+            control
+                .connection
+                .paths()
+                .iter()
+                .map(|path| {
+                    (
+                        path.remote_addr().clone(),
+                        path.is_selected(),
+                        path.rtt(),
+                        path.stats().frame_rx.ping,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
         recorder.phase("pre-block snapshot");
         assert!(
             control.connection.paths().iter().any(|path| path.is_ip()),
@@ -543,7 +555,11 @@ async fn native_loss_is_observed_while_the_same_signaling_connection_stays_alive
                 if now != last && timeline.len() < 32 {
                     timeline.push(format!(
                         "{}ms paths={}/{} pings={} accepted_closed={}",
-                        blocked_at.elapsed().as_millis(), now.0, now.1, now.2, now.3
+                        blocked_at.elapsed().as_millis(),
+                        now.0,
+                        now.1,
+                        now.2,
+                        now.3
                     ));
                     last = now;
                 }

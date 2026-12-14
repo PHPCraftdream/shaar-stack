@@ -9,9 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
-use iroh::endpoint::{
-    Connection, NativePacketGate, PathEvent, PathEventStream, PathId, PathStats,
-};
+use iroh::endpoint::{Connection, NativePacketGate, PathEvent, PathEventStream, PathId, PathStats};
 use iroh_base::TransportAddr;
 use tokio::sync::oneshot;
 use tokio::task::{AbortHandle, JoinSet};
@@ -19,8 +17,7 @@ use tokio::time::sleep;
 
 use crate::network::Session;
 
-const TEST: &str =
-    "native_loss_is_observed_while_the_same_signaling_connection_stays_alive";
+const TEST: &str = "native_loss_is_observed_while_the_same_signaling_connection_stays_alive";
 const CAPACITY: usize = 32;
 const HEARTBEAT: Duration = Duration::from_millis(50);
 const HEARTBEAT_SAMPLES: usize = 32;
@@ -31,7 +28,9 @@ pub(super) struct Trace {
 
 impl Trace {
     pub(super) fn capture() -> Self {
-        Self { shared: Arc::new(Mutex::new(Record::new(TEST, CAPACITY, Instant::now()))) }
+        Self {
+            shared: Arc::new(Mutex::new(Record::new(TEST, CAPACITY, Instant::now()))),
+        }
     }
 
     pub(super) fn recorder(
@@ -64,7 +63,9 @@ impl Trace {
         Recorder { context, tasks }
     }
 
-    pub(super) fn print_outer(&self) { self.print_once(); }
+    pub(super) fn print_outer(&self) {
+        self.print_once();
+    }
 
     fn print_once(&self) {
         let mut record = lock(&self.shared);
@@ -72,7 +73,9 @@ impl Trace {
             return;
         }
         record.printed = true;
-        let gap = record.heartbeat.unfinished_gap(Instant::now(), record.started);
+        let gap = record
+            .heartbeat
+            .unfinished_gap(Instant::now(), record.started);
         let rendered = record.render(gap);
         drop(record);
         eprintln!("[native-loss trace] {rendered}");
@@ -103,7 +106,9 @@ impl Recorder {
 
     pub(super) async fn begin_heartbeat(&mut self, lag: Arc<AtomicU64>) -> AbortHandle {
         let (ready, armed) = oneshot::channel();
-        let handle = self.tasks.spawn(heartbeat(self.context.clone(), lag, ready));
+        let handle = self
+            .tasks
+            .spawn(heartbeat(self.context.clone(), lag, ready));
         armed.await.expect("heartbeat task became ready");
         handle
     }
@@ -171,8 +176,7 @@ impl Context {
     }
 }
 
-type CloseReceipt =
-    Pin<Box<dyn Future<Output = Option<iroh::endpoint::Closed>> + Send + 'static>>;
+type CloseReceipt = Pin<Box<dyn Future<Output = Option<iroh::endpoint::Closed>> + Send + 'static>>;
 
 fn close_receipt(connection: &Connection) -> CloseReceipt {
     let weak = connection.weak_handle();
@@ -191,11 +195,15 @@ async fn observe_close(side: &'static str, context: Context, receipt: CloseRecei
 async fn observe_paths(side: &'static str, context: Context, mut events: PathEventStream) {
     while let Some(event) = events.next().await {
         match event {
-            PathEvent::Opened { id, remote_addr, .. } => {
+            PathEvent::Opened {
+                id, remote_addr, ..
+            } => {
                 let label = path_event_label("Opened", id, &remote_addr);
                 context.record(side, &label, None);
             }
-            PathEvent::Selected { id, remote_addr, .. } => {
+            PathEvent::Selected {
+                id, remote_addr, ..
+            } => {
                 let label = path_event_label("Selected", id, &remote_addr);
                 context.record(side, &label, None);
             }
@@ -433,8 +441,7 @@ impl Sample {
     fn render(&self) -> String {
         format!(
             "{{\"scheduled_ms\":{},\"actual_ms\":{}}}",
-            self.scheduled_ms,
-            self.actual_ms
+            self.scheduled_ms, self.actual_ms
         )
     }
 }
@@ -452,8 +459,7 @@ struct Heartbeat {
 
 impl Heartbeat {
     fn arm(&mut self, started: Instant, scheduled: Instant) {
-        self.last_scheduled_ms =
-            Some(scheduled.saturating_duration_since(started).as_millis());
+        self.last_scheduled_ms = Some(scheduled.saturating_duration_since(started).as_millis());
     }
 
     fn observe(&mut self, started: Instant, scheduled: Instant, actual: Instant, late: Duration) {
@@ -472,7 +478,10 @@ impl Heartbeat {
     }
 
     fn sample(&mut self, scheduled_ms: u128, actual_ms: u128) {
-        let sample = Sample { scheduled_ms, actual_ms };
+        let sample = Sample {
+            scheduled_ms,
+            actual_ms,
+        };
         if self.samples.len() < HEARTBEAT_SAMPLES {
             self.samples.push(sample);
         } else {
@@ -514,7 +523,11 @@ impl Heartbeat {
 }
 
 fn rx_json(client: &SideRx, server: &SideRx) -> String {
-    format!("{{\"client\":{},\"server\":{}}}", client.render(), server.render())
+    format!(
+        "{{\"client\":{},\"server\":{}}}",
+        client.render(),
+        server.render()
+    )
 }
 
 #[derive(Default)]
@@ -537,7 +550,8 @@ struct RxAdvance {
 
 impl SideRx {
     fn sample(&mut self, side: &'static str, open: &[(String, u64)], at_ms: u128) {
-        self.seen.retain(|old| open.iter().any(|(id, _)| *id == old.id));
+        self.seen
+            .retain(|old| open.iter().any(|(id, _)| *id == old.id));
         for (id, count) in open {
             match self.seen.iter().position(|old| old.id == *id) {
                 Some(index) => self.advance(side, index, *count, at_ms),
@@ -550,13 +564,21 @@ impl SideRx {
         let entry = &mut self.seen[index];
         if count > entry.count {
             let path_id = entry.id.clone();
-            self.latest = Some(RxAdvance { side, path_id, rx_ping: count, observed_ms: at_ms });
+            self.latest = Some(RxAdvance {
+                side,
+                path_id,
+                rx_ping: count,
+                observed_ms: at_ms,
+            });
         }
         entry.count = count;
     }
 
     fn remember(&mut self, id: &str, count: u64) {
-        let fresh = PathRx { id: id.to_owned(), count };
+        let fresh = PathRx {
+            id: id.to_owned(),
+            count,
+        };
         if self.seen.len() < HEARTBEAT_SAMPLES {
             self.seen.push(fresh);
         } else {
@@ -566,7 +588,9 @@ impl SideRx {
     }
 
     fn render(&self) -> String {
-        self.latest.as_ref().map_or_else(|| "null".to_owned(), RxAdvance::render)
+        self.latest
+            .as_ref()
+            .map_or_else(|| "null".to_owned(), RxAdvance::render)
     }
 }
 
@@ -613,8 +637,7 @@ impl Record {
     fn push(&mut self, mut entry: Entry, observed: Instant) {
         entry.seq = self.next_seq;
         self.next_seq += 1;
-        entry.observed_at_ms =
-            observed.saturating_duration_since(self.started).as_millis();
+        entry.observed_at_ms = observed.saturating_duration_since(self.started).as_millis();
         entry.since_gate_observed_ms = self
             .gate_on
             .map(|gate| observed.saturating_duration_since(gate).as_millis());
