@@ -584,7 +584,9 @@ async fn native_loss_is_observed_while_the_same_signaling_connection_stays_alive
             describe(),
             control.connection.close_reason(),
             accepted.connection.close_reason(),
-            timer_lag.load(Ordering::Relaxed)
+            timer_lag.load(Ordering::Relaxed),
+            before = before,
+            timeline = timeline
         );
         heartbeat.abort();
         // Re-entry after loss must immediately observe the current state.

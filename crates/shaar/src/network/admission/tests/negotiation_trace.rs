@@ -641,13 +641,11 @@ impl Record {
         entry.since_gate_observed_ms = self
             .gate_on
             .map(|gate| observed.saturating_duration_since(gate).as_millis());
-        if self.entries.len() < self.capacity {
-            self.entries.push(entry);
-        } else {
+        if self.entries.len() >= self.capacity {
             self.dropped += 1;
-            let terminal = self.capacity - 1;
-            self.entries[terminal] = entry;
+            self.entries.pop();
         }
+        self.entries.push(entry);
     }
 
     fn render(&self, unfinished_gap_ms: Option<u128>) -> String {
