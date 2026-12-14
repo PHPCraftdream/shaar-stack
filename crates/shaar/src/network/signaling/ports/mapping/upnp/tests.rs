@@ -103,10 +103,7 @@ async fn connected_lower_ranked_service_is_preferred_when_several_are_advertised
         soap: Box::new(|name, body| match name {
             "GetStatusInfo" if body.contains("WANIPConnection:1") => (
                 200,
-                fake::answer(
-                    name,
-                    "<NewConnectionStatus>Connected</NewConnectionStatus>",
-                ),
+                fake::answer(name, "<NewConnectionStatus>Connected</NewConnectionStatus>"),
             ),
             "GetStatusInfo" => (
                 200,
@@ -121,10 +118,7 @@ async fn connected_lower_ranked_service_is_preferred_when_several_are_advertised
     };
     let gateway = fake::start(script).await;
     let (igd, _) = map_ports(&gateway).await.unwrap();
-    assert_eq!(
-        (igd.path.as_str(), igd.service),
-        ("/ctl/IP1", IP1)
-    );
+    assert_eq!((igd.path.as_str(), igd.service), ("/ctl/IP1", IP1));
     assert_eq!(
         gateway.actions(),
         [
@@ -631,7 +625,10 @@ LoCaTiOn:  http://192.0.2.1:80/d.xml ",
     for text in [
         answer("HTTP/1.1 404 Not Found", "Location: http://192.0.2.1/d.xml"),
         answer("NOTIFY * HTTP/1.1", "Location: http://192.0.2.1/d.xml"),
-        answer("HTTP/1.1 200 OK", "ST: x\\r\\nLocation: http://192.0.2.1/d.xml"),
+        answer(
+            "HTTP/1.1 200 OK",
+            "ST: x\\r\\nLocation: http://192.0.2.1/d.xml",
+        ),
         answer("HTTP/1.1 200 OK", "Location: http://192.0.2.1/d.xml"),
     ] {
         assert_eq!(location(text.as_bytes()), None, "{text:?}");

@@ -259,13 +259,12 @@ pub(crate) async fn start(script: Script) -> Fake {
             if !buffer[..length].starts_with(b"M-SEARCH") {
                 continue;
             }
-            let request_destination = super::take_test_datagram(ssdp_endpoint, from)
-                .unwrap_or_else(|| ssdp_endpoint);
+            let request_destination =
+                super::take_test_datagram(ssdp_endpoint, from).unwrap_or_else(|| ssdp_endpoint);
             {
                 let mut log = ssdp_log.lock().unwrap();
                 log.searches += 1;
-                *log
-                    .searches_by_destination
+                *log.searches_by_destination
                     .entry(request_destination)
                     .or_default() += 1;
             }

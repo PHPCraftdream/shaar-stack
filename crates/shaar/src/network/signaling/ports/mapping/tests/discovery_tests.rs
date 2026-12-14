@@ -1,5 +1,5 @@
-use super::super::{Gateway, MapError, Protocol, map_upnp, upnp};
 use super::super::upnp::fake;
+use super::super::{Gateway, MapError, Protocol, map_upnp, upnp};
 use std::{
     net::{IpAddr, Ipv4Addr},
     time::Duration,
@@ -34,10 +34,7 @@ async fn map_upnp_uses_discovered_service_and_counts_each_request() {
     assert_eq!(server.searches_to(server.ssdp), 1);
     assert_eq!(server.searches_to(server.multicast), 1);
     assert_eq!(server.gets(), ["/rootDesc.xml"]);
-    assert_eq!(
-        server.actions(),
-        ["AddPortMapping", "GetExternalIPAddress"]
-    );
+    assert_eq!(server.actions(), ["AddPortMapping", "GetExternalIPAddress"]);
 }
 
 #[tokio::test]
@@ -65,10 +62,7 @@ async fn map_upnp_accepts_a_unicast_only_ssdp_response() {
     assert_eq!(server.searches_to(server.ssdp), 1);
     assert_eq!(server.searches_to(server.multicast), 1);
     assert_eq!(server.gets(), ["/rootDesc.xml"]);
-    assert_eq!(
-        server.actions(),
-        ["AddPortMapping", "GetExternalIPAddress"]
-    );
+    assert_eq!(server.actions(), ["AddPortMapping", "GetExternalIPAddress"]);
 }
 
 #[tokio::test]
@@ -180,10 +174,7 @@ async fn one_valid_service_maps_without_status_probe() {
     assert_eq!(server.searches_to(server.ssdp), 1);
     assert_eq!(server.searches_to(server.multicast), 1);
     assert_eq!(server.gets(), ["/rootDesc.xml"]);
-    assert_eq!(
-        server.actions(),
-        ["AddPortMapping", "GetExternalIPAddress"]
-    );
+    assert_eq!(server.actions(), ["AddPortMapping", "GetExternalIPAddress"]);
 }
 
 #[test]

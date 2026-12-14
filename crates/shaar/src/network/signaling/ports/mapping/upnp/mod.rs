@@ -56,10 +56,7 @@ static SEARCH_INVOCATIONS: std::sync::OnceLock<
 #[cfg(test)]
 static TEST_DATAGRAMS: std::sync::OnceLock<
     std::sync::Mutex<
-        std::collections::HashMap<
-            (SocketAddr, SocketAddr),
-            std::collections::VecDeque<SocketAddr>,
-        >,
+        std::collections::HashMap<(SocketAddr, SocketAddr), std::collections::VecDeque<SocketAddr>>,
     >,
 > = std::sync::OnceLock::new();
 #[cfg(test)]
@@ -78,7 +75,6 @@ fn is_test_endpoint(ssdp: SocketAddr) -> bool {
 fn is_test_endpoint(_: SocketAddr) -> bool {
     false
 }
-
 
 #[cfg(test)]
 pub(super) fn note_search_endpoint(ssdp: SocketAddr) {
@@ -105,13 +101,14 @@ pub(super) fn note_test_datagram(
 }
 
 #[cfg(test)]
-pub(super) fn take_test_datagram(
-    endpoint: SocketAddr,
-    source: SocketAddr,
-) -> Option<SocketAddr> {
-    TEST_DATAGRAMS
-        .get()
-        .and_then(|datagrams| datagrams.lock().unwrap().get_mut(&(endpoint, source))?.pop_front())
+pub(super) fn take_test_datagram(endpoint: SocketAddr, source: SocketAddr) -> Option<SocketAddr> {
+    TEST_DATAGRAMS.get().and_then(|datagrams| {
+        datagrams
+            .lock()
+            .unwrap()
+            .get_mut(&(endpoint, source))?
+            .pop_front()
+    })
 }
 
 #[cfg(test)]
@@ -149,7 +146,9 @@ pub(super) fn forget_search_endpoint(ssdp: SocketAddr) {
         map.lock().unwrap().remove(&ssdp);
     }
     if let Some(map) = TEST_DATAGRAMS.get() {
-        map.lock().unwrap().retain(|(endpoint, _), _| *endpoint != ssdp);
+        map.lock()
+            .unwrap()
+            .retain(|(endpoint, _), _| *endpoint != ssdp);
     }
 }
 
@@ -310,7 +309,9 @@ fn location(datagram: &[u8]) -> Option<String> {
     let mut st = None;
     let mut location = None;
     for line in lines {
-        let Some((name, value)) = line.split_once(':') else { continue };
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
         if name.eq_ignore_ascii_case("st") {
             st = Some(value.trim());
         } else if name.eq_ignore_ascii_case("location") {
