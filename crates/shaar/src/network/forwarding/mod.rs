@@ -84,6 +84,18 @@ impl ServeReport {
         }
         Ok(())
     }
+
+    /// A worker joined after `stop`: an error the stop's own teardown caused is a cancel.
+    fn record_stopped(
+        &mut self,
+        result: Result<Result<ForwardStats, ForwardError>, JoinError>,
+    ) -> Result<(), ForwardError> {
+        match result {
+            Ok(Err(_)) => self.cancelled = self.cancelled.saturating_add(1),
+            other => return self.record(other),
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -584,10 +596,14 @@ impl Session {
         let gate = gate.cloned().map(Arc::new);
         // At most one extra setup-only worker while all service slots are busy.
         let extra_busy = Arc::new(AtomicBool::new(false));
+        let mut stopped = false;
         let mut outcome = loop {
             tokio::select! {
                 biased;
-                _ = &mut stop => break Ok(()),
+                _ = &mut stop => {
+                    stopped = true;
+                    break Ok(());
+                }
                 result = tasks.join_next(), if !tasks.is_empty() => {
                     if let Some(result) = result
                         && let Err(error) = report.record(result) {
@@ -632,15 +648,18 @@ impl Session {
                 }
             }
         };
-        // Abort and join first: closing the session earlier would make a worker
-        // that has already answered fail on its own teardown.
+        drop(close);
         tasks.abort_all();
         while let Some(result) = tasks.join_next().await {
-            if let Err(error) = report.record(result) {
+            let recorded = if stopped {
+                report.record_stopped(result)
+            } else {
+                report.record(result)
+            };
+            if let Err(error) = recorded {
                 outcome = Err(error);
             }
         }
-        drop(close);
         outcome.map(|()| report)
     }
 }
