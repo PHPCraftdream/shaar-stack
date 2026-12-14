@@ -18,6 +18,7 @@ use crate::identity::Identity;
 use crate::startup::facade::runtime::probe;
 use crate::startup::facade::{AllowList, BudgetError, Client, ProgramBudget, SdkError, Server};
 
+mod config;
 mod saturation;
 
 use saturation::drive_saturation_round;
