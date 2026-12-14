@@ -258,7 +258,10 @@ fn a_stale_copied_grant_cannot_settle_the_next_grant_of_the_same_task() {
     // to 6 and consume the live grant here.
     s.settle(stale, 5);
     assert_eq!(s.service(a), Some(2 * UNIT));
-    assert!(s.next_grant().is_none(), "the live grant is still outstanding");
+    assert!(
+        s.next_grant().is_none(),
+        "the live grant is still outstanding"
+    );
 
     // The live grant settles once and exactly once; the duplicate is inert.
     s.settle(live, 3);
@@ -376,7 +379,9 @@ fn overflow_rebase_keeps_a_live_account_selectable() {
     assert_eq!(s.wake(task), Wake::AlreadyQueued);
 
     // The account is still live and selectable, not permanently disabled.
-    let grant = s.next_grant().expect("the live account is still selectable");
+    let grant = s
+        .next_grant()
+        .expect("the live account is still selectable");
     assert_eq!(grant.account, a);
     s.settle(grant, 0);
 }

@@ -577,7 +577,10 @@ impl Scheduler {
     }
 
     fn note_vtime(&mut self, account_slot: usize) {
-        let floor = self.heap.min_service().unwrap_or(self.accounts[account_slot].service);
+        let floor = self
+            .heap
+            .min_service()
+            .unwrap_or(self.accounts[account_slot].service);
         self.vtime = self.vtime.max(floor);
     }
 

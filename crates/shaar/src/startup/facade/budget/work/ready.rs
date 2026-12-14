@@ -47,7 +47,8 @@ impl ServiceHeap {
         if self.positions.len() < accounts {
             self.positions.resize(accounts, None);
         }
-        self.entries.reserve(accounts.saturating_sub(self.entries.len()));
+        self.entries
+            .reserve(accounts.saturating_sub(self.entries.len()));
     }
 
     pub(super) fn push(&mut self, account: AccountId, service: u128) {
