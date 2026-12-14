@@ -20,13 +20,18 @@ const IP_SERVICE: &str = "urn:schemas-upnp-org:service:WANIPConnection:1";
 type Soap = Box<dyn Fn(&str, &str) -> (u16, String) + Send + Sync>;
 
 /// What the fake does.
-pub(super) struct Script {
-    /// The document served at `path`.
+pub(crate) struct Script {
     pub description: String,
     pub path: String,
-    /// The host in the `LOCATION` of the SSDP answer; the fake's own address when `None`.
     pub location_host: Option<String>,
+    /// Simulated source address for SSDP replies; no alias address is bound.
+    pub response_source: Option<Ipv4Addr>,
+    /// Destination an SSDP search must have targeted to receive an answer.
+    pub answer_destination: Option<SocketAddr>,
+    /// Answer only searches sent to this fake's unicast endpoint.
+    pub answer_unicast_only: bool,
     pub ssdp_answers: bool,
+    pub st: String,
     /// Whether the description and the actions are answered; otherwise the connection is held.
     pub http_answers: bool,
     pub chunked: bool,
@@ -39,15 +44,26 @@ pub(super) struct Script {
 
 impl Script {
     /// A gateway with one `WANIPConnection:1` service at `/ctl/IPConn` that grants everything.
-    pub(super) fn standard() -> Self {
+    pub(crate) fn standard() -> Self {
         Self {
             description: description(&[(IP_SERVICE, "/ctl/IPConn")]),
             path: "/rootDesc.xml".to_owned(),
             location_host: None,
+            response_source: None,
+            answer_destination: None,
+            answer_unicast_only: false,
             ssdp_answers: true,
+            st: "urn:schemas-upnp-org:device:InternetGatewayDevice:1".to_owned(),
             http_answers: true,
             chunked: false,
             soap: Box::new(|action, _| match action {
+                "GetStatusInfo" => (
+                    200,
+                    answer(
+                        action,
+                        "<NewConnectionStatus>Connected</NewConnectionStatus>",
+                    ),
+                ),
                 "GetExternalIPAddress" => (200, external_answer()),
                 "AddPortMapping" | "DeletePortMapping" => (200, answer(action, "")),
                 _ => fault(401),
@@ -58,23 +74,32 @@ impl Script {
 }
 
 /// A device description with the given services, `(type, controlURL)`, in one connection device.
-pub(super) fn description(services: &[(&str, &str)]) -> String {
+pub(crate) fn description(services: &[(&str, &str)]) -> String {
     let list: String = services
         .iter()
         .map(|(kind, control)| {
             format!(
-                "<service><serviceType>{kind}</serviceType><controlURL>{control}</controlURL></service>"
+                "<service><serviceType>{kind}</serviceType>\
+                 <controlURL>{control}</controlURL></service>"
             )
         })
         .collect();
     format!(
-        "<?xml version=\"1.0\"?><root xmlns=\"urn:schemas-upnp-org:device-1-0\"><device><deviceType>urn:schemas-upnp-org:device:InternetGatewayDevice:1</deviceType><deviceList><device><deviceType>urn:schemas-upnp-org:device:WANDevice:1</deviceType><deviceList><device><deviceType>urn:schemas-upnp-org:device:WANConnectionDevice:1</deviceType><serviceList>{list}</serviceList></device></deviceList></device></deviceList></device></root>"
+        "<?xml version=\"1.0\"?><root xmlns=\"urn:schemas-upnp-org:device-1-0\"><device>\
+         <deviceType>urn:schemas-upnp-org:device:InternetGatewayDevice:1</deviceType>\
+         <deviceList><device>\
+         <deviceType>urn:schemas-upnp-org:device:WANDevice:1</deviceType><deviceList><device>\
+         <deviceType>urn:schemas-upnp-org:device:WANConnectionDevice:1</deviceType>\
+         <serviceList>{list}</serviceList></device></deviceList></device>\
+         </deviceList></device></root>"
     )
 }
 
-pub(super) fn answer(action: &str, inner: &str) -> String {
+pub(crate) fn answer(action: &str, inner: &str) -> String {
     format!(
-        "<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><u:{action}Response xmlns:u=\"{IP_SERVICE}\">{inner}</u:{action}Response></s:Body></s:Envelope>"
+        "<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\">\
+         <s:Body><u:{action}Response xmlns:u=\"{IP_SERVICE}\">{inner}</u:{action}Response>\
+         </s:Body></s:Envelope>"
     )
 }
 
@@ -90,33 +115,38 @@ pub(super) fn fault(code: u16) -> (u16, String) {
     (
         500,
         format!(
-            "<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><s:Fault><faultcode>s:Client</faultcode><detail><UPnPError xmlns=\"urn:schemas-upnp-org:control-1-0\"><errorCode>{code}</errorCode></UPnPError></detail></s:Fault></s:Body></s:Envelope>"
+            "<?xml version=\"1.0\"?><s:Envelope\
+             xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\">\
+             <s:Body><s:Fault><faultcode>s:Client</faultcode><detail>\
+             <UPnPError xmlns=\"urn:schemas-upnp-org:control-1-0\"><errorCode>{code}</errorCode>\
+             </UPnPError></detail></s:Fault></s:Body></s:Envelope>"
         ),
     )
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct Post {
+pub(crate) struct Post {
     pub path: String,
-    /// The `SOAPAction` header without its quotes.
     pub action: String,
     pub body: String,
-    /// The frozen instant at which the request arrived at the gateway, before any scripted
-    /// delay.
     pub sent: tokio::time::Instant,
 }
 
 #[derive(Default)]
 struct Log {
     searches: usize,
+    searches_by_destination: std::collections::HashMap<SocketAddr, usize>,
     gets: Vec<String>,
     posts: Vec<Post>,
 }
 
-pub(super) struct Fake {
+pub(crate) struct Fake {
     /// Where the SSDP search goes.
-    pub ssdp: SocketAddr,
+    pub(crate) ssdp: SocketAddr,
+    pub(crate) multicast: SocketAddr,
     log: Arc<Mutex<Log>>,
+    /// Woken (with `notify_waiters`) each time an SSDP search is logged.
+    searches_notify: Arc<Notify>,
     /// Woken (with `notify_waiters`) each time a SOAP post is logged.
     posts_notify: Arc<Notify>,
     tasks: [JoinHandle<()>; 2],
@@ -132,20 +162,30 @@ impl Drop for Fake {
 }
 
 impl Fake {
-    pub(super) fn searches(&self) -> usize {
+    pub(crate) fn searches(&self) -> usize {
         self.log.lock().unwrap().searches
     }
 
-    pub(super) fn gets(&self) -> Vec<String> {
+    pub(crate) fn searches_to(&self, destination: SocketAddr) -> usize {
+        self.log
+            .lock()
+            .unwrap()
+            .searches_by_destination
+            .get(&destination)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn gets(&self) -> Vec<String> {
         self.log.lock().unwrap().gets.clone()
     }
 
-    pub(super) fn posts(&self) -> Vec<Post> {
+    pub(crate) fn posts(&self) -> Vec<Post> {
         self.log.lock().unwrap().posts.clone()
     }
 
     /// The names of the SOAP actions asked, in order.
-    pub(super) fn actions(&self) -> Vec<String> {
+    pub(crate) fn actions(&self) -> Vec<String> {
         let posts = self.posts();
         posts
             .iter()
@@ -157,6 +197,19 @@ impl Fake {
                     .to_owned()
             })
             .collect()
+    }
+
+    /// Waits until at least `count` SSDP searches are logged.
+    pub(crate) async fn wait_for_searches(&self, count: usize) {
+        loop {
+            let notified = self.searches_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.searches() >= count {
+                return;
+            }
+            notified.await;
+        }
     }
 
     /// Waits until at least `count` SOAP posts are logged and returns them. The notification is
@@ -181,36 +234,57 @@ impl Fake {
     }
 }
 
-pub(super) async fn start(script: Script) -> Fake {
+pub(crate) async fn start(script: Script) -> Fake {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let http = listener.local_addr().unwrap();
     let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let ssdp = udp.local_addr().unwrap();
+    let multicast = SocketAddr::new(Ipv4Addr::new(239, 255, 255, 250).into(), super::SSDP_PORT);
+    let endpoint = udp.local_addr().unwrap();
+    super::note_test_response_source(endpoint, script.response_source.map(Into::into));
     // The endpoint is registered before any mapping can search it, so every `search()`
     // invocation is counted from the first one on.
-    super::note_search_endpoint(ssdp);
+    super::note_search_endpoint(endpoint);
     let log = Arc::new(Mutex::new(Log::default()));
+    let searches_notify = Arc::new(Notify::new());
     let posts_notify = Arc::new(Notify::new());
     let script = Arc::new(script);
 
     let ssdp_log = Arc::clone(&log);
+    let ssdp_notify = Arc::clone(&searches_notify);
     let ssdp_script = Arc::clone(&script);
+    let ssdp_endpoint = endpoint;
     let search = tokio::spawn(async move {
         let mut buffer = [0_u8; 1500];
         while let Ok((length, from)) = udp.recv_from(&mut buffer).await {
             if !buffer[..length].starts_with(b"M-SEARCH") {
                 continue;
             }
+            let request_destination = super::take_test_datagram(ssdp_endpoint, from)
+                .unwrap_or_else(|| ssdp_endpoint);
             {
                 let mut log = ssdp_log.lock().unwrap();
                 log.searches += 1;
+                *log
+                    .searches_by_destination
+                    .entry(request_destination)
+                    .or_default() += 1;
             }
-            if ssdp_script.ssdp_answers {
+            ssdp_notify.notify_waiters();
+            if ssdp_script.ssdp_answers
+                && (ssdp_script.answer_unicast_only && request_destination == ssdp_endpoint
+                    || !ssdp_script.answer_unicast_only
+                        && ssdp_script
+                            .answer_destination
+                            .is_none_or(|destination| destination == request_destination))
+            {
                 let host = ssdp_script.location_host.as_deref().unwrap_or("127.0.0.1");
                 let reply = format!(
-                    "HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=120\r\nLocation: http://{host}:{}{}\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n",
+                    "HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=120\r\n\
+Location: http://{host}:{}{}\r\n\
+ST: {}\r\n\r\n",
                     http.port(),
-                    ssdp_script.path
+                    ssdp_script.path,
+                    ssdp_script.st
                 );
                 let _ = udp.send_to(reply.as_bytes(), from).await;
             }
@@ -230,8 +304,10 @@ pub(super) async fn start(script: Script) -> Fake {
         }
     });
     Fake {
-        ssdp,
+        ssdp: endpoint,
+        multicast,
         log,
+        searches_notify,
         posts_notify,
         tasks: [search, serve],
     }
@@ -273,11 +349,13 @@ async fn connection(
     let mut request_line = head.lines().next().unwrap_or_default().split(' ');
     let method = request_line.next().unwrap_or_default();
     let path = request_line.next().unwrap_or_default().to_owned();
+    if method == "GET" {
+        log.lock().unwrap().gets.push(path.clone());
+    }
     if !script.http_answers {
         std::future::pending::<()>().await;
     }
     let (status, reply) = if method == "GET" {
-        log.lock().unwrap().gets.push(path);
         (200, script.description.clone())
     } else {
         let action = head
@@ -303,7 +381,8 @@ async fn connection(
         format!("HTTP/1.1 {status} X\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
     } else {
         format!(
-            "HTTP/1.1 {status} X\r\nContent-Type: text/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 {status} X\r\nContent-Type: text/xml\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n",
             reply.len()
         )
     };

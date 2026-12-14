@@ -52,6 +52,7 @@ async fn a_gateway_is_found_described_and_asked_for_the_mapping() {
         .await
         .unwrap();
     let after = Instant::now();
+    gateway.wait_for_searches(2).await;
     assert!(
         lease_deadline.is_some_and(|deadline| {
             deadline >= before + LIFETIME && deadline <= after + LIFETIME
@@ -59,10 +60,9 @@ async fn a_gateway_is_found_described_and_asked_for_the_mapping() {
     );
     assert_eq!((igd.path.as_str(), igd.service), ("/ctl/IPConn", IP1));
     assert_eq!(external, Some(IpAddr::V4(fake::EXTERNAL)));
-    assert!(
-        super::search_invocations(gateway.ssdp) >= 1,
-        "the SSDP search was invoked"
-    );
+    assert_eq!(gateway.searches(), 2);
+    assert_eq!(gateway.searches_to(gateway.ssdp), 1);
+    assert_eq!(gateway.searches_to(gateway.multicast), 1);
     assert_eq!(gateway.gets(), ["/rootDesc.xml"]);
     assert_eq!(
         gateway.actions(),
@@ -96,6 +96,59 @@ async fn the_ip_service_is_preferred_to_the_ppp_service_and_version_two_to_one()
 }
 
 #[tokio::test]
+async fn connected_lower_ranked_service_is_preferred_when_several_are_advertised() {
+    let standard = Script::standard();
+    let script = Script {
+        description: fake::description(&[(IP2, "/ctl/IP2"), (IP1, "/ctl/IP1")]),
+        soap: Box::new(|name, body| match name {
+            "GetStatusInfo" if body.contains("WANIPConnection:1") => (
+                200,
+                fake::answer(
+                    name,
+                    "<NewConnectionStatus>Connected</NewConnectionStatus>",
+                ),
+            ),
+            "GetStatusInfo" => (
+                200,
+                fake::answer(
+                    name,
+                    "<NewConnectionStatus>Disconnected</NewConnectionStatus>",
+                ),
+            ),
+            _ => (Script::standard().soap)(name, body),
+        }),
+        ..standard
+    };
+    let gateway = fake::start(script).await;
+    let (igd, _) = map_ports(&gateway).await.unwrap();
+    assert_eq!(
+        (igd.path.as_str(), igd.service),
+        ("/ctl/IP1", IP1)
+    );
+    assert_eq!(
+        gateway.actions(),
+        [
+            "GetStatusInfo",
+            "GetStatusInfo",
+            "AddPortMapping",
+            "GetExternalIPAddress"
+        ]
+    );
+    gateway.wait_for_searches(2).await;
+    assert_eq!(gateway.searches(), 2);
+    assert_eq!(gateway.searches_to(gateway.ssdp), 1);
+    assert_eq!(gateway.searches_to(gateway.multicast), 1);
+    assert_eq!(
+        gateway
+            .posts()
+            .iter()
+            .map(|post| post.path.as_str())
+            .collect::<Vec<_>>(),
+        ["/ctl/IP2", "/ctl/IP2", "/ctl/IP1", "/ctl/IP1"]
+    );
+}
+
+#[tokio::test]
 async fn a_relative_control_url_is_resolved_against_the_description() {
     let script = Script {
         path: "/upnp/rootDesc.xml".to_owned(),
@@ -110,7 +163,7 @@ async fn a_relative_control_url_is_resolved_against_the_description() {
 #[tokio::test]
 async fn an_absolute_control_url_on_the_gateway_may_name_another_port() {
     let gateway = fake::start(with_description(&[(IP1, "http://127.0.0.1:9/ctl")])).await;
-    let discovered = discover(gateway.ssdp, Instant::now() + BUDGET)
+    let discovered = discover(gateway.ssdp, LOCAL, Instant::now() + BUDGET)
         .await
         .unwrap();
     assert_eq!(discovered.control, "127.0.0.1:9".parse().unwrap());
@@ -131,6 +184,19 @@ async fn a_control_url_that_names_another_host_is_refused_and_never_contacted() 
             Err(MapError::Unsupported),
             "{control}"
         );
+        gateway.wait_for_searches(2).await;
+        assert_eq!(
+            gateway.searches(),
+            2,
+            "one successful matching SSDP answer: {control}"
+        );
+        assert_eq!(gateway.searches_to(gateway.ssdp), 1);
+        assert_eq!(gateway.searches_to(gateway.multicast), 1);
+        assert_eq!(
+            gateway.gets(),
+            ["/rootDesc.xml"],
+            "the only HTTP request is the on-gateway description: {control}"
+        );
         assert!(gateway.posts().is_empty(), "{control}");
     }
 }
@@ -143,7 +209,12 @@ async fn a_location_on_another_host_is_refused_and_not_fetched() {
     };
     let gateway = fake::start(script).await;
     assert_eq!(map_ports(&gateway).await, Err(MapError::Unsupported));
+    gateway.wait_for_searches(2).await;
+    assert_eq!(gateway.searches(), 2);
+    assert_eq!(gateway.searches_to(gateway.ssdp), 1);
+    assert_eq!(gateway.searches_to(gateway.multicast), 1);
     assert!(gateway.gets().is_empty());
+    assert!(gateway.posts().is_empty());
 }
 
 #[tokio::test]
@@ -151,6 +222,11 @@ async fn a_description_without_a_mapping_service_is_unsupported() {
     let other = "urn:schemas-upnp-org:service:Layer3Forwarding:1";
     let gateway = fake::start(with_description(&[(other, "/ctl/L3F")])).await;
     assert_eq!(map_ports(&gateway).await, Err(MapError::Unsupported));
+    gateway.wait_for_searches(2).await;
+    assert_eq!(gateway.searches(), 2);
+    assert_eq!(gateway.searches_to(gateway.ssdp), 1);
+    assert_eq!(gateway.searches_to(gateway.multicast), 1);
+    assert_eq!(gateway.gets(), ["/rootDesc.xml"]);
     assert!(gateway.posts().is_empty());
 }
 
@@ -422,7 +498,12 @@ async fn a_silent_gateway_ends_within_the_budget_after_resending_the_search() {
         elapsed >= Duration::from_millis(500) && elapsed < Duration::from_millis(4000),
         "{elapsed:?}"
     );
-    assert!(gateway.searches() >= 2, "{}", gateway.searches());
+    gateway.wait_for_searches(4).await;
+    assert_eq!(gateway.searches(), 4);
+    assert_eq!(gateway.searches_to(gateway.ssdp), 2);
+    assert_eq!(gateway.searches_to(gateway.multicast), 2);
+    assert!(gateway.gets().is_empty());
+    assert!(gateway.posts().is_empty());
 }
 
 #[tokio::test]
@@ -443,6 +524,12 @@ async fn a_gateway_that_never_answers_http_ends_within_the_budget() {
     .await;
     assert_eq!(result, Err(MapError::Silent));
     assert!(started.elapsed() < Duration::from_millis(1500));
+    gateway.wait_for_searches(2).await;
+    assert_eq!(gateway.searches(), 2);
+    assert_eq!(gateway.searches_to(gateway.ssdp), 1);
+    assert_eq!(gateway.searches_to(gateway.multicast), 1);
+    assert_eq!(gateway.gets(), ["/rootDesc.xml"]);
+    assert!(gateway.posts().is_empty());
 }
 
 #[tokio::test]
@@ -532,7 +619,11 @@ async fn a_deletion_names_the_external_port_and_a_missing_entry_counts_as_delete
 #[test]
 fn an_ssdp_answer_gives_its_location_only_when_it_is_a_200_answer() {
     let answer = |status: &str, header: &str| format!("{status}\r\nST: x\r\n{header}\r\n\r\n");
-    let located = answer("HTTP/1.1 200 OK", "LoCaTiOn:  http://192.0.2.1:80/d.xml ");
+    let located = answer(
+        "HTTP/1.1 200 OK",
+        "ST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\
+LoCaTiOn:  http://192.0.2.1:80/d.xml ",
+    );
     assert_eq!(
         location(located.as_bytes()).as_deref(),
         Some("http://192.0.2.1:80/d.xml")
@@ -540,7 +631,8 @@ fn an_ssdp_answer_gives_its_location_only_when_it_is_a_200_answer() {
     for text in [
         answer("HTTP/1.1 404 Not Found", "Location: http://192.0.2.1/d.xml"),
         answer("NOTIFY * HTTP/1.1", "Location: http://192.0.2.1/d.xml"),
-        answer("HTTP/1.1 200 OK", "Server: none"),
+        answer("HTTP/1.1 200 OK", "ST: x\\r\\nLocation: http://192.0.2.1/d.xml"),
+        answer("HTTP/1.1 200 OK", "Location: http://192.0.2.1/d.xml"),
     ] {
         assert_eq!(location(text.as_bytes()), None, "{text:?}");
     }

@@ -1,13 +1,14 @@
 //! Asking a UPnP Internet Gateway Device for a UDP port mapping (leaf PORT-1, step 3b), the third
-//! protocol after PCP and NAT-PMP. The gateway is found by one SSDP search sent to its own
-//! address, its description is read over HTTP, and the mapping is made with the SOAP actions
-//! `AddPortMapping`, `GetExternalIPAddress` and `DeletePortMapping`. Only the gateway's own
-//! address is ever contacted: a description that points elsewhere is refused.
+//! protocol after PCP and NAT-PMP. The gateway is found by unicast and IPv4 multicast SSDP
+//! searches (or by a test-only fake endpoint); its description is read over HTTP, and the
+//! mapping is made with SOAP actions `AddPortMapping`, `GetExternalIPAddress` and
+//! `DeletePortMapping`. Only the gateway's own address is contacted: a description that points
+//! elsewhere is refused. IPv6 retains its existing destination behavior.
 
 #[cfg(test)]
 mod chain_tests;
 #[cfg(test)]
-pub(super) mod fake;
+pub(crate) mod fake;
 mod http;
 #[cfg(test)]
 mod tests;
@@ -52,7 +53,33 @@ static SEARCH_INVOCATIONS: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<SocketAddr, usize>>,
 > = std::sync::OnceLock::new();
 
-/// Registers the test fake's `ssdp` endpoint with a fresh invocation counter of zero.
+#[cfg(test)]
+static TEST_DATAGRAMS: std::sync::OnceLock<
+    std::sync::Mutex<
+        std::collections::HashMap<
+            (SocketAddr, SocketAddr),
+            std::collections::VecDeque<SocketAddr>,
+        >,
+    >,
+> = std::sync::OnceLock::new();
+#[cfg(test)]
+static TEST_RESPONSE_SOURCES: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<SocketAddr, IpAddr>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+fn is_test_endpoint(ssdp: SocketAddr) -> bool {
+    SEARCH_INVOCATIONS
+        .get()
+        .is_some_and(|map| map.lock().unwrap().contains_key(&ssdp))
+}
+
+#[cfg(not(test))]
+fn is_test_endpoint(_: SocketAddr) -> bool {
+    false
+}
+
+
 #[cfg(test)]
 pub(super) fn note_search_endpoint(ssdp: SocketAddr) {
     SEARCH_INVOCATIONS
@@ -62,11 +89,67 @@ pub(super) fn note_search_endpoint(ssdp: SocketAddr) {
         .insert(ssdp, 0);
 }
 
-/// Removes the endpoint's counter when its fake is dropped.
+#[cfg(test)]
+pub(super) fn note_test_datagram(
+    endpoint: SocketAddr,
+    source: SocketAddr,
+    destination: SocketAddr,
+) {
+    TEST_DATAGRAMS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap()
+        .entry((endpoint, source))
+        .or_default()
+        .push_back(destination);
+}
+
+#[cfg(test)]
+pub(super) fn take_test_datagram(
+    endpoint: SocketAddr,
+    source: SocketAddr,
+) -> Option<SocketAddr> {
+    TEST_DATAGRAMS
+        .get()
+        .and_then(|datagrams| datagrams.lock().unwrap().get_mut(&(endpoint, source))?.pop_front())
+}
+
+#[cfg(test)]
+pub(super) fn note_test_response_source(endpoint: SocketAddr, source: Option<IpAddr>) {
+    let mut sources = TEST_RESPONSE_SOURCES
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap();
+    if let Some(source) = source {
+        sources.insert(endpoint, source);
+    } else {
+        sources.remove(&endpoint);
+    }
+}
+
+#[cfg(test)]
+fn response_ip(endpoint: SocketAddr, from: SocketAddr) -> IpAddr {
+    TEST_RESPONSE_SOURCES
+        .get()
+        .and_then(|sources| sources.lock().unwrap().get(&endpoint).copied())
+        .unwrap_or_else(|| from.ip())
+}
+
+#[cfg(not(test))]
+fn response_ip(_: SocketAddr, from: SocketAddr) -> IpAddr {
+    from.ip()
+}
+
 #[cfg(test)]
 pub(super) fn forget_search_endpoint(ssdp: SocketAddr) {
     if let Some(map) = SEARCH_INVOCATIONS.get() {
         map.lock().unwrap().remove(&ssdp);
+    }
+    if let Some(map) = TEST_RESPONSE_SOURCES.get() {
+        map.lock().unwrap().remove(&ssdp);
+    }
+    if let Some(map) = TEST_DATAGRAMS.get() {
+        map.lock().unwrap().retain(|(endpoint, _), _| *endpoint != ssdp);
     }
 }
 
@@ -100,8 +183,8 @@ pub(super) struct Igd {
 
 /// Finds the mapping service of the gateway at `ssdp` (its address with [`SSDP_PORT`]).
 /// cancel-safe: yes.
-async fn discover(ssdp: SocketAddr, deadline: Instant) -> Result<Igd, MapError> {
-    let location = search(ssdp, deadline).await?;
+async fn discover(ssdp: SocketAddr, local: IpAddr, deadline: Instant) -> Result<Igd, MapError> {
+    let location = search(ssdp, local, deadline).await?;
     let base = parse_url(&location)
         .filter(|(address, _)| address.ip() == ssdp.ip())
         .ok_or(MapError::Unsupported)?;
@@ -114,8 +197,9 @@ async fn discover(ssdp: SocketAddr, deadline: Instant) -> Result<Igd, MapError> 
     if response.status != 200 {
         return Err(MapError::Unsupported);
     }
-    let (control, path, service) =
-        find_control(&response.body, base, ssdp.ip()).ok_or(MapError::Unsupported)?;
+    let (control, path, service) = find_control(&response.body, base, ssdp.ip(), deadline)
+        .await
+        .ok_or(MapError::Unsupported)?;
     Ok(Igd {
         control,
         path,
@@ -123,18 +207,44 @@ async fn discover(ssdp: SocketAddr, deadline: Instant) -> Result<Igd, MapError> 
     })
 }
 
-/// One SSDP search for the gateway, sent again with doubling waits; the `LOCATION` of the first
-/// answer that comes from the gateway's address.
-async fn search(ssdp: SocketAddr, deadline: Instant) -> Result<String, MapError> {
+pub(super) fn ssdp_destination(ssdp: SocketAddr) -> SocketAddr {
+    if ssdp.is_ipv4() {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(239, 255, 255, 250)), SSDP_PORT)
+    } else {
+        ssdp
+    }
+}
+
+fn unicast_destination(ssdp: SocketAddr) -> SocketAddr {
+    ssdp
+}
+
+fn search_destination(ssdp: SocketAddr, multicast: bool) -> SocketAddr {
+    let destination = if multicast {
+        ssdp_destination(ssdp)
+    } else {
+        unicast_destination(ssdp)
+    };
+    if cfg!(test) && is_test_endpoint(ssdp) {
+        ssdp
+    } else {
+        destination
+    }
+}
+
+/// The `LOCATION` of the first answer from the gateway address across unicast and multicast
+/// searches; both destinations are sent before receiving answers, then waits double each round.
+async fn search(ssdp: SocketAddr, local: IpAddr, deadline: Instant) -> Result<String, MapError> {
     #[cfg(test)]
     count_search_invocation(ssdp);
-    let any = match ssdp {
-        SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-        SocketAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+    let bind = match local {
+        IpAddr::V4(address) => SocketAddr::new(IpAddr::V4(address), 0),
+        IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
     };
-    let socket = UdpSocket::bind((any, 0)).await.map_err(|_| MapError::Io)?;
+    let socket = UdpSocket::bind(bind).await.map_err(|_| MapError::Io)?;
     let request = format!(
-        "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:{SSDP_PORT}\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: {SEARCH_TARGET}\r\n\r\n"
+        "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:{SSDP_PORT}\r\n\
+         MAN: \"ssdp:discover\"\r\nMX: 1\r\nST: {SEARCH_TARGET}\r\n\r\n"
     );
     let mut buffer = [0_u8; 1500];
     let mut wait = FIRST_WAIT;
@@ -143,15 +253,30 @@ async fn search(ssdp: SocketAddr, deadline: Instant) -> Result<String, MapError>
         if now >= deadline {
             return Err(MapError::Silent);
         }
-        socket
-            .send_to(request.as_bytes(), ssdp)
-            .await
-            .map_err(|_| MapError::Io)?;
+        let destinations = [ssdp, ssdp_destination(ssdp)];
+        for (index, destination) in destinations.into_iter().enumerate() {
+            if index == 1 && !ssdp.is_ipv4() {
+                break;
+            }
+            let target = search_destination(ssdp, index == 1);
+            #[cfg(test)]
+            if is_test_endpoint(ssdp) {
+                note_test_datagram(
+                    ssdp,
+                    socket.local_addr().map_err(|_| MapError::Io)?,
+                    destination,
+                );
+            }
+            socket
+                .send_to(request.as_bytes(), target)
+                .await
+                .map_err(|_| MapError::Io)?;
+        }
         let until = deadline.min(now + wait);
         loop {
             match timeout_at(until, socket.recv_from(&mut buffer)).await {
                 Ok(Ok((length, from))) => {
-                    if from.ip() == ssdp.ip()
+                    if response_ip(ssdp, from) == ssdp.ip()
                         && let Some(location) = location(&buffer[..length])
                     {
                         return Ok(location);
@@ -182,11 +307,17 @@ fn location(datagram: &[u8]) -> Option<String> {
     if !status.starts_with("HTTP/1.") || status.split(' ').nth(1) != Some("200") {
         return None;
     }
-    lines.find_map(|line| {
-        let (name, value) = line.split_once(':')?;
-        name.eq_ignore_ascii_case("location")
-            .then(|| value.trim().to_owned())
-    })
+    let mut st = None;
+    let mut location = None;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else { continue };
+        if name.eq_ignore_ascii_case("st") {
+            st = Some(value.trim());
+        } else if name.eq_ignore_ascii_case("location") {
+            location = Some(value.trim().to_owned());
+        }
+    }
+    (st == Some(SEARCH_TARGET)).then_some(location?)
 }
 
 /// The address and path of an `http://` URL whose host is an IP address.
@@ -210,26 +341,56 @@ fn parse_url(url: &str) -> Option<(SocketAddr, &str)> {
 /// The control URL of the most preferred mapping service in the description `xml`, resolved
 /// against `base` (the description's own address and path, or its `URLBase` when that names the
 /// gateway). A URL that names another host is refused.
-fn find_control(
+async fn find_control(
     xml: &str,
     base: (SocketAddr, &str),
     gateway: IpAddr,
+    deadline: Instant,
 ) -> Option<(SocketAddr, String, &'static str)> {
-    let declared = xml::text(xml, "URLBase");
-    let base = declared
-        .as_deref()
-        .and_then(parse_url)
-        .filter(|(address, _)| address.ip() == gateway)
-        .unwrap_or(base);
-    for service in SERVICES {
-        let control = xml::elements(xml, "service")
-            .filter(|block| xml::text(block, "serviceType").as_deref() == Some(service))
-            .find_map(|block| xml::text(block, "controlURL"));
-        if let Some((address, path)) = control.and_then(|url| resolve(&url, base, gateway)) {
-            return Some((address, path, service));
+    let base = match xml::text(xml, "URLBase") {
+        Some(url) => parse_url(&url).filter(|(address, _)| address.ip() == gateway)?,
+        None => base,
+    };
+    let services: Vec<_> = SERVICES
+        .into_iter()
+        .filter_map(|service| {
+            xml::elements(xml, "service")
+                .find(|block| xml::text(block, "serviceType").as_deref() == Some(service))
+                .and_then(|block| xml::text(block, "controlURL"))
+                .and_then(|url| resolve(&url, base, gateway))
+                .map(|(address, path)| Igd {
+                    control: address,
+                    path,
+                    service,
+                })
+        })
+        .collect();
+    if services.len() <= 1 {
+        return services
+            .into_iter()
+            .next()
+            .map(|igd| (igd.control, igd.path, igd.service));
+    }
+    for service in &services {
+        let until = deadline.min(Instant::now() + Duration::from_millis(250));
+        if Instant::now() >= until {
+            break;
+        }
+        let status = status_info(service, until).await;
+        if status.as_deref() == Some("Connected") {
+            return Some((service.control, service.path.clone(), service.service));
         }
     }
-    None
+    services
+        .into_iter()
+        .next()
+        .map(|igd| (igd.control, igd.path, igd.service))
+}
+
+async fn status_info(igd: &Igd, deadline: Instant) -> Option<String> {
+    let until = deadline.min(Instant::now() + Duration::from_millis(250));
+    let body = soap(igd, "GetStatusInfo", "", until).await.ok()?;
+    xml::text(&body, "NewConnectionStatus")
 }
 
 fn resolve(url: &str, base: (SocketAddr, &str), gateway: IpAddr) -> Option<(SocketAddr, String)> {
@@ -259,7 +420,7 @@ pub(super) async fn map(
     budget: Duration,
 ) -> Result<(Igd, Option<IpAddr>, Option<Instant>), MapError> {
     let deadline = Instant::now() + budget;
-    let igd = discover(ssdp, deadline).await?;
+    let igd = discover(ssdp, local, deadline).await?;
     let lease_deadline = add(&igd, local, ports, lifetime, deadline).await?;
     let external = external_address(&igd, Instant::now() + EXTERNAL_BUDGET).await;
     Ok((igd, external, lease_deadline))
@@ -285,7 +446,8 @@ pub(super) async fn delete(
     budget: Duration,
 ) -> Result<(), MapError> {
     let arguments = format!(
-        "<NewRemoteHost></NewRemoteHost><NewExternalPort>{external_port}</NewExternalPort><NewProtocol>UDP</NewProtocol>"
+        "<NewRemoteHost></NewRemoteHost><NewExternalPort>{external_port}</NewExternalPort>\
+         <NewProtocol>UDP</NewProtocol>"
     );
     match soap(
         igd,
@@ -312,7 +474,11 @@ async fn add(
     let mut lease = seconds;
     loop {
         let arguments = format!(
-            "<NewRemoteHost></NewRemoteHost><NewExternalPort>{external}</NewExternalPort><NewProtocol>UDP</NewProtocol><NewInternalPort>{internal}</NewInternalPort><NewInternalClient>{local}</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>{MAPPING_NAME}</NewPortMappingDescription><NewLeaseDuration>{lease}</NewLeaseDuration>"
+            "<NewRemoteHost></NewRemoteHost><NewExternalPort>{external}</NewExternalPort>\
+             <NewProtocol>UDP</NewProtocol><NewInternalPort>{internal}</NewInternalPort>\
+             <NewInternalClient>{local}</NewInternalClient><NewEnabled>1</NewEnabled>\
+             <NewPortMappingDescription>{MAPPING_NAME}</NewPortMappingDescription>\
+             <NewLeaseDuration>{lease}</NewLeaseDuration>"
         );
         let sent = Instant::now();
         match soap(igd, "AddPortMapping", &arguments, deadline).await {
@@ -340,7 +506,9 @@ async fn soap(
 ) -> Result<String, MapError> {
     let service = igd.service;
     let body = format!(
-        "<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:{action} xmlns:u=\"{service}\">{arguments}</u:{action}></s:Body></s:Envelope>"
+        "<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"\
+         s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body>\
+         <u:{action} xmlns:u=\"{service}\">{arguments}</u:{action}></s:Body></s:Envelope>"
     );
     let headers = [
         "Content-Type: text/xml; charset=\"utf-8\"".to_owned(),
