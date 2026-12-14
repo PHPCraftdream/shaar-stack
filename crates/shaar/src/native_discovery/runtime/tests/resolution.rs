@@ -337,11 +337,18 @@ async fn real_empty_get_is_a_cache_miss_and_signed_invalid_profile_cannot_poison
         served.get() >= 1,
         "the walk must not end before its first empty batch is served: {empty:?}"
     );
+    // The walk may carry either miss discriminant, and the variant is NOT
+    // derivable with certainty here: this is the owner's FIRST walk, so whether
+    // the bootstrap peer already sits in the ordinary routing table before the
+    // baseline reading is not pinned. The peer's own empty reply is an expected
+    // response and inserts it, so a table of 0 -> 1 classifies as the
+    // growth-classified miss while an already-populated 1 -> 1 table stays the
+    // plain policy miss; both are correct product behavior for this case.
     assert!(matches!(
         empty,
-        Err(RuntimeError::Resolve(ResolveError::Policy(
-            RecordError::CacheMiss
-        )))
+        Err(RuntimeError::Resolve(
+            ResolveError::Policy(RecordError::CacheMiss) | ResolveError::CacheMissAfterGrowth
+        ))
     ));
     drop(request);
 

@@ -6,6 +6,9 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use tokio::net::UdpSocket;
 
+#[path = "wire/empty_responder.rs"]
+mod empty_responder;
+
 pub(crate) const MAX_PACKET: usize = 2048;
 const NODE_ID: [u8; 20] = [0x41; 20];
 const TOKEN: &[u8] = b"ok";
@@ -454,12 +457,6 @@ impl LoopbackPeer {
             };
             self.reply(source, reply).await;
         }
-    }
-
-    pub(crate) async fn serve_until_put(&mut self) -> CapturedPut {
-        let captured = self.serve_puts(1).await;
-        self.acknowledge_next().await;
-        captured.into_iter().next().expect("one captured PUT")
     }
 
     pub(crate) async fn assert_no_put_for(&mut self, duration: std::time::Duration) {

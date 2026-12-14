@@ -6,9 +6,13 @@
 //! (the `Send` workers they spawn run on the generation's one shared runtime),
 //! and gives back a `Send` handle. The process-wide supervisor owns the host
 //! thread from the first moment and dispatches its exit-time join to a
-//! short-lived helper; the helper's flip publishes the join result and idle
-//! for the generation on the supervisor thread, so the reset-to-idle is
-//! durable and no caller owns it.
+//! short-lived helper. The helper performs the join and its receipts, sends
+//! `HelperDone` as its final work, and returns; the supervisor joins the
+//! helper's ACTUAL OS thread from the retained handle and only then runs the
+//! flip — the sole publication/reset-to-idle point. Idle is therefore never
+//! published while a helper is alive: a generation restarting from idle
+//! cannot overlap any helper. The reset-to-idle is durable and no caller
+//! owns it.
 //!
 //! The MK-F2 per-role cleanup facility is preserved: each role gets its own
 //! cleanup queue, carried by its composite [`SinkContext`] and entered
@@ -23,8 +27,10 @@
 //! quiesces them, and a wrapped child that submits a cleanup after the main
 //! role future ended is still awaited. Raw Tokio tasks an application spawns
 //! on its own runtime carry no context or lease and are explicitly outside
-//! the role's ownership. A sink-free [`Server::run`] round uses no SDK
-//! executor or thread at all (it serves on the caller's runtime).
+//! the role's ownership. A sink-free [`Server::run`] round serves on the caller's runtime
+//! (no SDK executor or thread) unless a process thread total is installed; with one, the
+//! run is refused typed before anything starts. A managed `start` joins the shared
+//! generation like any role.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -49,6 +55,12 @@ mod reaping;
 mod tests;
 
 use generation::{Lease, RoleLease, RoleTask};
+
+/// Installs the shared-runtime thread total before the first generation; used
+/// by the process budget install while it holds the budget singleton mutex.
+pub(super) fn configure_total_threads(total: usize) -> bool {
+    generation::configure_total_threads(total)
+}
 
 /// Handle to a role running in the shared generation.
 pub(super) struct Running<R> {
@@ -251,6 +263,9 @@ where
     // The role name stays on the boot request for receipts only; roles no
     // longer own OS threads, so it names nothing at the thread factory.
     let _ = name;
+    // The first Client or Server generation start is serialized with the
+    // budget install: a NEW program_threads total cannot install after this.
+    let _ = super::ProgramBudget::claim_generation_start();
     #[cfg(test)]
     probe::await_register_release().await;
     let job: RoleTask = Box::new(move |local: &LocalSet| {

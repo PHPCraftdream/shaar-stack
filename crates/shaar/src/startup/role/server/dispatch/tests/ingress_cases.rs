@@ -128,9 +128,9 @@ async fn ingress_rejects_single_defects(shape: Shape) {
     assert_eq!(
         report.completed + report.cancelled,
         1,
-        "the allowed session served exactly one stream"
+        "the allowed session served exactly one stream: {report:?}"
     );
-    assert_eq!(report.failed, 0, "no stream failed");
+    assert_eq!(report.failed, 0, "no stream failed: {report:?}");
     match shape {
         Shape::Target => {
             assert_eq!(accepted.load(Ordering::SeqCst), 1, "one target accept");

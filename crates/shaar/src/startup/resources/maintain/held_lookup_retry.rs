@@ -39,13 +39,19 @@ enum Step {
     AwaitDial,
 }
 
-/// Whether the error is the exact typed empty-record cache miss: matched by enum structure,
-/// never by the rendered trace token.
-fn is_cache_miss(error: &RuntimeError) -> bool {
-    matches!(
-        error,
-        RuntimeError::Resolve(ResolveError::Policy(RecordError::CacheMiss))
-    )
+/// Whether the error walks again, and with which pause: the exact typed
+/// empty-record cache miss is matched by enum structure, never by the rendered
+/// trace token, and walks again after `CACHE_MISS_RETRY_PAUSE`; the
+/// growth-classified miss (the same typed miss, observed while the ordinary
+/// routing table strictly grew) walks again at once, with no pause at all.
+fn miss_pause(error: &RuntimeError) -> Option<Duration> {
+    match error {
+        RuntimeError::Resolve(ResolveError::Policy(RecordError::CacheMiss)) => {
+            Some(super::CACHE_MISS_RETRY_PAUSE)
+        }
+        RuntimeError::Resolve(ResolveError::CacheMissAfterGrowth) => Some(Duration::ZERO),
+        _ => None,
+    }
 }
 
 /// Reports one completed walk whose dial already stopped waiting. An interim report is
@@ -118,8 +124,10 @@ fn store_for_waiting_dial<T>(
 
 impl<T: Send + 'static> HeldLookup<T> {
     /// The retrying seam behind `start`: each walk comes from the injected factory, an exact
-    /// typed cache miss allows at most `CACHE_MISS_RETRIES` further walks one pause apart,
-    /// and nothing starts or continues past the absolute deadline. Every completed walk
+    /// typed cache miss allows at most `CACHE_MISS_RETRIES` further walks one pause apart
+    /// (the growth-classified miss, the same typed miss seen while the ordinary routing
+    /// table strictly grew, walks again at once — zero pause), and nothing starts or
+    /// continues past the absolute deadline. Every completed walk
     /// reports one line; while retrying, each later completed walk replaces the previous
     /// miss, but the last completed miss stays stored and is collectible by a later dial
     /// when the deadline ends retries. A found record is terminal, and so is every other
@@ -221,7 +229,11 @@ impl<T: Send + 'static> HeldLookup<T> {
                 // Success is terminal: it is stored for the still-waiting dial and never
                 // retried — the task only keeps living to let that dial collect it.
                 let success = answer.is_ok();
-                let retry = answer.as_ref().err().is_some_and(is_cache_miss)
+                // Both miss discriminants share one budget (`CACHE_MISS_RETRIES`); the
+                // growth-classified miss carries a zero pause, the plain miss the
+                // regular five-second one.
+                let pause = answer.as_ref().err().and_then(miss_pause);
+                let retry = pause.is_some()
                     && attempts < 1 + super::CACHE_MISS_RETRIES
                     && Instant::now() < deadline;
                 // `stored_report` keeps the line of the stored interim miss, so the walk is
@@ -298,7 +310,9 @@ impl<T: Send + 'static> HeldLookup<T> {
                 // the dial has not given up. A late mark arriving after the pause already
                 // elapsed reports the walk and starts the retry immediately, never parked
                 // until the deadline. No lock is held across an await.
-                let mut until = Instant::now() + super::CACHE_MISS_RETRY_PAUSE;
+                // The zero pause of a growth-classified miss starts the next walk at
+                // once; the plain miss waits out the five-second pause.
+                let mut until = Instant::now() + pause.unwrap_or(Duration::ZERO);
                 // Whether the per-miss pause already elapsed while the dial had still not
                 // given up. A late mark that arrives before this is set keeps waiting for
                 // the original pause endpoint; one that arrives after it starts the retry

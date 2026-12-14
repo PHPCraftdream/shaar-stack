@@ -618,15 +618,17 @@ mod wiring_tests;
 #[cfg(test)]
 pub(crate) use tests::fixture::LoopbackPeer;
 
-/// Whether a resolution ended as the typed empty-record miss: lets the scoped-trace process
+/// Whether a resolution ended as the typed empty-record miss (the plain one or its
+/// growth-classified sibling, which renders identically): lets the scoped-trace process
 /// fixtures of the network module check the typed outcome without naming private modules.
 #[cfg(test)]
 pub(crate) fn is_cache_miss<T>(result: &Result<T, RuntimeError>) -> bool {
     matches!(
         result,
-        Err(RuntimeError::Resolve(ResolveError::Policy(
-            crate::native_discovery::policy::RecordError::CacheMiss
-        )))
+        Err(RuntimeError::Resolve(
+            ResolveError::Policy(crate::native_discovery::policy::RecordError::CacheMiss)
+                | ResolveError::CacheMissAfterGrowth
+        ))
     )
 }
 

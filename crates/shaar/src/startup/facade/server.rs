@@ -1,6 +1,6 @@
 //! The Server facade: build a Server from typed values or from a configuration
-//! file, serve it on the caller's runtime or on a thread of its own, and hand
-//! admitted streams to an application handler or to one fixed TCP target.
+//! file, serve it on the caller's runtime or through the shared generation,
+//! and hand admitted streams to an application handler or to one fixed TCP target.
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -12,8 +12,10 @@ use std::sync::Arc;
 use tokio::task::JoinSet;
 
 use super::runtime::{self, Ready, Running};
-use super::text::{Network, Text};
-use super::{AllowList, PeerKey, ProgramBudget, SdkError, ServerBudget, Service};
+use super::{
+    AllowList, BudgetError, Network, PeerKey, ProgramBudget, ProgramTotals, SdkError, ServerBudget,
+    Service, Text, attach_builder_budget,
+};
 use crate::config::{Fallback, PublishAddress, ServerConfig, ServerOverrides, load_server};
 use crate::identity::{AddressKey, Identity};
 use crate::network::observe::{LogSink, SinkContext, SinkHandle};
@@ -70,6 +72,7 @@ pub struct ServerBuilder {
     bind: Option<SocketAddr>,
     log_sink: Option<SinkHandle>,
     budget: Option<(ProgramBudget, u32)>,
+    totals: Option<ProgramTotals>,
     /// Optional slowdown applied to this Server's per-session gates.
     slow: Option<(NonZeroU32, NonZeroU64)>,
 }
@@ -88,6 +91,7 @@ impl ServerBuilder {
             bind: None,
             log_sink: None,
             budget: None,
+            totals: None,
             slow: None,
         }
     }
@@ -98,22 +102,20 @@ impl ServerBuilder {
         self
     }
 
-    /// Forwards admitted streams to a loopback TCP service (required unless a
-    /// handler is set).
+    /// Forwards admitted streams to a loopback TCP service (required unless a handler is set).
     pub fn forward_to(mut self, target: SocketAddr) -> Self {
         self.service = Some(Service::Target(target));
         self
     }
-
     /// Serves admitted streams with application code.
     pub fn handler(mut self, handler: impl Handler) -> Self {
         self.service = Some(Service::Handler(Arc::new(handler)));
         self
     }
 
-    /// The network shape: [`Network::Direct`] (the default) listens on one
-    /// socket and publishes nothing; the others join the Mainline DHT and
-    /// Yggdrasil as the configuration file's `network` object does.
+    /// The network shape: [`Network::Direct`] (the default) listens on one socket and
+    /// publishes nothing; the others join the Mainline DHT and Yggdrasil as the
+    /// configuration file's `network` object does.
     pub fn network(mut self, network: Network) -> Self {
         self.network = network;
         self
@@ -138,9 +140,8 @@ impl ServerBuilder {
         self
     }
 
-    /// The key that seals an encrypted address record, held in memory; the
-    /// configuration then carries no key file path. Mutually exclusive with
-    /// [`ServerBuilder::address_key_file`].
+    /// The key that seals an encrypted address record, held in memory; the configuration then
+    /// carries no key file path. Mutually exclusive with [`ServerBuilder::address_key_file`].
     pub fn address_key(mut self, key: AddressKey) -> Self {
         self.address_key = Some(key);
         self
@@ -152,12 +153,10 @@ impl ServerBuilder {
         self
     }
 
-    /// Sets or replaces the synchronous per-instance [`LogSink`] for this
-    /// Server's SDK threads. With a sink configured, [`Server::run`] uses the
-    /// dedicated role thread; without one, it retains caller-runtime behavior.
-    /// Callbacks follow the trait's per-thread order and lifecycle contract.
-    /// Successful joined shutdown releases it; dropping while running is
-    /// best-effort and may allow calls until exit.
+    /// Sets or replaces the synchronous per-instance [`LogSink`] for this Server's SDK threads.
+    /// With a sink configured, [`Server::run`] serves through the shared generation like
+    /// [`Server::start`]; without one, it retains caller-runtime behavior. Callbacks follow the
+    /// trait's order and lifecycle contract; successful joined shutdown releases the sink.
     pub fn log_sink(mut self, sink: impl LogSink) -> Self {
         self.log_sink = Some(SinkHandle::new(sink));
         self
@@ -169,12 +168,17 @@ impl ServerBuilder {
         self
     }
 
-    /// Sets the optional slowdown of this Server's budget gate:
-    /// `soft_streams` is the unpaced running-stream share, and
-    /// `slow_bytes_per_second` is the paced band's aggregate byte rate.
-    /// Needs a process stream budget at build time; absent, every admitted
-    /// stream runs unpaced. The ktav pair `soft_streams` and
-    /// `slow_bytes_per_second` produces the same gate policy.
+    /// Installs the process-wide totals atomically with the build's budget
+    /// attachment; a refused build installs neither totals field.
+    pub fn program_totals(mut self, totals: ProgramTotals) -> Self {
+        self.totals = Some(totals);
+        self
+    }
+
+    /// Sets the optional slowdown of this Server's budget gate: `soft_streams` is the unpaced
+    /// running-stream share, and `slow_bytes_per_second` is the paced band's aggregate byte rate.
+    /// Needs a process stream budget at build time; absent, every admitted stream runs unpaced;
+    /// the ktav pair of the same names produces the same gate policy.
     pub fn slow(mut self, soft_streams: NonZeroU32, slow_bytes_per_second: NonZeroU64) -> Self {
         self.slow = Some((soft_streams, slow_bytes_per_second));
         self
@@ -230,19 +234,20 @@ impl ServerBuilder {
         if encrypted_in_memory {
             config.set_in_memory_address_publish();
         }
-        let selected = match self.budget {
-            Some((budget, weight)) => Some((budget, weight)),
-            None if self.slow.is_some() => ProgramBudget::installed_budget().map(|b| (b, 1)),
-            None => ProgramBudget::for_new_server().map(|budget| (budget, 1)),
-        };
-        let server_budget = match selected {
-            Some((budget, weight)) => {
-                ServerBudget::register(&budget, &PeerKey::of(&self.identity), weight)
-                    .map_err(SdkError::Budget)?
-            }
-            None => None,
-        };
-        let server_budget = super::attach_builder_slow(server_budget, self.slow)?;
+        // One transactional attach: all fallible validation (fields, thread
+        // conversion, runtime total, seal and weight compatibility, zero
+        // weight, slowdown account) is read-only, then the totals and the
+        // registration commit together — a refused build installs nothing.
+        // The builder default weight is one; an explicit `.budget(handle,
+        // weight)` carries its own weight and overrides it.
+        let server_budget = attach_builder_budget(
+            self.budget,
+            self.slow,
+            self.totals,
+            1,
+            &PeerKey::of(&self.identity),
+        )
+        .map_err(SdkError::Budget)?;
         Ok(Server {
             config,
             identity: self.identity,
@@ -333,20 +338,19 @@ impl Server {
         self.budget.is_some()
     }
 
-    /// Replaces the service, for example to serve a configuration file's
-    /// Server with a handler. A fixed-target replacement is validated with
-    /// the configuration's rules (`target`, loopback, non-zero port) when
-    /// the Server starts; an invalid target fails that start or run.
+    /// Replaces the service, for example to serve a configuration file's Server with a handler.
+    /// A fixed-target replacement is validated with the configuration's rules (`target`, loopback,
+    /// non-zero port) when the Server starts; an invalid target fails that start or run.
     pub fn with_service(mut self, service: Service) -> Self {
         self.service = service;
         self
     }
 
-    /// Sets or replaces the synchronous per-instance [`LogSink`] for this
-    /// configured Server and its SDK threads. With a sink configured,
-    /// [`Server::run`] uses the dedicated role thread; without one, it retains
-    /// caller-runtime behavior. Successful joined shutdown releases it; dropping
-    /// while running is best-effort and may allow calls until exit.
+    /// Sets or replaces the synchronous per-instance [`LogSink`] for this configured
+    /// Server and its SDK threads. With a sink configured, [`Server::run`] serves through
+    /// the shared generation like [`Server::start`]; without one, it retains caller-runtime
+    /// behavior. Successful joined shutdown releases it; dropping while running is
+    /// best-effort and may allow calls until exit.
     pub fn with_log_sink(mut self, sink: impl LogSink) -> Self {
         self.log_sink = Some(SinkHandle::new(sink));
         self
@@ -356,7 +360,6 @@ impl Server {
     pub fn address(&self) -> PeerKey {
         PeerKey::of(&self.identity)
     }
-
     /// The validated configuration.
     pub fn config(&self) -> &ServerConfig {
         &self.config
@@ -369,14 +372,24 @@ impl Server {
         self.address_key.as_ref()
     }
 
-    /// Serves on the caller's runtime when no sink is configured. With a sink,
-    /// serves on the same dedicated role thread as [`Server::start`], selecting
-    /// between this future and role completion, then joins shutdown on request.
-    /// The shutdown future is not required to be `Send`. A sink callback must
-    /// not call back into the same Server.
+    /// Serves on the caller's runtime when no sink is configured and no `program_threads`
+    /// total is installed; with one installed, the run fails typed
+    /// ([`BudgetError::SinkFreeRunThreadsInstalled`], whose Display names `program_threads`)
+    /// BEFORE anything starts: no SDK runtime, thread or generation begins, and the caller's
+    /// own runtime is never resized. A sink-free run still claims the generation-start slot,
+    /// so a NEW thread total afterwards fails `ProgramThreadsAfterStart`. With a sink, serves
+    /// through the same shared generation as [`Server::start`], selecting between this future
+    /// and role completion, then joins shutdown on request. The shutdown future need not be
+    /// `Send`; a sink callback must not call back into the same Server.
     /// cancel-safe: NO — dropping it leaves the shutdown to a best-effort drop.
     pub async fn run(self, shutdown: impl Future<Output = ()>) -> Result<(), SdkError> {
         if self.log_sink.is_none() {
+            // The claim is atomic with the totals read: a declared
+            // `program_threads` total refuses the sink-free run before any
+            // start, while an uncapped claim keeps the caller-runtime path.
+            if !ProgramBudget::claim_generation_start() {
+                return Err(SdkError::Budget(BudgetError::SinkFreeRunThreadsInstalled));
+            }
             let mut shutdown = std::pin::pin!(shutdown);
             return self.drive(&mut shutdown, |_| {}).await;
         }
@@ -391,10 +404,9 @@ impl Server {
         }
     }
 
-    /// Serves on a thread of its own and returns once the Server is up; the
-    /// handle is `Send`.
-    /// cancel-safe: NO — startup cancellation does not guarantee the role
-    /// thread has ended: it is asked to stop but may outlive this future.
+    /// Runs the Server through the shared generation and returns once the Server is up; the
+    /// handle is `Send`. cancel-safe: NO — startup cancellation does not guarantee the role has
+    /// ended: it is asked to stop but may outlive this future.
     pub async fn start(self) -> Result<RunningServer, SdkError> {
         let address = self.address();
         let running = runtime::spawn(
@@ -434,19 +446,17 @@ impl Server {
             log_sink: _,
             budget,
         } = self;
-        // Encrypted publication needs a key from the builder or from the configuration's key
-        // file; a rebuilt in-memory configuration carries neither.
-        // Refuse it before any shape binds.
+        // Encrypted publication needs a key from the builder or from the configuration's key file;
+        // a rebuilt in-memory configuration carries neither. Refuse it before any shape binds.
         if config.publish_address() == PublishAddress::Encrypted
             && address_key.is_none()
             && config.address_key_file().is_none()
         {
             return Err(SdkError::Startup(StartupError::AddressKey));
         }
-        // A fixed-target replacement must reach the configuration: the
-        // composed role serves `config.target()`, not the facade's service
-        // value. This validates through the config rules before any
-        // networking, so an invalid target fails the fallible start/run.
+        // A fixed-target replacement must reach the configuration: the composed role serves
+        // `config.target()`, not the facade's service value. This validates through the
+        // config rules before any networking, so an invalid target fails the fallible start/run.
         if let Service::Target(target) = &service {
             config.set_target(*target).map_err(SdkError::Config)?;
         }
@@ -484,9 +494,8 @@ async fn composed(
     ready: impl FnOnce(Option<SocketAddr>),
 ) -> Result<(), SdkError> {
     let limits = Limits::new(MAX_SESSIONS).map_err(SdkError::Network)?;
-    // The budget was attached once in `from_config` (or by the builder);
-    // hand it to the crate-private constructor so the identity is never
-    // registered twice.
+    // The budget was attached once in `from_config` (or by the builder); hand it to the
+    // crate-private constructor so the identity is never registered twice.
     let mut role = ServerRole::new_with_attached_budget(
         config.clone(),
         identity,
@@ -615,10 +624,9 @@ async fn accept_loop(
 
 /// A finished session task: only a broken worker ends the Server.
 fn reaped(joined: Result<SessionResult, tokio::task::JoinError>) -> Result<(), SdkError> {
+    let failure = SdkError::Forward(ForwardError::TaskFailure);
     match joined {
-        Ok(Err(ForwardError::TaskFailure)) | Err(_) => {
-            Err(SdkError::Forward(ForwardError::TaskFailure))
-        }
+        Ok(Err(ForwardError::TaskFailure)) | Err(_) => Err(failure),
         Ok(_) => Ok(()),
     }
 }
@@ -649,7 +657,7 @@ fn spawn_admitted(
     }));
 }
 
-/// A Server running on its own thread.
+/// A Server running through the shared generation; the handle is `Send`.
 #[derive(Debug)]
 pub struct RunningServer {
     address: PeerKey,
@@ -663,36 +671,28 @@ impl RunningServer {
     }
 
     /// The native (QUIC) socket address; a wildcard IP means all interfaces.
-    /// Clients of the direct shape dial a reachable host address with this port.
     pub fn local_addr(&self) -> Option<SocketAddr> {
         self.running.ready
     }
 
     /// Stops the Server and waits for its ordered shutdown.
     ///
-    /// Because this consumes `self`, a cancelled `shutdown` future loses the
-    /// handle: the stop signal is sent, but a dropped future cannot resume the
-    /// joined wait. To keep the handle, prefer [`RunningServer::request_stop`]
-    /// followed by [`RunningServer::wait`], which survive cancellation.
-    /// cancel-safe: NO — consuming cancellation cannot resume the wait.
+    /// This consumes `self`: a cancelled `shutdown` future loses the handle and
+    /// cannot resume the joined wait. Prefer [`RunningServer::request_stop`] plus
+    /// [`RunningServer::wait`], which survive cancellation. cancel-safe: NO.
     pub async fn shutdown(mut self) -> Result<(), SdkError> {
         self.running.shutdown().await
     }
 
-    /// Asks the Server to stop without waiting. Synchronous and idempotent:
-    /// only the first call sends the stop signal; later calls do nothing.
-    /// Combine with [`RunningServer::wait`] to observe the outcome.
-    /// cancel-safe: not applicable — this never awaits.
+    /// Asks the Server to stop without waiting; synchronous and idempotent.
+    /// Combine with [`RunningServer::wait`] to observe the outcome. cancel-safe: N/A.
     pub fn request_stop(&mut self) {
         self.running.request_stop();
     }
 
-    /// Resolves when the Server ends on its own, with its outcome, exactly
-    /// once; a call after the outcome was returned yields
-    /// [`SdkError::Closed`]. The role thread is joined before the outcome is
-    /// returned, and both the outcome and the join are retained across
-    /// cancellation, so a cancelled wait can be resumed.
-    /// cancel-safe: YES — the outcome is kept until it is received.
+    /// Resolves when the Server ends on its own, exactly once; a later call
+    /// yields [`SdkError::Closed`]. The role is joined before the outcome is
+    /// returned; both survive cancellation. cancel-safe: YES.
     pub async fn wait(&mut self) -> Result<(), SdkError> {
         self.running.wait().await
     }
