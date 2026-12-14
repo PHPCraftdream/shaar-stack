@@ -104,7 +104,11 @@ impl EventRing {
         render_records(&self.first, &mut out);
         out.push_str(",\"last\":");
         render_records(self.last.iter(), &mut out);
-        let _ = write!(out, ",\"total\":{},\"omitted\":{}}}", self.total, self.omitted);
+        let _ = write!(
+            out,
+            ",\"total\":{},\"omitted\":{}}}",
+            self.total, self.omitted
+        );
         out
     }
 }
@@ -132,21 +136,30 @@ fn quoted(value: Option<&str>) -> String {
 /// Classifies one event into the fields the ring renders.
 fn classify(event: &PathEvent) -> (&'static str, Option<String>, Option<String>, String) {
     match event {
-        PathEvent::Opened { id, remote_addr, .. } => event_pair("opened", id, remote_addr),
-        PathEvent::Selected { id, remote_addr, .. } => event_pair("selected", id, remote_addr),
-        PathEvent::Closed { id, remote_addr, last_stats, .. } => (
+        PathEvent::Opened {
+            id, remote_addr, ..
+        } => event_pair("opened", id, remote_addr),
+        PathEvent::Selected {
+            id, remote_addr, ..
+        } => event_pair("selected", id, remote_addr),
+        PathEvent::Closed {
+            id,
+            remote_addr,
+            last_stats,
+            ..
+        } => (
             "closed",
             Some(format!("{id:?}")),
             Some(format!("{remote_addr:?}")),
             format!(
                 "stream_tx={} stream_rx={} ack_tx={} ack_rx={}",
-                last_stats.frame_tx.stream, last_stats.frame_rx.stream,
-                last_stats.frame_tx.acks, last_stats.frame_rx.acks
+                last_stats.frame_tx.stream,
+                last_stats.frame_rx.stream,
+                last_stats.frame_tx.acks,
+                last_stats.frame_rx.acks
             ),
         ),
-        PathEvent::Lagged { missed, .. } => {
-            ("lagged", None, None, format!("missed={missed}"))
-        }
+        PathEvent::Lagged { missed, .. } => ("lagged", None, None, format!("missed={missed}")),
         other => (
             "other",
             None,
@@ -157,9 +170,16 @@ fn classify(event: &PathEvent) -> (&'static str, Option<String>, Option<String>,
 }
 
 fn event_pair(
-    kind: &'static str, id: &PathId, remote: &TransportAddr,
+    kind: &'static str,
+    id: &PathId,
+    remote: &TransportAddr,
 ) -> (&'static str, Option<String>, Option<String>, String) {
-    (kind, Some(format!("{id:?}")), Some(format!("{remote:?}")), String::new())
+    (
+        kind,
+        Some(format!("{id:?}")),
+        Some(format!("{remote:?}")),
+        String::new(),
+    )
 }
 
 /// Write side of one end: the event ring and the latest event per path.
@@ -197,7 +217,10 @@ impl Sink {
     }
 
     fn note_event(&self, id: &str, kind: &'static str) {
-        let mut last = self.last_events.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut last = self
+            .last_events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if let Some(entry) = last.iter_mut().find(|(seen, _)| seen.as_str() == id) {
             entry.1 = kind;
             return;
@@ -233,12 +256,31 @@ impl PathRow {
     /// One row object: it closes exactly the brace it opened.
     fn render(&self, out: &mut String) {
         let (id, remote, selected) = (&self.id, &self.remote, self.selected);
-        let _ = write!(out, "{{\"id\":{id:?},\"remote\":{remote:?},\"selected\":{selected},");
-        let _ = write!(out, "\"path_status\":null,\"status_event\":{:?},", self.status_event);
+        let _ = write!(
+            out,
+            "{{\"id\":{id:?},\"remote\":{remote:?},\"selected\":{selected},"
+        );
+        let _ = write!(
+            out,
+            "\"path_status\":null,\"status_event\":{:?},",
+            self.status_event
+        );
         let _ = write!(out, "\"rtt_ms\":{:.3},", self.rtt_ms);
-        let _ = write!(out, "\"ping_tx\":{},\"ping_rx\":{},", self.ping_tx, self.ping_rx);
-        let _ = write!(out, "\"stream_tx\":{},\"stream_rx\":{},", self.stream_tx, self.stream_rx);
-        let _ = write!(out, "\"ack_tx\":{},\"ack_rx\":{}}}", self.ack_tx, self.ack_rx);
+        let _ = write!(
+            out,
+            "\"ping_tx\":{},\"ping_rx\":{},",
+            self.ping_tx, self.ping_rx
+        );
+        let _ = write!(
+            out,
+            "\"stream_tx\":{},\"stream_rx\":{},",
+            self.stream_tx, self.stream_rx
+        );
+        let _ = write!(
+            out,
+            "\"ack_tx\":{},\"ack_rx\":{}}}",
+            self.ack_tx, self.ack_rx
+        );
     }
 }
 
@@ -272,7 +314,10 @@ impl Side {
     /// Reads the current paths; it never accepts, opens or resets a stream.
     fn sample(&mut self) -> Vec<PathRow> {
         let sink = Arc::clone(&self.sink);
-        let last = sink.last_events.lock().unwrap_or_else(PoisonError::into_inner);
+        let last = sink
+            .last_events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         self.connection
             .paths()
             .iter()
@@ -424,7 +469,8 @@ pub(super) struct AcceptLog {
 impl AcceptLog {
     /// Read-only pair of handles: the total counter and the bounded receipts.
     pub(super) fn new(
-        total: Arc<AtomicUsize>, receipts: Arc<Mutex<Vec<(usize, Instant)>>>,
+        total: Arc<AtomicUsize>,
+        receipts: Arc<Mutex<Vec<(usize, Instant)>>>,
     ) -> Self {
         Self { total, receipts }
     }
@@ -522,9 +568,16 @@ impl PartialTrace {
     }
 
     pub(super) fn attach_sockets(
-        &mut self, client: SocketAddr, proxy: SocketAddr, server: SocketAddr,
+        &mut self,
+        client: SocketAddr,
+        proxy: SocketAddr,
+        server: SocketAddr,
     ) {
-        self.sockets = Some(Sockets { client, proxy, server });
+        self.sockets = Some(Sockets {
+            client,
+            proxy,
+            server,
+        });
     }
 
     pub(super) fn attach_target(&mut self, log: AcceptLog) {
@@ -602,7 +655,9 @@ impl PartialTrace {
         out.push_str(",\"server\":");
         render_ms(self.server.as_ref().map(|end| end.subscribed_ms), &mut out);
         out.push_str("},\"admission_sync\":");
-        let synced = self.synced.map_or_else(|| "null".to_owned(), |value| value.to_string());
+        let synced = self
+            .synced
+            .map_or_else(|| "null".to_owned(), |value| value.to_string());
         out.push_str(&synced);
         out.push_str(",\"checkpoints\":[");
         for (index, checkpoint) in self.checkpoints.iter().enumerate() {

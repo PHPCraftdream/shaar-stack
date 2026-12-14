@@ -428,14 +428,27 @@ async fn silent_native_packet_loss_measures_twenty_first_byte_failovers() {
         rows.push_str("trial,phase,native_available,path,failover_ns\n");
         for (trial, sample) in samples.iter_mut().enumerate() {
             let (native_server, server_addr, _) = NativeServer::start(
-                &server_id, "127.0.0.1:0".parse().expect("loopback"), &[client_key], target.addr,
-            ).await;
+                &server_id,
+                "127.0.0.1:0".parse().expect("loopback"),
+                &[client_key],
+                target.addr,
+            )
+            .await;
             let Client {
-                mut owner, probe, native_addr: client_addr, packet_gate: gate, ..
+                mut owner,
+                probe,
+                native_addr: client_addr,
+                packet_gate: gate,
+                ..
             } = client(
-                &client_id, &server_id, server_addr, &client_bridge,
-                Mode::Standby, PolicyConfig::default(),
-            ).await;
+                &client_id,
+                &server_id,
+                server_addr,
+                &client_bridge,
+                Mode::Standby,
+                PolicyConfig::default(),
+            )
+            .await;
             owner.set_observer(move |event| eprintln!("P10 trial={trial} actual_owner={event:?}"));
             assert_eq!(owner.follow().await, Ok(PathKind::Native));
             let native = native_lease(&owner);
@@ -451,8 +464,10 @@ async fn silent_native_packet_loss_measures_twenty_first_byte_failovers() {
                 "healthy lease has no open paths: {:?}",
                 native.connection.close_reason()
             );
-            assert!(native.connection.paths().iter().all(|path| path.is_ip()),
-                "the direct-only fixture must contain only Native IP paths");
+            assert!(
+                native.connection.paths().iter().all(|path| path.is_ip()),
+                "the direct-only fixture must contain only Native IP paths"
+            );
             let allowed = gate.counts();
             assert!(
                 allowed[0] > 0 && allowed[1] > 0,
@@ -472,7 +487,10 @@ async fn silent_native_packet_loss_measures_twenty_first_byte_failovers() {
                             // Same-kind recovery is legitimate progress, not failover.
                             // Keep the ORIGINAL block timestamp and outer deadline.
                             let recovered = native_lease(&owner);
-                            let paths: Vec<_> = recovered.connection.paths().iter()
+                            let paths: Vec<_> = recovered
+                                .connection
+                                .paths()
+                                .iter()
                                 .map(|path| {
                                     (path.remote_addr().clone(), path.is_selected(), path.rtt())
                                 })
@@ -490,17 +508,26 @@ async fn silent_native_packet_loss_measures_twenty_first_byte_failovers() {
                         result => break result,
                     }
                 }
-            }).await;
+            })
+            .await;
             if matches!(followed, Ok(Ok(PathKind::Yggdrasil))) {
                 let ygg = ygg_lease(&owner);
                 let (ordinal, byte, at) = timeout(Duration::from_secs(30), async {
                     let (_, first) = tokio::join!(forward_exact(&ygg, b"y"), target.first_byte());
                     first
-                }).await.expect("new Ygg TCP reaches the actual target");
+                })
+                .await
+                .expect("new Ygg TCP reaches the actual target");
                 assert_eq!((ordinal, byte), (trial * 2 + 2, b'y'));
-                *sample = at.checked_duration_since(blocked_at).expect("same monotonic clock");
-                writeln!(rows, "{trial},blocked,false,Yggdrasil,{}", sample.as_nanos())
-                    .expect("String formatting");
+                *sample = at
+                    .checked_duration_since(blocked_at)
+                    .expect("same monotonic clock");
+                writeln!(
+                    rows,
+                    "{trial},blocked,false,Yggdrasil,{}",
+                    sample.as_nanos()
+                )
+                .expect("String formatting");
                 drop(ygg);
                 target.wait_closed(trial * 2 + 2).await;
             }
@@ -536,19 +563,29 @@ async fn silent_native_packet_loss_measures_twenty_first_byte_failovers() {
         server_bridge.close().await.expect("server bridge joins");
         ygg_released(0x75, port).await;
         let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .ancestors().nth(2).expect("workspace root").join("target/ci-selected");
+            .ancestors()
+            .nth(2)
+            .expect("workspace root")
+            .join("target/ci-selected");
         assert!(rows.len() <= 8192);
-        tokio::fs::create_dir_all(&directory).await.expect("receipt directory");
+        tokio::fs::create_dir_all(&directory)
+            .await
+            .expect("receipt directory");
         tokio::fs::write(directory.join("p10-failover-samples.csv"), rows)
             .await
             .expect("all phase rows retained");
         samples.sort_unstable();
-        eprintln!("P10 silent-loss failover samples=20 nearest_rank_p95={:?}", samples[18]);
+        eprintln!(
+            "P10 silent-loss failover samples=20 nearest_rank_p95={:?}",
+            samples[18]
+        );
         assert!(
             samples[18] <= Duration::from_secs(10),
             "silent-loss first-byte p95 exceeds 10 s: {samples:?}"
         );
-    }).await.expect("fixed-size packet-loss campaign stays bounded");
+    })
+    .await
+    .expect("fixed-size packet-loss campaign stays bounded");
 }
 
 /// Failure-only timeline of a functional positive: the marks (time since the start) and the

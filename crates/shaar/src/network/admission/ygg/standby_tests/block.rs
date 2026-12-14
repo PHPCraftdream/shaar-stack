@@ -40,7 +40,10 @@ impl GateState {
     /// Records one receive error before the relay keeps its existing panic.
     fn fail(&self, direction: &'static str, error: &io::Error, local: SocketAddr) {
         self.errors.fetch_add(1, Ordering::SeqCst);
-        let mut first = self.first_error.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut first = self
+            .first_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if first.is_none() {
             *first = Some(GateError {
                 direction,

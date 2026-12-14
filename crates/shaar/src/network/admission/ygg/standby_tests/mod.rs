@@ -235,10 +235,22 @@ pub(super) async fn forward_exact_traced(
     let (read_result, bytes, read_at) = reading_result;
     if let Some(trace) = trace.as_deref_mut() {
         trace.forward_legs(LegTrace {
-            forward: Leg { at: forward_at, result: format!("{stats:?}") },
-            write: Leg { at: written_at, result: format!("{written:?}") },
-            shutdown: Leg { at: shut_at, result: format!("{shut:?}") },
-            read: Leg { at: read_at, result: format!("{read_result:?}") },
+            forward: Leg {
+                at: forward_at,
+                result: format!("{stats:?}"),
+            },
+            write: Leg {
+                at: written_at,
+                result: format!("{written:?}"),
+            },
+            shutdown: Leg {
+                at: shut_at,
+                result: format!("{shut:?}"),
+            },
+            read: Leg {
+                at: read_at,
+                result: format!("{read_result:?}"),
+            },
         });
         // The failed forward takes the failure checkpoint itself, before any
         // session is dropped, so its terminal rows survive the unwinding.
