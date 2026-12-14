@@ -30,11 +30,10 @@ mod render;
 mod tests;
 mod timeline;
 
-pub(super) use timeline::FailureTimeline;
 use render::{
-    render_accepts, render_events, render_gate, render_legs, render_ms, render_rows,
-    render_strings,
+    render_accepts, render_events, render_gate, render_legs, render_ms, render_rows, render_strings,
 };
+pub(super) use timeline::FailureTimeline;
 
 /// Event records kept of a bounded history: the first and the last this many.
 const RING: usize = 4;

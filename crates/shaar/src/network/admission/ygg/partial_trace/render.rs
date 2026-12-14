@@ -9,7 +9,6 @@ use tokio::time::Instant;
 use super::super::standby_tests::block::GateSnapshot;
 use super::{AcceptLog, LegTrace, PathRow, Side, elapsed_ms};
 
-
 pub(super) fn render_rows(rows: &[PathRow], out: &mut String) {
     for (index, row) in rows.iter().enumerate() {
         if index > 0 {
