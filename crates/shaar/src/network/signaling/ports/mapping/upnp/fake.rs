@@ -260,7 +260,7 @@ pub(crate) async fn start(script: Script) -> Fake {
                 continue;
             }
             let request_destination =
-                super::take_test_datagram(ssdp_endpoint, from).unwrap_or_else(|| ssdp_endpoint);
+                super::take_test_datagram(ssdp_endpoint, from).unwrap_or(ssdp_endpoint);
             {
                 let mut log = ssdp_log.lock().unwrap();
                 log.searches += 1;
