@@ -22,7 +22,7 @@ use super::super::identity;
 use super::WAIT;
 use crate::config::{ServerConfig, ServerOverrides};
 use crate::startup::facade::runtime::{Ready, Running, Stop, probe, spawn};
-use crate::startup::facade::{AllowList, BudgetError, SdkError, Server};
+use crate::startup::facade::{AllowList, SdkError, Server};
 
 const CHILD_ENV: &str = "SHAAR_REAPING_CHILD";
 
@@ -44,8 +44,10 @@ const PANIC_ERR_CHILD: &str =
     "startup::facade::tests::direct::reaping::post_outcome_panic_after_err_child";
 const RACE_CHILD: &str =
     "startup::facade::tests::direct::reaping::concurrent_first_starts_create_one_supervisor_child";
-const THREADS_CHILD: &str =
-    "startup::facade::tests::direct::reaping::program_threads_is_still_refused_child";
+const THREADS_CHILD: &str = concat!(
+    "startup::facade::tests::direct::reaping::",
+    "program_threads_installs_at_attachment_child",
+);
 const EARLY_EXIT_CHILD: &str =
     "startup::facade::tests::direct::reaping::nothing_starts_before_admission_child";
 
@@ -571,29 +573,31 @@ async fn concurrent_first_starts_create_one_supervisor_child() {
 }
 
 #[test]
-fn program_threads_is_still_refused() {
+fn program_threads_installs_at_attachment() {
     run_child(THREADS_CHILD, "threads");
 }
 
-/// The typed `program_threads` refusal at attachment is unchanged.
-/// Catches: silently accepting a thread total while the executor is being
-/// reworked.
+/// The SDK config path accepts a valid `program_threads` total through
+/// `Server::from_config` (T=5 rides the same attachment transaction as
+/// `program_streams`), and a threads-only total gates no streams.
+/// Catches: silently refusing a valid thread total while the executor is
+/// being reworked.
 #[test]
 #[ignore = "runs only as a spawned child process"]
-fn program_threads_is_still_refused_child() {
+fn program_threads_installs_at_attachment_child() {
     assert_eq!(std::env::var(CHILD_ENV).as_deref(), Ok("threads"));
     let config = ServerConfig::from_text(
-        "target: 127.0.0.1:9\nbind: 127.0.0.1:0\nprogram_threads: 4\n",
+        "target: 127.0.0.1:9\nbind: 127.0.0.1:0\nprogram_threads: 5\n",
         &ServerOverrides::default(),
     )
     .expect("a valid server configuration");
-    let error = Server::from_config(config, identity(0xC5), AllowList::default())
-        .expect_err("program_threads is refused at attachment");
+    let server = Server::from_config(config, identity(0xC5), AllowList::default())
+        .expect("program_threads attaches at from_config");
     assert!(
-        matches!(&error, SdkError::Budget(BudgetError::ProgramThreadsRefused)),
-        "{error}"
+        !server.has_stream_budget(),
+        "a threads-only total never gates streams"
     );
-    assert!(error.to_string().contains("program_threads"), "{error}");
+    super::install::assert_threads_installed(0xC5);
 }
 
 #[test]

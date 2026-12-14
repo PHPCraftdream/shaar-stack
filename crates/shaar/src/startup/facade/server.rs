@@ -319,8 +319,9 @@ impl Server {
     ) -> Result<Self, SdkError> {
         let service = Service::Target(config.target());
         // One attachment per built Server: the budget is installed and the
-        // identity registered exactly once, here.
-        let budget = super::attach_config_budget(&config, &identity)?;
+        // identity registered exactly once, here. The SDK entry shares the
+        // refusing helper's transaction but ACCEPTS `program_threads`.
+        let budget = super::attach_sdk_config_budget(&config, &identity)?;
         Ok(Self {
             config,
             identity,
