@@ -129,7 +129,7 @@ fn role_new_attaches_program_streams_child() {
     );
     assert_eq!(
         ProgramBudget::install(ProgramTotals::new(NonZeroU32::new(7))).unwrap_err(),
-        BudgetError::ConflictingTotals,
+        BudgetError::ConflictingProgramStreams,
         "the installed total is the declared program_streams, not another"
     );
 }

@@ -33,6 +33,12 @@ pub(in crate::startup::facade) static TEST_LAYOUT: Mutex<Option<(usize, usize)>>
 static PHASE_LOG: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 /// Live and peak thread counts per probe class, with the observed thread ids.
 static CLASS_STATS: Mutex<BTreeMap<&'static str, ClassStats>> = Mutex::new(BTreeMap::new());
+/// Aggregate simultaneous SDK OS-thread lifetimes across ALL classes
+/// (supervisor, host, runtime workers and blocking threads, join helpers,
+/// roles). Blocking-closure receipts are not OS threads and are excluded.
+static SDK_THREADS_LIVE: AtomicUsize = AtomicUsize::new(0);
+/// The aggregate peak, read only after a joined teardown.
+static SDK_THREADS_PEAK: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Default)]
 struct ClassStats {
@@ -86,6 +92,17 @@ pub(in crate::startup::facade) fn note_thread_start(name: &str) {
     stats.seen.push(id);
     stats.starts += 1;
     stats.peak = stats.peak.max(stats.live.len());
+    let live = SDK_THREADS_LIVE.fetch_add(1, Ordering::SeqCst) + 1;
+    SDK_THREADS_PEAK.fetch_max(live, Ordering::SeqCst);
+}
+
+/// The aggregate peak of simultaneous SDK OS-thread lifetimes (receipts, not
+/// a timing oracle); meaningful only after every role, host and runtime is
+/// really joined. The supervisor publishes idle only after joining a
+/// helper's ACTUAL OS exit, so a restarted generation cannot overlap any
+/// helper, and the peak stays the honest bound at the generation boundary.
+pub(in crate::startup::facade) fn sdk_thread_peak() -> usize {
+    SDK_THREADS_PEAK.load(Ordering::SeqCst)
 }
 
 /// Signals that one named thread really ended (live-count receipt).
@@ -101,6 +118,7 @@ pub(in crate::startup::facade) fn note_thread_end(name: &str) {
     if let Some(stats) = classes.get_mut(class) {
         stats.live.retain(|live| *live != id);
     }
+    SDK_THREADS_LIVE.fetch_sub(1, Ordering::SeqCst);
 }
 
 /// The live/peak/starts receipt of one probe class, in a stable order.
@@ -143,6 +161,11 @@ pub(in crate::startup::facade) fn note_sizing(workers: usize, blocking: usize) {
 }
 
 static SIZING: Mutex<Option<(usize, usize)>> = Mutex::new(None);
+
+/// The last recorded `(workers, blocking)` sizing receipt.
+pub(in crate::startup::facade) fn sizing_receipt() -> Option<(usize, usize)> {
+    *SIZING.lock().expect("the sizing receipt is not poisoned")
+}
 
 /// Appends one lifecycle phase receipt (drained to the last 256 entries).
 pub(in crate::startup::facade) fn note_phase(phase: &'static str) {
@@ -373,6 +396,57 @@ pub(in crate::startup::facade) fn hold_before_host_exit() {
         .take();
     if let Some(receiver) = receiver {
         HOST_EXIT_GATE_ENTRIES.fetch_add(1, Ordering::SeqCst);
+        let _ = receiver.recv();
+    }
+}
+
+/// The test gate that parks the SUPERVISOR after it joined a flip-carrying
+/// join helper's actual OS exit and before it runs the flip, so a test can
+/// hold the supervisor's post-join, pre-flip state deterministically: the
+/// helper OS thread is provably gone (the join already returned), idle is
+/// not yet published, and no generation can restart while the gate is held.
+/// Dropping the armed guard releases the gate: an unwinding test can never
+/// leave the supervisor parked.
+static HELPER_JOIN_GATE: Mutex<Option<std::sync::mpsc::Receiver<()>>> = Mutex::new(None);
+/// Receipts of supervisor helper-join completions that reached the armed
+/// gate; the helper's OS join has ALREADY returned when this increments.
+pub(in crate::startup::facade) static HELPER_JOIN_COMPLETIONS: AtomicUsize = AtomicUsize::new(0);
+
+/// Arms the helper-join gate; the returned guard's Drop releases it.
+pub(in crate::startup::facade) fn arm_helper_join_gate() -> HelperJoinGate {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    HELPER_JOIN_GATE
+        .lock()
+        .expect("the helper join gate is not poisoned")
+        .replace(receiver);
+    HelperJoinGate(sender)
+}
+
+/// The RAII release side of the helper-join gate: dropping it opens the gate.
+pub(in crate::startup::facade) struct HelperJoinGate(std::sync::mpsc::Sender<()>);
+
+impl Drop for HelperJoinGate {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
+}
+
+/// Parks the SUPERVISOR at the armed gate after joining a flip-carrying
+/// helper's actual OS exit and before running its flip; a no-op when none
+/// is armed or when the helper carries no flip (only the host-join helper
+/// owns the teardown publication, so only it is held — the generation's
+/// idle flip cannot publish while held). The gate lock is released before
+/// the blocking wait.
+pub(in crate::startup::facade) fn hold_after_helper_join(carries_flip: bool) {
+    if !carries_flip {
+        return;
+    }
+    let receiver = HELPER_JOIN_GATE
+        .lock()
+        .expect("the helper join gate is not poisoned")
+        .take();
+    if let Some(receiver) = receiver {
+        HELPER_JOIN_COMPLETIONS.fetch_add(1, Ordering::SeqCst);
         let _ = receiver.recv();
     }
 }

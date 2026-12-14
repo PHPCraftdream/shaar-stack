@@ -55,7 +55,8 @@ struct GenInner {
 static GENERATION: Mutex<Option<GenInner>> = Mutex::new(None);
 /// Monotonic allocator of generation IDs, bumped at each reset to idle.
 static GENERATION_SEQ: AtomicU64 = AtomicU64::new(1);
-/// A crate-internal configured process thread total (`T`), never set by the public API.
+/// A configured process thread total (`T`), installed by the budget install
+/// before the first generation starts.
 static CONFIGURED_TOTAL: Mutex<Option<usize>> = Mutex::new(None);
 
 /// The live lifecycle phase; receipts-only, never a synchronization point.
@@ -114,8 +115,8 @@ fn lock() -> std::sync::MutexGuard<'static, Option<GenInner>> {
 }
 
 /// Installs a crate-internal process thread total; `false` when a different
-/// total was already configured. No production caller yet.
-#[cfg(test)]
+/// total was already configured. Called only from the budget install under
+/// the budget singleton mutex, so it never races a competing value.
 pub(crate) fn configure_total_threads(total: usize) -> bool {
     let mut configured = CONFIGURED_TOTAL
         .lock()
