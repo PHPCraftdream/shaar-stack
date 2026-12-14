@@ -163,18 +163,18 @@ def cargo_output_aliases(unit, artifact, package, target_dir, host, root_manifes
             return []
         if suffix is None:
             return reject()
-        if row.get('kind') == ['custom-build'] and row.get('name') == 'build-script-build' and crate == 'build_script_build' and types == ('bin',) and target_value is None and artifact.get('executable') is None:
+        if row.get('kind') == ['custom-build'] and re.fullmatch(r'build-script-[A-Za-z0-9_]+', row.get('name', '')) and crate == row['name'].replace('-', '_') and types == ('bin',) and target_value is None and artifact.get('executable') is None:
             base = package['name'] + suffix
             build_dir = target_root / 'debug/build' / base
             ext = '.exe' if 'windows' in host.lower() else ''
-            compiled, alias = build_dir / ('build_script_build' + suffix + ext), build_dir / ('build-script-build' + ext)
+            compiled, alias = build_dir / (crate + suffix + ext), build_dir / (row['name'] + ext)
             if out != build_dir or str(compiled) not in outputs:
                 return reject()
             pairs = [{'alias': str(alias), 'direct': str(compiled)}]
             expected = [str(alias)]
-            pdb = build_dir / ('build_script_build' + suffix + '.pdb')
+            pdb = build_dir / (crate + suffix + '.pdb')
             if ext and str(pdb) in outputs:
-                pdb_alias = build_dir / 'build_script_build.pdb'
+                pdb_alias = build_dir / (crate + '.pdb')
                 expected.append(str(pdb_alias))
                 pairs.append({'alias': str(pdb_alias), 'direct': str(pdb)})
             if filenames != expected:
