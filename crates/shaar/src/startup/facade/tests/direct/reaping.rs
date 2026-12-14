@@ -597,6 +597,7 @@ fn program_threads_installs_at_attachment_child() {
         !server.has_stream_budget(),
         "a threads-only total never gates streams"
     );
+    super::install::assert_threads_installed(0xC5);
 }
 
 #[test]

@@ -1,7 +1,6 @@
 //! The process-wide budget install and the configuration attachment contract
-//! (`attach_sdk_config_budget`, the SDK-only accepting config attachment); the
-//! install is a singleton, so every
-//! case runs in its own child process and the parent test process must never hold it.
+//! (`attach_sdk_config_budget` behind `Server::from_config`); the install is a singleton, so
+//! every case runs in its own child process and the parent test process must never hold it.
 //! Seed cohort: builder 0x4B, configuration cases 0x4C, 0x4D, 0x4F, 0x50,
 //! 0x52-0x54 plus free bytes 0x3B and 0x1B (the 0x4E and 0x51 slots moved off
 //! the role-tests cohort); race case 0xBC/0xBE; slowdown cases 0x56-0x58;
@@ -32,18 +31,12 @@ const FILE_FIRST_CONFLICT_CHILD: &str =
     "startup::facade::tests::direct::install::file_install_then_sdk_conflict_child";
 const WEIGHT_CONFLICT_CHILD: &str =
     "startup::facade::tests::direct::install::duplicate_identity_weight_conflict_child";
-const THREADS_CHILD: &str = concat!(
-    "startup::facade::tests::direct::install::",
-    "program_threads_installs_at_attachment_child",
-);
-const THREADS_FILE_CHILD: &str = concat!(
-    "startup::facade::tests::direct::install::",
-    "file_config_installs_program_threads_child",
-);
-const THREADS_PASSWORD_CHILD: &str = concat!(
-    "startup::facade::tests::direct::install::",
-    "password_file_config_installs_program_threads_child",
-);
+const THREADS_CHILD: &str =
+    "startup::facade::tests::direct::install::config_threads_installs_child";
+const THREADS_FILE_CHILD: &str =
+    "startup::facade::tests::direct::install::file_config_threads_installs_child";
+const THREADS_PASSWORD_CHILD: &str =
+    "startup::facade::tests::direct::install::password_file_threads_installs_child";
 const FILE_UNCAPPED_CHILD: &str =
     "startup::facade::tests::direct::install::file_config_without_budget_fields_is_uncapped_child";
 const FILE_STREAMS_CHILD: &str =
@@ -86,6 +79,16 @@ fn config_with(extra: &str) -> ServerConfig {
 
 pub(super) fn from_config(seed: u8, extra: &str) -> Result<Server, SdkError> {
     Server::from_config(config_with(extra), identity(seed), AllowList::default())
+}
+
+/// A DIFFERENT second thread total conflicts typed: the first total (5) was installed.
+pub(super) fn assert_threads_installed(seed: u8) {
+    let error = from_config(seed, "program_threads: 6\n")
+        .expect_err("a different thread total conflicts");
+    assert!(
+        matches!(&error, SdkError::Budget(BudgetError::ConflictingProgramThreads)),
+        "{error}"
+    );
 }
 
 /// Writes `server.key`, an empty (comment-only) allowlist file and a ktav config
@@ -158,17 +161,17 @@ fn duplicate_identity_weight_conflict_is_refused() {
 }
 
 #[test]
-fn program_threads_installs_at_attachment() {
+fn config_threads_installs() {
     run_child(THREADS_CHILD, "threads");
 }
 
 #[test]
-fn file_config_installs_program_threads() {
+fn file_config_threads_installs() {
     run_child(THREADS_FILE_CHILD, "threads-file");
 }
 
 #[test]
-fn password_file_config_installs_program_threads() {
+fn password_file_threads_installs() {
     run_child(THREADS_PASSWORD_CHILD, "threads-password");
 }
 
@@ -499,29 +502,30 @@ fn duplicate_identity_weight_conflict_child() {
     assert!(error.to_string().contains("weight"), "{error}");
 }
 
-/// A valid `program_threads` total is ACCEPTED at attachment: the Server
-/// builds and a threads-only total gates no streams.
+/// A valid `program_threads` total is ACCEPTED at attachment and installed: a
+/// threads-only total gates no streams, a different second total conflicts.
 #[test]
 #[ignore = "runs only as a spawned child process"]
-fn program_threads_installs_at_attachment_child() {
+fn config_threads_installs_child() {
     assert_eq!(std::env::var(CHILD_ENV).as_deref(), Ok("threads"));
     let server = from_config(0x52, "program_threads: 5\n").expect("the total attaches");
     assert!(!server.has_stream_budget(), "no stream gate");
+    assert_threads_installed(0x52);
 }
 
 #[tokio::test]
 #[ignore = "runs only as a spawned child process"]
-async fn file_config_installs_program_threads_child() {
+async fn file_config_threads_installs_child() {
     assert_eq!(std::env::var(CHILD_ENV).as_deref(), Ok("threads-file"));
     let dir = FixtureDir::new();
     let path = write_server_files(&dir.0, "program_threads: 5\n").await;
-    let server = Server::from_config_file(&path).await.unwrap();
-    assert!(!server.has_stream_budget(), "no stream gate");
+    let _server = Server::from_config_file(&path).await.unwrap();
+    assert_threads_installed(0x53);
 }
 
 #[tokio::test]
 #[ignore = "runs only as a spawned child process"]
-async fn password_file_config_installs_program_threads_child() {
+async fn password_file_threads_installs_child() {
     assert_eq!(std::env::var(CHILD_ENV).as_deref(), Ok("threads-password"));
     let dir = FixtureDir::new();
     let path = write_server_files(&dir.0, "program_threads: 5\n").await;
@@ -534,10 +538,10 @@ async fn password_file_config_installs_program_threads_child() {
         .await
         .unwrap();
     // The accepted attachment proves the key opened and the allowlist loaded.
-    let server = Server::from_config_file_with_password(&path, "pw")
+    let _server = Server::from_config_file_with_password(&path, "pw")
         .await
         .unwrap();
-    assert!(!server.has_stream_budget(), "no stream gate");
+    assert_threads_installed(0x54);
 }
 
 #[tokio::test]

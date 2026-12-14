@@ -61,7 +61,8 @@ pub enum BudgetError {
     WeightSumOverflow,
     /// An explicit `program_streams` value conflicts with the installed totals.
     ConflictingProgramStreams,
-    /// `program_threads` was configured; the field is not enforced in this version.
+    /// `program_threads` was configured on the role or binary path, which cannot honour a
+    /// thread total yet (the SDK `Server::from_config*` accepts it).
     ProgramThreadsRefused,
     /// A declared `program_threads` conflicts with the installed thread total.
     ConflictingProgramThreads,
