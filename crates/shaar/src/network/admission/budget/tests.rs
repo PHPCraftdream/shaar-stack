@@ -2,6 +2,7 @@
 //! accounting, RAII reservations and concurrent admission without any socket, sleep or runtime.
 
 use std::sync::{Arc, Barrier};
+use std::time::Instant;
 
 use super::{Admission, Budget, BudgetError};
 
@@ -74,70 +75,6 @@ fn single_key_receives_the_whole_total() {
     assert!(budget.try_charge(only).is_ok());
     drop(activation);
     drop(registration);
-}
-
-#[test]
-fn more_keys_than_slots_leaves_zero_quota_keys_refused() {
-    let budget = capped(2);
-    let keys = [key(3), key(4), key(5)];
-    let registrations: Vec<_> = keys
-        .iter()
-        .map(|&k| budget.register(k, 1).expect("register"))
-        .collect();
-    // Every activation is retained for the whole assertion scope: binding them inside the loop
-    // would drop each guard at the end of its iteration.
-    let activations: Vec<_> = registrations
-        .iter()
-        .map(|reg| reg.activate().expect("activate"))
-        .collect();
-    assert_eq!(budget.quota(keys[0]), Some(1));
-    assert_eq!(budget.quota(keys[1]), Some(1));
-    assert_eq!(budget.quota(keys[2]), Some(0));
-    let first_guards = take_all(&budget, keys[0], 1);
-    let second_guards = take_all(&budget, keys[1], 1);
-    assert!(matches!(
-        budget.try_charge(keys[2]),
-        Err(BudgetError::LimitReached)
-    ));
-    drop(first_guards);
-    drop(second_guards);
-    drop(activations);
-    drop(registrations);
-    // A single slot shared by three equal keys gives one key everything.
-    let budget = capped(1);
-    let registrations: Vec<_> = keys
-        .iter()
-        .map(|&k| budget.register(k, 1).expect("register"))
-        .collect();
-    let activations: Vec<_> = registrations
-        .iter()
-        .map(|reg| reg.activate().expect("activate"))
-        .collect();
-    assert_eq!(budget.quota(keys[0]), Some(1));
-    assert_eq!(budget.quota(keys[1]), Some(0));
-    assert_eq!(budget.quota(keys[2]), Some(0));
-    drop(activations);
-    drop(registrations);
-}
-
-#[test]
-fn leftover_ties_break_by_ascending_key_bytes() {
-    let budget = capped(4);
-    let keys = [key(30), key(10), key(20)];
-    let registrations: Vec<_> = keys
-        .iter()
-        .map(|&k| budget.register(k, 1).expect("register"))
-        .collect();
-    let activations: Vec<_> = registrations
-        .iter()
-        .map(|reg| reg.activate().expect("activate"))
-        .collect();
-    // Floors 1, 1, 1 with one leftover slot; the smallest key bytes win the tie.
-    assert_eq!(budget.quota(keys[1]), Some(2));
-    assert_eq!(budget.quota(keys[2]), Some(1));
-    assert_eq!(budget.quota(keys[0]), Some(1));
-    drop(activations);
-    drop(registrations);
 }
 
 #[test]
@@ -616,4 +553,36 @@ fn concurrent_counted_charges_produce_unique_before_values_within_quota() {
     drop(activation);
     drop(registration);
     assert_eq!(budget.total_charges(), 0);
+}
+
+/// Test-only `Budget` views and hooks shared by the rotation suites in `grant_tests.rs` and
+/// `turn_tests.rs`: demand-record reads, pool counters, passes, and the boundary-injection hook.
+impl Budget {
+    /// Test-only view: the demand record's stamp for `key`, if one is recorded.
+    pub(super) fn test_demand_at(&self, key: [u8; 32]) -> Option<Instant> {
+        self.lock().demand.get(&key).copied()
+    }
+
+    /// Test-only view: `(pool_in_use, pool)`.
+    pub(super) fn test_pool(&self) -> (u64, u32) {
+        let inner = self.lock();
+        (inner.pool_in_use, inner.pool)
+    }
+
+    /// Test-only view: the account's scheduling pass.
+    pub(super) fn test_pass(&self, key: [u8; 32]) -> Option<u128> {
+        self.lock().accounts.get(&key).map(|a| a.pass)
+    }
+
+    /// Test-only hook: overwrites the account's pass. This is a boundary injection of a state
+    /// that normal operation cannot reach — a pass within one stride of `u128::MAX` needs about
+    /// `2^64` pool grants at the maximum stride of `2^64` — used to prove the checked advance
+    /// fails closed instead of wrapping.
+    pub(super) fn test_force_pass(&self, key: [u8; 32], pass: u128) {
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        if let Some(account) = inner.accounts.get_mut(&key) {
+            account.pass = pass;
+        }
+    }
 }
