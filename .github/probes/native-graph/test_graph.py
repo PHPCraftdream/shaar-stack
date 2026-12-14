@@ -681,7 +681,7 @@ class GraphTests(unittest.TestCase):
 
     def test_pq_route_rejects_required_feature_and_edge_drift(self):
         cases = (
-            ("shaar -> rustls", lambda d, n: n["shaar"]["deps"].remove(next(e for e in n["shaar"]["deps"] if e["pkg"] == "rustls"))),
+            ("required package must resolve uniquely in normal graph: rustls=0.23.46", lambda d, n: n["shaar"]["deps"].remove(next(e for e in n["shaar"]["deps"] if e["pkg"] == "rustls"))),
             ("rustls -> aws-lc-rs", lambda d, n: next(e for e in n["rustls"]["deps"] if e["pkg"] == "aws-lc-rs").update(dep_kinds=[{"kind": "dev"}])),
             ("aws-lc-rs -> aws-lc-sys", lambda d, n: n["aws-lc-rs"]["deps"].clear()),
             ("rustls PQ features", lambda d, n: n["rustls"]["features"].remove("aws_lc_rs")),

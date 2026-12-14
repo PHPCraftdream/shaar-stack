@@ -412,9 +412,11 @@ class U2ClosureBindingTests(unittest.TestCase):
                      "target": {"deps": []}}
             return (None, packages, nodes, {"id": "shaar"}, dict(feats), {}, {}, "")
 
-        control = parsed({old["url"]: ("default",), old["form_urlencoded"]: ()}, "3.0.9")
-        candidate = parsed({new["url"]: ("default",), new["form_urlencoded"]: (),
-                            new["serde_json"]: (), **closure}, "2.0.119")
+        # The exact reviewed sets: every old identity in the control, every new one in the candidate.
+        old_set = {key: () for key, _ in ygg.U2_PAIRS.values() if key[:2] not in ygg.CLOSURE}
+        control = parsed({**old_set, old["url"]: ("default",)}, "3.0.9")
+        candidate = parsed({**{key: () for key in new.values()}, new["url"]: ("default",),
+                            **closure}, "2.0.119")
         units = {"approved_route": [], "candidate": []}
         features._candidate_matches_control(
             {"approved_route": control, "candidate": candidate}, units)
@@ -519,10 +521,6 @@ class U2RustlsPqFeatureTests(unittest.TestCase):
                 "dependencies": [], "owner": "shaar-ygg"}
 
     @staticmethod
-    def _parsed(feats):
-        return (None, {}, {}, None, dict(feats), {}, {}, "")
-
-    @staticmethod
     def _closure():
         closure = {key + (graph.REGISTRY + ":" + checksum,): ()
                    for key, checksum in ygg.REG.items()}
@@ -539,8 +537,7 @@ class U2RustlsPqFeatureTests(unittest.TestCase):
     def test_aws_lc_rs_addition_passes_metadata_and_units(self):
         control = {self._RUSTLS: self._CONTROL}
         candidate = {**self._closure(), self._RUSTLS: ("aws_lc_rs",) + self._CONTROL}
-        self.assertEqual(ygg.reduce_metadata(self._parsed(control),
-                                             self._parsed(candidate)), control)
+        self.assertEqual(ygg.reduce_metadata(control, candidate), control)
         ygg.check_units([self._unit(self._CONTROL)],
                         [self._unit(("aws_lc_rs",) + self._CONTROL)])
 
@@ -550,7 +547,7 @@ class U2RustlsPqFeatureTests(unittest.TestCase):
         candidate = {**self._closure(), self._RUSTLS: feats}
         with self.assertRaisesRegex(
                 ValueError, r"unapproved feature change: rustls \+prefer-post-quantum -"):
-            ygg.reduce_metadata(self._parsed(control), self._parsed(candidate))
+            ygg.reduce_metadata(control, candidate)
         with self.assertRaisesRegex(
                 ValueError, r"unapproved unit feature change: rustls@0.23.46 rustls target "
                             r"\+prefer-post-quantum -"):
@@ -561,7 +558,7 @@ class U2RustlsPqFeatureTests(unittest.TestCase):
         control = {self._CHANGED: self._CONTROL}
         candidate = {**self._closure(), self._CHANGED: ("aws_lc_rs",) + self._CONTROL}
         with self.assertRaisesRegex(ValueError, self._source_message(self._CHANGED)):
-            ygg.reduce_metadata(self._parsed(control), self._parsed(candidate))
+            ygg.reduce_metadata(control, candidate)
         with self.assertRaisesRegex(ValueError, self._source_message(self._CHANGED)):
             ygg.check_units([self._unit(self._CONTROL, self._CHANGED)],
                             [self._unit(("aws_lc_rs",) + self._CONTROL, self._CHANGED)])
