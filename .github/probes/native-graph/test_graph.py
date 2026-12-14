@@ -170,7 +170,7 @@ class GraphTests(unittest.TestCase):
         import json
         import tempfile
         from unittest import mock
-        import ci
+        import ci, precise.updates as updates
 
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -186,6 +186,7 @@ class GraphTests(unittest.TestCase):
                 {"name": "shaar", "version": "0.1.0", "dependencies": ["route", "tracing"]},
                 {"name": "route", "version": "1.0.0", "source": graph.REGISTRY, "checksum": "route", "dependencies": ["tracing"]},
                 {"name": "tracing", "version": "0.1.44", "source": graph.REGISTRY, "checksum": "trace", "dependencies": []},
+                *[dict(record) for record in updates.U2_ADDED_PACKAGES.values()],
             ]
             consumer_packages = [copy.deepcopy(package) for package in product_packages]
             consumer_packages[0]["dependencies"].remove("tracing")
@@ -521,17 +522,13 @@ class GraphTests(unittest.TestCase):
         after["package"].append({"name": "unknown-transitive", "version": "2.3.4", "dependencies": []})
         with self.assertRaisesRegex(ValueError, "unknown-transitive.*2.3.4.*path"):
             graph.audit_lock_delta(self.toml(before), self.toml(after))
-
-    def test_lock_rejects_unrelated_mutation(self):
-        before = self.lock()
         after = copy.deepcopy(before)
         after["package"][1]["checksum"] = "changed"
         with self.assertRaisesRegex(ValueError, "unchanged lock identity"):
             graph.audit_lock_delta(self.toml(before), self.toml(after))
 
     def metadata(self):
-        pins = {**graph.REQUIRED_NORMAL, "iroh": "1.3.0", "iroh-base": "1.3.0", "noq": "1.3.0",
-                "noq-proto": "1.3.0", "noq-udp": "1.3.0"}
+        pins = dict(graph.REQUIRED_NORMAL)
         names = ["shaar", *pins, "consumer"]
         versions = {"shaar": "0.1.0", **pins, "consumer": "0.0.0"}
         paths = {}
@@ -543,19 +540,20 @@ class GraphTests(unittest.TestCase):
                      "manifest_path": paths.get(name, f"/registry/{name}/Cargo.toml"),
                      "source": graph.REGISTRY if name not in paths else None} for name in names]
         target = 'cfg(not(all(target_family = "wasm", target_os = "unknown")))'
+        features_by_name = {"tokio": ["fs", "io-util", "rt", "sync", "time", "net", "macros"],
+                            "iroh": ["tls-ring", "unstable-custom-transports"],
+                            "iroh-base": ["key", "relay"],
+                            "rustls": ["aws_lc_rs", "ring", "std", "tls12"]}
         next(p for p in packages if p["name"] == "n0-future")["dependencies"] = [
             {"name": "tokio", "kind": None, "target": target, "source": graph.REGISTRY,
              "req": "^1.28", "features": ["rt", "time", "macros"]},
             {"name": "tokio", "kind": "dev", "target": target, "source": graph.REGISTRY,
              "req": "^1.28", "features": ["test-util"]},
         ]
-        nodes = [{"id": name, "features": [], "deps": []} for name in names]
-        features_by_name = {"tokio": ["fs", "io-util", "rt", "sync", "time", "net", "macros"],
-                            "iroh": ["tls-ring", "unstable-custom-transports"],
-                            "iroh-base": ["key", "relay"]}
-        for node in nodes:
-            node["features"] = features_by_name.get(node["id"], [])
+        nodes = [{"id": name, "features": features_by_name.get(name, []), "deps": []}
+                 for name in names]
         by_id = {node["id"]: node for node in nodes}
+
         def edge(owner, dep):
             by_id[owner]["deps"].append({"pkg": dep, "dep_kinds": [{"kind": None}]})
         edge("consumer", "shaar")
@@ -564,6 +562,8 @@ class GraphTests(unittest.TestCase):
         for dep in ("iroh-base", "iroh-dns", "n0-mainline"):
             edge("iroh-mainline-address-lookup", dep)
         edge("n0-mainline", "serde_bencode")
+        edge("rustls", "aws-lc-rs")
+        edge("aws-lc-rs", "aws-lc-sys")
         edge("iroh", "n0-future")
         edge("n0-future", "tokio")
         return {"packages": packages, "workspace_members": ["consumer"],
@@ -571,15 +571,11 @@ class GraphTests(unittest.TestCase):
 
     def reviewed_metadata(self):
         data = self.metadata()
-        reviewed = [
-            ("crc", "3.4.0", "registry+https://github.com/rust-lang/crates.io-index"),
-            ("crc-catalog", "2.5.0", "registry+https://github.com/rust-lang/crates.io-index"),
-            ("dyn-clone", "1.0.20", "registry+https://github.com/rust-lang/crates.io-index"),
-        ]
+        reviewed = [("crc", "3.4.0"), ("crc-catalog", "2.5.0"), ("dyn-clone", "1.0.20")]
         packages = data["packages"]
         nodes = data["resolve"]["nodes"]
-        for name, version, source in reviewed:
-            packages.append({"id": name, "name": name, "version": version, "source": source,
+        for name, version in reviewed:
+            packages.append({"id": name, "name": name, "version": version, "source": graph.REGISTRY,
                              "manifest_path": f"/registry/{name}/Cargo.toml"})
             nodes.append({"id": name, "features": [], "deps": []})
         by_id = {node["id"]: node for node in nodes}
@@ -596,13 +592,14 @@ class GraphTests(unittest.TestCase):
         nodes = {node["id"]: node for node in data["resolve"]["nodes"]}
         self.assertFalse({"crc", "crc-catalog", "dyn-clone"} &
                          {edge["pkg"] for edge in nodes["shaar"]["deps"]})
-        graph.audit_normal_metadata(data, Path("/generated"), normal_consumer=True)
+        result = graph.audit_normal_metadata(data, Path("/generated"), normal_consumer=True)
+        self.assertTrue(set(graph.REQUIRED_NORMAL) <= result["normal_packages"])
 
     def test_reviewed_normal_edges_reject_mutations(self):
         mutations = [
-            ("missing-crc-route", lambda data, nodes: nodes["n0-mainline"]["deps"].remove(next(e for e in nodes["n0-mainline"]["deps"] if e["pkg"] == "crc"))),
-            ("missing-dyn-route", lambda data, nodes: nodes["n0-mainline"]["deps"].remove(next(e for e in nodes["n0-mainline"]["deps"] if e["pkg"] == "dyn-clone"))),
-            ("missing-catalog-route", lambda data, nodes: nodes["crc"]["deps"].clear()),
+            ("missing-crc-route", lambda data, nodes: (nodes["n0-mainline"]["deps"].remove(next(e for e in nodes["n0-mainline"]["deps"] if e["pkg"] == "crc")), nodes["shaar"]["deps"].append({"pkg": "crc", "dep_kinds": [{"kind": None}]}))),
+            ("missing-dyn-route", lambda data, nodes: (nodes["n0-mainline"]["deps"].remove(next(e for e in nodes["n0-mainline"]["deps"] if e["pkg"] == "dyn-clone")), nodes["shaar"]["deps"].append({"pkg": "dyn-clone", "dep_kinds": [{"kind": None}]}))),
+            ("missing-catalog-route", lambda data, nodes: (nodes["crc"]["deps"].clear(), nodes["shaar"]["deps"].append({"pkg": "crc-catalog", "dep_kinds": [{"kind": None}]}))),
             ("dev-edge-crc", lambda data, nodes: next(e for e in nodes["n0-mainline"]["deps"] if e["pkg"] == "crc").update(dep_kinds=[{"kind": "dev"}])),
             ("dev-edge-dyn", lambda data, nodes: next(e for e in nodes["n0-mainline"]["deps"] if e["pkg"] == "dyn-clone").update(dep_kinds=[{"kind": "dev"}])),
             ("dev-edge-catalog", lambda data, nodes: next(e for e in nodes["crc"]["deps"] if e["pkg"] == "crc-catalog").update(dep_kinds=[{"kind": "dev"}])),
@@ -616,9 +613,6 @@ class GraphTests(unittest.TestCase):
             data = self.reviewed_metadata()
             nodes = {node["id"]: node for node in data["resolve"]["nodes"]}
             mutate(data, nodes)
-            if label.startswith("missing-"):
-                shortcut = "crc" if label == "missing-crc-route" else "dyn-clone" if label == "missing-dyn-route" else "crc-catalog"
-                nodes["shaar"]["deps"].append({"pkg": shortcut, "dep_kinds": [{"kind": None}]})
             with self.subTest(mutation=label), self.assertRaises(ValueError):
                 graph.audit_reviewed_normal_edges(data)
 
@@ -634,19 +628,15 @@ class GraphTests(unittest.TestCase):
         del future["source"]
         del future["checksum"]
         graph.audit_lock_delta(self.toml(before), self.toml(after))
-        changed_before = copy.deepcopy(before)
-        next(item for item in changed_before['package'] if item['name'] == 'n0-future')['checksum'] = '0' * 64
-        with self.assertRaises(ValueError):
-            graph.audit_lock_delta(self.toml(changed_before), self.toml(after))
-
         mutations = (
-            lambda data: next(item for item in data["package"] if item["name"] == "n0-future").update(checksum="wrong"),
-            lambda data: next(item for item in data["package"] if item["name"] == "n0-future")["dependencies"].append("extra"),
-            lambda data: next(item for item in data["package"] if item["name"] == "n0-future").update(checksum="e2ab99dfb861450e68853d34ae665243a88b8c493d01ba957321a1e9b2312bbe"),
+            (before, lambda item: item.update(checksum="0" * 64)),
+            (after, lambda item: item.update(checksum="wrong")),
+            (after, lambda item: item["dependencies"].append("extra")),
+            (after, lambda item: item.update(checksum="e2ab99dfb861450e68853d34ae665243a88b8c493d01ba957321a1e9b2312bbe")),
         )
-        for mutate in mutations:
-            changed = copy.deepcopy(after)
-            mutate(changed)
+        for side, mutate in mutations:
+            changed = copy.deepcopy(side)
+            mutate(next(item for item in changed["package"] if item["name"] == "n0-future"))
             with self.assertRaises(ValueError):
                 graph.audit_lock_delta(self.toml(before), self.toml(changed))
 
@@ -664,23 +654,17 @@ class GraphTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 graph.audit_normal_metadata(data, Path("/generated"), normal_consumer=True)
 
-    def test_normal_consumer_graph_accepts_isolated_root_and_package_paths(self):
-        result = graph.audit_normal_metadata(self.metadata(), Path("/generated"), normal_consumer=True)
-        self.assertTrue(set(graph.REQUIRED_NORMAL) <= result["normal_packages"])
-
     def test_graph_rejects_wrong_source_version_path_and_missing_edge(self):
-        for mutation in ("source", "version", "path", "edge"):
+        mutations = {
+            "source": lambda package, nodes: package.update(source=graph.REGISTRY),
+            "version": lambda package, nodes: package.update(version="0.8.0"),
+            "path": lambda package, nodes: package.update(manifest_path="/wrong/Cargo.toml"),
+            "edge": lambda package, nodes: nodes["iroh-mainline-address-lookup"].update(deps=[]),
+        }
+        for mutation, mutate in mutations.items():
             data = self.metadata()
-            package = next(item for item in data["packages"] if item["name"] == "n0-mainline")
-            if mutation == "source":
-                package["source"] = graph.REGISTRY
-            elif mutation == "version":
-                package["version"] = "0.8.0"
-            elif mutation == "path":
-                package["manifest_path"] = "/wrong/Cargo.toml"
-            else:
-                by_id = {node["id"]: node for node in data["resolve"]["nodes"]}
-                by_id["iroh-mainline-address-lookup"]["deps"] = []
+            nodes = {node["id"]: node for node in data["resolve"]["nodes"]}
+            mutate(next(item for item in data["packages"] if item["name"] == "n0-mainline"), nodes)
             with self.subTest(mutation=mutation), self.assertRaises(ValueError):
                 graph.audit_normal_metadata(data, Path("/generated"), normal_consumer=True)
 
@@ -693,6 +677,22 @@ class GraphTests(unittest.TestCase):
             data = self.metadata()
             next(node for node in data["resolve"]["nodes"] if node["id"] == package)["features"].append(feature)
             with self.assertRaisesRegex(ValueError, feature):
+                graph.audit_normal_metadata(data, Path("/generated"), normal_consumer=True)
+
+    def test_pq_route_rejects_required_feature_and_edge_drift(self):
+        cases = (
+            ("shaar -> rustls", lambda d, n: n["shaar"]["deps"].remove(next(e for e in n["shaar"]["deps"] if e["pkg"] == "rustls"))),
+            ("rustls -> aws-lc-rs", lambda d, n: next(e for e in n["rustls"]["deps"] if e["pkg"] == "aws-lc-rs").update(dep_kinds=[{"kind": "dev"}])),
+            ("aws-lc-rs -> aws-lc-sys", lambda d, n: n["aws-lc-rs"]["deps"].clear()),
+            ("rustls PQ features", lambda d, n: n["rustls"]["features"].remove("aws_lc_rs")),
+            ("rustls PQ features", lambda d, n: n["rustls"]["features"].remove("ring")),
+            ("required package must resolve uniquely in normal graph: aws-lc-rs=1.18.2", lambda d, n: next(p for p in d["packages"] if p["name"] == "aws-lc-rs").update(version="1.18.3")),
+            ("PQ registry package must resolve uniquely at its pin: aws-lc-rs=1.18.2", lambda d, n: next(p for p in d["packages"] if p["name"] == "aws-lc-rs").update(source=None)),
+        )
+        for message, mutate in cases:
+            data = self.metadata()
+            mutate(data, {node["id"]: node for node in data["resolve"]["nodes"]})
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
                 graph.audit_normal_metadata(data, Path("/generated"), normal_consumer=True)
 
 

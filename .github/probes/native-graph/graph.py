@@ -83,6 +83,7 @@ GENERATED_PATHS = {
     "iroh-dns": "target/native-graph/iroh-dns-1.3.0",
     "n0-future": "target/native-graph/n0-future-0.3.2",
     "multibase": "target/native-graph/multibase-0.9.3",
+    "noq": "target/backend/noq/noq-1.3.0",
 }
 ALLOWED_ADDITIONS = {
     ("iroh-mainline-address-lookup", "0.6.1", "path"),
@@ -111,7 +112,8 @@ REQUIRED_NORMAL = {"iroh-mainline-address-lookup": "0.6.1", "n0-mainline": "0.7.
                    "serde_bencode": "0.2.4", "iroh-dns": "1.3.0", "tokio": "1.54.1",
                    "serde": "1.0.229", "noq-udp": "1.3.0", "iroh": "1.3.0",
                    "iroh-base": "1.3.0", "noq": "1.3.0", "noq-proto": "1.3.0", "n0-future": "0.3.2",
-                   "multibase": "0.9.3"}
+                   "multibase": "0.9.3", "rustls": "0.23.46", "aws-lc-rs": "1.18.2",
+                   "aws-lc-sys": "0.46.0"}
 
 
 # Standalone Yggdrasil core crate and its prepared source stay outside the product workspace.
@@ -423,10 +425,71 @@ def _normal_kinds(dep: dict) -> bool:
     return any(kind.get("kind") is None for kind in dep.get("dep_kinds", []))
 
 
+# PQ-S1: the SDK's post-quantum TLS lane. Both captures showed a direct normal
+# shaar -> rustls edge with the aws_lc_rs and ring features active and the normal
+# rustls -> aws-lc-rs -> aws-lc-sys route. The full ordered feature vectors of
+# rustls were not extractable, so no feature beyond these two is required.
+PQ_REGISTRY = {"rustls": "0.23.46", "aws-lc-rs": "1.18.2", "aws-lc-sys": "0.46.0"}
+PQ_ROUTE = (("shaar", "rustls", "normal shaar -> rustls 0.23.46 edge is missing"),
+            ("rustls", "aws-lc-rs", "normal rustls -> aws-lc-rs edge is missing"),
+            ("aws-lc-rs", "aws-lc-sys", "normal aws-lc-rs -> aws-lc-sys edge is missing"))
+PQ_RUSTLS_FEATURES = frozenset({"aws_lc_rs", "ring"})
+
+
+def audit_pq_route(by_name: dict[str, list[dict]], nodes: dict[str, dict], shaar_id: str) -> None:
+    """Bind the exact normal shaar -> rustls -> aws-lc-rs -> aws-lc-sys route."""
+    ids = {}
+    for name, version in PQ_REGISTRY.items():
+        candidates = by_name.get(name, [])
+        if (len(candidates) != 1 or candidates[0].get("version") != version
+                or candidates[0].get("source") != REGISTRY):
+            raise ValueError(f"PQ registry package must resolve uniquely at its pin: {name}={version}")
+        ids[name] = candidates[0]["id"]
+
+    def normal_targets(owner_id):
+        return {dep["pkg"] for dep in nodes[owner_id].get("deps", []) if _normal_kinds(dep)}
+
+    for owner, target, message in PQ_ROUTE:
+        if ids[target] not in normal_targets(shaar_id if owner == "shaar" else ids[owner]):
+            raise ValueError(message)
+    missing = sorted(PQ_RUSTLS_FEATURES - set(nodes[ids["rustls"]].get("features", [])))
+    if missing:
+        raise ValueError(f"rustls PQ features missing: {missing}")
+
+
 def _prove_dev_projection(owner_identity, target_identity, context, *, target_retained=False) -> dict:
     from baseline.projection import prove_dev_projection
     return prove_dev_projection(owner_identity, target_identity, context, target_retained=target_retained,
                                 registry=REGISTRY, generated_paths=GENERATED_PATHS)
+
+
+def audit_u2_product_lock(product_bytes: bytes) -> None:
+    """Bind the candidate product lock to the exact reviewed U2 identity set.
+
+    This is a candidate-root-only audit: the pinned baseline and approved-route
+    control locks legitimately retain the old U2 versions, so the three-role
+    historical comparison must never invoke it.
+    """
+    product = lock_packages(tomllib.loads(product_bytes.decode("utf-8")))
+    updates = _load_updates()
+    reviewed_u2 = set(updates.U2_ADDED_PACKAGES)
+    # Presence is decided by the moved package names, never by an exact triple
+    # match: a simultaneous version rewrite of every moved package would else
+    # leave both triples empty and admit a wrong identity set. Absence is never
+    # a skip: this helper is only called on the candidate product lock, so a
+    # product with no moved U2 names must fail the exact-set check below.
+    moved_names = {key[0] for key in reviewed_u2 | set(updates.U2_REMOVED_PACKAGES)}
+    u2_present = {key for key in product if key[0] in moved_names}
+    u2_new = u2_present & reviewed_u2
+    if u2_new != reviewed_u2:
+        raise ValueError("U2 product lock must carry exactly the reviewed added identity set: "
+                         f"{sorted(u2_new)}")
+    lingering = sorted(u2_present - reviewed_u2)
+    if lingering:
+        raise ValueError(f"U2 removed identity still in the product lock: {lingering}")
+    for key, record in updates.U2_ADDED_PACKAGES.items():
+        if product[key] != record:
+            raise ValueError(f"U2 product lock record mismatch: {key}")
 
 
 def audit_consumer_lock(product_bytes: bytes, consumer_bytes: bytes, *, projection_context=None) -> dict[str, list[tuple[str, str, str]]]:
@@ -532,6 +595,7 @@ def audit_normal_metadata(metadata: dict, generated_root: Path, *, normal_consum
     needed_direct = {"iroh-mainline-address-lookup", "n0-mainline", "iroh-dns"}
     if not needed_direct <= direct:
         raise ValueError(f"missing direct normal SDK edges: {sorted(needed_direct - direct)}")
+    audit_pq_route(by_name, nodes, shaar["id"])
     adapter_id = by_name["iroh-mainline-address-lookup"][0]["id"]
     mainline_id = by_name["n0-mainline"][0]["id"]
     parser_id = by_name["serde_bencode"][0]["id"]
