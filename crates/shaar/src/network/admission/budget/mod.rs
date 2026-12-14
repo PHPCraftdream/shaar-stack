@@ -367,56 +367,6 @@ impl Budget {
         })
     }
 
-    /// Read-only registration-compatibility probe: mirrors `register`'s own
-    /// refusal rules (a zero weight, a different weight on a reserved
-    /// account, a registered-sum overflow) without reserving anything, so a
-    /// caller can validate a whole transaction before its first mutation.
-    ///
-    /// Guarantee: EXACT for every writer that participates in the process
-    /// budget transaction, because they all serialize on the budget
-    /// singleton mutex while probing and registering. It is advisory for an
-    /// out-of-band registration on a shared isolated handle: `register`
-    /// re-checks atomically under the registry's own lock and still refuses
-    /// (writing nothing), so the transaction's failure modes are unchanged —
-    /// only the earlier, cheaper refusal point is not provably the one that
-    /// fires.
-    pub(crate) fn check_registration(&self, key: [u8; 32], weight: u32) -> Result<(), BudgetError> {
-        let inner = self.lock();
-        if weight == 0 {
-            return Err(BudgetError::ZeroWeight);
-        }
-        let same_weight_reserved = matches!(
-            inner.accounts.get(&key),
-            Some(account) if account.reserved && account.weight == weight,
-        );
-        if let Some(account) = inner.accounts.get(&key)
-            && account.reserved
-            && account.weight != weight
-        {
-            return Err(BudgetError::ConflictingWeight);
-        }
-        if !same_weight_reserved && inner.registered_weight_sum + u64::from(weight) > MAX_WEIGHT_SUM
-        {
-            return Err(BudgetError::WeightSumOverflow);
-        }
-        Ok(())
-    }
-
-    /// Whether the first activation sealed the total: a sealed budget refuses
-    /// `set_total`, so a caller planning a total change can pre-validate.
-    /// Read-only, and advisory in the same sense as
-    /// [`Budget::check_registration`]: the facade's activation path
-    /// (`ServerBudget::activate_for_role`) seals only under the budget
-    /// singleton lock, so it cannot interleave with a facade transaction's
-    /// total change; a DIRECT registry-level `activate` (lower-level tests
-    /// and embedders of this module) still can, and `set_total` re-checks
-    /// the seal under the registry's own lock and refuses before writing,
-    /// so such an interleave fails typed in the transaction instead of
-    /// corrupting anything.
-    pub(crate) fn is_sealed(&self) -> bool {
-        self.lock().sealed
-    }
-
     /// Changes the weight of `key`. The new weight changes only the cached floors of new
     /// admissions and the account's stride; the scheduling pass is kept, and live charges are
     /// never revoked. An invalid weight leaves the state untouched.
