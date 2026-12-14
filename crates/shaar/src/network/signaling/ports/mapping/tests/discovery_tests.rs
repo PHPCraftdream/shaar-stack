@@ -1,4 +1,4 @@
-use super::super::upnp::fake;
+use super::super::upnp::fake::{self, Script};
 use super::super::{Gateway, MapError, Protocol, map_upnp, upnp};
 use std::{
     net::{IpAddr, Ipv4Addr},

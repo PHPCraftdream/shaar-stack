@@ -252,18 +252,22 @@ async fn search(ssdp: SocketAddr, local: IpAddr, deadline: Instant) -> Result<St
         if now >= deadline {
             return Err(MapError::Silent);
         }
-        let destinations = [ssdp, ssdp_destination(ssdp)];
-        for (index, destination) in destinations.into_iter().enumerate() {
-            if index == 1 && !ssdp.is_ipv4() {
+        for multicast in [false, true] {
+            if multicast && !ssdp.is_ipv4() {
                 break;
             }
-            let target = search_destination(ssdp, index == 1);
+            let target = search_destination(ssdp, multicast);
             #[cfg(test)]
             if is_test_endpoint(ssdp) {
+                let intended = if multicast {
+                    ssdp_destination(ssdp)
+                } else {
+                    unicast_destination(ssdp)
+                };
                 note_test_datagram(
                     ssdp,
                     socket.local_addr().map_err(|_| MapError::Io)?,
-                    destination,
+                    intended,
                 );
             }
             socket
@@ -348,8 +352,9 @@ async fn find_control(
     gateway: IpAddr,
     deadline: Instant,
 ) -> Option<(SocketAddr, String, &'static str)> {
-    let base = match xml::text(xml, "URLBase") {
-        Some(url) => parse_url(&url).filter(|(address, _)| address.ip() == gateway)?,
+    let url_base = xml::text(xml, "URLBase");
+    let base = match url_base.as_deref() {
+        Some(url) => parse_url(url).filter(|(address, _)| address.ip() == gateway)?,
         None => base,
     };
     let services: Vec<_> = SERVICES
