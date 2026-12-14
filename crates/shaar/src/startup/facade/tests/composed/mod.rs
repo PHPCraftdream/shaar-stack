@@ -343,6 +343,7 @@ fn assert_target_validation(error: SdkError, kind: ValidationKind) {
 }
 
 mod instances;
+mod messenger;
 mod replacement;
 mod tracked_open;
 mod weighted;
