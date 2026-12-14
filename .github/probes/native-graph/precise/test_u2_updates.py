@@ -100,8 +100,7 @@ class U2RootLockDeltaGuardTests(unittest.TestCase):
         self.assertEqual((len(report["added"]), len(report["removed"])), (16, 5))
         contaminated = copy.deepcopy(before)
         contaminated.extend(dict(record) for record in updates.U2_REMOVED_PACKAGES.values())
-        with self.assertRaisesRegex(
-                ValueError, "U2 retained lock changes must match the reviewed edge set"):
+        with self.assertRaisesRegex(ValueError, "U2 reviewed retained identity missing"):
             graph.audit_lock_delta(_lock_bytes(contaminated), _lock_bytes(after))
         unrelated = copy.deepcopy(after)
         unrelated.append({"name": "u2-extra", "version": "1.0.0", "dependencies": []})
