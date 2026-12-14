@@ -83,10 +83,13 @@ pub(super) fn from_config(seed: u8, extra: &str) -> Result<Server, SdkError> {
 
 /// A DIFFERENT second thread total conflicts typed: the first total (5) was installed.
 pub(super) fn assert_threads_installed(seed: u8) {
-    let error = from_config(seed, "program_threads: 6\n")
-        .expect_err("a different thread total conflicts");
+    let error =
+        from_config(seed, "program_threads: 6\n").expect_err("a different thread total conflicts");
     assert!(
-        matches!(&error, SdkError::Budget(BudgetError::ConflictingProgramThreads)),
+        matches!(
+            &error,
+            SdkError::Budget(BudgetError::ConflictingProgramThreads)
+        ),
         "{error}"
     );
 }
