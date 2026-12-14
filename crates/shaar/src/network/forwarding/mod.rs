@@ -648,6 +648,12 @@ impl Session {
                 }
             }
         };
+        // A worker already finished before `stop` keeps its own verdict.
+        while stopped && let Some(result) = tasks.try_join_next() {
+            if let Err(error) = report.record(result) {
+                outcome = Err(error);
+            }
+        }
         drop(close);
         tasks.abort_all();
         while let Some(result) = tasks.join_next().await {
