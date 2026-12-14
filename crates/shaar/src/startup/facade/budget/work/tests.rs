@@ -226,7 +226,8 @@ fn forced_rebase_subtracts_a_common_offset_and_preserves_order() {
     assert_eq!(s.service(a), Some(0));
     assert_eq!(s.service(b), Some(2 * UNIT));
     let grant = next_for(&mut s, a, task_a);
-    assert_eq!(s.wake(task_a), Wake::Deferred);
+    // No second wake: A leaves contention after this poll (a deferred wake
+    // would requeue A at 1 < 2 and A would win again).
     s.settle(grant, 1);
     assert_eq!(s.service(a), Some(UNIT));
     let grant = next_for(&mut s, b, task_b);
