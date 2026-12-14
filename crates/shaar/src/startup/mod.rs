@@ -38,8 +38,9 @@ use crate::startup::facade::{SdkError, attach_config_budget};
 
 /// Attaches the process budget of one Server from a validated configuration
 /// and its loaded identity. This is the public hook for the composed
-/// `shaar-server` binary: it runs exactly the same attachment as
-/// `Server::from_config_file` / `Server::from_config`.
+/// `shaar-server` binary: it uses the refusing attachment shared with
+/// `ServerRole::new` (the SDK facade's `Server::from_config*` uses its own
+/// accepting entry over the same transaction).
 ///
 /// The file's explicit `program_streams` is reconciled with the installed
 /// program budget via `ProgramBudget::install`: an equal total shares the

@@ -667,9 +667,11 @@ impl ServerRole {
     }
 }
 
-/// Shared attachment contract: [`ServerRole::new`], [`crate::startup::attach_server_budget`]
-/// and the SDK facade all use `attach_config_budget`, so reconciliation, the `program_threads`
-/// refusal and identity registration behave identically; only typed [`StartupError::Budget`].
+/// Shared attachment contract: [`ServerRole::new`] and
+/// [`crate::startup::attach_server_budget`] use the refusing `attach_config_budget`
+/// (the SDK facade uses its own accepting entry over the same transaction), so
+/// reconciliation, the `program_threads` refusal and identity registration behave
+/// identically here; only typed [`StartupError::Budget`].
 fn attach_budget(
     config: &ServerConfig,
     identity: &Identity,

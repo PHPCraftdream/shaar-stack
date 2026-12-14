@@ -17,7 +17,9 @@ mod server;
 mod transaction;
 
 pub use server::{ServerActivation, ServerBudget};
-pub(crate) use transaction::{attach_builder_budget, attach_config_budget};
+pub(crate) use transaction::{
+    attach_builder_budget, attach_config_budget, attach_sdk_config_budget,
+};
 
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, OnceLock};
