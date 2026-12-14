@@ -272,10 +272,10 @@ pub(super) async fn forward_exact_traced(
             .iter()
             .map(|path| format!("{:?}", path.remote_addr()))
             .collect::<Vec<_>>(),
-        stats = &stats,
-        written = &written,
-        shut = &shut,
-        read_result = &read_result,
+        stats = stats,
+        written = written,
+        shut = shut,
+        read_result = read_result,
     );
     let stats = stats.unwrap_or_else(|_| panic!("forward failed: {diagnostics}"));
     assert!(

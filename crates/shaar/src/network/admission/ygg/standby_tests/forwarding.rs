@@ -502,7 +502,7 @@ async fn silent_native_packet_loss_measures_twenty_first_byte_failovers() {
                                 ),
                                 blocked_at.elapsed(),
                                 trial = trial,
-                                paths = &paths,
+                                paths = paths,
                             );
                         }
                         result => break result,
@@ -538,9 +538,9 @@ async fn silent_native_packet_loss_measures_twenty_first_byte_failovers() {
                     "first_target_byte={sample:?} ip_gate_counts={counts:?}"
                 ),
                 trial = trial,
-                followed = &followed,
-                sample = &*sample,
-                counts = &counts,
+                followed = followed,
+                sample = *sample,
+                counts = counts,
             );
             assert!(
                 counts[2] > 0 && counts[3] > 0,
