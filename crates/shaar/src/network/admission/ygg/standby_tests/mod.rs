@@ -26,6 +26,7 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::time::{Instant, timeout_at};
 
 use super::fallback::YggFallback;
+use super::partial_trace::{Leg, LegTrace, PartialTrace, Phase};
 use super::tests::{config, dialer, identity, listener};
 use crate::identity::Identity;
 use crate::identity::PeerKey;
@@ -201,23 +202,68 @@ pub(super) async fn tcp_pair() -> (TcpStream, TcpStream) {
 /// asserts the exact echo and byte counts. The app half-closes after writing and
 /// reads concurrently, so any payload size is safe. cancel-safe: NO.
 pub(super) async fn forward_exact(session: &Session, payload: &[u8]) -> ForwardStats {
+    forward_exact_traced(session, payload, None).await
+}
+
+/// As `forward_exact`, also handing the separately timestamped forward, TCP write,
+/// TCP shutdown and TCP read results to the failure-only trace. No leg, assertion
+/// or deadline changes: the same joins and the same exact checks run.
+pub(super) async fn forward_exact_traced(
+    session: &Session,
+    payload: &[u8],
+    trace: Option<&mut PartialTrace>,
+) -> ForwardStats {
     let (app, bridge) = tcp_pair().await;
     let (mut read, mut write) = app.into_split();
     let writing = async {
         let written = write.write_all(payload).await;
+        let written_at = Instant::now();
         let shut = write.shutdown().await;
-        (written, shut)
+        (written, written_at, shut, Instant::now())
     };
     let reading = async {
         let mut bytes = Vec::new();
         let result = read.read_to_end(&mut bytes).await;
-        (result, bytes)
+        (result, bytes, Instant::now())
     };
-    let (stats, (written, shut), (read_result, bytes)) =
-        tokio::join!(session.forward(bridge), writing, reading);
+    let forwarding = async {
+        let stats = session.forward(bridge).await;
+        (stats, Instant::now())
+    };
+    let ((stats, forward_at), (written, written_at, shut, shut_at), reading_result) =
+        tokio::join!(forwarding, writing, reading);
+    let (read_result, bytes, read_at) = reading_result;
+    if let Some(trace) = trace {
+        trace.forward_legs(LegTrace {
+            forward: Leg {
+                at: forward_at,
+                result: format!("{stats:?}"),
+            },
+            write: Leg {
+                at: written_at,
+                result: format!("{written:?}"),
+            },
+            shutdown: Leg {
+                at: shut_at,
+                result: format!("{shut:?}"),
+            },
+            read: Leg {
+                at: read_at,
+                result: format!("{read_result:?}"),
+            },
+        });
+        // The failed forward takes the failure checkpoint itself, before any
+        // session is dropped, so its terminal rows survive the unwinding.
+        if stats.is_err() || written.is_err() || shut.is_err() || read_result.is_err() {
+            trace.checkpoint(Phase::Failure);
+        }
+    }
     // Every leg is reported together, so a failure names the one that broke first.
     let diagnostics = format!(
-        "forward={stats:?} write={written:?} shutdown={shut:?} read={read_result:?} read_len={} close={:?} paths={:?}",
+        concat!(
+            "forward={stats:?} write={written:?} shutdown={shut:?} ",
+            "read={read_result:?} read_len={} close={:?} paths={:?}"
+        ),
         bytes.len(),
         session.connection.close_reason(),
         session
@@ -226,6 +272,10 @@ pub(super) async fn forward_exact(session: &Session, payload: &[u8]) -> ForwardS
             .iter()
             .map(|path| format!("{:?}", path.remote_addr()))
             .collect::<Vec<_>>(),
+        stats = stats,
+        written = written,
+        shut = shut,
+        read_result = read_result,
     );
     let stats = stats.unwrap_or_else(|_| panic!("forward failed: {diagnostics}"));
     assert!(

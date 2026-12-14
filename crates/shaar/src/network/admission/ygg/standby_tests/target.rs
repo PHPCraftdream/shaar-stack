@@ -5,16 +5,20 @@
 
 use std::io;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
+use super::super::partial_trace::AcceptLog;
+
 const MAX_ECHOES: usize = 16;
 const MAX_ECHO_BYTES: u64 = 128 * 1024;
+/// Bounded accept receipts retained for the failure-only trace.
+const MAX_ACCEPT_LOG: usize = 16;
 
 /// Echo service on a fresh loopback port.
 ///
@@ -27,6 +31,8 @@ pub(super) struct Target {
     pub(super) addr: SocketAddr,
     /// Connections accepted so far; proves which server path reached the target.
     pub(super) accepts: Arc<AtomicUsize>,
+    /// Ordinal and instant of each bounded accept, for the failure-only trace.
+    accept_log: Arc<Mutex<Vec<(usize, tokio::time::Instant)>>>,
     accepted: watch::Receiver<usize>,
     closed: watch::Receiver<usize>,
     stop: oneshot::Sender<()>,
@@ -35,6 +41,12 @@ pub(super) struct Target {
 }
 
 impl Target {
+    /// Bounded accept receipts and the monotonic total; reading them changes no
+    /// accept.
+    pub(super) fn accept_log(&self) -> AcceptLog {
+        AcceptLog::new(Arc::clone(&self.accepts), Arc::clone(&self.accept_log))
+    }
+
     /// cancel-safe: YES — receiver cancellation consumes no first-byte event.
     pub(super) async fn first_byte(&mut self) -> (usize, u8, tokio::time::Instant) {
         self.first_bytes
@@ -52,6 +64,8 @@ impl Target {
         let addr = listener.local_addr().expect("target address");
         let accepts = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&accepts);
+        let accept_log = Arc::new(Mutex::new(Vec::new()));
+        let accept_receipts = Arc::clone(&accept_log);
         let (accepted_tx, accepted) = watch::channel(0usize);
         let (closed_tx, closed) = watch::channel(0usize);
         let closed_tx = Arc::new(closed_tx);
@@ -69,6 +83,14 @@ impl Target {
                     incoming = listener.accept(), if echoes.len() < MAX_ECHOES => {
                         let (socket, _) = incoming.expect("target accepts");
                         let ordinal = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                        {
+                            let mut receipts = accept_receipts
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner);
+                            if receipts.len() < MAX_ACCEPT_LOG {
+                                receipts.push((ordinal, tokio::time::Instant::now()));
+                            }
+                        }
                         accepted_tx.send_modify(|count| *count += 1);
                         let closed_tx = Arc::clone(&closed_tx);
                         let first_tx = first_tx.clone();
@@ -87,6 +109,7 @@ impl Target {
         Self {
             addr,
             accepts,
+            accept_log,
             accepted,
             closed,
             stop,

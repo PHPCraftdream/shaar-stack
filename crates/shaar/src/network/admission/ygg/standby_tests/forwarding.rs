@@ -10,7 +10,7 @@
 
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -20,11 +20,12 @@ use tokio::net::UdpSocket;
 use tokio::time::{Instant, timeout};
 
 use super::super::YggEndpoint;
+use super::super::partial_trace::{FailureTimeline, Phase, await_second_admission};
 use super::super::tests::Frames;
 use super::{
     CountedFallback, Endpoint, NativeDial, NativeServer, Probe, Target, YggFallback, YggServer,
-    assert_same_identity, counted, forward_exact, identity, native_only, native_released, tcp_pair,
-    test_config, ygg_pair, ygg_released,
+    assert_same_identity, counted, forward_exact, forward_exact_traced, identity, native_only,
+    native_released, tcp_pair, test_config, ygg_pair, ygg_released,
 };
 use crate::identity::{Identity, PeerKey};
 use crate::network::{Allowlist, ForwardError, ForwardStats, Limits, STREAM_LIMIT, Session};
@@ -427,26 +428,51 @@ async fn silent_native_packet_loss_measures_twenty_first_byte_failovers() {
         rows.push_str("trial,phase,native_available,path,failover_ns\n");
         for (trial, sample) in samples.iter_mut().enumerate() {
             let (native_server, server_addr, _) = NativeServer::start(
-                &server_id, "127.0.0.1:0".parse().expect("loopback"), &[client_key], target.addr,
-            ).await;
-            let Client { mut owner, probe, native_addr: client_addr, packet_gate: gate, .. } = client(
-                &client_id, &server_id, server_addr, &client_bridge,
-                Mode::Standby, PolicyConfig::default(),
-            ).await;
+                &server_id,
+                "127.0.0.1:0".parse().expect("loopback"),
+                &[client_key],
+                target.addr,
+            )
+            .await;
+            let Client {
+                mut owner,
+                probe,
+                native_addr: client_addr,
+                packet_gate: gate,
+                ..
+            } = client(
+                &client_id,
+                &server_id,
+                server_addr,
+                &client_bridge,
+                Mode::Standby,
+                PolicyConfig::default(),
+            )
+            .await;
             owner.set_observer(move |event| eprintln!("P10 trial={trial} actual_owner={event:?}"));
             assert_eq!(owner.follow().await, Ok(PathKind::Native));
             let native = native_lease(&owner);
-            let (_, (ordinal, byte, _)) = tokio::join!(forward_exact(&native, b"n"), target.first_byte());
+            let (_, (ordinal, byte, _)) =
+                tokio::join!(forward_exact(&native, b"n"), target.first_byte());
             assert_eq!((ordinal, byte), (trial * 2 + 1, b'n'));
             // This endpoint has ONLY IP transports. Aggregate counters retain
             // STREAM evidence even if its carrying path closed before sampling.
             let stats = native.connection.stats();
             assert!(stats.frame_tx.stream > 0 && stats.frame_rx.stream > 0);
-            assert!(!native.connection.paths().is_empty(), "healthy lease has no open paths: {:?}", native.connection.close_reason());
-            assert!(native.connection.paths().iter().all(|path| path.is_ip()),
-                "the direct-only fixture must contain only Native IP paths");
+            assert!(
+                !native.connection.paths().is_empty(),
+                "healthy lease has no open paths: {:?}",
+                native.connection.close_reason()
+            );
+            assert!(
+                native.connection.paths().iter().all(|path| path.is_ip()),
+                "the direct-only fixture must contain only Native IP paths"
+            );
             let allowed = gate.counts();
-            assert!(allowed[0] > 0 && allowed[1] > 0, "real IP traffic crosses both directions before blocking");
+            assert!(
+                allowed[0] > 0 && allowed[1] > 0,
+                "real IP traffic crosses both directions before blocking"
+            );
             drop(native);
             target.wait_closed(trial * 2 + 1).await;
             writeln!(rows, "{trial},healthy,true,Native,0").expect("String formatting");
@@ -461,36 +487,74 @@ async fn silent_native_packet_loss_measures_twenty_first_byte_failovers() {
                             // Same-kind recovery is legitimate progress, not failover.
                             // Keep the ORIGINAL block timestamp and outer deadline.
                             let recovered = native_lease(&owner);
-                            let paths: Vec<_> = recovered.connection.paths().iter()
-                                .map(|path| (path.remote_addr().clone(), path.is_selected(), path.rtt()))
+                            let paths: Vec<_> = recovered
+                                .connection
+                                .paths()
+                                .iter()
+                                .map(|path| {
+                                    (path.remote_addr().clone(), path.is_selected(), path.rtt())
+                                })
                                 .collect();
-                            eprintln!("P10 trial={trial} intermediate_native elapsed={:?} endpoint_ip_gate=true paths={paths:?}", blocked_at.elapsed());
+                            eprintln!(
+                                concat!(
+                                    "P10 trial={trial} intermediate_native elapsed={:?} ",
+                                    "endpoint_ip_gate=true paths={paths:?}"
+                                ),
+                                blocked_at.elapsed(),
+                                trial = trial,
+                                paths = paths,
+                            );
                         }
                         result => break result,
                     }
                 }
-            }).await;
+            })
+            .await;
             if matches!(followed, Ok(Ok(PathKind::Yggdrasil))) {
                 let ygg = ygg_lease(&owner);
                 let (ordinal, byte, at) = timeout(Duration::from_secs(30), async {
                     let (_, first) = tokio::join!(forward_exact(&ygg, b"y"), target.first_byte());
                     first
-                }).await.expect("new Ygg TCP reaches the actual target");
+                })
+                .await
+                .expect("new Ygg TCP reaches the actual target");
                 assert_eq!((ordinal, byte), (trial * 2 + 2, b'y'));
-                *sample = at.checked_duration_since(blocked_at).expect("same monotonic clock");
-                writeln!(rows, "{trial},blocked,false,Yggdrasil,{}", sample.as_nanos()).expect("String formatting");
+                *sample = at
+                    .checked_duration_since(blocked_at)
+                    .expect("same monotonic clock");
+                writeln!(
+                    rows,
+                    "{trial},blocked,false,Yggdrasil,{}",
+                    sample.as_nanos()
+                )
+                .expect("String formatting");
                 drop(ygg);
                 target.wait_closed(trial * 2 + 2).await;
             }
             let counts = gate.counts();
-            eprintln!("P10 failover trial={trial} silent_drop=true outcome={followed:?} first_target_byte={sample:?} ip_gate_counts={counts:?}");
-            assert!(counts[2] > 0 && counts[3] > 0, "both Native IP directions lost real datagrams before shutdown");
+            eprintln!(
+                concat!(
+                    "P10 failover trial={trial} silent_drop=true outcome={followed:?} ",
+                    "first_target_byte={sample:?} ip_gate_counts={counts:?}"
+                ),
+                trial = trial,
+                followed = followed,
+                sample = *sample,
+                counts = counts,
+            );
+            assert!(
+                counts[2] > 0 && counts[3] > 0,
+                "both Native IP directions lost real datagrams before shutdown"
+            );
             owner.close().await.expect("measured owner closes");
             let native_summary = native_server.stop().await;
             let ygg_summary = ygg_server.stop().await;
             native_released(&[server_addr, client_addr]).await;
             assert!(native_summary.accepted >= 1);
-            assert!(matches!(followed, Ok(Ok(PathKind::Yggdrasil))), "silent loss did not fail over: {followed:?}");
+            assert!(
+                matches!(followed, Ok(Ok(PathKind::Yggdrasil))),
+                "silent loss did not fail over: {followed:?}"
+            );
             assert!(ygg_summary.accepted >= 1);
             assert_eq!(probe.slots.available_permits(), SLOTS);
         }
@@ -499,63 +563,29 @@ async fn silent_native_packet_loss_measures_twenty_first_byte_failovers() {
         server_bridge.close().await.expect("server bridge joins");
         ygg_released(0x75, port).await;
         let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .ancestors().nth(2).expect("workspace root").join("target/ci-selected");
+            .ancestors()
+            .nth(2)
+            .expect("workspace root")
+            .join("target/ci-selected");
         assert!(rows.len() <= 8192);
-        tokio::fs::create_dir_all(&directory).await.expect("receipt directory");
-        tokio::fs::write(directory.join("p10-failover-samples.csv"), rows).await.expect("all phase rows retained");
+        tokio::fs::create_dir_all(&directory)
+            .await
+            .expect("receipt directory");
+        tokio::fs::write(directory.join("p10-failover-samples.csv"), rows)
+            .await
+            .expect("all phase rows retained");
         samples.sort_unstable();
-        eprintln!("P10 silent-loss failover samples=20 nearest_rank_p95={:?}", samples[18]);
-        assert!(samples[18] <= Duration::from_secs(10), "silent-loss first-byte p95 exceeds 10 s: {samples:?}");
-    }).await.expect("fixed-size packet-loss campaign stays bounded");
-}
-
-/// Failure-only timeline of a functional positive: the marks (time since the start) and the
-/// worst lateness of a 50 ms runtime timer are printed only when the test panics, so that a
-/// connection lost to idle time under load names its stall. Holds no waits of its own.
-struct FailureTimeline {
-    start: Instant,
-    marks: Vec<(&'static str, Duration)>,
-    worst_lag_ms: Arc<AtomicU64>,
-    meter: tokio::task::JoinHandle<()>,
-}
-
-impl FailureTimeline {
-    fn start() -> Self {
-        let worst_lag_ms = Arc::new(AtomicU64::new(0));
-        let seen = Arc::clone(&worst_lag_ms);
-        let meter = tokio::spawn(async move {
-            loop {
-                let due = Instant::now() + Duration::from_millis(50);
-                tokio::time::sleep_until(due).await;
-                let late = Instant::now().saturating_duration_since(due).as_millis();
-                seen.fetch_max(u64::try_from(late).unwrap_or(u64::MAX), Ordering::Relaxed);
-            }
-        });
-        Self {
-            start: Instant::now(),
-            marks: Vec::new(),
-            worst_lag_ms,
-            meter,
-        }
-    }
-
-    fn mark(&mut self, label: &'static str) {
-        self.marks.push((label, self.start.elapsed()));
-    }
-}
-
-impl Drop for FailureTimeline {
-    fn drop(&mut self) {
-        self.meter.abort();
-        if std::thread::panicking() {
-            eprintln!(
-                "PARTIAL-PROXY-TRACE total={:?} worst_runtime_lag_ms={} marks={:?}",
-                self.start.elapsed(),
-                self.worst_lag_ms.load(Ordering::Relaxed),
-                self.marks
-            );
-        }
-    }
+        eprintln!(
+            "P10 silent-loss failover samples=20 nearest_rank_p95={:?}",
+            samples[18]
+        );
+        assert!(
+            samples[18] <= Duration::from_secs(10),
+            "silent-loss first-byte p95 exceeds 10 s: {samples:?}"
+        );
+    })
+    .await
+    .expect("fixed-size packet-loss campaign stays bounded");
 }
 
 /// A one-address proxy is deliberately NOT an endpoint-wide network block.
@@ -570,13 +600,15 @@ async fn partial_proxy_loss_preserves_an_independently_reachable_native_address(
         let client_id = Identity::generate();
         let server_key = server_id.transport_key().public();
         let target = Target::start().await;
-        let (server, address, _) = NativeServer::start(
+        let (server, address, mut admitted) = NativeServer::start_traced(
             &server_id,
             "127.0.0.1:0".parse().expect("loopback"),
             &[client_id.transport_key().public()],
             target.addr,
+            Some(trace.partial.server_link()),
         )
         .await;
+        trace.partial.attach_target(target.accept_log());
         let client = Endpoint::bind(
             &client_id,
             "127.0.0.1:0".parse().expect("loopback"),
@@ -587,6 +619,10 @@ async fn partial_proxy_loss_preserves_an_independently_reachable_native_address(
         .expect("native client binds");
         let client_address = client.local_addr();
         let proxy = super::super::NativeGate::start(address).await;
+        trace.partial.attach_gate(proxy.handle());
+        trace
+            .partial
+            .attach_sockets(client_address, proxy.address, address);
         trace.mark("endpoints-bound");
         let initial = client
             .connect(PeerKey::from_iroh(server_key), proxy.address)
@@ -600,6 +636,13 @@ async fn partial_proxy_loss_preserves_an_independently_reachable_native_address(
             .await
             .expect("second Native connection authenticates before disruption");
         trace.mark("direct-authenticated");
+        // The server's own second admission receipt must arrive first, so its
+        // independent path subscription exists before the second path is
+        // validated. Bounded and reported; a miss never asserts or aborts.
+        let observer = direct.test_connection_observer();
+        trace.partial.observe_client(&observer);
+        let synced = await_second_admission(&mut admitted).await;
+        trace.partial.note_admission_sync(synced);
         // An address hint alone is not a validated alternate path.
         direct
             .connection
@@ -607,9 +650,17 @@ async fn partial_proxy_loss_preserves_an_independently_reachable_native_address(
             .await
             .expect("independent Native address validates before proxy loss");
         trace.mark("direct-path-validated");
+        trace.partial.checkpoint(Phase::Validated);
+        trace.partial.checkpoint(Phase::BeforeBlock);
         let _blocked_at = proxy.block();
         trace.mark("proxy-blocked");
-        forward_exact(&direct, b"independent-direct-native").await;
+        trace.partial.checkpoint(Phase::AfterBlock);
+        forward_exact_traced(
+            &direct,
+            b"independent-direct-native",
+            Some(&mut trace.partial),
+        )
+        .await;
         trace.mark("direct-forwarded");
         assert!(direct.connection.paths().iter().any(|path|
             matches!(path.remote_addr(), iroh_base::TransportAddr::Ip(remote) if *remote == address)

@@ -12,6 +12,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 use super::super::YggEndpoint;
+use super::super::partial_trace::{self, ServerEvent, TraceLink};
 use crate::identity::Identity;
 use crate::identity::PeerKey;
 use crate::network::{Allowlist, Endpoint, Limits, NetworkError, ServeReport, Session};
@@ -33,25 +34,36 @@ struct Serving {
     halt: watch::Sender<bool>,
     target: SocketAddr,
     events: mpsc::Sender<Instant>,
+    trace: Option<TraceLink>,
     accepted: usize,
     denied: usize,
 }
 
 impl Serving {
-    fn new(target: SocketAddr, events: mpsc::Sender<Instant>) -> Self {
+    fn new(target: SocketAddr, events: mpsc::Sender<Instant>, trace: Option<TraceLink>) -> Self {
         Self {
             tasks: JoinSet::new(),
             halt: watch::channel(false).0,
             target,
             events,
+            trace,
             accepted: 0,
             denied: 0,
         }
     }
 
     /// Hands the session to a `JoinSet` task; a full event queue drops the event.
+    /// The traced subscription only reads: it never accepts or consumes a stream.
+    /// A traced admit reports its subscription first, so the test's wait for the
+    /// second accepted timestamp also proves the server side was subscribed
+    /// before the second path is validated.
     fn admit(&mut self, mut session: Session) {
         self.accepted += 1;
+        if let Some(trace) = self.trace.as_ref() {
+            let observer = session.test_connection_observer();
+            let side = partial_trace::side(&observer, trace.start);
+            trace.report(ServerEvent::Admitted(side));
+        }
         let _ = self.events.try_send(Instant::now());
         let mut halt = self.halt.subscribe();
         let target = self.target;
@@ -61,6 +73,14 @@ impl Serving {
             };
             session.serve(target, stop).await.ok()
         });
+    }
+
+    /// Counts one denial and reports its cause; the accept loop is unchanged.
+    fn deny(&mut self, error: &NetworkError) {
+        self.denied += 1;
+        if let Some(trace) = self.trace.as_ref() {
+            trace.report(ServerEvent::Denied(format!("{error:?}")));
+        }
     }
 
     /// Signals every `serve` task and joins them; `serve` closes its own session.
@@ -96,6 +116,18 @@ impl NativeServer {
         allowed: &[PublicKey],
         target: SocketAddr,
     ) -> (Self, SocketAddr, mpsc::Receiver<Instant>) {
+        Self::start_traced(identity, bind, allowed, target, None).await
+    }
+
+    /// As `start`, also reporting admissions, denials and the second connection's
+    /// path events to the failure-only trace.
+    pub(super) async fn start_traced(
+        identity: &Identity,
+        bind: SocketAddr,
+        allowed: &[PublicKey],
+        target: SocketAddr,
+        trace: Option<TraceLink>,
+    ) -> (Self, SocketAddr, mpsc::Receiver<Instant>) {
         let mut endpoint = Endpoint::bind(
             identity,
             bind,
@@ -114,7 +146,7 @@ impl NativeServer {
         let (events, accepted) = mpsc::channel(16);
         let (stop, mut stopped) = oneshot::channel::<()>();
         let task = tokio::spawn(async move {
-            let mut serving = Serving::new(target, events);
+            let mut serving = Serving::new(target, events, trace);
             loop {
                 tokio::select! {
                     biased;
@@ -125,7 +157,7 @@ impl NativeServer {
                     result = endpoint.accept() => match result {
                         Ok(session) => serving.admit(session),
                         Err(NetworkError::Closed) => break,
-                        Err(_) => serving.denied += 1,
+                        Err(error) => serving.deny(&error),
                     },
                 }
             }
@@ -163,7 +195,7 @@ impl YggServer {
         let task = tokio::spawn(async move {
             let mut endpoint = endpoint;
             let mut pump = pump;
-            let mut serving = Serving::new(target, events);
+            let mut serving = Serving::new(target, events, None);
             loop {
                 tokio::select! {
                     biased;
@@ -172,7 +204,7 @@ impl YggServer {
                     result = endpoint.accept() => match result {
                         Ok(session) => serving.admit(session),
                         Err(NetworkError::Closed) => break,
-                        Err(_) => serving.denied += 1,
+                        Err(error) => serving.deny(&error),
                     },
                 }
             }
