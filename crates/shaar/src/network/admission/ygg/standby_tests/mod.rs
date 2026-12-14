@@ -233,7 +233,7 @@ pub(super) async fn forward_exact_traced(
     let ((stats, forward_at), (written, written_at, shut, shut_at), reading_result) =
         tokio::join!(forwarding, writing, reading);
     let (read_result, bytes, read_at) = reading_result;
-    if let Some(trace) = trace.as_deref_mut() {
+    if let Some(trace) = trace {
         trace.forward_legs(LegTrace {
             forward: Leg {
                 at: forward_at,
