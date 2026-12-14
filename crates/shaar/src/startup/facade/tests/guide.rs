@@ -19,3 +19,16 @@ async fn the_guide_example_round_trips_one_exchange() {
     assert_eq!(key.len(), 64);
     assert!(key.parse::<crate::startup::facade::PeerKey>().is_ok());
 }
+
+/// The messenger half of the guide runs too: one Peer start with an empty
+/// target list, one synchronous stop request, and one joined wait.
+#[tokio::test]
+async fn the_guide_messenger_starts_and_joins_a_peer() {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        example::messenger(Vec::new()),
+    )
+    .await
+    .expect("the messenger example finishes")
+    .expect("the messenger example succeeds");
+}

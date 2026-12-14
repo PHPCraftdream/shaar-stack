@@ -1,12 +1,14 @@
 #![forbid(unsafe_code)]
-//! The SDK in one function: a Server with an in-process handler, a Client that reaches it by
-//! the Server's key, and one exact exchange (direct shape, loopback).
+//! The SDK in two functions: a Server with an in-process handler, a Client that reaches it by
+//! the Server's key, and one exact exchange (direct shape, loopback); and a Direct messenger
+//! Peer with one Server start, N destination connects, and one joined stop.
 //!
 //! The tests of `shaar` compile and run this file verbatim
 //! (`startup::facade::tests::guide`). In an application the identities come from key files
 //! (`Identity::load_or_create`) and the Server address is handed to the Client's operator.
 
 use shaar::identity::Identity;
+use shaar::startup::facade::{Peer, PeerTarget};
 use shaar::{AllowList, Client, PeerKey, SdkError, Server, ServiceStream};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -53,4 +55,28 @@ pub async fn echo() -> Result<String, SdkError> {
     client.shutdown().await?;
     server.shutdown().await?;
     Ok(reply)
+}
+
+/// Runs one Direct messenger Peer: one `Server::builder(..).build()` and start,
+/// N `connect` opens (one lazily started Client per distinct target), and one
+/// joined stop. A composed Server would refuse `connect` with
+/// `SdkError::Peer(PeerError::ComposedUnsupported)`; this example is Direct.
+pub async fn messenger(targets: Vec<PeerTarget>) -> Result<(), SdkError> {
+    // The inbound allowlist is the caller's: exactly the supplied target keys, which is
+    // what makes this identity reachable — connecting out admits nobody by itself.
+    let server = Server::builder(Identity::generate())
+        .allow(AllowList::new(targets.iter().map(|target| target.key()))?)
+        .bind("127.0.0.1:0".parse().expect("a socket address"))
+        .handler(|_peer: PeerKey, _stream: ServiceStream| async move {})
+        .build()?;
+    let mut peer = Peer::start(server).await?;
+
+    // One open per supplied Direct destination; the same key reuses its Client.
+    for target in targets {
+        let _stream = peer.connect(target).await?;
+    }
+
+    // One synchronous stop request, then one joined, resumable wait.
+    peer.request_stop();
+    peer.wait().await
 }

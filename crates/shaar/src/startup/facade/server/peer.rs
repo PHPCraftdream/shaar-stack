@@ -1,0 +1,411 @@
+//! The Direct messenger facade: one started [`Server`] plus one lazily started
+//! Direct [`Client`] for each distinct destination, with a single joined stop.
+//!
+//! [`Peer::start`] starts the caller's Server through the shared generation and
+//! keeps its identity privately. [`Peer::connect`] builds one Direct Client for
+//! a distinct [`PeerTarget`] with a clone of that identity, starts it through
+//! the same generation, and opens every stream of that destination through
+//! [`RunningClient::connect_with_path`], so a Direct open proves the remote
+//! Server admitted the stream (the reported path is
+//! [`StreamPath::Native`](crate::startup::facade::StreamPath::Native)). A
+//! destination's Client is created once and reused; concurrent opens of the
+//! same destination share it. Outbound targets are never added to the inbound
+//! allowlist of the Server: the Server has already started with the caller's
+//! list, which this module never reads or edits.
+//!
+//! A control task per destination owns the mutable join handle of its Client,
+//! so callers may open streams to different destinations concurrently while
+//! `request_stop` stays synchronous. Its open queue is bounded and its stop
+//! signal is separate, so a full queue never delays a stop. A composed Server
+//! is refused by `connect` before any I/O: this slice supports Direct targets
+//! only.
+//!
+//! Error selection: the two refusals of this slice (a composed Peer and the
+//! destination limit) share ONE carried type, [`PeerError`], reachable as
+//! [`SdkError::Peer`]. They are both Peer-level precondition failures, not
+//! configuration, network or forwarding failures, and a caller must be able to
+//! tell them apart from a failed open; one small enum keeps that decision
+//! explicit without adding a second error carrier.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use tokio::sync::{mpsc, oneshot, watch, OnceCell};
+use tokio::task::JoinHandle;
+
+use super::Server;
+use crate::identity::Identity;
+use crate::network::ForwardError;
+use crate::startup::facade::{
+    Client, Network, OpenedStream, PeerKey, RunningClient, RunningServer, SdkError,
+};
+
+/// The most distinct destination Clients one Peer holds.
+///
+/// The limit is checked when a destination is first registered, before its
+/// Client is built or started, so reaching it performs no network I/O.
+pub const MAX_PEERS: usize = 16;
+
+/// Why a [`Peer`] refused a destination before any I/O.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerError {
+    /// The Peer's own Server is composed; only Direct targets are supported in
+    /// this slice.
+    ComposedUnsupported,
+    /// The Peer already holds [`MAX_PEERS`] distinct destination Clients.
+    LimitReached {
+        /// The bound that was reached; always [`MAX_PEERS`].
+        limit: usize,
+    },
+}
+
+impl fmt::Display for PeerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ComposedUnsupported => {
+                f.write_str("only Direct targets are supported by a composed Peer in this slice")
+            }
+            Self::LimitReached { limit } => {
+                write!(f, "the Peer holds at most {limit} distinct destination Clients")
+            }
+        }
+    }
+}
+
+impl std::error::Error for PeerError {}
+
+/// One Direct destination: the Server's key and its reachable native address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeerTarget {
+    key: PeerKey,
+    address: SocketAddr,
+}
+
+impl PeerTarget {
+    /// A Direct destination at `address` that must present `key`.
+    pub const fn direct(key: PeerKey, address: SocketAddr) -> Self {
+        Self { key, address }
+    }
+
+    /// The destination Server's key.
+    pub const fn key(self) -> PeerKey {
+        self.key
+    }
+
+    /// The destination Server's native address.
+    pub const fn address(self) -> SocketAddr {
+        self.address
+    }
+}
+
+impl From<(PeerKey, SocketAddr)> for PeerTarget {
+    fn from((key, address): (PeerKey, SocketAddr)) -> Self {
+        Self::direct(key, address)
+    }
+}
+
+/// One started Server acting as a Direct messenger peer.
+///
+/// `connect` takes `&self`, so distinct destinations may be opened concurrently.
+/// `request_stop` and `wait` take `&mut self`, so they never race a shared open.
+/// The lane control tasks are spawned on the caller's Tokio runtime; the Server
+/// and every destination Client run through the shared generation as usual.
+pub struct Peer {
+    address: PeerKey,
+    identity: Identity,
+    direct: bool,
+    server: Option<RunningServer>,
+    lanes: Mutex<Lanes>,
+    stopping: AtomicBool,
+    /// The lane join currently awaited by `wait`, kept across cancellation so a
+    /// resumed wait continues instead of losing the handle.
+    cursor: Option<JoinHandle<Result<(), SdkError>>>,
+    /// The first lane-join failure `wait` observed, kept across cancellation so
+    /// a resumed wait still reports it.
+    failure: Option<SdkError>,
+    /// The index of the next lane to take from `Lanes::order`.
+    next: usize,
+}
+
+impl fmt::Debug for Peer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Peer")
+            .field("address", &self.address)
+            .field("direct", &self.direct)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Peer {
+    /// Starts `server` through the shared generation and keeps its identity.
+    ///
+    /// Nothing else starts here: a destination Client starts on its first
+    /// [`Peer::connect`]. cancel-safe: NO — startup cancellation follows
+    /// [`Server::start`].
+    pub async fn start(server: Server) -> Result<Self, SdkError> {
+        let address = server.address();
+        let identity = server.identity.clone();
+        let direct = server.config().network().is_none();
+        let server = server.start().await?;
+        Ok(Self {
+            address,
+            identity,
+            direct,
+            server: Some(server),
+            lanes: Mutex::new(Lanes::default()),
+            stopping: AtomicBool::new(false),
+            cursor: None,
+            failure: None,
+            next: 0,
+        })
+    }
+
+    /// The address clients use to find this Peer's Server.
+    pub fn address(&self) -> PeerKey {
+        self.address
+    }
+
+    /// The native (QUIC) socket address of the Server, when it is up.
+    pub fn local_addr(&self) -> Option<SocketAddr> {
+        self.server.as_ref().and_then(RunningServer::local_addr)
+    }
+
+    /// Opens one Client stream to `target` and proves its admission.
+    ///
+    /// The first call for a distinct key builds and starts one Direct Client
+    /// with a clone of this Peer's identity; later calls reuse it, and a later
+    /// target with the same key keeps the first registered address. Concurrent
+    /// calls for the same destination share that one Client. A composed Peer is
+    /// refused with [`PeerError::ComposedUnsupported`] before any I/O, and a
+    /// new destination beyond [`MAX_PEERS`] is refused with
+    /// [`PeerError::LimitReached`] before its Client starts. A stop request
+    /// refuses new opens with [`SdkError::Closed`], and an open waiting for
+    /// room in a lane's bounded queue ends with [`SdkError::Closed`] when the
+    /// stop arrives. cancel-safe: NO — cancellation abandons the caller's
+    /// result; the destination may still observe the open.
+    pub async fn connect(&self, target: PeerTarget) -> Result<OpenedStream, SdkError> {
+        if !self.direct {
+            return Err(SdkError::Peer(PeerError::ComposedUnsupported));
+        }
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err(SdkError::Closed);
+        }
+        let lane = self.lane(target.key())?;
+        let slot = Arc::clone(&lane);
+        let handle = lane
+            .cell
+            .get_or_try_init(move || async move {
+                let client = start_client(&self.identity, target).await?;
+                let (opens, commands) = mpsc::channel(LANE_QUEUE);
+                let (stop, stopped) = watch::channel(false);
+                let join = tokio::spawn(run_lane(client, commands, stopped));
+                slot.join
+                    .lock()
+                    .expect("the peer lane join lock")
+                    .replace(join);
+                Ok(LaneHandle { opens, stop })
+            })
+            .await?
+            .clone();
+        let (reply, answer) = oneshot::channel();
+        handle.opens.send(reply).await.map_err(|_| SdkError::Closed)?;
+        answer.await.map_err(|_| SdkError::Closed)?
+    }
+
+    /// Asks the Server and every destination Client to stop, synchronously and
+    /// idempotently. Combine with [`Peer::wait`] to observe the outcome.
+    ///
+    /// The request travels on each lane's own stop signal, never through that
+    /// lane's bounded open queue, so it cannot wait for room. A lane that has
+    /// not started its Client has nothing to stop. Queued and in-progress
+    /// opens of a stopped lane end with [`SdkError::Closed`].
+    /// cancel-safe: not applicable — this never awaits.
+    pub fn request_stop(&mut self) {
+        if self.stopping.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let lanes = self.lanes.lock().expect("the peer lane map lock");
+        for lane in &lanes.order {
+            if let Some(handle) = lane.cell.get() {
+                let _ = handle.stop.send(true);
+            }
+        }
+        drop(lanes);
+        if let Some(server) = self.server.as_mut() {
+            server.request_stop();
+        }
+    }
+
+    /// Resolves when the stopped Server and every destination Client are
+    /// joined, exactly once. It sends the stop request first (idempotent), so
+    /// a wait on a started Peer is itself a joined stop.
+    ///
+    /// The Server's outcome is returned (a later call yields
+    /// [`SdkError::Closed`], as for [`RunningServer::wait`]). Destination
+    /// Client outcomes are joined but not surfaced: a destination going away
+    /// is not a failure of this Peer's own shutdown. A destination control
+    /// task that panicked is reported as [`ForwardError::TaskFailure`].
+    /// The pending join handle and any lane-join failure are retained across
+    /// cancellation, so a cancelled wait can be resumed. cancel-safe: YES.
+    pub async fn wait(&mut self) -> Result<(), SdkError> {
+        self.request_stop();
+        loop {
+            if self.cursor.is_none() {
+                let Some(lane) = self.advance() else {
+                    break;
+                };
+                let join = lane.join.lock().expect("the peer lane join lock").take();
+                let Some(join) = join else {
+                    continue;
+                };
+                self.cursor = Some(join);
+            }
+            let cursor = self.cursor.as_mut().expect("a lane cursor was set");
+            let joined = cursor.await;
+            self.cursor = None;
+            if joined.is_err() && self.failure.is_none() {
+                self.failure = Some(SdkError::Forward(ForwardError::TaskFailure));
+            }
+        }
+        let outcome = match self.server.as_mut() {
+            Some(server) => server.wait().await,
+            None => Err(SdkError::Closed),
+        };
+        match self.failure.take() {
+            Some(error) => Err(error),
+            None => outcome,
+        }
+    }
+
+    /// The registered destination lane of `key`, created under the limit.
+    fn lane(&self, key: PeerKey) -> Result<Arc<Lane>, SdkError> {
+        let mut lanes = self.lanes.lock().expect("the peer lane map lock");
+        if let Some(lane) = lanes.by_key.get(&key) {
+            return Ok(Arc::clone(lane));
+        }
+        if lanes.by_key.len() >= MAX_PEERS {
+            return Err(SdkError::Peer(PeerError::LimitReached { limit: MAX_PEERS }));
+        }
+        let lane = Arc::new(Lane::new());
+        lanes.by_key.insert(key, Arc::clone(&lane));
+        lanes.order.push(Arc::clone(&lane));
+        Ok(lane)
+    }
+
+    /// Takes the next registered lane, if any; the index advances before the
+    /// lane's join is awaited, so a resumed wait never reconciles it twice.
+    fn advance(&mut self) -> Option<Arc<Lane>> {
+        let lane = {
+            let lanes = self.lanes.lock().expect("the peer lane map lock");
+            lanes.order.get(self.next).cloned()
+        };
+        if lane.is_some() {
+            self.next += 1;
+        }
+        lane
+    }
+
+    /// The number of registered destinations (test oracle only).
+    #[cfg(test)]
+    pub(crate) fn destination_count(&self) -> usize {
+        self.lanes
+            .lock()
+            .expect("the peer lane map lock")
+            .by_key
+            .len()
+    }
+
+    /// Registers one destination without starting a Client (test oracle only).
+    #[cfg(test)]
+    pub(crate) fn reserve_destination(&self, key: PeerKey) -> Result<(), SdkError> {
+        self.lane(key).map(|_| ())
+    }
+}
+
+/// Builds and starts one Direct Client with a clone of the Peer identity.
+async fn start_client(
+    identity: &Identity,
+    target: PeerTarget,
+) -> Result<RunningClient, SdkError> {
+    Client::builder(identity.clone(), target.key())
+        .server_address(target.address())
+        .network(Network::Direct)
+        .build()?
+        .start()
+        .await
+}
+
+/// The most Open commands one lane queues before a later `connect` waits for
+/// room. The queue is bounded so pending opens of one destination cannot grow
+/// without limit; the stop signal is separate, so a full queue never delays
+/// [`Peer::request_stop`].
+const LANE_QUEUE: usize = 8;
+
+/// The registered destinations of a Peer, in registration order.
+#[derive(Default)]
+struct Lanes {
+    by_key: HashMap<PeerKey, Arc<Lane>>,
+    order: Vec<Arc<Lane>>,
+}
+
+/// One destination: its lazily built Client command channel and stop signal,
+/// plus the join of the lane task that owns the mutable Client handle.
+struct Lane {
+    cell: OnceCell<LaneHandle>,
+    join: Mutex<Option<JoinHandle<Result<(), SdkError>>>>,
+}
+
+/// The two per-lane signals of one started destination: the bounded open queue
+/// and the stop signal that never travels through that queue.
+#[derive(Clone)]
+struct LaneHandle {
+    opens: mpsc::Sender<OpenReply>,
+    stop: watch::Sender<bool>,
+}
+
+/// One queued open: the caller's answer channel.
+type OpenReply = oneshot::Sender<Result<OpenedStream, SdkError>>;
+
+impl Lane {
+    fn new() -> Self {
+        Self {
+            cell: OnceCell::new(),
+            join: Mutex::new(None),
+        }
+    }
+}
+
+/// Resolves once the lane is asked to stop, or when the Peer is dropped.
+async fn stop_requested(stopped: &mut watch::Receiver<bool>) {
+    if !*stopped.borrow_and_update() {
+        let _ = stopped.changed().await;
+    }
+}
+
+/// Owns one started Direct Client: opens streams in arrival order, answers
+/// every queued open, stops on the lane stop signal, and joins the Client.
+async fn run_lane(
+    mut client: RunningClient,
+    mut commands: mpsc::Receiver<OpenReply>,
+    mut stopped: watch::Receiver<bool>,
+) -> Result<(), SdkError> {
+    loop {
+        let command = tokio::select! {
+            biased;
+            () = stop_requested(&mut stopped) => break,
+            command = commands.recv() => command,
+        };
+        let Some(reply) = command else { break };
+        let outcome = tokio::select! {
+            biased;
+            () = stop_requested(&mut stopped) => Err(SdkError::Closed),
+            outcome = client.connect_with_path() => outcome,
+        };
+        let _ = reply.send(outcome);
+    }
+    client.request_stop();
+    client.wait().await
+}

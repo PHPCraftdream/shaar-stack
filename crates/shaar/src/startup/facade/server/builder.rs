@@ -1,0 +1,282 @@
+//! Typed building of a [`Server`]: every setting is validated by
+//! [`ServerBuilder::build`] with the same rules as a configuration file, and
+//! the configuration-file entry points load one the same way.
+
+use std::net::SocketAddr;
+use std::num::{NonZeroU32, NonZeroU64};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use super::{Handler, Server};
+use crate::config::{Fallback, PublishAddress, ServerConfig, ServerOverrides, load_server};
+use crate::identity::{AddressKey, Identity};
+use crate::network::observe::{LogSink, SinkHandle};
+use crate::startup::facade::{
+    AllowList, Network, PeerKey, ProgramBudget, ProgramTotals, SdkError, Service, Text,
+    attach_builder_budget, attach_sdk_config_budget,
+};
+
+/// Collects the settings of a [`Server`]; every value is validated by
+/// [`ServerBuilder::build`] with the same rules as a configuration file.
+#[derive(Debug)]
+pub struct ServerBuilder {
+    identity: Identity,
+    allow: AllowList,
+    service: Option<Service>,
+    network: Network,
+    fallback: Fallback,
+    publish_address: PublishAddress,
+    address_key_file: Option<PathBuf>,
+    address_key: Option<AddressKey>,
+    bind: Option<SocketAddr>,
+    log_sink: Option<SinkHandle>,
+    budget: Option<(ProgramBudget, u32)>,
+    totals: Option<ProgramTotals>,
+    /// Optional slowdown applied to this Server's per-session gates.
+    slow: Option<(NonZeroU32, NonZeroU64)>,
+}
+
+impl ServerBuilder {
+    fn new(identity: Identity) -> Self {
+        Self {
+            identity,
+            allow: AllowList::empty(),
+            service: None,
+            network: Network::Direct,
+            fallback: Fallback::default(),
+            publish_address: PublishAddress::default(),
+            address_key_file: None,
+            address_key: None,
+            bind: None,
+            log_sink: None,
+            budget: None,
+            totals: None,
+            slow: None,
+        }
+    }
+
+    /// The clients to admit; the default list is empty and admits nobody.
+    pub fn allow(mut self, allow: AllowList) -> Self {
+        self.allow = allow;
+        self
+    }
+
+    /// Forwards admitted streams to a loopback TCP service (required unless a handler is set).
+    pub fn forward_to(mut self, target: SocketAddr) -> Self {
+        self.service = Some(Service::Target(target));
+        self
+    }
+    /// Serves admitted streams with application code.
+    pub fn handler(mut self, handler: impl Handler) -> Self {
+        self.service = Some(Service::Handler(Arc::new(handler)));
+        self
+    }
+
+    /// The network shape: [`Network::Direct`] (the default) listens on one socket and
+    /// publishes nothing; the others join the Mainline DHT and Yggdrasil as the
+    /// configuration file's `network` object does.
+    pub fn network(mut self, network: Network) -> Self {
+        self.network = network;
+        self
+    }
+
+    /// Fallback mode of the composed shape (default `standby`).
+    pub fn fallback(mut self, fallback: Fallback) -> Self {
+        self.fallback = fallback;
+        self
+    }
+
+    /// Whether the DHT record carries the NAT-observed public address; `Encrypted`
+    /// needs [`ServerBuilder::address_key`] or [`ServerBuilder::address_key_file`].
+    pub fn publish_address(mut self, publish: PublishAddress) -> Self {
+        self.publish_address = publish;
+        self
+    }
+
+    /// File with the key that seals an encrypted address record.
+    pub fn address_key_file(mut self, path: impl Into<PathBuf>) -> Self {
+        self.address_key_file = Some(path.into());
+        self
+    }
+
+    /// The key that seals an encrypted address record, held in memory; the configuration then
+    /// carries no key file path. Mutually exclusive with [`ServerBuilder::address_key_file`].
+    pub fn address_key(mut self, key: AddressKey) -> Self {
+        self.address_key = Some(key);
+        self
+    }
+
+    /// Listen address of the direct shape (default `0.0.0.0:0`); refused in the composed shape.
+    pub fn bind(mut self, bind: SocketAddr) -> Self {
+        self.bind = Some(bind);
+        self
+    }
+
+    /// Sets or replaces the synchronous per-instance [`LogSink`] for this Server's SDK threads.
+    /// With a sink configured, [`Server::run`] serves through the shared generation like
+    /// [`Server::start`]; without one, it retains caller-runtime behavior. Callbacks follow the
+    /// trait's order and lifecycle contract; successful joined shutdown releases the sink.
+    pub fn log_sink(mut self, sink: impl LogSink) -> Self {
+        self.log_sink = Some(SinkHandle::new(sink));
+        self
+    }
+
+    /// Selects an explicit process budget and this Server's positive share weight.
+    pub fn budget(mut self, handle: ProgramBudget, weight: u32) -> Self {
+        self.budget = Some((handle, weight));
+        self
+    }
+
+    /// Installs the process-wide totals atomically with the build's budget
+    /// attachment; a refused build installs neither totals field.
+    pub fn program_totals(mut self, totals: ProgramTotals) -> Self {
+        self.totals = Some(totals);
+        self
+    }
+
+    /// Sets the optional slowdown of this Server's budget gate: `soft_streams` is the unpaced
+    /// running-stream share, and `slow_bytes_per_second` is the paced band's aggregate byte rate.
+    /// Needs a process stream budget at build time; absent, every admitted stream runs unpaced;
+    /// the ktav pair of the same names produces the same gate policy.
+    pub fn slow(mut self, soft_streams: NonZeroU32, slow_bytes_per_second: NonZeroU64) -> Self {
+        self.slow = Some((soft_streams, slow_bytes_per_second));
+        self
+    }
+
+    /// Validates everything and builds the Server; nothing is bound or contacted yet.
+    pub fn build(self) -> Result<Server, SdkError> {
+        if self.address_key.is_some() && self.address_key_file.is_some() {
+            return Err(SdkError::Setup(
+                "address_key and address_key_file cannot both be set",
+            ));
+        }
+        let service = self
+            .service
+            .ok_or(SdkError::Setup("a Server needs forward_to or handler"))?;
+        let mut text = Text::new();
+        // A handler needs no TCP target; the placeholder satisfies the schema and is never dialed.
+        let target = match &service {
+            Service::Target(target) => *target,
+            Service::Handler(_) => SocketAddr::from(([127, 0, 0, 1], 1)),
+        };
+        text.value("target", &target.to_string())?;
+        if let Some(bind) = self.bind {
+            text.value("bind", &bind.to_string())?;
+        }
+        text.value(
+            "fallback",
+            match self.fallback {
+                Fallback::Standby => "standby",
+                Fallback::Signal => "signal",
+            },
+        )?;
+        let encrypted_in_memory = self.publish_address == PublishAddress::Encrypted
+            && self.address_key.is_some()
+            && self.address_key_file.is_none();
+        text.value(
+            "publish_address",
+            match self.publish_address {
+                PublishAddress::Off => "off",
+                PublishAddress::Plain => "plain",
+                // An in-memory key validates as `plain` (identical rule set) and is
+                // marked encrypted afterwards, so no key file path is invented.
+                PublishAddress::Encrypted if encrypted_in_memory => "plain",
+                PublishAddress::Encrypted => "encrypted",
+            },
+        )?;
+        if let Some(path) = &self.address_key_file {
+            text.path("address_key_file", path)?;
+        }
+        text.network(&self.network)?;
+        let mut config = ServerConfig::from_text(text.finish(), &ServerOverrides::default())
+            .map_err(SdkError::Config)?;
+        if encrypted_in_memory {
+            config.set_in_memory_address_publish();
+        }
+        // One transactional attach: all fallible validation (fields, thread
+        // conversion, runtime total, seal and weight compatibility, zero
+        // weight, slowdown account) is read-only, then the totals and the
+        // registration commit together — a refused build installs nothing.
+        // The builder default weight is one; an explicit `.budget(handle,
+        // weight)` carries its own weight and overrides it.
+        let server_budget = attach_builder_budget(
+            self.budget,
+            self.slow,
+            self.totals,
+            1,
+            &PeerKey::of(&self.identity),
+        )
+        .map_err(SdkError::Budget)?;
+        Ok(Server {
+            config,
+            identity: self.identity,
+            allow: self.allow,
+            service,
+            address_key: self.address_key,
+            log_sink: self.log_sink,
+            budget: server_budget,
+        })
+    }
+}
+
+impl Server {
+    /// Starts collecting settings for a Server with this identity.
+    pub fn builder(identity: Identity) -> ServerBuilder {
+        ServerBuilder::new(identity)
+    }
+
+    /// Loads a Server from a configuration file: the identity from `key_file`,
+    /// the clients from `allowlist_path`, the TCP service from `target`.
+    pub async fn from_config_file(path: impl AsRef<Path>) -> Result<Self, SdkError> {
+        let config = load_server(path.as_ref(), &ServerOverrides::default())
+            .await
+            .map_err(SdkError::Config)?;
+        let identity = Identity::load(config.key_file())
+            .await
+            .map_err(SdkError::Identity)?;
+        let allow = AllowList::read(config.allowlist_path())
+            .await
+            .map_err(SdkError::AllowList)?;
+        Self::from_config(config, identity, allow)
+    }
+
+    /// [`Self::from_config_file`] for a key file that `key encrypt` made: `password` opens it.
+    pub async fn from_config_file_with_password(
+        path: impl AsRef<Path>,
+        password: &str,
+    ) -> Result<Self, SdkError> {
+        let config = load_server(path.as_ref(), &ServerOverrides::default())
+            .await
+            .map_err(SdkError::Config)?;
+        let identity = Identity::load_with_password(config.key_file(), password)
+            .await
+            .map_err(SdkError::Identity)?;
+        let allow = AllowList::read(config.allowlist_path())
+            .await
+            .map_err(SdkError::AllowList)?;
+        Self::from_config(config, identity, allow)
+    }
+
+    /// A Server over an already validated configuration; the service is its
+    /// fixed `target`.
+    pub fn from_config(
+        config: ServerConfig,
+        identity: Identity,
+        allow: AllowList,
+    ) -> Result<Self, SdkError> {
+        let service = Service::Target(config.target());
+        // One attachment per built Server: the budget is installed and the
+        // identity registered exactly once, here. The SDK entry shares the
+        // refusing helper's transaction but ACCEPTS `program_threads`.
+        let budget = attach_sdk_config_budget(&config, &identity)?;
+        Ok(Self {
+            config,
+            identity,
+            allow,
+            service,
+            address_key: None,
+            log_sink: None,
+            budget,
+        })
+    }
+}
