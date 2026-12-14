@@ -434,6 +434,11 @@ async fn concurrent_first_starts_child() {
     for role in [a, b, c, d] {
         running.push(role.expect("the role starts"));
     }
+    // The supervisor thread notes its own start asynchronously: wait for that receipt.
+    bounded("the supervisor start is receipted", async {
+        await_receipt(|| probe::SUPERVISOR_STARTS.load(Ordering::SeqCst) >= 1).await
+    })
+    .await;
     let (supervisors, hosts, _, roles, runtimes) = counters();
     assert_eq!(
         (supervisors, hosts, roles, runtimes),

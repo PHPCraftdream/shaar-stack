@@ -34,9 +34,36 @@ Without `network` the binaries run direct-only and print that the configured `fa
 | `program_threads` | no | none | Positive integer shape, but **refused at startup in this version** (the SDK budget error is ``program_threads is not enforced in this version``): the field parses and validates like the other integer fields, yet no thread limit is enforced today — a file that sets it fails before any endpoint is bound. Leave it unset. |
 | `weight` | no | `1` | Positive integer: this Server's share of the process-wide stream budget relative to the weights of the other active Server identities. A weight that conflicts with the same identity's already-live registration fails naming the field (``budget weight conflicts with the identity's live registration``); registration happens once per built Server — do not attach the same identity again. Without any process budget the weight has no effect. |
 | `soft_streams` | no (paired with `slow_bytes_per_second`) | none | Positive integer (1 to 4294967295): the soft unpaced share of this Server's running streams; a stream admitted below it runs at full rate. **Paired field: `soft_streams` and `slow_bytes_per_second` must be set together or not at all**; exactly one present fails validation naming the missing field. Absent, every admitted stream runs unpaced (the legacy behavior). |
-| `slow_bytes_per_second` | no (paired with `soft_streams`) | none | Positive integer (1 to 18446744073709551615): unlike the other integer fields this one takes the full positive `u64` range. This is an independent byte-rate limiter for each paced stream, shared by that stream's two directions (not an aggregate across streams). Each paced stream's token bucket starts with, and holds at most, `min(rate, 8192)` bytes of credit. Every stream admitted at or above the soft share (clamped by the runtime hard quota, so a stream between the clamped share and the hard quota is admitted but paced, never refused) is paced; above the hard quota the stream is refused as before. The fields only shape the Server's own gate: they need a stream budget account, so with neither an installed nor a declared `program_streams` total the start fails naming `slow_bytes_per_second`. Values are never echoed in diagnostics. |
+| `slow_bytes_per_second` | no (paired with `soft_streams`) | none | Positive integer (1 to 18446744073709551615): unlike the other integer fields this one takes the full positive `u64` range. This is an independent byte-rate limiter for each paced stream, shared by that stream's two directions (not an aggregate across streams). Each paced stream's token bucket starts with, and holds at most, `min(rate, 8192)` bytes of credit. Every stream admitted while the key already holds at least `min(soft_streams, floor share)` running streams is paced, including every stream taken from the shared pool above the floor share; a stream that the pool or the program total does not admit is refused as before. The fields only shape the Server's own gate: they need a stream budget account, so with neither an installed nor a declared `program_streams` total the start fails naming `slow_bytes_per_second`. Values are never echoed in diagnostics. |
 
-These budget fields are edited in the ktav file, not with `config set`; `config check` validates a budget but does not attach it to a runtime. A key's computed weighted quota can round to zero; leftover slots go by largest remainder, with ties broken by ascending key bytes.
+These budget fields are edited in the ktav file, not with `config set`; `config check` validates
+a budget but does not attach it to a runtime. Each active identity receives a hard floor share
+`floor(total × weight / active weight sum)` of the total, recomputed on every activation,
+reweight and deactivation. The unreserved remainder — `total` minus the sum of the floor shares,
+zero whenever the split is exact — is a shared pool with no per-key reservation: a stream is
+admitted from the floor whenever the key sits below its floor and the program total has room,
+and otherwise from the pool only while a pool slot is free and the OPENing key holds the
+minimum scheduling pass among itself and the identities with a fresh demand record (ties by
+ascending key bytes). Every pool grant advances the winner's pass by `2^64 / weight`, so the
+pool is taken in weighted turns by the identities that keep asking; a newly activated identity
+joins at the current minimum pass (it neither jumps ahead nor starves), reweighting changes the
+stride only, and a released pool slot is immediately free — nothing reserves it; only a
+subsequent OPEN takes it. Above-floor streams are admitted from the shared pool when the
+pool has a free slot and the OPENing key holds the lowest scheduling pass among the fresh
+demanders (ties by ascending key bytes); refusal occurs when the pool is full or the pass
+comparison is lost (each records one bounded demand entry per identity, stamped at the
+refusal time) or when the program total is reached (alone, it records nothing). Demand expires at 1 second (the
+demand horizon): an older entry is ignored and removed lazily by the next admission. The
+demand timestamps and that age bound determine freshness only, never rank. Progress
+requires releases and retries within the horizon: a key whose demand went quiet stops
+contending one second after its last refused open, and a freed slot is taken by the
+lowest-pass successful OPEN among candidates and fresh demanders. There is no refused-stream queue,
+no timers, and an OPEN costs one keyed lookup plus one iteration over the recorded demand
+entries — never a scan of all active identities. Membership and weight changes never revoke
+already-running streams: existing above-floor charges stay counted and the pool counter is
+recomputed on the rebalance, so nonrevocable survivors can temporarily push the counter above
+the recomputed pool until those streams end, while new admissions always require a free pool
+slot and the program total (including stale-generation guards) is always enforced.
 
 ## Client fields
 
