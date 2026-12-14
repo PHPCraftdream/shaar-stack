@@ -429,6 +429,66 @@ class U2ClosureBindingTests(unittest.TestCase):
                                                 "data-encoding-macro-internal -> syn"):
             features._candidate_matches_control(*wrong)
 
+    @staticmethod
+    def _rustix_parsed(rustix, windows_sys, feats):
+        packages = {("shaar", "0.1.0"): {"name": "shaar", "version": "0.1.0"},
+                    ("async-io", "2.6.0"): {"name": "async-io", "version": "2.6.0"},
+                    ("rustix", rustix): {"name": "rustix", "version": rustix},
+                    ("windows-sys", windows_sys): {"name": "windows-sys",
+                                                   "version": windows_sys}}
+        nodes = {
+            ("shaar", "0.1.0"): {"deps": [{"pkg": ("async-io", "2.6.0"),
+                                          "dep_kinds": [{"kind": None}]}]},
+            ("async-io", "2.6.0"): {"deps": [{"pkg": ("rustix", rustix),
+                                             "dep_kinds": [{"kind": None}]}]},
+            ("rustix", rustix): {"deps": [{"pkg": ("windows-sys", windows_sys),
+                                          "dep_kinds": [{"kind": None}]}]},
+            ("windows-sys", windows_sys): {"deps": []},
+        }
+        return (None, packages, nodes, {"id": ("shaar", "0.1.0")},
+                dict(feats), {}, {}, "")
+
+    def test_u2_rustix_target_edge_is_admitted_only_with_exact_identity(self):
+        u2 = {key: () for key in ygg.U2_NEW_KEYS.values()}
+        control = self._rustix_parsed("1.1.5", "0.61.2", {})
+        candidate = self._rustix_parsed("1.1.6", "0.61.2", u2)
+        ygg.check_edges(control, candidate)
+        wrong_version = self._rustix_parsed("1.1.6", "0.61.3", u2)
+        with self.assertRaisesRegex(ValueError,
+                                    "unapproved dependency edge: rustix -> windows-sys"):
+            ygg.check_edges(control, wrong_version)
+        missing_u2 = self._rustix_parsed("1.1.6", "0.61.2", {})
+        with self.assertRaisesRegex(ValueError,
+                                    "unapproved dependency edge: rustix -> windows-sys"):
+            ygg.check_edges(control, missing_u2)
+        wrong_owner = copy.deepcopy(candidate)
+        wrong_owner[2][("async-io", "2.6.0")]["deps"].append(
+            {"pkg": ("windows-sys", "0.61.2"), "dep_kinds": [{"kind": None}]})
+        with self.assertRaisesRegex(
+                ValueError, "unapproved dependency edge: async-io -> windows-sys"):
+            ygg.check_edges(control, wrong_owner)
+
+    def test_u1_added_rustix_unit_uses_only_exact_u2_target_edge(self):
+        key, record = next((key, record) for key, record in updates.U1_ADDED_PACKAGES.items()
+                           if key[0] == "rustix")
+        identity = key[:2] + (key[2] + ":" + record["checksum"],)
+
+        def unit(target):
+            return {"package": identity, "target": "rustix", "context": "target",
+                    "dependencies": [{"unit": {"package": ("windows-sys", target)}}]}
+
+        problems = []
+        ygg._u1_added_unit_edges(unit("0.61.2"), problems, u2=True)
+        self.assertEqual(problems, [])
+        ygg._u1_added_unit_edges(unit("0.52.0"), problems, u2=False)
+        self.assertEqual(problems, [])
+        for target, u2 in (("0.52.0", True), ("0.61.2", False), ("0.61.3", True)):
+            problems = []
+            with self.subTest(target=target, u2=u2):
+                ygg._u1_added_unit_edges(unit(target), problems, u2=u2)
+                self.assertEqual(len(problems), 1)
+                self.assertIn("unapproved U1 added unit dependency: rustix@1.1.6", problems[0])
+
 
 class U2ConsumerLockGuardTests(unittest.TestCase):
     """The candidate product audit pins the exact U2 lock records."""

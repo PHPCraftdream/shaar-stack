@@ -14,7 +14,7 @@ from precise.u1_edges import (U1_ADDED_KEYS, U1_NOISE_EDGE_NEW, U1_NOISE_EDGE_OL
 from precise.updates import (U1_ADDED_PACKAGES, U1_EDGE_CHECKSUMS, U1_FEATURE_ADDS,
                              U1_FEATURE_DROPS, U1_REMOVED_PACKAGES, U1_REPLACEMENT_FEATURES,
                              U1_UNIT_ADDS, U1_UNIT_DROPS, U1_UNIT_EDGE_DROPS,
-                             U2_ADDED_PACKAGES, U2_REMOVED_PACKAGES)
+                             U2_ADDED_PACKAGES, U2_EDGE_CHANGES, U2_REMOVED_PACKAGES)
 
 _REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 # Edge-removal tolerances of the approved multibase transition. The Yggdrasil
@@ -240,28 +240,28 @@ _KTAV_OLD_EDGES = frozenset({(("shaar", "0.1.0"), KTAV_OLD[:2])}
 _KTAV_NEW_EDGES = frozenset({(("shaar", "0.1.0"), KTAV_NEW[:2])}
                             | {(KTAV_NEW[:2], dep) for dep in KTAV_DEPS})
 
-def _u1_added_unit_edges(unit, problems):
+def _u1_added_unit_edges(unit, problems, u2=False):
     """A U1 added unit compiles only dependencies its lock record declares (optional ones may be off)."""
-    declared = _u1_specs(_U1_ADDED_BY_KEY[tuple(unit["package"][:2])].get("dependencies") or ())
+    ident = tuple(unit["package"][:2])
+    declared = set(_u1_specs(_U1_ADDED_BY_KEY[ident].get("dependencies") or ()))
+    if u2 and ident in _U2_CHANGED:
+        declared = (declared - _U2_CHANGED[ident][1]) | _U2_CHANGED[ident][0]
     for dep in unit.get("dependencies", []):
         owner = dep["unit"]["package"][:2]
         if not any(_u1_spec_matches(spec, owner) for spec in declared):
             problems.append("unapproved U1 added unit dependency: " + _label(unit)
                             + " -> " + owner[0])
 
-
 def _need(ok, message):
     if not ok:
         from features import AuditError
         raise AuditError(message)
-
 
 def _need_all(problems):
     """Raise one error naming every problem; a single problem keeps its exact message."""
     if problems:
         from features import AuditError
         raise AuditError("; ".join(sorted(set(problems))))
-
 
 def _source_ok(key):
     name, version, source = key
@@ -272,21 +272,25 @@ def _source_ok(key):
                 and source.endswith(":recipe=" + PREPARED_RECIPE))
     return source == "path:workspace:" + name + "@" + version
 
-
 # Reviewed U2 transition: precise/updates.py pins each moved crate's exact old and new identity; no other version move is normalized.
 U2_OLD_KEYS = {key[0]: key[:2] + (key[2] + ":" + record["checksum"],) for key, record in U2_REMOVED_PACKAGES.items()}
 U2_NEW_KEYS = {key[0]: key[:2] + (key[2] + ":" + record["checksum"],) for key, record in U2_ADDED_PACKAGES.items()}
 U2_PAIRS = {name: (old, U2_NEW_KEYS[name]) for name, old in U2_OLD_KEYS.items()}
 U2_NEW_BY_IDENTITY = {new[:2]: (old[:2], new) for old, new in U2_PAIRS.values()}
-# The one intra-owner U2 retarget: data-encoding-macro-internal 0.1.19 moves from syn 3.0.9 to 2.0.119.
+# precise/updates.py U2_EDGE_CHANGES exact deltas; syn retarget stays U2_EDGE_RETARGET.
 U2_EDGE_RETARGET = ("data-encoding-macro-internal", "0.1.19"), ("syn", "3.0.9"), ("syn", "2.0.119")
-
+_U2_CHANGED = {k[:2]: (set(_u1_specs(n)) - set(_u1_specs(o)),
+                       set(_u1_specs(o)) - set(_u1_specs(n)))
+               for k, (o, n) in U2_EDGE_CHANGES.items() if k[:2] != U2_EDGE_RETARGET[0]}
+_U2_ADD_EDGES = frozenset((s, (n, v)) for s, (new, _) in _U2_CHANGED.items()
+                          for n, v in new if v)
+_U2_DROP_EDGES = frozenset((s, (n, v)) for s, (_, old) in _U2_CHANGED.items()
+                           for n, v in old if v)
 
 def _u2_identity(identity, feats):
     """Map an exact reviewed U2 new identity onto its control identity."""
     pair = U2_NEW_BY_IDENTITY.get(identity)
     return pair[0] if pair is not None and pair[1] in feats else identity
-
 
 def _remap_units(units, remap):
     """Units with every mapped package identity replaced, dependency targets included."""
@@ -295,7 +299,6 @@ def _remap_units(units, remap):
                      dep["unit"]["package"], dep["unit"]["package"])))
                      for dep in unit.get("dependencies", [])])
             for unit in units]
-
 
 def _u2_forms(parsed, unitsets):
     """Map the checksum-bound U2 candidate identities onto the control identities."""
@@ -314,11 +317,9 @@ def _u2_forms(parsed, unitsets):
     return (dict(parsed, candidate=tuple(fields)),
             dict(unitsets, candidate=_remap_units(unitsets["candidate"], remap)))
 
-
 def present(features):
     """True when the candidate carries any closure identity."""
     return any(key[:2] in CLOSURE for key in features)
-
 
 def reduce_metadata(control, candidate, u1=False):
     """Return the candidate package features without the declared closure and feature growth.
@@ -355,7 +356,6 @@ def reduce_metadata(control, candidate, u1=False):
     _need_all(problems)
     return reduced
 
-
 def _normal_edges(parsed):
     packages, nodes, root = parsed[1], parsed[2], parsed[3]
     # A vacuous graph (no metadata root) has no edges: it is compared, never skipped.
@@ -375,7 +375,6 @@ def _normal_edges(parsed):
                 stack.append(dep["pkg"])
     return edges
 
-
 def check_edges(control, candidate):
     """Normal metadata edges may grow only through the closure, declared pairs
     or the checksum-bound ktav transition; removals stay emoji/ktav-bound."""
@@ -385,8 +384,8 @@ def check_edges(control, candidate):
     added, removed = after - before, before - after
     u2_old = {(U2_EDGE_RETARGET[0], U2_EDGE_RETARGET[1])}
     u2_new = {(U2_EDGE_RETARGET[0], U2_EDGE_RETARGET[2])}
-    u2_retarget = (u2_new <= added and u2_old <= removed
-                   and all(key in candidate[4] for key in U2_NEW_KEYS.values()))
+    u2_active = all(key in candidate[4] for key in U2_NEW_KEYS.values())
+    u2_retarget = u2_new <= added and u2_old <= removed and u2_active
     noise_new = U1_NOISE_EDGE_NEW in added
     noise_ok = noise_new == (U1_NOISE_EDGE_OLD in removed)
     problems = []
@@ -394,16 +393,15 @@ def check_edges(control, candidate):
         if not (edge[0] in CLOSURE or edge[1] in CLOSURE or edge in METADATA_EDGES
                 or edge in SDK_GROWTH_EDGES or (ktav and edge in _KTAV_NEW_EDGES)
                 or (noise_ok and edge == U1_NOISE_EDGE_NEW) or (u2_retarget and edge in u2_new)
-                or _u1_edge_added(edge)):
+                or (u2_active and edge in _U2_ADD_EDGES) or _u1_edge_added(edge)):
             problems.append("unapproved dependency edge: " + edge[0][0] + " -> " + edge[1][0])
     for edge in removed:
         if not (edge[0][0] in _EMOJI or edge[1][0] in _EMOJI
                 or (ktav and edge in _KTAV_OLD_EDGES) or (u2_retarget and edge in u2_old)
-                or (noise_ok and edge == U1_NOISE_EDGE_OLD)
+                or (noise_ok and edge == U1_NOISE_EDGE_OLD) or u2_active and edge in _U2_DROP_EDGES
                 or _u1_edge_removed(edge)):
             problems.append("unapproved dependency edge removal: " + edge[0][0] + " -> " + edge[1][0])
     _need_all(problems)
-
 
 def comparison_inputs(parsed, unitsets):
     """Comparison-only ktav and SDK growth normalization; proof untouched.
@@ -443,7 +441,6 @@ def comparison_inputs(parsed, unitsets):
         units.append(form)
     return dict(parsed, candidate=tuple(fields)), dict(unitsets, candidate=units)
 
-
 def bind_u1(parsed, unitsets, raw=None):
     """Admit only the exact checksum-bound U1 transition; False when it is absent.
     When admitted it returns the inputs with the transition undone (see undo_u1).
@@ -461,6 +458,8 @@ def bind_u1(parsed, unitsets, raw=None):
     from features import AuditError
     control, candidate = parsed["approved_route"], parsed["candidate"]
     cf, raw_xf = control[4], candidate[4]
+    raw_feats = (raw[0] if raw is not None else parsed)["candidate"][4]
+    u2_active = all(key in raw_feats for key in U2_NEW_KEYS.values())
     if raw is not None:
         # Never let a caller claim the ktav/SDK comparison normalization:
         # the inputs must be exactly what comparison_inputs derives from raw.
@@ -563,12 +562,11 @@ def bind_u1(parsed, unitsets, raw=None):
              "U1 removed identity's replacement unit is missing: " + name)
     for unit in units:
         if tuple(unit["package"][:2]) in U1_ADDED_KEYS:
-            _u1_added_unit_edges(unit, problems)
+            _u1_added_unit_edges(unit, problems, u2_active)
     attempt(check_units, _multibase_neutral(unitsets["approved_route"]),
-            _multibase_neutral(_u1_retarget(cf, xf, units)), u1=True)
+            _multibase_neutral(_u1_retarget(cf, xf, units)), u1=True, u2=u2_active)
     _need_all(problems)
     return undo_u1(parsed, unitsets)
-
 
 def _multibase_neutral(units):
     """The units without the approved multibase transition (helper units and edges dropped, the
@@ -623,15 +621,17 @@ def _label(form):
     name, version = form["package"][:2]
     return name + "@" + version + " " + str(form.get("target")) + " " + str(form.get("context"))
 
-
 def _index(forms, role):
     index = {}
     for form in forms:
         key = json.dumps({k: v for k, v in form.items() if k not in _VOLATILE}, sort_keys=True)
-        _need(key not in index, role + " units share one identity: " + _label(form))
+        other = index.get(key, form)
+        diff = {k: [str(other.get(k))[:160], str(form.get(k))[:160]]
+                for k in _VOLATILE if other.get(k) != form.get(k)}
+        _need(key not in index, role + " units share one identity: " + _label(form)
+              + " differing " + json.dumps(diff))
         index[key] = form
     return index
-
 
 def _edges(form):
     return {(dep["alias"], tuple(dep["kind"]), tuple(dep["unit"]["package"][:2]),
@@ -640,7 +640,7 @@ def _edges(form):
             for dep in form.get("dependencies", [])}
 
 
-def check_units(control, candidate, u1=False):
+def check_units(control, candidate, u1=False, u2=False):
     """Candidate units must embed the control units; every extra is declared."""
     before, after = _index(control, "control"), _index(candidate, "candidate")
     problems = []
@@ -696,5 +696,5 @@ def check_units(control, candidate, u1=False):
                     or (u1 and ident in U1_ADDED_KEYS | U1_UNIT_ADDS)):
                 problems.append("unapproved candidate unit: " + _label(unit))
             elif u1 and ident in U1_ADDED_KEYS:
-                _u1_added_unit_edges(unit, problems)
+                _u1_added_unit_edges(unit, problems, u2)
     _need_all(problems)
