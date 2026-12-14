@@ -187,7 +187,10 @@ async fn stop_closes_active_tcp_workers_and_joins_their_results() {
         );
         let report = report.unwrap();
         assert_eq!(report.completed, 0);
-        assert_eq!(report.failed + report.cancelled, 1);
+        // Stop aborts and joins the worker before the session closes, so the
+        // worker is cancelled and never fails on its own teardown.
+        assert_eq!(report.cancelled, 1, "{report:?}");
+        assert_eq!(report.failed, 0, "{report:?}");
         assert!(
             matches!(result, Err(ForwardError::PeerClosed)),
             "the server's clean application close is not a path failure"

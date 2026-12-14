@@ -632,13 +632,15 @@ impl Session {
                 }
             }
         };
-        drop(close);
+        // Abort and join first: closing the session earlier would make a worker
+        // that has already answered fail on its own teardown.
         tasks.abort_all();
         while let Some(result) = tasks.join_next().await {
             if let Err(error) = report.record(result) {
                 outcome = Err(error);
             }
         }
+        drop(close);
         outcome.map(|()| report)
     }
 }
