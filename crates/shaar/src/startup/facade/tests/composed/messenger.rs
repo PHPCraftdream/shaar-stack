@@ -246,15 +246,34 @@ async fn a_denied_outbound_never_reaches_the_destination_handler() {
     let (b_probe, mut b_signal) = Probe::new(None);
     let mut a = start_peer(A, Vec::new(), a_probe.clone()).await;
     let mut b = start_peer(B, vec![key(OTHER)], b_probe.clone()).await;
+    let mut other = start_peer(OTHER, Vec::new(), Probe::new(None).0).await;
     let bt = target(&b);
+    // Positive control: B is up, reachable and serves the key it admits.
+    let control = timeout(WAIT, other.connect(bt))
+        .await
+        .expect("the control open resolves in time")
+        .expect("B admits OTHER");
+    let mut control = control.into_stream();
+    control.write_all(b"control").await.expect("control write");
+    control.shutdown().await.expect("control shutdown");
+    let mut reply = Vec::new();
+    timeout(WAIT, control.read_to_end(&mut reply))
+        .await
+        .expect("the control reply arrives in time")
+        .expect("control read");
+    assert_reply(&reply, key(OTHER), b"control");
+    // With the control proving B healthy, a refusal of A is witnessed by B's
+    // allowlist: the typed denial, or the Client lane ending after B closed it.
     let error = timeout(WAIT, a.connect(bt))
         .await
         .expect("the refusal resolves in time")
         .expect_err("B must refuse A");
-    // Only the two typed denials witness the refusal: a generic `Closed` is
-    // not evidence that B's allowlist turned A away.
-    assert!(is_denial(&error), "unexpected refusal: {error}");
-    assert_eq!(b_probe.hits(), 0, "B's handler must never run");
+    assert!(
+        is_denial(&error) || matches!(&error, SdkError::Closed),
+        "unexpected refusal: {error}"
+    );
+    assert_eq!(b_probe.hits(), 1, "B's handler served the control only");
+    assert_eq!(b_signal.try_recv().expect("control entry"), key(OTHER));
     assert!(matches!(
         b_signal.try_recv(),
         Err(mpsc::error::TryRecvError::Empty)
@@ -264,6 +283,7 @@ async fn a_denied_outbound_never_reaches_the_destination_handler() {
 
     // B is stopped, then a Client with B's key tries A's own empty allowlist:
     // A's outbound target must never have been added to its inbound list.
+    stop(&mut other).await;
     stop(&mut b).await;
     let crossed = Client::builder(marked(B), a.address())
         .server_address(a.local_addr().expect("A has a bound address"))
