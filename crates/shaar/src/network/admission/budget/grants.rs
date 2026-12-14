@@ -9,7 +9,10 @@
 
 use std::sync::{Mutex, MutexGuard};
 
-use super::{Activation, Budget, ChargeGuard, Inner, Registration, above_floor_refusal_qualifies};
+use super::{
+    Activation, Budget, BudgetError, ChargeGuard, Inner, MAX_WEIGHT_SUM, Registration,
+    above_floor_refusal_qualifies,
+};
 
 /// Locks `state`, recovering from poisoning by taking the guarded data: a prior panic in a
 /// critical section must not turn later use or drops into a panic.
