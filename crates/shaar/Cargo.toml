@@ -42,8 +42,8 @@ libp2p-identity = { version = "=0.3.0", default-features = false, features = ["e
 
 # Same URL parser the pinned Yggdrasil backend uses; composed peer URIs are
 # validated against its exact parsing and decoding semantics. Authorized
-# already-locked edge: no new package or version (url 2.5.8).
-url = "=2.5.8"
+# already-locked edge: no new package (url 2.5.9, the RUSTSEC-2026-0592 fix).
+url = "=2.5.9"
 
 # The DHT library's query counters reach the operator trace (leaf FIX-3b). Already-locked edge:
 # no new package or version (tracing 0.1.44 was a dev dependency of this package).
