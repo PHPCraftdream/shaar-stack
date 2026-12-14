@@ -159,8 +159,10 @@ impl RuntimeOwner {
                 RecordError::CacheMiss
             )))
         ) {
-            // One read bounded to 250 ms, capped by the walk deadline (the cap cannot
-            // extend the walk); relay requests progress independently while answers wait in the stream.
+            // The end read is bounded to 250 ms and the walk deadline. Relay
+            // reads are not polled during it; they resume right after. Since
+            // this pause occurs only after a DHT miss, a ready relay answer is
+            // delayed by at most this bound.
             let end = routing_size(
                 &handle,
                 sample_cutoff(tokio::time::Instant::now(), deadline),
