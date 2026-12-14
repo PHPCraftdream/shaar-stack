@@ -75,8 +75,8 @@ fn config_threads_only_sizes() {
 #[ignore = "runs only as a spawned child process"]
 async fn config_threads_only_sizes_child() {
     marker("cfg-threads");
-    let server = server_with(0xC1, "program_threads: 5\n")
-        .expect("a threads-only config total attaches");
+    let server =
+        server_with(0xC1, "program_threads: 5\n").expect("a threads-only config total attaches");
     assert!(
         !server.has_stream_budget(),
         "a threads-only total never gates streams"
@@ -129,10 +129,10 @@ fn config_equal_second_shares() {
 #[ignore = "runs only as a spawned child process"]
 fn config_equal_second_shares_child() {
     marker("cfg-equal");
-    let _first = server_with(0xC3, "program_threads: 5\n")
-        .expect("the first config total attaches");
-    let _second = server_with(0xC4, "program_threads: 5\n")
-        .expect("the equal second config total shares");
+    let _first =
+        server_with(0xC3, "program_threads: 5\n").expect("the first config total attaches");
+    let _second =
+        server_with(0xC4, "program_threads: 5\n").expect("the equal second config total shares");
 }
 
 #[test]
@@ -154,9 +154,8 @@ async fn config_conflict_installs_nothing_child() {
     marker("cfg-conflict");
     let _first = server_with(0xC5, "program_streams: 2\nprogram_threads: 5\nweight: 1\n")
         .expect("the first config totals attach");
-    let error =
-        server_with(0xC6, "program_streams: 3\nprogram_threads: 6\nweight: 1\n")
-            .expect_err("the conflicting second config totals are refused");
+    let error = server_with(0xC6, "program_streams: 3\nprogram_threads: 6\nweight: 1\n")
+        .expect_err("the conflicting second config totals are refused");
     assert!(
         matches!(
             &error,
@@ -166,9 +165,8 @@ async fn config_conflict_installs_nothing_child() {
     );
     // Retry SAME identity 0xC6 under a different weight: the retry succeeds
     // only if the refused attempt left no live weight-1 registration behind.
-    let retry =
-        server_with(0xC6, "program_streams: 2\nprogram_threads: 5\nweight: 2\n")
-            .expect("the refusal registered nothing and committed no total");
+    let retry = server_with(0xC6, "program_streams: 2\nprogram_threads: 5\nweight: 2\n")
+        .expect("the refusal registered nothing and committed no total");
     let retry = retry.start().await.expect("the retry Server starts");
     retry.shutdown().await.expect("the retry Server stops");
     assert_eq!(
@@ -197,11 +195,13 @@ fn config_too_small_refuses() {
 #[ignore = "runs only as a spawned child process"]
 async fn config_too_small_refuses_child() {
     marker("cfg-small");
-    let error =
-        server_with(0xC8, "program_streams: 2\nprogram_threads: 3\nweight: 1\n")
-            .expect_err("a too-small config total is refused");
+    let error = server_with(0xC8, "program_streams: 2\nprogram_threads: 3\nweight: 1\n")
+        .expect_err("a too-small config total is refused");
     assert!(
-        matches!(&error, SdkError::Budget(BudgetError::ProgramThreadsTooSmall)),
+        matches!(
+            &error,
+            SdkError::Budget(BudgetError::ProgramThreadsTooSmall)
+        ),
         "the too-small refusal is typed: {error}"
     );
     assert!(error.to_string().contains("program_threads"), "{error}");
@@ -249,11 +249,8 @@ async fn config_after_start_refuses_child() {
         Some(uncap_sized()),
         "the uncapped shared generation was not resized"
     );
-    let late_five = server_with(
-        0xCB,
-        "program_streams: 2\nprogram_threads: 5\nweight: 1\n",
-    )
-    .expect_err("a thread total after the first start is refused");
+    let late_five = server_with(0xCB, "program_streams: 2\nprogram_threads: 5\nweight: 1\n")
+        .expect_err("a thread total after the first start is refused");
     assert!(
         matches!(
             &late_five,
@@ -263,11 +260,8 @@ async fn config_after_start_refuses_child() {
     );
     // Same identity, DIFFERENT proposed total T = 6: still exactly the same
     // typed refusal, proving the refused T = 5 never installed a total.
-    let late_six = server_with(
-        0xCB,
-        "program_streams: 2\nprogram_threads: 6\nweight: 1\n",
-    )
-    .expect_err("a second after-start total is also refused");
+    let late_six = server_with(0xCB, "program_streams: 2\nprogram_threads: 6\nweight: 1\n")
+        .expect_err("a second after-start total is also refused");
     assert!(
         matches!(
             &late_six,

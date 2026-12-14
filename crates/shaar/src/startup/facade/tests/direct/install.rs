@@ -505,8 +505,7 @@ fn duplicate_identity_weight_conflict_child() {
 #[ignore = "runs only as a spawned child process"]
 fn program_threads_installs_at_attachment_child() {
     assert_eq!(std::env::var(CHILD_ENV).as_deref(), Ok("threads"));
-    let server =
-        from_config(0x52, "program_threads: 5\n").expect("the total attaches");
+    let server = from_config(0x52, "program_threads: 5\n").expect("the total attaches");
     assert!(!server.has_stream_budget(), "no stream gate");
 }
 
