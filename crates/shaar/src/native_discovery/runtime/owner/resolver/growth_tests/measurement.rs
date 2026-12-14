@@ -14,7 +14,6 @@ use std::time::Duration;
 
 use iroh_base::{EndpointId, TransportAddr};
 use n0_mainline::MutableItem;
-use tokio::sync::oneshot;
 use tokio::time::Instant;
 
 use super::super::lookup::{grew, routing_size};
@@ -99,14 +98,10 @@ async fn resolve_until_classifies_growth_only_while_an_empty_responder_joins_mid
     let item = record_at(0x60, WALL, "127.0.0.1:9102".parse().expect("address"));
     let key = EndpointId::from_bytes(item.key()).expect("key");
     let target = MutableItem::target_from_key(item.key(), None);
-    let (signal_a, _) = oneshot::channel();
-    let (signal_b, _) = oneshot::channel();
     let referral = peer_c.address;
     let server_a = tokio::spawn(async move {
         peer_a
-            .serve_target_aware_bootstrap_with_ids(
-                target, target, referral, signal_a, signal_b, ID_A, ID_C,
-            )
+            .serve_stable_bootstrap(target, referral, ID_A, ID_C)
             .await;
     });
     // Prewarm walk: A refers the still-silent C and the walk ends empty-handed,

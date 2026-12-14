@@ -4,7 +4,7 @@
 
 //! Purpose-nested submodule of `wire` holding fixture helpers extracted to
 //! keep `wire.rs` within the 700-line limit: the empty-responder helper
-//! (`LoopbackPeer::serve_empty_under_id`) and the PUT-serving helper
+//! (`LoopbackPeer::serve_empty_under_id_once`) and the PUT-serving helper
 //! (`LoopbackPeer::serve_until_put`). As a child module it may access the
 //! parent's private methods and free items via `super`.
 
@@ -41,25 +41,6 @@ impl super::LoopbackPeer {
         Some(Self::response_with_id(transaction, kind, id))
     }
 
-    /// GET response carrying `r={id, token, nodes}` with NO referral node: an
-    /// expected empty response under a caller-chosen responder id — exactly the
-    /// shape that still inserts `(id, source)` into the shared routing table.
-    pub(crate) async fn serve_empty_under_id(
-        &mut self,
-        target: n0_mainline::Id,
-        node_id: [u8; 20],
-    ) {
-        loop {
-            let (source, transaction, method, seen) = self.recv_query("empty id responder").await;
-            let reply = if method.as_slice() == b"get" && seen == Some(target) {
-                Self::referral_reply(node_id, &[], &transaction)
-            } else {
-                Self::other_reply(&method, &transaction).expect("empty id responder method")
-            };
-            self.reply(source, reply).await;
-        }
-    }
-
     pub(crate) async fn serve_until_put(&mut self) -> super::CapturedPut {
         let captured = self.serve_puts(1).await;
         self.acknowledge_next().await;
@@ -68,7 +49,7 @@ impl super::LoopbackPeer {
 
     /// ONE empty handshake: capture the next GET for `target` and answer it
     /// EMPTY under `node_id` (a distinct responder id), then return. Unlike
-    /// [`Self::serve_empty_under_id`] this is a bounded single exchange, so a
+    /// a looping responder this is a bounded single exchange, so a
     /// test can drive it concurrently with the walk under proof inside a
     /// `select!` arm — the handshake completing proves the empty reply was sent
     /// while the walk was in flight; a following walk calls again.
@@ -111,28 +92,24 @@ impl super::LoopbackPeer {
         }
     }
 
-    /// [`super::LoopbackPeer::serve_target_aware_bootstrap`] with STABLE node ids:
-    /// every reply of this peer (find_node, ping, plain GET, synthetic-target
-    /// GET referral, PUT acknowledgement) carries `responder_id` in `r.id`, and
-    /// the referral's compact node entry carries `referral_node_id`. A peer that
-    /// answers several response types then enters the shared ordinary table
-    /// exactly once instead of once per distinct advertised id.
-    pub(crate) async fn serve_target_aware_bootstrap_with_ids(
+    /// A bootstrap peer with STABLE node ids: every reply of this peer (find_node, ping,
+    /// plain GET, the GET for `target` answered with a referral to `referral`, PUT
+    /// acknowledgement) carries `responder_id` in `r.id`, and the referral's compact node
+    /// entry carries `referral_node_id`. A peer that answers several response types
+    /// therefore enters the shared ordinary table exactly once instead of once per
+    /// distinct advertised id.
+    pub(crate) async fn serve_stable_bootstrap(
         &mut self,
-        record_target: n0_mainline::Id,
-        synthetic_target: n0_mainline::Id,
+        target: n0_mainline::Id,
         referral: std::net::SocketAddr,
-        record_empty: tokio::sync::oneshot::Sender<()>,
-        synthetic_served: tokio::sync::oneshot::Sender<()>,
         responder_id: [u8; 20],
         referral_node_id: [u8; 20],
     ) {
         let node = Self::compact_node(referral_node_id, &referral);
-        let (mut record_empty, mut synthetic_served) = (Some(record_empty), Some(synthetic_served));
         loop {
-            let (source, transaction, method, target) = self.recv_query("bootstrap receive").await;
-            let reply = match (method.as_slice(), target) {
-                (b"get", Some(actual)) if actual == synthetic_target => {
+            let (source, transaction, method, queried) = self.recv_query("bootstrap receive").await;
+            let reply = match (method.as_slice(), queried) {
+                (b"get", Some(actual)) if actual == target => {
                     Self::referral_reply(responder_id, &node, &transaction)
                 }
                 (b"get", _) => {
@@ -142,18 +119,6 @@ impl super::LoopbackPeer {
                     .expect("bootstrap KRPC method"),
             };
             self.reply(source, reply).await;
-            if let (b"get", Some(actual)) = (method.as_slice(), target) {
-                if actual == record_target
-                    && let Some(signal) = record_empty.take()
-                {
-                    let _ = signal.send(());
-                }
-                if actual == synthetic_target
-                    && let Some(signal) = synthetic_served.take()
-                {
-                    let _ = signal.send(());
-                }
-            }
         }
     }
 }
