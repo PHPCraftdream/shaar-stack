@@ -285,3 +285,6 @@ pub(crate) mod budget_test_hooks {
         super::BudgetState::lock().generation_started
     }
 }
+
+#[cfg(test)]
+mod work;
