@@ -58,7 +58,15 @@ netwatch = "=0.19.3"
 # preconfigured rustls client uses the ring provider and the bundled roots, not the platform verifier, which needs a Java
 # environment that a native process on the phone does not have.
 reqwest = { version = "=0.13.5", default-features = false, features = ["rustls-no-provider"] }
-rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+# PQ-S1: peer endpoint TLS adds the AWS-LC hybrid X25519MLKEM768 key exchange next to the
+# retained ring feature; the explicit ring configurations of the secure DNS and pkarr HTTP
+# clients are unchanged. Feature addition only: aws-lc-rs is already in the lock graph.
+rustls = { version = "=0.23.46", default-features = false, features = [
+    "ring",
+    "std",
+    "tls12",
+    "aws_lc_rs",
+] }
 webpki-roots = "=1.0.10"
 
 # Secure wire/transport (leaf DNS-WIRE-TLS-2); already-locked edges, no new package/version.
@@ -79,5 +87,9 @@ n0-future = "=0.3.2"
 tokio-util = { version = "=0.7.20", features = ["rt"] }
 # Throwaway fixture CA/leaf certificates; already-locked rcgen edge, `pem` off (DER only).
 rcgen = { version = "=0.13.2", default-features = false, features = ["crypto", "ring"] }
+# PQ-S1 handshake metadata oracle (noq is iroh's pinned QUIC backend): the `rustls`
+# feature exposes `noq::crypto::rustls::HandshakeData` for the negotiated-group
+# assertion. Default features stay off (already-locked edge, no new version).
+noq = { version = "=1.3.0", default-features = false, features = ["rustls"] }
 # Multi-thread execution and deterministic test coordination only.
 tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "sync", "time", "net", "process", "test-util"] }

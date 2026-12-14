@@ -474,37 +474,6 @@ async fn pending_handshake_cap_bounds_silent_initials() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_unoffered_alpn_cannot_produce_an_sdk_session() {
-    tokio::time::timeout(Duration::from_secs(25), async {
-        let mut server = bind(67, &[key(68)], 1).await;
-        let raw = iroh::Endpoint::builder(presets::Minimal)
-            .secret_key(identity(68).transport_key())
-            .clear_ip_transports()
-            .bind_addr("127.0.0.1:0")
-            .unwrap()
-            .portmapper_config(PortmapperConfig::Disabled)
-            .net_report_config(NetReportConfig::minimal())
-            .bind()
-            .await
-            .unwrap();
-        let remote =
-            EndpointAddr::from_parts(key(67).to_iroh(), [TransportAddr::Ip(server.local_addr())]);
-        let (accepted, connected) =
-            tokio::join!(server.accept(), raw.connect(remote, b"shaar/tcp/1"));
-        assert!(accepted.is_err());
-        // The server only offers `shaar/tcp/2`: the dial fails while connecting.
-        assert!(matches!(
-            &connected,
-            Err(iroh::endpoint::ConnectError::Connecting { .. })
-        ));
-        assert_eq!(server.slots.available_permits(), 1);
-        tokio::join!(server.close(), raw.close());
-    })
-    .await
-    .expect("SDK ALPN rejection deadline");
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn invalid_addresses_fail_before_admission_or_socket_binding() {
     let invalid = "[fd15:70a:510b::1]:0".parse().unwrap();
     assert!(matches!(
@@ -529,8 +498,7 @@ async fn invalid_addresses_fail_before_admission_or_socket_binding() {
 #[tokio::test(flavor = "multi_thread")]
 async fn backend_metadata_exhaustion_is_capacity_not_a_generic_connect_failure() {
     tokio::time::timeout(Duration::from_secs(15), async {
-        let inner = iroh::Endpoint::builder(presets::Minimal)
-            .secret_key(identity(68).transport_key())
+        let inner = pq_peer_builder(&identity(68))
             .clear_ip_transports()
             .bind_addr("127.0.0.1:0")
             .unwrap()

@@ -165,6 +165,20 @@ async fn real_ygg_sessions_authenticate_exchange_and_release_owned_path() {
         let accepted = accepted.unwrap();
         assert_eq!(connected.peer_id(), PeerKey::from_iroh(server.id()));
         assert_eq!(accepted.peer_id(), PeerKey::from_iroh(client.id()));
+        // PQ-S1: both custom-only endpoints negotiated the post-quantum hybrid group.
+        for session in [&connected, &accepted] {
+            let data = session
+                .connection
+                .handshake_data()
+                .expect("handshake metadata after a completed handshake");
+            let data = data
+                .downcast::<noq::crypto::rustls::HandshakeData>()
+                .expect("rustls handshake metadata");
+            assert_eq!(
+                data.negotiated_key_exchange_group,
+                Some(rustls::NamedGroup::X25519MLKEM768),
+            );
+        }
         let client_address = client.peer_address(&server.id()).unwrap();
         let server_address = server.peer_address(&client.id()).unwrap();
         let mut client_frames = Frames::new(&connected, client_address);
@@ -247,8 +261,7 @@ async fn allowed_tls_key_on_another_ygg_identity_never_gets_session() {
             HANDSHAKE_TIMEOUT,
         ).await.unwrap();
         // An untrusted remote bypasses the SDK's local-key consistency check.
-        let client = iroh::Endpoint::builder(presets::Minimal)
-            .secret_key(tls_identity.transport_key())
+        let client = crate::network::admission::pq_peer_builder(&tls_identity)
             .alpns(vec![ALPN.to_vec()])
             .clear_ip_transports()
             .add_custom_transport(carrier.clone())
