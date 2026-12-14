@@ -10,7 +10,7 @@ use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use super::{bounded, client_of, echo_target, exchange, loopback, marker, peer_key};
+use super::{client_of, echo_target, exchange, loopback, marker, peer_key};
 use super::{closed_port, drive_until_sized, run_child, server_of, sized, totals, uncap_sized};
 use crate::identity::Identity;
 use crate::startup::facade::budget_test_hooks;
