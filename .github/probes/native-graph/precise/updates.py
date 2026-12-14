@@ -316,6 +316,139 @@ U1_EDGE_RECORDS = {
 }
 
 
+# Reviewed U2 root lock delta, independent of U1: exact records and checksums of
+# the second reviewed candidate receipt. data-encoding-macro-internal has no
+# reviewed checksum commitment, so only its dependency arrays and the stability
+# of its other fields are pinned.
+U2_ADDED_PACKAGES = {
+    key: _lock_record(key, checksum, deps)
+    for key, checksum, deps in (
+        (("form_urlencoded", "1.2.3", graph.REGISTRY),
+         "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e",
+         ("percent-encoding",)),
+        (("serde_json", "1.0.157", graph.REGISTRY),
+         "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc",
+         ("itoa", "memchr", "serde", "serde_core", "zmij")),
+        (("url", "2.5.9", graph.REGISTRY),
+         "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a",
+         ("form_urlencoded", "idna", "percent-encoding", "serde", "serde_derive")),
+    )
+}
+U2_REMOVED_PACKAGES = {
+    key: _lock_record(key, checksum, deps)
+    for key, checksum, deps in (
+        (("form_urlencoded", "1.2.2", graph.REGISTRY),
+         "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf",
+         ("percent-encoding",)),
+        (("serde_json", "1.0.154", graph.REGISTRY),
+         "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6",
+         ("itoa", "memchr", "serde", "serde_core", "zmij")),
+        (("url", "2.5.8", graph.REGISTRY),
+         "ff67a8a4397373c3ef660812acab3268222035010ab8680ec4215f38ba3d0eed",
+         ("form_urlencoded", "idna", "percent-encoding", "serde", "serde_derive")),
+    )
+}
+U2_EDGE_CHANGES = {
+    ("data-encoding-macro-internal", "0.1.19", graph.REGISTRY):
+        (("data-encoding", "syn 3.0.9"), ("data-encoding", "syn 2.0.119")),
+    ("errno", "0.3.14", graph.REGISTRY):
+        (("libc", "windows-sys 0.52.0"), ("libc", "windows-sys 0.61.2")),
+    ("quinn-udp", "0.5.16", graph.REGISTRY):
+        (("cfg_aliases", "libc", "once_cell", "socket2", "tracing", "windows-sys 0.52.0"),
+         ("cfg_aliases", "libc", "once_cell", "socket2", "tracing", "windows-sys 0.61.2")),
+    ("rustix", "1.1.6", graph.REGISTRY):
+        (("bitflags", "errno", "libc", "linux-raw-sys", "windows-sys 0.52.0"),
+         ("bitflags", "errno", "libc", "linux-raw-sys", "windows-sys 0.61.2")),
+    ("rustls-platform-verifier", "0.7.1", graph.REGISTRY):
+        (("core-foundation 0.10.1", "core-foundation-sys", "jni 0.22.4", "log", "once_cell",
+          "rustls", "rustls-native-certs", "rustls-platform-verifier-android",
+          "rustls-webpki", "security-framework", "security-framework-sys",
+          "webpki-root-certs", "windows-sys 0.52.0"),
+         ("core-foundation 0.10.1", "core-foundation-sys", "jni 0.22.4", "log", "once_cell",
+          "rustls", "rustls-native-certs", "rustls-platform-verifier-android",
+          "rustls-webpki", "security-framework", "security-framework-sys",
+          "webpki-root-certs", "windows-sys 0.61.2")),
+    ("winapi-util", "0.1.11", graph.REGISTRY):
+        (("windows-sys 0.52.0",), ("windows-sys 0.61.2",)),
+}
+U2_EDGE_RECORDS = {
+    key: (_edge_record(key, U1_EDGE_CHECKSUMS[key], old_deps),
+          _edge_record(key, U1_EDGE_CHECKSUMS[key], new_deps))
+    for key, (old_deps, new_deps) in U2_EDGE_CHANGES.items() if key in U1_EDGE_CHECKSUMS
+}
+U2_STANDALONE_VARIANTS = {
+    "root": {"url": ("form_urlencoded", "idna", "percent-encoding", "serde", "serde_derive"),
+             "serde_json": ("itoa", "memchr", "serde", "serde_core", "zmij"),
+             "edges": ("data-encoding-macro-internal", "errno", "quinn-udp", "rustix",
+                       "rustls-platform-verifier", "winapi-util")},
+    "ygg": {"url": ("form_urlencoded", "idna", "percent-encoding", "serde"),
+            "serde_json": ("itoa", "memchr", "serde", "serde_core", "zmij"), "edges": ()},
+    "iroh": {"url": ("form_urlencoded", "idna", "percent-encoding", "serde", "serde_derive"),
+             "serde_json": ("foldhash", "indexmap", "itoa", "memchr", "serde",
+                            "serde_core", "zmij"),
+             "edges": ("data-encoding-macro-internal",)},
+}
+
+
+def u2_standalone_tables(variant: str) -> tuple[dict, dict, tuple]:
+    """Exact U2 added/removed tables and retained edge names for one lock variant."""
+    spec = U2_STANDALONE_VARIANTS.get(variant)
+    if spec is None:
+        raise ValueError(f"unknown U2 standalone lock variant: {variant!r}")
+    def rebuild(table, overrides):
+        rebuilt = {}
+        for key, record in table.items():
+            deps = overrides.get(key[1])
+            rebuilt[key] = _lock_record(key, record["checksum"], deps) if deps else record
+        return rebuilt
+    return (rebuild(U2_ADDED_PACKAGES, {"2.5.9": spec["url"], "1.0.157": spec["serde_json"]}),
+            rebuild(U2_REMOVED_PACKAGES, {"2.5.8": spec["url"], "1.0.154": spec["serde_json"]}),
+            spec["edges"])
+
+
+def audit_u2_lock_delta(before_bytes: bytes, after_bytes: bytes, *, variant: str) -> dict:
+    """Strict standalone U2 audit of one exact lock variant; fail closed. Declared
+    for the root, ygg and iroh standalone locks only; no pipeline path invokes it
+    (ci.py runs no standalone audit; graph.audit_lock_delta has its own root U2)."""
+    added_packages, removed_packages, edge_names = u2_standalone_tables(variant)
+    before = graph.lock_packages(tomllib.loads(before_bytes.decode("utf-8")))
+    after = graph.lock_packages(tomllib.loads(after_bytes.decode("utf-8")))
+    removed = set(before) - set(after)
+    added = set(after) - set(before)
+    if removed != set(removed_packages):
+        raise ValueError(f"U2 {variant} lock delta must remove exactly the reviewed set, got: "
+                         f"{sorted(removed ^ set(removed_packages))}")
+    if added != set(added_packages):
+        raise ValueError(f"U2 {variant} lock delta must add exactly the reviewed set, got: "
+                         f"{sorted(added ^ set(added_packages))}")
+    for key, expected in added_packages.items():
+        if after[key] != expected:
+            raise ValueError(f"U2 {variant} added lock package fields mismatch: {key}")
+    for key, expected in removed_packages.items():
+        if before[key] != expected:
+            raise ValueError(f"U2 {variant} removed lock identity mismatch before removal: {key}")
+    edge_keys = {key for key in U2_EDGE_CHANGES if key[0] in edge_names}
+    retained_changed = {key for key in before.keys() & after.keys() if before[key] != after[key]}
+    if retained_changed != edge_keys:
+        raise ValueError(f"U2 {variant} retained lock changes must match the reviewed edge set, "
+                         f"got: {sorted(retained_changed ^ edge_keys)}")
+    for key in edge_keys:
+        old_record, new_record = before[key], after[key]
+        old_deps, new_deps = U2_EDGE_CHANGES[key]
+        if (old_record.get("dependencies") != list(old_deps)
+                or new_record.get("dependencies") != list(new_deps)):
+            raise ValueError(f"U2 {variant} reviewed dependency-edge change mismatch: {key}")
+        commitment = U2_EDGE_RECORDS.get(key)
+        if commitment is not None:
+            if (old_record, new_record) != commitment:
+                raise ValueError(f"U2 {variant} retained lock record commitment mismatch: {key}")
+        elif ({k: v for k, v in old_record.items() if k != "dependencies"}
+                != {k: v for k, v in new_record.items() if k != "dependencies"}):
+            raise ValueError(f"U2 {variant} retained lock fields changed beyond dependency "
+                             f"edges: {key}")
+    return {"added": sorted(added), "removed": sorted(removed)}
+
+
 # Real graph facts of the U1 transition, read from the consumer graphs of CI run
 # 48464781201 (cargo metadata is platform independent; the compiled units are the Linux
 # ones). Names are (package, version) of the control identity.
