@@ -26,6 +26,9 @@ use super::StartupError;
 use super::ygg_start::RetainedYggStart;
 
 mod close;
+#[cfg(test)]
+pub(crate) mod maintain;
+#[cfg(not(test))]
 mod maintain;
 pub(crate) mod native;
 mod start;

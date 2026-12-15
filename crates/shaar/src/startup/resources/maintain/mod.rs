@@ -2,8 +2,6 @@
 
 use std::future::Future;
 use std::pin::Pin;
-#[cfg(test)]
-use std::time::Duration;
 
 use iroh::{EndpointAddr, TransportAddr, Watcher};
 use iroh_base::EndpointId;
@@ -121,9 +119,11 @@ impl Maintenance {
             // A fault unwinds only to the poll-boundary containment below, so
             // the owner is always handed back for the joined close.
             let mut owner = owner;
+            let votes = (publish != PublishAddress::Off).then(|| owner.public_address_watch());
             let outcome = {
-                let mut loop_future =
-                    std::pin::pin!(maintain(&mut owner, watcher, publish, rx, stopped, install));
+                let mut loop_future = std::pin::pin!(maintain(
+                    &mut owner, watcher, publish, rx, stopped, install, votes
+                ));
                 std::future::poll_fn(|cx| {
                     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         loop_future.as_mut().poll(cx)
@@ -272,19 +272,20 @@ impl Maintenance {
 }
 
 /// Automatically publishes the initial snapshot; retains one current publish,
-/// one coalesced latest snapshot, and one bounded retry timer.
-async fn maintain(
+/// one coalesced latest snapshot, and one bounded retry timer. `pub(crate)`
+/// only so the test-only constructor in `test_access.rs` can spawn it.
+pub(crate) async fn maintain(
     owner: &mut RuntimeOwner,
     mut watcher: impl Watcher<Value = EndpointAddr> + Send + 'static,
     publish_mode: PublishAddress,
     mut commands: mpsc::Receiver<MaintenanceCommand>,
     mut stop: oneshot::Receiver<()>,
     mut install: watch::Receiver<Option<watch::Receiver<State>>>,
+    mut votes: Option<watch::Receiver<Option<std::net::IpAddr>>>,
 ) {
     let publisher: PublicationHandle = owner.publication_handle();
     // Opt-in `plain` and `encrypted` modes: the DHT-voted public IP joins the endpoint
     // snapshot in the published list (`compose_published`); `off` never reads the vote.
-    let mut votes = (publish_mode != PublishAddress::Off).then(|| owner.public_address_watch());
     // The exclusive owner access is a MOVED `&mut` lease: while a resolver
     // future is active the lease lives inside that future, the slot below is
     // empty, and a second reborrow cannot even be constructed. Completion,
@@ -320,9 +321,7 @@ async fn maintain(
             && let Some(next) = publication.begin()
         {
             #[cfg(test)]
-            {
-                active_reply = waiting_reply.take();
-            }
+            active_reply = waiting_reply.take();
             let replace_publisher = publisher.clone();
             let query_publisher = publisher.clone();
             let (admitted, admission) = oneshot::channel();
@@ -467,13 +466,12 @@ async fn maintain(
                         publish_admission = None;
                         status_query = None;
                         #[cfg(test)]
-                        {
-                            if let Some(reply) = waiting_reply.take() {
-                                let _ = reply.send(Err(RuntimeError::Closed));
-                            }
-                            if let Some(reply) = active_reply.take() {
-                                let _ = reply.send(Err(RuntimeError::Closed));
-                            }
+                        if let Some(reply) = waiting_reply.take() {
+                            let _ = reply.send(Err(RuntimeError::Closed));
+                        }
+                        #[cfg(test)]
+                        if let Some(reply) = active_reply.take() {
+                            let _ = reply.send(Err(RuntimeError::Closed));
                         }
                     }
                 }
