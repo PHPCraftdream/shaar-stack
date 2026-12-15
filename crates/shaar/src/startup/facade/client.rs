@@ -13,7 +13,7 @@ use tokio::task::JoinSet;
 use super::runtime::{self, Ready, Running};
 use super::{Network, Text};
 use super::{OpenedStream, StreamPath};
-use super::{PeerKey, SdkError};
+use super::{PeerKey, SdkError, WorkLane, WorkRole};
 use crate::config::{ClientConfig, ClientOverrides, Fallback, load_client};
 use crate::identity::{AddressKey, Identity};
 use crate::network::observe::{LogSink, SinkContext, SinkHandle};
@@ -239,9 +239,10 @@ impl Client {
     /// ended: it is asked to stop but may outlive this future.
     pub async fn start(self) -> Result<RunningClient, SdkError> {
         let server = self.server();
-        let running = runtime::spawn(
+        let running = runtime::spawn_with_role(
             "shaar-client",
             self.log_sink.clone(),
+            WorkRole::Client,
             move |stop, mut ready: Ready<Up>| async move {
                 let mut stop = std::pin::pin!(stop.wait());
                 let outcome = self.drive(&mut stop, &mut ready).await;
@@ -448,9 +449,12 @@ async fn direct(
                 if let Some(Open { reply }) = request {
                     let session = Arc::clone(&session);
                     let context = SinkContext::capture();
-                    workers.spawn(context.wrap(async move {
-                        let _ = reply.send(session.open_stream().await);
-                    }));
+                    workers.spawn(context.wrap_gated(
+                        async move {
+                            let _ = reply.send(session.open_stream().await);
+                        },
+                        WorkLane::Worker,
+                    ));
                 }
             }
             accepted = async { listener.as_ref().expect("guarded").accept().await },
@@ -458,9 +462,12 @@ async fn direct(
                 if let Ok((stream, _)) = accepted {
                     let session = Arc::clone(&session);
                     let context = SinkContext::capture();
-                    workers.spawn(context.wrap(async move {
-                        let _ = session.forward(stream).await;
-                    }));
+                    workers.spawn(context.wrap_gated(
+                        async move {
+                            let _ = session.forward(stream).await;
+                        },
+                        WorkLane::Worker,
+                    ));
                 }
             }
             _ = workers.join_next(), if !workers.is_empty() => {}

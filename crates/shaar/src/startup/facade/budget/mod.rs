@@ -83,6 +83,11 @@ pub enum BudgetError {
     /// The budget registration was made for a different identity than the
     /// Server it was attached to.
     IdentityMismatch,
+    /// A role was admitted beyond the 64 explicit Server accounts plus the
+    /// one shared Client account of the async-poll work gate. This is the
+    /// ONLY new refusal the work gate can produce; it is never a wire or
+    /// forwarding status.
+    WorkAccountCapacity,
 }
 
 impl std::fmt::Display for BudgetError {
@@ -119,6 +124,9 @@ impl std::fmt::Display for BudgetError {
             }
             Self::IdentityMismatch => {
                 "the stream budget identity does not match the Server identity"
+            }
+            Self::WorkAccountCapacity => {
+                "the work gate admits at most 64 explicit Server accounts plus one Client"
             }
         })
     }
@@ -289,5 +297,9 @@ pub(crate) mod budget_test_hooks {
     }
 }
 
-#[cfg(test)]
-mod work;
+pub(crate) mod work;
+
+pub(crate) use work::runtime::{
+    ActivationCell, GateCounters, MAX_WORK_ACCOUNTS, MAX_WORK_TASKS, Owner, TaskHandle, TaskSlot,
+    WorkLane, WorkRole, WorkRoute,
+};

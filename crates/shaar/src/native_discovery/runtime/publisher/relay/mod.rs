@@ -32,6 +32,7 @@ pub(in crate::native_discovery::runtime) use self::read::{
     Answer, RelayRead, RelayReader, read_line,
 };
 use crate::network::observe::{SinkContext, emit};
+use crate::startup::facade::WorkLane;
 
 /// Bytes of the public key at the head of a signed packet; a relay takes the packet without them.
 const KEY_BYTES: usize = 32;
@@ -112,12 +113,15 @@ impl RelayMirror {
             .take(MAX_RELAYS)
             .enumerate()
             .map(|(index, relay)| {
-                tokio::spawn(context.clone().wrap(relay_task(
-                    index,
-                    RelayClient::new(http.clone(), relay, key),
-                    receiver.clone(),
-                    timing,
-                )))
+                tokio::spawn(context.clone().wrap_gated(
+                    relay_task(
+                        index,
+                        RelayClient::new(http.clone(), relay, key),
+                        receiver.clone(),
+                        timing,
+                    ),
+                    WorkLane::Worker,
+                ))
             })
             .collect();
         Some(Self { offers, tasks })

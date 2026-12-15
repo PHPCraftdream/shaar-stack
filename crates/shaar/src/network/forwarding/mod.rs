@@ -21,6 +21,7 @@ use tokio::{
 
 use super::{STREAM_LIMIT, Session};
 use crate::network::observe::SinkContext;
+use crate::startup::facade::WorkLane;
 use crate::{
     identity::PeerKey,
     network::admission::budget::{Admission, Budget, BudgetError, ChargeGuard},
@@ -622,14 +623,14 @@ impl Session {
                             if extra {
                                 extra_busy.store(true, Ordering::Relaxed);
                             }
-                            tasks.spawn(context.clone().wrap(spawn_worker(
+                            tasks.spawn(context.clone().wrap_gated(spawn_worker(
                                 pair,
                                 gate.clone(),
                                 extra,
                                 Arc::clone(&extra_busy),
                                 Arc::clone(&setup),
                                 Arc::clone(&run),
-                            )));
+                            ), WorkLane::Worker));
                         }
                         Err(reason) => {
                             observe::emit(observe::serve_ended_line(

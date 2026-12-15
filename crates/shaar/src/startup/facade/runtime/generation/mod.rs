@@ -1,6 +1,6 @@
 //! One generation of the shared SDK role factory.
 //!
-//! Every [`super::spawn`](super::spawn) runs on ONE shared infrastructure
+//! Every [`super::spawn_with_role`](super::spawn_with_role) runs on ONE shared infrastructure
 //! set: a supervisor thread, one host OS thread driving a `LocalSet` of the
 //! `!Send` role futures, and one Tokio multi-thread runtime. Lifecycle:
 //! idle -> starting -> running -> draining -> idle; no second generation
@@ -55,9 +55,6 @@ struct GenInner {
 static GENERATION: Mutex<Option<GenInner>> = Mutex::new(None);
 /// Monotonic allocator of generation IDs, bumped at each reset to idle.
 static GENERATION_SEQ: AtomicU64 = AtomicU64::new(1);
-/// A configured process thread total (`T`), installed by the budget install
-/// before the first generation starts.
-static CONFIGURED_TOTAL: Mutex<Option<usize>> = Mutex::new(None);
 
 /// The live lifecycle phase; receipts-only, never a synchronization point.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,32 +111,19 @@ fn lock() -> std::sync::MutexGuard<'static, Option<GenInner>> {
     guard
 }
 
+pub(super) mod work;
+
 /// Installs a crate-internal process thread total; `false` when a different
 /// total was already configured. Called only from the budget install under
 /// the budget singleton mutex, so it never races a competing value.
 pub(crate) fn configure_total_threads(total: usize) -> bool {
-    let mut configured = CONFIGURED_TOTAL
-        .lock()
-        .expect("the thread total is not poisoned");
-    if let Some(existing) = configured.as_ref() {
-        return *existing == total;
-    }
-    *configured = Some(total);
-    true
+    work::install_total(total)
 }
 
 /// The private test layout: supervisor=1, host=1, one worker, two blocking
 /// slots — the whole SDK topology then fits a five-live-thread ceiling.
-#[cfg(test)]
 fn test_layout() -> Option<(usize, usize)> {
-    *probe::TEST_LAYOUT
-        .lock()
-        .expect("the test layout is not poisoned")
-}
-
-#[cfg(not(test))]
-fn test_layout() -> Option<(usize, usize)> {
-    None
+    work::test_layout()
 }
 
 /// The typed failure of a configured thread total: below the minimum four
@@ -154,11 +138,7 @@ fn sizing() -> Result<(usize, usize), TotalTooSmall> {
             let parallelism = std::thread::available_parallelism()
                 .map(|count| count.get())
                 .unwrap_or(1);
-            let configured = CONFIGURED_TOTAL
-                .lock()
-                .expect("the thread total is not poisoned")
-                .as_ref()
-                .copied();
+            let configured = work::configured_total();
             match configured {
                 Some(total) => sized_to_total(total, parallelism),
                 None => Ok((parallelism, parallelism.min(4))),

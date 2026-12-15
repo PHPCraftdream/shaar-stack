@@ -19,6 +19,7 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use crate::network::observe::SinkContext;
+use crate::startup::facade::WorkLane;
 use crate::network::signaling::spray::{
     self, Agreement, Cooldown, DEFAULT_SOCKETS, Kind, Rng, Role, Side, UdpOpener,
 };
@@ -263,8 +264,10 @@ impl<G: Ground> Spray<G> {
             // line routes to this role even after a cancel; the responder owns the
             // JoinSet (abort on close) — application spawns are never joined here.
             let context = SinkContext::capture();
-            self.trials
-                .spawn(context.wrap(self.ground.run(agreement, port)));
+            self.trials.spawn(context.wrap_gated(
+                self.ground.run(agreement, port),
+                WorkLane::Worker,
+            ));
         }
         true
     }
@@ -320,8 +323,10 @@ impl<G: Ground> Spray<G> {
             // SDK-owned trial task, same context capture and ownership boundary as
             // the easy side above.
             let context = SinkContext::capture();
-            self.trials
-                .spawn(context.wrap(self.ground.run_hard(agreement, peer)));
+            self.trials.spawn(context.wrap_gated(
+                self.ground.run_hard(agreement, peer),
+                WorkLane::Worker,
+            ));
         }
         true
     }

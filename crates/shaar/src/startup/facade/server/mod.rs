@@ -16,7 +16,11 @@ use std::sync::Arc;
 use tokio::task::JoinSet;
 
 use super::runtime::{self, Ready, Running};
-use super::{AllowList, BudgetError, PeerKey, ProgramBudget, SdkError, ServerBudget, Service};
+use super::{
+    AllowList, BudgetError, PeerKey, ProgramBudget, SdkError, ServerBudget, Service, WorkLane,
+    WorkRole,
+};
+use std::num::NonZeroU32;
 use crate::config::{PublishAddress, ServerConfig};
 use crate::identity::{AddressKey, Identity};
 use crate::network::observe::{LogSink, SinkContext, SinkHandle};
@@ -68,6 +72,10 @@ pub struct Server {
     address_key: Option<AddressKey>,
     log_sink: Option<SinkHandle>,
     budget: Option<ServerBudget>,
+    /// The explicit builder weight, kept independently of the stream
+    /// budget: an explicit `.budget(handle, weight)`, INCLUDING 1, is what
+    /// activates the async-poll work gate for this Server's start.
+    explicit_weight: Option<NonZeroU32>,
 }
 
 impl Server {
@@ -148,9 +156,11 @@ impl Server {
     /// ended: it is asked to stop but may outlive this future.
     pub async fn start(self) -> Result<RunningServer, SdkError> {
         let address = self.address();
-        let running = runtime::spawn(
+        let explicit_weight = self.explicit_weight;
+        let running = runtime::spawn_with_role(
             "shaar-server",
             self.log_sink.clone(),
+            WorkRole::Server { explicit_weight },
             move |stop, mut ready: Ready<Option<SocketAddr>>| async move {
                 let mut stop = std::pin::pin!(stop.wait());
                 let outcome = self
@@ -169,7 +179,6 @@ impl Server {
         .await?;
         Ok(RunningServer { address, running })
     }
-
     /// Start, serve and close; `ready` receives the bound native address once the Server is up.
     async fn drive(
         self,
@@ -184,6 +193,7 @@ impl Server {
             address_key,
             log_sink: _,
             budget,
+            explicit_weight: _,
         } = self;
         // Encrypted publication needs a key from the builder or from the configuration's key file;
         // a rebuilt in-memory configuration carries neither. Refuse it before any shape binds.
@@ -380,7 +390,8 @@ fn spawn_admitted(
     let gate = dispatcher.gate();
     let mut session = admitted.into_inner();
     let mut stop = stop_rx.clone();
-    sessions.spawn(SinkContext::capture().wrap(async move {
+    sessions.spawn(SinkContext::capture().wrap_gated(
+        async move {
         let stop = async move {
             if !*stop.borrow() {
                 let _ = stop.changed().await;
@@ -393,7 +404,9 @@ fn spawn_admitted(
             stop,
         )
         .await
-    }));
+        },
+        WorkLane::Worker,
+    ));
 }
 
 /// A Server running through the shared generation; the handle is `Send`.

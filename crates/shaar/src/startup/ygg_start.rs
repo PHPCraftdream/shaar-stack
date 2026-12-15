@@ -33,6 +33,7 @@ use zeroize::Zeroizing;
 
 use crate::identity::Identity;
 use crate::network::observe::SinkContext;
+use crate::startup::facade::WorkLane;
 
 use super::StartupError;
 
@@ -330,7 +331,7 @@ pub(crate) fn start_ygg_same_identity(
     // every poll of the spawned future. The JoinHandle/close behavior is
     // unchanged.
     let context = SinkContext::capture();
-    let task = tokio::spawn(context.wrap(async move {
+    let task = tokio::spawn(context.wrap_gated(async move {
         let config = YggConfig {
             seed: *seed,
             listen: Vec::new(),
@@ -381,7 +382,7 @@ pub(crate) fn start_ygg_same_identity(
             }
             None => Ok(()),
         }
-    }));
+    }, WorkLane::Worker));
     RetainedYggStart {
         shared,
         shutdown_tx: Some(shutdown_tx),

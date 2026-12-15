@@ -41,6 +41,7 @@ use tokio::sync::oneshot;
 use tokio::task::LocalSet;
 
 use super::SdkError;
+use super::budget::{WorkLane, WorkRole, WorkRoute};
 use crate::network::observe::{SinkContext, SinkHandle};
 
 #[cfg(test)]
@@ -84,6 +85,9 @@ pub(super) struct Running<R> {
     join_taken: Option<JoinResult>,
     /// The shared lifecycle lease of this role.
     lease: Arc<Lease>,
+    /// The work-gate route of an explicit-weight Server role: dropping the
+    /// handle or requesting its stop retires that account.
+    retire: Option<WorkRoute>,
     pub(super) ready: R,
 }
 
@@ -115,6 +119,10 @@ impl<R> Running<R> {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
+        // The Server's stop point retires its work account: new gated
+        // descendant polls run ungated, started ones settle, selected
+        // unstarted grants refund.
+        generation::work::retire(self.retire.as_ref());
     }
 
     /// Signals the role to stop and waits for its joined shutdown.
@@ -211,6 +219,7 @@ impl<R> Drop for Running<R> {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
+        generation::work::retire(self.retire.as_ref());
     }
 }
 
@@ -229,19 +238,56 @@ fn post_outcome_join() -> JoinResult {
     JoinResult::Clean
 }
 
-/// Admits `build` into the shared generation. `build` receives the stop
-/// signal and a `ready` callback and returns the role future, which must call
-/// `ready` once the role is up; it ends when the role is shut down.
+/// The production role admission: like [`spawn_admitted`], but the role
+/// joins the async-poll work gate. A Server with an explicit builder weight
+/// (including 1) stages its own account; the only new refusal is the
+/// account cap, returned here as `SdkError::Budget` BEFORE the role root is
+/// scheduled. The account becomes routable only when the caller accepts the
+/// successful boot message below (the single commit point), and its stop
+/// or this handle's drop retires it.
+/// cancel-safe: NO — the same caveats as [`spawn_admitted`] apply.
+pub(super) async fn spawn_with_role<R, B, F>(
+    name: &str,
+    sink: Option<SinkHandle>,
+    role: WorkRole,
+    build: B,
+) -> Result<Running<R>, SdkError>
+where
+    R: Send + 'static,
+    B: FnOnce(Stop, Ready<R>) -> F + Send + 'static,
+    F: Future<Output = Result<(), SdkError>>,
+{
+    spawn_admitted(name, sink, Some(role), build).await
+}
+
+/// The test-only three-argument admission; all existing test callers keep
+/// this signature, and production starts call [`spawn_with_role`].
+#[cfg(test)]
+pub(super) async fn spawn<R, B, F>(
+    name: &str,
+    sink: Option<SinkHandle>,
+    build: B,
+) -> Result<Running<R>, SdkError>
+where
+    R: Send + 'static,
+    B: FnOnce(Stop, Ready<R>) -> F + Send + 'static,
+    F: Future<Output = Result<(), SdkError>>,
+{
+    spawn_admitted(name, sink, None, build).await
+}
+
+/// The shared spawn implementation of [`spawn`] and [`spawn_with_role`].
 /// cancel-safe: NO — startup cancellation does not guarantee the role has
 /// ended before the future is dropped, but nothing is detached: the stop
 /// sender drop asks the role to end, the generation tracks it as live until
 /// its task really ends, and the host/runtime teardown follows the last end.
 ///
-/// If the boot handshake yields a startup error, `spawn` waits for the
+/// If the boot handshake yields a startup error, the spawn waits for the
 /// role's join receipt before returning the error.
-pub(super) async fn spawn<R, B, F>(
+async fn spawn_admitted<R, B, F>(
     name: &str,
     sink: Option<SinkHandle>,
+    role: Option<WorkRole>,
     build: B,
 ) -> Result<Running<R>, SdkError>
 where
@@ -253,12 +299,24 @@ where
     let (boot_tx, boot_rx) = oneshot::channel::<Boot<R>>();
     let (done_tx, done_rx) = oneshot::channel();
     let (joined_tx, joined_rx) = oneshot::channel();
+    // Work-gate admission BEFORE scheduling the root: the only new refusal
+    // (the typed account cap) surfaces here; `None` routes nothing.
+    let work_route = generation::work::admit_role(role).map_err(SdkError::Budget)?;
+    let retire = matches!(
+        role,
+        Some(WorkRole::Server {
+            explicit_weight: Some(_),
+        })
+    )
+    .then(|| work_route.clone());
     // This role's own cleanup queue: the F2 per-role facility. It is
     // attached to the role's composite sink context and entered around every
     // role poll and blocking closure, so each role owns exactly one queue.
     let queue = crate::network::cleanup::new_queue();
     let drain_queue = queue.clone();
-    let context = SinkContext::from_sink_option(sink).for_role(queue);
+    let context = SinkContext::from_sink_option(sink)
+        .for_role(queue)
+        .for_work(work_route.clone());
     let lease = generation::new_lease();
     let handle_lease = Arc::clone(&lease);
     // A second handle for the admission: `admit` stamps the lease with the
@@ -295,9 +353,11 @@ where
                         },
                     )
                 };
-                match std::panic::AssertUnwindSafe(context.clone().wrap(role))
-                    .catch_unwind()
-                    .await
+                match std::panic::AssertUnwindSafe(
+                    context.clone().wrap_gated(role, WorkLane::Host),
+                )
+                .catch_unwind()
+                .await
                 {
                     Ok(outcome) => {
                         // The outcome must be observable before the
@@ -352,16 +412,26 @@ where
     });
     generation::admit(Some(job), &admit_lease).await?;
     match boot_rx.await {
-        Ok(Ok(ready)) => Ok(Running {
-            stop: Some(stop_tx),
-            done: Some(done_rx),
-            joining: Some(joined_rx),
-            outcome: None,
-            join_taken: None,
-            lease: handle_lease,
-            ready,
-        }),
+        Ok(Ok(ready)) => {
+            // The single account-live commit point: the caller accepted the
+            // successful boot message; only now is the staged account
+            // routable to new gated descendant polls.
+            generation::work::commit(work_route.as_ref());
+            Ok(Running {
+                stop: Some(stop_tx),
+                done: Some(done_rx),
+                joining: Some(joined_rx),
+                outcome: None,
+                join_taken: None,
+                lease: handle_lease,
+                retire,
+                ready,
+            })
+        }
         Ok(Err(error)) => {
+            // A failed boot never publishes a live account: unpublish the
+            // staged one.
+            generation::work::unstage(work_route.as_ref());
             let _ = joined_rx.await;
             // A failed boot waits for the host join before returning when its
             // own end drained the generation.
@@ -371,6 +441,9 @@ where
             Err(error)
         }
         Err(_) => {
+            // A cancelled or lost boot message never publishes a live
+            // account: unpublish the staged one.
+            generation::work::unstage(work_route.as_ref());
             // Distinguish a lost boot handshake (the role task ran and its
             // join receipt still arrived, e.g. a panicking `build` closure)
             // from a host that died before running the job: only the latter

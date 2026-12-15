@@ -3,6 +3,8 @@
 
 use shaar_p2p::HitSilence;
 
+pub(crate) mod work;
+
 use std::{
     cell::RefCell,
     fmt,
@@ -11,6 +13,9 @@ use std::{
     sync::Arc,
     task::{Context, Poll},
 };
+
+use crate::startup::facade::{WorkLane, WorkRoute};
+use work::GatedFuture;
 
 /// Receives one synchronous telemetry line from an SDK instance.
 ///
@@ -61,6 +66,9 @@ impl fmt::Debug for SinkHandle {
 
 thread_local! {
     static CURRENT_SINK: RefCell<Option<SinkHandle>> = const { RefCell::new(None) };
+    /// The current role's work-gate route, propagated with the sink so a
+    /// captured descendant context joins the gate of its admitting role.
+    static CURRENT_WORK: RefCell<Option<WorkRoute>> = const { RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -70,6 +78,11 @@ pub(crate) fn install_sink(sink: Option<SinkHandle>) {
 
 pub(crate) fn current_sink() -> Option<SinkHandle> {
     CURRENT_SINK.with(|slot| slot.borrow().clone())
+}
+
+/// The current role's work-gate route, if any.
+fn current_work() -> Option<WorkRoute> {
+    CURRENT_WORK.with(|slot| slot.borrow().clone())
 }
 
 /// A snapshot of the current role's sink and its cleanup queue, carried
@@ -83,20 +96,28 @@ pub(crate) fn current_sink() -> Option<SinkHandle> {
 /// its own runtime are NOT SDK children: they carry no context and no lease
 /// and are explicitly outside the role's ownership.
 #[derive(Clone, Default)]
-pub(crate) struct SinkContext(Option<SinkHandle>, Option<crate::network::cleanup::Queue>);
+pub(crate) struct SinkContext(
+    Option<SinkHandle>,
+    Option<crate::network::cleanup::Queue>,
+    Option<WorkRoute>,
+);
 
 impl SinkContext {
     pub(crate) fn capture() -> Self {
-        Self(current_sink(), crate::network::cleanup::current())
+        Self(
+            current_sink(),
+            crate::network::cleanup::current(),
+            current_work(),
+        )
     }
 
     #[cfg(test)]
     pub(crate) fn from_sink(sink: SinkHandle) -> Self {
-        Self(Some(sink), None)
+        Self(Some(sink), None, None)
     }
 
     pub(crate) fn from_sink_option(sink: Option<SinkHandle>) -> Self {
-        Self(sink, None)
+        Self(sink, None, None)
     }
 
     /// Attaches one role's cleanup queue, making this context composite: its
@@ -106,15 +127,25 @@ impl SinkContext {
         self
     }
 
+    /// Attaches this role's work-gate route: its covered polls charge the
+    /// role's account once the gate is active, committed and not retired.
+    pub(crate) fn for_work(mut self, route: Option<WorkRoute>) -> Self {
+        self.2 = route;
+        self
+    }
+
     /// Enters this context on the current thread for one scope: the sink and,
     /// when present, the role cleanup queue replace the thread values, and
     /// both are restored on guard drop.
     pub(crate) fn enter(&self) -> SinkGuard {
         let previous =
             CURRENT_SINK.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), self.0.clone()));
+        let work =
+            CURRENT_WORK.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), self.2.clone()));
         let cleanup = self.1.as_ref().map(crate::network::cleanup::enter);
         SinkGuard {
             sink: Some(previous),
+            work: Some(work),
             _cleanup: cleanup,
         }
     }
@@ -126,10 +157,21 @@ impl SinkContext {
     /// live wrapped work of the role until they are really dropped.
     pub(crate) fn wrap<F: Future>(self, future: F) -> ContextFuture<F> {
         let lease = crate::network::cleanup::acquire_lease(self.1.as_ref());
-        ContextFuture {
+        ContextFuture::Plain {
             context: self,
             future: Some(Box::pin(future)),
             _lease: lease,
+        }
+    }
+
+    /// The explicit gated entry: like [`Self::wrap`], but the wrapped task
+    /// registers with the role's work account when the gate is live. An
+    /// arena-full registration fails OPEN (that one task runs ungated and
+    /// the fail-open counter increments once); this never refuses.
+    pub(crate) fn wrap_gated<F: Future>(self, future: F, lane: WorkLane) -> ContextFuture<F> {
+        match self.2.clone() {
+            Some(route) => ContextFuture::Gated(GatedFuture::new(self, future, lane, route)),
+            None => self.wrap(future),
         }
     }
 
@@ -208,13 +250,19 @@ impl SinkContext {
 /// Restores the context that was active before a scoped poll or closure.
 pub(crate) struct SinkGuard {
     sink: Option<Option<SinkHandle>>,
+    /// The thread's previous work-gate route, restored on drop.
+    work: Option<Option<WorkRoute>>,
     _cleanup: Option<crate::network::cleanup::CleanupGuard>,
 }
 
 impl Drop for SinkGuard {
     fn drop(&mut self) {
-        // The cleanup guard restores its queue first; the sink value follows.
+        // The cleanup guard restores its queue first; the work route and
+        // the sink value follow.
         drop(self._cleanup.take());
+        if let Some(previous) = self.work.take() {
+            CURRENT_WORK.with(|slot| *slot.borrow_mut() = previous);
+        }
         if let Some(previous) = self.sink.take() {
             CURRENT_SINK.with(|slot| *slot.borrow_mut() = previous);
         }
@@ -224,32 +272,49 @@ impl Drop for SinkGuard {
 /// A future whose each poll — and its destruction on completion or on
 /// cancellation — runs under one captured role context. The held activity
 /// lease counts the wrapped future as live role work until it is really
-/// dropped, after the inner future's own destruction.
-pub(crate) struct ContextFuture<F> {
-    context: SinkContext,
-    future: Option<Pin<Box<F>>>,
-    _lease: crate::network::cleanup::ActivityLease,
+/// dropped, after the inner future's own destruction. The `Plain` variant
+/// is the ungated wrapper; `Gated` additionally charges the role's work
+/// account when the gate is live (`trace/work.rs`).
+pub(crate) enum ContextFuture<F> {
+    Plain {
+        context: SinkContext,
+        future: Option<Pin<Box<F>>>,
+        _lease: crate::network::cleanup::ActivityLease,
+    },
+    Gated(GatedFuture<F>),
 }
 
 impl<F: Future> Future for ContextFuture<F> {
     type Output = F::Output;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
-        let future = this
-            .future
-            .as_mut()
-            .expect("a wrapped future is polled before its drop");
-        let _guard = this.context.enter();
-        future.as_mut().poll(cx)
+        match self.get_mut() {
+            ContextFuture::Plain {
+                context,
+                future,
+                _lease,
+            } => {
+                let future = future
+                    .as_mut()
+                    .expect("a wrapped future is polled before its drop");
+                let _guard = context.enter();
+                future.as_mut().poll(cx)
+            }
+            ContextFuture::Gated(gated) => gated.poll(cx),
+        }
     }
 }
 
 impl<F> Drop for ContextFuture<F> {
     fn drop(&mut self) {
-        if let Some(future) = self.future.take() {
-            let _guard = self.context.enter();
-            drop(future);
+        match self {
+            ContextFuture::Plain { context, future, .. } => {
+                if let Some(future) = future.take() {
+                    let _guard = context.enter();
+                    drop(future);
+                }
+            }
+            ContextFuture::Gated(gated) => gated.drop_inner(),
         }
     }
 }

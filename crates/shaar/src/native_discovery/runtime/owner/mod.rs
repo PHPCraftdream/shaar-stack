@@ -26,6 +26,7 @@ use super::publisher::{PublicationStatus, PublishError, PublisherState, SignedSn
 use crate::identity::Identity;
 use crate::identity::address_key::AddressKey;
 use crate::network::observe::SinkContext;
+use crate::startup::facade::WorkLane;
 use iroh_base::{EndpointId, TransportAddr};
 use iroh_dns::pkarr::SignedPacket;
 use tracing::instrument::WithSubscriber;
@@ -246,38 +247,36 @@ impl RuntimeOwner {
         // descendants (resolver probe/window/lookup lines); carry the role
         // sink across each task boundary explicitly.
         let context = SinkContext::capture();
-        let reflexive = tokio::spawn(
-            context.clone().wrap(
-                resolver::reflexive_loop(
-                    reflexive_handle,
-                    reflexive_target,
-                    ReflexiveTally::new(),
-                    resolver::ReflexiveSinks {
-                        sender: reflexive_tx,
-                        hint: hint_tx,
-                    },
-                    reflexive_stop_receiver,
-                    fast_reflexive,
-                )
-                .with_subscriber(dht_trace.clone()),
-            ),
-        );
-        let publisher = tokio::spawn(
-            context.wrap(
-                loop_state::publisher_loop(
-                    identity,
-                    PublisherState::new(key)
-                        .with_seal(address_key.as_ref().map(AddressKey::duplicate))
-                        .with_mirror(RelayMirror::start(key, mirror)),
-                    handle,
-                    receiver,
-                    stop_receiver,
-                    clock,
-                    publication_tx,
-                )
-                .with_subscriber(dht_trace.clone()),
-            ),
-        );
+        let reflexive = tokio::spawn(context.clone().wrap_gated(
+            resolver::reflexive_loop(
+                reflexive_handle,
+                reflexive_target,
+                ReflexiveTally::new(),
+                resolver::ReflexiveSinks {
+                    sender: reflexive_tx,
+                    hint: hint_tx,
+                },
+                reflexive_stop_receiver,
+                fast_reflexive,
+            )
+            .with_subscriber(dht_trace.clone()),
+            WorkLane::Worker,
+        ));
+        let publisher = tokio::spawn(context.wrap_gated(
+            loop_state::publisher_loop(
+                identity,
+                PublisherState::new(key)
+                    .with_seal(address_key.as_ref().map(AddressKey::duplicate))
+                    .with_mirror(RelayMirror::start(key, mirror)),
+                handle,
+                receiver,
+                stop_receiver,
+                clock,
+                publication_tx,
+            )
+            .with_subscriber(dht_trace.clone()),
+            WorkLane::Worker,
+        ));
         Ok(Self {
             commands,
             stop: Some(stop),

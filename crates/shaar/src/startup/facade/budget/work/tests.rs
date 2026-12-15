@@ -386,3 +386,259 @@ fn overflow_rebase_keeps_a_live_account_selectable() {
     assert_eq!(grant.account, a);
     s.settle(grant, 0);
 }
+
+/// Deterministic regressions of the production gate adapter
+/// (`budget::work::runtime`): owned grants, wake kinds, slots, cancellation
+/// races and retirement. Every expectation below is hand-derived from the
+/// state machine in `runtime.rs`; no executor or clock participates beyond
+/// the guard's monotonic measurement.
+mod gate {
+    use std::num::NonZeroU32;
+    use std::sync::Arc;
+    use std::task::{Poll, Waker};
+
+    use super::UNIT;
+    use super::runtime::{ActivationCell, TaskHandle, WorkLane, WorkRoute};
+
+    fn one() -> NonZeroU32 {
+        NonZeroU32::new(1).expect("one")
+    }
+
+    /// One weight-1 Server route with its boot committed.
+    fn route(cell: &Arc<ActivationCell>, instance: u64) -> WorkRoute {
+        let route = cell
+            .stage_server(instance, one())
+            .expect("below the account cap");
+        cell.commit(route.owner);
+        route
+    }
+
+    /// Registers one task and acquires it through the one free Worker slot.
+    macro_rules! granted {
+        ($cell:expr, $route:expr) => {{
+            let handle = $cell
+                .register($route, WorkLane::Worker)
+                .expect("registered");
+            let guard = match $cell.acquire(&handle, WorkLane::Worker, Waker::noop()) {
+                Poll::Ready(guard) => guard,
+                Poll::Pending => panic!("the single-slot lane selected the only task"),
+            };
+            (handle, guard)
+        }};
+    }
+
+    /// Registers `route`'s task and parks it pending behind the held slot.
+    fn queued(cell: &Arc<ActivationCell>, route: &WorkRoute) -> TaskHandle {
+        let handle = cell.register(route, WorkLane::Worker).expect("registered");
+        assert!(matches!(
+            cell.acquire(&handle, WorkLane::Worker, Waker::noop()),
+            Poll::Pending
+        ));
+        handle
+    }
+
+    #[test]
+    fn owned_grant_settles_once() {
+        let cell = Arc::new(ActivationCell::new(1));
+        let route = route(&cell, 1);
+        let (_handle, guard) = granted!(&cell, &route);
+        guard.start().finish_ready();
+        // Exactly one grant was issued; a stale duplicate settlement is
+        // inert, so the grant counter is the deterministic core oracle.
+        assert_eq!(cell.counters().grants, 1, "no second grant");
+        // The reservation was replaced by the measured cost once. The guard
+        // clamps elapsed time, so the settled service is at least one unit
+        // (a zero-cost or refunded settlement would leave it below).
+        assert!(
+            cell.service_of(route.owner).expect("live account") >= UNIT,
+            "settled at least the reserved unit"
+        );
+    }
+
+    #[test]
+    fn self_wake_then_ready_is_terminal_before_dispatch() {
+        let cell = Arc::new(ActivationCell::new(1));
+        let route = route(&cell, 2);
+        let (handle, guard) = granted!(&cell, &route);
+        // A self-wake while Selected is remembered, but the terminal
+        // settlement of the Ready poll clears it before the release and
+        // redispatch: the task can never requeue itself.
+        guard.gate_waker().wake_by_ref();
+        guard.start().finish_ready();
+        assert_eq!(cell.counters().grants, 1, "no second grant");
+        // The task is terminal: the next turn of its handle is inert.
+        let inert = match cell.acquire(&handle, WorkLane::Worker, Waker::noop()) {
+            Poll::Ready(guard) => guard,
+            Poll::Pending => panic!("a terminal task cannot be requeued"),
+        };
+        assert!(!inert.start().won(), "terminal wakes are inert");
+    }
+
+    #[test]
+    fn self_wake_then_panic_is_terminal_before_dispatch() {
+        let cell = Arc::new(ActivationCell::new(1));
+        let route = route(&cell, 3);
+        let (_handle, guard) = granted!(&cell, &route);
+        guard.gate_waker().wake_by_ref();
+        // An unfinished started guard drops exactly as an unwind would:
+        // terminal settles once, the pending wake cannot requeue it.
+        drop(guard.start());
+        assert_eq!(cell.counters().grants, 1, "no second grant");
+        // The weight-one account kept at least its reserved unit: the
+        // unwind settlement replaced the reservation with the minimum one
+        // tick of measured cost, so a zero-cost unwind would have left
+        // `Some(0)`. The grant counter proves no requeue happened.
+        assert_eq!(cell.counters().grants, 1, "stale settlement is inert");
+        assert!(
+            cell.service_of(route.owner).expect("live account") >= UNIT,
+            "settled at least the reserved unit"
+        );
+    }
+
+    #[test]
+    fn selected_cancel_refunds_and_next_wake_is_single() {
+        let cell = Arc::new(ActivationCell::new(1));
+        let route = route(&cell, 4);
+        let (_handle, guard) = granted!(&cell, &route);
+        // Cancellation of the unstarted selected grant refunds the reserved
+        // tick exactly once (service back to zero, not below).
+        drop(guard);
+        assert_eq!(cell.service_of(route.owner), Some(0));
+        // A later wake of the cancelled task is inert and grants nothing.
+        let (_handle, guard) = granted!(&cell, &route);
+        drop(guard);
+        assert_eq!(cell.counters().grants, 2, "the refund granted once");
+        assert_eq!(cell.service_of(route.owner), Some(0));
+    }
+
+    #[test]
+    fn idle_drop_and_queued_loser_use_no_slot() {
+        let cell = Arc::new(ActivationCell::new(1));
+        let route = route(&cell, 5);
+        let idle = cell.register(&route, WorkLane::Worker).expect("registered");
+        // An idle task holds no slot and charges nothing on cancellation.
+        assert_eq!(cell.service_of(route.owner), Some(0));
+        drop(idle);
+        assert_eq!(cell.service_of(route.owner), Some(0));
+        let (_winner, guard) = granted!(&cell, &route);
+        // The queued loser stays pending without a slot of its own.
+        let loser = cell.register(&route, WorkLane::Worker).expect("registered");
+        assert!(matches!(
+            cell.acquire(&loser, WorkLane::Worker, Waker::noop()),
+            Poll::Pending
+        ));
+        assert_eq!(cell.counters().grants, 1, "the loser was not granted");
+        drop(loser);
+        drop(guard);
+    }
+
+    #[test]
+    fn selected_cancel_dispatches_next_worker() {
+        let cell = Arc::new(ActivationCell::new(1));
+        let route = route(&cell, 6);
+        let (_winner, guard) = granted!(&cell, &route);
+        let loser = queued(&cell, &route);
+        // Cancelling the selected winner releases its slot and dispatches
+        // the queued loser directly in the release path.
+        drop(guard);
+        assert!(matches!(
+            cell.acquire(&loser, WorkLane::Worker, Waker::noop()),
+            Poll::Ready(_)
+        ));
+    }
+
+    #[test]
+    fn panic_releases_slot_and_dispatches_next() {
+        let cell = Arc::new(ActivationCell::new(1));
+        let route = route(&cell, 7);
+        let (_winner, guard) = granted!(&cell, &route);
+        let loser = queued(&cell, &route);
+        // The unwind simulation: the unfinished polling guard drops, which
+        // settles terminal, releases the slot and dispatches the loser.
+        drop(guard.start());
+        assert!(matches!(
+            cell.acquire(&loser, WorkLane::Worker, Waker::noop()),
+            Poll::Ready(_)
+        ));
+    }
+
+    #[test]
+    fn cancel_after_enqueue_cannot_leave_a_stranded_task() {
+        let cell = Arc::new(ActivationCell::new(1));
+        let route = route(&cell, 8);
+        let (_winner, guard) = granted!(&cell, &route);
+        let loser = queued(&cell, &route);
+        // The queued task is cancelled while parked: no entry and no slot
+        // remain, so the later release dispatches nothing.
+        drop(loser);
+        drop(guard);
+        assert_eq!(cell.counters().grants, 1, "no stranded selection");
+    }
+
+    #[test]
+    fn cancel_racing_selection_has_one_owner() {
+        let cell = Arc::new(ActivationCell::new(1));
+        let route = route(&cell, 9);
+        let (handle, guard) = granted!(&cell, &route);
+        // Handle drop first, then the guard's own refund attempt: exactly
+        // one owner refunds; the other transition is inert.
+        drop(handle);
+        drop(guard);
+        assert_eq!(cell.service_of(route.owner), Some(0), "one refund");
+        // And the reverse order: the guard refunds, the handle is inert.
+        let (handle, guard) = granted!(&cell, &route);
+        drop(guard);
+        drop(handle);
+        assert_eq!(cell.service_of(route.owner), Some(0), "still one refund");
+    }
+
+    #[test]
+    fn wake_before_selected_poll_is_consumed_once() {
+        let cell = Arc::new(ActivationCell::new(1));
+        let route = route(&cell, 10);
+        let (_winner, guard) = granted!(&cell, &route);
+        let loser = queued(&cell, &route);
+        // A wake while Selected is consumed by the imminent poll: it is not
+        // an extra eligibility, so finishing ready dispatches the loser
+        // exactly once.
+        guard.gate_waker().wake_by_ref();
+        guard.start().finish_ready();
+        assert_eq!(cell.counters().grants, 2, "the loser, once");
+        let _ = cell.acquire(&loser, WorkLane::Worker, Waker::noop());
+    }
+
+    #[test]
+    fn wake_during_polling_requeues_once() {
+        let cell = Arc::new(ActivationCell::new(1));
+        let route = route(&cell, 11);
+        let (_winner, guard) = granted!(&cell, &route);
+        // Two wakes during one pending poll coalesce into one pending bit;
+        // finish_pending settles to Queued once, which is exactly one new
+        // eligibility dispatched after settlement.
+        guard.gate_waker().wake_by_ref();
+        guard.gate_waker().wake_by_ref();
+        guard.start().finish_pending();
+        assert_eq!(cell.counters().grants, 2, "one requeue");
+    }
+
+    #[test]
+    fn retirement_waits_for_last_grant_and_handle() {
+        let cell = Arc::new(ActivationCell::new(1));
+        let route = route(&cell, 12);
+        let (_handle, guard) = granted!(&cell, &route);
+        let polling = guard.start();
+        cell.retire(route.owner);
+        // The started poll settles against its retiring account: the
+        // physical record stays until the grant settles.
+        assert!(cell.service_of(route.owner).is_some(), "not yet freed");
+        polling.finish_ready();
+        assert!(
+            cell.service_of(route.owner).is_some(),
+            "the handle still pins the account"
+        );
+        drop(_handle);
+        // The last grant settled and the last handle dropped: the account
+        // frees and stale owner lookups answer nothing.
+        assert_eq!(cell.service_of(route.owner), None, "freed");
+    }
+}

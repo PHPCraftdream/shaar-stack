@@ -8,6 +8,7 @@ use tokio::task::JoinSet;
 
 use crate::network::observe;
 use crate::network::observe::SinkContext;
+use crate::startup::facade::WorkLane;
 use crate::network::signaling::RelayOperations;
 use crate::network::{
     Activation, ForwardError, HitDirection, RESUME_WINDOW, ServeReport, Session, SignaledEndpoint,
@@ -574,7 +575,7 @@ fn spawn_session_inner(
 ) {
     let stop_rx = stop_rx.clone();
     let context = SinkContext::capture();
-    sessions.spawn(context.wrap(async move {
+    sessions.spawn(context.wrap_gated(async move {
         let mut resume = session.hit_resume();
         let gate = dispatcher.gate();
         let mut resumes = 0_u8;
@@ -651,7 +652,7 @@ fn spawn_session_inner(
                 Err(_) => return (kind, result),
             }
         }
-    }));
+    }, WorkLane::Worker));
 }
 
 /// Atomically reserve one bounded parked-resume slot: increments `parked` only

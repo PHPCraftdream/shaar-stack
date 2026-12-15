@@ -14,6 +14,7 @@ use crate::identity::{Identity, PeerKey};
 use crate::native_discovery::runtime::owner::RuntimeOwner;
 use crate::native_discovery::runtime::publisher::relay::RelayUrl;
 use crate::network::observe::SinkContext;
+use crate::startup::facade::WorkLane;
 use crate::network::{Allowlist, Limits, SignaledEndpoint, YggEndpoint};
 use crate::startup::StartupError;
 use crate::startup::preflight::ComposedStartupPlan;
@@ -212,18 +213,21 @@ impl SharedResourcesStart {
         let owner_shared = Arc::clone(&shared);
         let identity = identity.clone();
         let context = SinkContext::capture();
-        let task = tokio::spawn(context.wrap(async move {
-            run_startup(
-                &owner_shared,
-                &identity,
-                settings,
-                limits,
-                &mut owner_requests,
-                #[cfg(test)]
-                controls,
-            )
-            .await
-        }));
+        let task = tokio::spawn(context.wrap_gated(
+            async move {
+                run_startup(
+                    &owner_shared,
+                    &identity,
+                    settings,
+                    limits,
+                    &mut owner_requests,
+                    #[cfg(test)]
+                    controls,
+                )
+                .await
+            },
+            WorkLane::Worker,
+        ));
         Self {
             shared,
             owner_commands: Some(owner_commands),
