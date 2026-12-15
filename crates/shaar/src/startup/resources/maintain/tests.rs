@@ -466,10 +466,18 @@ async fn acknowledge_next_signed(rig: &mut Rig) -> iroh_dns::pkarr::SignedPacket
 
 /// Opens the sealed list of a captured record with the address key, under the
 /// record's own signer and signed timestamp (the AAD of the seal).
-fn open_sealed(seed: u8, key: &AddressKey, signed: &iroh_dns::pkarr::SignedPacket) -> Vec<SocketAddr> {
+fn open_sealed(
+    seed: u8,
+    key: &AddressKey,
+    signed: &iroh_dns::pkarr::SignedPacket,
+) -> Vec<SocketAddr> {
     let record = iroh_dns::endpoint_info::EndpointInfo::from_pkarr_signed_packet(signed)
         .expect("captured signed record decodes");
-    assert_eq!(record.ip_addrs().count(), 0, "a sealed record has no plain address");
+    assert_eq!(
+        record.ip_addrs().count(),
+        0,
+        "a sealed record has no plain address"
+    );
     let user_data = record
         .user_data()
         .expect("the sealed record carries user data")
