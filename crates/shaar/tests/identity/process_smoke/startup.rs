@@ -176,12 +176,10 @@ async fn run_first_run() -> Result<(), String> {
     let temp = Temp::new().map_err(|error| error.to_string())?;
     let mut processes = Processes::default();
     let mut tasks = JoinSet::new();
-    let result = std::panic::AssertUnwindSafe(timeout(
-        DEADLINE,
-        first_run_scenario(&temp, &mut processes),
-    ))
-    .catch_unwind()
-    .await;
+    let result =
+        std::panic::AssertUnwindSafe(timeout(DEADLINE, first_run_scenario(&temp, &mut processes)))
+            .catch_unwind()
+            .await;
     finalize(&mut processes, &mut tasks, result).await
 }
 
