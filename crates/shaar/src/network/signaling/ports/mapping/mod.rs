@@ -131,6 +131,12 @@ pub enum MapError {
     Silent,
     /// The gateway answered but offers no mapping service, or its answer cannot be used.
     Unsupported,
+    /// The router returned an invalid reserved port.
+    InvalidReservedPort,
+    /// The mapping entry does not belong to this client.
+    ForeignMapping,
+    /// The mapping entry could not be verified.
+    UnverifiableMapping,
     /// The socket failed.
     Io,
     /// The system names no home router.
@@ -143,6 +149,7 @@ impl MapError {
         match self {
             Self::Refused(_) => 3,
             Self::Unsupported => 2,
+            Self::InvalidReservedPort | Self::ForeignMapping | Self::UnverifiableMapping => 3,
             Self::Io => 1,
             Self::Silent | Self::NoGateway => 0,
         }
@@ -155,6 +162,9 @@ impl fmt::Display for MapError {
             Self::Refused(code) => write!(out, "refused:{code}"),
             Self::Silent => out.write_str("silent"),
             Self::Unsupported => out.write_str("unsupported"),
+            Self::InvalidReservedPort => out.write_str("invalid-reserved-port"),
+            Self::ForeignMapping => out.write_str("foreign-mapping"),
+            Self::UnverifiableMapping => out.write_str("unverifiable-mapping"),
             Self::Io => out.write_str("io"),
             Self::NoGateway => out.write_str("no-gateway"),
         }
@@ -463,12 +473,12 @@ pub async fn map_upnp(
     lifetime: Duration,
     budget: Duration,
 ) -> Result<Mapping, MapError> {
-    let (igd, external_ip, lease_deadline) =
+    let (igd, external_port, external_ip, lease_deadline) =
         upnp::map(gateway.upnp, gateway.local, (port, port), lifetime, budget).await?;
     Ok(Mapping {
         protocol: Protocol::Upnp,
         internal_port: port,
-        external_port: port,
+        external_port,
         external_ip,
         lifetime,
         details: MappingDetails {
@@ -492,8 +502,10 @@ pub async fn renew(
 ) -> Result<Mapping, MapError> {
     let ports = (mapping.internal_port, mapping.external_port);
     if let Some(igd) = &mapping.details.igd {
-        let lease_deadline = upnp::renew(igd, local, ports, lifetime, budget).await?;
+        let (external_port, lease_deadline) =
+            upnp::renew(igd, local, ports, lifetime, budget).await?;
         return Ok(Mapping {
+            external_port,
             lifetime,
             details: MappingDetails {
                 lease_deadline,
@@ -590,8 +602,16 @@ pub async fn release(
     local: IpAddr,
     mapping: &Mapping,
 ) -> Result<(), MapError> {
+    let external_port = mapping.external_port;
     if let Some(igd) = &mapping.details.igd {
-        return upnp::delete(igd, mapping.external_port, RELEASE_BUDGET).await;
+        return upnp::delete(
+            igd,
+            local,
+            mapping.internal_port,
+            external_port,
+            RELEASE_BUDGET,
+        )
+        .await;
     }
     let socket = socket_for(gateway).await?;
     let deadline = Instant::now() + RELEASE_BUDGET;

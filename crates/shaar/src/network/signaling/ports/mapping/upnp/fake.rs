@@ -65,6 +65,14 @@ impl Script {
                     ),
                 ),
                 "GetExternalIPAddress" => (200, external_answer()),
+                "GetSpecificPortMappingEntry" => (
+                    200,
+                    answer(
+                        action,
+                        "<NewInternalClient>127.0.0.1</NewInternalClient>\
+                         <NewInternalPort>48896</NewInternalPort>",
+                    ),
+                ),
                 "AddPortMapping" | "DeletePortMapping" => (200, answer(action, "")),
                 _ => fault(401),
             }),
@@ -103,7 +111,7 @@ pub(crate) fn answer(action: &str, inner: &str) -> String {
     )
 }
 
-pub(super) fn external_answer() -> String {
+pub(crate) fn external_answer() -> String {
     answer(
         "GetExternalIPAddress",
         &format!("<NewExternalIPAddress>{EXTERNAL}</NewExternalIPAddress>"),
@@ -111,7 +119,7 @@ pub(super) fn external_answer() -> String {
 }
 
 /// A SOAP fault with a UPnP error code, as an HTTP 500.
-pub(super) fn fault(code: u16) -> (u16, String) {
+pub(crate) fn fault(code: u16) -> (u16, String) {
     (
         500,
         format!(
