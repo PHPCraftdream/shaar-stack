@@ -499,8 +499,7 @@ async fn add(
             }
             Ok((
                 external,
-                (granted_lease != 0)
-                    .then(|| sent + Duration::from_secs(granted_lease.into())),
+                (granted_lease != 0).then(|| sent + Duration::from_secs(granted_lease.into())),
             ))
         }
         Err(MapError::Refused(718)) if is_v2(igd) => {
