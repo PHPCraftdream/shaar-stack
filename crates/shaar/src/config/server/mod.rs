@@ -11,9 +11,9 @@ use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use super::error::{ConfigError, ValidationKind};
 use super::network::NetworkSettings;
 use super::raw::{
-    Fallback, PublishAddress, RawInteger, RawRate, classify_integer_string, classify_integer_text,
-    classify_rate_string, classify_rate_text, merge, parse_count, parse_fallback,
-    parse_publish_address, parse_rate, parse_socket_addr, require_loopback, require_nonempty_path,
+    Fallback, PublishAddress, RawInteger, classify_integer_string, classify_integer_text, merge,
+    parse_count, parse_fallback, parse_publish_address, parse_socket_addr, require_loopback,
+    require_nonempty_path,
 };
 
 /// Default key file path used when the schema field is absent.
@@ -61,6 +61,24 @@ pub(crate) struct ServerFile {
     /// classified against the full positive `u64` range (not `RawInteger`).
     #[serde(default)]
     slow_bytes_per_second: RawRate,
+}
+
+/// A raw scalar for `slow_bytes_per_second`, reduced to a classification
+/// against the full positive `u64` range without retaining the input.
+/// It mirrors [`RawInteger`] but accepts every nonzero value up to
+/// `u64::MAX`; rejected input never surfaces through `Display` or `Debug`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum RawRate {
+    /// The field was not present in the document.
+    #[default]
+    Missing,
+    /// A recognized nonzero integer in `1..=u64::MAX`.
+    Valid(u64),
+    /// Present but not an integer scalar (wrong shape, boolean, null,
+    /// quoted text, or in-range numeric text); no input text is retained.
+    InvalidInteger,
+    /// Zero, negative, or provably above `u64::MAX`.
+    OutOfRange,
 }
 
 /// Explicit server CLI overrides; supplied values win over file values
@@ -256,24 +274,6 @@ fn assign(scan: &mut RawIntegerScan, field: ScanField, value: RawInteger) {
             unreachable!("the rate field is classified via classify_rate_*")
         }
     }
-}
-
-/// A raw scalar for `slow_bytes_per_second`, reduced to a classification
-/// against the full positive `u64` range without retaining the input.
-/// It mirrors [`RawInteger`] but accepts every nonzero value up to
-/// `u64::MAX`; rejected input never surfaces through `Display` or `Debug`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-enum RawRate {
-    /// The field was not present in the document.
-    #[default]
-    Missing,
-    /// A recognized nonzero integer in `1..=u64::MAX`.
-    Valid(u64),
-    /// Present but not an integer scalar (wrong shape, boolean, null,
-    /// quoted text, or in-range numeric text); no input text is retained.
-    InvalidInteger,
-    /// Zero, negative, or provably above `u64::MAX`.
-    OutOfRange,
 }
 
 /// Classify an unquoted integer token's canonical base-10 decimal text
@@ -651,10 +651,7 @@ impl ServerConfig {
         let program_streams = parse_count("program_streams", file.program_streams)?;
         let program_threads = parse_count("program_threads", file.program_threads)?;
         if program_threads.is_some_and(|value| value.get() < 4) {
-            return Err(ConfigError::validation(
-                "program_threads",
-                ValidationKind::OutOfRange,
-            ));
+            return Err(ConfigError::validation("program_threads", ValidationKind::OutOfRange));
         }
         let weight = parse_count("weight", file.weight)?.unwrap_or(NonZeroU32::MIN);
         let soft_streams = parse_count("soft_streams", file.soft_streams)?;
