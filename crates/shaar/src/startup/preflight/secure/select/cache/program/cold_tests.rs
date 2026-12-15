@@ -185,7 +185,8 @@ async fn dropping_first_waiter_does_not_start_a_second_owner() {
         // Cancelling the WAITER is not cancelling the owner's blocking read.
         first.abort();
         let cancelled = bounded(first).await;
-        assert!(cancelled.expect_err("first waiter must abort").is_cancelled());
+        let join_error = cancelled.err().expect("first waiter must abort");
+        assert!(join_error.is_cancelled());
         let second_cold = Arc::clone(&coordinator);
         let second = tokio::spawn(async move {
             second_cold
@@ -266,6 +267,9 @@ async fn delayed_snapshot_times_out_and_late_read_cannot_republish() {
         // selector and no second publication happens.
         drop(_release);
         super::until_reads_completed(&snapshot, baseline.2 + 1).await;
+        // Two publish attempts: the timeout waiter's (won) and the late
+        // owner's (lost); only then is the late row provably not published.
+        coordinator.until_publish_attempts(2).await;
         let counts = super::read_counts(&snapshot);
         assert_eq!(counts.0 - baseline.0, 1);
         assert_eq!(counts.1 - baseline.1, 1);

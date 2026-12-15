@@ -47,7 +47,6 @@ pub(in crate::startup::preflight) mod tests;
 use std::fmt;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::catalog;

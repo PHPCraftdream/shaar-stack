@@ -207,8 +207,8 @@ pub(in crate::startup::preflight::secure::select) async fn load_and_restore_boun
     let Some(fingerprint) = catalog_fingerprint() else {
         return (selector, Persisted { path, fingerprint: None }, None);
     };
-    let read_dir = data_dir.clone();
-    let pending = tokio::task::spawn_blocking(move || snapshot_read(&read_dir, fingerprint));
+    let read_path = path.clone();
+    let pending = tokio::task::spawn_blocking(move || snapshot_read(&read_path, fingerprint));
     let read = match tokio::time::timeout(COLD_LOAD_BOUND, pending).await {
         Ok(Ok(read)) => read,
         Ok(Err(_join)) => Err(persist::CacheIoStatus::Io),
@@ -298,6 +298,11 @@ struct Cold {
     waiters_signal: tokio::sync::Notify,
     #[cfg(test)]
     publications: AtomicUsize,
+    /// Test-only: every `publish` call, winning or losing, counted AFTER its `set`.
+    #[cfg(test)]
+    attempts: AtomicUsize,
+    #[cfg(test)]
+    attempts_signal: tokio::sync::Notify,
 }
 
 impl Cold {
@@ -312,13 +317,17 @@ impl Cold {
             waiters_signal: tokio::sync::Notify::const_new(),
             #[cfg(test)]
             publications: AtomicUsize::new(0),
+            #[cfg(test)]
+            attempts: AtomicUsize::new(0),
+            #[cfg(test)]
+            attempts_signal: tokio::sync::Notify::const_new(),
         }
     }
 
     /// The single-flight entry shared by production and tests: `build` runs
     /// on the elected owner thread; `empty` builds the no-read fallback the
     /// timeout winner publishes into the SAME cell.
-    pub(in crate::startup::preflight::secure::select) async fn resolver<E, F>(
+    async fn resolver<E, F>(
         self: &Arc<Self>,
         cell: &'static OnceLock<Result<VerifiedResolver, BootstrapDnsFailure>>,
         build: F,
@@ -329,9 +338,9 @@ impl Cold {
         F: FnOnce() -> Result<VerifiedResolver, BootstrapDnsFailure> + Send + 'static,
     {
         if !self.started.swap(true, Ordering::AcqRel) {
-            // Recorded before the swap's follow-up work, so every waiter
-            // measures the same one-second bound.
-            let _ = self.started_at.set(Instant::now());
+            // Recorded before the owner starts; a waiter that sees `started`
+            // first sets the same cell below, so the bound is never unarmed.
+            self.started_at.get_or_init(Instant::now);
             let owner = Arc::clone(self);
             // The detached owner performs the whole cold load SYNCHRONOUSLY
             // on its own thread. A panic in `build` leaves the cell empty;
@@ -343,10 +352,8 @@ impl Cold {
         // `empty` is an idempotent builder: competing timeout waiters may each
         // call it, but OnceLock::set publishes only the first resolver.
         loop {
-            let start = self.started_at.get().copied();
-            if cell.get().is_none()
-                && start.is_some_and(|start| start.elapsed() >= COLD_LOAD_BOUND)
-            {
+            let start = *self.started_at.get_or_init(Instant::now);
+            if cell.get().is_none() && start.elapsed() >= COLD_LOAD_BOUND {
                 // Bound elapsed with nothing published: this waiter becomes
                 // the timeout winner and publishes the empty-cache fallback
                 // (no disk read). A LATE owner resolver loses its `set` and
@@ -364,9 +371,7 @@ impl Cold {
             if let Some(result) = cell.get() {
                 return result.as_ref().map_err(|error| *error);
             }
-            let remaining = start.map_or(COLD_LOAD_BOUND, |start| {
-                COLD_LOAD_BOUND.saturating_sub(start.elapsed())
-            });
+            let remaining = COLD_LOAD_BOUND.saturating_sub(start.elapsed());
             tokio::select! {
                 biased;
                 _ = &mut notified => {}
@@ -387,6 +392,29 @@ impl Cold {
             #[cfg(test)]
             self.publications.fetch_add(1, Ordering::Relaxed);
             self.ready.notify_waiters();
+        }
+        #[cfg(test)]
+        {
+            self.attempts.fetch_add(1, Ordering::Relaxed);
+            self.attempts_signal.notify_waiters();
+        }
+    }
+
+    /// Await until `target` publish attempts (winning or losing) have fully
+    /// finished, so a test observes the late owner's lost `set`.
+    #[cfg(test)]
+    pub(super) async fn until_publish_attempts(self: &Arc<Self>, target: usize) {
+        loop {
+            if self.attempts.load(Ordering::Relaxed) >= target {
+                return;
+            }
+            let notified = self.attempts_signal.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.attempts.load(Ordering::Relaxed) >= target {
+                return;
+            }
+            notified.await;
         }
     }
 
@@ -466,7 +494,8 @@ fn build_resolver(with_read: bool) -> Result<VerifiedResolver, BootstrapDnsFailu
 /// retains process-lifetime initialization across caller runtime shutdown.
 /// The static coordinator is shared by every verified host-bearing path;
 /// system and numeric-only dispatch returns before this function is called.
-pub(super) async fn resolver() -> Result<&'static VerifiedResolver, BootstrapDnsFailure> {
+pub(in crate::startup::preflight::secure::select) async fn resolver()
+-> Result<&'static VerifiedResolver, BootstrapDnsFailure> {
     PRODUCTION_COLD
         .resolver(&RESOLVER, || build_resolver(true), || build_resolver(false))
         .await
