@@ -138,8 +138,9 @@ fn role_new_attaches_program_streams_child() {
 #[ignore = "runs only as a spawned child process"]
 fn role_new_accepts_program_threads_child() {
     assert_eq!(std::env::var(CHILD_ENV).as_deref(), Ok("threads"));
-    let error = new_role(config_with("program_threads: 3\n"), THREADS_IDENTITY)
-        .expect_err("a thread total below the minimum is rejected");
+    let Err(error) = new_role(config_with("program_threads: 3\n"), THREADS_IDENTITY) else {
+        panic!("a thread total below the minimum is rejected");
+    };
     assert!(
         matches!(
             error,
@@ -155,11 +156,12 @@ fn role_new_accepts_program_threads_child() {
         .is_ok(),
         "install the thread total without a role build or identity"
     );
-    let error = new_role(
+    let Err(error) = new_role(
         config_with("program_threads: 5\nprogram_streams: 6\nweight: 1\n"),
         THREADS_CONFLICT_IDENTITY,
-    )
-    .expect_err("a conflicting thread total rejects its proposed stream total");
+    ) else {
+        panic!("a conflicting thread total rejects its proposed stream total");
+    };
     assert!(
         matches!(
             error,

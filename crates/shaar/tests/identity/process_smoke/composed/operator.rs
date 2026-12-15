@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use super::*;
+use crate::process_smoke::startup::require;
 
 /// cancel-safe: NO — parent finalize retains and terminates every child.
 pub(super) async fn scenario(
@@ -107,7 +108,9 @@ pub(super) async fn scenario(
     let client_identity = Identity::from_seed([0x9e; 32]);
     let native_client = shaar::network::Endpoint::bind(
         &client_identity,
-        "127.0.0.1:0".parse().map_err(|error| error.to_string())?,
+        "127.0.0.1:0"
+            .parse::<std::net::SocketAddr>()
+            .map_err(|error| error.to_string())?,
         shaar::network::Allowlist::new(&[]).map_err(|error| error.to_string())?,
         shaar::network::Limits::new(1).map_err(|error| error.to_string())?,
     )

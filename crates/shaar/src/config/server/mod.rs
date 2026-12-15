@@ -646,7 +646,6 @@ impl ServerConfig {
         require_nonempty_path("key_file", &key_file)?;
         let allowlist_path = allow_raw.unwrap_or_else(|| PathBuf::from(DEFAULT_ALLOWLIST_PATH));
         require_nonempty_path("allowlist_path", &allowlist_path)?;
-
         let network = super::network::parse(file.network)?;
         let program_streams = parse_count("program_streams", file.program_streams)?;
         let program_threads = parse_count("program_threads", file.program_threads)?;

@@ -266,7 +266,7 @@ async fn operator_block(
     Err("operator block final line missing".into())
 }
 
-fn require(condition: bool, message: &str) -> Result<(), String> {
+pub(super) fn require(condition: bool, message: &str) -> Result<(), String> {
     if condition {
         Ok(())
     } else {
@@ -594,7 +594,9 @@ async fn first_run_scenario(
         .map_err(|error| error.to_string())?;
     let native_client = shaar::network::Endpoint::bind(
         &client_identity,
-        "127.0.0.1:0".parse().map_err(|error| error.to_string())?,
+        "127.0.0.1:0"
+            .parse::<std::net::SocketAddr>()
+            .map_err(|error| error.to_string())?,
         shaar::network::Allowlist::new(&[]).map_err(|error| error.to_string())?,
         shaar::network::Limits::new(1).map_err(|error| error.to_string())?,
     )
