@@ -47,7 +47,14 @@ def edits() -> dict[str, list[tuple[str, str]]]:
             ),
             (
                 "const MIN_REQUEST_TIMEOUT: Duration = Duration::from_millis(500);\n",
-                "const MIN_REQUEST_TIMEOUT: Duration = Duration::from_millis(500);\n/// Longest a request may stay unanswered. Slow answers feed the RTT estimate and raise the\n/// timeout, so the cap bounds what they can build up.\nconst MAX_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);\n",
+                (
+                    "const MIN_REQUEST_TIMEOUT: Duration = Duration::from_millis(500);\n"
+                    "const MIN_OWNED_GET_TIMEOUT: Duration = Duration::from_millis(900);\n"
+                    "/// Longest a request may stay unanswered. Slow answers feed the RTT estimate "
+                    "and raise the\n"
+                    "/// timeout, so the cap bounds what they can build up.\n"
+                    "const MAX_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);\n"
+                ),
             ),
             (
                 "    fn find_by_tid(&self, tid: u32) -> Result<usize, usize> {\n",

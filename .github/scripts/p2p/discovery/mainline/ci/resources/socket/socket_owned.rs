@@ -6,7 +6,9 @@ use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddrV4;
 use std::time::{Duration, Instant};
 
-use super::resources::{OWNED_GET_ROUNDS, OWNED_MAINTENANCE_ROUNDS, SocketResources};
+use super::resources::{
+    is_remote_record_get, OWNED_GET_ROUNDS, OWNED_MAINTENANCE_ROUNDS, SocketResources,
+};
 use crate::common::{ErrorSpecific, MessageType, RequestSpecific, ResponseSpecific};
 use crate::resource::{OperationId, ResourceError};
 
@@ -31,7 +33,7 @@ struct OwnedPacket {
 pub(super) struct OwnedSocket {
     pub(super) resources: SocketResources,
     outbox: VecDeque<OwnedPacket>,
-    pacer: pacer::Pacer,
+    pub(super) pacer: pacer::Pacer,
     publication_observer: Option<crate::resource::Observer>,
     pub(super) last_response: Option<(u32, OperationId)>,
     pub(super) failure: Option<ResourceError>,
@@ -152,11 +154,6 @@ impl super::KrpcSocket {
         }
     }
 
-    /// How long a request may stay unanswered before the socket drops it (capped at 2 s).
-    pub(crate) fn owned_request_timeout(&self) -> Duration {
-        self.inflight_requests.request_timeout()
-    }
-
     /// RPCs the owned operation may still admit; a query round visits at most this many
     /// candidates and leaves the rest for its next round instead of tripping the cap.
     pub(crate) fn owned_rpc_room(&self, operation: OperationId) -> usize {
@@ -222,7 +219,12 @@ impl super::KrpcSocket {
             (None, put) => put,
         };
         let tid = self.inflight_requests.next_tid;
-        owned.resources.admit_rpc(tid, operation, address)?;
+        owned.resources.admit_rpc_classified(
+            tid,
+            operation,
+            address,
+            is_remote_record_get(&request),
+        )?;
 
         #[cfg(test)]
         if std::mem::replace(
@@ -582,17 +584,6 @@ impl super::KrpcSocket {
         }
     }
 
-    pub(crate) fn expire_owned_requests(&mut self, timeout: Duration) {
-        let Some(owned) = self.owned.as_mut() else {
-            return;
-        };
-        for tid in owned.resources.expired(timeout) {
-            self.inflight_requests.forget(tid);
-            owned.resources.expire_rpc(tid);
-            owned.pacer.observe(false);
-        }
-    }
-
     /// For the `Owned put wait` trace: of the requests `tids`, how many left and wait, how many
     /// still sit in the outbox, and how many requests the whole table holds.
     pub(crate) fn owned_request_state(&self, tids: &[u32]) -> (usize, usize, usize) {
@@ -609,11 +600,6 @@ impl super::KrpcSocket {
             return None;
         }
         owned.pacer.wait_until(tokio::time::Instant::now())
-    }
-
-    pub(crate) fn maintain_owned_requests(&mut self) {
-        let timeout = self.inflight_requests.request_timeout();
-        self.expire_owned_requests(timeout);
     }
 
     pub(crate) fn accept_owned_response(&mut self, tid: u32, from: SocketAddrV4) -> bool {
