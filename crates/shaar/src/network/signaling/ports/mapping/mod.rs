@@ -46,6 +46,8 @@ const EXTERNAL_BUDGET: Duration = Duration::from_millis(500);
 const RELEASE_BUDGET: Duration = Duration::from_millis(500);
 
 /// The protocol that the gateway answered.
+///
+/// PCP and NAT-PMP use UDP port [`GATEWAY_PORT`]; UPnP is used as the final fallback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Protocol {
     Pcp,
@@ -68,7 +70,9 @@ impl Protocol {
 /// A mapping that the gateway granted.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mapping {
+    /// The protocol the gateway answered when granting this mapping.
     pub protocol: Protocol,
+    /// The local UDP port forwarded by the gateway.
     pub internal_port: u16,
     /// The external port the gateway assigned; it may differ from the one asked for.
     pub external_port: u16,
@@ -88,6 +92,34 @@ struct MappingDetails {
     nonce: pcp::Nonce,
     /// The control endpoint of a UPnP mapping.
     igd: Option<Arc<upnp::Igd>>,
+}
+
+/// Strict error classes for read-only router-fact queries.
+///
+/// Errors do not contain router addresses or produce a router fact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FactError {
+    Malformed,
+    WrongVersion,
+    WrongOpcode,
+    WrongSource,
+    Refused(u16),
+    Silent,
+    Io,
+}
+
+impl fmt::Display for FactError {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Malformed => out.write_str("malformed"),
+            Self::WrongVersion => out.write_str("wrong-version"),
+            Self::WrongOpcode => out.write_str("wrong-opcode"),
+            Self::WrongSource => out.write_str("wrong-source"),
+            Self::Refused(_) => out.write_str("refused"),
+            Self::Silent => out.write_str("silent"),
+            Self::Io => out.write_str("io"),
+        }
+    }
 }
 
 /// Why no mapping was made.
@@ -189,6 +221,203 @@ async fn exchange<T>(
     }
 }
 
+/// PCP ANNOUNCE confirms router presence and epoch without an external address or port tuple.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PcpAnnouncement {
+    pub epoch: u32,
+}
+
+/// A router reset invalidates the caller's grant associated with the previous epoch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EpochObservation {
+    Unchanged,
+    Advanced,
+    GrantInvalidated,
+}
+
+/// Tracks the epoch associated with a caller-held grant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PcpEpoch {
+    epoch: u32,
+}
+
+impl PcpEpoch {
+    pub const fn new(epoch: u32) -> Self {
+        Self { epoch }
+    }
+
+    /// Updates the observed epoch; a decrease reports that the caller's grant is stale.
+    pub fn observe(&mut self, epoch: u32) -> EpochObservation {
+        let result = if epoch < self.epoch {
+            EpochObservation::GrantInvalidated
+        } else if epoch > self.epoch {
+            EpochObservation::Advanced
+        } else {
+            EpochObservation::Unchanged
+        };
+        self.epoch = epoch;
+        result
+    }
+}
+
+/// Result class from a pure comparison of optional router and DHT-vote addresses.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AddressComparison {
+    Match,
+    Mismatch,
+    Unknown,
+}
+
+impl fmt::Debug for AddressComparison {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, out)
+    }
+}
+
+impl fmt::Display for AddressComparison {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str(match self {
+            Self::Match => "match",
+            Self::Mismatch => "mismatch",
+            Self::Unknown => "unknown",
+        })
+    }
+}
+
+/// Compares two public addresses without retaining or formatting either address.
+pub fn compare_router_vote(router: Option<IpAddr>, vote: Option<IpAddr>) -> AddressComparison {
+    match (router, vote) {
+        (Some(left), Some(right)) if is_public(left) && is_public(right) => {
+            if left == right {
+                AddressComparison::Match
+            } else {
+                AddressComparison::Mismatch
+            }
+        }
+        _ => AddressComparison::Unknown,
+    }
+}
+
+fn is_public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            let [a, b, c, d] = ip.octets();
+            !ip.is_private()
+                && !ip.is_loopback()
+                && !ip.is_link_local()
+                && !ip.is_multicast()
+                && !ip.is_unspecified()
+                && !(a == 100 && (64..=127).contains(&b))
+                && a != 0
+                && !(a == 192 && b == 0 && c <= 2)
+                && !(a == 192 && b == 88 && c == 99)
+                && !(a == 198 && (b == 18 || b == 19 || (b == 51 && c == 100)))
+                && !(a == 203 && b == 0 && c == 113)
+                && a < 240
+                && !(a == 255 && b == 255 && c == 255 && d == 255)
+        }
+        IpAddr::V6(ip) => {
+            let s = ip.segments();
+            !ip.is_loopback()
+                && !ip.is_unspecified()
+                && !ip.is_multicast()
+                && (s[0] & 0xfe00) != 0xfc00
+                && (s[0] & 0xffc0) != 0xfe80
+                && !(s[0] == 0x2001 && s[1] <= 0x01ff)
+                && !(s[0] == 0x2001 && s[1] == 0x0db8)
+                && !(s[0] == 0x3fff && (s[1] & 0xf000) == 0)
+                && (s[0] & 0xe000) == 0x2000
+        }
+    }
+}
+
+async fn fact_exchange<T>(
+    gateway: SocketAddr,
+    request: &[u8],
+    decode: impl Fn(&[u8]) -> Result<T, FactError>,
+) -> Result<T, FactError> {
+    let bind_ip = if gateway.is_ipv4() {
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+    } else {
+        IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+    };
+    let socket = UdpSocket::bind(SocketAddr::new(bind_ip, 0))
+        .await
+        .map_err(|_| FactError::Io)?;
+    socket
+        .send_to(request, gateway)
+        .await
+        .map_err(|_| FactError::Io)?;
+    let mut buffer = [0_u8; 128];
+    let (length, source) = timeout_at(Instant::now() + FIRST_WAIT, socket.recv_from(&mut buffer))
+        .await
+        .map_err(|_| FactError::Silent)?
+        .map_err(|_| FactError::Io)?;
+    if source != gateway {
+        return Err(FactError::WrongSource);
+    }
+    decode(&buffer[..length])
+}
+
+fn decode_natpmp_fact(reply: &[u8]) -> Result<Ipv4Addr, FactError> {
+    if reply.len() != 12 {
+        return Err(FactError::Malformed);
+    }
+    if reply[0] != 0 {
+        return Err(FactError::WrongVersion);
+    }
+    if reply[1] != 128 {
+        return Err(FactError::WrongOpcode);
+    }
+    // The epoch is informational and is intentionally not exposed by this fact.
+    let _epoch = u32::from_be_bytes([reply[4], reply[5], reply[6], reply[7]]);
+    let code = u16::from_be_bytes([reply[2], reply[3]]);
+    if code != 0 {
+        return Err(FactError::Refused(code));
+    }
+    Ok(Ipv4Addr::new(reply[8], reply[9], reply[10], reply[11]))
+}
+
+fn decode_pcp_fact(reply: &[u8]) -> Result<PcpAnnouncement, FactError> {
+    match pcp::decode_announce(reply) {
+        Ok(epoch) => Ok(PcpAnnouncement { epoch }),
+        Err(pcp::AnnounceError::Malformed) => Err(FactError::Malformed),
+        Err(pcp::AnnounceError::WrongVersion) => Err(FactError::WrongVersion),
+        Err(pcp::AnnounceError::WrongOpcode) => Err(FactError::WrongOpcode),
+        Err(pcp::AnnounceError::Refused(code)) => Err(FactError::Refused(code.into())),
+    }
+}
+
+/// Queries NAT-PMP for the external IPv4 address; this read-only query does not map or delete.
+pub async fn query_natpmp_external(gateway: SocketAddr) -> Result<Ipv4Addr, FactError> {
+    fact_exchange(
+        gateway,
+        &natpmp::external_address_request(),
+        decode_natpmp_fact,
+    )
+    .await
+}
+
+/// Selects the local source address for the route to a gateway without sending a datagram.
+async fn local_address_for(gateway: SocketAddr) -> Result<IpAddr, FactError> {
+    let unspecified = if gateway.is_ipv4() {
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+    } else {
+        IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+    };
+    let socket = UdpSocket::bind(SocketAddr::new(unspecified, 0))
+        .await
+        .map_err(|_| FactError::Io)?;
+    socket.connect(gateway).await.map_err(|_| FactError::Io)?;
+    Ok(socket.local_addr().map_err(|_| FactError::Io)?.ip())
+}
+
+/// Queries PCP ANNOUNCE for router presence and epoch only; no external tuple is returned.
+pub async fn query_pcp_announce(gateway: SocketAddr) -> Result<PcpAnnouncement, FactError> {
+    let client = local_address_for(gateway).await?;
+    fact_exchange(gateway, &pcp::announce_request(client), decode_pcp_fact).await
+}
+
 /// Asks `gateway` (its address with [`GATEWAY_PORT`]) to forward UDP `external_port` to
 /// `internal_port` of this host, whose address on the gateway's network is `local`, for
 /// `lifetime`. Gives up after `budget`; PCP gets two fifths of it, NAT-PMP the rest.
@@ -205,7 +434,7 @@ pub async fn map_udp(
     map_with(fresh_nonce(), gateway, local, ports, lifetime, budget).await
 }
 
-/// Maps `port` to the same external port at `gateway` by PCP or NAT-PMP, and when both fail by
+/// Maps `port` to the same external port at `gateway` by PCP or NAT-PMP, and when both failed by
 /// UPnP; each stage gets `budget`. The error reported is the most telling of the two.
 /// cancel-safe: yes — a cancelled call may leave a mapping that the gateway expires.
 pub async fn map_any(
@@ -354,7 +583,7 @@ async fn map_with(
 }
 
 /// Deletes `mapping` at `gateway`, once, within a short bound; a gateway that does not answer
-/// still expires the mapping by itself after its lifetime.
+/// still expires the mapping by its lifetime.
 /// cancel-safe: yes.
 pub async fn release(
     gateway: SocketAddr,

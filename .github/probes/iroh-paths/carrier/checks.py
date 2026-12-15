@@ -47,7 +47,7 @@ def locks():
         entry("noq-proto", "1.3.0", ("core", "n0-qlog"), "d" * 64),
         entry("core", "1.0.0", checksum="a" * 64),
         entry("n0-qlog", "0.2.0", ("serde_json", "serde_with"), "e" * 64),
-        entry("serde_json", "1.0.154", ("core",), "f" * 64),
+        entry("serde_json", "1.0.157", ("core",), "f" * 64),
         entry("serde_with", "3.24.0", ("darling",), "1" * 64),
         entry("darling", "0.24.1", ("darling_core", "darling_macro"), "2" * 64),
         entry("darling_core", "0.24.1", ("ident_case", "strsim"), "3" * 64),
@@ -81,12 +81,12 @@ class FrameContracts(unittest.TestCase):
 
     def shared_json_locks(self, dependencies_already_present=False):
         product, reviewed = locks()
-        product += entry("serde_json", "1.0.154", ("core", "product-only"), "f" * 64)
+        product += entry("serde_json", "1.0.157", ("core", "product-only"), "f" * 64)
         product += entry("product-only", "1.0.0", checksum="7" * 64)
         added = entry("foldhash", "0.2.0", checksum="8" * 64)
         added += entry("indexmap", "2.14.0", ("core",), "9" * 64)
-        reviewed = reviewed.replace(entry("serde_json", "1.0.154", ("core",), "f" * 64),
-            entry("serde_json", "1.0.154", ("core", "foldhash", "indexmap"), "f" * 64)) + added
+        reviewed = reviewed.replace(entry("serde_json", "1.0.157", ("core",), "f" * 64),
+            entry("serde_json", "1.0.157", ("core", "foldhash", "indexmap"), "f" * 64)) + added
         if dependencies_already_present:
             product += added
         return product, reviewed
@@ -99,7 +99,7 @@ class FrameContracts(unittest.TestCase):
                     product, reviewed = product.replace("\n", newline), reviewed.replace("\n", newline)
                     derived, _ = graph.derive_lock(product, reviewed)
                     _, packages = graph.lock_blocks(derived)
-                    package = packages[("serde_json", "1.0.154", REGISTRY)][0]
+                    package = packages[("serde_json", "1.0.157", REGISTRY)][0]
                     self.assertEqual({graph.resolve(dep, packages)[0] for dep in package["dependencies"]},
                                      {"core", "product-only", "foldhash", "indexmap"})
                     graph.validate_derived_lock(product, reviewed, derived)
@@ -111,7 +111,7 @@ class FrameContracts(unittest.TestCase):
 
     def test_shared_json_observation_growth_is_exact_and_rejects_other_features_and_edges(self):
         _, reviewed = self.shared_json_locks()
-        key = ("serde_json", "1.0.154", REGISTRY)
+        key = ("serde_json", "1.0.157", REGISTRY)
         core = ("core", ("core", "1.0.0", REGISTRY), None, None)
         extra = {(name, (name, version, REGISTRY), None, None)
                  for name, version in (("foldhash", "0.2.0"), ("indexmap", "2.14.0"))}

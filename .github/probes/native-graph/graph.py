@@ -83,6 +83,7 @@ GENERATED_PATHS = {
     "iroh-dns": "target/native-graph/iroh-dns-1.3.0",
     "n0-future": "target/native-graph/n0-future-0.3.2",
     "multibase": "target/native-graph/multibase-0.9.3",
+    "noq": "target/backend/noq/noq-1.3.0",
 }
 ALLOWED_ADDITIONS = {
     ("iroh-mainline-address-lookup", "0.6.1", "path"),
@@ -111,7 +112,8 @@ REQUIRED_NORMAL = {"iroh-mainline-address-lookup": "0.6.1", "n0-mainline": "0.7.
                    "serde_bencode": "0.2.4", "iroh-dns": "1.3.0", "tokio": "1.54.1",
                    "serde": "1.0.229", "noq-udp": "1.3.0", "iroh": "1.3.0",
                    "iroh-base": "1.3.0", "noq": "1.3.0", "noq-proto": "1.3.0", "n0-future": "0.3.2",
-                   "multibase": "0.9.3"}
+                   "multibase": "0.9.3", "rustls": "0.23.46", "aws-lc-rs": "1.18.2",
+                   "aws-lc-sys": "0.46.0"}
 
 
 # Standalone Yggdrasil core crate and its prepared source stay outside the product workspace.
@@ -257,13 +259,17 @@ def lock_packages(lock: dict) -> dict[tuple[str, str, str], dict]:
     return packages
 
 
-def _load_updates() -> dict:
-    """Load the sibling precise/updates.py by path, without sys.path mutation."""
-    path = Path(__file__).resolve().parent / "precise" / "updates.py"
-    spec = importlib.util.spec_from_file_location("publisher_lock_updates", path)
+def _load_precise(stem: str):
+    """Load a sibling precise/<stem>.py by path, without sys.path mutation."""
+    path = Path(__file__).resolve().parent / "precise" / f"{stem}.py"
+    spec = importlib.util.spec_from_file_location(f"publisher_lock_{stem}", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def _load_updates() -> dict:
+    return _load_precise("updates")
 
 
 def audit_lock_delta(before_bytes: bytes, after_bytes: bytes) -> dict[str, list[tuple]]:
@@ -302,50 +308,9 @@ def audit_lock_delta(before_bytes: bytes, after_bytes: bytes) -> dict[str, list[
             if key not in before or before[key].get("checksum") != checksum:
                 raise ValueError("multibase drop registry identity mismatch before removal: " + name)
     updates = _load_updates()
-    U1_ADDED_PACKAGES = updates.U1_ADDED_PACKAGES
-    U1_EDGE_CHANGES = updates.U1_EDGE_CHANGES
-    U1_EDGE_RECORDS = updates.U1_EDGE_RECORDS
-    U1_REMOVED_PACKAGES = updates.U1_REMOVED_PACKAGES
-    u1_removed_keys = set(U1_REMOVED_PACKAGES)
-    u1_added_keys = set(U1_ADDED_PACKAGES)
-    u1_edge_changes = {key: (list(old_dependencies), list(new_dependencies))
-                       for key, (old_dependencies, new_dependencies) in U1_EDGE_CHANGES.items()}
-    u1_active = bool((added | removed) & (u1_added_keys | u1_removed_keys))
-    if u1_active:
-        if added != u1_added_keys:
-            raise ValueError("U1 lock delta must add exactly the reviewed set, got: "
-                             f"{sorted(added ^ u1_added_keys)}")
-        if removed != u1_removed_keys:
-            raise ValueError("U1 lock delta must remove exactly the reviewed set, got: "
-                             f"{sorted(removed ^ u1_removed_keys)}")
-        for key, expected in U1_ADDED_PACKAGES.items():
-            if after[key] != expected:
-                raise ValueError(f"U1 added lock package fields mismatch: {key}")
-        # Full exact record commitment: checksum, dependency list, and every
-        # other field must match the reviewed removed record with nothing
-        # extra or missing.
-        for key, expected in U1_REMOVED_PACKAGES.items():
-            if before[key] != expected:
-                raise ValueError(f"U1 removed lock identity mismatch before removal: {key}")
-        retained_changed = {key for key in set(before) & set(after)
-                            if before[key] != after[key]}
-        if retained_changed != set(u1_edge_changes):
-            raise ValueError("U1 retained lock changes must match the reviewed edge set, got: "
-                             f"{sorted(retained_changed ^ set(u1_edge_changes))}")
-        # Exact before/after record commitment per retained changed identity:
-        # binds the committed checksum on both sides plus the full record.
-        for key, (before_commit, after_commit) in U1_EDGE_RECORDS.items():
-            if before[key] != before_commit or after[key] != after_commit:
-                raise ValueError(f"U1 retained lock record commitment mismatch: {key}")
-        for key, (old_dependencies, new_dependencies) in u1_edge_changes.items():
-            old_record, new_record = before[key], after[key]
-            if (old_record.get("dependencies") != old_dependencies
-                    or new_record.get("dependencies") != new_dependencies):
-                raise ValueError(f"U1 reviewed dependency-edge change mismatch: {key}")
-            for field in set(old_record) | set(new_record):
-                if field != "dependencies" and old_record.get(field) != new_record.get(field):
-                    raise ValueError(f"U1 retained lock fields changed beyond dependency "
-                                     f"edges: {key}: {field}")
+    (u1_active, u2_active, u1_added_keys, u1_removed_keys, u1_edge_changes,
+     u2_edge_changes) = _load_precise("lock_audit").audit_reviewed_updates(
+        updates, before, after, added, removed)
     permitted_removed = ({dns_old} if dns_old in before and dns_new in after else set())
     if n0_new in after and n0_old in before and before[n0_old].get("checksum") == "e2ab99dfb861450e68853d34ae665243a88b8c493d01ba957321a1e9b2312bbe":
         permitted_removed.add(n0_old)
@@ -353,6 +318,8 @@ def audit_lock_delta(before_bytes: bytes, after_bytes: bytes) -> dict[str, list[
         permitted_removed |= multibase_drop_keys | {multibase_old}
     if u1_active:
         permitted_removed |= u1_removed_keys
+    if u2_active:
+        permitted_removed |= set(updates.U2_REMOVED_PACKAGES)
     # Already-adopted prepared multibase (path package): the base45 edge and package leave.
     base45_key = ("base45", "3.2.0", REGISTRY)
     multibase_prune = (not multibase_switch and multibase_new in before and multibase_new in after
@@ -372,6 +339,8 @@ def audit_lock_delta(before_bytes: bytes, after_bytes: bytes) -> dict[str, list[
         permitted_added.add(multibase_new)
     if u1_active:
         permitted_added |= u1_added_keys
+    if u2_active:
+        permitted_added |= set(updates.U2_ADDED_PACKAGES)
     unexpected_removed = removed - permitted_removed
     unexpected_added = added - permitted_added
     if unexpected_removed or unexpected_added:
@@ -402,7 +371,8 @@ def audit_lock_delta(before_bytes: bytes, after_bytes: bytes) -> dict[str, list[
         new = after.get(key)
         if key == shaar_key or key in {dns_old, dns_new} \
                 or (multibase_prune and key == multibase_new) \
-                or (u1_active and key in u1_edge_changes):
+                or (u1_active and key in u1_edge_changes) \
+                or (u2_active and key in u2_edge_changes):
             continue
         if old is not None and new is not None and old != new:
             raise ValueError(f"unchanged lock identity changed fields: {key}")
@@ -455,10 +425,71 @@ def _normal_kinds(dep: dict) -> bool:
     return any(kind.get("kind") is None for kind in dep.get("dep_kinds", []))
 
 
+# PQ-S1: the SDK's post-quantum TLS lane. Both captures showed a direct normal
+# shaar -> rustls edge with the aws_lc_rs and ring features active and the normal
+# rustls -> aws-lc-rs -> aws-lc-sys route. The full ordered feature vectors of
+# rustls were not extractable, so no feature beyond these two is required.
+PQ_REGISTRY = {"rustls": "0.23.46", "aws-lc-rs": "1.18.2", "aws-lc-sys": "0.46.0"}
+PQ_ROUTE = (("shaar", "rustls", "normal shaar -> rustls 0.23.46 edge is missing"),
+            ("rustls", "aws-lc-rs", "normal rustls -> aws-lc-rs edge is missing"),
+            ("aws-lc-rs", "aws-lc-sys", "normal aws-lc-rs -> aws-lc-sys edge is missing"))
+PQ_RUSTLS_FEATURES = frozenset({"aws_lc_rs", "ring"})
+
+
+def audit_pq_route(by_name: dict[str, list[dict]], nodes: dict[str, dict], shaar_id: str) -> None:
+    """Bind the exact normal shaar -> rustls -> aws-lc-rs -> aws-lc-sys route."""
+    ids = {}
+    for name, version in PQ_REGISTRY.items():
+        candidates = by_name.get(name, [])
+        if (len(candidates) != 1 or candidates[0].get("version") != version
+                or candidates[0].get("source") != REGISTRY):
+            raise ValueError(f"PQ registry package must resolve uniquely at its pin: {name}={version}")
+        ids[name] = candidates[0]["id"]
+
+    def normal_targets(owner_id):
+        return {dep["pkg"] for dep in nodes[owner_id].get("deps", []) if _normal_kinds(dep)}
+
+    for owner, target, message in PQ_ROUTE:
+        if ids[target] not in normal_targets(shaar_id if owner == "shaar" else ids[owner]):
+            raise ValueError(message)
+    missing = sorted(PQ_RUSTLS_FEATURES - set(nodes[ids["rustls"]].get("features", [])))
+    if missing:
+        raise ValueError(f"rustls PQ features missing: {missing}")
+
+
 def _prove_dev_projection(owner_identity, target_identity, context, *, target_retained=False) -> dict:
     from baseline.projection import prove_dev_projection
     return prove_dev_projection(owner_identity, target_identity, context, target_retained=target_retained,
                                 registry=REGISTRY, generated_paths=GENERATED_PATHS)
+
+
+def audit_u2_product_lock(product_bytes: bytes) -> None:
+    """Bind the candidate product lock to the exact reviewed U2 identity set.
+
+    This is a candidate-root-only audit: the pinned baseline and approved-route
+    control locks legitimately retain the old U2 versions, so the three-role
+    historical comparison must never invoke it.
+    """
+    product = lock_packages(tomllib.loads(product_bytes.decode("utf-8")))
+    updates = _load_updates()
+    reviewed_u2 = set(updates.U2_ADDED_PACKAGES)
+    # Presence is decided by the moved package names, never by an exact triple
+    # match: a simultaneous version rewrite of every moved package would else
+    # leave both triples empty and admit a wrong identity set. Absence is never
+    # a skip: this helper is only called on the candidate product lock, so a
+    # product with no moved U2 names must fail the exact-set check below.
+    moved_names = {key[0] for key in reviewed_u2 | set(updates.U2_REMOVED_PACKAGES)}
+    u2_present = {key for key in product if key[0] in moved_names}
+    u2_new = u2_present & reviewed_u2
+    if u2_new != reviewed_u2:
+        raise ValueError("U2 product lock must carry exactly the reviewed added identity set: "
+                         f"{sorted(u2_new)}")
+    lingering = sorted(u2_present - reviewed_u2)
+    if lingering:
+        raise ValueError(f"U2 removed identity still in the product lock: {lingering}")
+    for key, record in updates.U2_ADDED_PACKAGES.items():
+        if product[key] != record:
+            raise ValueError(f"U2 product lock record mismatch: {key}")
 
 
 def audit_consumer_lock(product_bytes: bytes, consumer_bytes: bytes, *, projection_context=None) -> dict[str, list[tuple[str, str, str]]]:
@@ -564,6 +595,7 @@ def audit_normal_metadata(metadata: dict, generated_root: Path, *, normal_consum
     needed_direct = {"iroh-mainline-address-lookup", "n0-mainline", "iroh-dns"}
     if not needed_direct <= direct:
         raise ValueError(f"missing direct normal SDK edges: {sorted(needed_direct - direct)}")
+    audit_pq_route(by_name, nodes, shaar["id"])
     adapter_id = by_name["iroh-mainline-address-lookup"][0]["id"]
     mainline_id = by_name["n0-mainline"][0]["id"]
     parser_id = by_name["serde_bencode"][0]["id"]
