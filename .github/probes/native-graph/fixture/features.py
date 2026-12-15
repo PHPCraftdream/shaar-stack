@@ -286,11 +286,11 @@ def _candidate_matches_control(parsed, unitsets):
     """Admit only the approved multibase transition and the declared Yggdrasil closure."""
     from baseline import backend_sources, ygg_closure
     parsed, unitsets = backend_sources.comparison_inputs(parsed, unitsets)
-    bound, bound_units = ygg_closure.comparison_inputs(parsed, unitsets)
-    undone = ygg_closure.bind_u1(bound, bound_units, raw=(parsed, unitsets))
+    raw, bound = (parsed, unitsets), ygg_closure.comparison_inputs(parsed, unitsets)
+    undone = ygg_closure.bind_u1(*bound, raw=raw)
     if not undone:
-        ygg_closure.check_edges(parsed["approved_route"], parsed["candidate"])
-    parsed, unitsets = undone or (bound, bound_units)
+        ygg_closure.check_edges(raw[0]["approved_route"], raw[0]["candidate"])
+    parsed, unitsets = undone or bound
     cf, xf = parsed["approved_route"][4], parsed["candidate"][4]
     closure = ygg_closure.present(xf)
     if closure:
@@ -304,7 +304,7 @@ def _candidate_matches_control(parsed, unitsets):
     if registry_key is None and not present:
         _need(xf == cf, "candidate package features differ from approved route")
         if closure:
-            ygg_closure.check_units(unitsets["approved_route"], unitsets["candidate"])
+            ygg_closure.check_units(unitsets["approved_route"], unitsets["candidate"], u2=ygg_closure.u2_active(raw[0]))
         else:
             _need(unitsets["approved_route"] == unitsets["candidate"],
                   "candidate compiler units differ from approved route")
@@ -363,7 +363,7 @@ def _candidate_matches_control(parsed, unitsets):
                       key=lambda item: json.dumps(item, sort_keys=True))
     forms = _sorted_forms(unitsets["approved_route"]), _sorted_forms(unitsets["candidate"])
     if closure:
-        ygg_closure.check_units(*forms)
+        ygg_closure.check_units(*forms, u2=ygg_closure.u2_active(raw[0]))
     else:
         _need(forms[0] == forms[1], "candidate compiler units differ beyond the approved multibase transition")
 

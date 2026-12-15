@@ -12,10 +12,10 @@ ROOTS = {"shaar", "shaar-p2p", "iroh", "noq", "noq-proto", "libp2p", "libp2p-rel
 PATCHED = {"iroh", "noq", "noq-proto"}
 # Registry identities the product replaces with its reviewed prepared path packages.
 PATH_PREPARED = {("iroh-dns", "1.3.0"), ("n0-future", "0.3.2"), ("simple-dns", "0.12.0")}
-PROBE_LOCK_SHA = "88bcf84dd0d7f9092ab997477a59a99b4d0418b78d84297bdc8b15766bb6e10b"
+PROBE_LOCK_SHA = "19c13555133d63a5d364fd176bbedfd6ab21d7ea7ca9ff194c3771ff11cfc148"
 OBSERVATION_ROOTS = {
     ("n0-qlog", "0.2.0", "registry+https://github.com/rust-lang/crates.io-index"),
-    ("serde_json", "1.0.154", "registry+https://github.com/rust-lang/crates.io-index"),
+    ("serde_json", "1.0.157", "registry+https://github.com/rust-lang/crates.io-index"),
 }
 
 
@@ -132,7 +132,7 @@ def derive_lock(product_text, reviewed_text):
         package = reviewed[candidates[0]][0]
         edges[key].update(include(resolve(dependency, reviewed)) for dependency in package.get("dependencies", []))
     sdk = [key for key in product if key[0] == "shaar" and key[2] is None]
-    jsons = [key for key in reviewed if key[:2] == ("serde_json", "1.0.154")]
+    jsons = [key for key in reviewed if key[:2] == ("serde_json", "1.0.157")]
     if len(sdk) != 1 or len(jsons) != 1:
         raise ValueError("reviewed SDK JSON observation identity missing")
     edges[sdk[0]].add(include(jsons[0]))
@@ -222,7 +222,7 @@ def observation_reference(repo, root):
     if original.decode().count(anchor) != 1 or b"dev-dependencies.serde_json" in original:
         raise ValueError("SDK observation feature anchor changed")
     transformed = original.decode().replace(anchor, 'features = ["tls-ring", "unstable-custom-transports", "qlog"]', 1)
-    transformed += '\n[dev-dependencies.serde_json]\nversion = "=1.0.154"\ndefault-features = false\nfeatures = ["std"]\n'
+    transformed += '\n[dev-dependencies.serde_json]\nversion = "=1.0.157"\ndefault-features = false\nfeatures = ["std"]\n'
     manifest.write_bytes(transformed.encode())
     derived, receipt = derive_lock(lock.decode(), reviewed.decode())
     (root / "Cargo.lock").write_bytes(derived.encode())
@@ -259,7 +259,7 @@ def closure(data):
 
 def shared_observation_growth(key, before, after, reviewed_text):
     """Admit only the pinned serde_json preserve_order growth needed by qlog."""
-    if key != ("serde_json", "1.0.154", "registry+https://github.com/rust-lang/crates.io-index"):
+    if key != ("serde_json", "1.0.157", "registry+https://github.com/rust-lang/crates.io-index"):
         return False
     _, reviewed = lock_blocks(reviewed_text)
     dependencies = {resolve(dep, reviewed) for dep in reviewed[key][0].get("dependencies", [])}

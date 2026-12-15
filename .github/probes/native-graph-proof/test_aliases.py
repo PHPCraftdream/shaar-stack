@@ -186,6 +186,24 @@ class CargoAliasTests(unittest.TestCase):
             suffix = '.exe' if 'windows' in host else ''
             self.assertTrue(build[1]["filenames"][0].endswith('build-script-build' + suffix))
 
+    def test_build_script_with_another_target_name_is_aliased(self):
+        # aws-lc-sys declares `build = "builder/main.rs"`: target `build-script-main`.
+        (unit, artifact, package), _, _, _ = self.build_evidence()
+        exe = '.exe' if 'windows' in self.host else ''
+        build_dir = Path(unit['outputs'][0]['path']).parent
+        compiled = build_dir / ('build_script_main-abc' + exe)
+        alias = build_dir / ('build-script-main' + exe)
+        for path in (compiled, alias):
+            path.write_bytes(b'captured custom-build output marker')
+        unit['args'][unit['args'].index('build_script_build')] = 'build_script_main'
+        unit['outputs'][0]['path'] = str(compiled)
+        artifact['target']['name'] = 'build-script-main'
+        artifact['filenames'] = [str(alias)]
+        aliases = cargo_output_aliases(
+            unit, artifact, package, str(self.target), self.host, str(self.manifest)
+        )
+        self.assertEqual(aliases, [{'alias': str(alias), 'direct': str(compiled)}])
+
     def test_root_multi_crate_types_are_direct_products_only(self):
         import copy
 
