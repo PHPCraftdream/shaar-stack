@@ -69,7 +69,7 @@ impl Pacer {
     }
 
     /// Records what became of one request that left; `true` when the rate changed.
-    pub(super) fn observe(&mut self, answered: bool) -> bool {
+    pub(crate) fn observe(&mut self, answered: bool) -> bool {
         self.seen += 1;
         self.answered += u32::from(answered);
         if self.seen < WINDOW {
