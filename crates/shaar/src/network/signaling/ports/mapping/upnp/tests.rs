@@ -138,7 +138,7 @@ async fn connected_lower_ranked_service_is_preferred_when_several_are_advertised
             .iter()
             .map(|post| post.path.as_str())
             .collect::<Vec<_>>(),
-        ["/ctl/IP2", "/ctl/IP2", "/ctl/IP1", "/ctl/IP1"]
+        ["/ctl/IP2", "/ctl/IP1", "/ctl/IP1", "/ctl/IP1"]
     );
 }
 
