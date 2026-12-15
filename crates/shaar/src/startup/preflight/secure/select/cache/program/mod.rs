@@ -8,13 +8,13 @@
 
 #[cfg(test)]
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::Mutex;
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::super::engine::Selector;
@@ -175,16 +175,33 @@ fn load_and_restore(
     // No embedded catalog: no load and no later save; the selector keeps
     // its handed-in state and B1 behavior is unchanged.
     let Some(fingerprint) = catalog_fingerprint() else {
-        return (selector, Persisted { path, fingerprint: None }, None);
+        return (
+            selector,
+            Persisted {
+                path,
+                fingerprint: None,
+            },
+            None,
+        );
     };
     match snapshot_read(&path, fingerprint) {
         Ok(entries) => {
             let selector = restore_entries(selector, &entries);
-            (selector, Persisted { path, fingerprint: Some(fingerprint) }, None)
+            (
+                selector,
+                Persisted {
+                    path,
+                    fingerprint: Some(fingerprint),
+                },
+                None,
+            )
         }
         Err(status) => (
             selector,
-            Persisted { path, fingerprint: Some(fingerprint) },
+            Persisted {
+                path,
+                fingerprint: Some(fingerprint),
+            },
             Some(status),
         ),
     }
@@ -205,7 +222,14 @@ pub(in crate::startup::preflight::secure::select) async fn load_and_restore_boun
 ) -> (Selector, Persisted, Option<persist::CacheIoStatus>) {
     let path = data_dir.join(persist::FILE_NAME);
     let Some(fingerprint) = catalog_fingerprint() else {
-        return (selector, Persisted { path, fingerprint: None }, None);
+        return (
+            selector,
+            Persisted {
+                path,
+                fingerprint: None,
+            },
+            None,
+        );
     };
     let read_path = path.clone();
     let pending = tokio::task::spawn_blocking(move || snapshot_read(&read_path, fingerprint));
@@ -215,7 +239,10 @@ pub(in crate::startup::preflight::secure::select) async fn load_and_restore_boun
         Err(_elapsed) => {
             return (
                 selector,
-                Persisted { path, fingerprint: Some(fingerprint) },
+                Persisted {
+                    path,
+                    fingerprint: Some(fingerprint),
+                },
                 Some(persist::CacheIoStatus::Timeout),
             );
         }
@@ -223,11 +250,21 @@ pub(in crate::startup::preflight::secure::select) async fn load_and_restore_boun
     match read {
         Ok(entries) => {
             let selector = restore_entries(selector, &entries);
-            (selector, Persisted { path, fingerprint: Some(fingerprint) }, None)
+            (
+                selector,
+                Persisted {
+                    path,
+                    fingerprint: Some(fingerprint),
+                },
+                None,
+            )
         }
         Err(status) => (
             selector,
-            Persisted { path, fingerprint: Some(fingerprint) },
+            Persisted {
+                path,
+                fingerprint: Some(fingerprint),
+            },
             Some(status),
         ),
     }
@@ -471,13 +508,16 @@ impl Drop for TestWaiter<'_> {
 /// `with_read == false` builds the same resolver WITHOUT any read (the
 /// timeout fallback target).
 fn build_resolver(with_read: bool) -> Result<VerifiedResolver, BootstrapDnsFailure> {
-    let catalog = super::super::catalog::embedded()
-        .map_err(|_| BootstrapDnsFailure::InvalidCatalog)?;
+    let catalog =
+        super::super::catalog::embedded().map_err(|_| BootstrapDnsFailure::InvalidCatalog)?;
     let selector = Selector::new(catalog.descriptors.clone(), super::super::SEED);
     match super::super::persistence_data_dir() {
         Some(dir) if with_read => {
             let (selector, persisted, _status) = load_and_restore(selector, dir);
-            Ok(VerifiedResolver { selector, persisted: Some(persisted) })
+            Ok(VerifiedResolver {
+                selector,
+                persisted: Some(persisted),
+            })
         }
         Some(dir) => Ok(VerifiedResolver {
             selector,
@@ -486,7 +526,10 @@ fn build_resolver(with_read: bool) -> Result<VerifiedResolver, BootstrapDnsFailu
                 fingerprint: catalog_fingerprint(),
             }),
         }),
-        None => Ok(VerifiedResolver { selector, persisted: None }),
+        None => Ok(VerifiedResolver {
+            selector,
+            persisted: None,
+        }),
     }
 }
 

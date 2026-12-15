@@ -211,8 +211,7 @@ fn set_persistence_data_dir_for_test(dir: PathBuf) -> bool {
 #[cfg(test)]
 static TEST_DATA_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
-pub(crate) async fn verified_resolver(
-) -> Result<&'static VerifiedResolver, BootstrapDnsFailure> {
+pub(crate) async fn verified_resolver() -> Result<&'static VerifiedResolver, BootstrapDnsFailure> {
     cache::program::resolver().await
 }
 

@@ -3,9 +3,9 @@ use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
 use std::time::Duration;
 
 use super::{BootstrapDnsFailure, Cold, VerifiedResolver};
@@ -56,7 +56,10 @@ fn live_resolver() -> VerifiedResolver {
         Arc::new(SystemClock::new()),
         Arc::new(AgreeingClient),
     );
-    VerifiedResolver { selector, persisted: None }
+    VerifiedResolver {
+        selector,
+        persisted: None,
+    }
 }
 
 /// One DoT endpoint per provider. The witnesses differ in BOTH registrable
@@ -98,9 +101,8 @@ async fn concurrent_callers_share_one_read_and_publication() {
         let fingerprint = super::super::super::catalog_fingerprint().expect("fingerprint");
         let row = fixture_row("shared.test", Ipv4Addr::new(9, 9, 9, 7));
         persist::save(&snapshot, fingerprint, &[row]).expect("concurrent snapshot fixture");
-        let gate = crate::startup::preflight::secure::select::tests::arm_cold_load_gate(
-            snapshot.clone(),
-        );
+        let gate =
+            crate::startup::preflight::secure::select::tests::arm_cold_load_gate(snapshot.clone());
         let first_cold = Arc::clone(&coordinator);
         let first_dir = dir.clone();
         let first = tokio::spawn(async move {
@@ -111,7 +113,10 @@ async fn concurrent_callers_share_one_read_and_publication() {
                         let selector = live_resolver().selector;
                         let (selector, persisted, _status) =
                             super::load_and_restore(selector, first_dir);
-                        Ok(VerifiedResolver { selector, persisted: Some(persisted) })
+                        Ok(VerifiedResolver {
+                            selector,
+                            persisted: Some(persisted),
+                        })
                     },
                     || panic!("first caller must win the election, not time out"),
                 )
@@ -123,13 +128,23 @@ async fn concurrent_callers_share_one_read_and_publication() {
         let second_cold = Arc::clone(&coordinator);
         let second = tokio::spawn(async move {
             second_cold
-                .resolver(cell, || panic!("second owner"), || panic!("second fallback"))
+                .resolver(
+                    cell,
+                    || panic!("second owner"),
+                    || panic!("second fallback"),
+                )
                 .await
         });
         coordinator.until_waiters(2).await;
         drop(gate);
-        let first_result = bounded(first).await.expect("first join").expect("first resolver");
-        let second_result = bounded(second).await.expect("second join").expect("second resolver");
+        let first_result = bounded(first)
+            .await
+            .expect("first join")
+            .expect("first resolver");
+        let second_result = bounded(second)
+            .await
+            .expect("second join")
+            .expect("second resolver");
         assert!(std::ptr::eq(first_result, second_result));
         // Hand-derived oracle: two concurrent callers elect ONE owner, so the
         // snapshot counters advance by entered = 1, read = 1, completed = 1,
@@ -160,9 +175,7 @@ async fn dropping_first_waiter_does_not_start_a_second_owner() {
         let row = fixture_row("cancel.test", Ipv4Addr::new(9, 9, 9, 8));
         persist::save(&snapshot, fingerprint, &[row]).expect("cancellation snapshot fixture");
         let _release = GateRelease(Some(
-            crate::startup::preflight::secure::select::tests::arm_cold_load_gate(
-                snapshot.clone(),
-            ),
+            crate::startup::preflight::secure::select::tests::arm_cold_load_gate(snapshot.clone()),
         ));
         let first_cold = Arc::clone(&coordinator);
         let first_dir = dir.clone();
@@ -174,7 +187,10 @@ async fn dropping_first_waiter_does_not_start_a_second_owner() {
                         let selector = live_resolver().selector;
                         let (selector, persisted, _status) =
                             super::load_and_restore(selector, first_dir);
-                        Ok(VerifiedResolver { selector, persisted: Some(persisted) })
+                        Ok(VerifiedResolver {
+                            selector,
+                            persisted: Some(persisted),
+                        })
                     },
                     || panic!("first caller must win the election, not time out"),
                 )
@@ -190,13 +206,20 @@ async fn dropping_first_waiter_does_not_start_a_second_owner() {
         let second_cold = Arc::clone(&coordinator);
         let second = tokio::spawn(async move {
             second_cold
-                .resolver(cell, || panic!("second owner"), || panic!("second fallback"))
+                .resolver(
+                    cell,
+                    || panic!("second owner"),
+                    || panic!("second fallback"),
+                )
                 .await
         });
         coordinator.until_waiters(1).await;
         drop(_release);
         super::until_reads_completed(&snapshot, baseline.2 + 1).await;
-        let restored = bounded(second).await.expect("second join").expect("published resolver");
+        let restored = bounded(second)
+            .await
+            .expect("second join")
+            .expect("published resolver");
         // Hand-derived oracle: the abort affects only the aborted waiter; the
         // owner's one read still enters, runs, and completes (deltas 1/1/1)
         // and one publication lets the second waiter see the fixture row.
@@ -226,9 +249,7 @@ async fn delayed_snapshot_times_out_and_late_read_cannot_republish() {
         let row = fixture_row("late.test", Ipv4Addr::new(9, 9, 9, 10));
         persist::save(&snapshot, fingerprint, &[row]).expect("held snapshot fixture");
         let _release = GateRelease(Some(
-            crate::startup::preflight::secure::select::tests::arm_cold_load_gate(
-                snapshot.clone(),
-            ),
+            crate::startup::preflight::secure::select::tests::arm_cold_load_gate(snapshot.clone()),
         ));
         let first_cold = Arc::clone(&coordinator);
         let late_dir = dir.clone();
@@ -240,14 +261,20 @@ async fn delayed_snapshot_times_out_and_late_read_cannot_republish() {
                         let selector = live_resolver().selector;
                         let (selector, persisted, _status) =
                             super::load_and_restore(selector, late_dir);
-                        Ok(VerifiedResolver { selector, persisted: Some(persisted) })
+                        Ok(VerifiedResolver {
+                            selector,
+                            persisted: Some(persisted),
+                        })
                     },
                     // The empty fallback: a fresh fake live resolver, no read.
                     || Ok(live_resolver()),
                 )
                 .await
         });
-        let empty = bounded(first).await.expect("timeout join").expect("published resolver");
+        let empty = bounded(first)
+            .await
+            .expect("timeout join")
+            .expect("published resolver");
         // Hand-derived oracle at the timeout publication: the gate parks the
         // owner before the physical persist::load (entered 1, read 0,
         // completed 0) and exactly one EMPTY resolver was published.
@@ -285,7 +312,10 @@ async fn delayed_snapshot_times_out_and_late_read_cannot_republish() {
                 )
                 .await
         });
-        let subsequent = bounded(subsequent).await.expect("join").expect("same resolver");
+        let subsequent = bounded(subsequent)
+            .await
+            .expect("join")
+            .expect("same resolver");
         assert!(std::ptr::eq(empty, subsequent));
         assert_eq!(
             subsequent.cached_entry("late.test").map(|row| row.0),
@@ -317,7 +347,11 @@ async fn role_restart_reuses_published_resolver_without_reload() {
             .expect("initial resolver");
         let second_cold = Arc::clone(&coordinator);
         let second = second_cold
-            .resolver(cell, || panic!("role restart reloaded"), || panic!("second fallback"))
+            .resolver(
+                cell,
+                || panic!("role restart reloaded"),
+                || panic!("second fallback"),
+            )
             .await
             .expect("reused resolver");
         assert!(std::ptr::eq(first, second));
@@ -361,15 +395,15 @@ fn production_single_flight_child() {
     let snapshot = dir.join(persist::FILE_NAME);
     let fingerprint = super::super::super::catalog_fingerprint().expect("fingerprint");
     let row = fixture_row("shared.test", Ipv4Addr::new(9, 9, 9, 7));
-    persist::save(&snapshot, fingerprint, &[row])
-        .expect("production child snapshot fixture");
+    persist::save(&snapshot, fingerprint, &[row]).expect("production child snapshot fixture");
     let baseline = super::read_counts(&snapshot);
     // The test-only persistence override is set BEFORE the first resolver
     // call of the fresh process.
-    assert!(super::super::super::set_persistence_data_dir_for_test(dir.clone()));
-    let gate = crate::startup::preflight::secure::select::tests::arm_cold_load_gate(
-        snapshot.clone(),
-    );
+    assert!(super::super::super::set_persistence_data_dir_for_test(
+        dir.clone()
+    ));
+    let gate =
+        crate::startup::preflight::secure::select::tests::arm_cold_load_gate(snapshot.clone());
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -387,8 +421,14 @@ fn production_single_flight_child() {
         super::PRODUCTION_COLD.until_waiters(2).await;
         super::until_entered(&snapshot, baseline.0 + 1).await;
         drop(gate);
-        let first_result = bounded(first).await.expect("first join").expect("first resolver");
-        let second_result = bounded(second).await.expect("second join").expect("second resolver");
+        let first_result = bounded(first)
+            .await
+            .expect("first join")
+            .expect("first resolver");
+        let second_result = bounded(second)
+            .await
+            .expect("second join")
+            .expect("second resolver");
         assert!(std::ptr::eq(first_result, second_result));
         // Hand-derived oracle: two concurrent production-entry callers, ONE
         // elected owner thread, so entered = read = completed = baseline + 1,
@@ -476,7 +516,9 @@ fn network_with_mode(mode: Option<&str>, entries: &[&str]) -> crate::config::Net
     for entry in entries {
         hosts.push_str(&format!("            {entry}\n"));
     }
-    let mode_line = mode.map_or(String::new(), |value| format!("    bootstrap_dns: {value}\n"));
+    let mode_line = mode.map_or(String::new(), |value| {
+        format!("    bootstrap_dns: {value}\n")
+    });
     let text = format!(
         concat!(
             "target: 127.0.0.1:9000\nnetwork: {{\n{mode_line}    mainline: {{\n",
