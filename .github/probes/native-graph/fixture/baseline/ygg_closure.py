@@ -225,10 +225,8 @@ SDK_GROWTH = {
     ('rtoolbox', '0.0.6'): "9a1efe12a1469752d0e6ff5ebec0b6ef4924cc5c4c71046b0ec730040535819d",
 }
 
-# The single approved ktav registry transition, bound on both sides by lock
-# checksums; both versions carry the same eight dependency targets. The OLD side is the
-# pinned approved route (the control proof), which stays at 0.8.0; the NEW side is the
-# candidate lock (0.8.1 was the candidate before 0.9.0).
+# The single approved ktav registry transition, bound on both sides by lock checksums
+# (OLD: the pinned control route; NEW: the candidate); both carry the same eight targets.
 KTAV_OLD = ("ktav", "0.8.0", _REGISTRY + ":"
             + "961a8932a06e7f2c02a301b70978c190b746925d615f20035a3e07c584282655")
 KTAV_NEW = ("ktav", "0.9.0", _REGISTRY + ":"
