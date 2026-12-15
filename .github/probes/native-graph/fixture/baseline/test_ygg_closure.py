@@ -524,7 +524,7 @@ def _ktav_edges(version, deps):
 def _scenario(added=(), omitted=(), control_omitted=(), removed=(), omitted_growth=(),
               ktav_checksum=None, growth_checksums=None, ktav_features=("serde",)):
     """Build parsed/unitsets for the declared ktav transition plus SDK growth."""
-    old_ktav = _ktav_edges("0.8.1", y.KTAV_DEPS)
+    old_ktav = _ktav_edges("0.8.0", y.KTAV_DEPS)
     control_edges = [e for e in old_ktav + list(_BASE_EDGES) if e not in control_omitted]
     control = _parsed(control_edges, {**_control(), _KTAV_OLD: ("serde",)})
     kept = [e for e in control_edges if e not in old_ktav and e not in removed and e not in omitted]
@@ -540,7 +540,7 @@ def _scenario(added=(), omitted=(), control_omitted=(), removed=(), omitted_grow
             checksum = growth_checksums.get(n, c)
             feats[(n, v, _REG + ":" + checksum)] = ()
     candidate = _parsed(kept, feats)
-    old_unit = _form("ktav", "0.8.1")
+    old_unit = _form("ktav", "0.8.0")
     old_unit["package"] = _KTAV_OLD
     new_unit = _form("ktav", "0.9.0")
     new_unit["package"] = ktav_checksum and _KTAV_NEW[:2] + (_REG + ":" + ktav_checksum,) or _KTAV_NEW
@@ -583,7 +583,7 @@ class GrowthLaneTests(unittest.TestCase):
                           omitted_growth=[drop])
 
     def test_missing_ktav_edge_on_one_side_is_rejected(self):
-        missing = (("ktav", "0.8.1"), ("memchr", "2.8.3"))
+        missing = (("ktav", "0.8.0"), ("memchr", "2.8.3"))
         with self.assertRaisesRegex(AuditError, "edge removal"):
             self.run_lane(control_omitted=[missing])
 

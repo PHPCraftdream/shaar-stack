@@ -226,9 +226,11 @@ SDK_GROWTH = {
 }
 
 # The single approved ktav registry transition, bound on both sides by lock
-# checksums; both versions carry the same eight dependency targets.
-KTAV_OLD = ("ktav", "0.8.1", _REGISTRY + ":"
-            + "7140dfe2fa6c320e74768cd6a637828c2d26f81746254f4fcd805f3993bd3fd5")
+# checksums; both versions carry the same eight dependency targets. The OLD side is the
+# pinned approved route (the control proof), which stays at 0.8.0; the NEW side is the
+# candidate lock (0.8.1 was the candidate before 0.9.0).
+KTAV_OLD = ("ktav", "0.8.0", _REGISTRY + ":"
+            + "961a8932a06e7f2c02a301b70978c190b746925d615f20035a3e07c584282655")
 KTAV_NEW = ("ktav", "0.9.0", _REGISTRY + ":"
             + "5ed1219a040fa93ca1071085fd6660c94912fa911de7125ae01e2a1ca8f51257")
 KTAV_DEPS = (
