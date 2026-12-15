@@ -272,3 +272,21 @@ delivery,
   cache-producing steps); independent verification of lock/sources/licenses; fork PR
   boundaries.
 - **Proof:** the P02 CI stage and beyond, SEC-SUP-01/02/03.
+
+## 7. Post-quantum watch
+
+What the hybrid key exchange does and does not claim:
+
+- X25519MLKEM768 is the only key-exchange group offered to and accepted from the peer
+  QUIC builders. It protects the ESTABLISHMENT of the session keys against an adversary
+  who records handshake traffic today and tries to decrypt it later.
+- It does NOT make Ed25519 peer authentication, signed pkarr records, or identity-derived
+  addresses post-quantum. Signatures stay classical.
+- There is NO identity migration in this design: changing the identity, the allowlist or
+  the record format returns to the OWNER first (owner decision of 2026-12-13).
+- The ClientHello of a peer spans at least two UDP datagrams: the hybrid key share alone
+  is 1,216 bytes, larger than a 1,200-byte Initial datagram.
+- Standing watch, not a completed audit: track credible cryptanalysis of Ed25519, ML-KEM
+  and X25519, implementation advisories for the pinned AWS-LC and rustls stack, and
+  interoperable post-quantum signature support there, before any signature or identity
+  format is reconsidered.
