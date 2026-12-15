@@ -82,8 +82,8 @@ Stages: **CI-unit**, **CI-integration**, **P03** (blocking custom transport expe
 
 **SEC-CFG-04 — valid ktav config: successful run up to end-to-end echo** (I2, positive
 control)
-- Steps: a CI-integration run — a valid ktav 0.8 config with test keys/
-  allowlist (ktav 0.8.* syntax, no invented fields), a controlled endpoint and target;
+- Steps: a CI-integration run — a valid ktav 0.9 config with test keys/
+  allowlist (ktav 0.9.* syntax, no invented fields), a controlled endpoint and target;
   the client listener actually accepts a local TCP connection; an allowed client sends a
   known payload; the target receives it and returns a response; the client receives the exact
   bytes back.

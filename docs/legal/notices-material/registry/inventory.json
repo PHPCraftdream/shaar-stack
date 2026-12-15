@@ -498,7 +498,7 @@
     "root_only": 334,
     "nested_only": 19,
     "exact_archive_matched_identities": 549,
-    "retired_identity_count": 10,
+    "retired_identity_count": 11,
     "missing_archive_identities": 0,
     "current_registry_classification_counts": {
       "missing": 2,
@@ -23575,26 +23575,26 @@
     {
       "archive_data": [
         {
-          "url": "https://static.crates.io/crates/ktav/ktav-0.8.1.crate",
+          "url": "https://static.crates.io/crates/ktav/ktav-0.9.0.crate",
           "path": null,
-          "bytes": 548184,
-          "sha256": "7140dfe2fa6c320e74768cd6a637828c2d26f81746254f4fcd805f3993bd3fd5",
-          "acquisition": "owner decision 2026-11-17 (ktav 0.8.1); one GET, checksum equals the crates.io index"
+          "bytes": 700959,
+          "sha256": "5ed1219a040fa93ca1071085fd6660c94912fa911de7125ae01e2a1ca8f51257",
+          "acquisition": "owner decision 2026-12-15 (ktav 0.9.0); one GET, checksum equals the crates.io index"
         }
       ],
-      "checksum": "7140dfe2fa6c320e74768cd6a637828c2d26f81746254f4fcd805f3993bd3fd5",
+      "checksum": "5ed1219a040fa93ca1071085fd6660c94912fa911de7125ae01e2a1ca8f51257",
       "classification": "package-complete",
       "declared_license": "MIT OR Apache-2.0",
       "materials": [
         {
-          "archive_member": "ktav-0.8.1/LICENSE-APACHE",
+          "archive_member": "ktav-0.9.0/LICENSE-APACHE",
           "member_bytes": 11298,
           "member_sha256": "a6dc86d5f5d6c98462c1361d7c062ca8d3a932aa13ecbffbb2ab9f8b1586feec",
           "byte_range": [
             0,
             11298
           ],
-          "material_path": "packages/j-l/registry-supplement/k/t/a/v/package/0.8.1/terms/LICENSE-APACHE",
+          "material_path": "packages/j-l/registry-supplement/k/t/a/v/package/0.9.0/terms/LICENSE-APACHE",
           "material_bytes": 11298,
           "material_sha256": "a6dc86d5f5d6c98462c1361d7c062ca8d3a932aa13ecbffbb2ab9f8b1586feec",
           "slice_sha256": "a6dc86d5f5d6c98462c1361d7c062ca8d3a932aa13ecbffbb2ab9f8b1586feec",
@@ -23603,14 +23603,14 @@
           "source_relative_path": "LICENSE-APACHE"
         },
         {
-          "archive_member": "ktav-0.8.1/LICENSE-MIT",
+          "archive_member": "ktav-0.9.0/LICENSE-MIT",
           "member_bytes": 1078,
           "member_sha256": "dab3570e779bf2a81f0331e5346b8f663278e624df1daf052751fa5ca2dbab5d",
           "byte_range": [
             0,
             1078
           ],
-          "material_path": "packages/j-l/registry-supplement/k/t/a/v/package/0.8.1/terms/LICENSE-MIT",
+          "material_path": "packages/j-l/registry-supplement/k/t/a/v/package/0.9.0/terms/LICENSE-MIT",
           "material_bytes": 1078,
           "material_sha256": "dab3570e779bf2a81f0331e5346b8f663278e624df1daf052751fa5ca2dbab5d",
           "slice_sha256": "dab3570e779bf2a81f0331e5346b8f663278e624df1daf052751fa5ca2dbab5d",
@@ -23621,21 +23621,21 @@
       ],
       "name": "ktav",
       "nested_lock": false,
-      "proposed_url": "https://static.crates.io/crates/ktav/ktav-0.8.1.crate",
+      "proposed_url": "https://static.crates.io/crates/ktav/ktav-0.9.0.crate",
       "root_lock": true,
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "version": "0.8.1",
+      "version": "0.9.0",
       "manifest_evidence": [
         {
-          "archive_member": "ktav-0.8.1/Cargo.toml",
-          "bytes": 3493,
-          "sha256": "8a9977415301486606ee56e3e379ffa9dcbc3c5e0f0f7547fb7b97a3f1148abd",
+          "archive_member": "ktav-0.9.0/Cargo.toml",
+          "bytes": 3770,
+          "sha256": "d2aed866aaf4481b2b762c7284d21b86f339e1f672b5bbac382f88193b3d912c",
           "license": "MIT OR Apache-2.0",
           "license_file": null
         }
       ],
-      "archive_member_count": 304,
-      "decoded_tar_bytes": 2373632,
+      "archive_member_count": 334,
+      "decoded_tar_bytes": 3014144,
       "review_note": "Authentic package-scope text supplies at least one complete alternative per declared expression group. This is not legal clearance, distribution sufficiency, or an OR-choice conclusion.",
       "terms_evidence": {
         "scope_note": "Authentic text availability only; not a legal choice/election, clearance, or sufficiency determination.",
@@ -23652,8 +23652,8 @@
                 "availability": "available",
                 "evidence": [
                   {
-                    "archive_member": "ktav-0.8.1/LICENSE-MIT",
-                    "material_path": "packages/j-l/registry-supplement/k/t/a/v/package/0.8.1/terms/LICENSE-MIT",
+                    "archive_member": "ktav-0.9.0/LICENSE-MIT",
+                    "material_path": "packages/j-l/registry-supplement/k/t/a/v/package/0.9.0/terms/LICENSE-MIT",
                     "role": "package_terms",
                     "sha256": "dab3570e779bf2a81f0331e5346b8f663278e624df1daf052751fa5ca2dbab5d"
                   }
@@ -23668,8 +23668,8 @@
                 "availability": "available",
                 "evidence": [
                   {
-                    "archive_member": "ktav-0.8.1/LICENSE-APACHE",
-                    "material_path": "packages/j-l/registry-supplement/k/t/a/v/package/0.8.1/terms/LICENSE-APACHE",
+                    "archive_member": "ktav-0.9.0/LICENSE-APACHE",
+                    "material_path": "packages/j-l/registry-supplement/k/t/a/v/package/0.9.0/terms/LICENSE-APACHE",
                     "role": "package_terms",
                     "sha256": "a6dc86d5f5d6c98462c1361d7c062ca8d3a932aa13ecbffbb2ab9f8b1586feec"
                   }
@@ -59067,6 +59067,118 @@
         "component_scoped_text": []
       },
       "retired_reason": "Left the resolved graph in the RustSec upgrade U2 (2026-12-14): the locks no longer resolve url 2.5.8; the held archive evidence stays bound to receipt index 428."
+    },
+    {
+      "archive_data": [
+        {
+          "url": "https://static.crates.io/crates/ktav/ktav-0.8.1.crate",
+          "path": null,
+          "bytes": 548184,
+          "sha256": "7140dfe2fa6c320e74768cd6a637828c2d26f81746254f4fcd805f3993bd3fd5",
+          "acquisition": "owner decision 2026-11-17 (ktav 0.8.1); one GET, checksum equals the crates.io index"
+        }
+      ],
+      "checksum": "7140dfe2fa6c320e74768cd6a637828c2d26f81746254f4fcd805f3993bd3fd5",
+      "classification": "package-complete",
+      "declared_license": "MIT OR Apache-2.0",
+      "materials": [
+        {
+          "archive_member": "ktav-0.8.1/LICENSE-APACHE",
+          "member_bytes": 11298,
+          "member_sha256": "a6dc86d5f5d6c98462c1361d7c062ca8d3a932aa13ecbffbb2ab9f8b1586feec",
+          "byte_range": [
+            0,
+            11298
+          ],
+          "material_path": "packages/j-l/registry-supplement/k/t/a/v/package/0.8.1/terms/LICENSE-APACHE",
+          "material_bytes": 11298,
+          "material_sha256": "a6dc86d5f5d6c98462c1361d7c062ca8d3a932aa13ecbffbb2ab9f8b1586feec",
+          "slice_sha256": "a6dc86d5f5d6c98462c1361d7c062ca8d3a932aa13ecbffbb2ab9f8b1586feec",
+          "role": "package_terms",
+          "kind": "package_terms",
+          "source_relative_path": "LICENSE-APACHE"
+        },
+        {
+          "archive_member": "ktav-0.8.1/LICENSE-MIT",
+          "member_bytes": 1078,
+          "member_sha256": "dab3570e779bf2a81f0331e5346b8f663278e624df1daf052751fa5ca2dbab5d",
+          "byte_range": [
+            0,
+            1078
+          ],
+          "material_path": "packages/j-l/registry-supplement/k/t/a/v/package/0.8.1/terms/LICENSE-MIT",
+          "material_bytes": 1078,
+          "material_sha256": "dab3570e779bf2a81f0331e5346b8f663278e624df1daf052751fa5ca2dbab5d",
+          "slice_sha256": "dab3570e779bf2a81f0331e5346b8f663278e624df1daf052751fa5ca2dbab5d",
+          "role": "package_terms",
+          "kind": "package_terms",
+          "source_relative_path": "LICENSE-MIT"
+        }
+      ],
+      "name": "ktav",
+      "nested_lock": false,
+      "proposed_url": "https://static.crates.io/crates/ktav/ktav-0.8.1.crate",
+      "root_lock": false,
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.8.1",
+      "manifest_evidence": [
+        {
+          "archive_member": "ktav-0.8.1/Cargo.toml",
+          "bytes": 3493,
+          "sha256": "8a9977415301486606ee56e3e379ffa9dcbc3c5e0f0f7547fb7b97a3f1148abd",
+          "license": "MIT OR Apache-2.0",
+          "license_file": null
+        }
+      ],
+      "archive_member_count": 304,
+      "decoded_tar_bytes": 2373632,
+      "review_note": "Authentic package-scope text supplies at least one complete alternative per declared expression group. This is not legal clearance, distribution sufficiency, or an OR-choice conclusion.",
+      "terms_evidence": {
+        "scope_note": "Authentic text availability only; not a legal choice/election, clearance, or sufficiency determination.",
+        "declared_expression": "MIT OR Apache-2.0",
+        "groups": [
+          {
+            "expression_group": "MIT OR Apache-2.0",
+            "alternatives": [
+              {
+                "expression": "MIT",
+                "identifiers": [
+                  "MIT"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "archive_member": "ktav-0.8.1/LICENSE-MIT",
+                    "material_path": "packages/j-l/registry-supplement/k/t/a/v/package/0.8.1/terms/LICENSE-MIT",
+                    "role": "package_terms",
+                    "sha256": "dab3570e779bf2a81f0331e5346b8f663278e624df1daf052751fa5ca2dbab5d"
+                  }
+                ],
+                "unestablished_reason": null
+              },
+              {
+                "expression": "Apache-2.0",
+                "identifiers": [
+                  "Apache-2.0"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "archive_member": "ktav-0.8.1/LICENSE-APACHE",
+                    "material_path": "packages/j-l/registry-supplement/k/t/a/v/package/0.8.1/terms/LICENSE-APACHE",
+                    "role": "package_terms",
+                    "sha256": "a6dc86d5f5d6c98462c1361d7c062ca8d3a932aa13ecbffbb2ab9f8b1586feec"
+                  }
+                ],
+                "unestablished_reason": null
+              }
+            ],
+            "satisfied_by_available_text": true
+          }
+        ],
+        "component_scoped_text": []
+      },
+      "retired_reason": "Left the resolved graph in the switch to ktav 0.9.0 (2026-12-15): the locks no longer resolve ktav 0.8.1; the held archive evidence stays bound to its recorded checksum."
     }
   ],
   "identity_fields": [

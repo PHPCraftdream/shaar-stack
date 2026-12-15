@@ -1,4 +1,4 @@
-//! Startup configuration layer: ktav 0.8.* schemas, parsing, merging,
+//! Startup configuration layer: ktav 0.9.* schemas, parsing, merging,
 //! and validation for the Sha'ar Server and Client.
 //!
 //! Pure parsing and merging are synchronous; file loading is asynchronous

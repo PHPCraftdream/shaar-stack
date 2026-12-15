@@ -309,8 +309,8 @@ def audit_lock_delta(before_bytes: bytes, after_bytes: bytes) -> dict[str, list[
                 raise ValueError("multibase drop registry identity mismatch before removal: " + name)
     updates = _load_updates()
     (u1_active, u2_active, u1_added_keys, u1_removed_keys, u1_edge_changes,
-     u2_edge_changes) = _load_precise("lock_audit").audit_reviewed_updates(
-        updates, before, after, added, removed)
+     u2_edge_changes, ktav_active, ktav_added_keys, ktav_removed_keys) = _load_precise(
+        "lock_audit").audit_reviewed_updates(updates, before, after, added, removed)
     permitted_removed = ({dns_old} if dns_old in before and dns_new in after else set())
     if n0_new in after and n0_old in before and before[n0_old].get("checksum") == "e2ab99dfb861450e68853d34ae665243a88b8c493d01ba957321a1e9b2312bbe":
         permitted_removed.add(n0_old)
@@ -320,6 +320,8 @@ def audit_lock_delta(before_bytes: bytes, after_bytes: bytes) -> dict[str, list[
         permitted_removed |= u1_removed_keys
     if u2_active:
         permitted_removed |= set(updates.U2_REMOVED_PACKAGES)
+    if ktav_active:
+        permitted_removed |= ktav_removed_keys
     # Already-adopted prepared multibase (path package): the base45 edge and package leave.
     base45_key = ("base45", "3.2.0", REGISTRY)
     multibase_prune = (not multibase_switch and multibase_new in before and multibase_new in after
@@ -341,6 +343,8 @@ def audit_lock_delta(before_bytes: bytes, after_bytes: bytes) -> dict[str, list[
         permitted_added |= u1_added_keys
     if u2_active:
         permitted_added |= set(updates.U2_ADDED_PACKAGES)
+    if ktav_active:
+        permitted_added |= ktav_added_keys
     unexpected_removed = removed - permitted_removed
     unexpected_added = added - permitted_added
     if unexpected_removed or unexpected_added:

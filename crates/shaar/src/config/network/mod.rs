@@ -1,4 +1,4 @@
-//! Optional shared network settings schema (ktav 0.8.*) for both roles.
+//! Optional shared network settings schema (ktav 0.9.*) for both roles.
 //!
 //! One optional `network` object may appear in either the server or the
 //! client file. Its absence keeps the legacy direct-only contract and is
