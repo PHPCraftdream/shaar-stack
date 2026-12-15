@@ -65,6 +65,14 @@ impl Script {
                     ),
                 ),
                 "GetExternalIPAddress" => (200, external_answer()),
+                "GetSpecificPortMappingEntry" => (
+                    200,
+                    answer(
+                        action,
+                        "<NewInternalClient>127.0.0.1</NewInternalClient>\
+                         <NewInternalPort>48896</NewInternalPort>",
+                    ),
+                ),
                 "AddPortMapping" | "DeletePortMapping" => (200, answer(action, "")),
                 _ => fault(401),
             }),
