@@ -61,6 +61,29 @@ fn connection_kind(reason: &iroh::endpoint::ConnectionError) -> FailureKind {
     }
 }
 
+/// Test-only trail of the raw connect errors that become a redacted `Connect` kind, so a flaky
+/// test can print what the withheld cause was. Bounded; never compiled into a product build.
+#[cfg(test)]
+pub(crate) mod raw_connect_trail {
+    use std::sync::Mutex;
+
+    const KEPT: usize = 16;
+    static TRAIL: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    pub(super) fn record(error: &iroh::endpoint::ConnectError) {
+        let mut trail = TRAIL.lock().expect("raw connect trail");
+        if trail.len() == KEPT {
+            trail.remove(0);
+        }
+        trail.push(format!("{error:?}"));
+    }
+
+    /// Takes the recorded raw errors, oldest first.
+    pub(crate) fn take() -> Vec<String> {
+        std::mem::take(&mut *TRAIL.lock().expect("raw connect trail"))
+    }
+}
+
 /// Classifies a handshake-stage failure; unlisted shapes stay unclassified.
 fn connecting_kind(error: &iroh::endpoint::ConnectingError) -> FailureKind {
     match error {
@@ -178,6 +201,8 @@ impl NetworkError {
         ) {
             return Self::Deadline;
         }
+        #[cfg(test)]
+        raw_connect_trail::record(&error);
         Self::Connect {
             kind: connect_kind(&error),
         }
