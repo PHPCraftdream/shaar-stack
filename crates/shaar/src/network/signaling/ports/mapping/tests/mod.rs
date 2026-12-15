@@ -374,7 +374,8 @@ async fn the_measurement_shows_the_addresses_only_when_asked() {
     assert_eq!(lines[0], "port-map gateway=found address=127.0.0.1");
     assert_eq!(
         lines[2],
-        "port-map result=granted protocol=nat-pmp external-port=50002 same-port=yes lifetime_s=3600 external-address=203.0.113.7"
+        "port-map result=granted protocol=nat-pmp external-port=50002 same-port=yes \
+         lifetime_s=3600 external-address=203.0.113.7"
     );
 }
 
@@ -667,5 +668,6 @@ async fn a_renewal_uses_the_nonce_of_the_mapping_it_renews() {
     assert_eq!(renewed.external_port, 51_000);
 }
 
+mod discovery_tests;
 mod facts_tests;
 mod outcome_tests;
