@@ -6,7 +6,7 @@ use crate::native_discovery::runtime::owner::LoopbackPeer;
 use crate::network::observe::{SinkHandle, install_sink};
 use crate::network::signaling::ports::mapping::{
     Gateway, Keeper, RouterMapping, Timing,
-    tests::{fake, pcp_answer},
+    tests::{Fake, fake, pcp_answer},
 };
 use crate::network::{Limits, SignaledEndpoint};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -172,11 +172,27 @@ async fn acknowledge_initial(rig: &mut Rig, seed: u8) -> Vec<SocketAddr> {
     addresses
 }
 
+/// A keeper together with its fake gateway: the fake's destructor aborts the
+/// UDP responder, so the pair must live as long as the test uses the grant;
+/// dropping it stops the keeper and closes its watch (a withdrawn grant).
+struct Held {
+    _keeper: Keeper,
+    _gateway: Fake,
+}
+
+fn local_gateway(fake_gateway: &Fake) -> Gateway {
+    Gateway {
+        address: fake_gateway.address,
+        upnp: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9),
+        local: IpAddr::V4(Ipv4Addr::LOCALHOST),
+    }
+}
+
 /// A REAL fake-PCP keeper that maps the base's endpoint port `internal` and is
 /// granted `external`, built like the `granted_port` fixtures of
 /// `maintain/publication.rs` (no `Mapping` literal outside its module).
-async fn keeper_for(internal: u16, external: u16) -> (Keeper, watch::Receiver<State>) {
-    let gateway = fake(move |_, request| vec![pcp_answer(request, 0, external)]).await;
+async fn keeper_for(internal: u16, external: u16) -> (Held, watch::Receiver<State>) {
+    let fake_gateway = fake(move |_, request| vec![pcp_answer(request, 0, external)]).await;
     let timing = Timing {
         lifetime: Duration::from_secs(7200),
         request_budget: Duration::from_secs(2),
@@ -184,17 +200,16 @@ async fn keeper_for(internal: u16, external: u16) -> (Keeper, watch::Receiver<St
         retry: Duration::from_millis(100),
         silent_retry: Duration::from_millis(100),
     };
-    let gateway = Gateway {
-        address: gateway.address,
-        upnp: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9),
-        local: IpAddr::V4(Ipv4Addr::LOCALHOST),
-    };
     let bound = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), internal);
-    let keeper = RouterMapping::Gateway(gateway, timing)
+    let keeper = RouterMapping::Gateway(local_gateway(&fake_gateway), timing)
         .start(bound)
         .expect("the fake gateway grants a live keeper");
     let grant_watch = keeper.watch();
-    (keeper, grant_watch)
+    let held = Held {
+        _keeper: keeper,
+        _gateway: fake_gateway,
+    };
+    (held, grant_watch)
 }
 
 /// A REAL fake-PCP keeper whose FIRST MAP grant is `shifted` under a ONE
@@ -206,8 +221,8 @@ async fn renewal_keeper(
     internal: u16,
     shifted: u16,
     second_shift: u16,
-) -> (Keeper, watch::Receiver<State>) {
-    let gateway = fake(move |_, request| {
+) -> (Held, watch::Receiver<State>) {
+    let fake_gateway = fake(move |_, request| {
         let suggested = u16::from_be_bytes([request[42], request[43]]);
         let (granted, lifetime): (u16, u32) = if suggested == internal {
             (shifted, 1)
@@ -226,9 +241,13 @@ async fn renewal_keeper(
         retry: Duration::from_millis(100),
         silent_retry: Duration::from_millis(100),
     };
-    let keeper = Keeper::start(gateway, internal, timing);
+    let keeper = Keeper::start(local_gateway(&fake_gateway), internal, timing);
     let grant_watch = keeper.watch();
-    (keeper, grant_watch)
+    let held = Held {
+        _keeper: keeper,
+        _gateway: fake_gateway,
+    };
+    (held, grant_watch)
 }
 
 /// Waits until the keeper watch really holds `Mapped` with the EXACT internal
@@ -246,7 +265,7 @@ async fn wait_mapped(grant_watch: &watch::Receiver<State>, internal: u16, extern
         .expect("the grant arrived in time")
         .expect("the keeper stays alive");
     assert!(
-        matches!(granted, State::Mapped(_)),
+        matches!(*granted, State::Mapped(_)),
         "the watch holds Mapped"
     );
 }
@@ -407,10 +426,9 @@ async fn a_withdrawal_during_an_in_flight_put_queues_the_fallback_before_the_ack
     let (source, transaction, held) = hold_next_put(&mut rig).await;
     let held_sequence = sequence_of(&held);
     assert_eq!(decode(seed, &held), with_voted(&base, shifted));
-    assert!(
-        rig.maintenance.hand_mapping_watch(None),
-        "withdraw the grant"
-    );
+    // Dropping the keeper stops it and closes the installed nested watch: the
+    // loop's keeper-update arm (not the uninstall arm) must withdraw the grant.
+    drop(keeper);
     assert!(
         rig.queued_lines.try_recv().is_err(),
         "no stale queue event before the withdrawal"
@@ -433,32 +451,66 @@ async fn a_withdrawal_during_an_in_flight_put_queues_the_fallback_before_the_ack
         1,
         "exactly one queue event was emitted in the whole phase"
     );
-    drop(keeper);
     teardown(rig).await;
 }
 
-/// Oracle: signed PUTs exactly 2 — both sealed records carry NO plain address
-/// and the vote-driven one is signed newer. Opening the seal needs
-/// `decode_record_with`, which is `pub(super)` inside
-/// `native_discovery::codec` and unreachable from this module: the
-/// open-with-AddressKey oracle is reported as a missing seam, not asserted.
+/// Captures the next real PUT, ACKs it, and returns the signed record.
+async fn acknowledge_next_signed(rig: &mut Rig) -> iroh_dns::pkarr::SignedPacket {
+    let (source, transaction, signed, _item) =
+        tokio::time::timeout(BUDGET, rig.peer.capture_put_record())
+            .await
+            .expect("the PUT arrived within the bounded window");
+    rig.peer.acknowledge(source, &transaction).await;
+    signed
+}
+
+/// Opens the sealed list of a captured record with the address key, under the
+/// record's own signer and signed timestamp (the AAD of the seal).
+fn open_sealed(seed: u8, key: &AddressKey, signed: &iroh_dns::pkarr::SignedPacket) -> Vec<SocketAddr> {
+    let record = iroh_dns::endpoint_info::EndpointInfo::from_pkarr_signed_packet(signed)
+        .expect("captured signed record decodes");
+    assert_eq!(record.ip_addrs().count(), 0, "a sealed record has no plain address");
+    let user_data = record
+        .user_data()
+        .expect("the sealed record carries user data")
+        .to_string();
+    let server = Identity::from_seed([seed; 32]).public_key_bytes();
+    crate::identity::address_key::open_addresses(key, &server, sequence_of(signed), &user_data)
+        .expect("the seal opens with the address key")
+}
+
+/// Oracle: signed PUTs exactly 3, none with a plain address. The sealed lists
+/// open to `base`, then `base + V:p` (vote first), then `base + V:q` after the
+/// grant; each record is signed newer than the one before.
 #[tokio::test]
-async fn the_sealed_record_publishes_no_plain_address() {
+async fn a_sealed_server_record_opens_to_the_shifted_tuple() {
     let seed = 0xB6;
-    let seal = AddressKey::from_bytes([0x6C; 32]);
-    let mut rig = rig(seed, PublishAddress::Encrypted, Some(seal)).await;
-    let (initial, initial_sequence) = acknowledge_next_put(&mut rig, seed).await;
-    assert!(
-        initial.is_empty(),
-        "the initial sealed record carries no plain address"
-    );
+    let key = AddressKey::from_bytes([0x6C; 32]);
+    let mut rig = rig(
+        seed,
+        PublishAddress::Encrypted,
+        Some(AddressKey::from_bytes([0x6C; 32])),
+    )
+    .await;
+    let initial = acknowledge_next_signed(&mut rig).await;
+    let base = open_sealed(seed, &key, &initial);
+    assert_eq!(base.len(), 1, "one loopback endpoint candidate");
+    let internal = base.first().expect("the base has a candidate").port();
+    let (shifted, _) = grant_ports(internal);
     publish_vote(&mut rig);
-    let (sealed, sealed_sequence) = acknowledge_next_put(&mut rig, seed).await;
-    assert!(
-        sealed.is_empty(),
-        "the sealed record keeps the composition private"
+    let voted = acknowledge_next_signed(&mut rig).await;
+    assert_eq!(open_sealed(seed, &key, &voted), with_voted(&base, internal));
+    let (keeper, grant_watch) = keeper_for(internal, shifted).await;
+    wait_mapped(&grant_watch, internal, shifted).await;
+    assert!(rig.maintenance.hand_mapping_watch(Some(grant_watch)));
+    let shifted_record = acknowledge_next_signed(&mut rig).await;
+    assert_eq!(
+        open_sealed(seed, &key, &shifted_record),
+        with_voted(&base, shifted)
     );
-    assert!(sealed_sequence > initial_sequence, "the seal was renewed");
+    assert!(sequence_of(&voted) > sequence_of(&initial));
+    assert!(sequence_of(&shifted_record) > sequence_of(&voted));
     rig.peer.assert_no_put_for(QUIET).await;
+    drop(keeper);
     teardown(rig).await;
 }

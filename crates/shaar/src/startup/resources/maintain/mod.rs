@@ -321,7 +321,9 @@ pub(crate) async fn maintain(
             && let Some(next) = publication.begin()
         {
             #[cfg(test)]
-            active_reply = waiting_reply.take();
+            {
+                active_reply = waiting_reply.take();
+            }
             let replace_publisher = publisher.clone();
             let query_publisher = publisher.clone();
             let (admitted, admission) = oneshot::channel();
