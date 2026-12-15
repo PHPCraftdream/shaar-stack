@@ -177,7 +177,7 @@ fn count_search_invocation(ssdp: SocketAddr) {
 pub(super) struct Igd {
     control: SocketAddr,
     path: String,
-    service: &'static str,
+    pub(crate) service: &'static str,
 }
 
 /// Finds the mapping service of the gateway at `ssdp` (its address with [`SSDP_PORT`]).

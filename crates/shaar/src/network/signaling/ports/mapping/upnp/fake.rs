@@ -111,7 +111,7 @@ pub(crate) fn answer(action: &str, inner: &str) -> String {
     )
 }
 
-pub(super) fn external_answer() -> String {
+pub(crate) fn external_answer() -> String {
     answer(
         "GetExternalIPAddress",
         &format!("<NewExternalIPAddress>{EXTERNAL}</NewExternalIPAddress>"),
@@ -119,7 +119,7 @@ pub(super) fn external_answer() -> String {
 }
 
 /// A SOAP fault with a UPnP error code, as an HTTP 500.
-pub(super) fn fault(code: u16) -> (u16, String) {
+pub(crate) fn fault(code: u16) -> (u16, String) {
     (
         500,
         format!(
