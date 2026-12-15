@@ -256,7 +256,7 @@ async fn an_admitted_owned_round_is_traced_with_its_candidates_and_room() {
     let lines = capture_events(|| query.visit_closest_at(&mut socket, tokio::time::Instant::now()));
     assert!(lines.iter().any(|line| line.starts_with("Owned GET round")
         && line.contains(" round=1") && line.contains(" candidates=1")
-        && line.contains(" room=") && line.contains(" timeout_ms=500")), "{lines:?}");
+        && line.contains(" room=") && line.contains(" timeout_ms=900")), "{lines:?}");
 }
 
 #[tokio::test]
