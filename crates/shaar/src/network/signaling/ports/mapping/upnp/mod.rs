@@ -339,10 +339,10 @@ fn location(datagram: &[u8]) -> Option<String> {
             if st.replace(value.trim()).is_some() {
                 return None;
             }
-        } else if name.eq_ignore_ascii_case("location") {
-            if location.replace(value.trim().to_owned()).is_some() {
-                return None;
-            }
+        } else if name.eq_ignore_ascii_case("location")
+            && location.replace(value.trim().to_owned()).is_some()
+        {
+            return None;
         }
     }
     (st == Some(SEARCH_TARGET)).then_some(location?)
