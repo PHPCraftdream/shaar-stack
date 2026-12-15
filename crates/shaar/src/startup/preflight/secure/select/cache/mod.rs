@@ -271,3 +271,5 @@ impl AnswerCache {
 // mod.rs` under `#[cfg(test)]`.
 #[cfg(test)]
 mod tests;
+
+pub(in crate::startup::preflight::secure::select) mod program;
