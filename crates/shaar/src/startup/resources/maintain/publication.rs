@@ -188,7 +188,9 @@ pub(super) fn granted_port(
     }
     match receiver.borrow().clone() {
         State::Mapped(granted)
-            if granted.internal_port == port && granted.external_port != port =>
+            if granted.internal_port == port
+                && granted.external_port != port
+                && granted.external_port != 0 =>
         {
             Some(granted.external_port)
         }
@@ -259,13 +261,13 @@ mod tests {
         assert!(publication.same_composition(&list(1)));
         assert!(matches!(
             keeper_snapshot(&publication, list(1)),
-            super::Event::VoteIgnored
+            super::super::Event::VoteIgnored
         ));
         // A changed composition flows through the ordinary snapshot path.
         assert!(!publication.same_composition(&list(2)));
         assert!(matches!(
             keeper_snapshot(&publication, list(2)),
-            super::Event::Snapshot(_)
+            super::super::Event::Snapshot(_)
         ));
     }
 
@@ -311,7 +313,7 @@ mod tests {
         let shifted_keeper = RouterMapping::Gateway(gateway_for(&shifted_gateway), timing)
             .start(bound)
             .expect("a nonzero bound port starts a keeper");
-        let shifted_watch = shifted_keeper.watch();
+        let mut shifted_watch = shifted_keeper.watch();
         // Owned-clone helper: `wait_for` needs `&mut`, so the helper clones
         // the shared receiver and awaits on its OWN clone inside the fn body,
         // never returning a future that borrows a caller-local temporary.

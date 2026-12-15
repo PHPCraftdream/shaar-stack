@@ -12,7 +12,7 @@ use tokio::task::JoinHandle;
 
 use crate::config::PublishAddress;
 use crate::native_discovery::runtime::owner::{
-    PublicationHandle, ResolvedAddresses, RuntimeError, RuntimeOwner, current_vote, vote_changed,
+    PublicationHandle, ResolvedAddresses, RuntimeError, RuntimeOwner, vote_changed,
 };
 use crate::native_discovery::runtime::publisher::PublicationStatus;
 use crate::network::observe::{SinkContext, emit, server_publication, server_publication_queued};
