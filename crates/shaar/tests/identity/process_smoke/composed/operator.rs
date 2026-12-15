@@ -14,7 +14,8 @@ pub(super) async fn scenario(
     let server_exe = std::env::var("SHAAR_SERVER_EXE").map_err(|e| e.to_string())?;
     let client_exe = std::env::var("SHAAR_CLIENT_EXE").map_err(|e| e.to_string())?;
     let server_key = hex(&Identity::from_seed([0x9d; 32]).public_key_bytes());
-    let client_key = hex(&Identity::from_seed([0x9e; 32]).public_key_bytes());
+    let client_identity = Identity::from_seed([0x9e; 32]);
+    let client_key = hex(&client_identity.public_key_bytes());
     key_file(&temp.0.join("op-server.key"), [0x9d; 32]).map_err(|e| e.to_string())?;
     key_file(&temp.0.join("op-client.key"), [0x9e; 32]).map_err(|e| e.to_string())?;
     let bootstrap = UdpSocket::bind("127.0.0.1:0")
@@ -30,7 +31,12 @@ pub(super) async fn scenario(
     )
     .await?;
     let server_head = format!(
-        "target: {}\nallowlist_path:: op-allowed.txt\nkey_file:: op-server.key\nfallback: standby\n",
+        "target: {}\n\
+        program_streams: 1\n\
+        program_threads: 4\n\
+        allowlist_path:: op-allowed.txt\n\
+        key_file:: op-server.key\n\
+        fallback: standby\n",
         target.local_addr().map_err(|e| e.to_string())?
     );
     let write = |name: &str, text: String| {
@@ -97,6 +103,73 @@ pub(super) async fn scenario(
     if address.port() == 0 {
         return Err("composed server reported port 0".to_owned());
     }
+    let server_identity = Identity::from_seed([0x9d; 32]);
+    let client_identity = Identity::from_seed([0x9e; 32]);
+    let native_client = shaar::network::Endpoint::bind(
+        &client_identity,
+        "127.0.0.1:0".parse().map_err(|error| error.to_string())?,
+        shaar::network::Allowlist::new(&[]).map_err(|error| error.to_string())?,
+        shaar::network::Limits::new(1).map_err(|error| error.to_string())?,
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    let mut session = native_client
+        .connect(
+            shaar::identity::PeerKey::from_bytes(server_identity.public_key_bytes())
+                .map_err(|error| error.to_string())?,
+            SocketAddr::from(([127, 0, 0, 1], address.port())),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut service = timeout(IO_TIMEOUT, session.open_stream())
+        .await
+        .map_err(|_| "first composed quota stream deadline")?
+        .map_err(|error| error.to_string())?;
+    let mut target_stream = timeout(IO_TIMEOUT, target.accept())
+        .await
+        .map_err(|_| "first composed target connection deadline")?
+        .map_err(|error| error.to_string())?
+        .0;
+    let second = timeout(IO_TIMEOUT, session.open_stream())
+        .await
+        .map_err(|_| "second composed quota stream deadline")?;
+    require(
+        matches!(second, Err(shaar::network::ForwardError::LimitReached)),
+        "composed second OPEN was not refused by the typed stream limit",
+    )?;
+    match timeout(IO_TIMEOUT, target.accept()).await {
+        Err(_) => {}
+        Ok(Ok((_stream, _address))) => {
+            return Err("composed quota refusal opened a second target connection".to_owned());
+        }
+        Ok(Err(error)) => {
+            return Err(format!(
+                "target accept failed while checking composed quota refusal: {error}"
+            ));
+        }
+    }
+    timeout(IO_TIMEOUT, async {
+        service.write_all(b"composed request\0\xff").await?;
+        let mut request = [0; 18];
+        target_stream.read_exact(&mut request).await?;
+        if request != *b"composed request\0\xff" {
+            return Err(std::io::Error::other("composed target request differs"));
+        }
+        target_stream.write_all(b"composed reply\xfe\0").await?;
+        target_stream.shutdown().await?;
+        let mut reply = [0; 16];
+        service.read_exact(&mut reply).await?;
+        if reply != *b"composed reply\xfe\0" {
+            return Err(std::io::Error::other("composed target reply differs"));
+        }
+        service.shutdown().await?;
+        Ok::<(), std::io::Error>(())
+    })
+    .await
+    .map_err(|_| "composed quota exchange deadline")?
+    .map_err(|error| error.to_string())?;
+    drop((service, target_stream, session));
+    native_client.close().await;
     stop_and_require_success(
         processes,
         index,

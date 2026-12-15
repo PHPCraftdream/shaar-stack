@@ -101,7 +101,7 @@ fn route(args: &[OsString]) -> Dispatch {
     }
 }
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread", max_blocking_threads = 1)]
 async fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().collect();
     match route(&args) {

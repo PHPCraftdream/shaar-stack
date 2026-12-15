@@ -149,20 +149,23 @@ pub(super) struct TotalTooSmall;
 
 /// The worker/blocking sizing for one shared runtime (module documentation).
 fn sizing() -> Result<(usize, usize), TotalTooSmall> {
-    if let Some(layout) = test_layout() {
-        return Ok(layout);
-    }
-    let parallelism = std::thread::available_parallelism()
-        .map(|count| count.get())
-        .unwrap_or(1);
-    match CONFIGURED_TOTAL
-        .lock()
-        .expect("the thread total is not poisoned")
-        .as_ref()
-    {
-        Some(total) => sized_to_total(*total, parallelism),
-        None => Ok((parallelism, parallelism.min(4))),
-    }
+    test_layout().map_or_else(
+        || {
+            let parallelism = std::thread::available_parallelism()
+                .map(|count| count.get())
+                .unwrap_or(1);
+            let configured = CONFIGURED_TOTAL
+                .lock()
+                .expect("the thread total is not poisoned")
+                .as_ref()
+                .copied();
+            match configured {
+                Some(total) => sized_to_total(total, parallelism),
+                None => Ok((parallelism, parallelism.min(4))),
+            }
+        },
+        Ok,
+    )
 }
 
 /// Checked wide-math split of a configured total `T`; totals below the
@@ -180,6 +183,15 @@ pub(super) fn sized_to_total(
     let workers = (parallelism as u128).min(share);
     let blocking = (wide - reserved - workers).min(512);
     Ok((workers as usize, blocking as usize))
+}
+
+/// Shared checked split of the configured total: supervisor and host are
+/// reserved, then the remaining worker/blocking budget is sized once.
+pub(crate) fn layout_for_total(total: u32) -> Result<(usize, usize), TotalTooSmall> {
+    let parallelism = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1);
+    sized_to_total(total as usize, parallelism)
 }
 
 /// Starts the host thread under the generation lock.

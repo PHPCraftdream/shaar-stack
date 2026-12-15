@@ -143,6 +143,7 @@ impl ConfigError {
     fn known_duplicate_field(key: &str) -> Option<&'static str> {
         match key {
             "bootstrap_dns" => Some("network.bootstrap_dns"),
+            "program_threads" => Some("program_threads"),
             _ => None,
         }
     }

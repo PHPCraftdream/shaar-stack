@@ -21,6 +21,7 @@ mod budget;
 mod client;
 mod peers;
 mod runtime;
+pub(crate) use runtime::layout_for_total;
 mod server;
 
 #[cfg(test)]

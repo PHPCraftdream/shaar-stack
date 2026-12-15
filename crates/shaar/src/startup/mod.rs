@@ -14,7 +14,37 @@ pub(crate) mod resources;
 mod role;
 pub(crate) mod ygg_start;
 
-pub use facade::{BudgetError, ServerBudget};
+pub(crate) use facade::{BudgetError, ServerBudget};
+pub(crate) use facade::layout_for_total as serving_thread_layout;
+
+/// Direct CLI serving runs on a dedicated pool while this entry waits; the
+/// caller's current-thread bootstrap runtime remains alive but idle. Composed
+/// role serving instead uses the SDK shared generation, without another pool.
+pub async fn run_with_thread_total<F, Fut>(total: Option<u32>, serve: F) -> Result<(), String>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    let Some(total) = total else {
+        return serve().await;
+    };
+    let (workers, blocking) = serving_thread_layout(total)
+        .ok_or_else(|| "field `program_threads` is out of range".to_owned())?;
+    let thread = std::thread::Builder::new()
+        .name("shaar-server-serving".to_owned())
+        .spawn(move || match tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(workers)
+            .max_blocking_threads(blocking)
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime.block_on(serve()),
+            Err(_) => Err("could not build serving runtime".to_owned()),
+        })
+        .map_err(|_| "could not start serving thread".to_owned())?;
+    thread.join().map_err(|_| "serving thread panicked".to_owned())?
+}
+
 pub use preflight::BootstrapDnsFailure;
 pub use preflight::MAX_STARTUP_APP_PEERS;
 pub use preflight::resolve::BootstrapSystemFailure;
@@ -32,25 +62,36 @@ pub(crate) use ygg_start::{RetainedYggStart, SameIdentityYgg, start_ygg_same_ide
 #[cfg(test)]
 mod tests;
 
-use crate::config::ServerConfig;
+use crate::config::{Fallback, ServerConfig};
 use crate::identity::Identity;
-use crate::startup::facade::{SdkError, attach_config_budget};
+use crate::startup::facade::{SdkError, attach_config_budget, attach_sdk_config_budget};
+
+/// Explicit direct-only notice: names the configured fallback as inactive
+/// instead of rejecting it — no silent direct-only fallback.
+pub fn direct_only_notice(fallback: Fallback) -> String {
+    let fallback = match fallback {
+        Fallback::Standby => "standby",
+        Fallback::Signal => "signal",
+    };
+    format!(
+        "no composed network settings; running direct-only; configured fallback {fallback} is not active"
+    )
+}
 
 /// Attaches the process budget of one Server from a validated configuration
 /// and its loaded identity. This is the public hook for the composed
-/// `shaar-server` binary: it uses the refusing attachment shared with
-/// `ServerRole::new` (the SDK facade's `Server::from_config*` uses its own
-/// accepting entry over the same transaction).
+/// `shaar-server` binary: it uses the shared transaction; `ServerRole::new`
+/// attaches on its own.
 ///
 /// The file's explicit `program_streams` is reconciled with the installed
-/// program budget via `ProgramBudget::install`: an equal total shares the
-/// installed handle, a conflicting one fails naming the field. An omitted
-/// value inherits the currently installed budget; with neither install nor
-/// declaration the Server stays uncapped. A configured `program_threads` is
-/// refused (not enforced in this version). The identity is registered under
-/// the configured `weight`; a duplicate registration with a conflicting
-/// weight fails naming the field. The registration is performed once: the
-/// caller must not attach the same identity again.
+/// program budget: an equal total shares the installed handle, a conflicting
+/// one fails naming the field. An omitted value inherits the currently
+/// installed budget; with neither install nor declaration the Server stays
+/// uncapped. A configured `program_threads` is accepted through the SDK
+/// attachment path. The identity is registered under the configured
+/// `weight`; a duplicate registration with a conflicting weight fails naming
+/// the field. The registration is performed once: the caller must not attach
+/// the same identity again.
 ///
 /// Returns the opaque budget registration for the role; it is `None` when
 /// the Server is uncapped. Pass it to [`ServerRole::with_stream_budget`].
@@ -66,7 +107,11 @@ pub fn attach_server_budget(
     config: &ServerConfig,
     identity: &Identity,
 ) -> Result<Option<ServerBudget>, SdkError> {
-    attach_config_budget(config, identity)
+    if config.program_threads().is_some() {
+        attach_sdk_config_budget(config, identity)
+    } else {
+        attach_config_budget(config, identity)
+    }
 }
 
 // Redacted composed-startup errors. Names roles, fields and stages only;
@@ -134,9 +179,9 @@ pub enum StartupError {
         system: BootstrapSystemFailure,
     },
     /// The configuration's program budget fields could not be attached:
-    /// a typed [`BudgetError`] (the `program_threads` refusal, a
-    /// `program_streams` conflict, a registration or activation failure).
-    /// Carries the redacted budget error only.
+    /// a typed [`BudgetError`] (a conflicting or invalid `program_threads`
+    /// value, a `program_streams` conflict, a registration or activation
+    /// failure). Carries the redacted budget error only.
     Budget(BudgetError),
 }
 
