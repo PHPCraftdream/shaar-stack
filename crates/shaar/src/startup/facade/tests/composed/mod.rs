@@ -87,12 +87,20 @@ async fn client_of(seed: u8, server: &RunningServer) -> Result<RunningClient, Sd
     } else {
         address
     };
-    Client::builder(identity(seed), server.address())
+    let started = Client::builder(identity(seed), server.address())
         .server_address(address)
         .build()
         .expect("client builds")
         .start()
-        .await
+        .await;
+    if started.is_err() {
+        // FLAKE-WEIGHTED-QUOTA: the redacted `Connect` kind withholds the cause; print it.
+        eprintln!(
+            "client_of: raw connect trail {:?}",
+            crate::network::raw_connect_trail::take()
+        );
+    }
+    started
 }
 
 /// One request/response on a fresh stream: write and finish while reading to the end,

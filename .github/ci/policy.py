@@ -349,6 +349,11 @@ def select(paths, *, full=False):
                         add(target("shaar-server", kind="bin", name="shaar",
                                    features=REQUIRED_FEATURES[("shaar-server", "bin", "shaar")]))
                         owned = ["integration:identity", "bin:shaar"]
+                elif path.startswith("crates/shaar/tests/fixtures/"):
+                    # The ktav fixtures are included by exactly these config integration tests.
+                    add(target("shaar", kind="test", name="config"))
+                    add(target("shaar", kind="test", name="config_load"))
+                    owned = ["integration:config", "integration:config_load"]
                 elif path == "crates/shaar-server/Cargo.toml":
                     # The S2 manifest owns both the library and the unified bin.
                     add(target("shaar-server"))

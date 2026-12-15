@@ -29,6 +29,14 @@ use super::{FIRST_WAIT, MapError};
 
 /// The UDP port of SSDP on the gateway.
 pub(super) const SSDP_PORT: u16 = 1900;
+/// Per-call cap on received SSDP datagrams: 8 possible answers per M-SEARCH request × 2 requests
+/// per round × 4 rounds = 64.
+pub(super) const SSDP_RECEIVE_CAP: usize = 64;
+/// Longest SSDP answer accepted; the receive buffer has one more byte, so a longer datagram
+/// (Linux truncates it silently) is seen as too long and ignored on every platform.
+const MAX_DATAGRAM: usize = 1500;
+/// Windows `recv_from` raw error when a datagram exceeds the receive buffer.
+const WSAEMSGSIZE: i32 = 10040;
 const SEARCH_TARGET: &str = "urn:schemas-upnp-org:device:InternetGatewayDevice:1";
 /// The services that map ports, the preferred first.
 const SERVICES: [&str; 3] = [
@@ -245,13 +253,16 @@ async fn search(ssdp: SocketAddr, local: IpAddr, deadline: Instant) -> Result<St
         "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:{SSDP_PORT}\r\n\
          MAN: \"ssdp:discover\"\r\nMX: 1\r\nST: {SEARCH_TARGET}\r\n\r\n"
     );
-    let mut buffer = [0_u8; 1500];
+    let mut buffer = [0_u8; MAX_DATAGRAM + 1];
     let mut wait = FIRST_WAIT;
+    let mut received = 0_usize;
     loop {
         let now = Instant::now();
         if now >= deadline {
             return Err(MapError::Silent);
         }
+        // Unicast is sent first, so responders that answer it remain discoverable regardless
+        // of the OS-selected multicast interface.
         for multicast in [false, true] {
             if multicast && !ssdp.is_ipv4() {
                 break;
@@ -270,20 +281,28 @@ async fn search(ssdp: SocketAddr, local: IpAddr, deadline: Instant) -> Result<St
                     intended,
                 );
             }
-            socket
-                .send_to(request.as_bytes(), target)
+            timeout_at(deadline, socket.send_to(request.as_bytes(), target))
                 .await
+                .map_err(|_| MapError::Silent)?
                 .map_err(|_| MapError::Io)?;
         }
         let until = deadline.min(now + wait);
         loop {
+            if received >= SSDP_RECEIVE_CAP {
+                return Err(MapError::Silent);
+            }
             match timeout_at(until, socket.recv_from(&mut buffer)).await {
                 Ok(Ok((length, from))) => {
-                    if response_ip(ssdp, from) == ssdp.ip()
+                    received += 1;
+                    if length <= MAX_DATAGRAM
+                        && response_ip(ssdp, from) == ssdp.ip()
                         && let Some(location) = location(&buffer[..length])
                     {
                         return Ok(location);
                     }
+                }
+                Ok(Err(error)) if error.raw_os_error() == Some(WSAEMSGSIZE) => {
+                    received += 1;
                 }
                 // An ICMP error from a gateway that has no SSDP service.
                 Ok(Err(error))
@@ -317,9 +336,13 @@ fn location(datagram: &[u8]) -> Option<String> {
             continue;
         };
         if name.eq_ignore_ascii_case("st") {
-            st = Some(value.trim());
-        } else if name.eq_ignore_ascii_case("location") {
-            location = Some(value.trim().to_owned());
+            if st.replace(value.trim()).is_some() {
+                return None;
+            }
+        } else if name.eq_ignore_ascii_case("location")
+            && location.replace(value.trim().to_owned()).is_some()
+        {
+            return None;
         }
     }
     (st == Some(SEARCH_TARGET)).then_some(location?)

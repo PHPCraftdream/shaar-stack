@@ -112,4 +112,6 @@ const STREAM_TRANSPORT_LIMIT: u8 = STREAM_LIMIT + 2;
 #[cfg(test)]
 pub(crate) use admission::negotiation_frames::RoleFrames;
 #[cfg(test)]
+pub(crate) use error::raw_connect_trail;
+#[cfg(test)]
 pub(crate) use signaling::RelayFixture;
