@@ -1,6 +1,7 @@
 //! The measurement behind `diag port-map`: one mapping at the home router, reported as tokens.
 
 use std::{
+    fmt,
     net::{IpAddr, SocketAddr},
     time::Duration,
 };
@@ -159,6 +160,87 @@ fn scope(address: IpAddr) -> &'static str {
         IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
     };
     if private { "private" } else { "public" }
+}
+
+/// Result class from a pure comparison of optional router and DHT-vote addresses.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AddressComparison {
+    Match,
+    Mismatch,
+    Unknown,
+}
+
+impl fmt::Debug for AddressComparison {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, out)
+    }
+}
+
+impl fmt::Display for AddressComparison {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str(match self {
+            Self::Match => "match",
+            Self::Mismatch => "mismatch",
+            Self::Unknown => "unknown",
+        })
+    }
+}
+
+fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(ip) => ip.to_ipv4_mapped().map_or(IpAddr::V6(ip), IpAddr::V4),
+        IpAddr::V4(ip) => IpAddr::V4(ip),
+    }
+}
+
+/// Compares two public addresses without retaining or formatting either address.
+pub fn compare_router_vote(router: Option<IpAddr>, vote: Option<IpAddr>) -> AddressComparison {
+    let (Some(router), Some(vote)) = (router, vote) else {
+        return AddressComparison::Unknown;
+    };
+    let (router, vote) = (canonical_ip(router), canonical_ip(vote));
+    if !is_public(router) || !is_public(vote) {
+        return AddressComparison::Unknown;
+    }
+    if router == vote {
+        AddressComparison::Match
+    } else {
+        AddressComparison::Mismatch
+    }
+}
+
+fn is_public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            let [a, b, c, d] = ip.octets();
+            !ip.is_private()
+                && !ip.is_loopback()
+                && !ip.is_link_local()
+                && !ip.is_multicast()
+                && !ip.is_unspecified()
+                && !(a == 100 && (64..=127).contains(&b))
+                && a != 0
+                && !(a == 192 && b == 0 && (c == 0 || c == 2))
+                && !(a == 192 && b == 88 && c == 99)
+                && !(a == 198 && (b == 18 || b == 19 || (b == 51 && c == 100)))
+                && !(a == 203 && b == 0 && c == 113)
+                && a < 240
+                && !(a == 255 && b == 255 && c == 255 && d == 255)
+        }
+        IpAddr::V6(ip) => {
+            let s = ip.segments();
+            !ip.is_loopback()
+                && !ip.is_unspecified()
+                && !ip.is_multicast()
+                && (s[0] & 0xfe00) != 0xfc00
+                && (s[0] & 0xffc0) != 0xfe80
+                && !(s[0] == 0x2001 && s[1] <= 0x01ff)
+                && !(s[0] == 0x2001 && s[1] == 0x0db8)
+                && s[0] != 0x2002
+                && !(s[0] == 0x3fff && (s[1] & 0xf000) == 0)
+                && (s[0] & 0xe000) == 0x2000
+        }
+    }
 }
 
 #[cfg(test)]
