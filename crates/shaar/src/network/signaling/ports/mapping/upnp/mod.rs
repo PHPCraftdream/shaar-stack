@@ -463,7 +463,8 @@ pub(super) async fn delete(
         )
         .await
         {
-            Ok(()) | Err(MapError::Refused(NO_SUCH_ENTRY)) => return Ok(()),
+            Ok(()) => {}
+            Err(MapError::Refused(NO_SUCH_ENTRY)) => return Ok(()),
             Err(error) => return Err(error),
         }
     }
