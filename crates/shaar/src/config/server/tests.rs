@@ -110,21 +110,22 @@ fn program_threads_accepts_the_minimum_and_u32_maximum() {
 }
 
 #[test]
-fn program_threads_rejects_below_minimum_and_overflow() {
-    for extra in ["program_threads: 3\n", "program_threads: 4294967296\n"] {
-        let error = parse(extra).unwrap_err();
-        assert!(
-            matches!(
-                error,
-                ConfigError::Validation {
-                    field: "program_threads",
-                    kind: ValidationKind::OutOfRange
-                }
-            ),
-            "{extra:?}: {error}"
-        );
-        assert!(error.to_string().contains("program_threads"));
-    }
+fn program_threads_below_minimum_parses_and_overflow_is_out_of_range() {
+    // The minimum of four is enforced by the budget transaction, not by the file parser.
+    let small = parse("program_threads: 3\n").unwrap();
+    assert_eq!(small.program_threads(), NonZeroU32::new(3));
+    let error = parse("program_threads: 4294967296\n").unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ConfigError::Validation {
+                field: "program_threads",
+                kind: ValidationKind::OutOfRange
+            }
+        ),
+        "{error}"
+    );
+    assert!(error.to_string().contains("program_threads"));
 }
 
 #[test]

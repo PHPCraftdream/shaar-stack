@@ -40,7 +40,6 @@ pub(super) async fn startup_scenario(temp: &Temp, processes: &mut Processes) -> 
     }
 
     for (name, threads, expected) in [
-        ("small", "program_threads: 3\n", "OutOfRange"),
         ("shape", "program_threads: THREADSECRET\n", "InvalidInteger"),
         ("overflow", "program_threads: 4294967296\n", "OutOfRange"),
         (
