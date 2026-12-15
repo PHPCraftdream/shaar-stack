@@ -18,8 +18,10 @@ pub(crate) mod tests;
 mod upnp;
 
 pub use keeper::{DEFAULT_TIMING, Keeper, RouterMapping, State, Timing};
+pub use pcp::{EpochObservation, PcpEpoch};
 pub use probe::{
-    Gateway, MEASURE_BUDGET, MEASURE_LIFETIME, home_gateway, measure, measure_upnp, measure_within,
+    AddressComparison, Gateway, MEASURE_BUDGET, MEASURE_LIFETIME, compare_router_vote,
+    home_gateway, measure, measure_upnp, measure_within,
 };
 
 use std::{
@@ -237,110 +239,6 @@ pub struct PcpAnnouncement {
     pub epoch: u32,
 }
 
-/// A router reset invalidates the caller's grant associated with the previous epoch.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EpochObservation {
-    Unchanged,
-    Advanced,
-    GrantInvalidated,
-}
-
-/// Tracks the epoch associated with a caller-held grant.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PcpEpoch {
-    epoch: u32,
-}
-
-impl PcpEpoch {
-    pub const fn new(epoch: u32) -> Self {
-        Self { epoch }
-    }
-
-    /// Updates the observed epoch; a decrease reports that the caller's grant is stale.
-    pub fn observe(&mut self, epoch: u32) -> EpochObservation {
-        let result = if epoch < self.epoch {
-            EpochObservation::GrantInvalidated
-        } else if epoch > self.epoch {
-            EpochObservation::Advanced
-        } else {
-            EpochObservation::Unchanged
-        };
-        self.epoch = epoch;
-        result
-    }
-}
-
-/// Result class from a pure comparison of optional router and DHT-vote addresses.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum AddressComparison {
-    Match,
-    Mismatch,
-    Unknown,
-}
-
-impl fmt::Debug for AddressComparison {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(self, out)
-    }
-}
-
-impl fmt::Display for AddressComparison {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        out.write_str(match self {
-            Self::Match => "match",
-            Self::Mismatch => "mismatch",
-            Self::Unknown => "unknown",
-        })
-    }
-}
-
-/// Compares two public addresses without retaining or formatting either address.
-pub fn compare_router_vote(router: Option<IpAddr>, vote: Option<IpAddr>) -> AddressComparison {
-    match (router, vote) {
-        (Some(left), Some(right)) if is_public(left) && is_public(right) => {
-            if left == right {
-                AddressComparison::Match
-            } else {
-                AddressComparison::Mismatch
-            }
-        }
-        _ => AddressComparison::Unknown,
-    }
-}
-
-fn is_public(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => {
-            let [a, b, c, d] = ip.octets();
-            !ip.is_private()
-                && !ip.is_loopback()
-                && !ip.is_link_local()
-                && !ip.is_multicast()
-                && !ip.is_unspecified()
-                && !(a == 100 && (64..=127).contains(&b))
-                && a != 0
-                && !(a == 192 && b == 0 && c <= 2)
-                && !(a == 192 && b == 88 && c == 99)
-                && !(a == 198 && (b == 18 || b == 19 || (b == 51 && c == 100)))
-                && !(a == 203 && b == 0 && c == 113)
-                && a < 240
-                && !(a == 255 && b == 255 && c == 255 && d == 255)
-        }
-        IpAddr::V6(ip) => {
-            let s = ip.segments();
-            !ip.is_loopback()
-                && !ip.is_unspecified()
-                && !ip.is_multicast()
-                && (s[0] & 0xfe00) != 0xfc00
-                && (s[0] & 0xffc0) != 0xfe80
-                && !(s[0] == 0x2001 && s[1] <= 0x01ff)
-                && !(s[0] == 0x2001 && s[1] == 0x0db8)
-                && !(s[0] == 0x3fff && (s[1] & 0xf000) == 0)
-                && (s[0] & 0xe000) == 0x2000
-        }
-    }
-}
-
 async fn fact_exchange<T>(
     gateway: SocketAddr,
     request: &[u8],
@@ -354,12 +252,13 @@ async fn fact_exchange<T>(
     let socket = UdpSocket::bind(SocketAddr::new(bind_ip, 0))
         .await
         .map_err(|_| FactError::Io)?;
-    socket
-        .send_to(request, gateway)
+    let deadline = Instant::now() + FIRST_WAIT;
+    timeout_at(deadline, socket.send_to(request, gateway))
         .await
+        .map_err(|_| FactError::Silent)?
         .map_err(|_| FactError::Io)?;
     let mut buffer = [0_u8; 128];
-    let (length, source) = timeout_at(Instant::now() + FIRST_WAIT, socket.recv_from(&mut buffer))
+    let (length, source) = timeout_at(deadline, socket.recv_from(&mut buffer))
         .await
         .map_err(|_| FactError::Silent)?
         .map_err(|_| FactError::Io)?;

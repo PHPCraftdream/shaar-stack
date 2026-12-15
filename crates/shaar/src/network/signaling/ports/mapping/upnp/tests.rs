@@ -612,7 +612,7 @@ async fn a_deletion_names_the_external_port_and_a_missing_entry_counts_as_delete
 
 #[test]
 fn an_ssdp_answer_gives_its_location_only_when_it_is_a_200_answer() {
-    let answer = |status: &str, header: &str| format!("{status}\r\nST: x\r\n{header}\r\n\r\n");
+    let answer = |status: &str, headers: &str| format!("{status}\r\n{headers}\r\n\r\n");
     let located = answer(
         "HTTP/1.1 200 OK",
         "ST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\
@@ -622,15 +622,31 @@ LoCaTiOn:  http://192.0.2.1:80/d.xml ",
         location(located.as_bytes()).as_deref(),
         Some("http://192.0.2.1:80/d.xml")
     );
+    // Each control carries a valid ST and LOCATION, so only the status (or the search target)
+    // can be what refuses it.
+    let valid = format!("ST: {SEARCH_TARGET}\r\nLocation: http://192.0.2.1/d.xml");
     for text in [
-        answer("HTTP/1.1 404 Not Found", "Location: http://192.0.2.1/d.xml"),
-        answer("NOTIFY * HTTP/1.1", "Location: http://192.0.2.1/d.xml"),
+        answer("HTTP/1.1 404 Not Found", &valid),
+        answer("NOTIFY * HTTP/1.1", &valid),
         answer(
             "HTTP/1.1 200 OK",
             "ST: x\\r\\nLocation: http://192.0.2.1/d.xml",
         ),
         answer("HTTP/1.1 200 OK", "Location: http://192.0.2.1/d.xml"),
     ] {
+        assert_eq!(location(text.as_bytes()), None, "{text:?}");
+    }
+    // The valid value comes LAST in the second and third cases, so a last-value-wins parser
+    // would accept them.
+    for headers in [
+        format!("ST: {SEARCH_TARGET}\r\nst: {SEARCH_TARGET}\r\nLocation: http://192.0.2.1/x"),
+        format!("ST: other\r\nST: {SEARCH_TARGET}\r\nLocation: http://192.0.2.1/x"),
+        format!(
+            "ST: {SEARCH_TARGET}\r\nLocation: http://192.0.2.1/a\r\n\
+             location: http://192.0.2.1/b"
+        ),
+    ] {
+        let text = answer("HTTP/1.1 200 OK", &headers);
         assert_eq!(location(text.as_bytes()), None, "{text:?}");
     }
     assert_eq!(location(&[0xff, 0xfe]), None);

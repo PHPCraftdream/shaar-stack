@@ -1,4 +1,4 @@
-use super::super::upnp::fake::{self, Script};
+use super::super::upnp::fake::{self, Fake, Script};
 use super::super::{Gateway, MapError, Protocol, map_upnp, upnp};
 use std::{
     net::{IpAddr, Ipv4Addr},
@@ -175,6 +175,112 @@ async fn one_valid_service_maps_without_status_probe() {
     assert_eq!(server.searches_to(server.multicast), 1);
     assert_eq!(server.gets(), ["/rootDesc.xml"]);
     assert_eq!(server.actions(), ["AddPortMapping", "GetExternalIPAddress"]);
+}
+
+fn gateway_for(server: &Fake) -> Gateway {
+    Gateway {
+        address: server.ssdp,
+        upnp: server.ssdp,
+        local: LOCAL,
+    }
+}
+
+#[tokio::test]
+async fn ssdp_search_finds_the_answer_on_the_capth_datagram() {
+    let server = fake::start(Script {
+        junk_answers: upnp::SSDP_RECEIVE_CAP - 1,
+        ..Script::standard()
+    })
+    .await;
+    let mapping = map_upnp(
+        gateway_for(&server),
+        PORT,
+        Duration::from_secs(7200),
+        BUDGET,
+    )
+    .await
+    .unwrap();
+    assert_eq!(mapping.protocol, Protocol::Upnp);
+    assert_eq!(server.gets(), ["/rootDesc.xml"]);
+}
+
+#[tokio::test]
+async fn ssdp_search_stops_after_the_cap_of_ignored_datagrams() {
+    let server = fake::start(Script {
+        junk_answers: upnp::SSDP_RECEIVE_CAP,
+        ..Script::standard()
+    })
+    .await;
+    let started = std::time::Instant::now();
+    let result = map_upnp(
+        gateway_for(&server),
+        PORT,
+        Duration::from_secs(7200),
+        BUDGET,
+    )
+    .await;
+    assert_eq!(result, Err(MapError::Silent));
+    // The cap ended the search, not the 2 s budget: the junk arrives within milliseconds.
+    assert!(started.elapsed() < BUDGET / 2, "{:?}", started.elapsed());
+    assert!(server.gets().is_empty());
+    assert!(server.posts().is_empty());
+}
+
+#[tokio::test]
+async fn an_oversized_datagram_consumes_one_slot_of_the_cap() {
+    // One oversized datagram plus CAP - 2 junk ones are CAP - 1 ignored datagrams: the valid
+    // answer is the CAP-th and is read.
+    let server = fake::start(Script {
+        junk_answers: upnp::SSDP_RECEIVE_CAP - 2,
+        oversized_junk: true,
+        ..Script::standard()
+    })
+    .await;
+    let mapping = map_upnp(
+        gateway_for(&server),
+        PORT,
+        Duration::from_secs(7200),
+        BUDGET,
+    )
+    .await
+    .unwrap();
+    assert_eq!(mapping.protocol, Protocol::Upnp);
+    // One oversized datagram plus CAP - 1 junk ones are CAP ignored datagrams: the search ends
+    // before the valid answer.
+    let server = fake::start(Script {
+        junk_answers: upnp::SSDP_RECEIVE_CAP - 1,
+        oversized_junk: true,
+        ..Script::standard()
+    })
+    .await;
+    let result = map_upnp(
+        gateway_for(&server),
+        PORT,
+        Duration::from_secs(7200),
+        BUDGET,
+    )
+    .await;
+    assert_eq!(result, Err(MapError::Silent));
+    assert!(server.gets().is_empty());
+}
+
+#[tokio::test]
+async fn an_oversized_ssdp_datagram_is_ignored_and_the_valid_answer_is_used() {
+    let server = fake::start(Script {
+        oversized_junk: true,
+        ..Script::standard()
+    })
+    .await;
+    let mapping = map_upnp(
+        gateway_for(&server),
+        PORT,
+        Duration::from_secs(7200),
+        BUDGET,
+    )
+    .await
+    .unwrap();
+    assert_eq!(mapping.protocol, Protocol::Upnp);
+    assert_eq!(server.gets(), ["/rootDesc.xml"]);
 }
 
 #[test]
