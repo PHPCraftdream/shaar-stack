@@ -268,7 +268,8 @@ async fn run_configured(
     announce: Option<Vec<String>>,
     program: &'static str,
 ) -> Result<(), String> {
-    let total = config.program_threads().filter(|_| config.network().is_none());
+    let direct = config.network().is_none();
+    let total = config.program_threads().filter(|_| direct);
     let serve = move || async move {
         run_configured_inner(config, identity, keys, announce.as_deref(), program).await
     };
@@ -369,7 +370,8 @@ async fn run_configured_inner(
         }
     }
     // Legacy direct-only path: no network settings configured.
-    eprintln!("{program}: warning: {}", shaar::startup::direct_only_notice(config.fallback()));
+    let notice = shaar::startup::direct_only_notice(config.fallback());
+    eprintln!("{program}: warning: {notice}");
     let bind = config.bind();
     if bind.ip().is_unspecified() {
         eprintln!("{program}: warning: signal negotiation is unsupported; direct connections only");
