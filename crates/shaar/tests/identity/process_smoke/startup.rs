@@ -602,7 +602,7 @@ async fn first_run_scenario(
     )
     .await
     .map_err(|error| error.to_string())?;
-    let native_server: SocketAddr = server_address.parse().map_err(|error| error.to_string())?;
+    let native_server: SocketAddr = server_address.parse::<SocketAddr>().map_err(|error| error.to_string())?;
     let session = native_client
         .connect(
             shaar::identity::PeerKey::from_bytes(server_identity.public_key_bytes())

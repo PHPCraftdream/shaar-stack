@@ -116,7 +116,7 @@ pub(super) async fn scenario(
     )
     .await
     .map_err(|error| error.to_string())?;
-    let mut session = native_client
+    let session = native_client
         .connect(
             shaar::identity::PeerKey::from_bytes(server_identity.public_key_bytes())
                 .map_err(|error| error.to_string())?,
