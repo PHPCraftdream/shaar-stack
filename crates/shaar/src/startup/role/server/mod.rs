@@ -685,7 +685,9 @@ fn attach_budget(
     result.map_err(|error| match error {
         SdkError::Budget(budget) => StartupError::Budget(budget),
         // The shared attachment fails only with budget errors.
-        _ => StartupError::Close { stage: "stream-budget" },
+        _ => StartupError::Close {
+            stage: "stream-budget",
+        },
     })
 }
 

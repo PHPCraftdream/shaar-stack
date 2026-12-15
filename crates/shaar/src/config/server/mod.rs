@@ -13,8 +13,7 @@ use super::network::NetworkSettings;
 use super::raw::{
     Fallback, PublishAddress, RawInteger, RawRate, classify_integer_string, classify_integer_text,
     classify_rate_string, classify_rate_text, merge, parse_count, parse_fallback,
-    parse_publish_address, parse_rate, parse_socket_addr, require_loopback,
-    require_nonempty_path,
+    parse_publish_address, parse_rate, parse_socket_addr, require_loopback, require_nonempty_path,
 };
 
 /// Default key file path used when the schema field is absent.
@@ -463,7 +462,10 @@ fn parse_rate(field: &'static str, raw: RawRate) -> Result<Option<NonZeroU64>, C
 fn validate_target(target: SocketAddr) -> Result<SocketAddr, ConfigError> {
     require_loopback("target", target)?;
     if target.port() == 0 {
-        return Err(ConfigError::validation("target", ValidationKind::InvalidPort));
+        return Err(ConfigError::validation(
+            "target",
+            ValidationKind::InvalidPort,
+        ));
     }
     Ok(target)
 }
@@ -675,7 +677,7 @@ impl ServerConfig {
                     ValidationKind::MissingRequired,
                 ));
             }
-            (None, None) | (Some(_), Some(_)) => {},
+            (None, None) | (Some(_), Some(_)) => {}
         }
 
         Ok(ServerConfig {

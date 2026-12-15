@@ -42,11 +42,7 @@ pub(super) async fn startup_scenario(temp: &Temp, processes: &mut Processes) -> 
     for (name, threads, expected) in [
         ("small", "program_threads: 3\n", "OutOfRange"),
         ("shape", "program_threads: THREADSECRET\n", "InvalidInteger"),
-        (
-            "overflow",
-            "program_threads: 4294967296\n",
-            "OutOfRange",
-        ),
+        ("overflow", "program_threads: 4294967296\n", "OutOfRange"),
         (
             "duplicate",
             "program_threads: 4\nprogram_threads: 5\n",
@@ -61,21 +57,17 @@ pub(super) async fn startup_scenario(temp: &Temp, processes: &mut Processes) -> 
             ),
         )
         .map_err(|error| error.to_string())?;
-        let diagnostic = failed_start(
-            processes,
-            Role::Server,
-            &server_exe,
-            &config,
-            &temp.0,
-        )
-        .await?;
+        let diagnostic =
+            failed_start(processes, Role::Server, &server_exe, &config, &temp.0).await?;
         if !diagnostic.contains("program_threads") || !diagnostic.contains(expected) {
             return Err(format!(
                 "{name} thread declaration lacked a field-specific diagnostic: {diagnostic}"
             ));
         }
         if diagnostic.contains("THREADSECRET") || diagnostic.contains("bound=") {
-            return Err(format!("{name} thread declaration leaked input or readiness"));
+            return Err(format!(
+                "{name} thread declaration leaked input or readiness"
+            ));
         }
     }
 
@@ -395,10 +387,8 @@ async fn first_run_scenario(
             .append(true)
             .open(&server_ktav)
             .map_err(|error| error.to_string())?;
-        file.write_all(
-            b"program_streams: 1\nprogram_threads: 4\n",
-        )
-        .map_err(|error| error.to_string())?;
+        file.write_all(b"program_streams: 1\nprogram_threads: 4\n")
+            .map_err(|error| error.to_string())?;
     }
 
     // Step 4: echo forward target and the provisioned client identity.
@@ -641,7 +631,9 @@ async fn first_run_scenario(
             return Err("quota refusal opened a second target connection".to_owned());
         }
         Ok(Err(error)) => {
-            return Err(format!("target accept failed while checking quota refusal: {error}"));
+            return Err(format!(
+                "target accept failed while checking quota refusal: {error}"
+            ));
         }
     }
     timeout(IO_TIMEOUT, async {

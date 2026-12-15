@@ -14,8 +14,8 @@ pub(crate) mod resources;
 mod role;
 pub(crate) mod ygg_start;
 
-pub(crate) use facade::{BudgetError, ServerBudget};
 pub(crate) use facade::layout_for_total as serving_thread_layout;
+pub(crate) use facade::{BudgetError, ServerBudget};
 
 /// Direct CLI serving runs on a dedicated pool while this entry waits; the
 /// caller's current-thread bootstrap runtime remains alive but idle. Composed
@@ -32,17 +32,21 @@ where
         .ok_or_else(|| "field `program_threads` is out of range".to_owned())?;
     let thread = std::thread::Builder::new()
         .name("shaar-server-serving".to_owned())
-        .spawn(move || match tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(workers)
-            .max_blocking_threads(blocking)
-            .enable_all()
-            .build()
-        {
-            Ok(runtime) => runtime.block_on(serve()),
-            Err(_) => Err("could not build serving runtime".to_owned()),
+        .spawn(move || {
+            match tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(workers)
+                .max_blocking_threads(blocking)
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime.block_on(serve()),
+                Err(_) => Err("could not build serving runtime".to_owned()),
+            }
         })
         .map_err(|_| "could not start serving thread".to_owned())?;
-    thread.join().map_err(|_| "serving thread panicked".to_owned())?
+    thread
+        .join()
+        .map_err(|_| "serving thread panicked".to_owned())?
 }
 
 pub use preflight::BootstrapDnsFailure;
