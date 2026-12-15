@@ -8,7 +8,7 @@ import shutil
 import tomllib
 
 # Targeted-CI-verified product graph, minus only the explicit owned-DNS edge.
-BASELINE_LOCK = "4031ed19108db6808d448a422ee3d3cfeba4038a8b2c4ad96e429d1193439c8d"
+BASELINE_LOCK = "2b8b1c609599d898067f4886279149645d19b7c75a23b891a2c5067af6306a25"
 DEPENDENCY = 'hickory-resolver = { version = "=0.26.3", default-features = false, features = ["tokio"] }\n'
 ANCHOR = 'name = "shaar-p2p"\nversion = "0.1.0"\ndependencies = [\n "asynchronous-codec",\n "futures",\n'
 FORBIDDEN = {"__tls", "__https", "__quic", "__h3", "toml", "recursor"}

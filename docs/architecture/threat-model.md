@@ -19,7 +19,7 @@ not part of the intended runtime architecture.
 The model covers Sha'ar Stack v1: the SDK crate `shaar`, the transports
 `shaar-ygg` (native Rust adapter, backend acceptance pending), `shaar-p2p`
 (libp2p signaling), `shaar-server`, `shaar-client`, work with
-the Mainline DHT via pkarr, and ktav 0.8.* configuration. Out of scope: physical security
+the Mainline DHT via pkarr, and ktav 0.9.* configuration. Out of scope: physical security
 of the host, security of the OS environment, exploitation of vulnerabilities in upstream
 libraries (counted only as a supply-chain risk).
 
@@ -133,7 +133,7 @@ where it is proven. All of them are commitments; none has yet been confirmed by 
   docs/verification/security.md.
 
 ### I2. Config validation before network; errors without secrets
-- **Statement:** any invalid ktav 0.8 configs and CLI arguments are rejected before the
+- **Statement:** any invalid ktav 0.9 configs and CLI arguments are rejected before the
   first network action; error messages contain no seed, private keys,
   or tokens.
 - **Threat:** starting with an unsafe configuration (an externally open listen, the

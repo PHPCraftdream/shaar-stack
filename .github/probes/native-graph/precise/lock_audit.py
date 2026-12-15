@@ -10,12 +10,38 @@ from __future__ import annotations
 def audit_reviewed_updates(updates, before: dict, after: dict, added: set, removed: set) -> tuple:
     """Fail closed unless the delta is exactly the reviewed U1 and/or U2 transition.
 
-    Returns (u1_active, u2_active, u1_added_keys, u1_removed_keys, u1_edge_changes,
-    u2_edge_changes) for the caller's permitted-set and unchanged-identity checks."""
+    Returns (u1_active, u2_active, u1_added_keys, u1_removed_keys,
+    u1_edge_changes, u2_edge_changes, ktav_active, ktav_added_keys,
+    ktav_removed_keys) for permitted-set and unchanged-identity checks."""
     U1_ADDED_PACKAGES = updates.U1_ADDED_PACKAGES
     U1_EDGE_CHANGES = updates.U1_EDGE_CHANGES
     U1_EDGE_RECORDS = updates.U1_EDGE_RECORDS
     U1_REMOVED_PACKAGES = updates.U1_REMOVED_PACKAGES
+    ktav_old = ("ktav", "0.8.1", updates.graph.REGISTRY)
+    ktav_new = ("ktav", "0.9.0", updates.graph.REGISTRY)
+    ktav_active = bool((added | removed) & {ktav_old, ktav_new})
+    ktav_removed = {ktav_old} if ktav_active else set()
+    ktav_added = {ktav_new} if ktav_active else set()
+    ktav_dependencies = ["bumpalo", "compact_str", "indexmap", "itoa", "memchr",
+                         "rustc-hash", "ryu", "serde"]
+    ktav_old_checksum = "7140dfe2fa6c320e74768cd6a637828c2d26f81746254f4fcd805f3993bd3fd5"
+    ktav_new_checksum = "5ed1219a040fa93ca1071085fd6660c94912fa911de7125ae01e2a1ca8f51257"
+    if ktav_active:
+        if before.get(ktav_old, {}).get("checksum") != ktav_old_checksum:
+            raise ValueError("ktav removed lock identity checksum mismatch")
+        if after.get(ktav_new, {}).get("checksum") != ktav_new_checksum:
+            raise ValueError("ktav added lock identity checksum mismatch")
+        if (before[ktav_old].get("dependencies") != ktav_dependencies
+                or after[ktav_new].get("dependencies") != ktav_dependencies):
+            raise ValueError("ktav transition dependency array mismatch")
+        expected_old = {"name": "ktav", "version": "0.8.1", "source": updates.graph.REGISTRY,
+                        "checksum": ktav_old_checksum,
+                        "dependencies": ktav_dependencies}
+        expected_new = {"name": "ktav", "version": "0.9.0", "source": updates.graph.REGISTRY,
+                        "checksum": ktav_new_checksum,
+                        "dependencies": ktav_dependencies}
+        if before[ktav_old] != expected_old or after[ktav_new] != expected_new:
+            raise ValueError("ktav transition lock package fields mismatch")
     u1_removed_keys = set(U1_REMOVED_PACKAGES)
     u1_added_keys = set(U1_ADDED_PACKAGES)
     u1_edge_changes = {key: (list(old_dependencies), list(new_dependencies))
@@ -56,12 +82,12 @@ def audit_reviewed_updates(updates, before: dict, after: dict, added: set, remov
     active_edge_keys = (set(u1_edge_changes) if u1_active else set()) | (set(u2_edge_changes) if u2_active else set())
     expected_retained = {key for key, (start, end) in composed_edges.items() if start != end and key in active_edge_keys and key in before and key in after}
     retained_changed = {key for key in set(before) & set(after) if before[key] != after[key]}
-    if (u1_active or u2_active) and retained_changed != expected_retained:
-        mode = "U1" if u1_active and not u2_active else "U2"
+    if (u1_active or u2_active or ktav_active) and retained_changed != expected_retained:
+        mode = "U1" if u1_active and not u2_active else "U2" if u2_active else "ktav"
         raise ValueError(f"{mode} retained lock changes must match the reviewed edge set, got: {sorted(retained_changed ^ expected_retained)}")
-    expected_added = (u1_added_keys if u1_active else set()) | (set(updates.U2_ADDED_PACKAGES) if u2_active else set())
-    expected_removed = (u1_removed_keys if u1_active else set()) | (set(updates.U2_REMOVED_PACKAGES) if u2_active else set())
-    if (u1_active or u2_active) and (added != expected_added or removed != expected_removed):
+    expected_added = (u1_added_keys if u1_active else set()) | (set(updates.U2_ADDED_PACKAGES) if u2_active else set()) | ktav_added
+    expected_removed = (u1_removed_keys if u1_active else set()) | (set(updates.U2_REMOVED_PACKAGES) if u2_active else set()) | ktav_removed
+    if (u1_active or u2_active or ktav_active) and (added != expected_added or removed != expected_removed):
         raise ValueError("lock delta must add exactly the reviewed set and must remove exactly the reviewed set, got: "
                          f"added {sorted(added ^ expected_added)} removed {sorted(removed ^ expected_removed)}")
     for label, added_table, removed_table, active in (
@@ -112,4 +138,4 @@ def audit_reviewed_updates(updates, before: dict, after: dict, added: set, remov
             elif (old_record, new_record) != updates.U2_EDGE_RECORDS[key]:
                 raise ValueError(f"U2 retained lock record commitment mismatch: {key}")
     return (u1_active, u2_active, u1_added_keys, u1_removed_keys, u1_edge_changes,
-            u2_edge_changes)
+            u2_edge_changes, ktav_active, ktav_added, ktav_removed)

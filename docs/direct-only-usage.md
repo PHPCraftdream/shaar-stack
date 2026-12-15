@@ -1,6 +1,6 @@
 # Direct-only Server/Client quick start
 
-This document describes the direct-only shape (no `network` object) of the current `shaar-server` and `shaar-client` binaries. It is not a claim of complete production acceptance. The complete guide, including the composed shape (DHT, relay, Yggdrasil), is in [guide/](guide/README.md); where the two differ, the guide is current. Use ktav 0.8 syntax; both config schemas reject unknown fields. The examples use the scalar and socket-address forms present in `crates/shaar/tests/config.rs` and the ktav fixtures.
+This document describes the direct-only shape (no `network` object) of the current `shaar-server` and `shaar-client` binaries. It is not a claim of complete production acceptance. The complete guide, including the composed shape (DHT, relay, Yggdrasil), is in [guide/](guide/README.md); where the two differ, the guide is current. Use ktav 0.9 syntax; both config schemas reject unknown fields. The examples use the scalar and socket-address forms present in `crates/shaar/tests/config.rs` and the ktav fixtures.
 
 ## 1. Server configuration
 

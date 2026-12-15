@@ -57,7 +57,7 @@ The authority signs a manifest: name, size, chunk size, BLAKE3 root of a chunk-h
 - Files (replaces the plain rule of section 6): a manifest signed by a trusted key is *pending*. Relays and clients do not distribute a pending manifest. The authority countersigns it, on its own only after 24 hours (if the signing key is still trusted by then) or earlier by an operator command; only countersigned manifests are distributed. A manifest signed by the authority itself is distributed at once.
 - Compromise: a stolen trusted key is revoked by a higher key through a ledger entry, and its pending files never get a countersignature; a stolen authority key is the end of the network (new network, accepted in the first version).
 
-## 7. Configuration (ktav 0.8)
+## 7. Configuration (ktav 0.9)
 
 A `network` object gains the closed form for Server, Client and relays: `network: { closed: { authority: <64 hex>, bootstrap: [host:port] } }` next to the existing public form; the two forms are mutually exclusive in one file. Relay and file settings (`relay: { max_splices, ... }`, `files: { dir, max_bytes }`) are separate top-level objects validated by the same schema rules, errors naming the field and never a secret. Role packaging (owner answer of 2026-11-18): a relay is any client that enabled the option "I want to help" (a launch option and a configuration setting, not a separate program, no third binary). Key handling for every role: an API and commands to generate, import and export a client key (so a user can continue after a change of device), and an encrypted-start option: the key file lies on disk encrypted and the Server (and a client that has the option set) asks for a password to decrypt it at start; a plain key file keeps working.
 
