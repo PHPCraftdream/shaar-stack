@@ -8,7 +8,15 @@ use std::time::{Duration, Instant};
 
 use tracing::debug;
 
+use crate::common::{RequestSpecific, RequestTypeSpecific};
 use crate::resource::{OperationId, ResourceError};
+
+pub(crate) fn is_remote_record_get(request: &RequestSpecific) -> bool {
+    matches!(
+        &request.request_type,
+        RequestTypeSpecific::GetValue(args) if args.target != request.requester_id
+    )
+}
 
 #[cfg(test)]
 mod tests {
@@ -72,6 +80,7 @@ struct RpcOwner {
     to: SocketAddrV4,
     queued: bool,
     sent_at: Option<Instant>,
+    record_get: bool,
     /// Departure index on this socket (0, 1, 2, ... in the order requests left).
     sent_index: Option<u64>,
 }
@@ -302,6 +311,16 @@ impl SocketResources {
         operation: OperationId,
         to: SocketAddrV4,
     ) -> Result<(), ResourceError> {
+        self.admit_rpc_classified(tid, operation, to, false)
+    }
+
+    pub(crate) fn admit_rpc_classified(
+        &mut self,
+        tid: u32,
+        operation: OperationId,
+        to: SocketAddrV4,
+        record_get: bool,
+    ) -> Result<(), ResourceError> {
         if self.rpc.contains_key(&tid) {
             return Err(ResourceError::RpcLimit);
         }
@@ -317,6 +336,7 @@ impl SocketResources {
                 to,
                 queued: true,
                 sent_at: None,
+                record_get,
                 sent_index: None,
             },
         );
@@ -390,10 +410,19 @@ impl SocketResources {
     }
 
     pub(crate) fn expired(&self, timeout: Duration) -> Vec<u32> {
+        self.expired_classified(timeout, timeout)
+    }
+
+    pub(crate) fn expired_classified(
+        &self,
+        timeout: Duration,
+        record_get_timeout: Duration,
+    ) -> Vec<u32> {
         let now = Instant::now();
         self.rpc
             .iter()
             .filter_map(|(&tid, owner)| {
+                let timeout = if owner.record_get { record_get_timeout } else { timeout };
                 (!owner.queued
                     && owner
                         .sent_at
@@ -401,6 +430,13 @@ impl SocketResources {
                 .then_some(tid)
             })
             .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_sent_age(&mut self, tid: u32, age: Duration) {
+        if let Some(owner) = self.rpc.get_mut(&tid) {
+            owner.sent_at = Instant::now().checked_sub(age);
+        }
     }
 
     /// Of the requests `tids`: how many left and wait for an answer, and how many still sit in
@@ -483,6 +519,56 @@ impl SocketResources {
 }
 
 impl super::KrpcSocket {
+    /// How long `request` may stay unanswered before the socket drops it: the RTT-derived timeout
+    /// (capped at 2 s), raised to the owned record GET floor for a remote record GET.
+    pub(crate) fn owned_request_timeout(
+        &self,
+        request: &crate::common::RequestSpecific,
+    ) -> Duration {
+        let timeout = self.inflight_requests.request_timeout();
+        if is_remote_record_get(request) {
+            timeout.max(super::MIN_OWNED_GET_TIMEOUT)
+        } else {
+            timeout
+        }
+    }
+
+    pub(crate) fn expire_owned_requests(&mut self, timeout: Duration) {
+        self.expire_owned_requests_with_timeouts(timeout, timeout);
+    }
+
+    fn expire_owned_requests_with_timeouts(
+        &mut self,
+        timeout: Duration,
+        record_get_timeout: Duration,
+    ) {
+        if self.owned.is_none() {
+            return;
+        }
+        let expired = self.owned.as_ref().map_or_else(Vec::new, |owned| {
+            if timeout == record_get_timeout {
+                owned.resources.expired(timeout)
+            } else {
+                owned.resources.expired_classified(timeout, record_get_timeout)
+            }
+        });
+        for tid in expired {
+            self.inflight_requests.forget(tid);
+            if let Some(owned) = self.owned.as_mut() {
+                owned.resources.expire_rpc(tid);
+                owned.pacer.observe(false);
+            }
+        }
+    }
+
+    pub(crate) fn maintain_owned_requests(&mut self) {
+        let timeout = self.inflight_requests.request_timeout();
+        self.expire_owned_requests_with_timeouts(
+            timeout,
+            timeout.max(super::MIN_OWNED_GET_TIMEOUT),
+        );
+    }
+
     /// Buffers one keyed re-seed decision of the walk of `operation`.
     pub(crate) fn trace_owned_reseed(
         &mut self,

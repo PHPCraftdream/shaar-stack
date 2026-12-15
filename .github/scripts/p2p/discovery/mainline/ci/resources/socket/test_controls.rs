@@ -5,6 +5,12 @@
 use super::*;
 
 impl super::super::KrpcSocket {
+    pub(crate) fn set_owned_request_age(&mut self, tid: u32, age: std::time::Duration) {
+        if let Some(owned) = self.owned.as_mut() {
+            owned.resources.set_sent_age(tid, age);
+        }
+    }
+
     pub(crate) fn owned_test_state(&self) -> Option<(usize, usize, usize, usize)> {
         let owned = self.owned.as_ref()?;
         Some((
