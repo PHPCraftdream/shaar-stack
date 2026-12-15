@@ -178,7 +178,7 @@ async fn run_first_run() -> Result<(), String> {
     let mut tasks = JoinSet::new();
     let result = std::panic::AssertUnwindSafe(timeout(
         DEADLINE,
-        first_run_scenario(&temp, &mut processes, &mut tasks),
+        first_run_scenario(&temp, &mut processes),
     ))
     .catch_unwind()
     .await;
@@ -278,11 +278,7 @@ fn ensure_file(path: &Path) -> Result<(), String> {
     require(path.is_file(), &format!("missing file: {}", path.display()))
 }
 
-async fn first_run_scenario(
-    temp: &Temp,
-    processes: &mut Processes,
-    tasks: &mut JoinSet<Result<(), String>>,
-) -> Result<(), String> {
+async fn first_run_scenario(temp: &Temp, processes: &mut Processes) -> Result<(), String> {
     let server_exe = std::env::var("SHAAR_SERVER_EXE").map_err(|error| error.to_string())?;
     let client_exe = std::env::var("SHAAR_CLIENT_EXE").map_err(|error| error.to_string())?;
     let data = temp.0.join("shaar");
