@@ -364,6 +364,8 @@ impl ServerRole {
                             // below stays cancel-safe.
                             parts.mapping =
                                 self.options.router_mapping.start(endpoint.local_addr());
+                            let watch = parts.mapping.as_ref().map(|keeper| keeper.watch());
+                            parts.resources.hand_router_mapping_watch(watch);
                             parts.endpoint = Some(endpoint);
                             parts.relay_ops = Some(relay_ops);
                             // The account counts toward the shares only while its role can serve.

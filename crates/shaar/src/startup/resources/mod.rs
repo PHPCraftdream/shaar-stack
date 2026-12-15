@@ -19,6 +19,7 @@ use crate::native_discovery::runtime::owner::LOOKUP_BOUND;
 use crate::native_discovery::runtime::owner::{ResolvedAddresses, RuntimeError, RuntimeOwner};
 use crate::native_discovery::runtime::publisher::PublicationStatus;
 use crate::network::signaling::RelayOperations;
+use crate::network::signaling::ports::mapping::State;
 use crate::network::{FailureKind, NetworkError, SignaledEndpoint, YggEndpoint};
 
 use super::StartupError;
@@ -458,6 +459,20 @@ impl SharedResources {
                     .as_ref()
                     .and_then(|maintenance| *maintenance.votes.borrow())
             })
+    }
+
+    /// Hands the Server keeper's state watch to the retained publication
+    /// maintenance (PORT-1-3D): only the Server role installs a receiver.
+    /// Synchronous and cancel-safe; `false` when no maintenance is alive.
+    pub(crate) fn hand_router_mapping_watch(
+        &self,
+        receiver: Option<watch::Receiver<State>>,
+    ) -> bool {
+        slot_lock(&self.shared.slot)
+            .resources
+            .as_ref()
+            .and_then(|resources| resources.maintenance.as_ref())
+            .is_some_and(|maintenance| maintenance.hand_mapping_watch(receiver))
     }
 
     /// The address punch candidates are built from (leaf HINT-1): the confirmed vote, else the

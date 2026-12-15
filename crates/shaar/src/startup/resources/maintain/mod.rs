@@ -11,12 +11,12 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::config::PublishAddress;
-use crate::native_discovery::compose_published;
 use crate::native_discovery::runtime::owner::{
     PublicationHandle, ResolvedAddresses, RuntimeError, RuntimeOwner, current_vote, vote_changed,
 };
 use crate::native_discovery::runtime::publisher::PublicationStatus;
 use crate::network::observe::{SinkContext, emit, server_publication, server_publication_queued};
+use crate::network::signaling::ports::mapping::State;
 
 use super::MAX_SNAPSHOT_ADDRESSES;
 
@@ -24,7 +24,7 @@ pub(super) mod held_lookup;
 mod publication;
 #[cfg(test)]
 use publication::RETRIES;
-use publication::{Publication, SnapshotAction};
+use publication::{Publication, SnapshotAction, keeper_snapshot, mapping_update, recompose};
 
 pub(super) const COMMANDS: usize = 8;
 
@@ -73,6 +73,8 @@ pub(crate) struct Maintenance {
     pub(crate) votes: watch::Receiver<Option<std::net::IpAddr>>,
     /// Single-source reflexive hint for punch candidates only; never published.
     pub(crate) hint: watch::Receiver<Option<std::net::IpAddr>>,
+    /// Nested keeper-state watch; only the Server installs a receiver (PORT-1-3D).
+    pub(super) mapping_watch: watch::Sender<Option<watch::Receiver<State>>>,
     pub(super) stop: Option<oneshot::Sender<()>>,
     pub(super) task: Option<JoinHandle<MaintenanceExit>>,
     pub(super) watcher_stopped: Option<oneshot::Receiver<()>>,
@@ -106,9 +108,10 @@ impl Maintenance {
         watcher: impl Watcher<Value = EndpointAddr> + Send + 'static,
         publish: PublishAddress,
     ) -> Self {
-        let (commands, receiver) = mpsc::channel(COMMANDS);
+        let (commands, rx) = mpsc::channel(COMMANDS);
         let (stop, stopped) = oneshot::channel();
         let (watcher_stopped_tx, watcher_stopped) = oneshot::channel();
+        let (mapping_watch, install) = watch::channel(None);
         let votes = owner.public_address_watch();
         let hint = owner.punch_hint_watch();
         // SDK child: capture the role's sink now (this constructor runs inside the
@@ -120,7 +123,7 @@ impl Maintenance {
             let mut owner = owner;
             let outcome = {
                 let mut loop_future =
-                    std::pin::pin!(maintain(&mut owner, watcher, publish, receiver, stopped));
+                    std::pin::pin!(maintain(&mut owner, watcher, publish, rx, stopped, install));
                 std::future::poll_fn(|cx| {
                     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         loop_future.as_mut().poll(cx)
@@ -148,6 +151,7 @@ impl Maintenance {
             stop: Some(stop),
             task: Some(task),
             watcher_stopped: Some(watcher_stopped),
+            mapping_watch,
             terminal_failure: None,
         }
     }
@@ -275,6 +279,7 @@ async fn maintain(
     publish_mode: PublishAddress,
     mut commands: mpsc::Receiver<MaintenanceCommand>,
     mut stop: oneshot::Receiver<()>,
+    mut install: watch::Receiver<Option<watch::Receiver<State>>>,
 ) {
     let publisher: PublicationHandle = owner.publication_handle();
     // Opt-in `plain` and `encrypted` modes: the DHT-voted public IP joins the endpoint
@@ -288,8 +293,9 @@ async fn maintain(
     // stays in the spawning frame for the joined close.
     let mut owner_lease: Option<&mut RuntimeOwner> = Some(owner);
     let mut base = snapshot(watcher.get());
+    let mut mapping: Option<watch::Receiver<State>> = None;
     let mut publication =
-        Publication::new(compose_published(&base, current_vote(&votes), publish_mode));
+        Publication::new(recompose(&base, &votes, mapping.as_ref(), publish_mode));
     let mut publish: Option<PublishFuture> = None;
     let mut publish_admission: Option<oneshot::Receiver<()>> = None;
     let mut status_query: Option<StatusFuture> = None;
@@ -337,7 +343,7 @@ async fn maintain(
             update = watcher.updated() => match update {
                 Ok(address) => {
                     base = snapshot(address);
-                    Event::Snapshot(compose_published(&base, current_vote(&votes), publish_mode))
+                    Event::Snapshot(recompose(&base, &votes, mapping.as_ref(), publish_mode))
                 }
                 Err(_) => Event::Stop,
             },
@@ -346,7 +352,7 @@ async fn maintain(
                     votes = None;
                     Event::VoteIgnored
                 } else {
-                    let next = compose_published(&base, current_vote(&votes), publish_mode);
+                    let next = recompose(&base, &votes, mapping.as_ref(), publish_mode);
                     // A list equal to the one in flight still counts when another waits: it
                     // returns the desired state to the flight and drops the waiting list.
                     let already = publication.latest() == Some(&next)
@@ -357,6 +363,18 @@ async fn maintain(
                         Event::Snapshot(next)
                     }
                 }
+            },
+            _ = install.changed() => {
+                mapping = install.borrow_and_update().clone();
+                let next = recompose(&base, &votes, mapping.as_ref(), publish_mode);
+                keeper_snapshot(&publication, next)
+            },
+            update = mapping_update(&mut mapping), if mapping.is_some() => {
+                if update.is_err() {
+                    mapping = None;
+                }
+                let next = recompose(&base, &votes, mapping.as_ref(), publish_mode);
+                keeper_snapshot(&publication, next)
             },
             result = publish_result(&mut publish), if publish.is_some() => Event::Published(result),
             _ = async { resolve_reply.as_mut().expect("guarded resolve reply").closed().await }, if resolve_reply.is_some() => Event::ResolveCanceled,
@@ -405,7 +423,7 @@ async fn maintain(
             #[cfg(test)]
             Event::Command(Some(MaintenanceCommand::Submit(address, reply))) => {
                 base = snapshot(address);
-                publication.submit(compose_published(&base, current_vote(&votes), publish_mode));
+                publication.submit(recompose(&base, &votes, mapping.as_ref(), publish_mode));
                 publish = None;
                 publish_admission = None;
                 status_query = None;
@@ -437,6 +455,8 @@ async fn maintain(
             }
             Event::Command(None) => break,
             Event::Snapshot(next) => {
+                // Remember the processed composition even while idle (PORT-1-3D).
+                publication.record_composition(&next);
                 // A publication in flight keeps running and the newest list waits behind it (leaf
                 // PUT-CUT-2); with no flight the new list replaces the old one as before.
                 match publication.snapshot(next) {

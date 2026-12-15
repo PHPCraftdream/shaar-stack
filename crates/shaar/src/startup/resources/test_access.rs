@@ -237,6 +237,7 @@ impl Maintenance {
             commands,
             votes: watch::channel(None).1,
             hint: watch::channel(None).1,
+            mapping_watch: watch::channel(None).0,
             stop: Some(stop),
             task: Some(task),
             watcher_stopped: Some(watcher_stopped),

@@ -19,9 +19,13 @@ const MAX_ADDRESSES: usize = 4;
 /// address the record policy would reject is never added, so a hostile vote
 /// cannot invalidate the whole record. Documentation ranges are publishable:
 /// they are unrouted on the internet and the WAN of the namespace matrix.
+/// When the Server keeper holds a live mapping of the local port with a
+/// DIFFERENT granted external port, that granted port replaces the local
+/// port in the extra entry; every other keeper state keeps `V:p`.
 pub(crate) fn compose_published(
     base: &[TransportAddr],
     vote: Option<IpAddr>,
+    granted_port: Option<u16>,
     publish: PublishAddress,
 ) -> Vec<TransportAddr> {
     let mut addresses = base.to_vec();
@@ -36,6 +40,10 @@ pub(crate) fn compose_published(
         _ => None,
     }) else {
         return addresses;
+    };
+    let port = match granted_port {
+        Some(external) if external != port => external,
+        _ => port,
     };
     let candidate = SocketAddr::new(ip, port);
     if !usable_vote(candidate) {
@@ -187,19 +195,22 @@ mod publish_tests {
     fn off_and_missing_votes_leave_the_snapshot_untouched() {
         let base = local();
         assert_eq!(
-            compose_published(&base, vote("8.8.8.8"), PublishAddress::Off),
+            compose_published(&base, vote("8.8.8.8"), None, PublishAddress::Off),
             base
         );
-        assert_eq!(compose_published(&base, None, PublishAddress::Plain), base);
         assert_eq!(
-            compose_published(&[], vote("8.8.8.8"), PublishAddress::Plain),
+            compose_published(&base, None, None, PublishAddress::Plain),
+            base
+        );
+        assert_eq!(
+            compose_published(&[], vote("8.8.8.8"), None, PublishAddress::Plain),
             Vec::new()
         );
     }
 
     #[test]
     fn plain_with_a_vote_adds_exactly_one_entry_with_the_local_port() {
-        let composed = compose_published(&local(), vote("8.8.8.8"), PublishAddress::Plain);
+        let composed = compose_published(&local(), vote("8.8.8.8"), None, PublishAddress::Plain);
         let mut expected = local();
         expected.push(ip("8.8.8.8", 7777));
         assert_eq!(composed, expected);
@@ -209,10 +220,11 @@ mod publish_tests {
     #[test]
     fn encrypted_composes_the_same_list_as_plain_and_the_sealing_happens_later() {
         let encrypted = |base: &[TransportAddr], voted| {
-            compose_published(base, voted, PublishAddress::Encrypted)
+            compose_published(base, voted, None, PublishAddress::Encrypted)
         };
-        let plain =
-            |base: &[TransportAddr], voted| compose_published(base, voted, PublishAddress::Plain);
+        let plain = |base: &[TransportAddr], voted| {
+            compose_published(base, voted, None, PublishAddress::Plain)
+        };
         for voted in [
             vote("8.8.8.8"),
             vote("2001:db8::1"),
@@ -233,7 +245,7 @@ mod publish_tests {
             ip("10.0.0.3", 7777),
             ip("10.0.0.4", 7777),
         ];
-        let composed = compose_published(&full, vote("8.8.8.8"), PublishAddress::Plain);
+        let composed = compose_published(&full, vote("8.8.8.8"), None, PublishAddress::Plain);
         assert_eq!(composed.len(), MAX_ADDRESSES);
         assert_eq!(composed[..3], full[..3]);
         assert_eq!(composed[3], ip("8.8.8.8", 7777));
@@ -244,25 +256,100 @@ mod publish_tests {
     fn a_vote_already_in_the_snapshot_is_not_duplicated() {
         let base = vec![ip("8.8.8.8", 7777), ip("10.0.0.2", 7777)];
         assert_eq!(
-            compose_published(&base, vote("8.8.8.8"), PublishAddress::Plain),
+            compose_published(&base, vote("8.8.8.8"), None, PublishAddress::Plain),
             base
         );
     }
 
     #[test]
     fn a_changed_vote_replaces_the_entry_in_the_next_composition() {
-        let first = compose_published(&local(), vote("8.8.8.8"), PublishAddress::Plain);
-        let second = compose_published(&local(), vote("1.1.1.1"), PublishAddress::Plain);
+        let first = compose_published(&local(), vote("8.8.8.8"), None, PublishAddress::Plain);
+        let second = compose_published(&local(), vote("1.1.1.1"), None, PublishAddress::Plain);
         assert_ne!(first, second);
         assert_eq!(second.last(), Some(&ip("1.1.1.1", 7777)));
         assert_eq!(second.len(), first.len());
+    }
+
+    /// A live keeper grant with a shifted external port moves the extra
+    /// entry to `V:q`; oracle: the only new address is `8.8.8.8:51234`.
+    #[test]
+    fn a_shifted_grant_replaces_the_voted_extra_port() {
+        let composed = compose_published(
+            &local(),
+            vote("8.8.8.8"),
+            Some(51_234),
+            PublishAddress::Plain,
+        );
+        let mut expected = local();
+        expected.push(ip("8.8.8.8", 51_234));
+        assert_eq!(composed, expected);
+        assert!(validate_transport_addresses(&composed).is_ok());
+    }
+
+    /// No grant or a same-port grant preserves today's `V:p` composition.
+    #[test]
+    fn a_missing_or_same_port_grant_keeps_the_voted_local_port() {
+        let base = local();
+        for grant in [None, Some(7777)] {
+            let composed = compose_published(&base, vote("8.8.8.8"), grant, PublishAddress::Plain);
+            let mut expected = base.clone();
+            expected.push(ip("8.8.8.8", 7777));
+            assert_eq!(composed, expected, "{grant:?}");
+        }
+    }
+
+    /// `off` and an unusable vote ignore even a shifted grant.
+    #[test]
+    fn an_off_mode_or_unusable_vote_ignores_even_a_shifted_grant() {
+        let base = local();
+        assert_eq!(
+            compose_published(&base, vote("8.8.8.8"), Some(51_234), PublishAddress::Off),
+            base
+        );
+        assert_eq!(
+            compose_published(
+                &base,
+                vote("127.0.0.1"),
+                Some(51_234),
+                PublishAddress::Plain
+            ),
+            base
+        );
+    }
+
+    /// A grant changes only the extra candidate: dedup and the four-entry
+    /// cap behave exactly as without one.
+    #[test]
+    fn a_grant_preserves_dedup_and_the_four_entry_cap() {
+        let duplicate = vec![ip("8.8.8.8", 51_234), ip("10.0.0.2", 7777)];
+        assert_eq!(
+            compose_published(
+                &duplicate,
+                vote("8.8.8.8"),
+                Some(51_234),
+                PublishAddress::Plain
+            ),
+            duplicate
+        );
+        let full = vec![
+            ip("192.168.1.5", 7777),
+            ip("10.0.0.2", 7777),
+            ip("10.0.0.3", 7777),
+            ip("10.0.0.4", 7777),
+        ];
+        let composed =
+            compose_published(&full, vote("8.8.8.8"), Some(51_234), PublishAddress::Plain);
+        assert_eq!(composed.len(), MAX_ADDRESSES);
+        assert_eq!(composed[..3], full[..3]);
+        assert_eq!(composed[3], ip("8.8.8.8", 51_234));
     }
 
     /// The namespace matrix WAN is TEST-NET-3; its votes must reach the record.
     #[test]
     fn documentation_range_votes_are_published() {
         for documentation in ["203.0.113.1", "198.51.100.7", "192.0.2.5", "2001:db8::7"] {
-            let composed = compose_published(&local(), vote(documentation), PublishAddress::Plain);
+            let composed =
+                compose_published(&local(), vote(documentation), None, PublishAddress::Plain);
             assert_eq!(composed.len(), local().len() + 1, "{documentation}");
             assert!(
                 validate_transport_addresses(&composed).is_ok(),
@@ -285,7 +372,7 @@ mod publish_tests {
             "fd15:70a:510b::1",
         ] {
             assert_eq!(
-                compose_published(&local(), vote(hostile), PublishAddress::Plain),
+                compose_published(&local(), vote(hostile), None, PublishAddress::Plain),
                 local(),
                 "{hostile} must be refused"
             );

@@ -42,7 +42,9 @@ pub enum PublishAddress {
     /// Private-address-only records, byte-identical to a build without the setting.
     #[default]
     Off,
-    /// One extra record entry: the DHT-voted public IP with the local QUIC port.
+    /// One extra record entry: the DHT-voted public IP with the local QUIC port — replaced
+    /// by the granted external port of a live router mapping of the Server itself when
+    /// that port differs.
     /// The vote is untrusted and the address is readable by anyone who looks up the key.
     Plain,
     /// The whole address list (the snapshot and the voted public address) is sealed under a key
