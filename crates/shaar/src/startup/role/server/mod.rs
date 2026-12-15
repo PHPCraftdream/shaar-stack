@@ -22,7 +22,9 @@ use crate::network::{Allowlist, Limits, SignaledEndpoint};
 use crate::path::PathKind;
 use crate::path::{AdapterError, AdapterRegistryBuilder, BackupId, OverlayAdapter};
 use crate::startup::StartupError;
-use crate::startup::facade::{BudgetError, SdkError, ServerBudget, attach_config_budget};
+use crate::startup::facade::{
+    BudgetError, SdkError, ServerBudget, attach_config_budget, attach_sdk_config_budget,
+};
 use crate::startup::preflight::{preflight_server, resolve::resolve_for_role};
 use crate::startup::resources::SharedResourcesStart;
 #[cfg(test)]
@@ -102,13 +104,13 @@ pub struct ServerRole {
 
 impl ServerRole {
     /// Validates the options only; no I/O. The allowlist is taken by value (not `Clone`)
-    /// and its keys preflight the composed plan. Budget fields are honored via the refusing
-    /// crate helper `attach_config_budget` (same as [`crate::startup::attach_server_budget`]):
-    /// explicit `program_streams` reconciled/installed, `program_threads` refused, identity
-    /// registered under `weight` — all before any I/O. Callers that ALREADY attached a budget
-    /// (the SDK facade, which accepts `program_threads`) must use `new_with_attached_budget`
-    /// so the identity registers exactly once; the composed CLI's direct path keeps
-    /// [`crate::startup::attach_server_budget`].
+    /// and its keys preflight the composed plan. Budget fields are honored via the shared
+    /// crate helper `attach_config_budget` (same transaction as
+    /// [`crate::startup::attach_server_budget`]): explicit `program_streams` reconciled/
+    /// installed, `program_threads` accepted when valid, identity registered under
+    /// `weight` — all before any I/O. Callers that ALREADY attached a budget (the SDK
+    /// facade) must use `new_with_attached_budget` so the identity registers exactly once;
+    /// the composed CLI's direct path keeps [`crate::startup::attach_server_budget`].
     pub fn new(
         config: ServerConfig,
         identity: &Identity,
@@ -124,9 +126,9 @@ impl ServerRole {
     }
 
     /// Crate-private variant for callers that already attached the process budget through
-    /// the shared transaction (the refusing `attach_config_budget` via
-    /// [`crate::startup::attach_server_budget`], or an SDK facade entry): the registration is
-    /// taken as is, never duplicated. The composed CLI's direct path keeps its own
+    /// the shared transaction (either the refusing `attach_config_budget` hook or the
+    /// accepting SDK facade entry): the registration is taken as is, never duplicated.
+    /// The composed CLI's direct path keeps its own
     /// [`crate::startup::attach_server_budget`] call.
     pub(crate) fn new_with_attached_budget(
         config: ServerConfig,
@@ -668,18 +670,21 @@ impl ServerRole {
     }
 }
 
-/// Shared attachment contract: [`ServerRole::new`] and
-/// [`crate::startup::attach_server_budget`] use the refusing `attach_config_budget`
-/// (the SDK facade uses its own accepting entry over the same transaction), so
-/// reconciliation, the `program_threads` refusal and identity registration behave
-/// identically here; only typed [`StartupError::Budget`].
+/// Shared attachment contract: [`ServerRole::new`] and the public attachment
+/// hook use the same atomic transaction; configured threads are accepted through
+/// the SDK entry; failures are reduced to typed [`StartupError::Budget`].
 fn attach_budget(
     config: &ServerConfig,
     identity: &Identity,
 ) -> Result<Option<ServerBudget>, StartupError> {
-    attach_config_budget(config, identity).map_err(|error| match error {
+    let result = if config.program_threads().is_some() {
+        attach_sdk_config_budget(config, identity)
+    } else {
+        attach_config_budget(config, identity)
+    };
+    result.map_err(|error| match error {
         SdkError::Budget(budget) => StartupError::Budget(budget),
-        // `attach_config_budget` fails only with budget errors.
+        // The shared attachment fails only with budget errors.
         _ => StartupError::Close {
             stage: "stream-budget",
         },

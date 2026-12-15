@@ -62,6 +62,11 @@ pub(super) fn configure_total_threads(total: usize) -> bool {
     generation::configure_total_threads(total)
 }
 
+/// Worker and blocking-slot layout for a configured total, shared with the CLI.
+pub(crate) fn layout_for_total(total: u32) -> Option<(usize, usize)> {
+    generation::layout_for_total(total).ok()
+}
+
 /// Handle to a role running in the shared generation.
 pub(super) struct Running<R> {
     stop: Option<oneshot::Sender<()>>,

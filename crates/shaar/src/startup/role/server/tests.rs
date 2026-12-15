@@ -66,19 +66,19 @@ fn with_stream_budget_refuses_a_registration_for_another_identity() {
 // The public constructor's configuration attachment. The program budget
 // install is a process singleton, so every case runs in its own spawned
 // child process (same pattern as the facade install cases); the parent
-// test process never holds the install. Seed cohort 0x8E, 0x8F, 0x90
-// (unique crate-wide; outside the 5b-owned 0xB*/0xE* ranges and unused by
-// every other suite).
+// test process never holds the install. Seed cohort 0x8E, 0x8F, 0x90,
+// 0x7A (unique crate-wide and unused by other identity fixtures).
 
 const CHILD_ENV: &str = "SHAAR_ROLE_BUDGET_CHILD";
 const STREAMS_CHILD: &str =
     "startup::role::server::budget_identity_tests::role_new_attaches_program_streams_child";
 const THREADS_CHILD: &str =
-    "startup::role::server::budget_identity_tests::role_new_refuses_program_threads_child";
+    "startup::role::server::budget_identity_tests::role_new_accepts_program_threads_child";
 const UNCAPPED_CHILD: &str =
     "startup::role::server::budget_identity_tests::role_new_without_budget_fields_uncapped_child";
 const STREAMS_IDENTITY: u8 = 0x90;
 const THREADS_IDENTITY: u8 = 0x8E;
+const THREADS_CONFLICT_IDENTITY: u8 = 0x7A;
 const UNCAPPED_IDENTITY: u8 = 0x8F;
 
 /// Spawns this test binary for exactly one ignored child test and fails
@@ -104,7 +104,7 @@ fn role_new_attaches_program_streams_in_a_fresh_process() {
 }
 
 #[test]
-fn role_new_refuses_program_threads_in_a_fresh_process() {
+fn role_new_accepts_program_threads_in_a_fresh_process() {
     run_child(THREADS_CHILD, "threads");
 }
 
@@ -136,19 +136,86 @@ fn role_new_attaches_program_streams_child() {
 
 #[test]
 #[ignore = "runs only as a spawned child process"]
-fn role_new_refuses_program_threads_child() {
+fn role_new_accepts_program_threads_child() {
     assert_eq!(std::env::var(CHILD_ENV).as_deref(), Ok("threads"));
-    let error = new_role(config_with("program_threads: 2\n"), THREADS_IDENTITY)
-        .err()
-        .expect("program_threads is refused at construction");
+    let Err(error) = new_role(config_with("program_threads: 3\n"), THREADS_IDENTITY) else {
+        panic!("a thread total below the minimum is rejected");
+    };
     assert!(
         matches!(
             error,
-            StartupError::Budget(BudgetError::ProgramThreadsRefused)
+            StartupError::Budget(BudgetError::ProgramThreadsTooSmall)
         ),
         "{error}"
     );
-    assert!(error.to_string().contains("program_threads"), "{error}");
+    assert!(
+        ProgramBudget::install(ProgramTotals {
+            streams: None,
+            threads: NonZeroU32::new(4),
+        })
+        .is_ok(),
+        "install the thread total without a role build or identity"
+    );
+    let Err(error) = new_role(
+        config_with("program_threads: 5\nprogram_streams: 6\nweight: 1\n"),
+        THREADS_CONFLICT_IDENTITY,
+    ) else {
+        panic!("a conflicting thread total rejects its proposed stream total");
+    };
+    assert!(
+        matches!(
+            error,
+            StartupError::Budget(BudgetError::ConflictingProgramThreads)
+        ),
+        "the rejected pair reports a typed thread conflict: {error}"
+    );
+    assert!(
+        error.to_string().contains("program_threads"),
+        "the rejected pair reports the conflicting thread field: {error}"
+    );
+    assert!(
+        ProgramBudget::install(ProgramTotals {
+            streams: None,
+            threads: NonZeroU32::new(4),
+        })
+        .is_ok(),
+        "the rejected pair installed neither streams nor a changed thread total"
+    );
+    let role = new_role(
+        config_with("program_threads: 4\nprogram_streams: 7\nweight: 2\n"),
+        THREADS_CONFLICT_IDENTITY,
+    )
+    .expect("the same identity can retry with a different stream total and weight");
+    assert!(
+        role.budget.is_some(),
+        "program_streams attaches after the conflicting pair is rejected"
+    );
+    assert!(
+        ProgramBudget::install(ProgramTotals {
+            streams: NonZeroU32::new(7),
+            threads: NonZeroU32::new(4),
+        })
+        .is_ok(),
+        "both retry totals install after the rejected pair"
+    );
+    assert_eq!(
+        ProgramBudget::install(ProgramTotals {
+            streams: NonZeroU32::new(6),
+            threads: NonZeroU32::new(4),
+        })
+        .unwrap_err(),
+        BudgetError::ConflictingProgramStreams,
+        "the installed stream total is the retry's declared program_streams"
+    );
+    assert_eq!(
+        ProgramBudget::install(ProgramTotals {
+            streams: NonZeroU32::new(7),
+            threads: NonZeroU32::new(5),
+        })
+        .unwrap_err(),
+        BudgetError::ConflictingProgramThreads,
+        "the installed thread total is the retry's declared program_threads"
+    );
 }
 
 #[test]
