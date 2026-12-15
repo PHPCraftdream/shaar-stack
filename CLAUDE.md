@@ -136,7 +136,7 @@ written in English. The directory `docs/checkpoints/` may remain in Russian.
 ## Runtime configuration
 
 - Server and Client can be started with configuration files.
-- The configuration file format is **ktav 0.8.***.
+- The configuration file format is **ktav 0.9.***.
 - Server and Client schemas must conform to that format version; a different
   format or a switch to another version branch requires coordination.
 - Keep configuration loading separate from the SDK's networking logic.

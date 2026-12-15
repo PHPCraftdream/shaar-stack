@@ -1,4 +1,4 @@
-"""Pure ktav 0.8 Server/Client configuration text for the controlled product cases."""
+"""Pure ktav 0.9 Server/Client configuration text for the controlled product cases."""
 
 from pathlib import Path
 import re

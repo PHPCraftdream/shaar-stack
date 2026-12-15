@@ -5,7 +5,7 @@ Sha'ar forwards one local TCP port of a client to one fixed loopback TCP service
 | Page | Content |
 |---|---|
 | [operations.md](operations.md) | Keys, allowlist, startup, shutdown, `signal` vs `standby`, what the DHT record discloses, errors and recovery |
-| [configuration.md](configuration.md) | Every ktav 0.8 field, defaults, validation messages |
+| [configuration.md](configuration.md) | Every ktav 0.9 field, defaults, validation messages |
 | [sdk-api.md](sdk-api.md) | Public SDK API: the facade first (builders, handles, handler), then the layers below it; [sdk-example.rs](sdk-example.rs) is compiled and run by a test |
 | [limits-and-evidence.md](limits-and-evidence.md) | OS, NAT, relay, Yggdrasil and FFI limits; the checks that were actually run and what was not |
 | [examples/](examples/) | Config files, allowlist and key program used below; each is exercised by a test |

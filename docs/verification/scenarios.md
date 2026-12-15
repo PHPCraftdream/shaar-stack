@@ -136,7 +136,7 @@ byte is internal to the core.
 | Corrupted key | Failure is safe | A read/format error without silently generating a new identity | unit | accepted (P04 stage, sdk-foundation.md) |
 | Foreign key | Access denial | Connection/service not served for an unauthorized key | unit | accepted (§10 G1) |
 
-## 7. ktav 0.8.* configuration
+## 7. ktav 0.9.* configuration
 
 | Scenario | Goal | Expected result | Level | Status (2026-11-12) |
 |---|---|---|---|---|

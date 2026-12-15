@@ -437,6 +437,54 @@ class U1RootLockDeltaGuardTests(unittest.TestCase):
                                    self._lock_bytes(changed_after))
 
 
+class KtavRootLockDeltaGuardTests(unittest.TestCase):
+    """Root-lock KTAV approval is one exact package replacement."""
+
+    _lock_bytes = staticmethod(U1RootLockDeltaGuardTests._lock_bytes)
+
+    @staticmethod
+    def _records():
+        old = {"name": "ktav", "version": "0.8.1", "source": graph.REGISTRY,
+               "checksum": "7140dfe2fa6c320e74768cd6a637828c2d26f81746254f4fcd805f3993bd3fd5",
+               "dependencies": ["bumpalo", "compact_str", "indexmap", "itoa", "memchr",
+                               "rustc-hash", "ryu", "serde"]}
+        new = dict(old, version="0.9.0",
+                   checksum="5ed1219a040fa93ca1071085fd6660c94912fa911de7125ae01e2a1ca8f51257")
+        base = {"name": "ktav-base", "version": "1.0.0", "source": graph.REGISTRY,
+                "checksum": "base", "dependencies": []}
+        return [base, old], [base, new]
+
+    def test_accepts_exact_ktav_transition(self):
+        before, after = self._records()
+        report = graph.audit_lock_delta(self._lock_bytes(before), self._lock_bytes(after))
+        self.assertEqual(report["added"], [("ktav", "0.9.0", graph.REGISTRY)])
+        self.assertEqual(report["removed"], [("ktav", "0.8.1", graph.REGISTRY)])
+        self.assertEqual(report["source_changed"], [])
+
+    def test_rejects_ktav_transition_mutations(self):
+        before, after = self._records()
+        mutations = (
+            ("wrong-version", "after", lambda d: next(p for p in d if p["name"] == "ktav")
+             .update(version="0.9.1")),
+            ("wrong-checksum", "after", lambda d: next(p for p in d if p["name"] == "ktav")
+             .update(checksum="0" * 64)),
+            ("extra-package", "after", lambda d: d.append(
+                {"name": "extra", "version": "1.0.0", "dependencies": []})),
+            ("missing-package", "before", lambda d: d.remove(
+                next(p for p in d if p["name"] == "ktav"))),
+            ("changed-dependencies", "after", lambda d: next(p for p in d if p["name"] == "ktav")
+             ["dependencies"].append("serde_json")),
+            ("second-unreviewed-change", "after", lambda d: next(
+                p for p in d if p["name"] == "ktav-base").update(checksum="drift")),
+        )
+        for label, side, mutate in mutations:
+            changed = copy.deepcopy(before if side == "before" else after)
+            mutate(changed)
+            first, second = (changed, after) if side == "before" else (before, changed)
+            with self.subTest(mutation=label), self.assertRaises(ValueError):
+                graph.audit_lock_delta(self._lock_bytes(first), self._lock_bytes(second))
+
+
 class IsolatedLoaderTests(unittest.TestCase):
     """graph.py loaded by file path must audit the U1 delta without sys.path help."""
 

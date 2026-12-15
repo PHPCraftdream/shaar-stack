@@ -58,7 +58,7 @@ Both binaries can now set themselves up with zero configuration. Label: **Source
 
 | Role | Files |
 |---|---|
-| `shaar-server` | `server.ktav` (ktav 0.8 template **without** a `target:` line; comments explain that `target:` must be added), `shaar.key` (Ed25519 identity), `allowed.txt` (comment-only allowlist template; an empty allowlist denies everyone) |
+| `shaar-server` | `server.ktav` (ktav 0.9 template **without** a `target:` line; comments explain that `target:` must be added), `shaar.key` (Ed25519 identity), `allowed.txt` (comment-only allowlist template; an empty allowlist denies everyone) |
 | `shaar-client` | `client.ktav`, `shaar.key` (no allowlist file) |
 
 `shaar.key` is created only if missing and never overwritten; on Unix it is created with mode 0600, on Windows with an owner-only ACL. Existing files are **never overwritten**: an existing key, config or allowlist is left byte-for-byte untouched and reported as `kept:`. Second runs are idempotent — same identity, `reused` directory. A key file that exists but is corrupt or has too-broad permissions is an error (never repaired, regenerated or overwritten). The generated configs are direct-only (no `network` object). See [configuration.md](configuration.md#generated-first-run-files) for the exact file shapes.
