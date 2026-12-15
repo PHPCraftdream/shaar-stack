@@ -5,8 +5,10 @@ set -euo pipefail
 # manifest into a directory that is not the fixture directory and has a space in its name.
 fixture=.github/actions/prepare-sources/sdk-consumer
 consumer="target/sdk consumer checkout"
+export CARGO_TARGET_DIR="$PWD/target/sdk consumer target"
 stderr_file=$(mktemp)
-trap 'rm -f "$stderr_file"' EXIT
+artifact_file=$(mktemp)
+trap 'rm -f "$stderr_file" "$artifact_file"' EXIT
 
 python -I -m unittest discover -s .github/scripts/tests/notice_tests -p test_sdk_consumer_lock.py
 rm -rf -- "$consumer"
@@ -38,11 +40,25 @@ if ! command -v timeout >/dev/null 2>&1; then
 fi
 mkdir -p -- "$consumer/examples"
 cp "$fixture/examples/composed.rs" "$consumer/examples/composed.rs"
-(cd "$consumer" && cargo build --locked --example composed)
-example="$consumer/target/debug/examples/composed"
-if [ -f "$example.exe" ]; then
-    example="$example.exe"
-fi
+(cd "$consumer" && cargo build --locked --example composed \
+    --message-format=json) >"$artifact_file"
+example=$(python -I - "$artifact_file" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as artifacts:
+    for line in artifacts:
+        message = json.loads(line)
+        if (message.get("reason") == "compiler-artifact"
+                and message.get("target", {}).get("name") == "composed"):
+            executable = message.get("executable")
+            if executable:
+                print(executable)
+                break
+    else:
+        raise SystemExit("Cargo did not report the composed example executable")
+PY
+)
 case "$(uname -s)" in
     # Git Bash on Windows: pwd returns an MSYS /d/... path that the driver's
     # std::env::var + native process spawn would not resolve; hand the child a
@@ -51,7 +67,7 @@ case "$(uname -s)" in
     *) example_abs="$(cd -- "$(dirname -- "$example")" && pwd)/$(basename -- "$example")" ;;
 esac
 output_file=$(mktemp)
-trap 'rm -f "$stderr_file" "$output_file"' EXIT
+trap 'rm -f "$stderr_file" "$artifact_file" "$output_file"' EXIT
 # Build the product harness BEFORE the timed run: a cold build must not consume the 120 s scenario budget.
 cargo test --locked -p shaar --test identity --no-run
 # Outer wall bound for the composed `cargo test` run only; the build above
