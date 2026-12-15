@@ -18,7 +18,7 @@ const PPP: &str = "urn:schemas-upnp-org:service:WANPPPConnection:1";
 async fn map_ports(gateway: &Fake) -> Result<(Igd, Option<IpAddr>), MapError> {
     map(gateway.ssdp, LOCAL, (INTERNAL, INTERNAL), LIFETIME, BUDGET)
         .await
-        .map(|(igd, external, _)| (igd, external))
+        .map(|(igd, _, external, _)| (igd, external))
 }
 
 fn with_description(services: &[(&str, &str)]) -> Script {
@@ -48,7 +48,7 @@ async fn a_gateway_is_found_described_and_asked_for_the_mapping() {
     let gateway = fake::start(Script::standard()).await;
     let ports = (INTERNAL, 51_000);
     let before = Instant::now();
-    let (igd, external, lease_deadline) = map(gateway.ssdp, LOCAL, ports, LIFETIME, BUDGET)
+    let (igd, _, external, lease_deadline) = map(gateway.ssdp, LOCAL, ports, LIFETIME, BUDGET)
         .await
         .unwrap();
     let after = Instant::now();
@@ -247,7 +247,7 @@ async fn a_delayed_grant_is_deadlined_from_the_request_not_the_answer() {
         "the request was posted before its delayed answer"
     );
     tokio::time::advance(Duration::from_millis(500)).await;
-    let (_, _, lease_deadline) = mapped.await.unwrap().unwrap();
+    let (_, _, _, lease_deadline) = mapped.await.unwrap().unwrap();
     assert_eq!(post.action, format!("{IP1}#AddPortMapping"));
     // Paused time drifts a little over real sockets, so the check is a tolerance far below the
     // 500 ms answer delay: a deadline counted from the answer would miss it.
@@ -592,7 +592,7 @@ async fn a_renewal_asks_again_at_the_same_endpoint_without_a_new_search() {
 async fn a_deletion_names_the_external_port_and_a_missing_entry_counts_as_deleted() {
     let gateway = fake::start(Script::standard()).await;
     let (igd, _) = map_ports(&gateway).await.unwrap();
-    delete(&igd, 51_000, BUDGET).await.unwrap();
+    delete(&igd, LOCAL, INTERNAL, 51_000, BUDGET).await.unwrap();
     let last = gateway.posts().pop().unwrap();
     assert_eq!(last.action, format!("{IP1}#DeletePortMapping"));
     assert!(
@@ -601,11 +601,11 @@ async fn a_deletion_names_the_external_port_and_a_missing_entry_counts_as_delete
     );
     let gone = fake::start(answering("DeletePortMapping", || fake::fault(714))).await;
     let (igd, _) = map_ports(&gone).await.unwrap();
-    assert_eq!(delete(&igd, 51_000, BUDGET).await, Ok(()));
+    assert_eq!(delete(&igd, LOCAL, INTERNAL, 51_000, BUDGET).await, Ok(()));
     let refusing = fake::start(answering("DeletePortMapping", || fake::fault(501))).await;
     let (igd, _) = map_ports(&refusing).await.unwrap();
     assert_eq!(
-        delete(&igd, 51_000, BUDGET).await,
+        delete(&igd, LOCAL, INTERNAL, 51_000, BUDGET).await,
         Err(MapError::Refused(501))
     );
 }
