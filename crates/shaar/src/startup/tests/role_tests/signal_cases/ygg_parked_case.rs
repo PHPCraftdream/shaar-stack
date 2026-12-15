@@ -235,7 +235,8 @@ async fn hit_session_is_admitted_while_ygg_handshake_parks_then_the_ygg_dial_ech
 
             // The shared production pool has limit 1 and the admitted hit Session holds
             // its permit: release it BEFORE the Ygg gate opens so the SAME permit is taken.
-            hit_dial_session.close();
+            // The close frame must travel with the socket attached: a drop detaches it first.
+            hit_dial_session.request_peer_close_for_tests();
             // Bounded, observable slot-return wait (Finding 6).
             tokio::time::timeout(Duration::from_secs(30), async {
                 while server_slots.available_permits() != 1 {
@@ -250,6 +251,7 @@ async fn hit_session_is_admitted_while_ygg_handshake_parks_then_the_ygg_dial_ech
             })
             .await
             .expect("the released hit frees the shared admission permit");
+            hit_dial_session.close();
 
             // Only after the observed Native hit event AND the freed permit: release
             // the Ygg gate so the SAME parked handshake can complete on the same dial.
