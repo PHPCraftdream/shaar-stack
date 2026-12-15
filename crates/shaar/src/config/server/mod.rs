@@ -651,7 +651,10 @@ impl ServerConfig {
         let program_streams = parse_count("program_streams", file.program_streams)?;
         let program_threads = parse_count("program_threads", file.program_threads)?;
         if program_threads.is_some_and(|value| value.get() < 4) {
-            return Err(ConfigError::validation("program_threads", ValidationKind::OutOfRange));
+            return Err(ConfigError::validation(
+                "program_threads",
+                ValidationKind::OutOfRange,
+            ));
         }
         let weight = parse_count("weight", file.weight)?.unwrap_or(NonZeroU32::MIN);
         let soft_streams = parse_count("soft_streams", file.soft_streams)?;
