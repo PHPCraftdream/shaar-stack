@@ -30,7 +30,7 @@ const UNPACED_ABOVE: u32 = 45;
 const BURST: u32 = 4;
 
 #[derive(Debug, Default)]
-pub(super) struct Pacer {
+pub(crate) struct Pacer {
     /// Requests per second; `None` while unpaced.
     rate: Option<u32>,
     /// Theoretical arrival time of the next request (the cell-rate algorithm); `None` while unpaced.
@@ -69,7 +69,7 @@ impl Pacer {
     }
 
     /// Records what became of one request that left; `true` when the rate changed.
-    pub(super) fn observe(&mut self, answered: bool) -> bool {
+    pub(crate) fn observe(&mut self, answered: bool) -> bool {
         self.seen += 1;
         self.answered += u32::from(answered);
         if self.seen < WINDOW {

@@ -550,7 +550,50 @@ async fn expired_owned_requests_do_not_feed_the_request_timeout() {
     socket.expire_owned_requests(Duration::from_millis(500));
     let state = socket.owned_test_state().unwrap();
     assert_eq!((state.2, state.3), (0, 0), "the expired requests are released");
-    assert_eq!(socket.owned_request_timeout(), Duration::from_millis(500));
+    assert_eq!(socket.owned_request_timeout(&ping()), Duration::from_millis(500));
+}
+
+#[tokio::test]
+async fn remote_get_timeout_exceeds_ping_timeout() {
+    let (_, destination) = capture();
+    let mut socket = owned_socket();
+    let operation = new_operation(&mut socket);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    socket.register_owned_deadline(operation, deadline).unwrap();
+    let get = RequestSpecific {
+        requester_id: Id::from([1_u8; 20]),
+        request_type: RequestTypeSpecific::GetValue(crate::common::GetValueRequestArguments {
+            target: Id::from([9_u8; 20]), seq: None, salt: None,
+        }),
+    };
+    let get_tid = socket.request_owned(destination, get.clone(), operation).unwrap();
+    let reflexive_get = RequestSpecific {
+        requester_id: Id::from([1_u8; 20]),
+        request_type: RequestTypeSpecific::GetValue(crate::common::GetValueRequestArguments {
+            target: Id::from([1_u8; 20]), seq: None, salt: None,
+        }),
+    };
+    let reflexive_get_tid = socket
+        .request_owned(destination, reflexive_get.clone(), operation)
+        .unwrap();
+    let ping_tid = socket.request_owned(destination, ping(), operation).unwrap();
+    socket.flush_owned().await;
+    assert_eq!(socket.owned_request_timeout(&get), Duration::from_millis(900));
+    assert_eq!(
+        socket.owned_request_timeout(&reflexive_get),
+        Duration::from_millis(500)
+    );
+    assert_eq!(socket.owned_request_timeout(&ping()), Duration::from_millis(500));
+    socket.set_owned_request_age(get_tid, Duration::from_millis(850));
+    socket.set_owned_request_age(reflexive_get_tid, Duration::from_millis(500));
+    socket.set_owned_request_age(ping_tid, Duration::from_millis(500));
+    socket.maintain_owned_requests();
+    assert!(socket.owned_inflight(get_tid));
+    assert!(!socket.owned_inflight(reflexive_get_tid));
+    assert!(!socket.owned_inflight(ping_tid));
+    socket.set_owned_request_age(get_tid, Duration::from_millis(900));
+    socket.maintain_owned_requests();
+    assert!(!socket.owned_inflight(get_tid));
 }
 
 #[tokio::test]
@@ -566,13 +609,13 @@ async fn cancelled_owned_requests_do_not_feed_the_request_timeout() {
     socket.flush_owned().await;
     tokio::time::sleep(Duration::from_millis(600)).await;
     socket.cancel_owned_transactions(&tids);
-    assert_eq!(socket.owned_request_timeout(), Duration::from_millis(500));
+    assert_eq!(socket.owned_request_timeout(&ping()), Duration::from_millis(500));
 }
 
 #[tokio::test]
 async fn the_owned_socket_reports_its_request_timeout_and_round_cap() {
     let socket = owned_socket();
-    assert_eq!(socket.owned_request_timeout(), Duration::from_millis(500));
+    assert_eq!(socket.owned_request_timeout(&ping()), Duration::from_millis(500));
     assert_eq!(socket.owned_round_cap(false), 6);
     assert_eq!(socket.owned_round_cap(true), 3);
 }

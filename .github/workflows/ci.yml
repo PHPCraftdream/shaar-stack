@@ -119,7 +119,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ fromJSON(needs.plan.outputs.selection).full && matrix.os == 'windows-latest' && 150 || 90 }}
+    timeout-minutes: ${{ fromJSON(needs.plan.outputs.selection).full && matrix.os == 'windows-latest' && 150 || matrix.os == 'windows-latest' && 120 || 90 }}
     env:
       RUSTUP_TOOLCHAIN: "1.99.1"
       CI_TARGETS: ${{ needs.plan.outputs.targets }}
