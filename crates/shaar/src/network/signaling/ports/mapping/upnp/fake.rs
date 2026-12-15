@@ -31,6 +31,10 @@ pub(crate) struct Script {
     /// Answer only searches sent to this fake's unicast endpoint.
     pub answer_unicast_only: bool,
     pub ssdp_answers: bool,
+    /// Junk SSDP datagrams sent before each valid answer.
+    pub junk_answers: usize,
+    /// Send a datagram larger than the 1,500-byte search buffer before each valid answer.
+    pub oversized_junk: bool,
     pub st: String,
     /// Whether the description and the actions are answered; otherwise the connection is held.
     pub http_answers: bool,
@@ -53,6 +57,8 @@ impl Script {
             answer_destination: None,
             answer_unicast_only: false,
             ssdp_answers: true,
+            junk_answers: 0,
+            oversized_junk: false,
             st: "urn:schemas-upnp-org:device:InternetGatewayDevice:1".to_owned(),
             http_answers: true,
             chunked: false,
@@ -284,6 +290,13 @@ pub(crate) async fn start(script: Script) -> Fake {
                             .answer_destination
                             .is_none_or(|destination| destination == request_destination))
             {
+                if ssdp_script.oversized_junk {
+                    let oversized = [b'x'; 1600];
+                    let _ = udp.send_to(&oversized, from).await;
+                }
+                for _ in 0..ssdp_script.junk_answers {
+                    let _ = udp.send_to(b"junk", from).await;
+                }
                 let host = ssdp_script.location_host.as_deref().unwrap_or("127.0.0.1");
                 let reply = format!(
                     "HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=120\r\n\

@@ -1,6 +1,9 @@
 //! PCP codec (RFC 6887): the MAP opcode for UDP.
 
-use std::net::{IpAddr, Ipv6Addr};
+use std::{
+    net::{IpAddr, Ipv6Addr},
+    time::Duration,
+};
 
 const VERSION: u8 = 2;
 const OPCODE_MAP: u8 = 1;
@@ -131,6 +134,52 @@ pub(super) fn decode(reply: &[u8], nonce: &Nonce, internal: u16) -> Option<Reply
         external_port: u16::from_be_bytes([reply[42], reply[43]]),
         lifetime: u32::from_be_bytes([reply[4], reply[5], reply[6], reply[7]]),
     }))
+}
+
+/// A router reset invalidates the caller's grant associated with the previous epoch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EpochObservation {
+    Unchanged,
+    Advanced,
+    GrantInvalidated,
+}
+
+/// Largest elapsed time (seconds) the rule distinguishes: the epoch is 32-bit, so a longer gap is
+/// invalid by the second inequality whatever the epoch; the clamp keeps the arithmetic in range.
+const MAX_CLIENT_DELTA: i64 = 1 << 40;
+
+/// Tracks the epoch associated with a caller-held grant.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PcpEpoch {
+    epoch: Option<u32>,
+}
+
+impl PcpEpoch {
+    pub const fn new() -> Self {
+        Self { epoch: None }
+    }
+
+    /// RFC 6887 section 8.5: `latest` arrived `elapsed` after the previous response. The first
+    /// response is accepted. Every response, valid or not, becomes the new baseline (an invalid
+    /// epoch means the server may have restarted).
+    pub fn observe(&mut self, latest: u32, elapsed: Duration) -> EpochObservation {
+        let Some(previous) = self.epoch.replace(latest) else {
+            return EpochObservation::Unchanged;
+        };
+        let client_delta = i64::try_from(elapsed.as_secs())
+            .unwrap_or(MAX_CLIENT_DELTA)
+            .min(MAX_CLIENT_DELTA);
+        let server_delta = i64::from(latest) - i64::from(previous);
+        let invalid = client_delta + 2 < server_delta - server_delta / 16
+            || server_delta + 2 < client_delta - client_delta / 16;
+        if invalid {
+            EpochObservation::GrantInvalidated
+        } else if latest > previous {
+            EpochObservation::Advanced
+        } else {
+            EpochObservation::Unchanged
+        }
+    }
 }
 
 #[cfg(test)]
