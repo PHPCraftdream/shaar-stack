@@ -698,4 +698,3 @@ async fn drain_sessions(
     }
     drain_error
 }
-
