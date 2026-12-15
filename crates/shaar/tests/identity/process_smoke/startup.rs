@@ -39,6 +39,37 @@ pub(super) async fn startup_scenario(temp: &Temp, processes: &mut Processes) -> 
         return Err("server did not report invalid target before bind".into());
     }
 
+    for (name, threads, expected) in [
+        ("shape", "program_threads: THREADSECRET\n", "InvalidInteger"),
+        ("overflow", "program_threads: 4294967296\n", "OutOfRange"),
+        (
+            "duplicate",
+            "program_threads: 4\nprogram_threads: 5\n",
+            "duplicate field `program_threads`",
+        ),
+    ] {
+        let config = temp.0.join(format!("invalid-threads-{name}.ktav"));
+        fs::write(
+            &config,
+            format!(
+                "target: 127.0.0.1:9\nkey_file:: missing.key\nallowlist_path:: missing.txt\n{threads}"
+            ),
+        )
+        .map_err(|error| error.to_string())?;
+        let diagnostic =
+            failed_start(processes, Role::Server, &server_exe, &config, &temp.0).await?;
+        if !diagnostic.contains("program_threads") || !diagnostic.contains(expected) {
+            return Err(format!(
+                "{name} thread declaration lacked a field-specific diagnostic: {diagnostic}"
+            ));
+        }
+        if diagnostic.contains("THREADSECRET") || diagnostic.contains("bound=") {
+            return Err(format!(
+                "{name} thread declaration leaked input or readiness"
+            ));
+        }
+    }
+
     let client_config = temp.0.join("invalid-client.ktav");
     fs::write(&client_config, format!("server: not-a-public-key\nserver_address: 127.0.0.1:1\nlisten: {tcp_address}\nkey_file:: missing.key\nfallback: signal\n"))
         .map_err(|error| error.to_string())?;
@@ -144,12 +175,10 @@ async fn run_first_run() -> Result<(), String> {
     let temp = Temp::new().map_err(|error| error.to_string())?;
     let mut processes = Processes::default();
     let mut tasks = JoinSet::new();
-    let result = std::panic::AssertUnwindSafe(timeout(
-        DEADLINE,
-        first_run_scenario(&temp, &mut processes, &mut tasks),
-    ))
-    .catch_unwind()
-    .await;
+    let result =
+        std::panic::AssertUnwindSafe(timeout(DEADLINE, first_run_scenario(&temp, &mut processes)))
+            .catch_unwind()
+            .await;
     finalize(&mut processes, &mut tasks, result).await
 }
 
@@ -234,7 +263,7 @@ async fn operator_block(
     Err("operator block final line missing".into())
 }
 
-fn require(condition: bool, message: &str) -> Result<(), String> {
+pub(super) fn require(condition: bool, message: &str) -> Result<(), String> {
     if condition {
         Ok(())
     } else {
@@ -246,11 +275,7 @@ fn ensure_file(path: &Path) -> Result<(), String> {
     require(path.is_file(), &format!("missing file: {}", path.display()))
 }
 
-async fn first_run_scenario(
-    temp: &Temp,
-    processes: &mut Processes,
-    tasks: &mut JoinSet<Result<(), String>>,
-) -> Result<(), String> {
+async fn first_run_scenario(temp: &Temp, processes: &mut Processes) -> Result<(), String> {
     let server_exe = std::env::var("SHAAR_SERVER_EXE").map_err(|error| error.to_string())?;
     let client_exe = std::env::var("SHAAR_CLIENT_EXE").map_err(|error| error.to_string())?;
     let data = temp.0.join("shaar");
@@ -349,6 +374,15 @@ async fn first_run_scenario(
         ktav_before == ktav_after,
         "server.ktav rewritten by reuse run",
     )?;
+    {
+        use std::io::Write as _;
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(&server_ktav)
+            .map_err(|error| error.to_string())?;
+        file.write_all(b"program_streams: 1\nprogram_threads: 4\n")
+            .map_err(|error| error.to_string())?;
+    }
 
     // Step 4: echo forward target and the provisioned client identity.
     let target = TcpListener::bind("127.0.0.1:0")
@@ -358,24 +392,6 @@ async fn first_run_scenario(
         .local_addr()
         .map_err(|error| error.to_string())?
         .port();
-    // One-shot echo target: read the exact request, answer the exact reply, close.
-    tasks.spawn(async move {
-        let (mut stream, _) = target.accept().await.map_err(|error| error.to_string())?;
-        let mut payload = [0; REQUEST.len()];
-        stream
-            .read_exact(&mut payload)
-            .await
-            .map_err(|error| error.to_string())?;
-        if payload != REQUEST {
-            return Err("target received incorrect bytes".into());
-        }
-        stream
-            .write_all(REPLY)
-            .await
-            .map_err(|error| error.to_string())?;
-        stream.shutdown().await.map_err(|error| error.to_string())?;
-        Ok(())
-    });
     let client_identity = Identity::load(&client_key_file)
         .await
         .map_err(|error| error.to_string())?;
@@ -563,26 +579,97 @@ async fn first_run_scenario(
         ktav_before == ktav_after,
         "client.ktav rewritten by positional run",
     )?;
-    let mut stream = timeout(IO_TIMEOUT, TcpStream::connect(client_addr))
+    let client_identity = Identity::load(&client_key_file)
         .await
-        .map_err(|_| "client connect deadline")?
         .map_err(|error| error.to_string())?;
+    let server_identity = Identity::load(&server_key_file)
+        .await
+        .map_err(|error| error.to_string())?;
+    let native_client = shaar::network::Endpoint::bind(
+        &client_identity,
+        "127.0.0.1:0"
+            .parse::<std::net::SocketAddr>()
+            .map_err(|error| error.to_string())?,
+        shaar::network::Allowlist::new(&[]).map_err(|error| error.to_string())?,
+        shaar::network::Limits::new(1).map_err(|error| error.to_string())?,
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    let native_server: SocketAddr = server_address
+        .parse::<SocketAddr>()
+        .map_err(|error| error.to_string())?;
+    let session = native_client
+        .connect(
+            shaar::identity::PeerKey::from_bytes(server_identity.public_key_bytes())
+                .map_err(|error| error.to_string())?,
+            native_server,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut stream = timeout(IO_TIMEOUT, session.open_stream())
+        .await
+        .map_err(|_| "first quota stream open deadline")?
+        .map_err(|error| error.to_string())?;
+    let mut target_stream = timeout(IO_TIMEOUT, target.accept())
+        .await
+        .map_err(|_| "first target connection deadline")?
+        .map_err(|error| error.to_string())?
+        .0;
+    let second = timeout(IO_TIMEOUT, session.open_stream())
+        .await
+        .map_err(|_| "second quota stream open deadline")?;
+    require(
+        matches!(second, Err(shaar::network::ForwardError::LimitReached)),
+        "second stream was not refused by the typed program stream limit",
+    )?;
+    match timeout(IO_TIMEOUT, target.accept()).await {
+        Err(_) => {}
+        Ok(Ok((_stream, _address))) => {
+            return Err("quota refusal opened a second target connection".to_owned());
+        }
+        Ok(Err(error)) => {
+            return Err(format!(
+                "target accept failed while checking quota refusal: {error}"
+            ));
+        }
+    }
     timeout(IO_TIMEOUT, async {
         stream.write_all(REQUEST).await?;
+        let mut request = [0; REQUEST.len()];
+        target_stream.read_exact(&mut request).await?;
+        if request != REQUEST {
+            return Err(std::io::Error::other("target request bytes differ"));
+        }
+        target_stream.write_all(REPLY).await?;
+        target_stream.shutdown().await?;
         let mut reply = [0; REPLY.len()];
         stream.read_exact(&mut reply).await?;
         if reply != REPLY {
             return Err(std::io::Error::other("reply bytes differ"));
         }
-        let mut extra = [0; 1];
-        if stream.read(&mut extra).await? != 0 {
-            return Err(std::io::Error::other("unexpected bytes after exact reply"));
-        }
+        stream.shutdown().await?;
         Ok::<(), std::io::Error>(())
     })
     .await
-    .map_err(|_| "echo exchange deadline")?
+    .map_err(|_| "quota stream exchange deadline")?
     .map_err(|error| error.to_string())?;
-    drop(stream);
+    drop((stream, target_stream, session));
+    native_client.close().await;
+    #[cfg(any(unix, windows))]
+    {
+        super::shutdown::signal_owned(processes, server_index).await?;
+        let server_status = timeout(IO_TIMEOUT, processes.0[server_index].child.wait())
+            .await
+            .map_err(|_| "server shutdown deadline")?
+            .map_err(|error| error.to_string())?;
+        require(server_status.success(), "server did not exit successfully")?;
+
+        super::shutdown::signal_owned(processes, client_index).await?;
+        let client_status = timeout(IO_TIMEOUT, processes.0[client_index].child.wait())
+            .await
+            .map_err(|_| "client shutdown deadline")?
+            .map_err(|error| error.to_string())?;
+        require(client_status.success(), "client did not exit successfully")?;
+    }
     Ok(())
 }

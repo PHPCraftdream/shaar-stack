@@ -257,11 +257,26 @@ async fn run_first_run_in(
             identity,
             keys,
             block,
-        } => run_configured(*config, *identity, keys, Some(&block), program).await,
+        } => run_configured(*config, *identity, keys, Some(block), program).await,
     }
 }
 
 async fn run_configured(
+    config: shaar::config::ServerConfig,
+    identity: Identity,
+    keys: Vec<PeerKey>,
+    announce: Option<Vec<String>>,
+    program: &'static str,
+) -> Result<(), String> {
+    let direct = config.network().is_none();
+    let total = config.program_threads().filter(|_| direct);
+    let serve = move || async move {
+        run_configured_inner(config, identity, keys, announce.as_deref(), program).await
+    };
+    shaar::startup::run_with_thread_total(total.map(|threads| threads.get()), serve).await
+}
+
+async fn run_configured_inner(
     config: shaar::config::ServerConfig,
     identity: Identity,
     keys: Vec<PeerKey>,
@@ -355,10 +370,8 @@ async fn run_configured(
         }
     }
     // Legacy direct-only path: no network settings configured.
-    eprintln!(
-        "{program}: warning: {}",
-        direct_only_notice(config.fallback())
-    );
+    let notice = shaar::startup::direct_only_notice(config.fallback());
+    eprintln!("{program}: warning: {notice}");
     let bind = config.bind();
     if bind.ip().is_unspecified() {
         eprintln!("{program}: warning: signal negotiation is unsupported; direct connections only");
@@ -684,16 +697,4 @@ async fn drain_sessions(
         }
     }
     drain_error
-}
-
-/// Explicit direct-only notice: names the configured fallback as inactive
-/// instead of rejecting it — no silent direct-only fallback.
-fn direct_only_notice(fallback: Fallback) -> String {
-    let fallback = match fallback {
-        Fallback::Standby => "standby",
-        Fallback::Signal => "signal",
-    };
-    format!(
-        "no composed network settings; running direct-only; configured fallback {fallback} is not active"
-    )
 }

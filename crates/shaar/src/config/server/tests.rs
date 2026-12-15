@@ -102,11 +102,65 @@ fn integer_fields_are_absent_by_default_and_weight_defaults_to_one() {
 }
 
 #[test]
-fn program_streams_and_program_threads_parse_valid_values() {
-    let config = parse("program_streams: 4\nprogram_threads: 2\nweight: 7\n").unwrap();
-    assert_eq!(config.program_streams(), NonZeroU32::new(4));
-    assert_eq!(config.program_threads(), NonZeroU32::new(2));
-    assert_eq!(config.weight().get(), 7);
+fn program_threads_accepts_the_minimum_and_u32_maximum() {
+    let minimum = parse("program_threads: 4\n").unwrap();
+    assert_eq!(minimum.program_threads(), NonZeroU32::new(4));
+    let maximum = parse("program_threads: 4294967295\n").unwrap();
+    assert_eq!(maximum.program_threads(), NonZeroU32::new(u32::MAX));
+}
+
+#[test]
+fn program_threads_below_minimum_parses_and_overflow_is_out_of_range() {
+    // The minimum of four is enforced by the budget transaction, not by the file parser.
+    let small = parse("program_threads: 3\n").unwrap();
+    assert_eq!(small.program_threads(), NonZeroU32::new(3));
+    let error = parse("program_threads: 4294967296\n").unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ConfigError::Validation {
+                field: "program_threads",
+                kind: ValidationKind::OutOfRange
+            }
+        ),
+        "{error}"
+    );
+    assert!(error.to_string().contains("program_threads"));
+}
+
+#[test]
+fn program_threads_wrong_shape_is_redacted_and_names_the_field() {
+    let error = parse("program_threads: SECRETTHREADS\n").unwrap_err();
+    assert!(matches!(
+        error,
+        ConfigError::Validation {
+            field: "program_threads",
+            kind: ValidationKind::InvalidInteger
+        }
+    ));
+    assert!(error.to_string().contains("program_threads"));
+    assert!(!error.to_string().contains("SECRETTHREADS"));
+    assert!(!format!("{error:?}").contains("SECRETTHREADS"));
+}
+
+#[test]
+fn a_duplicate_program_threads_names_the_static_field_without_echoing_value() {
+    let error = parse(concat!(
+        "program_threads: THREADSECRETONE\n",
+        "program_threads: THREADSECRETTWO\n",
+    ))
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        ConfigError::Parsing {
+            kind: "syntax",
+            field: Some("program_threads"),
+            ..
+        }
+    ));
+    assert!(error.to_string().contains("program_threads"));
+    assert!(!error.to_string().contains("THREADSECRETONE"));
+    assert!(!format!("{error:?}").contains("THREADSECRETTWO"));
 }
 
 #[test]
