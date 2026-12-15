@@ -30,7 +30,7 @@ const UNPACED_ABOVE: u32 = 45;
 const BURST: u32 = 4;
 
 #[derive(Debug, Default)]
-pub(super) struct Pacer {
+pub(crate) struct Pacer {
     /// Requests per second; `None` while unpaced.
     rate: Option<u32>,
     /// Theoretical arrival time of the next request (the cell-rate algorithm); `None` while unpaced.
