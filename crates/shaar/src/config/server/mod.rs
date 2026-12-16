@@ -115,7 +115,7 @@ pub struct ServerConfig {
     network: Option<NetworkSettings>,
     program_streams: Option<NonZeroU32>,
     program_threads: Option<NonZeroU32>,
-    weight: NonZeroU32,
+    weight: Option<NonZeroU32>,
     soft_streams: Option<NonZeroU32>,
     slow_bytes_per_second: Option<NonZeroU64>,
 }
@@ -526,7 +526,12 @@ impl ServerConfig {
 
     /// Scheduling weight; defaults to 1 when the schema field is absent.
     pub fn weight(&self) -> NonZeroU32 {
-        self.weight
+        self.weight.unwrap_or(NonZeroU32::MIN)
+    }
+
+    /// Whether the schema field `weight` was named; a named weight 1 is explicit.
+    pub fn weight_named(&self) -> bool {
+        self.weight.is_some()
     }
 
     /// Soft unpaced running-stream share of the slowdown pair, when both
@@ -650,7 +655,7 @@ impl ServerConfig {
         let network = super::network::parse(file.network)?;
         let program_streams = parse_count("program_streams", file.program_streams)?;
         let program_threads = parse_count("program_threads", file.program_threads)?;
-        let weight = parse_count("weight", file.weight)?.unwrap_or(NonZeroU32::MIN);
+        let weight = parse_count("weight", file.weight)?;
         let soft_streams = parse_count("soft_streams", file.soft_streams)?;
         // The paced rate accepts the full positive `u64` range; the
         // gate contract stores it directly as `NonZeroU64`.
