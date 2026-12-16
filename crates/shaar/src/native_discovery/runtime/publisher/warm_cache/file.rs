@@ -33,7 +33,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::format::{DecodeStatus, Document};
 use super::policy::AddressPolicy;
-use super::{LoadStatus, Loaded, MAX_FILE_BYTES, Stored, WriteStatus};
+use super::{LoadStatus, Loaded, MAX_FILE_BYTES, WriteStatus};
 
 /// Load and validate the persisted document with a fixed, redacted
 /// [`LoadStatus`] classification of any refusal; at most
@@ -182,6 +182,8 @@ fn commit(path: &Path, text: &str) -> Result<(), WriteStatus> {
     if let Ok(dir) = fs::File::open(parent) {
         let _ = dir.sync_all();
     }
+    #[cfg(not(unix))]
+    let _ = parent;
     Ok(())
 }
 
@@ -223,7 +225,7 @@ fn unique_temp_sibling(path: &Path) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use std::net::Ipv4Addr;
+    use std::net::{Ipv4Addr, SocketAddrV4};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
