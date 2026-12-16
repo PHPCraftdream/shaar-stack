@@ -595,9 +595,17 @@ async fn stop_join_restart_at_total_four_sizes_to_the_configured_total_child() {
         restarted.grants, 0,
         "still zero Worker grants after the restart"
     );
-    wait_active_roots(2, "witness + restarted target: no stale record, no missing registration").await;
+    wait_active_roots(
+        2,
+        "witness + restarted target: no stale record, no missing registration",
+    )
+    .await;
     joins(second).await;
-    wait_active_roots(1, "the joined target left no stale registration: only the witness").await;
+    wait_active_roots(
+        1,
+        "the joined target left no stale registration: only the witness",
+    )
+    .await;
     // The witness joins LAST: only now is the generation fully drained and
     // the cell replaced — no counter is asserted after this point.
     joins(witness).await;
