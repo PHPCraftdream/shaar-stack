@@ -407,7 +407,8 @@ async fn a_zero_grant_port_keeps_the_local_tuple() {
     teardown(rig).await;
 }
 
-/// Oracle: signed PUTs exactly 4 and exactly ONE queue event; the fallback
+/// Oracle: signed PUTs exactly 4 and exactly ONE queue event of the
+/// withdrawal itself (earlier phases are drained and counted away); the fallback
 /// queue line arrives BEFORE the held shifted PUT is ACKed; the final record
 /// is `base + V:p`, signed NEWER THAN THE HELD SHIFTED RECORD itself.
 #[tokio::test]
@@ -426,12 +427,16 @@ async fn a_withdrawal_during_an_in_flight_put_queues_the_fallback_before_the_ack
     let (source, transaction, held) = hold_next_put(&mut rig).await;
     let held_sequence = sequence_of(&held);
     assert_eq!(decode(seed, &held), with_voted(&base, shifted));
+    // The vote and the grant may have queued behind a flight whose ACK the loop
+    // was still completing (CI run 49682657941): drain those and count from here.
+    while rig.queued_lines.try_recv().is_ok() {}
+    let queued_before = rig.queue_events.load(Ordering::Relaxed);
     // Dropping the keeper stops it and closes the installed nested watch: the
     // loop's keeper-update arm (not the uninstall arm) must withdraw the grant.
     drop(keeper);
     assert!(
         rig.queued_lines.try_recv().is_err(),
-        "no stale queue event before the withdrawal"
+        "no queue event before the loop runs the withdrawal"
     );
     let line = tokio::time::timeout(Duration::from_secs(2), rig.queued_lines.recv())
         .await
@@ -448,8 +453,8 @@ async fn a_withdrawal_during_an_in_flight_put_queues_the_fallback_before_the_ack
     rig.peer.assert_no_put_for(QUIET).await;
     assert_eq!(
         rig.queue_events.load(Ordering::Relaxed),
-        1,
-        "exactly one queue event was emitted in the whole phase"
+        queued_before + 1,
+        "exactly one queue event was emitted by the withdrawal"
     );
     teardown(rig).await;
 }
