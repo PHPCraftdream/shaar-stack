@@ -75,7 +75,7 @@ http = { version = "=1.5.0", default-features = false } # DoH request/response t
 # TLS over tokio sockets; default `aws_lc_rs` off.
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
 
-[target.'cfg(windows)'.dependencies]
+[target.'cfg(any(windows, target_os = "linux", target_os = "android"))'.dependencies]
 shaar-platform = { path = "../shaar-platform" }
 
 [dev-dependencies]

@@ -10,6 +10,8 @@
 
 pub mod mapping;
 
+pub(crate) mod trace;
+
 use sha2::{Digest, Sha256};
 
 /// How many ports the set holds.
