@@ -68,7 +68,7 @@ pub(super) fn send_echo(destination: &Ipv4Addr, ttl: u8, timeout_millis: u32) ->
     let mut storage = ReplyStorage::default();
     // `IcmpSendEcho` takes the reply buffer as `*mut c_void`.
     let reply_ptr = storage.as_mut_ptr().cast::<std::ffi::c_void>();
-    let mut options = IP_OPTION_INFORMATION {
+    let options = IP_OPTION_INFORMATION {
         Ttl: ttl,
         Tos: 0,
         Flags: 0,
@@ -94,7 +94,7 @@ pub(super) fn send_echo(destination: &Ipv4Addr, ttl: u8, timeout_millis: u32) ->
             dest_u32,
             PROBE_PAYLOAD.as_ptr().cast::<std::ffi::c_void>(),
             PAYLOAD_LEN as u16,
-            &mut options,
+            &options,
             reply_ptr,
             (std::mem::size_of::<ReplyStorage>()) as u32,
             timeout_millis,

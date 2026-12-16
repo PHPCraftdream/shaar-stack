@@ -81,11 +81,11 @@ pub(super) fn send_echo(destination: SocketAddrV4, ttl: u8, timeout_millis: u32)
 
     // Set the time-to-live before connecting.
     let ttl_c: libc::c_int = libc::c_int::from(ttl);
-    if let Some(reply) = set_int_option(socket.raw(), IP_TTL as i32, ttl_c) {
+    if let Some(reply) = set_int_option(socket.raw(), IP_TTL, ttl_c) {
         return reply;
     }
     // Ask the kernel to queue ICMP errors on the error queue.
-    if let Some(reply) = set_int_option(socket.raw(), IP_RECVERR as i32, 1) {
+    if let Some(reply) = set_int_option(socket.raw(), IP_RECVERR, 1) {
         return reply;
     }
 
@@ -154,7 +154,7 @@ fn set_int_option(fd: RawFd, optname: i32, value: libc::c_int) -> Option<HopRepl
     let rc = unsafe {
         libc::setsockopt(
             fd,
-            IPPROTO_IP as i32,
+            IPPROTO_IP,
             optname,
             &value as *const libc::c_int as *const libc::c_void,
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
@@ -256,12 +256,12 @@ fn send_probe_once(socket: &FdGuard) -> Result<(), ErrorKind> {
         return Err(ErrorKind::InvalidData);
     }
     let err = std::io::Error::last_os_error();
-    if let Some(code) = err.raw_os_error() {
-        if code == EINTR || code == EAGAIN {
-            // No retry on the immediate attempt: transient inability to
-            // send is silence for a zero wait.
-            return Err(ErrorKind::TimedOut);
-        }
+    if let Some(code) = err.raw_os_error()
+        && (code == EINTR || code == EAGAIN)
+    {
+        // No retry on the immediate attempt: transient inability to
+        // send is silence for a zero wait.
+        return Err(ErrorKind::TimedOut);
     }
     Err(err.kind())
 }
@@ -287,11 +287,11 @@ fn wait_for_reply_zero(socket: &FdGuard, destination: &SocketAddrV4) -> HopReply
     if rc == 0 {
         return HopReply::Silent;
     }
-    if fds.revents & POLLERR != 0 {
-        if let Some(reply) = read_error_queue(socket, destination) {
-            return reply;
-        }
-        // Error queue empty after all: still allow one datagram attempt.
+    // An empty error queue after POLLERR still allows one datagram attempt.
+    if fds.revents & POLLERR != 0
+        && let Some(reply) = read_error_queue(socket, destination)
+    {
+        return reply;
     }
     if fds.revents & POLLIN != 0 {
         return read_datagram(socket, destination);
@@ -428,7 +428,7 @@ fn read_datagram(socket: &FdGuard, destination: &SocketAddrV4) -> HopReply {
     // (populated via `to_be`), so `to_ne_bytes` recovers the octets exactly
     // as they are stored in memory on any endianness.
     if unix_parse::original_destination_reply(
-        u16::from(name.sin_family),
+        name.sin_family,
         name.sin_addr.s_addr.to_ne_bytes(),
         name.sin_port,
         *destination.ip(),
@@ -527,7 +527,7 @@ fn read_error_queue(socket: &FdGuard, destination: &SocketAddrV4) -> Option<HopR
     };
     Some(unix_parse::classify_queued_error(
         &parsed,
-        u16::from(name.sin_family),
+        name.sin_family,
         name.sin_addr.s_addr.to_ne_bytes(),
         name.sin_port,
         *destination.ip(),
