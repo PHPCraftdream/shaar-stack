@@ -14,7 +14,6 @@ use tokio::task::JoinHandle;
 use tracing::instrument::WithSubscriber;
 
 mod get_trace;
-#[path = "warm.rs"]
 pub mod warm;
 
 use crate::actor;
