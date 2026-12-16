@@ -20,7 +20,6 @@ use super::{
     AllowList, BudgetError, PeerKey, ProgramBudget, SdkError, ServerBudget, Service, WorkLane,
     WorkRole,
 };
-use std::num::NonZeroU32;
 use crate::config::{PublishAddress, ServerConfig};
 use crate::identity::{AddressKey, Identity};
 use crate::network::observe::{LogSink, SinkContext, SinkHandle};
@@ -29,6 +28,7 @@ use crate::startup::role::server::dispatch::{
     AdmittedSession, Dispatcher, ServicePlan, admit_or_reject,
 };
 use crate::startup::{RoleOptions, ServerRole, StartupError, StreamHandler};
+use std::num::NonZeroU32;
 
 /// Most sessions a Server serves at once (the same bound as the binary).
 const MAX_SESSIONS: usize = 32;
@@ -392,18 +392,18 @@ fn spawn_admitted(
     let mut stop = stop_rx.clone();
     sessions.spawn(SinkContext::capture().wrap_gated(
         async move {
-        let stop = async move {
-            if !*stop.borrow() {
-                let _ = stop.changed().await;
-            }
-        };
-        crate::startup::role::server::dispatch::serve::serve_streams_of(
-            &mut session,
-            &plan,
-            gate,
-            stop,
-        )
-        .await
+            let stop = async move {
+                if !*stop.borrow() {
+                    let _ = stop.changed().await;
+                }
+            };
+            crate::startup::role::server::dispatch::serve::serve_streams_of(
+                &mut session,
+                &plan,
+                gate,
+                stop,
+            )
+            .await
         },
         WorkLane::Worker,
     ));

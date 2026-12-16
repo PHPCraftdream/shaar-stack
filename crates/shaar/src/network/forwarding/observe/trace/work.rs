@@ -11,14 +11,64 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::task::{Context, Poll, Waker};
-use std::time::Instant;
+use std::task::{Context, Poll};
 
 use crate::network::cleanup::ActivityLease;
-use crate::startup::facade::{ActivationCell, TaskHandle, TaskSlot, WorkLane, WorkRoute};
+use crate::startup::facade::{OwnedPollGuard, PollingGuard, TaskHandle, WorkLane, WorkRoute};
 
-/// The gated half of [`ContextFuture`](super::ContextFuture).
+/// A future whose each poll — and its destruction on completion or on
+/// cancellation — runs under one captured role context. The held activity
+/// lease counts the wrapped future as live role work until it is really
+/// dropped, after the inner future's own destruction. The `Plain` variant
+/// is the ungated wrapper; `Gated` additionally charges the role's work
+/// account when the gate is live (this module).
+pub(crate) enum ContextFuture<F> {
+    Plain {
+        context: super::SinkContext,
+        future: Option<Pin<Box<F>>>,
+        _lease: ActivityLease,
+    },
+    Gated(GatedFuture<F>),
+}
+
+impl<F: Future> Future for ContextFuture<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match self.get_mut() {
+            ContextFuture::Plain {
+                context,
+                future,
+                _lease,
+            } => {
+                let future = future
+                    .as_mut()
+                    .expect("a wrapped future is polled before its drop");
+                let _guard = context.enter();
+                future.as_mut().poll(cx)
+            }
+            ContextFuture::Gated(gated) => gated.poll(cx),
+        }
+    }
+}
+
+impl<F> Drop for ContextFuture<F> {
+    fn drop(&mut self) {
+        match self {
+            ContextFuture::Plain {
+                context, future, ..
+            } => {
+                if let Some(future) = future.take() {
+                    let _guard = context.enter();
+                    drop(future);
+                }
+            }
+            ContextFuture::Gated(gated) => gated.drop_inner(),
+        }
+    }
+}
+
+/// The gated half of [`ContextFuture`].
 pub(crate) struct GatedFuture<F> {
     context: super::SinkContext,
     route: WorkRoute,
@@ -103,106 +153,15 @@ impl<F: Future> GatedFuture<F> {
             }
         }
     }
+}
 
-    /// Drops the inner future (and cancels the registration) under the
-    /// captured context, on completion or on cancellation.
+impl<F> GatedFuture<F> {
+    /// Declared for EVERY `F`: the `Drop` impl of [`ContextFuture`] destroys
+    /// wrapped futures that are not `Future` (never constructed, but the
+    /// bound is the enum's), so destruction must not require it.
     pub(crate) fn drop_inner(&mut self) {
         let _guard = self.context.enter();
         self.task.take();
         drop(self.future.take());
-    }
-}
-
-/// One acquired poll turn: owns exactly one grant and one lane slot.
-/// Dropping it before `start` refunds the reservation and releases the
-/// slot; the caller builds the inner `Context` BEFORE calling `start`.
-pub(crate) struct OwnedPollGuard {
-    cell: Arc<ActivationCell>,
-    id: TaskSlot,
-    token: u64,
-    armed: bool,
-    started: bool,
-}
-
-impl OwnedPollGuard {
-    /// The gate waker for the inner future's `Context`; never the
-    /// executor's waker.
-    pub(crate) fn gate_waker(&self) -> Waker {
-        self.cell.gate_waker_of(self.id)
-    }
-
-    /// Consumes this turn into a [`PollingGuard`]. `start_turn` is the ONE
-    /// `Selected -> Polling` transition under the gate lock: if it loses a
-    /// race to retirement it returns a guard whose [`PollingGuard::won`]
-    /// is `false` (the grant was refunded by the retirement itself, and
-    /// neither drop of this turn nor of the guard refunds or settles).
-    pub(crate) fn start(mut self) -> PollingGuard {
-        let won = self.armed && self.cell.start_turn(self.id, self.token);
-        // Consumed: `Drop` refunds only an unconsumed turn, and a lost
-        // race was already refunded by the retirement itself.
-        self.started = true;
-        PollingGuard {
-            cell: Arc::clone(&self.cell),
-            id: self.id,
-            token: self.token,
-            settled: !won,
-            at: Instant::now(),
-        }
-    }
-}
-
-impl Drop for OwnedPollGuard {
-    fn drop(&mut self) {
-        if !self.started {
-            self.cell.refund_turn(self.id, self.token);
-        }
-    }
-}
-
-/// A started grant: settles the measured elapsed poll wall-time exactly
-/// once, quantized to at least one nanosecond tick, on `finish_pending`,
-/// `finish_ready` or `drop` (unwind included).
-pub(crate) struct PollingGuard {
-    cell: Arc<ActivationCell>,
-    id: TaskSlot,
-    token: u64,
-    settled: bool,
-    at: Instant,
-}
-
-impl PollingGuard {
-    /// Whether the start won the `Selected -> Polling` transition. A lost
-    /// race means the grant was refunded by retirement: never settle, and
-    /// never poll under the gate waker.
-    pub(crate) fn won(&self) -> bool {
-        !self.settled
-    }
-
-    /// Settles: requeues iff one wake is pending, otherwise the task goes
-    /// idle; the slot releases and eligible work dispatches.
-    pub(crate) fn finish_pending(mut self) {
-        self.settle(true);
-    }
-
-    /// Settles as terminal; any pending wake is cleared before the release
-    /// and redispatch, so a self-wake cannot requeue the task.
-    pub(crate) fn finish_ready(mut self) {
-        self.settle(false);
-    }
-
-    fn settle(&mut self, pending_request: bool) {
-        if self.settled {
-            return;
-        }
-        self.settled = true;
-        let elapsed = self.at.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-        let cost = elapsed.max(1);
-        self.cell.settle_turn(self.id, self.token, cost, pending_request);
-    }
-}
-
-impl Drop for PollingGuard {
-    fn drop(&mut self) {
-        self.settle(false);
     }
 }

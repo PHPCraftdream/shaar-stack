@@ -42,11 +42,11 @@ pub use crate::identity::{KeyError, PeerKey};
 pub use crate::network::observe::LogSink;
 #[cfg(test)]
 pub(crate) use budget::budget_test_hooks;
-pub use budget::{BudgetError, ProgramBudget, ProgramTotals, ServerActivation, ServerBudget};
 pub(crate) use budget::{
-    ActivationCell, GateCounters, MAX_WORK_ACCOUNTS, MAX_WORK_TASKS, Owner, TaskHandle, TaskSlot,
-    WorkLane, WorkRole, WorkRoute,
+    ActivationCell, MAX_WORK_TASKS, OwnedPollGuard, Owner, PollingGuard, TaskHandle, TaskSlot,
+    WorkLane, WorkRole, WorkRoute, now,
 };
+pub use budget::{BudgetError, ProgramBudget, ProgramTotals, ServerActivation, ServerBudget};
 pub(crate) use budget::{attach_builder_budget, attach_config_budget, attach_sdk_config_budget};
 #[cfg(test)]
 pub(crate) use client::tracked_open;

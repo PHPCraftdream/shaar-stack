@@ -15,6 +15,7 @@ use std::{
 };
 
 use crate::startup::facade::{WorkLane, WorkRoute};
+pub(crate) use work::ContextFuture;
 use work::GatedFuture;
 
 /// Receives one synchronous telemetry line from an SDK instance.
@@ -265,56 +266,6 @@ impl Drop for SinkGuard {
         }
         if let Some(previous) = self.sink.take() {
             CURRENT_SINK.with(|slot| *slot.borrow_mut() = previous);
-        }
-    }
-}
-
-/// A future whose each poll — and its destruction on completion or on
-/// cancellation — runs under one captured role context. The held activity
-/// lease counts the wrapped future as live role work until it is really
-/// dropped, after the inner future's own destruction. The `Plain` variant
-/// is the ungated wrapper; `Gated` additionally charges the role's work
-/// account when the gate is live (`trace/work.rs`).
-pub(crate) enum ContextFuture<F> {
-    Plain {
-        context: SinkContext,
-        future: Option<Pin<Box<F>>>,
-        _lease: crate::network::cleanup::ActivityLease,
-    },
-    Gated(GatedFuture<F>),
-}
-
-impl<F: Future> Future for ContextFuture<F> {
-    type Output = F::Output;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        match self.get_mut() {
-            ContextFuture::Plain {
-                context,
-                future,
-                _lease,
-            } => {
-                let future = future
-                    .as_mut()
-                    .expect("a wrapped future is polled before its drop");
-                let _guard = context.enter();
-                future.as_mut().poll(cx)
-            }
-            ContextFuture::Gated(gated) => gated.poll(cx),
-        }
-    }
-}
-
-impl<F> Drop for ContextFuture<F> {
-    fn drop(&mut self) {
-        match self {
-            ContextFuture::Plain { context, future, .. } => {
-                if let Some(future) = future.take() {
-                    let _guard = context.enter();
-                    drop(future);
-                }
-            }
-            ContextFuture::Gated(gated) => gated.drop_inner(),
         }
     }
 }

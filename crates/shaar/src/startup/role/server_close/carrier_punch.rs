@@ -8,8 +8,8 @@ use libp2p_identity::PeerId;
 use super::punch::{candidate_provider, drive_links};
 use crate::network::HitSink;
 use crate::network::observe::SinkContext;
-use crate::startup::facade::WorkLane;
 use crate::network::signaling::{peer_id, punch};
+use crate::startup::facade::WorkLane;
 use crate::startup::role::server::ServerParts;
 
 /// Spawns the carrier responder when the composition pins a relay; a no-op without an

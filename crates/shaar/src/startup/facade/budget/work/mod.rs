@@ -1,7 +1,7 @@
 //! Synchronous weighted virtual-service core for runnable SDK tasks.
 //!
-//! Compiled only for tests until integration slice B wires it into a
-//! generation and removes the `#[cfg(test)]` declaration. The core is pure,
+//! Compiled in production: the async-poll work-gate adapter in [`runtime`]
+//! holds ONE instance of this core under its gate lock. The core is pure,
 //! deterministic and synchronous: costs are caller-supplied `u64` ticks, and
 //! there is no clock, async or runtime dependency.
 //!
@@ -27,17 +27,14 @@
 //! order-preserving offset exists, so the advancing account saturates instead
 //! of merging keys. A rebase never removes a live account from contention.
 
-#[cfg(test)]
 mod ready;
 
 pub(crate) mod runtime;
 
 /// Fixed-point scale for virtual service: one tick is `2^64` units.
-#[cfg(test)]
 const UNIT: u128 = 1u128 << 64;
 
 /// Stable account handle; the generation invalidates handles after unregister.
-#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct AccountId {
     slot: u32,
@@ -45,8 +42,10 @@ pub(crate) struct AccountId {
 }
 
 /// Stable admitted-task handle; the generation invalidates reused slots.
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// `Default` is a placeholder only: the derived `generation` of zero is
+/// never a valid handle (account/task validators require generation > 0),
+/// and every live record replaces it at admit time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct TaskId {
     slot: u32,
     generation: u32,
@@ -55,7 +54,6 @@ pub(crate) struct TaskId {
 /// Authority to poll one inner future once. The token names the one grant it
 /// was issued for: a copy kept across settlement no longer matches the task's
 /// outstanding grant and settles nothing.
-#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Grant {
     account: AccountId,
@@ -64,7 +62,6 @@ pub(crate) struct Grant {
 }
 
 /// Outcome of a wake event.
-#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Wake {
     /// The task moved from idle to the FIFO tail.
@@ -79,7 +76,6 @@ pub(crate) enum Wake {
     Inert,
 }
 
-#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum TaskState {
     #[default]
@@ -89,7 +85,6 @@ enum TaskState {
     Closed,
 }
 
-#[cfg(test)]
 #[derive(Default)]
 struct Account {
     generation: u32,
@@ -105,7 +100,6 @@ struct Account {
     tasks_tail: Option<u32>,
 }
 
-#[cfg(test)]
 impl Account {
     /// Adds `units` ticks of this account's weight; `false` means overflow.
     /// Both the `units * UNIT` product and the fractional carry are added
@@ -149,7 +143,6 @@ impl Account {
     }
 }
 
-#[cfg(test)]
 #[derive(Default)]
 struct Task {
     generation: u32,
@@ -165,7 +158,6 @@ struct Task {
     all_prev: Option<u32>,
 }
 
-#[cfg(test)]
 fn next_generation(generation: u32) -> u32 {
     generation.wrapping_add(1).max(1)
 }
@@ -173,13 +165,11 @@ fn next_generation(generation: u32) -> u32 {
 /// Advances a grant token, skipping zero (which means "no grant"). A stale
 /// copy would only alias a later grant after `2^64` grants to the same task
 /// slot in one generation.
-#[cfg(test)]
 fn next_grant_token(token: u64) -> u64 {
     token.wrapping_add(1).max(1)
 }
 
 /// The synchronous scheduler core.
-#[cfg(test)]
 pub(crate) struct Scheduler {
     accounts: Vec<Account>,
     free_accounts: Vec<u32>,
@@ -191,7 +181,6 @@ pub(crate) struct Scheduler {
     grant_token: u64,
 }
 
-#[cfg(test)]
 impl Scheduler {
     pub(crate) const fn new() -> Self {
         Self {
@@ -477,6 +466,7 @@ impl Scheduler {
     }
 
     /// The current fixed-point virtual service of a live account.
+    #[cfg(test)]
     pub(crate) fn service(&self, account: AccountId) -> Option<u128> {
         let slot = self.account_slot(account)?;
         Some(self.accounts[slot].service)

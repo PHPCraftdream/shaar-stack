@@ -396,9 +396,12 @@ mod gate {
     use std::num::NonZeroU32;
     use std::sync::Arc;
     use std::task::{Poll, Waker};
+    use std::time::Duration;
 
+    use super::super::super::{TaskHandle, WorkRoute, now, set_test_clock};
     use super::UNIT;
-    use super::runtime::{ActivationCell, TaskHandle, WorkLane, WorkRoute};
+    use super::runtime::ActivationCell;
+    use crate::startup::facade::budget::WorkLane;
 
     fn one() -> NonZeroU32 {
         NonZeroU32::new(1).expect("one")
@@ -419,7 +422,7 @@ mod gate {
             let handle = $cell
                 .register($route, WorkLane::Worker)
                 .expect("registered");
-            let guard = match $cell.acquire(&handle, WorkLane::Worker, Waker::noop()) {
+            let guard = match $cell.acquire(&handle, WorkLane::Worker, &Waker::noop()) {
                 Poll::Ready(guard) => guard,
                 Poll::Pending => panic!("the single-slot lane selected the only task"),
             };
@@ -431,7 +434,7 @@ mod gate {
     fn queued(cell: &Arc<ActivationCell>, route: &WorkRoute) -> TaskHandle {
         let handle = cell.register(route, WorkLane::Worker).expect("registered");
         assert!(matches!(
-            cell.acquire(&handle, WorkLane::Worker, Waker::noop()),
+            cell.acquire(&handle, WorkLane::Worker, &Waker::noop()),
             Poll::Pending
         ));
         handle
@@ -467,7 +470,7 @@ mod gate {
         guard.start().finish_ready();
         assert_eq!(cell.counters().grants, 1, "no second grant");
         // The task is terminal: the next turn of its handle is inert.
-        let inert = match cell.acquire(&handle, WorkLane::Worker, Waker::noop()) {
+        let inert = match cell.acquire(&handle, WorkLane::Worker, &Waker::noop()) {
             Poll::Ready(guard) => guard,
             Poll::Pending => panic!("a terminal task cannot be requeued"),
         };
@@ -524,7 +527,7 @@ mod gate {
         // The queued loser stays pending without a slot of its own.
         let loser = cell.register(&route, WorkLane::Worker).expect("registered");
         assert!(matches!(
-            cell.acquire(&loser, WorkLane::Worker, Waker::noop()),
+            cell.acquire(&loser, WorkLane::Worker, &Waker::noop()),
             Poll::Pending
         ));
         assert_eq!(cell.counters().grants, 1, "the loser was not granted");
@@ -542,7 +545,7 @@ mod gate {
         // the queued loser directly in the release path.
         drop(guard);
         assert!(matches!(
-            cell.acquire(&loser, WorkLane::Worker, Waker::noop()),
+            cell.acquire(&loser, WorkLane::Worker, &Waker::noop()),
             Poll::Ready(_)
         ));
     }
@@ -557,7 +560,7 @@ mod gate {
         // settles terminal, releases the slot and dispatches the loser.
         drop(guard.start());
         assert!(matches!(
-            cell.acquire(&loser, WorkLane::Worker, Waker::noop()),
+            cell.acquire(&loser, WorkLane::Worker, &Waker::noop()),
             Poll::Ready(_)
         ));
     }
@@ -604,21 +607,38 @@ mod gate {
         guard.gate_waker().wake_by_ref();
         guard.start().finish_ready();
         assert_eq!(cell.counters().grants, 2, "the loser, once");
-        let _ = cell.acquire(&loser, WorkLane::Worker, Waker::noop());
+        let _ = cell.acquire(&loser, WorkLane::Worker, &Waker::noop());
     }
 
     #[test]
     fn wake_during_polling_requeues_once() {
         let cell = Arc::new(ActivationCell::new(1));
         let route = route(&cell, 11);
-        let (_winner, guard) = granted!(&cell, &route);
-        // Two wakes during one pending poll coalesce into one pending bit;
-        // finish_pending settles to Queued once, which is exactly one new
-        // eligibility dispatched after settlement.
-        guard.gate_waker().wake_by_ref();
-        guard.gate_waker().wake_by_ref();
-        guard.start().finish_pending();
-        assert_eq!(cell.counters().grants, 2, "one requeue");
+        let (handle, guard) = granted!(&cell, &route);
+        let gate_waker = guard.gate_waker();
+        // ONE wake BEFORE `start()`: consumed by the imminent poll, never
+        // a second eligibility. ONE wake DURING the poll: exactly one
+        // pending bit, so `finish_pending` requeues exactly once.
+        gate_waker.wake_by_ref();
+        let polling = guard.start();
+        gate_waker.wake_by_ref();
+        polling.finish_pending();
+        // The core granted the initial selection AND the one requeued
+        // selection dispatched by the release, so the settled total is
+        // exactly 2 (one original + exactly one in-poll-wake requeue).
+        assert_eq!(
+            cell.counters().grants,
+            2,
+            "one original plus exactly one requeue grant"
+        );
+        // The requeued selection is already granted: `acquire` claims it,
+        // never adding a third grant.
+        let again = match cell.acquire(&handle, WorkLane::Worker, &Waker::noop()) {
+            Poll::Ready(guard) => guard,
+            Poll::Pending => panic!("the requeued task is selected at once"),
+        };
+        again.start().finish_ready();
+        assert_eq!(cell.counters().grants, 2, "no grant beyond the one requeue");
     }
 
     #[test]
@@ -640,5 +660,49 @@ mod gate {
         // The last grant settled and the last handle dropped: the account
         // frees and stale owner lookups answer nothing.
         assert_eq!(cell.service_of(route.owner), None, "freed");
+    }
+
+    /// DECISION E: two Worker tasks with DETERMINISTIC unequal measured
+    /// costs through the ONE `#[cfg(test)]` clock seam: two pinned ticks on
+    /// one weight-1 account settle exactly 2 * UNIT, five ticks on the
+    /// other exactly 5 * UNIT — the reservation replacement, not a sum.
+    #[test]
+    fn unequal_worker_costs_settle_exact_measured_ticks() {
+        let cell = Arc::new(ActivationCell::new(2));
+        let heavy = route(&cell, 13);
+        let light = route(&cell, 14);
+        let heavy_handle = cell.register(&heavy, WorkLane::Worker).expect("registered");
+        let light_handle = cell.register(&light, WorkLane::Worker).expect("registered");
+        let first = match cell.acquire(&heavy_handle, WorkLane::Worker, &Waker::noop()) {
+            Poll::Ready(guard) => guard,
+            Poll::Pending => panic!("two free slots select both tasks"),
+        };
+        let second = match cell.acquire(&light_handle, WorkLane::Worker, &Waker::noop()) {
+            Poll::Ready(guard) => guard,
+            Poll::Pending => panic!("two free slots select both tasks"),
+        };
+        set_test_clock(Some(now()));
+        let two = now()
+            .checked_add(Duration::from_nanos(2))
+            .expect("the test clock advances");
+        let polling = first.start();
+        set_test_clock(Some(two));
+        polling.finish_ready();
+        assert_eq!(cell.service_of(heavy.owner), Some(2 * UNIT));
+        let five = two
+            .checked_add(Duration::from_nanos(5))
+            .expect("the test clock advances");
+        let seven = five
+            .checked_add(Duration::from_nanos(5))
+            .expect("the clock advances");
+        set_test_clock(Some(five));
+        let polling = second.start();
+        set_test_clock(Some(seven));
+        polling.finish_ready();
+        set_test_clock(None);
+        assert_eq!(cell.service_of(heavy.owner), Some(2 * UNIT), "unchanged");
+        assert_eq!(cell.service_of(light.owner), Some(5 * UNIT));
+        drop(heavy_handle);
+        drop(light_handle);
     }
 }

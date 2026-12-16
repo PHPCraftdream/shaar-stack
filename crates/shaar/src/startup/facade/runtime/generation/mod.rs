@@ -641,6 +641,10 @@ fn finalize_drain(inner: &mut GenInner) {
     // Its ingress sender is dead with the host; the next generation gets a
     // FRESH signal: no buffered permit of this drain reaches the new host.
     inner.factory = None;
+    // DECISION C: the work gate's activation cell belongs to the
+    // GENERATION — the reset replaces it with a fresh INACTIVE cell, so a
+    // later Client-only generation never inherits an active gate.
+    work::reset_activation();
     inner.generation_id = GENERATION_SEQ.fetch_add(1, Ordering::SeqCst);
     inner.drain = Arc::new(Notify::new());
     note_phase(inner);

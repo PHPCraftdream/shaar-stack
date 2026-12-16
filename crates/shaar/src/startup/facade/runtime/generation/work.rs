@@ -9,10 +9,16 @@
 
 use std::sync::{Arc, Mutex};
 
-use crate::startup::facade::budget::BudgetError;
-use crate::startup::facade::budget::work::runtime::{
-    ActivationCell, GateCounters, WorkRole, WorkRoute, next_instance,
-};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::startup::facade::budget::work::runtime::ActivationCell;
+use crate::startup::facade::budget::{BudgetError, GateCounters, WorkRole, WorkRoute};
+
+/// Monotonic allocator of Server owner instances.
+static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
+pub(crate) fn next_instance() -> u64 {
+    NEXT_INSTANCE.fetch_add(1, Ordering::SeqCst)
+}
 
 /// The configured process thread total (`T`), installed by the budget
 /// install before the first generation starts.
@@ -25,7 +31,7 @@ static WORK: Mutex<Option<Arc<ActivationCell>>> = Mutex::new(None);
 /// slots — the whole SDK topology then fits a five-live-thread ceiling.
 #[cfg(test)]
 pub(super) fn test_layout() -> Option<(usize, usize)> {
-    *super::probe::TEST_LAYOUT
+    *super::super::probe::TEST_LAYOUT
         .lock()
         .expect("the test layout is not poisoned")
 }
@@ -68,12 +74,9 @@ pub(super) fn configured_total() -> Option<usize> {
 /// Admits one role: `Ok(None)` gates nothing (test spawn, no thread total,
 /// or a default-weight Server); `Err` is the typed account-cap refusal,
 /// raised BEFORE the role root is scheduled.
-pub(super) fn admit_role(role: Option<WorkRole>) -> Result<Option<WorkRoute>, BudgetError> {
+pub(crate) fn admit_role(role: Option<WorkRole>) -> Result<Option<WorkRoute>, BudgetError> {
     let Some(role) = role else { return Ok(None) };
-    let cell = WORK
-        .lock()
-        .expect("the work cell is not poisoned")
-        .clone();
+    let cell = WORK.lock().expect("the work cell is not poisoned").clone();
     let Some(cell) = cell else { return Ok(None) };
     match role {
         WorkRole::Client => Ok(Some(cell.stage_client())),
@@ -87,27 +90,78 @@ pub(super) fn admit_role(role: Option<WorkRole>) -> Result<Option<WorkRoute>, Bu
 }
 
 /// The single boot commit point: publishes the staged Server account live.
-pub(super) fn commit(route: Option<&WorkRoute>) {
+pub(crate) fn commit(route: Option<&WorkRoute>) {
     if let Some(route) = route {
         route.cell.commit(route.owner);
     }
 }
 
 /// Retires a Server account (its stop/retirement point).
-pub(super) fn retire(route: Option<&WorkRoute>) {
+pub(crate) fn retire(route: Option<&WorkRoute>) {
     if let Some(route) = route {
         route.cell.retire(route.owner);
     }
 }
 
-/// Unpublishes a staged route whose boot never succeeded.
-pub(super) fn unstage(route: Option<&WorkRoute>) {
+/// Unpublishes a staged route whose boot never succeeded. Kind-aware
+/// (DECISION C): a failed Client boot never retires the shared Client
+/// account; a failed Server boot releases its slot and cap.
+pub(crate) fn unstage(route: Option<&WorkRoute>) {
     if let Some(route) = route {
         route.cell.unstage(route.owner);
     }
 }
 
+/// DECISION C: holds one staged work route until the boot commits; a drop
+/// before [`StagedRouteGuard::commit`] unstages it, so a failed
+/// `generation::admit`, a failed or cancelled boot, and a dropped pending
+/// start future all release the staged slot/cap.
+pub(crate) struct StagedRouteGuard {
+    route: Option<WorkRoute>,
+}
+
+impl StagedRouteGuard {
+    pub(crate) fn new(route: WorkRoute) -> Self {
+        Self { route: Some(route) }
+    }
+
+    /// A clone of the held route, if any.
+    pub(crate) fn route(&self) -> Option<WorkRoute> {
+        self.route.clone()
+    }
+
+    /// The boot was accepted: publish the account and stop guarding.
+    pub(crate) fn commit(&mut self) {
+        commit(self.route.as_ref());
+        self.route = None;
+    }
+}
+
+impl Drop for StagedRouteGuard {
+    fn drop(&mut self) {
+        unstage(self.route.as_ref());
+    }
+}
+
+/// DECISION C: the activation cell belongs to the GENERATION; the reset
+/// replaces it with a FRESH INACTIVE cell, so a later Client-only
+/// generation never inherits an active gate.
+pub(crate) fn reset_activation() {
+    let total = configured_total();
+    let mut work = WORK.lock().expect("the work cell is not poisoned");
+    *work = total.map(|total| {
+        let parallelism = std::thread::available_parallelism()
+            .map(|count| count.get())
+            .unwrap_or(1);
+        let workers = super::sized_to_total(total, parallelism)
+            .map(|(workers, _)| workers)
+            .unwrap_or_else(|_| (total.saturating_sub(2) / 2).max(1));
+        ActivationCell::new(workers)
+    });
+}
+
 /// The exact test-visible counters, or zeros while nothing is gated.
+#[cfg(test)]
 pub(crate) fn counters() -> GateCounters {
     WORK.lock()
         .expect("the work cell is not poisoned")

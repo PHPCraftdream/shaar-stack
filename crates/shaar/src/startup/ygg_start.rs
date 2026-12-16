@@ -331,58 +331,61 @@ pub(crate) fn start_ygg_same_identity(
     // every poll of the spawned future. The JoinHandle/close behavior is
     // unchanged.
     let context = SinkContext::capture();
-    let task = tokio::spawn(context.wrap_gated(async move {
-        let config = YggConfig {
-            seed: *seed,
-            listen: Vec::new(),
-            peers: peer_uris,
-            allowed_public_keys: Vec::new(),
-            group_password: None,
-        };
-        drop(seed);
-        let transport = match YggTransport::start(config).await {
-            Ok(transport) => transport,
-            Err(error) => {
-                // A failed start releases its key claim (adapter contract);
-                // nothing is retained. The original error stays observable
-                // via `wait` only until a joined shutdown records Closed.
-                task_shared.set_status(Status::Failed(StartupError::from_ygg(error)));
-                return Ok(());
+    let task = tokio::spawn(context.wrap_gated(
+        async move {
+            let config = YggConfig {
+                seed: *seed,
+                listen: Vec::new(),
+                peers: peer_uris,
+                allowed_public_keys: Vec::new(),
+                group_password: None,
+            };
+            drop(seed);
+            let transport = match YggTransport::start(config).await {
+                Ok(transport) => transport,
+                Err(error) => {
+                    // A failed start releases its key claim (adapter contract);
+                    // nothing is retained. The original error stays observable
+                    // via `wait` only until a joined shutdown records Closed.
+                    task_shared.set_status(Status::Failed(StartupError::from_ygg(error)));
+                    return Ok(());
+                }
+            };
+            let watch = transport.link_watch();
+            *slot_lock(&task_shared.slot) = Some(transport);
+            task_shared.set_status(Status::Admitted);
+            // Retain until an explicit shutdown signal arrives; a dropped sender
+            // (every handle dropped without shutdown) closes the transport too.
+            // The link trace runs beside the wait and ends with it; the watch is
+            // dropped before the close so it never keeps the core alive.
+            let mut shutdown_rx = shutdown_rx;
+            tokio::select! {
+                _ = &mut shutdown_rx => {}
+                () = trace_links(&watch) => {
+                    let _ = (&mut shutdown_rx).await;
+                }
             }
-        };
-        let watch = transport.link_watch();
-        *slot_lock(&task_shared.slot) = Some(transport);
-        task_shared.set_status(Status::Admitted);
-        // Retain until an explicit shutdown signal arrives; a dropped sender
-        // (every handle dropped without shutdown) closes the transport too.
-        // The link trace runs beside the wait and ends with it; the watch is
-        // dropped before the close so it never keeps the core alive.
-        let mut shutdown_rx = shutdown_rx;
-        tokio::select! {
-            _ = &mut shutdown_rx => {}
-            () = trace_links(&watch) => {
-                let _ = (&mut shutdown_rx).await;
+            drop(watch);
+            // Take the transport out BEFORE the async close so the synchronous
+            // lock is never held across an await, and record the closed status
+            // so `wait` can no longer report a false admission.
+            let admitted = slot_lock(&task_shared.slot).take();
+            task_shared.set_status(Status::Closed);
+            match admitted {
+                Some(transport) => {
+                    // The REAL close always runs first: claim and sockets are
+                    // released even when the seam below replaces the reported
+                    // result under test.
+                    let result = transport.close().await;
+                    #[cfg(test)]
+                    let result = apply_close_fault_for_tests(&task_shared, result);
+                    result.map_err(StartupError::from_ygg)
+                }
+                None => Ok(()),
             }
-        }
-        drop(watch);
-        // Take the transport out BEFORE the async close so the synchronous
-        // lock is never held across an await, and record the closed status
-        // so `wait` can no longer report a false admission.
-        let admitted = slot_lock(&task_shared.slot).take();
-        task_shared.set_status(Status::Closed);
-        match admitted {
-            Some(transport) => {
-                // The REAL close always runs first: claim and sockets are
-                // released even when the seam below replaces the reported
-                // result under test.
-                let result = transport.close().await;
-                #[cfg(test)]
-                let result = apply_close_fault_for_tests(&task_shared, result);
-                result.map_err(StartupError::from_ygg)
-            }
-            None => Ok(()),
-        }
-    }, WorkLane::Worker));
+        },
+        WorkLane::Worker,
+    ));
     RetainedYggStart {
         shared,
         shutdown_tx: Some(shutdown_tx),

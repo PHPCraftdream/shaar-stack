@@ -302,13 +302,22 @@ where
     // Work-gate admission BEFORE scheduling the root: the only new refusal
     // (the typed account cap) surfaces here; `None` routes nothing.
     let work_route = generation::work::admit_role(role).map_err(SdkError::Budget)?;
-    let retire = matches!(
-        role,
-        Some(WorkRole::Server {
-            explicit_weight: Some(_),
-        })
-    )
-    .then(|| work_route.clone());
+    // DECISION C: the staged route is held by a guard — a drop before the
+    // commit (a failed `admit`, a failed or cancelled boot, a dropped
+    // pending start future) unstages it, so no failed boot leaves a
+    // reservation counting against the 64-Server cap, and a failed Client
+    // boot never retires the shared Client account (unstage is kind-aware).
+    let mut staged = work_route.map(generation::work::StagedRouteGuard::new);
+    let work_route = staged.route();
+    let retire = match (role, work_route.as_ref()) {
+        (
+            Some(WorkRole::Server {
+                explicit_weight: Some(_),
+            }),
+            Some(route),
+        ) => Some(route.clone()),
+        _ => None,
+    };
     // This role's own cleanup queue: the F2 per-role facility. It is
     // attached to the role's composite sink context and entered around every
     // role poll and blocking closure, so each role owns exactly one queue.
@@ -353,11 +362,9 @@ where
                         },
                     )
                 };
-                match std::panic::AssertUnwindSafe(
-                    context.clone().wrap_gated(role, WorkLane::Host),
-                )
-                .catch_unwind()
-                .await
+                match std::panic::AssertUnwindSafe(context.clone().wrap_gated(role, WorkLane::Host))
+                    .catch_unwind()
+                    .await
                 {
                     Ok(outcome) => {
                         // The outcome must be observable before the
@@ -415,8 +422,9 @@ where
         Ok(Ok(ready)) => {
             // The single account-live commit point: the caller accepted the
             // successful boot message; only now is the staged account
-            // routable to new gated descendant polls.
-            generation::work::commit(work_route.as_ref());
+            // routable to new gated descendant polls. This also disarms
+            // the staged guard, so its drop no longer unstages.
+            staged.commit();
             Ok(Running {
                 stop: Some(stop_tx),
                 done: Some(done_rx),
@@ -429,9 +437,8 @@ where
             })
         }
         Ok(Err(error)) => {
-            // A failed boot never publishes a live account: unpublish the
-            // staged one.
-            generation::work::unstage(work_route.as_ref());
+            // A failed boot never publishes a live account: the staged
+            // guard unstages the reservation when this arm's scope ends.
             let _ = joined_rx.await;
             // A failed boot waits for the host join before returning when its
             // own end drained the generation.
@@ -442,8 +449,7 @@ where
         }
         Err(_) => {
             // A cancelled or lost boot message never publishes a live
-            // account: unpublish the staged one.
-            generation::work::unstage(work_route.as_ref());
+            // account: the staged guard unstages when this scope ends.
             // Distinguish a lost boot handshake (the role task ran and its
             // join receipt still arrived, e.g. a panicking `build` closure)
             // from a host that died before running the job: only the latter

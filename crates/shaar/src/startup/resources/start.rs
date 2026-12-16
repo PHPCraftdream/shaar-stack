@@ -14,9 +14,9 @@ use crate::identity::{Identity, PeerKey};
 use crate::native_discovery::runtime::owner::RuntimeOwner;
 use crate::native_discovery::runtime::publisher::relay::RelayUrl;
 use crate::network::observe::SinkContext;
-use crate::startup::facade::WorkLane;
 use crate::network::{Allowlist, Limits, SignaledEndpoint, YggEndpoint};
 use crate::startup::StartupError;
+use crate::startup::facade::WorkLane;
 use crate::startup::preflight::ComposedStartupPlan;
 use crate::startup::ygg_start::start_ygg_same_identity;
 

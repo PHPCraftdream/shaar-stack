@@ -115,33 +115,36 @@ impl Maintenance {
         // SDK child: capture the role's sink now (this constructor runs inside the
         // wrapped startup task) and carry it into the maintenance task's polls, so
         // its `emit` lines reach the same sink; JoinHandle ownership is unchanged.
-        let task = tokio::spawn(SinkContext::capture().wrap_gated(async move {
-            // A fault unwinds only to the poll-boundary containment below, so
-            // the owner is always handed back for the joined close.
-            let mut owner = owner;
-            let outcome = {
-                let mut loop_future =
-                    std::pin::pin!(maintain(&mut owner, watcher, publish, receiver, stopped));
-                std::future::poll_fn(|cx| {
-                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        loop_future.as_mut().poll(cx)
-                    })) {
-                        Ok(poll) => poll.map(Ok),
-                        Err(payload) => std::task::Poll::Ready(Err(payload)),
-                    }
-                })
-                .await
-            };
-            // Truthful stop progress on BOTH exits: the loop future is
-            // finished here and the watcher handle is already dropped (by
-            // maintain on the normal exit, by unwinding on a fault), so the
-            // acknowledgement describes a real stop, not a fault-seam preack.
-            let _ = watcher_stopped_tx.send(());
-            MaintenanceExit {
-                owner,
-                faulted: outcome.is_err(),
-            }
-        }, WorkLane::Worker));
+        let task = tokio::spawn(SinkContext::capture().wrap_gated(
+            async move {
+                // A fault unwinds only to the poll-boundary containment below, so
+                // the owner is always handed back for the joined close.
+                let mut owner = owner;
+                let outcome = {
+                    let mut loop_future =
+                        std::pin::pin!(maintain(&mut owner, watcher, publish, receiver, stopped));
+                    std::future::poll_fn(|cx| {
+                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            loop_future.as_mut().poll(cx)
+                        })) {
+                            Ok(poll) => poll.map(Ok),
+                            Err(payload) => std::task::Poll::Ready(Err(payload)),
+                        }
+                    })
+                    .await
+                };
+                // Truthful stop progress on BOTH exits: the loop future is
+                // finished here and the watcher handle is already dropped (by
+                // maintain on the normal exit, by unwinding on a fault), so the
+                // acknowledgement describes a real stop, not a fault-seam preack.
+                let _ = watcher_stopped_tx.send(());
+                MaintenanceExit {
+                    owner,
+                    faulted: outcome.is_err(),
+                }
+            },
+            WorkLane::Worker,
+        ));
         Self {
             commands,
             votes,
