@@ -11,7 +11,7 @@ mod system;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use gate::{GateRefusal, TraceGate, TracePermit};
+pub(crate) use gate::{GateRefusal, TraceGate};
 // Entry points of the later wiring leaf; no product caller exists yet.
 #[allow(unused_imports)]
 pub(crate) use gate::process_gate;

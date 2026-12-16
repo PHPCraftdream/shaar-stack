@@ -3,7 +3,7 @@
 //! [`SystemProber`] delegates every hop to [`shaar_platform::trace::probe_hop`]
 //! on the targets where it exists, and reports [`super::Reply::Unsupported`]
 //! everywhere else. [`trace_on_blocking_pool`] takes the gate's
-//! [`super::TracePermit`] first, then runs the whole [`super::trace_chain`] in
+//! `TracePermit` first, then runs the whole [`super::trace_chain`] in
 //! one `tokio::task::spawn_blocking` closure holding the permit, so no probe
 //! ever blocks an executor thread.
 
