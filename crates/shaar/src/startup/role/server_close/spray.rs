@@ -27,6 +27,7 @@ use crate::network::{
     observe,
     signaling::punch::{EXCHANGE_BUDGET, PunchLink},
 };
+use crate::startup::facade::WorkLane;
 use crate::startup::resources::SharedResources;
 
 /// What the responder needs from the world, so the cases can stand in for it.
@@ -264,7 +265,7 @@ impl<G: Ground> Spray<G> {
             // JoinSet (abort on close) — application spawns are never joined here.
             let context = SinkContext::capture();
             self.trials
-                .spawn(context.wrap(self.ground.run(agreement, port)));
+                .spawn(context.wrap_gated(self.ground.run(agreement, port), WorkLane::Worker));
         }
         true
     }
@@ -321,7 +322,7 @@ impl<G: Ground> Spray<G> {
             // the easy side above.
             let context = SinkContext::capture();
             self.trials
-                .spawn(context.wrap(self.ground.run_hard(agreement, peer)));
+                .spawn(context.wrap_gated(self.ground.run_hard(agreement, peer), WorkLane::Worker));
         }
         true
     }

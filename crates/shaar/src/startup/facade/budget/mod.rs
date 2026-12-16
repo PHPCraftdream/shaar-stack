@@ -22,7 +22,9 @@ pub(crate) use transaction::{
 };
 
 use std::num::NonZeroU32;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::task::{Wake, Waker};
+use std::time::Instant;
 
 use crate::network::{RegistryBudget, RegistryBudgetError};
 
@@ -83,6 +85,11 @@ pub enum BudgetError {
     /// The budget registration was made for a different identity than the
     /// Server it was attached to.
     IdentityMismatch,
+    /// A role was admitted beyond the 64 explicit Server accounts plus the
+    /// one shared Client account of the async-poll work gate. This is the
+    /// ONLY new refusal the work gate can produce; it is never a wire or
+    /// forwarding status.
+    WorkAccountCapacity,
 }
 
 impl std::fmt::Display for BudgetError {
@@ -119,6 +126,9 @@ impl std::fmt::Display for BudgetError {
             }
             Self::IdentityMismatch => {
                 "the stream budget identity does not match the Server identity"
+            }
+            Self::WorkAccountCapacity => {
+                "the work gate admits at most 64 explicit Server accounts plus one Client"
             }
         })
     }
@@ -289,5 +299,372 @@ pub(crate) mod budget_test_hooks {
     }
 }
 
+pub(crate) mod work;
+
+// The public gate types live here (not in `work::runtime`) so the adapter
+// module stays within the per-file line cap; they are re-exported verbatim.
+/// The lane of one wrapped task: `Host` is the role root, `Worker` a descendant.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum WorkLane {
+    #[default]
+    Host,
+    Worker,
+}
+/// The admitted role of a spawned root: an explicit weight activates.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum WorkRole {
+    Client,
+    Server { explicit_weight: Option<NonZeroU32> },
+}
+/// Test-visible counters: allocations, registrations, grants, fail-opens.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct GateCounters {
+    pub(crate) allocations: u64,
+    pub(crate) registrations: u64,
+    pub(crate) grants: u64,
+    pub(crate) ungated_fail_open: u64,
+}
+/// The logical owner a route charges: Client or one Server instance.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Owner {
+    #[default]
+    Client,
+    Server(u64),
+}
+
+/// Adapter task state; the queue/queueing truth itself lives in the core.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum State {
+    #[default]
+    Idle,
+    Queued,
+    Selected,
+    Polling,
+    Terminal,
+}
+
+/// A role's route into the gate: unroutable routes poll ungated.
+#[derive(Clone)]
+pub(crate) struct WorkRoute {
+    pub(crate) cell: Arc<ActivationCell>,
+    pub(crate) owner: Owner,
+}
+
+/// Redacted `Debug`: the route's identity data is never printed.
+impl std::fmt::Debug for WorkRoute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkRoute").finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TaskSlot {
+    pub(crate) slot: u32,
+    pub(crate) generation: u64,
+}
+
+/// Registration handle; its drop cancels under the gate lock.
+pub(crate) struct TaskHandle {
+    pub(crate) cell: Arc<ActivationCell>,
+    pub(crate) id: TaskSlot,
+}
+
+impl Drop for TaskHandle {
+    fn drop(&mut self) {
+        self.cell.cancel(self.id);
+    }
+}
+
+/// Global task-arena bound (four 4,096-socket spray maxima; planning estimate).
+pub(crate) const MAX_WORK_TASKS: usize = 16_384;
+/// 64 explicit Server accounts plus the one shared Client account.
+pub(crate) const MAX_WORK_ACCOUNTS: usize = 65;
+
+/// The monotonic instant the poll guards measure from: `Instant::now()`,
+/// overridden under `#[cfg(test)]` by [`set_test_clock`] so measured poll
+/// costs are deterministic in the fairness fixtures (the ONE test seam).
+pub(crate) fn now() -> std::time::Instant {
+    #[cfg(test)]
+    {
+        // Thread-local on purpose: the test poll driver and the polled
+        // futures run synchronously on the calling test thread, so a
+        // shared static mutex would leak pins across parallel tests.
+        let at = TEST_CLOCK.with(|clock| *clock.borrow());
+        if let Some(at) = at {
+            return at;
+        }
+    }
+    std::time::Instant::now()
+}
+
 #[cfg(test)]
-mod work;
+thread_local! {
+    static TEST_CLOCK: std::cell::RefCell<Option<std::time::Instant>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Pins the test clock: every later `now()` on THIS thread returns `at`
+/// until released.
+#[cfg(test)]
+pub(crate) fn set_test_clock(at: Option<std::time::Instant>) {
+    TEST_CLOCK.with(|clock| *clock.borrow_mut() = at);
+}
+
+pub(crate) use work::runtime::ActivationCell;
+
+impl Wake for GateWaker {
+    fn wake(self: Arc<Self>) {
+        // A wake that outlives its cell (a reset generation) is inert.
+        if let Some(cell) = self.cell.upgrade() {
+            cell.wake_task(self.id);
+        }
+    }
+}
+
+/// The gate waker of one task slot (`Wake` impl above); it holds its cell
+/// weakly, so a retained clone never pins an old generation.
+pub(crate) struct GateWaker {
+    pub(crate) cell: Weak<ActivationCell>,
+    pub(crate) id: TaskSlot,
+}
+
+/// A role's route into the gate: unroutable routes poll ungated.
+impl WorkRoute {
+    pub(crate) fn routable(&self) -> bool {
+        let gate = self.cell.lock();
+        gate.account_slot_by_owner(self.owner)
+            .is_some_and(|slot| gate.accounts[slot].committed && !gate.accounts[slot].retired)
+    }
+}
+
+impl ActivationCell {
+    /// Stages one Client route onto the shared Client account (weight 1).
+    /// The stage is a COUNT, not a flag: each Client boot adds one, so a
+    /// later failed boot's unstage can never erase the evidence of another
+    /// still-staged (or already committed) Client. The boot-acceptance
+    /// `commit(Owner::Client)` makes the account routable.
+    pub(crate) fn stage_client(self: &Arc<Self>) -> WorkRoute {
+        self.run(|gate| {
+            gate.staged_clients = gate.staged_clients.saturating_add(1);
+            if gate.active {
+                gate.ensure_client_locked();
+            }
+        });
+        WorkRoute {
+            cell: Arc::clone(self),
+            owner: Owner::Client,
+        }
+    }
+
+    /// Stages one explicit-weight Server route; activates the gate.
+    pub(crate) fn stage_server(
+        self: &Arc<Self>,
+        instance: u64,
+        weight: NonZeroU32,
+    ) -> Result<WorkRoute, BudgetError> {
+        let owner = Owner::Server(instance);
+        let staged = self.run(|gate| {
+            // Capacity: live Server records (never a tombstone) + staged.
+            let servers = gate
+                .accounts
+                .iter()
+                .filter(|a| matches!(a.owner, Owner::Server(_)) && gate.live(a))
+                .count()
+                + gate.staged_servers.len();
+            if servers >= MAX_WORK_ACCOUNTS - 1 {
+                return Err(BudgetError::WorkAccountCapacity);
+            }
+            // A Server instance is unique: never stage a duplicate route.
+            if gate.staged_servers.iter().any(|(o, _)| *o == owner)
+                || gate
+                    .accounts
+                    .iter()
+                    .any(|a| a.owner == owner && gate.live(a))
+            {
+                return Err(BudgetError::WorkAccountCapacity);
+            }
+            gate.staged_servers.push((owner, weight.get()));
+            gate.activate_locked();
+            Ok(())
+        });
+        staged.map(|()| WorkRoute {
+            cell: Arc::clone(self),
+            owner,
+        })
+    }
+
+    /// Kind-aware unstage (DECISION C): a failed SERVER boot releases its
+    /// staged slot/cap; a failed CLIENT boot only releases its own stage
+    /// count — it never retires the shared Client account nor clears the
+    /// staging of another (or a committed) Client boot.
+    pub(crate) fn unstage(self: &Arc<Self>, owner: Owner) {
+        match owner {
+            Owner::Server(_) => {
+                self.run(|gate| gate.staged_servers.retain(|(o, _)| *o != owner));
+                self.retire(owner);
+            }
+            Owner::Client => self.run(|gate| {
+                gate.staged_clients = gate.staged_clients.saturating_sub(1);
+            }),
+        }
+    }
+
+    /// The single boot commit point: the caller accepted the boot message.
+    pub(crate) fn commit(self: &Arc<Self>, owner: Owner) {
+        self.run(|gate| {
+            // The acceptance is remembered for the WHOLE generation: with no
+            // Client account yet, the account created later inherits it.
+            if owner == Owner::Client {
+                gate.client_committed = true;
+            }
+            if let Some(slot) = gate.account_slot_by_owner(owner) {
+                gate.accounts[slot].committed = true;
+            }
+        });
+    }
+
+    /// Retires an account: closes routing, refunds selected-unstarted
+    /// grants and forwards its tasks' retained wakers.
+    pub(crate) fn retire(self: &Arc<Self>, owner: Owner) {
+        self.with_dispatch(|gate| {
+            let (mut notify, mut stale) = (Vec::new(), Vec::new());
+            if let Some(slot) = gate.account_slot_by_owner(owner) {
+                gate.retire_locked(slot, &mut notify, &mut stale);
+            }
+            ((), notify, stale)
+        });
+    }
+
+    /// The exact test-visible counters, or zeros while nothing is gated.
+    #[cfg(test)]
+    pub(crate) fn counters(&self) -> GateCounters {
+        self.lock().counters
+    }
+
+    /// Test-only: the exact count of LIVE registered task records of the
+    /// gate (`generation > 0 && !reclaimed`), so a stop/join/restart fixture
+    /// proves no stale registration survives without cumulative deltas.
+    #[cfg(test)]
+    pub(crate) fn active_roots(&self) -> usize {
+        self.lock().active_tasks()
+    }
+
+    /// The fixed-point service of the owner's account (test oracle).
+    #[cfg(test)]
+    pub(crate) fn service_of(self: &Arc<Self>, owner: Owner) -> Option<u128> {
+        let gate = self.lock();
+        let slot = gate.account_slot_by_owner(owner)?;
+        // The core returns `None` for an unregistered account.
+        gate.sched.service(gate.accounts[slot].core)
+    }
+
+    /// Test-only aggregate: the exact summed service of every LIVE account.
+    /// Server instance owners are `next_instance()`-assigned and not
+    /// predictable from a fixture, so the whole-cell sum is the usable
+    /// production-level oracle; the fold is saturating, never wrapping.
+    #[cfg(test)]
+    pub(crate) fn service_total(&self) -> u128 {
+        let gate = self.lock();
+        gate.accounts
+            .iter()
+            .filter(|account| gate.live(account))
+            .fold(0u128, |sum, account| {
+                sum.saturating_add(gate.sched.service(account.core).unwrap_or(0))
+            })
+    }
+}
+
+/// One acquired poll turn: owns exactly one grant and one lane slot.
+/// Dropping it before `start` refunds the reservation and releases the
+/// slot; the caller builds the inner `Context` BEFORE calling `start`.
+pub(crate) struct OwnedPollGuard {
+    cell: Arc<ActivationCell>,
+    id: TaskSlot,
+    token: u64,
+    armed: bool,
+    started: bool,
+}
+
+impl OwnedPollGuard {
+    /// The gate waker for the inner future's `Context`; never the
+    /// executor's waker.
+    pub(crate) fn gate_waker(&self) -> Waker {
+        self.cell.gate_waker_of(self.id)
+    }
+
+    /// Consumes this turn into a [`PollingGuard`]. `start_turn` is the ONE
+    /// `Selected -> Polling` transition under the gate lock: if it loses a
+    /// race to retirement it returns a guard whose [`PollingGuard::won`]
+    /// is `false` (the grant was refunded by the retirement itself, and
+    /// neither drop of this turn nor of the guard refunds or settles).
+    pub(crate) fn start(mut self) -> PollingGuard {
+        let won = self.armed && self.cell.start_turn(self.id, self.token);
+        // Consumed: `Drop` refunds only an unconsumed turn, and a lost
+        // race was already refunded by the retirement itself.
+        self.started = true;
+        PollingGuard {
+            cell: Arc::clone(&self.cell),
+            id: self.id,
+            token: self.token,
+            settled: !won,
+            at: now(),
+        }
+    }
+}
+
+impl Drop for OwnedPollGuard {
+    fn drop(&mut self) {
+        if !self.started {
+            self.cell.refund_turn(self.id, self.token);
+        }
+    }
+}
+
+/// A started grant: settles the measured elapsed poll wall-time exactly
+/// once, quantized to at least one nanosecond tick, on `finish_pending`,
+/// `finish_ready` or `drop` (unwind included).
+pub(crate) struct PollingGuard {
+    cell: Arc<ActivationCell>,
+    id: TaskSlot,
+    token: u64,
+    settled: bool,
+    at: Instant,
+}
+
+impl PollingGuard {
+    /// Whether the start won the `Selected -> Polling` transition. A lost
+    /// race means the grant was refunded by retirement: never settle, and
+    /// never poll under the gate waker.
+    pub(crate) fn won(&self) -> bool {
+        !self.settled
+    }
+
+    /// Settles: requeues iff one wake is pending, otherwise the task goes
+    /// idle; the slot releases and eligible work dispatches.
+    pub(crate) fn finish_pending(mut self) {
+        self.settle(true);
+    }
+
+    /// Settles as terminal; any pending wake is cleared before the release
+    /// and redispatch, so a self-wake cannot requeue the task.
+    pub(crate) fn finish_ready(mut self) {
+        self.settle(false);
+    }
+
+    fn settle(&mut self, pending_request: bool) {
+        if self.settled {
+            return;
+        }
+        self.settled = true;
+        let elapsed = (now() - self.at).as_nanos().min(u64::MAX as u128) as u64;
+        let cost = elapsed.max(1);
+        self.cell
+            .settle_turn(self.id, self.token, cost, pending_request);
+    }
+}
+
+impl Drop for PollingGuard {
+    fn drop(&mut self) {
+        self.settle(false);
+    }
+}

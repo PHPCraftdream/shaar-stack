@@ -325,13 +325,24 @@ pub(in crate::startup::facade) async fn await_register_release() {
         .expect("the register gate is not poisoned")
         .take();
     if let Some(receiver) = receiver {
+        REGISTER_GATE_ENTRIES.fetch_add(1, Ordering::SeqCst);
         let _ = receiver.await;
     }
+}
+
+/// The armed-gate entry receipts observed so far (test-only getter).
+#[cfg(test)]
+pub(in crate::startup::facade) fn register_gate_entries() -> usize {
+    REGISTER_GATE_ENTRIES.load(Ordering::SeqCst)
 }
 
 /// The test gate that parks `spawn` before its admission, so a test can
 /// prove that nothing (supervisor, host, runtime) starts before admission.
 static REGISTER_GATE: Mutex<Option<oneshot::Receiver<()>>> = Mutex::new(None);
+/// Receipts that an ARMED register gate was actually entered: incremented
+/// exactly when `await_register_release` takes a live receiver and parks, so
+/// a test proves the spawn deterministically parked BEFORE its admission.
+pub(in crate::startup::facade) static REGISTER_GATE_ENTRIES: AtomicUsize = AtomicUsize::new(0);
 
 /// Arms the admission gate; the next `spawn` parks until it is released.
 pub(in crate::startup::facade) fn hold_register_gate(receiver: oneshot::Receiver<()>) {

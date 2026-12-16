@@ -115,7 +115,7 @@ impl Maintenance {
         // SDK child: capture the role's sink now (this constructor runs inside the
         // wrapped startup task) and carry it into the maintenance task's polls, so
         // its `emit` lines reach the same sink; JoinHandle ownership is unchanged.
-        let task = tokio::spawn(SinkContext::capture().wrap(async move {
+        let task = tokio::spawn(SinkContext::capture().wrap_worker(async move {
             // A fault unwinds only to the poll-boundary containment below, so
             // the owner is always handed back for the joined close.
             let mut owner = owner;

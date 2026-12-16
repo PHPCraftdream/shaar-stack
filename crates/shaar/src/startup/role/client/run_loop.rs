@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::network::observe::SinkContext;
+use crate::startup::facade::WorkLane;
 
 /// Pause after a failed local accept (for example descriptor exhaustion, which
 /// fails again immediately): 10 ms doubling to 1 s, reset by a successful accept.
@@ -68,10 +69,13 @@ fn spawn_tcp_forward(
         let link = Arc::clone(link);
         let kind = *kind;
         let context = context.clone();
-        workers.spawn(context.wrap(async move {
-            let result = link.forward(LocalForward::Tcp(stream)).await;
-            (kind, result)
-        }));
+        workers.spawn(context.wrap_gated(
+            async move {
+                let result = link.forward(LocalForward::Tcp(stream)).await;
+                (kind, result)
+            },
+            WorkLane::Worker,
+        ));
     }
 }
 
@@ -93,10 +97,13 @@ fn spawn_tracked_forward(
             let link = Arc::clone(link);
             let kind = *kind;
             let context = context.clone();
-            workers.spawn(context.wrap(async move {
-                let result = link.forward(LocalForward::Tracked { kind, reply }).await;
-                (kind, result)
-            }));
+            workers.spawn(context.wrap_gated(
+                async move {
+                    let result = link.forward(LocalForward::Tracked { kind, reply }).await;
+                    (kind, result)
+                },
+                WorkLane::Worker,
+            ));
         }
         None => {
             let _ = reply.send(Err(ForwardError::PathUnavailable));
