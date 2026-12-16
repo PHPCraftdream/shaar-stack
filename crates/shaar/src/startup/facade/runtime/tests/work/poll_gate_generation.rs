@@ -17,7 +17,7 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::task::LocalSet;
 
-use super::super::super::generation_tests::{sized, totals};
+use super::super::super::generation_tests::totals;
 use super::super::super::probe;
 use super::super::super::{Ready, Running, Stop, spawn_with_role};
 use super::super::{WAIT, marker, pin_layout, run_child};
@@ -240,10 +240,13 @@ async fn gate_parked_role_stages_and_settles_on_the_reset_generation_child() {
         1,
         "the NEW cell activated once"
     );
+    // The child pins the private layout, which wins over the total (the
+    // total-driven split is proven by the install fixtures): the reset
+    // generation reports the pinned layout, not an unsized host.
     assert_eq!(
         probe::sizing_receipt(),
-        Some(sized(4)),
-        "the reset generation sized to the installed T=4 again"
+        Some((1, 2)),
+        "the reset generation sized its host again (pinned layout)"
     );
     // Trigger the Worker poll and observe the exact one-tick settlement on
     // the CURRENT cell (the old pre-staging behavior would have charged the
