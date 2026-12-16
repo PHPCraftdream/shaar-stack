@@ -1,8 +1,11 @@
 //! Gate-level (ActivationCell/GatedFuture seam) acceptance over the REAL
-//! adapter+core pair plus the `spawn_with_role`-level regressions, driving
-//! unit-cost covered polls through `acquire`/`start`/`finish` with the ONE
-//! `#[cfg(test)]` clock seam. Scenarios needing an ISOLATED thread-total
-//! install or a real socket `Client::start` stay child-process extensions.
+//! adapter+core pair, driving unit-cost covered polls through
+//! `acquire`/`start`/`finish` with the ONE `#[cfg(test)]` clock seam.
+//! These fixtures own their LOCAL cells and never touch the process-global
+//! generation. The spawn-level (`spawn_with_role`) receipt cases — fairness
+//! and remainder drivers, disabled paths, boot cancellation, and every
+//! scenario needing an ISOLATED thread-total install — stay in the
+//! production module `poll_gate_production`.
 
 use std::future::Future;
 use std::num::NonZeroU32;
@@ -14,11 +17,9 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
 use crate::network::observe::SinkContext;
-use crate::startup::facade::budget::BudgetError;
-use crate::startup::facade::budget::set_test_clock;
-use crate::startup::facade::{
-    ActivationCell, OwnedPollGuard, Owner, TaskHandle, WorkLane, WorkRole, WorkRoute, now,
-};
+use crate::startup::facade::budget::{ActivationCell, Owner, WorkRoute, now};
+use crate::startup::facade::budget::{set_test_clock, BudgetError, MAX_WORK_TASKS};
+use crate::startup::facade::WorkLane;
 
 const UNIT: u128 = 1u128 << 64;
 
@@ -98,8 +99,10 @@ impl Future for Probe {
     }
 }
 
-/// An inner source that SELF-WAKES through the gate waker and then PANICS
-/// on its first covered poll: the real unwind path through `PollingGuard`.
+/// An inner source that SELF-WAKES through the gate waker, pins the test
+/// clock two ticks ahead, and then PANICS on its first covered poll: the
+/// real unwind path through `PollingGuard` with a DETERMINISTIC measured
+/// cost, never wall-clock time.
 struct PanicProbe {
     polls: Arc<AtomicUsize>,
 }
@@ -111,147 +114,21 @@ impl Future for PanicProbe {
         self.get_mut().polls.fetch_add(1, Ordering::SeqCst);
         // A genuine self-wake from inside the covered poll.
         cx.waker().wake_by_ref();
+        // Two pinned ticks: the unwind settlement must charge EXACTLY this
+        // measured cost, strictly above the untouched one-tick reservation.
+        let ticked = now()
+            .checked_add(Duration::from_nanos(2))
+            .expect("the test clock advances");
+        set_test_clock(Some(ticked));
         panic!("the covered poll unwinds after its self-wake");
     }
 }
 
-/// Pins the test clock and drives `polls` unit-cost covered polls through
-/// the REAL adapter and core, following the HAND-DERIVED weighted
-/// sequence: the caller hands over the already-selected opening grant
-/// (index 0), and each later index must acquire the exact handle the
-/// weighted dispatcher selected at the previous release (`Ready`, never a
-/// retry). Each turn wakes its OWN gate waker DURING `Polling` exactly
-/// once, advances the ONE test clock by one tick, and finishes pending,
-/// exercising both the wake-pending requeue and the weighted dispatch.
-fn drive_weighted_polls(
-    cell: &Arc<ActivationCell>,
-    first_grant: Option<OwnedPollGuard>,
-    handles: &[TaskHandle],
-    expected: &dyn Fn(usize) -> usize,
-    polls: usize,
-) {
-    let mut carried = first_grant;
-    for index in 0..polls {
-        let guard = match carried.take() {
-            Some(guard) => guard, // the pre-selected opening grant
-            None => match cell.acquire(&handles[expected(index)], WorkLane::Worker, &Waker::noop())
-            {
-                Poll::Ready(guard) => guard,
-                Poll::Pending => panic!("grant {index}: wrong handle selected"),
-            },
-        };
-        let gate_waker = guard.gate_waker();
-        set_test_clock(Some(Instant::now()));
-        let polling = guard.start();
-        // The ONE wake DURING Polling: exactly one pending bit, so the
-        // settle requeues once and the release dispatches the next
-        // weighted-eligible grant.
-        gate_waker.wake_by_ref();
-        let ticked = now()
-            .checked_add(Duration::from_nanos(1))
-            .expect("the test clock advances");
-        set_test_clock(Some(ticked));
-        polling.finish_pending();
-    }
-    set_test_clock(None);
-}
-
-/// DECISION D: the production-adapter fairness fixture over the SAME core.
-/// Three accounts of weights 1024, 1, 1 and unit-cost Worker polls: the
-/// hand-derived oracle for 3,079 grants (the opening heavy tie win plus
-/// three full rotations of 1,026) is exactly 3,073/3/3; round-robin or a
-/// poll-count scheduler, or truncation without the remainder carry, fails.
-#[test]
-fn adapter_fairness_rotation_matches_the_core_oracle() {
-    let cell = Arc::new(ActivationCell::new(1));
-    let heavy = server_route(&cell, 21, 1024);
-    let light_b = server_route(&cell, 22, 1);
-    let light_c = server_route(&cell, 23, 1);
-    cell.commit(heavy.owner);
-    cell.commit(light_b.owner);
-    cell.commit(light_c.owner);
-    let heavy_handle = cell.register(&heavy, WorkLane::Worker).expect("registered");
-    let b_handle = cell
-        .register(&light_b, WorkLane::Worker)
-        .expect("registered");
-    let c_handle = cell
-        .register(&light_c, WorkLane::Worker)
-        .expect("registered");
-    // Opening heavy grant selected first; B and C queue once while heavy
-    // holds the single slot (never by acquiring all before selection).
-    let first_grant = match cell.acquire(&heavy_handle, WorkLane::Worker, &Waker::noop()) {
-        Poll::Ready(guard) => guard,
-        Poll::Pending => panic!("the free slot selected the weight-1024 account at once"),
-    };
-    assert!(
-        matches!(
-            cell.acquire(&b_handle, WorkLane::Worker, &Waker::noop()),
-            Poll::Pending
-        ),
-        "B queues behind the heavy grant"
-    );
-    assert!(
-        matches!(
-            cell.acquire(&c_handle, WorkLane::Worker, &Waker::noop()),
-            Poll::Pending
-        ),
-        "C queues behind the heavy grant"
-    );
-    let handles = [heavy_handle, b_handle, c_handle];
-    // Oracle: grant 0 is heavy; index i > 0 has position (i-1) % 1026:
-    // 0 => B, 1 => C, else heavy — three full rotations over 3,079 grants.
-    drive_weighted_polls(
-        &cell,
-        Some(first_grant),
-        &handles,
-        &|index| {
-            if index == 0 {
-                0
-            } else {
-                match (index - 1) % 1026 {
-                    0 => 1,
-                    1 => 2,
-                    _ => 0,
-                }
-            }
-        },
-        3079,
-    );
-    assert_eq!(cell.counters().grants, 3079, "exactly 3,079 grants");
-    assert_eq!(cell.service_of(heavy.owner), Some(3073 * (UNIT / 1024)));
-    assert_eq!(cell.service_of(light_b.owner), Some(3 * UNIT));
-    assert_eq!(cell.service_of(light_c.owner), Some(3 * UNIT));
-    drop(handles);
-}
-
-/// DECISION D (remainder): three one-tick grants at weight 3 accumulate
-/// EXACTLY one UNIT through the production adapter, via the SAME driver
-/// (opening grant selected; later turns requeue via the during-poll wake).
-#[test]
-fn adapter_weight_three_remainder_accumulates_exactly_unit() {
-    let cell = Arc::new(ActivationCell::new(1));
-    let route = server_route(&cell, 24, 3);
-    cell.commit(route.owner);
-    let handle = cell.register(&route, WorkLane::Worker).expect("registered");
-    let first_grant = match cell.acquire(&handle, WorkLane::Worker, &Waker::noop()) {
-        Poll::Ready(guard) => guard,
-        Poll::Pending => panic!("the free slot selected the only task at once"),
-    };
-    drive_weighted_polls(&cell, Some(first_grant), &[handle], &|_| 0, 3);
-    assert_eq!(cell.counters().grants, 3, "three grants");
-    assert_eq!(
-        cell.service_of(route.owner),
-        Some(UNIT),
-        "the remainder carry makes three weight-3 ticks exactly one UNIT"
-    );
-    drop(handle);
-    assert_eq!(cell.service_of(route.owner), None, "the account freed");
-}
-
 /// A REAL self-waking panicking poll: the covered future wakes its own
-/// gate waker and then unwinds. The unwind settles the measured poll cost
-/// exactly once (strictly above the untouched one-tick reservation); the
-/// grant counter proves no requeue, and the account tombstones on drop.
+/// gate waker and then unwinds. With the test clock pinned, the unwind
+/// settles the measured poll cost EXACTLY (two pinned ticks, strictly
+/// above the untouched one-tick reservation); the grant counter proves no
+/// requeue, and the wrapper drop retires the account.
 #[test]
 fn self_waking_panic_poll_settles_measured_charge_above_reservation() {
     let cell = Arc::new(ActivationCell::new(1));
@@ -268,9 +145,14 @@ fn self_waking_panic_poll_settles_measured_charge_above_reservation() {
             .wrap_gated(probe, WorkLane::Worker),
     );
     let before = cell.counters();
+    // Pin the clock so the guard's start reads a deterministic instant.
+    set_test_clock(Some(Instant::now()));
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _ = gated.as_mut().poll(&mut executor);
     }));
+    // The test clock resets even when the catch returned an error: a pinned
+    // clock must never leak to sibling tests.
+    set_test_clock(None);
     assert!(outcome.is_err(), "the covered poll really unwinds");
     assert_eq!(polls.load(Ordering::SeqCst), 1, "polled exactly once");
     assert_eq!(
@@ -278,96 +160,31 @@ fn self_waking_panic_poll_settles_measured_charge_above_reservation() {
         before.grants + 1,
         "one grant, never a requeue after the unwind"
     );
-    assert!(
-        cell.service_of(route.owner).expect("still live") >= UNIT,
-        "the measured charge exceeds the untouched reservation"
-    );
-    drop(gated);
-    assert_eq!(cell.service_of(route.owner), None, "freed after the drop");
-}
-
-/// Both disabled paths allocate nothing AT THE SPAWN LEVEL: a role with no
-/// route and an unweighted Server role register and grant NOTHING. Counters
-/// are asserted as deltas, so the shared global cell's state never matters.
-#[tokio::test]
-async fn spawn_disabled_paths_allocate_nothing() {
-    use super::super::super::{Ready, Stop, spawn, spawn_with_role};
-    let before = super::super::super::generation::work::counters();
-    // (a) No explicit weight at all: the test three-argument admission.
-    let mut running = spawn(
-        "gate-disabled-none",
-        None,
-        move |_stop: Stop, mut ready: Ready<()>| async move {
-            ready.announce(Ok(()));
-            Ok(())
-        },
-    )
-    .await
-    .expect("the no-role role starts");
-    assert!(
-        tokio::time::timeout(super::super::WAIT, running.wait())
-            .await
-            .expect("the no-role role joins in time")
-            .is_ok()
-    );
-    // (b) An explicit-role Server WITHOUT a weight stays ungated: no route.
-    let mut unweighted = spawn_with_role(
-        "gate-disabled-server",
-        None,
-        WorkRole::Server {
-            explicit_weight: None,
-        },
-        move |_stop: Stop, mut ready: Ready<()>| async move {
-            ready.announce(Ok(()));
-            Ok(())
-        },
-    )
-    .await
-    .expect("the default-weight Server starts");
-    assert!(
-        tokio::time::timeout(super::super::WAIT, unweighted.wait())
-            .await
-            .expect("the unweighted Server joins in time")
-            .is_ok()
-    );
-    let after = super::super::super::generation::work::counters();
-    assert_eq!(after.registrations, before.registrations, "no registration");
-    assert_eq!(after.grants, before.grants, "no grant");
+    // Oracle: the probe pinned the clock two ticks past the guard's start,
+    // so the settled service is exactly 2 * UNIT — never more, never the
+    // refunded one-tick reservation (a wall-clock settle here was the
+    // round-2 flake).
     assert_eq!(
-        after.ungated_fail_open, before.ungated_fail_open,
-        "no fail-open"
+        cell.service_of(route.owner),
+        Some(2 * UNIT),
+        "exactly the measured two ticks, above the untouched reservation"
     );
-}
-
-/// A failed boot at the REAL boot receiver: the build announces an error,
-/// `spawn_with_role` surfaces it, and no gated task was registered or
-/// granted (the staged account never became routable).
-#[tokio::test]
-async fn failed_boot_receiver_cancels_the_staged_reservation() {
-    use super::super::super::{Ready, Stop, spawn_with_role};
-    let before = super::super::super::generation::work::counters();
-    let outcome = spawn_with_role(
-        "gate-boot-cancel",
-        None,
-        WorkRole::Server {
-            explicit_weight: Some(weight(1)),
-        },
-        move |_stop: Stop, mut ready: Ready<()>| async move {
-            ready.announce(Err(crate::startup::facade::SdkError::Setup("boot refused")));
-            Ok(())
-        },
-    )
-    .await;
-    assert!(outcome.is_err(), "the failed boot surfaces its typed error");
-    let after = super::super::super::generation::work::counters();
-    assert_eq!(after.registrations, before.registrations, "no registration");
-    assert_eq!(after.grants, before.grants, "no grant");
+    assert!(2 * UNIT > UNIT, "strictly above the untouched reservation");
+    // ORACLE CLEANUP: the wrapper holds only a route clone — dropping it
+    // does NOT retire the account (there is no TaskHandle and no retirement
+    // on wrapper drop). Retirement is the EXPLICIT `retire` at this point;
+    // the wrapper drops afterwards, and only then must the tombstone
+    // answer nothing, proving the unwind left no live lease behind.
+    cell.retire(route.owner);
+    drop(gated);
+    assert_eq!(cell.service_of(route.owner), None, "freed after the retire and the drop");
 }
 
 /// Both disabled paths allocate no scheduler world IN A LOCAL CELL: a cell
 /// that never saw an explicit-weight Server has zero allocations and
 /// registrations. The GLOBAL receipt stays unasserted: in-process tests
-/// share the one cell and would contaminate counters.
+/// share the one cell and would contaminate counters — that receipt is the
+/// production module's isolated child-process cases.
 #[test]
 fn disabled_gate_paths_allocate_nothing() {
     let cell = Arc::new(ActivationCell::new(1));
@@ -548,7 +365,7 @@ fn covered_polls_settle_measured_cost() {
     let server = server_route(&cell, 7, 1);
     cell.commit(server.owner);
     let mut executor = Context::from_waker(&Waker::noop());
-    let (probe, polls, _saw_executor, _gate_waker) = Probe::new(Waker::noop().clone());
+    let (probe, polls, _saw_executor, _gate_waker) = Probe::new(Waker::noop());
     let mut gated = Box::pin(
         SinkContext::from_sink_option(None)
             .for_work(Some(server.clone()))
@@ -629,13 +446,13 @@ fn fail_open_task_polls_ungated_exactly_once() {
     let server = server_route(&cell, 9, 1);
     cell.commit(server.owner);
     let mut handles = Vec::new();
-    for _ in 0..crate::startup::facade::MAX_WORK_TASKS {
+    for _ in 0..MAX_WORK_TASKS {
         handles.push(cell.register(&server, WorkLane::Worker));
     }
     assert!(handles.iter().all(|h| h.is_some()), "the arena admits all");
     let before = cell.counters();
     let mut executor = Context::from_waker(&Waker::noop());
-    let (probe, polls, saw_executor, _gate_waker) = Probe::new(Waker::noop().clone());
+    let (probe, polls, saw_executor, _gate_waker) = Probe::new(Waker::noop());
     let mut gated = Box::pin(
         SinkContext::from_sink_option(None)
             .for_work(Some(server.clone()))
@@ -742,6 +559,51 @@ fn retirement_and_start_race_at_a_barrier_stays_single_owner() {
     );
 }
 
+/// The two wake kinds asserted INDEPENDENTLY (the adapter-level wake-pair
+/// fixture cannot be edited, so the pre-start arm is a separate local
+/// fixture here): a wake BEFORE `start()`, ALONE, is consumed by the
+/// imminent poll — no extra grant at that point — and the queued loser
+/// receives EXACTLY ONE grant after the settle. A driver that granted on
+/// the pre-start wake, or dispatched the loser twice, fails the exact
+/// counters.
+#[test]
+fn pre_start_wake_alone_is_consumed_and_grants_the_loser_once() {
+    let cell = Arc::new(ActivationCell::new(1));
+    let route = server_route(&cell, 12, 1);
+    cell.commit(route.owner);
+    let handle = cell
+        .register(&route, WorkLane::Worker)
+        .expect("registered");
+    let guard = match cell.acquire(&handle, WorkLane::Worker, &Waker::noop()) {
+        Poll::Ready(guard) => guard,
+        Poll::Pending => panic!("the only queued task is selected immediately"),
+    };
+    let loser = cell.register(&route, WorkLane::Worker).expect("registered");
+    assert!(matches!(
+        cell.acquire(&loser, WorkLane::Worker, &Waker::noop()),
+        Poll::Pending
+    ));
+    let before = cell.counters();
+    // ONE wake before start, alone: consumed by the imminent poll.
+    guard.gate_waker().wake_by_ref();
+    assert_eq!(
+        cell.counters().grants,
+        before.grants,
+        "the pre-start wake granted nothing extra"
+    );
+    guard.start().finish_ready();
+    let after = cell.counters();
+    assert_eq!(
+        after.grants,
+        before.grants + 1,
+        "the loser was dispatched exactly once"
+    );
+    assert!(matches!(
+        cell.acquire(&loser, WorkLane::Worker, &Waker::noop()),
+        Poll::Ready(_)
+    ));
+}
+
 /// A task beyond the task-arena bound runs ungated once, and the next
 /// registration after a free is gated again.
 #[test]
@@ -751,7 +613,7 @@ fn arena_full_fails_open_once() {
     cell.commit(server.owner);
     let route = &server;
     let mut handles = Vec::new();
-    for _ in 0..crate::startup::facade::MAX_WORK_TASKS {
+    for _ in 0..MAX_WORK_TASKS {
         handles.push(cell.register(route, WorkLane::Worker));
     }
     assert!(handles.iter().all(|h| h.is_some()), "the arena admits all");

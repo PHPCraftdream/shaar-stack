@@ -12,7 +12,11 @@ use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::startup::facade::budget::work::runtime::ActivationCell;
-use crate::startup::facade::budget::{BudgetError, GateCounters, WorkRole, WorkRoute};
+#[cfg(test)]
+use crate::startup::facade::budget::GateCounters;
+#[cfg(test)]
+use crate::startup::facade::budget::Owner;
+use crate::startup::facade::budget::{BudgetError, WorkRole, WorkRoute};
 
 /// Monotonic allocator of Server owner instances.
 static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
@@ -156,7 +160,7 @@ pub(crate) fn reset_activation() {
         let workers = super::sized_to_total(total, parallelism)
             .map(|(workers, _)| workers)
             .unwrap_or_else(|_| (total.saturating_sub(2) / 2).max(1));
-        ActivationCell::new(workers)
+        Arc::new(ActivationCell::new(workers))
     });
 }
 
@@ -168,4 +172,43 @@ pub(crate) fn counters() -> GateCounters {
         .as_ref()
         .map(|cell| cell.counters())
         .unwrap_or_default()
+}
+
+/// Test-only exact service oracle for ONE owner's account, read from the
+/// CURRENT generation's cell (`None` while nothing is gated or the account
+/// is unregistered).
+#[cfg(test)]
+pub(crate) fn service_of(owner: Owner) -> Option<u128> {
+    WORK.lock()
+        .expect("the work cell is not poisoned")
+        .as_ref()
+        .and_then(|cell| cell.service_of(owner))
+}
+
+/// Test-only aggregate: the exact summed service of every live account of
+/// the CURRENT cell. Server instance owners are `next_instance()`-assigned
+/// and not predictable from a fixture, so the whole-cell sum is the usable
+/// production-level oracle; the underlying fold is saturating. No identity
+/// or secret data is exposed — fixed-point service numbers only.
+#[cfg(test)]
+pub(crate) fn service_total() -> u128 {
+    WORK.lock()
+        .expect("the work cell is not poisoned")
+        .as_ref()
+        .map(|cell| cell.service_total())
+        .unwrap_or(0)
+}
+
+/// Test-only: the exact count of LIVE registered task records of the
+/// CURRENT generation's cell (`generation > 0 && !reclaimed`), so a
+/// stop/join/restart fixture proves no stale registration survives the
+/// generation reset — cumulative counters cannot, because the reset
+/// replaces the cell (and zeroes its counters).
+#[cfg(test)]
+pub(crate) fn active_roots() -> usize {
+    WORK.lock()
+        .expect("the work cell is not poisoned")
+        .as_ref()
+        .map(|cell| cell.active_roots())
+        .unwrap_or(0)
 }

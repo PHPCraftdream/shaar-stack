@@ -113,6 +113,10 @@ fn lock() -> std::sync::MutexGuard<'static, Option<GenInner>> {
 
 pub(super) mod work;
 
+mod sizing;
+pub(crate) use sizing::layout_for_total;
+pub(super) use sizing::{TotalTooSmall, sized_to_total};
+
 /// Installs a crate-internal process thread total; `false` when a different
 /// total was already configured. Called only from the budget install under
 /// the budget singleton mutex, so it never races a competing value.
@@ -120,64 +124,10 @@ pub(crate) fn configure_total_threads(total: usize) -> bool {
     work::install_total(total)
 }
 
-/// The private test layout: supervisor=1, host=1, one worker, two blocking
-/// slots — the whole SDK topology then fits a five-live-thread ceiling.
-fn test_layout() -> Option<(usize, usize)> {
-    work::test_layout()
-}
-
-/// The typed failure of a configured thread total: below the minimum four
-/// (supervisor + host, one worker, one blocking slot).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct TotalTooSmall;
-
-/// The worker/blocking sizing for one shared runtime (module documentation).
-fn sizing() -> Result<(usize, usize), TotalTooSmall> {
-    test_layout().map_or_else(
-        || {
-            let parallelism = std::thread::available_parallelism()
-                .map(|count| count.get())
-                .unwrap_or(1);
-            let configured = work::configured_total();
-            match configured {
-                Some(total) => sized_to_total(total, parallelism),
-                None => Ok((parallelism, parallelism.min(4))),
-            }
-        },
-        Ok,
-    )
-}
-
-/// Checked wide-math split of a configured total `T`; totals below the
-/// minimum four are rejected with [`TotalTooSmall`].
-pub(super) fn sized_to_total(
-    total: usize,
-    parallelism: usize,
-) -> Result<(usize, usize), TotalTooSmall> {
-    let wide = total as u128;
-    let reserved = 2u128;
-    if wide < reserved + 2 {
-        return Err(TotalTooSmall);
-    }
-    let share = (wide - reserved).div_ceil(2);
-    let workers = (parallelism as u128).min(share);
-    let blocking = (wide - reserved - workers).min(512);
-    Ok((workers as usize, blocking as usize))
-}
-
-/// Shared checked split of the configured total: supervisor and host are
-/// reserved, then the remaining worker/blocking budget is sized once.
-pub(crate) fn layout_for_total(total: u32) -> Result<(usize, usize), TotalTooSmall> {
-    let parallelism = std::thread::available_parallelism()
-        .map(|count| count.get())
-        .unwrap_or(1);
-    sized_to_total(total as usize, parallelism)
-}
-
 /// Starts the host thread under the generation lock.
 fn ensure_host(inner: &mut GenInner) -> Result<(), SdkError> {
-    let (workers, blocking) =
-        sizing().map_err(|_| SdkError::Setup("the configured thread total is too small"))?;
+    let (workers, blocking) = sizing::sizing()
+        .map_err(|_| SdkError::Setup("the configured thread total is too small"))?;
     let supervisor_tx = reaping::supervisor()?;
     #[cfg(test)]
     if probe::host_spawn_forced_to_fail() {
@@ -401,8 +351,15 @@ pub(super) fn current_generation_id_for_test() -> u64 {
 }
 
 /// Admits one boot job: waits out a drain, keeps one host alive; `Err` when
-/// the infrastructure cannot be provided.
-pub(super) async fn admit(mut job: Option<RoleTask>, lease: &Arc<Lease>) -> Result<(), SdkError> {
+/// the infrastructure cannot be provided. `stage` runs inside the SAME
+/// critical section that stamps the lease (re-invoked after a drain wait),
+/// so work-gate staging can never observe a generation older than the one
+/// that admits the job.
+pub(super) async fn admit(
+    mut job: Option<RoleTask>,
+    lease: &Arc<Lease>,
+    mut stage: impl FnMut() -> Result<(), SdkError>,
+) -> Result<(), SdkError> {
     loop {
         // All reads/mutations under the generation mutex happen here; the
         // guard ends before any await.
@@ -415,6 +372,9 @@ pub(super) async fn admit(mut job: Option<RoleTask>, lease: &Arc<Lease>) -> Resu
                 probe::note_admission_drain_poll();
                 Action::WaitDrain(inner.generation_id)
             } else {
+                // Staged before the stamp: a refusal (the typed account cap)
+                // neither spins up a host nor consumes a generation start.
+                stage()?;
                 if inner.factory.is_none() {
                     ensure_host(inner)?;
                 }

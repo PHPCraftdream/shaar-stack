@@ -34,7 +34,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use futures::FutureExt;
 use tokio::sync::oneshot;
@@ -299,33 +299,51 @@ where
     let (boot_tx, boot_rx) = oneshot::channel::<Boot<R>>();
     let (done_tx, done_rx) = oneshot::channel();
     let (joined_tx, joined_rx) = oneshot::channel();
-    // Work-gate admission BEFORE scheduling the root: the only new refusal
-    // (the typed account cap) surfaces here; `None` routes nothing.
-    let work_route = generation::work::admit_role(role).map_err(SdkError::Budget)?;
-    // DECISION C: the staged route is held by a guard — a drop before the
-    // commit (a failed `admit`, a failed or cancelled boot, a dropped
-    // pending start future) unstages it, so no failed boot leaves a
-    // reservation counting against the 64-Server cap, and a failed Client
-    // boot never retires the shared Client account (unstage is kind-aware).
-    let mut staged = work_route.map(generation::work::StagedRouteGuard::new);
-    let work_route = staged.route();
-    let retire = match (role, work_route.as_ref()) {
-        (
-            Some(WorkRole::Server {
-                explicit_weight: Some(_),
-            }),
-            Some(route),
-        ) => Some(route.clone()),
-        _ => None,
-    };
+    // Work-gate admission happens INSIDE `generation::admit`'s critical
+    // admission step (the one that stamps the generation lease): the only
+    // new refusal (the typed account cap) surfaces there, and a reset can
+    // never separate the staged route from the generation that admits it.
     // This role's own cleanup queue: the F2 per-role facility. It is
     // attached to the role's composite sink context and entered around every
     // role poll and blocking closure, so each role owns exactly one queue.
     let queue = crate::network::cleanup::new_queue();
     let drain_queue = queue.clone();
-    let context = SinkContext::from_sink_option(sink)
-        .for_role(queue)
-        .for_work(work_route.clone());
+    // DECISION C: the staged route is held by a guard — a drop before the
+    // commit (a failed `admit`, a failed or cancelled boot, a dropped
+    // pending start future) unstages it, so no failed boot leaves a
+    // reservation counting against the 64-Server cap, and a failed Client
+    // boot never retires the shared Client account (unstage is kind-aware).
+    // A retry of `admit` after a drain wait releases the earlier staging
+    // first, so a refused or repeated stage never double-counts. The slot
+    // (not a captured local) keeps the spawn future `Send`.
+    let staged = Arc::new(Mutex::new(None));
+    // The stage callback's handle on the slot; the outer handle resolves
+    // the guard after `admit` returns.
+    let stage_slot = Arc::clone(&staged);
+    // The role's composite sink context is built by the stage callback from
+    // the admitted route and handed to the role task through this slot; the
+    // host runs the job strictly after the admission send, so it always
+    // finds the context of the admitting generation there. The stage
+    // callback moves its OWN `Arc` clone; the original stays with the job
+    // closure below (each closure holds exactly one clone).
+    let context_slot = Arc::new(Mutex::new(None));
+    let stage_context_slot = Arc::clone(&context_slot);
+    let stage = move || {
+        *stage_slot.lock().expect("the staged route slot is not poisoned") = None;
+        // `None` routes nothing: no role, an unweighted Server, or no
+        // installed thread total. A `Some` route is staged for the exact
+        // generation this critical section stamps.
+        let route = generation::work::admit_role(role).map_err(SdkError::Budget)?;
+        let context = SinkContext::from_sink_option(sink.clone())
+            .for_role(queue.clone())
+            .for_work(route.clone());
+        *stage_context_slot
+            .lock()
+            .expect("the role context slot is not poisoned") = Some(context);
+        *stage_slot.lock().expect("the staged route slot is not poisoned") =
+            route.map(generation::work::StagedRouteGuard::new);
+        Ok(())
+    };
     let lease = generation::new_lease();
     let handle_lease = Arc::clone(&lease);
     // A second handle for the admission: `admit` stamps the lease with the
@@ -341,6 +359,13 @@ where
     #[cfg(test)]
     probe::await_register_release().await;
     let job: RoleTask = Box::new(move |local: &LocalSet| {
+        // Built by the admission stage callback; the host runs the job
+        // strictly after the admission send, so this is always present.
+        let context = context_slot
+            .lock()
+            .expect("the role context slot is not poisoned")
+            .take()
+            .expect("the role context is staged before the host runs the job");
         let role_lease = RoleLease::adopt(&lease);
         local.spawn_local(async move {
             // A panicking role future — or a panicking `build` closure — is
@@ -417,14 +442,33 @@ where
             let _ = joined_tx.send(joined);
         });
     });
-    generation::admit(Some(job), &admit_lease).await?;
+    generation::admit(Some(job), &admit_lease, stage).await?;
+    // The admitted generation accepted the staged route; take the guard out
+    // of the slot and resolve the routing/retirement handles from it.
+    let mut staged = std::mem::take(
+        &mut *staged
+            .lock()
+            .expect("the staged route slot is not poisoned"),
+    );
+    let work_route = staged.as_ref().and_then(|guard| guard.route());
+    let retire = match (role, work_route.as_ref()) {
+        (
+            Some(WorkRole::Server {
+                explicit_weight: Some(_),
+            }),
+            Some(route),
+        ) => Some(route.clone()),
+        _ => None,
+    };
     match boot_rx.await {
         Ok(Ok(ready)) => {
             // The single account-live commit point: the caller accepted the
             // successful boot message; only now is the staged account
             // routable to new gated descendant polls. This also disarms
             // the staged guard, so its drop no longer unstages.
-            staged.commit();
+            if let Some(guard) = staged.as_mut() {
+                guard.commit();
+            }
             Ok(Running {
                 stop: Some(stop_tx),
                 done: Some(done_rx),

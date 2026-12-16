@@ -355,6 +355,13 @@ pub(crate) struct WorkRoute {
     pub(crate) owner: Owner,
 }
 
+/// Redacted `Debug`: the route's identity data is never printed.
+impl std::fmt::Debug for WorkRoute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkRoute").finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TaskSlot {
     pub(crate) slot: u32,
@@ -535,12 +542,36 @@ impl ActivationCell {
         self.lock().counters
     }
 
+    /// Test-only: the exact count of LIVE registered task records of the
+    /// gate (`generation > 0 && !reclaimed`), so a stop/join/restart fixture
+    /// proves no stale registration survives without cumulative deltas.
+    #[cfg(test)]
+    pub(crate) fn active_roots(&self) -> usize {
+        self.lock().active_tasks()
+    }
+
     /// The fixed-point service of the owner's account (test oracle).
     #[cfg(test)]
     pub(crate) fn service_of(self: &Arc<Self>, owner: Owner) -> Option<u128> {
         let gate = self.lock();
         let slot = gate.account_slot_by_owner(owner)?;
-        Some(gate.sched.service(gate.accounts[slot].core))
+        // The core returns `None` for an unregistered account.
+        gate.sched.service(gate.accounts[slot].core)
+    }
+
+    /// Test-only aggregate: the exact summed service of every LIVE account.
+    /// Server instance owners are `next_instance()`-assigned and not
+    /// predictable from a fixture, so the whole-cell sum is the usable
+    /// production-level oracle; the fold is saturating, never wrapping.
+    #[cfg(test)]
+    pub(crate) fn service_total(&self) -> u128 {
+        let gate = self.lock();
+        gate.accounts
+            .iter()
+            .filter(|account| gate.live(account))
+            .fold(0u128, |sum, account| {
+                sum.saturating_add(gate.sched.service(account.core).unwrap_or(0))
+            })
     }
 }
 

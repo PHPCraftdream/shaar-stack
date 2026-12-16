@@ -14,7 +14,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use crate::network::cleanup::ActivityLease;
-use crate::startup::facade::{OwnedPollGuard, PollingGuard, TaskHandle, WorkLane, WorkRoute};
+use crate::startup::facade::{TaskHandle, WorkLane, WorkRoute};
 
 /// A future whose each poll — and its destruction on completion or on
 /// cancellation — runs under one captured role context. The held activity
