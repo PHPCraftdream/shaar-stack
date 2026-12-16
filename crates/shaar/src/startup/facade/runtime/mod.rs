@@ -107,8 +107,9 @@ pub(super) struct Running<R> {
     join_taken: Option<JoinResult>,
     /// The shared lifecycle lease of this role.
     lease: Arc<Lease>,
-    /// The work-gate route of an explicit-weight Server role: dropping the
-    /// handle or requesting its stop retires that account.
+    /// The work-gate route of the unkeyed test-driver Server role: dropping the
+    /// handle or requesting its stop retires that account. A keyed Server
+    /// retires when the last clone of its route (the `RouteLease`) drops.
     retire: Option<WorkRoute>,
     pub(super) ready: R,
 }

@@ -111,6 +111,16 @@ impl WorkGate {
         key: [u8; 32],
         notify: &mut Vec<Arc<Waker>>,
     ) {
+        // The shared class is created only when a keyed task really moves
+        // home; a Polling task re-resolves its route at its own settlement.
+        let migrating = self.tasks.iter().any(|task| {
+            task.generation > 0
+                && task.route_key == Some(key)
+                && !matches!(task.state, State::Polling | State::Terminal)
+        });
+        if !migrating {
+            return;
+        }
         let Some(to_slot) = self.client_account_slot_or_create() else {
             return;
         };
