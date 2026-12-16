@@ -145,7 +145,7 @@ fn client_class_weight_two_rotates_exactly_three_units_each_child() {
         // counter already names the follow-up grant: after index 0..7 it
         // reads i + 2 (the next grant is Selected); after the terminal
         // ninth it stays at 9 — no tenth task remains eligible.
-        let expected_grants = if i == 8 { 9 } else { i + 2 };
+        let expected_grants: u64 = if i == 8 { 9 } else { i as u64 + 2 };
         assert_eq!(
             cell.counters().grants,
             expected_grants,

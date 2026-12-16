@@ -212,7 +212,7 @@ impl ActivationCell {
     /// the generation `WORK` lock (lock order `WORK` -> this static, never
     /// inverted), so a reset that re-reads the weight under `WORK` cannot
     /// observe a half install. Called only AFTER every validation succeeded.
-    pub(in crate::startup::facade::runtime) fn publish_installed_client_weight(
+    pub(crate) fn publish_installed_client_weight(
         client_weight: NonZeroU32,
     ) {
         *super::super::INSTALLED_CLIENT_WEIGHT

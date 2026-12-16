@@ -9,7 +9,6 @@
 
 use std::num::NonZeroU32;
 use std::sync::Arc;
-use std::task::Waker;
 
 use super::super::super::{BudgetError, MAX_WORK_ACCOUNTS, Owner, RouteLease, WorkRoute};
 use super::{ActivationCell, WorkGate};

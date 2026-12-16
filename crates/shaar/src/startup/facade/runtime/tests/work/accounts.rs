@@ -516,7 +516,7 @@ async fn clients_only_generation_keeps_gate_counters_exactly_zero_child() {
         GateCounters::default(),
         "the weight install alone gates nothing"
     );
-    let running: Running<()> = spawn_with_role(
+    let mut running: Running<()> = spawn_with_role(
         "accounts-clients-only-role",
         None,
         WorkRole::ClientKeyed {
