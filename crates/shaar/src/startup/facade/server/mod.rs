@@ -160,7 +160,12 @@ impl Server {
         let running = runtime::spawn_with_role(
             "shaar-server",
             self.log_sink.clone(),
-            WorkRole::Server { explicit_weight },
+            // The Server's OWN key names its single work account, so a
+            // same-key Client can share it instead of charging the Client class.
+            WorkRole::ServerKeyed {
+                key: address,
+                explicit_weight,
+            },
             move |stop, mut ready: Ready<Option<SocketAddr>>| async move {
                 let mut stop = std::pin::pin!(stop.wait());
                 let outcome = self

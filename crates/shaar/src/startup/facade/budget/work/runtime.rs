@@ -12,8 +12,12 @@
 //! or dropped under the lock, and the executor waker is cloned BEFORE it;
 //! capacity is fail-open; role admission is the only refusal; retirement
 //! forwards retained wakers to outer.
+mod admission;
 mod gate;
+mod migrate;
+mod polling_drop;
 
+use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 use std::task::{Poll, Waker};
 
@@ -29,6 +33,9 @@ use super::{AccountId, Grant, Scheduler, TaskId};
 pub(in crate::startup::facade::budget) struct AccountRec {
     pub(in crate::startup::facade::budget) core: AccountId,
     pub(in crate::startup::facade::budget) owner: Owner,
+    /// The Server account's own peer key, for same-key Client matching;
+    /// cleared at the tombstone.
+    pub(in crate::startup::facade::budget) key: Option<[u8; 32]>,
     pub(in crate::startup::facade::budget) committed: bool,
     pub(in crate::startup::facade::budget) retired: bool,
     handles: u32,
@@ -54,6 +61,10 @@ struct TaskRec {
     state: State,
     pending: bool,
     grant: Option<Grant>,
+    /// The Client route's OWN key, recorded at admission so a live route
+    /// change can migrate the task between the Client-class account and the
+    /// matching same-key Server account.
+    route_key: Option<[u8; 32]>,
     outer: Option<Arc<Waker>>,
     gate: Option<Arc<Waker>>,
     reclaimed: bool,
@@ -75,12 +86,15 @@ pub(in crate::startup::facade::budget) struct WorkGate {
     core_index: Vec<Option<u32>>,
     /// The ONE shared Worker slot counter `W` (the generation's worker slots).
     worker_free: usize,
-    pub(in crate::startup::facade::budget) staged_servers: Vec<(Owner, u32)>,
+    pub(in crate::startup::facade::budget) staged_servers: Vec<(Owner, u32, Option<[u8; 32]>)>,
     /// The generation's Client boot acceptance (see `commit(Client)`):
     /// an account created later inherits it, so an already-accepted Client
     /// boot is routable as soon as the account exists.
     pub(in crate::startup::facade::budget) client_committed: bool,
     pub(in crate::startup::facade::budget) staged_clients: u32,
+    /// The weight of the shared Client-class account WHEN CREATED; one is
+    /// the normal default, an installed Client-class weight overrides it.
+    client_weight: u32,
     pub(in crate::startup::facade::budget) counters: GateCounters,
 }
 
@@ -99,8 +113,15 @@ fn lane_worker(lane: WorkLane) -> bool {
 }
 
 impl ActivationCell {
-    /// Creates the cell for one layout; unallocated until activation.
+    /// Creates the cell for one layout; unallocated until activation. The
+    /// Client-class account weight defaults to one.
     pub(crate) fn new(worker_slots: usize) -> Self {
+        Self::with_client_weight(worker_slots, None)
+    }
+
+    /// Creates the cell with an installed Client-class weight for the
+    /// shared Client-class account; nothing else changes.
+    pub(crate) fn with_client_weight(worker_slots: usize, client_weight: Option<NonZeroU32>) -> Self {
         Self {
             gate: Mutex::new(WorkGate {
                 sched: Scheduler::new(),
@@ -114,9 +135,20 @@ impl ActivationCell {
                 staged_servers: Vec::new(),
                 client_committed: false,
                 staged_clients: 0,
+                client_weight: client_weight.map(NonZeroU32::get).unwrap_or(1),
                 counters: GateCounters::default(),
             }),
         }
+    }
+
+    /// Applies a newly installed Client-class weight to accounts created
+    /// LATER; an account already created keeps the weight it was made with.
+    pub(crate) fn set_client_weight(&self, client_weight: NonZeroU32) {
+        let mut gate = self
+            .gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        gate.client_weight = client_weight.get();
     }
 
     pub(in crate::startup::facade::budget) fn lock(&self) -> std::sync::MutexGuard<'_, WorkGate> {
@@ -157,7 +189,14 @@ impl ActivationCell {
         route: &WorkRoute,
         lane: WorkLane,
     ) -> Option<TaskHandle> {
-        let id = self.run(|gate| gate.register_locked(route.owner, lane, self));
+        let id = self.run(|gate| {
+            // Registration resolves the route's owner NOW, under the lock:
+            // a keyed Client never trusts its stage-time owner (a same-key
+            // Server may have activated or retired since), it re-resolves
+            // its own key; Server and unkeyed Client routes are unchanged.
+            let owner = gate.route_owner_of(route);
+            gate.register_locked(owner, route.key, lane, self)
+        });
         id.map(|id| TaskHandle {
             cell: Arc::clone(self),
             id,

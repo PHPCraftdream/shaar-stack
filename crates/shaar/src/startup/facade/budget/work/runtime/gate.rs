@@ -31,13 +31,15 @@ impl WorkGate {
                 self.ensure_client_locked();
             }
         }
-        for (owner, weight) in std::mem::take(&mut self.staged_servers) {
-            self.new_account_locked(weight, owner);
+        for (owner, weight, key) in std::mem::take(&mut self.staged_servers) {
+            let slot = self.new_account_locked(weight, owner);
+            self.accounts[slot].key = key;
         }
     }
 
-    /// Creates the shared Client account (weight 1) when any Client boot is
-    /// staged. It is NOT committed here: only the boot-acceptance commit
+    /// Creates the shared Client account (at the installed Client-class
+    /// weight, default one) when any Client boot is staged. It is NOT
+    /// committed here: only the boot-acceptance commit
     /// (`commit(Owner::Client)`) makes it routable, exactly like a Server.
     pub(in crate::startup::facade::budget) fn ensure_client_locked(&mut self) {
         if self
@@ -47,12 +49,12 @@ impl WorkGate {
         {
             return;
         }
-        let slot = self.new_account_locked(1, Owner::Client);
+        let slot = self.new_account_locked(self.client_weight, Owner::Client);
         self.accounts[slot].committed = self.client_committed;
     }
 
     /// Registers one core account and its adapter record; returns the slot.
-    fn new_account_locked(&mut self, weight: u32, owner: Owner) -> usize {
+    pub(super) fn new_account_locked(&mut self, weight: u32, owner: Owner) -> usize {
         let core = self
             .sched
             .register(weight)
@@ -193,10 +195,13 @@ impl WorkGate {
     }
 
     /// Physical unregister waits for the last grant and the last handle.
-    fn maybe_unregister_locked(&mut self, slot: usize) {
+    pub(super) fn maybe_unregister_locked(&mut self, slot: usize) {
         let core_slot = self.accounts[slot].core.slot as usize;
         let account = &self.accounts[slot];
-        if !account.retired || account.handles > 0 || self.sched.accounts[core_slot].outstanding > 0
+        if account.owner == Owner::Server(u64::MAX)
+            || !account.retired
+            || account.handles > 0
+            || self.sched.accounts[core_slot].outstanding > 0
         {
             return;
         }
@@ -204,6 +209,7 @@ impl WorkGate {
         // live grant was settled (or refunded) before this point.
         self.sched.unregister(self.accounts[slot].core);
         self.accounts[slot].owner = Owner::Server(u64::MAX); // tombstone
+        self.accounts[slot].key = None;
         self.accounts[slot].committed = false;
         self.free_accounts.push(slot as u32);
     }
@@ -211,6 +217,7 @@ impl WorkGate {
     pub(super) fn register_locked(
         &mut self,
         owner: Owner,
+        route_key: Option<[u8; 32]>,
         lane: WorkLane,
         cell: &Arc<super::ActivationCell>,
     ) -> Option<TaskSlot> {
@@ -266,6 +273,7 @@ impl WorkGate {
             account: slot as u32,
             generation,
             lane,
+            route_key,
             gate: Some(gate),
             ..TaskRec::default()
         };
@@ -476,7 +484,7 @@ impl WorkGate {
     /// Dispatches queued Worker work into free `W` slots through the ONE
     /// core `next_grant` (fairness, remainder carry and the floor are the
     /// CORE's). `skip` is the task polled right now: never self-notified.
-    fn dispatch_worker_locked(&mut self, skip: Option<usize>, notify: &mut Vec<Arc<Waker>>) {
+    pub(super) fn dispatch_worker_locked(&mut self, skip: Option<usize>, notify: &mut Vec<Arc<Waker>>) {
         while self.worker_free > 0 {
             let Some(grant) = self.sched.next_grant() else {
                 return;
@@ -539,6 +547,24 @@ impl WorkGate {
         // A handle dropped during the poll leaves nobody to poll the task
         // again: its settlement is terminal and frees the slot.
         let handle_gone = self.tasks[task_slot].handle_gone;
+        // A KEYED-CLIENT WORKER task whose ORIGINAL account retired mid-poll
+        // (the task's route_key names it) is NOT terminalized by that
+        // retirement alone: `refresh_keyed_route_locked` runs only on a
+        // nonterminal settlement, so terminalizing here would strand the
+        // task on a dead route even though a live same-key Server or the
+        // Client class remains routable. With a live handle and a pending
+        // request, its one grant settles on the original account below, the
+        // queued/idle mirror reflects its wake, the route refresh migrates
+        // the record to the current route under this same lock, and only
+        // then are the worker slot released and the dispatch run (once).
+        // `handle_gone`, an inner Ready/unwind (`!pending_request`), and
+        // retired Server-owned (unkeyed or route_key-less) work stay
+        // terminal exactly as before.
+        let keyed_client_migrate = !is_host
+            && retired
+            && self.tasks[task_slot].route_key.is_some()
+            && !handle_gone
+            && pending_request;
         if is_host {
             // Host lane: no grant, no slot; charge the measured cost.
             self.sched.charge(self.accounts[account_slot].core, cost);
@@ -551,7 +577,9 @@ impl WorkGate {
                 .expect("the grant matches");
             self.sched.settle(grant, cost);
         }
-        let terminal = retired || handle_gone || !pending_request;
+        let terminal = (retired && !keyed_client_migrate)
+            || handle_gone
+            || !pending_request;
         if terminal {
             if is_host {
                 // Terminal Ready/unwind: the charge settled above; the Host
@@ -575,6 +603,19 @@ impl WorkGate {
             } else {
                 State::Idle
             };
+        }
+        if !terminal {
+            // A keyed-Client task whose account retired mid-poll has settled
+            // its charge on that original account above; before its NEXT
+            // charged poll it re-resolves its own route under this lock
+            // (migrating to the committed same-key Server account if live,
+            // else the Client class), preserving its wake/eligibility. This
+            // is ALSO the migration point for the retired-original-account
+            // keyed-Client case above (`keyed_client_migrate`): the old
+            // account's handle count moved with the record inside the
+            // migration, and the dispatch below reconsiders the task on its
+            // current account.
+            self.refresh_keyed_route_locked(task_slot, notify);
         }
         if !is_host && !terminal {
             // A terminal Worker already freed exactly one slot inside

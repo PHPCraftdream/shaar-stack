@@ -239,10 +239,12 @@ impl Client {
     /// ended: it is asked to stop but may outlive this future.
     pub async fn start(self) -> Result<RunningClient, SdkError> {
         let server = self.server();
+        // Work routes by the Client's OWN key, never its destination.
+        let own_key = self.key();
         let running = runtime::spawn_with_role(
             "shaar-client",
             self.log_sink.clone(),
-            WorkRole::Client,
+            WorkRole::ClientKeyed { key: own_key },
             move |stop, mut ready: Ready<Up>| async move {
                 let mut stop = std::pin::pin!(stop.wait());
                 let outcome = self.drive(&mut stop, &mut ready).await;

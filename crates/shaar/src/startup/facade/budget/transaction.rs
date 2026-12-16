@@ -29,7 +29,7 @@ pub(crate) fn attach_builder_budget(
 ) -> Result<Option<ServerBudget>, BudgetError> {
     let mut state = BudgetState::lock();
     let (_, registered) =
-        commit_install_and_attach(&mut state, explicit, slow, totals, weight, Some(key))?;
+        commit_install_and_attach(&mut state, explicit, slow, totals, weight, Some(key), false)?;
     Ok(registered)
 }
 
@@ -62,6 +62,7 @@ pub(super) fn commit_install_and_attach(
     totals: Option<ProgramTotals>,
     weight: u32,
     key: Option<&PeerKey>,
+    client_weight_changed: bool,
 ) -> Result<(Option<ProgramBudget>, Option<ServerBudget>), BudgetError> {
     // ---- validation phase: no persistent mutation ----
     if explicit.as_ref().is_some_and(|(_, weight)| *weight == 0) || weight == 0 {
@@ -175,7 +176,14 @@ pub(super) fn commit_install_and_attach(
                 .set_total(streams.map(NonZeroU32::get))
                 .map_err(BudgetError::from)?;
         }
-        finalize_totals(state, &process, streams, threads, totals.is_some())?;
+        finalize_totals(
+            state,
+            &process,
+            streams,
+            threads,
+            totals.is_some(),
+            client_weight_changed,
+        )?;
         return Ok((Some(process), None));
     }
     if !capped {
@@ -184,7 +192,14 @@ pub(super) fn commit_install_and_attach(
             state.unbudgeted_server = true;
         }
         if streams.is_some() || totals.is_some() || state.budget.is_some() {
-            finalize_totals(state, &process, streams, threads, totals.is_some())?;
+            finalize_totals(
+                state,
+                &process,
+                streams,
+                threads,
+                totals.is_some(),
+                client_weight_changed,
+            )?;
             return Ok((Some(process), None));
         }
         // A pure uncapped attach with nothing installed: no registry, mark only.
@@ -218,7 +233,14 @@ pub(super) fn commit_install_and_attach(
             .set_total(streams.map(NonZeroU32::get))
             .map_err(BudgetError::from)?;
     }
-    finalize_totals(state, &process, streams, threads, totals.is_some())?;
+    finalize_totals(
+        state,
+        &process,
+        streams,
+        threads,
+        totals.is_some(),
+        client_weight_changed,
+    )?;
     Ok((Some(process), Some(registered)))
 }
 
@@ -235,8 +257,9 @@ fn finalize_totals(
     streams: Option<NonZeroU32>,
     threads: Option<NonZeroU32>,
     installing: bool,
+    client_weight_changed: bool,
 ) -> Result<(), BudgetError> {
-    if state.threads != threads {
+    if state.threads != threads || client_weight_changed {
         let configured = match threads.map(|threads| usize::try_from(threads.get())) {
             Some(Ok(total)) => super::super::runtime::configure_total_threads(total),
             Some(Err(_)) => false,

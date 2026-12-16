@@ -13,10 +13,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(test)]
 use crate::startup::facade::budget::GateCounters;
-#[cfg(test)]
-use crate::startup::facade::budget::Owner;
 use crate::startup::facade::budget::work::runtime::ActivationCell;
-use crate::startup::facade::budget::{BudgetError, WorkRole, WorkRoute};
+use crate::startup::facade::budget::{
+    BudgetError, Owner, WorkRole, WorkRoute, installed_client_weight,
+};
+use std::num::NonZeroU32;
 
 /// Monotonic allocator of Server owner instances.
 static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
@@ -48,13 +49,26 @@ pub(super) fn test_layout() -> Option<(usize, usize)> {
 /// Installs a crate-internal process thread total and the activation cell;
 /// `false` when a different total was already configured. Called only from
 /// the budget install under the budget singleton mutex, so it never races a
-/// competing value.
+/// competing value. An equal total shares the cell; a NEWLY installed
+/// Client-class weight still applies to it (an account already created
+/// keeps the weight it was made with).
 pub(super) fn install_total(total: usize) -> bool {
+    let client_weight = installed_client_weight();
     let mut configured = CONFIGURED_TOTAL
         .lock()
         .expect("the thread total is not poisoned");
     if let Some(existing) = configured.as_ref() {
-        return *existing == total;
+        if *existing != total {
+            return false;
+        }
+        if let (Some(weight), Some(cell)) = (client_weight, WORK
+            .lock()
+            .expect("the work cell is not poisoned")
+            .clone())
+        {
+            cell.set_client_weight(weight);
+        }
+        return true;
     }
     let parallelism = std::thread::available_parallelism()
         .map(|count| count.get())
@@ -63,9 +77,14 @@ pub(super) fn install_total(total: usize) -> bool {
         .map(|(workers, _)| workers)
         .unwrap_or_else(|_| (total.saturating_sub(2) / 2).max(1));
     *WORK.lock().expect("the work cell is not poisoned") =
-        Some(Arc::new(ActivationCell::new(workers)));
+        Some(Arc::new(activation_cell(workers, client_weight)));
     *configured = Some(total);
     true
+}
+
+/// The activation cell for `workers` with the installed Client-class weight.
+fn activation_cell(workers: usize, client_weight: Option<NonZeroU32>) -> ActivationCell {
+    ActivationCell::with_client_weight(workers, client_weight)
 }
 
 /// The installed thread total, if any (the shared-runtime sizing input).
@@ -83,20 +102,46 @@ pub(crate) fn admit_role(role: Option<WorkRole>) -> Result<Option<WorkRoute>, Bu
     let cell = WORK.lock().expect("the work cell is not poisoned").clone();
     let Some(cell) = cell else { return Ok(None) };
     match role {
-        WorkRole::Client => Ok(Some(cell.stage_client())),
+        WorkRole::Client => Ok(Some(cell.stage_client(None))),
+        // Route by the Client's OWN key, never its destination: a live
+        // same-key Server shares its single account, everyone else joins
+        // the shared Client-class account.
+        WorkRole::ClientKeyed { key } => {
+            Ok(Some(cell.stage_client(Some(*key.as_bytes()))))
+        }
         WorkRole::Server {
             explicit_weight: Some(weight),
         } => cell.stage_server(next_instance(), weight).map(Some),
         WorkRole::Server {
             explicit_weight: None,
         } => Ok(None),
+        WorkRole::ServerKeyed {
+            key,
+            explicit_weight: Some(weight),
+        } => cell
+            .stage_server_keyed(Some(*key.as_bytes()), next_instance(), weight)
+            .map(Some),
+        WorkRole::ServerKeyed {
+            key: _,
+            explicit_weight: None,
+        } => Ok(None),
     }
 }
 
-/// The single boot commit point: publishes the staged Server account live.
+/// The single boot commit point: publishes the staged account live. The
+/// commit is KIND-aware: a Client boot commits the generation's Client
+/// class — never the Server owner the route may have captured at stage
+/// time when a same-key Server was already active (committing that would
+/// publish, and later retire, the Server's own account from the Client's
+/// lifecycle); a Server boot commits its own account.
 pub(crate) fn commit(route: Option<&WorkRoute>) {
     if let Some(route) = route {
-        route.cell.commit(route.owner);
+        let owner = if route.client {
+            Owner::Client
+        } else {
+            route.owner
+        };
+        route.cell.commit(owner);
     }
 }
 
@@ -112,7 +157,7 @@ pub(crate) fn retire(route: Option<&WorkRoute>) {
 /// account; a failed Server boot releases its slot and cap.
 pub(crate) fn unstage(route: Option<&WorkRoute>) {
     if let Some(route) = route {
-        route.cell.unstage(route.owner);
+        route.cell.unstage_route(route);
     }
 }
 
@@ -152,6 +197,7 @@ impl Drop for StagedRouteGuard {
 /// generation never inherits an active gate.
 pub(crate) fn reset_activation() {
     let total = configured_total();
+    let client_weight = installed_client_weight();
     let mut work = WORK.lock().expect("the work cell is not poisoned");
     *work = total.map(|total| {
         let parallelism = std::thread::available_parallelism()
@@ -160,7 +206,7 @@ pub(crate) fn reset_activation() {
         let workers = super::sized_to_total(total, parallelism)
             .map(|(workers, _)| workers)
             .unwrap_or_else(|_| (total.saturating_sub(2) / 2).max(1));
-        Arc::new(ActivationCell::new(workers))
+        Arc::new(activation_cell(workers, client_weight))
     });
 }
 
