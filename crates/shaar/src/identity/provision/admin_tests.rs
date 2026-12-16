@@ -351,11 +351,10 @@ fn the_public_network_is_appended_once_with_its_header_and_removed_with_it() {
     let private = set_config_network(Role::Server, &twice, NetworkChoice::Private).unwrap();
     assert!(private.starts_with("target: 127.0.0.1:8080\n\n## keep\n"));
     assert!(!private.contains("network:") && !private.contains("Public networks"));
-    assert_eq!(
-        ktav::parse(&private).unwrap(),
-        ktav::parse(PLAIN).unwrap(),
-        "only the network entry and its header went"
-    );
+    // Line-range removal drops the header plus the entry: the bytes come back
+    // exactly, so the oracle is byte equality (parse equality still holds).
+    assert_eq!(private, PLAIN, "only the network entry and its header went");
+    assert_eq!(ktav::parse(&private).unwrap(), ktav::parse(PLAIN).unwrap());
 }
 
 #[test]
@@ -370,6 +369,16 @@ fn only_the_exact_generated_header_goes_with_the_network_object() {
     let private = set_config_network(Role::Server, &crlf, NetworkChoice::Private).unwrap();
     assert!(private.contains("## Public networks, written by init"));
     assert!(!private.contains("network:"));
+    // An owner comment glued in front of the exact header keeps all of its
+    // bytes: the no-longer-exact header stays and only the object goes.
+    let header = generated_header_text();
+    let at = public.find(header).unwrap();
+    let owned = format!("{}## Owner note {}{}", &public[..at], header, &public[at + header.len()..]);
+    let private = set_config_network(Role::Server, &owned, NetworkChoice::Private).unwrap();
+    assert!(private.starts_with(PLAIN), "the earlier plain bytes stay");
+    assert!(private.contains(format!("## Owner note {header}").as_str()), "the header stays contiguous");
+    assert!(!private.contains("network:"), "the network entry goes");
+    assert_eq!(ktav::parse(&private).unwrap(), ktav::parse(PLAIN).unwrap());
 }
 
 #[test]
@@ -532,4 +541,155 @@ async fn the_config_command_reports_a_missing_file_a_missing_key_and_an_oversize
         .unwrap_err();
     assert_eq!(big, "configuration exceeds size limit");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The five comment lines `init` writes above the generated `network` object.
+fn generated_header_text() -> &'static str {
+    let template = super::network::public_network_text();
+    &template[..template.find("network:").unwrap()]
+}
+
+#[test]
+fn a_header_copy_inside_the_network_object_refuses_the_private_removal() {
+    // A pasted copy of the exact generated header sits at column zero inside
+    // the `bootstrap` array: comment lines inside the container's removal
+    // range make any removal lossy (ktav `remove.rs` refuses container
+    // removal then), so `private` refuses and the original is only read.
+    let input = format!(
+        "target: 127.0.0.1:8080\nkey_file:: server.key\nallowlist_path:: allowed.txt\nnetwork: {{\n    mainline: {{\n        bootstrap: [\n{}network:6881\n        ]\n    }}\n    signaling: {{\n        bind: 0.0.0.0:0\n    }}\n}}\n",
+        generated_header_text()
+    );
+    assert!(ktav::parse(&input).is_ok(), "the copy is ordinary content");
+    let removed = set_config_network(Role::Server, &input, NetworkChoice::Private);
+    assert!(matches!(removed, Err(ConfigEditError::NoLosslessEdit)));
+}
+
+#[test]
+fn a_header_looking_verbatim_value_keeps_its_bytes_when_the_network_goes() {
+    // The header-shaped lines live inside a verbatim `key_file` value, so
+    // only the real object and the real header appended below it may go.
+    let block = format!(
+        "key_file: ((\n{}network: example\n))",
+        generated_header_text()
+    );
+    let base = format!("target: 127.0.0.1:8080\n{block}\nallowlist_path:: allowed.txt\n");
+    let public = set_config_network(Role::Server, &base, NetworkChoice::Public).unwrap();
+    assert_eq!(
+        public.matches("## Public networks, written by init").count(),
+        2,
+        "one copy in the value, one real header"
+    );
+    let private = set_config_network(Role::Server, &public, NetworkChoice::Private).unwrap();
+    assert!(private.contains(block.as_str()), "verbatim value bytes are unchanged");
+    assert_eq!(private.matches("## Public networks, written by init").count(), 1);
+    // Removing the appended section restores the original bytes exactly.
+    assert_eq!(private, base);
+    assert_eq!(ktav::parse(&private).unwrap(), ktav::parse(&base).unwrap());
+}
+
+#[test]
+fn an_explicit_root_object_gains_the_network_without_a_generated_header() {
+    let root = "{\n    target: 127.0.0.1:8080\n    key_file:: server.key\n    allowlist_path:: allowed.txt\n}\n";
+    let public = set_config_network(Role::Server, root, NetworkChoice::Public).unwrap();
+    let parsed = ktav::parse(&public).unwrap();
+    let object = parsed.as_object().unwrap();
+    assert_eq!(object.get("target").and_then(|v| v.as_str()), Some("127.0.0.1:8080"));
+    assert_eq!(object.get("key_file").and_then(|v| v.as_str()), Some("server.key"));
+    assert_eq!(
+        object.get("allowlist_path").and_then(|v| v.as_str()),
+        Some("allowed.txt")
+    );
+    assert!(object.contains_key("network"), "the network object is set");
+    // The object equals the network a normal composed `public` result carries.
+    let normal = set_config_network(Role::Server, SERVER, NetworkChoice::Public).unwrap();
+    let normal_value = ktav::parse(&normal).unwrap();
+    let expected = normal_value.as_object().unwrap().get("network").unwrap().clone();
+    assert_eq!(object.get("network"), Some(&expected));
+    assert!(!public.contains("## Public networks, written by init"));
+    // The explicit braces themselves are preserved byte-for-byte.
+    assert!(public.starts_with("{\n"));
+    assert_eq!(public.lines().last(), Some("}"), "the closing brace stays at column zero");
+    for line in [
+        "    target: 127.0.0.1:8080\n",
+        "    key_file:: server.key\n",
+        "    allowlist_path:: allowed.txt\n",
+    ] {
+        assert!(public.contains(line), "{line:?} stays byte-equal");
+    }
+}
+
+#[tokio::test]
+async fn a_value_that_cannot_be_written_verbatim_names_only_the_setting() {
+    // A comment-free fixture keeps the refusal purely about the value.
+    let input = "target: 127.0.0.1:8080\nkey_file:: old.key\n";
+    let error = set_config_value(Role::Server, input, "key_file", " )) ").unwrap_err();
+    assert!(matches!(&error, ConfigEditError::UnsupportedValue { setting } if setting.as_str() == "key_file"));
+    let shown = error.to_string();
+    assert!(shown.contains("key_file"), "{shown}");
+    assert!(!shown.contains(" )) "), "the value text is never shown: {shown}");
+    assert!(!shown.contains("comment lines"), "only the setting is named: {shown}");
+    let dir = fixture("verbatim");
+    let path = dir.join("server.ktav");
+    std::fs::write(&path, input).unwrap();
+    let set = ConfigAction::Set { key: "key_file".to_owned(), value: " )) ".to_owned() };
+    let refused = config_command(Role::Server, &path, set).await.unwrap_err();
+    assert!(!refused.contains("comment lines") && refused.contains("key_file") && !refused.contains(" )) "), "{refused}");
+    assert_eq!(std::fs::read(&path).unwrap().as_slice(), input.as_bytes(), "the file is untouched");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn awkward_string_values_round_trip_through_the_edited_file() {
+    for value in [
+        " padded ",
+        "#lead",
+        "hash # inside",
+        ":lead",
+        "inner:colon",
+        "true",
+        "false",
+        "null",
+        "C:\\Users\\operator\\shaar.key",
+        "C:\\dir ends with a backslash\\",
+    ] {
+        let edited = set_config_value(Role::Server, SERVER, "key_file", value).unwrap();
+        assert_eq!(
+            string_of(&edited, "key_file").as_deref(),
+            Some(value),
+            "{value:?} parses back to the same string"
+        );
+    }
+}
+
+#[test]
+fn a_file_at_the_size_limit_minus_two_still_edits() {
+    let head = "target: 127.0.0.1:8080\npublish_address:: encrypted\nkey_file:: old.key\n";
+    let padding = format!("#{}\n", "#".repeat(crate::config::MAX_CONFIG_BYTES - 4 - head.len()));
+    let text = format!("{head}{padding}");
+    assert_eq!(text.len(), crate::config::MAX_CONFIG_BYTES - 2);
+    let edited = set_config_value(Role::Server, &text, "key_file", "new.key").unwrap();
+    assert_eq!(edited.len(), text.len(), "the same-length swap keeps the size");
+    assert!(edited.ends_with(padding.as_str()), "the padding suffix is unchanged");
+    assert_eq!(string_of(&edited, "key_file").as_deref(), Some("new.key"));
+    assert_eq!(
+        string_of(&edited, "publish_address").as_deref(),
+        Some("encrypted")
+    );
+    check_config_text(Role::Server, &edited, false).unwrap();
+}
+
+#[test]
+fn a_duplicated_schema_field_is_named_without_its_values() {
+    let text = "target: 127.0.0.1:8080\nkey_file:: server.key\nallowlist_path:: allowed.txt\nprogram_threads: 8\nprogram_threads: 16\n";
+    let error = set_config_value(Role::Server, text, "key_file", "new.key").unwrap_err();
+    assert!(matches!(
+        &error,
+        ConfigEditError::SyntaxField("program_threads")
+    ));
+    let shown = error.to_string();
+    assert!(shown.contains("program_threads"), "{shown}");
+    assert!(
+        !shown.contains('8') && !shown.contains("16"),
+        "values never shown: {shown}"
+    );
 }
