@@ -13,6 +13,8 @@
 
 use crate::config::{ServerConfig, ServerOverrides};
 use crate::identity::Identity;
+use crate::startup::facade::budget::GateCounters;
+use crate::startup::facade::runtime::generation::work;
 use crate::startup::facade::runtime::generation_tests::{marker, run_child, sized, uncap_sized};
 use crate::startup::facade::runtime::probe;
 use crate::startup::facade::{AllowList, BudgetError, SdkError, Server};
@@ -40,6 +42,14 @@ const TOO_SMALL_CHILD: &str = concat!(
 const AFTER_START_CHILD: &str = concat!(
     "startup::facade::runtime::generation_tests::threads::config::",
     "config_after_start_refuses_child",
+);
+const WEIGHT_PRESENCE_ONE_CHILD: &str = concat!(
+    "startup::facade::runtime::generation_tests::threads::config::",
+    "weight_presence_named_one_activates_the_gate_child",
+);
+const WEIGHT_PRESENCE_OMITTED_CHILD: &str = concat!(
+    "startup::facade::runtime::generation_tests::threads::config::",
+    "weight_presence_omitted_gates_nothing_child",
 );
 
 /// A validated direct Server configuration: loopback port-zero bind (never
@@ -273,4 +283,60 @@ async fn config_after_start_refuses_child() {
     // weight-1 registration would fail `ConflictingWeight`.
     let _retry = server_with(0xCB, "program_streams: 2\nweight: 2\n")
         .expect("the refusal registered nothing");
+}
+
+#[test]
+fn weight_presence_named_one_activates_the_gate() {
+    run_child(WEIGHT_PRESENCE_ONE_CHILD, "cfg-weight-one");
+}
+
+/// A weight NAMED in the configuration is explicit, and weight 1 gates
+/// exactly like any other explicit weight: with the config's thread total
+/// installed, the started Server's boot stages one activation allocation.
+/// The counters are sampled while the Server is ALIVE — counter values
+/// after the join are meaningless (the last join replaces the cell).
+#[tokio::test]
+#[ignore = "runs only as a spawned child process"]
+async fn weight_presence_named_one_activates_the_gate_child() {
+    marker("cfg-weight-one");
+    let server = server_with(0xCC, "program_threads: 4\nweight: 1\n")
+        .expect("the config totals with a named weight 1 attach");
+    let server = server.start().await.expect("the Server starts");
+    assert_eq!(
+        work::counters().allocations,
+        1,
+        "the named weight 1 activated the gate while the Server is alive"
+    );
+    server.shutdown().await.expect("the Server stops");
+}
+
+#[test]
+fn weight_presence_omitted_gates_nothing() {
+    run_child(WEIGHT_PRESENCE_OMITTED_CHILD, "cfg-weight-omitted");
+}
+
+/// An OMITTED weight field is the default, not an explicit weight: even
+/// with the config's thread total installed, the started Server's role
+/// carries no explicit weight and the gate counters stay EXACTLY all-zero
+/// while the Server is ALIVE (an omitted weight must never stage).
+#[tokio::test]
+#[ignore = "runs only as a spawned child process"]
+async fn weight_presence_omitted_gates_nothing_child() {
+    marker("cfg-weight-omitted");
+    let server =
+        server_with(0xCD, "program_threads: 4\n").expect("the threads-only config attaches");
+    let server = server.start().await.expect("the Server starts");
+    assert_eq!(
+        work::counters(),
+        GateCounters::default(),
+        "zero allocation, registration and grant while the Server is alive"
+    );
+    server.shutdown().await.expect("the Server stops");
+    // Zero counters alone cannot tell "total 4, weight omitted" from "no
+    // total installed": the sizing receipt proves the total WAS installed.
+    assert_eq!(
+        probe::sizing_receipt(),
+        Some(sized(4)),
+        "the config total 4 was installed and sized the generation"
+    );
 }

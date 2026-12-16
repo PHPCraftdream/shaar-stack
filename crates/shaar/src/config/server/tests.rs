@@ -99,6 +99,112 @@ fn integer_fields_are_absent_by_default_and_weight_defaults_to_one() {
     assert_eq!(config.program_threads(), None);
     assert_eq!(config.weight(), NonZeroU32::MIN);
     assert_eq!(config.weight().get(), 1);
+    assert!(
+        !config.weight_named(),
+        "an absent weight field is the default, not an explicit weight"
+    );
+    let named = parse("weight: 1\n").unwrap();
+    assert_eq!(named.weight(), NonZeroU32::MIN);
+    assert!(named.weight_named(), "a named weight 1 is explicit");
+}
+
+#[test]
+fn a_zero_prefixed_forced_string_weight_stays_a_wrong_shape() {
+    // A `::`-forced string with zero-prefixed numeric text is a wrong
+    // shape regardless of the magnitude (no allocation, in-range text).
+    let error = parse("weight:: 007\n").unwrap_err();
+    assert!(matches!(
+        error,
+        ConfigError::Validation {
+            field: "weight",
+            kind: ValidationKind::InvalidInteger
+        }
+    ));
+    assert!(error.to_string().contains("weight"));
+    assert!(!error.to_string().contains("007"));
+}
+
+#[test]
+fn weight_presence_tracks_named_values_and_the_default() {
+    // Absent: default 1, not named.
+    let config = parse("").unwrap();
+    assert_eq!(config.weight(), NonZeroU32::MIN);
+    assert!(!config.weight_named());
+    // Named 1: still weight 1, but explicit.
+    let config = parse("weight: 1\n").unwrap();
+    assert_eq!(config.weight(), NonZeroU32::MIN);
+    assert!(config.weight_named());
+    // Named 3: value and presence both carry through validation.
+    let config = parse("weight: 3\n").unwrap();
+    assert_eq!(config.weight(), NonZeroU32::new(3).unwrap());
+    assert!(config.weight_named());
+}
+
+#[test]
+fn weight_presence_invalid_named_field_names_weight_without_echoing() {
+    // A named weight with a wrong-shaped value is refused: the error names
+    // the field and never surfaces the input.
+    let error = parse("weight: SECRETWEIGHTSHAPE\n").unwrap_err();
+    assert!(matches!(
+        error,
+        ConfigError::Validation {
+            field: "weight",
+            kind: ValidationKind::InvalidInteger
+        }
+    ));
+    assert!(error.to_string().contains("weight"));
+    assert!(!error.to_string().contains("SECRETWEIGHTSHAPE"));
+    assert!(!format!("{error:?}").contains("SECRETWEIGHTSHAPE"));
+}
+
+#[test]
+fn weight_presence_duplicate_is_a_syntax_error_without_echoing_values() {
+    let error = parse(concat!(
+        "weight: WEIGHTSECRETONE\n",
+        "weight: WEIGHTSECRETTWO\n",
+    ))
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        ConfigError::Parsing {
+            kind: "syntax",
+            field: None,
+            ..
+        }
+    ));
+    // `weight` is unnamed by the duplicate map, so the Display shows only
+    // the syntax class, never the field.
+    assert!(
+        error
+            .to_string()
+            .contains("configuration parse error (syntax")
+    );
+    assert!(!error.to_string().contains("WEIGHTSECRETONE"));
+    assert!(!format!("{error:?}").contains("WEIGHTSECRETTWO"));
+}
+
+#[test]
+fn weight_presence_misplaced_nested_field_is_a_schema_error_without_echoing() {
+    // A `weight` key nested inside `network` is not a schema field there
+    // (`deny_unknown_fields`), so the whole document is refused at the
+    // serde level as a schema error that names no field; the scanner only
+    // classifies top-level keys, and the error formatter retains numeric
+    // location only, so the nested value is never echoed. The helper
+    // supplies the top-level target; the value here is distinctive so a
+    // leak of either the key or the value is detectable.
+    let error = parse("network: { weight: 987654321 }\n").unwrap_err();
+    assert!(matches!(
+        error,
+        ConfigError::Parsing {
+            kind: "schema",
+            field: None,
+            ..
+        }
+    ));
+    assert!(!error.to_string().contains("weight"));
+    assert!(!error.to_string().contains("987654321"));
+    assert!(!format!("{error:?}").contains("weight"));
+    assert!(!format!("{error:?}").contains("987654321"));
 }
 
 #[test]
