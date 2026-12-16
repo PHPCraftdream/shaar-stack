@@ -484,7 +484,11 @@ impl WorkGate {
     /// Dispatches queued Worker work into free `W` slots through the ONE
     /// core `next_grant` (fairness, remainder carry and the floor are the
     /// CORE's). `skip` is the task polled right now: never self-notified.
-    pub(super) fn dispatch_worker_locked(&mut self, skip: Option<usize>, notify: &mut Vec<Arc<Waker>>) {
+    pub(super) fn dispatch_worker_locked(
+        &mut self,
+        skip: Option<usize>,
+        notify: &mut Vec<Arc<Waker>>,
+    ) {
         while self.worker_free > 0 {
             let Some(grant) = self.sched.next_grant() else {
                 return;
@@ -577,9 +581,7 @@ impl WorkGate {
                 .expect("the grant matches");
             self.sched.settle(grant, cost);
         }
-        let terminal = (retired && !keyed_client_migrate)
-            || handle_gone
-            || !pending_request;
+        let terminal = (retired && !keyed_client_migrate) || handle_gone || !pending_request;
         if terminal {
             if is_host {
                 // Terminal Ready/unwind: the charge settled above; the Host

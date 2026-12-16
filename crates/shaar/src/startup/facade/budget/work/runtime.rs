@@ -158,7 +158,10 @@ impl ActivationCell {
 
     /// Creates the cell with an installed Client-class weight for the
     /// shared Client-class account; nothing else changes.
-    pub(crate) fn with_client_weight(worker_slots: usize, client_weight: Option<NonZeroU32>) -> Self {
+    pub(crate) fn with_client_weight(
+        worker_slots: usize,
+        client_weight: Option<NonZeroU32>,
+    ) -> Self {
         #[cfg(test)]
         run_cell_rebuild_hold();
         Self {
@@ -378,7 +381,10 @@ impl ActivationCell {
     #[cfg(test)]
     pub(crate) fn live_accounts(&self) -> usize {
         let gate = self.lock();
-        gate.accounts.iter().filter(|account| gate.live(account)).count()
+        gate.accounts
+            .iter()
+            .filter(|account| gate.live(account))
+            .count()
     }
 }
 

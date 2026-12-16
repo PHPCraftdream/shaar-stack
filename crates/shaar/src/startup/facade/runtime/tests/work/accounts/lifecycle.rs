@@ -53,8 +53,7 @@ fn keyed_route_lease_retires_only_after_wrapped_child_drain() {
 async fn keyed_route_lease_retires_only_after_wrapped_child_drain_child() {
     marker("accounts-keyed-lease");
     pin_layout();
-    ProgramBudget::install(totals(None, Some(4)))
-        .expect("the totals install succeeds");
+    ProgramBudget::install(totals(None, Some(4))).expect("the totals install succeeds");
     // The witness: a different keyed Server kept alive the whole time (its
     // live role lease prevents the generation reset at the target's join).
     let mut witness = spawn_with_role(
@@ -127,16 +126,16 @@ async fn keyed_route_lease_retires_only_after_wrapped_child_drain_child() {
             stop.wait().await;
             // Joined drain: the descendant is released, its poll completes
             // and the child is joined before the role body returns.
-            child
-                .await
-                .expect("the wrapped descendant drains cleanly");
+            child.await.expect("the wrapped descendant drains cleanly");
             let _ = done_tx.send(());
             Ok(())
         },
     )
     .await
     .expect("the target starts");
-    run_tx.send(()).expect("the target waits for the run signal");
+    run_tx
+        .send(())
+        .expect("the target waits for the run signal");
     tokio::time::timeout(WAIT, registered_rx)
         .await
         .expect("the descendant registers in time")
@@ -188,9 +187,7 @@ async fn keyed_route_lease_retires_only_after_wrapped_child_drain_child() {
     // composite context — whose final RouteLease clone retires K — before
     // the joined receipt. `wait` returning Ok therefore PROVES the
     // automatic retire followed the wrapped child drain.
-    release_tx
-        .send(())
-        .expect("the descendant is released");
+    release_tx.send(()).expect("the descendant is released");
     tokio::time::timeout(WAIT, done_rx)
         .await
         .expect("the descendant finishes in time")
@@ -227,7 +224,8 @@ async fn keyed_route_lease_retires_only_after_wrapped_child_drain_child() {
     .expect("the keyed Client admits")
     .expect("the keyed Client routes");
     assert_eq!(
-        route.owner, Owner::Client,
+        route.owner,
+        Owner::Client,
         "the retired key resolves only the shared Client class"
     );
     witness.request_stop();

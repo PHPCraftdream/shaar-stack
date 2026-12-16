@@ -40,8 +40,7 @@ static WORK: Mutex<Option<Arc<ActivationCell>>> = Mutex::new(None);
 /// proving the installer is parked at — not past — the reset's critical
 /// section. `None` while the seam is disarmed.
 #[cfg(test)]
-static INSTALL_ATTEMPT_RECEIPT: Mutex<Option<std::sync::mpsc::Sender<()>>> =
-    Mutex::new(None);
+static INSTALL_ATTEMPT_RECEIPT: Mutex<Option<std::sync::mpsc::Sender<()>>> = Mutex::new(None);
 
 /// Test-only: arms (or disarms) the install-attempt receipt seam. The
 /// sender is consumed by the next `install_total_checked` that finds the

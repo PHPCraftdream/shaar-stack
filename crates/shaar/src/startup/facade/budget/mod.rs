@@ -247,7 +247,14 @@ impl ProgramBudget {
     pub fn install(totals: ProgramTotals) -> Result<Self, BudgetError> {
         let mut state = BudgetState::lock();
         let (handle, _) = transaction::commit_install_and_attach(
-            &mut state, None, None, Some(totals), 1, None, false, None,
+            &mut state,
+            None,
+            None,
+            Some(totals),
+            1,
+            None,
+            false,
+            None,
         )?;
         Ok(handle.expect("an install always resolves the process budget"))
     }

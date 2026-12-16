@@ -11,8 +11,8 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::task::Waker;
 
+use super::super::super::{BudgetError, MAX_WORK_ACCOUNTS, Owner, RouteLease, WorkRoute};
 use super::{ActivationCell, WorkGate};
-use super::super::super::{MAX_WORK_ACCOUNTS, BudgetError, Owner, RouteLease, WorkRoute};
 
 impl ActivationCell {
     /// Stages one Client route. The stage is a COUNT, not a flag: each
@@ -96,10 +96,7 @@ impl ActivationCell {
                     .staged_servers
                     .iter()
                     .any(|(_, _, staged)| *staged == key)
-                    || gate
-                        .accounts
-                        .iter()
-                        .any(|a| a.key == key && gate.live(a)))
+                    || gate.accounts.iter().any(|a| a.key == key && gate.live(a)))
             {
                 return Err(BudgetError::WorkAccountCapacity);
             }
@@ -149,9 +146,7 @@ impl ActivationCell {
     pub(crate) fn unstage(self: &Arc<Self>, owner: Owner) {
         match owner {
             Owner::Server(_) => {
-                self.run(|gate| {
-                    gate.staged_servers.retain(|(o, _, _)| *o != owner)
-                });
+                self.run(|gate| gate.staged_servers.retain(|(o, _, _)| *o != owner));
                 self.retire(owner);
             }
             Owner::Client => self.run(|gate| {

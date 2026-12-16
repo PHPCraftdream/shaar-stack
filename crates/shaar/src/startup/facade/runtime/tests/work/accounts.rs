@@ -16,14 +16,14 @@ use std::sync::Arc;
 use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
-use super::super::{WAIT, marker, pin_layout, run_child};
 use super::super::super::generation_tests::totals;
 use super::super::super::{Ready, Running, Stop, spawn_with_role};
+use super::super::{WAIT, marker, pin_layout, run_child};
+use crate::identity::{Identity, PeerKey};
 use crate::startup::facade::WorkLane;
 use crate::startup::facade::budget::installed_client_weight;
 use crate::startup::facade::budget::{ActivationCell, GateCounters, Owner, now, set_test_clock};
 use crate::startup::facade::runtime::generation::work;
-use crate::identity::{Identity, PeerKey};
 use crate::startup::facade::{BudgetError, Client, ProgramBudget, WorkRole};
 
 const UNIT: u128 = 1u128 << 64;
@@ -74,8 +74,7 @@ fn same_key_client_and_server_merge_into_one_weight_three_account() {
 fn same_key_client_and_server_merge_into_one_weight_three_account_child() {
     marker("accounts-same-key-merge");
     pin_layout();
-    ProgramBudget::install(totals(None, Some(4)))
-        .expect("the totals install succeeds");
+    ProgramBudget::install(totals(None, Some(4))).expect("the totals install succeeds");
     let key = [0xB1u8; 32];
     let server = work::admit_role(Some(WorkRole::ServerKeyed {
         key: PeerKey::of(&Identity::from_seed(key)),
@@ -107,7 +106,10 @@ fn same_key_client_and_server_merge_into_one_weight_three_account_child() {
         Poll::Pending => panic!("the sole Worker slot granted the Server at once"),
     };
     assert!(
-        matches!(cell.acquire(&client_task, WorkLane::Worker, Waker::noop()), Poll::Pending),
+        matches!(
+            cell.acquire(&client_task, WorkLane::Worker, Waker::noop()),
+            Poll::Pending
+        ),
         "the Client task queues behind the held slot"
     );
     settle_exactly(server_guard, 3, false);
@@ -158,8 +160,7 @@ fn own_key_client_charges_the_key_account_never_the_destination() {
 fn own_key_client_charges_the_key_account_never_the_destination_child() {
     marker("accounts-own-key-seam");
     pin_layout();
-    ProgramBudget::install(totals(None, Some(4)))
-        .expect("the totals install succeeds");
+    ProgramBudget::install(totals(None, Some(4))).expect("the totals install succeeds");
     let own = Identity::from_seed([0xB2u8; 32]);
     let destination = Identity::from_seed([0xD2u8; 32]);
     let client = Client::builder(own, PeerKey::of(&destination))
@@ -569,8 +570,7 @@ fn conflicting_weight_install_after_client_account_creation_is_atomic() {
 fn conflicting_weight_install_after_client_account_creation_is_atomic_child() {
     marker("accounts-weight-after-client");
     pin_layout();
-    ProgramBudget::install(totals(None, Some(4)))
-        .expect("the totals-only install succeeds");
+    ProgramBudget::install(totals(None, Some(4))).expect("the totals-only install succeeds");
     let server = work::admit_role(Some(WorkRole::ServerKeyed {
         key: PeerKey::of(&Identity::from_seed([0xCCu8; 32])),
         explicit_weight: Some(weight(1)),
@@ -649,8 +649,7 @@ fn failed_totals_install_with_fresh_weight_publishes_nothing_child() {
     marker("accounts-fresh-weight-totals-conflict");
     pin_layout();
     // Totals-only install: no Client weight installed, no Client account.
-    ProgramBudget::install(totals(None, Some(4)))
-        .expect("the totals-only install succeeds");
+    ProgramBudget::install(totals(None, Some(4))).expect("the totals-only install succeeds");
     assert_eq!(
         installed_client_weight(),
         None,
@@ -658,9 +657,8 @@ fn failed_totals_install_with_fresh_weight_publishes_nothing_child() {
     );
     // The conflicting-totals install carries a FRESH candidate weight: the
     // refusal is typed on the totals and the weight must not publish.
-    let error =
-        ProgramBudget::install_with_client_weight(totals(None, Some(6)), weight(2))
-            .expect_err("the conflicting totals are refused");
+    let error = ProgramBudget::install_with_client_weight(totals(None, Some(6)), weight(2))
+        .expect_err("the conflicting totals are refused");
     assert!(
         matches!(error, BudgetError::ConflictingProgramThreads),
         "the typed totals refusal surfaces: {error:?}"
@@ -687,4 +685,3 @@ fn failed_totals_install_with_fresh_weight_publishes_nothing_child() {
         "the totals were never clobbered by the failed install: {error:?}"
     );
 }
-

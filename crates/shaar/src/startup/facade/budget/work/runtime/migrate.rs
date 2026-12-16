@@ -32,8 +32,12 @@ impl WorkGate {
         &self,
         route: &super::super::super::WorkRoute,
     ) -> Owner {
-        if route.client && let Some(key) = route.key {
-            return self.committed_server_owner_of_key(key).unwrap_or(Owner::Client);
+        if route.client
+            && let Some(key) = route.key
+        {
+            return self
+                .committed_server_owner_of_key(key)
+                .unwrap_or(Owner::Client);
         }
         route.owner
     }
@@ -162,8 +166,8 @@ impl WorkGate {
         // — no await and no executor waker runs under this lock; wakers
         // leave via `notify`. Polling/Terminal tasks never reach this point.
         let old_core = self.tasks[task_slot].core;
-        let requeue = self.sched.is_queued(old_core)
-            || self.tasks[task_slot].state == State::Selected;
+        let requeue =
+            self.sched.is_queued(old_core) || self.tasks[task_slot].state == State::Selected;
         if self.tasks[task_slot].state == State::Selected {
             if let Some(grant) = self.tasks[task_slot].grant.take() {
                 // The core replaces the reservation and drops its own

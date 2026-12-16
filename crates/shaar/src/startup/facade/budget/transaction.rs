@@ -28,8 +28,16 @@ pub(crate) fn attach_builder_budget(
     key: &PeerKey,
 ) -> Result<Option<ServerBudget>, BudgetError> {
     let mut state = BudgetState::lock();
-    let (_, registered) =
-        commit_install_and_attach(&mut state, explicit, slow, totals, weight, Some(key), false, None)?;
+    let (_, registered) = commit_install_and_attach(
+        &mut state,
+        explicit,
+        slow,
+        totals,
+        weight,
+        Some(key),
+        false,
+        None,
+    )?;
     Ok(registered)
 }
 
@@ -269,9 +277,7 @@ fn finalize_totals(
 ) -> Result<(), BudgetError> {
     if state.threads != threads || client_weight_changed {
         let configured = match threads.map(|threads| usize::try_from(threads.get())) {
-            Some(Ok(total)) => {
-                super::super::runtime::configure_total_threads(total, client_weight)
-            }
+            Some(Ok(total)) => super::super::runtime::configure_total_threads(total, client_weight),
             Some(Err(_)) => Err(BudgetError::ConflictingProgramThreads),
             None => match client_weight {
                 Some(weight) => super::super::runtime::install_client_weight(weight),

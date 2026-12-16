@@ -52,8 +52,7 @@ fn client_class_weight_two_rotates_exactly_three_units_each_child() {
     pin_layout();
     // A plain totals-only install first, then the weighted upgrade: the
     // weighted install reconfigures an ALREADY-EXISTING total/cell.
-    ProgramBudget::install(totals(None, Some(4)))
-        .expect("the plain install succeeds");
+    ProgramBudget::install(totals(None, Some(4))).expect("the plain install succeeds");
     // The weighted program-level install pins totals (T=4) and Client-class
     // weight 2 atomically; the cell then uses the OBSERVED installed weight.
     ProgramBudget::install_with_client_weight(totals(None, Some(4)), weight(2))
@@ -100,8 +99,12 @@ fn client_class_weight_two_rotates_exactly_three_units_each_child() {
     let server_task = cell
         .register(&server, WorkLane::Worker)
         .expect("registered");
-    let task_a = cell.register(&client_one, WorkLane::Worker).expect("registered");
-    let task_b = cell.register(&client_two, WorkLane::Worker).expect("registered");
+    let task_a = cell
+        .register(&client_one, WorkLane::Worker)
+        .expect("registered");
+    let task_b = cell
+        .register(&client_two, WorkLane::Worker)
+        .expect("registered");
     assert_eq!(cell.counters().allocations, 1, "one activation");
     // Exact-schedule driver. T=4 sizes the cell to exactly one Worker slot
     // (`sized_to_total`: reserve supervisor+host, workers = min(parallelism,
@@ -120,8 +123,7 @@ fn client_class_weight_two_rotates_exactly_three_units_each_child() {
     for task in expected {
         cell.enqueue_worker_without_dispatch(task);
     }
-    let Poll::Ready(opening) = cell.acquire(expected[0], WorkLane::Worker, Waker::noop())
-    else {
+    let Poll::Ready(opening) = cell.acquire(expected[0], WorkLane::Worker, Waker::noop()) else {
         panic!("the opening grant dispatches on the single Worker slot");
     };
     let mut guard = Some(opening);

@@ -59,13 +59,18 @@ fn counting_waker() -> (Arc<AtomicUsize>, Waker) {
 fn committed_key_server_migrates_queued_task_without_wake_loss_or_double_grant() {
     let key = [0xB9u8; 32];
     let cell = Arc::new(ActivationCell::new(1));
-    let unrelated =
-        cell.stage_server(90, weight(1)).expect("the unrelated Server D activates the gate");
+    let unrelated = cell
+        .stage_server(90, weight(1))
+        .expect("the unrelated Server D activates the gate");
     cell.commit(unrelated.owner);
     let client = cell.stage_client(Some(key));
     cell.commit(Owner::Client);
-    let task1 = cell.register(&client, WorkLane::Worker).expect("task1 registers on the class");
-    let task2 = cell.register(&client, WorkLane::Worker).expect("task2 registers on the class");
+    let task1 = cell
+        .register(&client, WorkLane::Worker)
+        .expect("task1 registers on the class");
+    let task2 = cell
+        .register(&client, WorkLane::Worker)
+        .expect("task2 registers on the class");
     let guard1 = match cell.acquire(&task1, WorkLane::Worker, Waker::noop()) {
         Poll::Ready(guard) => guard,
         Poll::Pending => panic!("the sole Worker slot granted task1 at once"),
@@ -75,10 +80,7 @@ fn committed_key_server_migrates_queued_task_without_wake_loss_or_double_grant()
         cell.acquire(&task2, WorkLane::Worker, &executor),
         Poll::Pending
     );
-    assert!(
-        queued,
-        "task2 queued behind the held slot"
-    );
+    assert!(queued, "task2 queued behind the held slot");
     // Task1 polls in flight; ONE gate wake lands mid-poll (pending wake).
     let waker = guard1.gate_waker();
     let start = Instant::now();
@@ -90,17 +92,33 @@ fn committed_key_server_migrates_queued_task_without_wake_loss_or_double_grant()
         .expect("the keyed Server K stages");
     cell.commit(server_k.owner);
     let before = cell.counters();
-    assert_eq!(before.grants, 1, "the commit granted nothing: the only slot is held");
-    assert_eq!(before.registrations, 2, "migration never re-registers a record");
-    assert_eq!(cell.service_of(Owner::Client), Some(UNIT), "the reserved one-tick grant is visible before settlement");
-    assert_eq!(cell.service_of(server_k.owner), Some(0), "K was charged nothing yet");
+    assert_eq!(
+        before.grants, 1,
+        "the commit granted nothing: the only slot is held"
+    );
+    assert_eq!(
+        before.registrations, 2,
+        "migration never re-registers a record"
+    );
+    assert_eq!(
+        cell.service_of(Owner::Client),
+        Some(UNIT),
+        "the reserved one-tick grant is visible before settlement"
+    );
+    assert_eq!(
+        cell.service_of(server_k.owner),
+        Some(0),
+        "K was charged nothing yet"
+    );
     // Settle EXACTLY 3 ticks after K's activation (the commit reads no
     // clock): the charge lands on the ORIGINAL class account, the pending
     // wake keeps the settlement nonterminal, and the refresh moves task1
     // onto K under this same lock. The release dispatch then grants task2
     // (the least-service account is K at zero, FIFO task2 first) and
     // forwards task2's stored executor waker EXACTLY once.
-    let ticked = start.checked_add(Duration::from_nanos(3)).expect("the test clock advances");
+    let ticked = start
+        .checked_add(Duration::from_nanos(3))
+        .expect("the test clock advances");
     set_test_clock(Some(ticked));
     polling.finish_pending();
     set_test_clock(None);
@@ -110,8 +128,14 @@ fn committed_key_server_migrates_queued_task_without_wake_loss_or_double_grant()
         "the migration dispatch woke the migrated queued task's executor exactly once"
     );
     let after = cell.counters();
-    assert_eq!(after.grants, 2, "the release dispatch granted exactly once more");
-    assert_eq!(after.registrations, 2, "migration never re-registers the records");
+    assert_eq!(
+        after.grants, 2,
+        "the release dispatch granted exactly once more"
+    );
+    assert_eq!(
+        after.registrations, 2,
+        "migration never re-registers the records"
+    );
     assert_eq!(
         cell.service_of(Owner::Client),
         Some(3 * UNIT),
@@ -139,8 +163,14 @@ fn committed_key_server_migrates_queued_task_without_wake_loss_or_double_grant()
     };
     settle_exactly(guard1, 3, false);
     let counters = cell.counters();
-    assert_eq!(counters.grants, 3, "initial grant + one dispatch per settle round, no extra");
-    assert_eq!(counters.registrations, 2, "exactly two registrations, never re-registered");
+    assert_eq!(
+        counters.grants, 3,
+        "initial grant + one dispatch per settle round, no extra"
+    );
+    assert_eq!(
+        counters.registrations, 2,
+        "exactly two registrations, never re-registered"
+    );
     assert_eq!(
         cell.service_of(server_k.owner),
         Some(2 * UNIT),
@@ -169,9 +199,7 @@ fn committed_key_server_migrates_queued_task_without_wake_loss_or_double_grant()
 /// `...::accounts::{test}_child`, which does not match the nested child
 /// tests declared in this module.
 fn migration_child_name(test: &str) -> String {
-    format!(
-        "startup::facade::runtime::tests::work::accounts::migration::{test}_child"
-    )
+    format!("startup::facade::runtime::tests::work::accounts::migration::{test}_child")
 }
 
 /// ORACLE (reset/install interleaving, child, DETERMINISTIC overlap):
@@ -199,8 +227,7 @@ fn reset_then_equal_reinstall_runs_on_a_fresh_generation_cell() {
 fn reset_then_equal_reinstall_runs_on_a_fresh_generation_cell_child() {
     marker("accounts-reset-install");
     pin_layout();
-    ProgramBudget::install(totals(None, Some(4)))
-        .expect("the totals install succeeds");
+    ProgramBudget::install(totals(None, Some(4))).expect("the totals install succeeds");
     let server = work::admit_role(Some(WorkRole::ServerKeyed {
         key: PeerKey::of(&Identity::from_seed([0xCBu8; 32])),
         explicit_weight: Some(weight(1)),
@@ -256,9 +283,7 @@ fn reset_then_equal_reinstall_runs_on_a_fresh_generation_cell_child() {
     // fresh cell and applies weight 2 before any Client account exists.
     // Neither side may observe a half state — the shared lock order
     // serializes them behind the reset's critical section.
-    release_tx
-        .send(())
-        .expect("the reset hold opens");
+    release_tx.send(()).expect("the reset hold opens");
     reset.join().expect("the reset thread joins cleanly");
     install.join().expect("the install thread joins cleanly");
     assert_eq!(
