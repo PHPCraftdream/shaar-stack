@@ -179,6 +179,9 @@ def mapped(spec, counters, result):
         for router in counters:
             contract.require(packets(counters, router, "peer_recv") == 0, f"{router} received Native UDP from the other router: a direct path formed")
         return
+    if spec["gateway"] == "shifted":
+        shifted_gateway(spec, counters, result, gateway, ops)
+        return
     granted = [item for item in gateway["events"] if item.get("op") in ("map", "renew")]
     ports = {item["port"] for item in granted}
     contract.require("map" in ops and len(ports) == 1 and "refused" not in ops, "the Server did not get exactly one mapped port from the gateway")
@@ -192,6 +195,79 @@ def mapped(spec, counters, result):
                      "no traffic matched the DNAT rule of the mapping")
     contract.require(packets(counters, "rtr_a", "peer_sent") > 0 and packets(counters, "rtr_b", "peer_recv") > 0,
                      "no translated Native UDP crossed from the Client's router to the Server's router")
+    lines = (result.get("markers") or {}).get("client_lines") or {}
+    contract.require(contract.ROUTE_LINE in lines and "path=native" in lines[contract.ROUTE_LINE], "Client log lacks the native route line")
+
+
+def shifted_gateway(spec, counters, result, gateway, ops):
+    """Shifted leaf: the exact signed tuple V:q, the exact DNAT'd ingress guard and the reported-IP decoy decide the verdict.
+
+    The PCP-reported external IP is fixture-only synthetic evidence (it never carries traffic); the DNAT match and
+    the record entry both stay on V = the Router-B WAN address. A DNAT hit plus APP bytes alone would not prove the
+    APP used the mapping, so the Router-B forwarding guard must count the exact translated flow and every alternate
+    ingress must stay zero.
+    """
+    q, wan_ip = contract.SHIFTED_PORT, contract.ip_for("rtr_b_wan")
+    granted = [item for item in gateway["events"] if item.get("op") in ("map", "renew")]
+    # Tuple/grant binding first, before any count: every grant must carry exactly the one shifted p->q tuple.
+    contract.require(all(item.get("external") == q and item["port"] != q for item in granted),
+                     "a shifted grant violates the tuple/grant binding (exactly one mapping p->q, q != p, q below 30000)")
+    ports = {item["port"] for item in granted}
+    contract.require("map" in ops and len(ports) == 1 and "refused" not in ops,
+                     "the Server did not get exactly one shifted mapping from the gateway")
+    port = next(iter(ports))
+    lifecycle = gateway["events"]
+    lifecycle_shape = [(item.get("op"), item.get("port"), item.get("external")) for item in lifecycle]
+    contract.require(bool(lifecycle_shape) and all(item.get("op") in ("map", "renew", "delete") for item in lifecycle)
+                     and lifecycle_shape[0] == ("map", port, q)
+                     and lifecycle_shape[-1] == ("delete", port, 0)
+                     and all(item == ("renew", port, q) for item in lifecycle_shape[1:-1]),
+                     "shifted PCP receipt requires MAP p/q, zero or more matching renewals, then delete p/0; no other lifecycle events")
+    contract.require(port != q and q < 30000, "the shifted external port must differ from p and stay below 30000")
+    contract.require(contract.names_endpoint(result["publication"], f"{wan_ip}:{q}"),
+                     "the signed record lacks the exact shifted endpoint V:q as one entry")
+    contract.require(not contract.names_endpoint(result["publication"], f"{wan_ip}:{port}"),
+                     "the signed record must not name V:p even alongside V:q (replacement contract)")
+    contract.require(spec.get("norelay") is True and spec.get("ygg_client_blocked") is True,
+                     "shifted case contract must forbid relay configuration and Client-side Ygg TCP")
+    observations = result.get("observations", {})
+    contract.require(observations.get("client_relay_config") is False,
+                     "shifted Client configuration must contain no relay fields")
+    mapped = observations.get("shifted_map", {})
+    contract.require(mapped.get("internal") == port and mapped.get("external") == q and mapped.get("wan") == wan_ip
+                     and mapped.get("nonce") == gateway.get("nonce") and mapped.get("pid") == gateway.get("pid")
+                     and type(mapped.get("pcp_nonce")) is str and contract.hex_value(mapped.get("pcp_nonce"), 24)
+                     and all(item.get("pcp_nonce") == mapped.get("pcp_nonce")
+                             for item in gateway["events"] if item.get("op") in ("map", "renew", "delete")),
+                     "the installed shifted guard event does not match the receipt's case nonce/PID, PCP nonce and p/q/V tuple")
+    contract.require(packets(counters, "rtr_a", "ygg_tcp") == 0 and packets(counters, "rtr_a", "relay_tcp") == 0,
+                     "Client-side Ygg or relay TCP carried traffic in the shifted case")
+    local_ip = contract.IPS["host_b"]
+    contract.require(contract.names_endpoint(result["publication"], f"{local_ip}:{port}"),
+                     "the signed record lacks the exact captured local Server tuple 10.0.2.2:p")
+    contract.require(gateway.get("reported") == contract.SHIFTED_REPORTED_IP,
+                     "the gateway receipt must store the fixture reported address separately")
+    contract.require(not contract.names_endpoint(result["publication"], f"{contract.SHIFTED_REPORTED_IP}:{q}"),
+                     "the PCP-reported synthetic decoy address must never appear as a record endpoint")
+    contract.require(not contract.names_endpoint(result["publication"], f"198.51.100.9:{q}"),
+                     "the other synthetic decoy address must never appear as a record endpoint")
+    last_grant = max(index for index, item in enumerate(gateway["events"]) if item.get("op") in ("map", "renew"))
+    contract.require(any(item.get("op") == "delete" and item.get("port") == port for item in gateway["events"][last_grant + 1:])
+                     and gateway.get("active") == [], "the shifted mapping was not deleted after the Server closed")
+    hits = gateway.get("hits", {})
+    contract.require(type(hits.get("packets")) is int and hits["packets"] > 0 and hits.get("bytes", 0) > 0,
+                     "no traffic matched the shifted DNAT rule")
+    contract.require(packets(counters, "rtr_a", "peer_sent") > 0,
+                     "no translated Native UDP left the Client's router")
+    contract.require(packets(counters, "rtr_b", "shifted_in") > 0, "the exact shifted ingress guard never counted the DNAT'd flow")
+    contract.require(packets(counters, "rtr_b", "shifted_alt") == 0, "an alternate Client-to-Server native ingress was not zero")
+    app, target = observations.get("app", {}), observations.get("target", {})
+    request_bytes = len(contract.REQUEST_PREFIX) + 32 + 4
+    reply_bytes = len(contract.REPLY_PREFIX) + 32 + 4
+    contract.require((app.get("request_bytes"), app.get("reply_bytes")) == (request_bytes, reply_bytes),
+                     "shifted APP did not report exact request and reply bytes")
+    contract.require((target.get("request_bytes"), target.get("reply_bytes")) == (request_bytes, reply_bytes),
+                     "shifted fixed target did not report exact request and reply bytes")
     lines = (result.get("markers") or {}).get("client_lines") or {}
     contract.require(contract.ROUTE_LINE in lines and "path=native" in lines[contract.ROUTE_LINE], "Client log lacks the native route line")
 

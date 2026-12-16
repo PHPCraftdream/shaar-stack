@@ -473,3 +473,70 @@ a reviewed patch of the prepared `iroh-dns`, which was not made and is a decisio
   expire (300 s, the signed-age limit).
 The CI and namespace receipts of the implementation of this note are archived in [the P13 records](history/plan-records/p13.md).
 
+## Shifted-port fixture leaf (PENDING OWNER REVIEW — no dispatch may be run on this text)
+
+Status: written as a proposal awaiting owner review. Nothing here has been dispatched, and nothing in this section
+requests or implies permission. The six earlier P13 dispatches of the remaining-row work are spent; running the new
+`shifted` group requires a fresh `workflow_dispatch` on an exact reviewed 40-hex source SHA, given by the owner only
+after ordinary (unprivileged) CI is green. No privileged workflow was invoked while writing this leaf.
+
+**New case and dispatch group.** One product case `dnat-mapped-shifted-signal` joins the closed case inventory, and one
+new closed dispatch group `shifted` joins `workflow_dispatch` choices (`base`, `nat`, `faults`, `punch`, `mapped`,
+`shifted`, default `base`), routed through `phase.py --group` unchanged. The group is the same setup-failure, fixture
+-failure and interruption controls plus the one product case; all 38 older cases, their groups and their oracles are
+unchanged. The topology is the existing mapped-port (DIRECT-T) stateful cone pair: the same seven namespaces, the same
+Router-B-parallel single Server-side PCP gateway and DNAT table of the controller, the same Client side, no serial NAT,
+no relay configuration on the Client, no Client-owned relay or Ygg TCP path, and the stateful unsolicited-input drops
+(`p13-stateful-in`) preserved.
+
+**What is new in the shifted case.**
+
+- The fixture gateway answers in a third mode `shifted`: the granted external port is the fixed `q=29999`
+  (deliberately below the product's fixed PCP external range that starts at 30000, so `q != p` always); a request whose
+  internal port equals `q` is refused; the DNAT rule translates `V:q -> 10.0.2.2:p` (V = `203.0.113.2`), so the Router-B
+  interface and the DNAT destination match stay on V.
+- The shifted PCP response REPORTS a fixture-only documentation-range address (`198.51.100.7`, not in the owned address
+  plan, distinct from V and from the Router-B WAN address); the gateway stores that reported address separately in its
+  receipt. Because the existing topology has V equal to the Router-B WAN address, the decoy reported-IP oracle remains
+  synthetic: it is never claimed as a live observation of a non-preserving gateway.
+- The PCP lifecycle sequence is an exact stdlib oracle: initial MAP internal p/suggested p, renewal internal p/suggested q,
+  lifetime-zero delete internal p/suggested 0, same original nonce and internal p; only matching nonce and internal p release
+  the mapping. The parser retains the suggested external port, internal/external ports are tracked separately, and the receipt
+  contains both. The live namespace verdict requires one matching MAP and delete and allows zero or more matching renewals;
+  it does not require a renewal within the case window. Cleanup leaves no active mapping. Legacy same-port grant/refusal stays unchanged.
+- The Router-B static rules first drop every peer-to-Server UDP ingress and count it as `shifted_alt`. The one accepted MAP
+  installs DNAT, then emits the nonce/PID-bound `SHAAR_NAT_MAP` event before replying to PCP. The controller validates that
+  event and inserts the exact V:q-to-10.0.2.2:p accept at the head of the product `paths` chain, then keeps the fresh
+  zero-accounting baseline and records the post-install rule inventory separately before it waits for publication or starts the Client. Thus only that exact original V:q and translated p flow
+  can pass; every other peer-to-Server UDP remains behind the static drop.
+- The Server's own DHT lookup and owned responder's observed endpoint supplies V (never hardcoded); the signed record
+  capture/verification is unchanged. The shifted case waits, bounded, for a record that carries the exact tuple
+  `V:q` as ONE `native_addresses` entry (a separate IP and port match is never accepted) before the Client starts; the
+  legacy router-address wait stays for the existing mapped cases.
+
+**Exact observable acceptance of `dnat-mapped-shifted-signal` (hand-derived, before any run).** The responder receives
+p and returns q=29999; the signed record lists `203.0.113.2:29999` as one entry while the separate captured local entry
+stays `10.0.2.2:p`; the DNAT rule is `203.0.113.2:29999 -> 10.0.2.2:p`; exactly one APP transaction with the exact
+request/reply bytes at both the fixed target and the APP; gateway DNAT hits (packets and bytes) positive; the shifted
+Router-B forwarding guard makes `V:q -> 10.0.2.2:p` the only possible Client-to-Server native ingress (`shifted_in` > 0)
+with every alternate ingress counter zero (`shifted_alt` = 0); the record names no `V:p` entry even alongside the correct
+tuple (replacement contract), no `reported_ip:q`, and no split IP/port match; a second grant of a q-prime for a different
+internal port fails the tuple/grant binding, not merely a grant count; Client-side Ygg TCP zero; no relay configuration;
+Native route line present; teardown removes the mapping (`active` empty). DNAT hit plus APP bytes alone do not prove the
+APP used the mapping — the exact-flow guard is what closes that gap.
+
+**Non-goals.** No new workflow, package, router, namespace, network or product interface; no product code change; no
+serial NAT; no live non-preserving-gateway claim; no symmetric-NAT or CGNAT claim; no change to the seven-namespace
+topology, the 20-minute phase, the 150-second case ceiling, the 16-child cap, the 64 MiB artifact cap or the 45-second
+cleanup reserve.
+
+**Resource allocation.** One shifted product case plus the existing setup-failure, fixture-failure and interruption
+controls allocates 1\*2\*2 MiB + 2\*2\*2 MiB = **12 MiB** of forwarded traffic under the current per-router quota
+formula, well under the 64 MiB phase maximum. The in-dispatch `nft --check` syntax precheck gains the four generated
+rulesets of the new case (case x 2 routers x {product, fault}); this is acceptable and required, because it verifies the
+new profile's product and fault rules on both routers before any case starts.
+
+**Outstanding gate.** Ordinary CI (unprivileged syntax, ownership, bounds and oracle tests) must be green first; then
+the owner must authorize one dispatch of the `shifted` group on the exact green source SHA. No such authorization exists
+yet.
+

@@ -36,7 +36,8 @@ class ProductContractTests(unittest.TestCase):
             "outage-standby", "dnat-cone-signal", "dnat-cone-standby", "dnat-cone-relay-signal", "dnat-cone-relay-standby",
             "dnat-cone-norelay-signal", "dnat-cone-norelay-standby", "dnat-cone-relaypunch-signal", "dnat-cone-relaypunch-standby",
             "dnat-cone-dhtdrop-signal", "dnat-cone-encrypted-signal", "dnat-cone-encrypted-standby",
-            "dnat-mapped-signal", "dnat-mapped-standby", "dnat-mapped-refused-signal", "dnat-sym-signal", "dnat-sym-standby",
+            "dnat-mapped-signal", "dnat-mapped-standby", "dnat-mapped-refused-signal", "dnat-mapped-shifted-signal",
+            "dnat-sym-signal", "dnat-sym-standby",
             "hole-signal", "hole-standby", "switch-signal", "switch-standby", "relay-full-signal", "relay-full-standby",
             "ipv6-signal", "ipv6-standby", "denied-native-signal", "recover-standby"])
         self.assertEqual(contract.PHASE_SECONDS, 1200)
@@ -68,13 +69,14 @@ class ProductContractTests(unittest.TestCase):
         self.assertEqual(opted, {"dnat-cone-norelay-signal", "dnat-cone-norelay-standby", "dnat-cone-relaypunch-signal",
                                  "dnat-cone-relaypunch-standby", "dnat-cone-dhtdrop-signal", "dnat-cone-encrypted-signal",
                                  "dnat-cone-encrypted-standby", "dnat-mapped-signal", "dnat-mapped-standby",
-                                 "dnat-mapped-refused-signal"})
+                                 "dnat-mapped-refused-signal", "dnat-mapped-shifted-signal"})
 
     def test_mapped_trio_closes_every_other_path_so_only_the_router_mapping_can_carry_the_client(self):
         cases = contract.CASES
         trio = (("dnat-mapped-signal", "grant", "signal", 1, 0), ("dnat-mapped-standby", "grant", "standby", 1, 0),
                 ("dnat-mapped-refused-signal", "refuse", "signal", 0, 1))
-        self.assertEqual({name for name, spec in cases.items() if "gateway" in spec}, {item[0] for item in trio})
+        self.assertEqual({name for name, spec in cases.items() if "gateway" in spec} - {"dnat-mapped-shifted-signal"},
+                         {item[0] for item in trio})
         for name, gateway, mode, accepts, code in trio:
             spec = cases[name]
             self.assertEqual((spec["net"], spec["gateway"], spec["mode"], spec["target_accepts"], spec["client_exit"]),
@@ -93,9 +95,31 @@ class ProductContractTests(unittest.TestCase):
         self.assertEqual(contract.identity_roles(cases["dnat-mapped-signal"]), contract.IDENTITY_ROLES)
         ready = {"role": "gateway", "nonce": "a" * 32, "pid": 7, "mode": "grant"}
         contract.validate_ready(ready, "gateway", "a" * 32, 7)
+        contract.validate_ready({**ready, "mode": "shifted"}, "gateway", "a" * 32, 7)
         for bad in ({**ready, "mode": "open"}, {**ready, "pid": 8}, {**ready, "nonce": "b" * 32}):
             with self.assertRaises(ValueError):
                 contract.validate_ready(bad, "gateway", "a" * 32, 7)
+
+    def test_the_shifted_case_keeps_v_as_the_real_endpoint_and_reports_a_decoy_only_in_pcp(self):
+        spec = contract.CASES["dnat-mapped-shifted-signal"]
+        self.assertEqual((spec["net"], spec["gateway"], spec["mode"], spec["target_accepts"], spec["client_exit"]),
+                         ("mapped", "shifted", "signal", 1, 0), "dnat-mapped-shifted-signal")
+        self.assertTrue(spec["norelay"] and spec["ygg_client_blocked"] and spec["dht_observed"], "dnat-mapped-shifted-signal")
+        self.assertEqual((spec["publish"], spec["nat"], spec["server_ns"], spec.get("route_line")),
+                         ("plain", "cone", "host_b", True), "dnat-mapped-shifted-signal")
+        # The DNAT match and the record endpoint stay on V; the reported PCP address is a fixture-only decoy.
+        self.assertEqual(contract.ip_for("rtr_b_wan"), "203.0.113.2")
+        self.assertEqual(contract.SHIFTED_PORT, 29999)
+        self.assertNotIn(contract.SHIFTED_REPORTED_IP, contract.IPS.values())
+        self.assertNotEqual(contract.SHIFTED_REPORTED_IP, contract.ip_for("rtr_b_wan"))
+        record = {"native_addresses": ["10.0.2.2:40000", "203.0.113.2:29999"]}
+        self.assertTrue(contract.names_endpoint(record, "203.0.113.2:29999"))
+        for split in (["10.0.2.2:40000", "203.0.113.2:40000"], ["10.0.2.2:29999"], ["203.0.113.10:29999"]):
+            self.assertFalse(contract.names_endpoint({"native_addresses": split}, "203.0.113.2:29999"), split)
+        # The shifted leaf differs from the granted mapped signal case only by the gateway mode and its outcomes.
+        twin = {key: value for key, value in contract.CASES["dnat-mapped-signal"].items() if key != "gateway"}
+        mine = {key: value for key, value in spec.items() if key != "gateway"}
+        self.assertEqual(mine, twin)
 
     def test_new_row_cases_declare_their_flows_exits_and_identities(self):
         cases = contract.CASES
@@ -378,7 +402,9 @@ class NetworkContractTests(unittest.TestCase):
                 self.assertIn("meta nfproto ipv6 counter name ipv6_drop drop", text)
                 flavor = network.NAT_FLAVORS[profile.get("nat", "range")]
                 self.assertIn(flavor, text)
-                # nft keywords such as snat/dnat/filter cannot be chain names (real nft rejected "snat").
+                # nft keywords such as snat/dnat/filter cannot be chain names (real nft rejected "snat"); the product
+                # rules carry no DNAT statement (the mapped gateway owns its own table; only the shifted guard matches
+                # the ct dnat status, never a dnat statement).
                 self.assertEqual(re.findall(r"add chain inet \S+ (\w+) ", text),
                                  ["budget", "paths", "lanin", "lanout", "natout", "seen"])
                 self.assertIn("udp dport != 42001 ct status snat counter name native_snat", text)
@@ -387,7 +413,7 @@ class NetworkContractTests(unittest.TestCase):
                 self.assertIn("meta l4proto tcp counter name tcp_nat masquerade", text)
                 self.assertNotIn("ct state", text)
                 self.assertNotIn("flush ruleset", text)
-                self.assertNotIn("dnat", text)
+                self.assertNotIn("dnat ip", text)
                 if profile["udp"] == "blocked":
                     self.assertIn("p13-native-block", text)
                     self.assertIn("udp dport 42001 accept", text)
@@ -457,6 +483,25 @@ class NetworkContractTests(unittest.TestCase):
             for service in ("relay_tcp", "ygg_tcp"):
                 self.assertNotIn(f"counter name {service} accept", rules("rtr_a", case), (case, service))
                 self.assertIn(f"counter name {service} accept", rules("rtr_b", case), (case, service))
+            self.assertFalse(any(line.startswith("add rule") and "counter name shifted_in" in line
+                                 for line in rules("rtr_b", case).splitlines()), case)
+        # The shifted leaf keeps the stateful drops and adds the Router-B exact-ingress guard.
+        shifted_b, shifted_a = rules("rtr_b", "dnat-mapped-shifted-signal"), rules("rtr_a", "dnat-mapped-shifted-signal")
+        self.assertIn(stateful % "203.0.113.2", shifted_b, "dnat-mapped-shifted-signal")
+        # Static alternate ingress is dropped until MAP; exact p/q/V accept is inserted at paths-chain head.
+        self.assertIn("counter name shifted_alt drop comment \"p13-shifted-alt\"", shifted_b)
+        guard = network.shifted_guard_rule("snaabbcc", 40000, 29999)
+        self.assertEqual(guard, "insert rule inet snaabbcc_product paths ip saddr 203.0.113.1 ip daddr 10.0.2.2 meta l4proto udp udp dport 40000 ct original ip daddr 203.0.113.2 ct original proto-dst 29999 ct status dnat counter name shifted_in accept comment \"p13-shifted-in\"\n")
+        self.assertFalse(any(line.startswith("add rule") and "counter name shifted_in" in line
+                             for line in shifted_a.splitlines()), "the guard is Router-B only")
+        shifted_profile = network.PROFILES["dnat-mapped-shifted-signal"]
+        self.assertTrue(shifted_profile["stateful"] and shifted_profile["shifted_guard"])
+        self.assertEqual(shifted_profile["nat"], "cone")
+        self.assertEqual(shifted_profile["tcp_a"], ())
+        shifted_spec = contract.CASES["dnat-mapped-shifted-signal"]
+        self.assertTrue(shifted_spec["norelay"] and shifted_spec["ygg_client_blocked"])
+        self.assertNotIn("relay", configs.server_text("dnat-mapped-shifted-signal", "/w/keys/server.key", "/w/allow.txt", PORTS, None))
+        self.assertNotIn("relay", configs.client_text("dnat-mapped-shifted-signal", KEY, "/w/keys/client.key", PORTS, None))
         for case in ("dnat-cone-signal", "dnat-cone-relay-signal", "dnat-sym-signal", "hole-signal", "native-signal"):
             self.assertNotIn("p13-stateful-in", rules("rtr_a", case), case)
         self.assertIn("counter name hole_in comment", hole)
