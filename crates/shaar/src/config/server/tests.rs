@@ -174,9 +174,11 @@ fn weight_presence_duplicate_is_a_syntax_error_without_echoing_values() {
     ));
     // `weight` is unnamed by the duplicate map, so the Display shows only
     // the syntax class, never the field.
-    assert!(error
-        .to_string()
-        .contains("configuration parse error (syntax"));
+    assert!(
+        error
+            .to_string()
+            .contains("configuration parse error (syntax")
+    );
     assert!(!error.to_string().contains("WEIGHTSECRETONE"));
     assert!(!format!("{error:?}").contains("WEIGHTSECRETTWO"));
 }
