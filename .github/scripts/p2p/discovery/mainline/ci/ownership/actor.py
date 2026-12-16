@@ -80,5 +80,13 @@ def edits() -> dict[str, list[tuple[str, str]]]:
                 "        actor.tick();\n    }\n    #[cfg(test)]\n    if let Some((entered, release)) = actor.owned_cleanup_gate.take() {",
                 "        actor.tick();\n        if actor.owned_error().is_some() { break; }\n    }\n    actor.overlap_finish_all(crate::resource::Status::Cancelled);\n    crate::resource::emit_footer();\n    #[cfg(test)]\n    if let Some((entered, release)) = actor.owned_cleanup_gate.take() {",
             ),
+            (
+                "    OwnedMutable(Id, oneshot::Sender<Result<crate::resource::OwnedQueryCompletion, crate::resource::ResourceError>>, tokio::time::Instant),\n",
+                "    OwnedMutable(Id, oneshot::Sender<Result<crate::resource::OwnedQueryCompletion, crate::resource::ResourceError>>, tokio::time::Instant),\n    OwnedWarmExport(oneshot::Sender<Result<Vec<crate::owned::warm::WarmEndpoint>, crate::resource::ResourceError>>),\n",
+            ),
+            (
+                "                        ActorMessage::OwnedAdmission(target, sender, deadline, request_lease, hint, reseed) => {\n                            actor.owned_admission_mode(target, sender, deadline, request_lease, hint, reseed);\n                        }\n",
+                "                        ActorMessage::OwnedAdmission(target, sender, deadline, request_lease, hint, reseed) => {\n                            actor.owned_admission_mode(target, sender, deadline, request_lease, hint, reseed);\n                        }\n                        ActorMessage::OwnedWarmExport(sender) => {\n                            let _ = sender.send(Ok(actor.owned_warm_export()));\n                        }\n",
+            ),
         ],
     }
