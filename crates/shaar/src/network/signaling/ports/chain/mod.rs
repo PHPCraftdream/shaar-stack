@@ -129,12 +129,18 @@ pub(crate) async fn next_gateway(
         bind: first.local,
         client: IpAddr::V4(client),
     };
+    // Tests reach a loopback fake through the budget; the product never sets it, and the grant
+    // still names the validated hop.
+    #[cfg(test)]
+    let (contact, upnp_contact) = budget.contact.unwrap_or((outer.address, outer.upnp));
+    #[cfg(not(test))]
+    let (contact, upnp_contact) = (outer.address, outer.upnp);
     let socket = match UdpSocket::bind((outer.bind, 0)).await {
         Ok(socket) => socket,
         // The host can no longer send from its own facing address.
         Err(_) => return ChainOutcome::Unsupported,
     };
-    if socket.connect(outer.address).await.is_err() {
+    if socket.connect(contact).await.is_err() {
         return ChainOutcome::Unsupported;
     }
     let seconds = u32::try_from(lifetime.as_secs()).unwrap_or(u32::MAX);
@@ -197,7 +203,7 @@ pub(crate) async fn next_gateway(
         return ChainOutcome::SilentHop;
     };
     match upnp::map(
-        outer.upnp,
+        upnp_contact,
         outer.bind,
         outer.client,
         (p1, port),
@@ -227,7 +233,9 @@ pub(crate) async fn next_gateway(
         },
         // The gateway spoke but offers no mapping service this chain can use.
         Err(MapError::Unsupported) => ChainOutcome::NoMappingService,
-        Err(_) => ChainOutcome::SilentHop,
+        // Only silence is silence; a spoken-but-unusable answer is not a silent hop.
+        Err(MapError::Silent) => ChainOutcome::SilentHop,
+        Err(_) => ChainOutcome::Unsupported,
     }
 }
 

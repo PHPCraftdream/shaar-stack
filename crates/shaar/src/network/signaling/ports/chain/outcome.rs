@@ -72,12 +72,15 @@ pub(crate) struct AttemptBudget {
     pub(crate) max_out_bytes: u32,
     pub(crate) first_wait: Duration,
     pub(crate) deadline: Instant,
+    /// Tests only: loopback endpoints standing in for the hop's PCP/NAT-PMP and SSDP ports.
+    #[cfg(test)]
+    pub(crate) contact: Option<(SocketAddr, SocketAddr)>,
 }
 
 impl AttemptBudget {
-    /// The production budget: at most 16 datagrams and 4096 bytes across PCP,
-    /// NAT-PMP and SSDP, the exchange's own first wait, and a deadline of eight
-    /// of those waits.
+    /// The production budget: at most 16 datagrams and 4096 bytes across PCP and
+    /// NAT-PMP; the UPnP leg is gated by, but not counted into, it. The exchange's
+    /// own first wait, and a deadline of eight of those waits.
     // Caller wiring is a later leaf; unused until then.
     #[allow(dead_code)]
     #[must_use]
@@ -87,6 +90,8 @@ impl AttemptBudget {
             max_out_bytes: 4096,
             first_wait: FIRST_WAIT,
             deadline: Instant::now() + FIRST_WAIT * 8,
+            #[cfg(test)]
+            contact: None,
         }
     }
 }

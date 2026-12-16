@@ -39,8 +39,8 @@ fn outer_natpmp_request_carries_the_shifted_predecessor_tuple() {
     );
 }
 
-/// Mirrors the `AddPortMapping` argument shape of `upnp::add_port_mapping`, which the driver
-/// reaches with `client = A` and the ports `(p1, port)` through `upnp::map`.
+/// A shape pin only: mirrors the argument order of `upnp::add_port_mapping`; the body the
+/// driver really sends is asserted by the UPnP-leg test in `driver_tests.rs`.
 fn igd_add_arguments(client: IpAddr, internal: u16, external: u16, lease: u32) -> String {
     format!(
         "<NewRemoteHost></NewRemoteHost><NewExternalPort>{external}</NewExternalPort>\

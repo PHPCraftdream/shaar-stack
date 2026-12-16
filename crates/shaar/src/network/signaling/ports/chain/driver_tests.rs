@@ -9,6 +9,7 @@ use std::{
 use tokio::{net::UdpSocket, time::Instant};
 
 use super::{AttemptBudget, ChainOutcome, next_gateway};
+use crate::network::signaling::ports::mapping::upnp::fake::{self as igd_fake, Script};
 use crate::network::signaling::ports::{
     mapping::{Gateway, Mapping, MappingDetails, Protocol},
     trace::{Hop, classify},
@@ -69,6 +70,7 @@ fn natpmp_only(request: &[u8]) -> Vec<Vec<u8>> {
 /// datagrams `reply_of` returns. With `spoof`, the answers leave from another
 /// socket, so the driver's connected socket never receives them.
 struct Fake {
+    address: SocketAddr,
     requests: Arc<Mutex<Vec<Vec<u8>>>>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -87,6 +89,7 @@ impl Fake {
 
 async fn fake(reply_of: impl Fn(&[u8]) -> Vec<Vec<u8>> + Send + 'static, spoof: bool) -> Fake {
     let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let address = socket.local_addr().unwrap();
     let requests = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&requests);
     let spoofer = if spoof {
@@ -112,7 +115,11 @@ async fn fake(reply_of: impl Fn(&[u8]) -> Vec<Vec<u8>> + Send + 'static, spoof: 
             }
         }
     });
-    Fake { requests, task }
+    Fake {
+        address,
+        requests,
+        task,
+    }
 }
 
 /// The first gateway R1 of the tests: a fictional router whose granted tuple the inner
@@ -155,6 +162,22 @@ fn budget(
         max_out_bytes,
         first_wait,
         deadline: Instant::now() + Duration::from_secs(seconds),
+        contact: None,
+    }
+}
+
+/// The budget of a step whose hop is the loopback `gateway`: its one UDP port stands in for
+/// the hop's PCP/NAT-PMP port and SSDP port.
+fn budget_at(
+    gateway: &Fake,
+    first_wait: Duration,
+    seconds: u64,
+    max_packets: u32,
+    max_out_bytes: u32,
+) -> AttemptBudget {
+    AttemptBudget {
+        contact: Some((gateway.address, gateway.address)),
+        ..budget(first_wait, seconds, max_packets, max_out_bytes)
     }
 }
 
@@ -179,7 +202,7 @@ async fn a_refused_outer_request_reports_refused_and_stops() {
         PORT,
         hop(HOP),
         LIFETIME,
-        budget(zero(), 5, 16, 4096),
+        budget_at(&gateway, Duration::from_millis(500), 5, 16, 4096),
         NONCE,
     )
     .await;
@@ -208,15 +231,22 @@ async fn a_reply_from_a_foreign_source_is_ignored() {
         PORT,
         hop(HOP),
         LIFETIME,
-        budget(Duration::from_millis(2), 1, 64, 4096),
+        AttemptBudget {
+            deadline: Instant::now() + Duration::from_millis(50),
+            ..budget_at(&gateway, Duration::from_millis(2), 1, 64, 4096)
+        },
         NONCE,
     )
     .await;
-    assert!(
-        matches!(outcome, ChainOutcome::SilentHop),
-        "answers from a foreign source are never received: {outcome:?}"
+    assert_eq!(
+        outcome,
+        ChainOutcome::SilentHop,
+        "answers from a foreign source are never received"
     );
-    assert!(!gateway.requests().is_empty());
+    assert!(
+        !gateway.requests().is_empty(),
+        "the PCP request reached the fake"
+    );
 }
 
 #[tokio::test]
@@ -228,7 +258,7 @@ async fn natpmp_only_outer_hop_is_tried_after_pcp_unsupported_version() {
         PORT,
         hop(HOP),
         LIFETIME,
-        budget(zero(), 5, 16, 4096),
+        budget_at(&gateway, Duration::from_millis(500), 5, 16, 4096),
         NONCE,
     )
     .await;
@@ -276,7 +306,7 @@ async fn a_pcp_policy_refusal_does_not_fall_through_to_natpmp() {
         PORT,
         hop(HOP),
         LIFETIME,
-        budget(zero(), 5, 16, 4096),
+        budget_at(&gateway, Duration::from_millis(500), 5, 16, 4096),
         NONCE,
     )
     .await;
@@ -286,6 +316,10 @@ async fn a_pcp_policy_refusal_does_not_fall_through_to_natpmp() {
             protocol: Protocol::Pcp,
             code: 13
         }
+    );
+    assert!(
+        !gateway.requests().is_empty(),
+        "the PCP request reached the fake"
     );
     assert!(
         gateway.requests().iter().all(|request| is_pcp(request)),
@@ -302,7 +336,7 @@ async fn a_bounded_silent_hop_is_no_mapping_service() {
         PORT,
         hop(HOP),
         LIFETIME,
-        budget(zero(), 30, 16, 4096),
+        budget_at(&gateway, zero(), 30, 16, 4096),
         NONCE,
     )
     .await;
@@ -322,7 +356,7 @@ async fn the_packet_budget_is_enforced() {
         PORT,
         hop(HOP),
         LIFETIME,
-        budget(zero(), 30, 5, 4096),
+        budget_at(&gateway, zero(), 30, 5, 4096),
         NONCE,
     )
     .await;
@@ -336,7 +370,7 @@ async fn the_packet_budget_is_enforced() {
         PORT,
         hop(HOP),
         LIFETIME,
-        budget(zero(), 30, 16, 61),
+        budget_at(&gateway, zero(), 30, 16, 61),
         NONCE,
     )
     .await;
@@ -349,7 +383,7 @@ async fn a_missing_inner_grant_sends_zero_packets() {
     let gateway = fake(|request| vec![pcp_answer(request, 0, 50_003)], false).await;
     for inner in [
         inner_grant(None),
-        inner_grant(Some(Instant::now() - LIFETIME)),
+        inner_grant(Some(Instant::now())), // a deadline already reached
     ] {
         let outcome = next_gateway(
             first_gateway(),
@@ -357,7 +391,7 @@ async fn a_missing_inner_grant_sends_zero_packets() {
             PORT,
             hop(HOP),
             LIFETIME,
-            budget(zero(), 5, 16, 4096),
+            budget_at(&gateway, zero(), 5, 16, 4096),
             NONCE,
         )
         .await;
@@ -375,7 +409,7 @@ async fn a_public_hop_is_a_public_boundary_before_any_packet() {
         first_gateway(),
         &live_inner(),
         PORT,
-        hop(Ipv4Addr::new(203, 0, 113, 7)),
+        hop(Ipv4Addr::new(8, 8, 8, 8)),
         LIFETIME,
         budget(zero(), 5, 16, 4096),
         NONCE,
@@ -383,7 +417,7 @@ async fn a_public_hop_is_a_public_boundary_before_any_packet() {
     .await;
     assert_eq!(
         outcome,
-        ChainOutcome::PublicBoundary(Ipv4Addr::new(203, 0, 113, 7))
+        ChainOutcome::PublicBoundary(Ipv4Addr::new(8, 8, 8, 8))
     );
 }
 
@@ -432,4 +466,60 @@ async fn a_hop_equal_to_the_first_gateway_or_to_the_inner_address_is_ambiguous()
         .await;
         assert_eq!(outcome, ChainOutcome::Ambiguous, "{addr}");
     }
+}
+
+#[tokio::test]
+async fn a_silent_udp_hop_falls_through_to_upnp_which_names_the_predecessor() {
+    // Nothing listens on the PCP/NAT-PMP port: both UDP protocols end at once and UPnP is asked.
+    let unused = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let closed = unused.local_addr().unwrap();
+    drop(unused);
+    let igd = igd_fake::start(Script::standard()).await;
+    let outcome = next_gateway(
+        first_gateway(),
+        &live_inner(),
+        PORT,
+        hop(HOP),
+        LIFETIME,
+        AttemptBudget {
+            contact: Some((closed, igd.ssdp)),
+            ..budget(Duration::from_millis(2), 5, 16, 4096)
+        },
+        NONCE,
+    )
+    .await;
+    let ChainOutcome::Mapped { depth, grants } = outcome else {
+        panic!("{outcome:?}")
+    };
+    assert_eq!(
+        (depth, grants[1].gateway),
+        (2, SocketAddr::new(IpAddr::V4(HOP), 53_51))
+    );
+    assert_eq!(
+        (
+            grants[1].mapping.protocol,
+            grants[1].mapping.internal_port,
+            grants[1].mapping.external_port
+        ),
+        (Protocol::Upnp, P1, PORT)
+    );
+    let add = igd
+        .posts()
+        .into_iter()
+        .find(|post| post.action.ends_with("#AddPortMapping"))
+        .expect("AddPortMapping");
+    assert!(
+        add.body.contains(
+            "<NewInternalClient>100.64.7.9</NewInternalClient><NewEnabled>1</NewEnabled>"
+        ),
+        "{}",
+        add.body
+    );
+    assert!(
+        add.body
+            .contains("<NewInternalPort>40001</NewInternalPort>")
+            && add
+                .body
+                .contains("<NewExternalPort>48896</NewExternalPort>")
+    );
 }
