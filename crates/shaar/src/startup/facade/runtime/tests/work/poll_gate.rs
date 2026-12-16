@@ -138,7 +138,7 @@ fn self_waking_panic_poll_settles_measured_charge_above_reservation() {
     let probe = PanicProbe {
         polls: Arc::clone(&polls),
     };
-    let mut executor = Context::from_waker(&Waker::noop());
+    let mut executor = Context::from_waker(Waker::noop());
     let mut gated = Box::pin(
         SinkContext::from_sink_option(None)
             .for_work(Some(route.clone()))
@@ -235,7 +235,7 @@ fn late_activation_enrolls_same_running_client() {
     cell.commit(server.owner);
     assert!(server.routable(), "the accepted boot publishes the account");
     let handle = cell.register(&client, WorkLane::Worker).expect("gated");
-    let guard = match cell.acquire(&handle, WorkLane::Worker, &Waker::noop()) {
+    let guard = match cell.acquire(&handle, WorkLane::Worker, Waker::noop()) {
         Poll::Ready(guard) => guard,
         Poll::Pending => panic!("the only queued task is selected immediately"),
     };
@@ -364,8 +364,8 @@ fn covered_polls_settle_measured_cost() {
     let cell = Arc::new(ActivationCell::new(1));
     let server = server_route(&cell, 7, 1);
     cell.commit(server.owner);
-    let mut executor = Context::from_waker(&Waker::noop());
-    let (probe, polls, _saw_executor, _gate_waker) = Probe::new(Waker::noop());
+    let mut executor = Context::from_waker(Waker::noop());
+    let (probe, polls, _saw_executor, _gate_waker) = Probe::new(Waker::noop().clone());
     let mut gated = Box::pin(
         SinkContext::from_sink_option(None)
             .for_work(Some(server.clone()))
@@ -397,23 +397,23 @@ fn work_gate_saturation_restarts() {
     let three = cell
         .register(&server, WorkLane::Worker)
         .expect("registered");
-    let guard_one = match cell.acquire(&one, WorkLane::Worker, &Waker::noop()) {
+    let guard_one = match cell.acquire(&one, WorkLane::Worker, Waker::noop()) {
         Poll::Ready(guard) => guard,
         Poll::Pending => panic!("slot one was free"),
     };
-    let guard_two = match cell.acquire(&two, WorkLane::Worker, &Waker::noop()) {
+    let guard_two = match cell.acquire(&two, WorkLane::Worker, Waker::noop()) {
         Poll::Ready(guard) => guard,
         Poll::Pending => panic!("slot two was free"),
     };
     assert!(matches!(
-        cell.acquire(&three, WorkLane::Worker, &Waker::noop()),
+        cell.acquire(&three, WorkLane::Worker, Waker::noop()),
         Poll::Pending
     ));
     // Cancelling the unstarted selected grant releases a slot, and the
     // release path selects the queued task at once.
     drop(guard_two);
     assert!(matches!(
-        cell.acquire(&three, WorkLane::Worker, &Waker::noop()),
+        cell.acquire(&three, WorkLane::Worker, Waker::noop()),
         Poll::Ready(_)
     ));
     guard_one.start().finish_ready();
@@ -451,8 +451,8 @@ fn fail_open_task_polls_ungated_exactly_once() {
     }
     assert!(handles.iter().all(|h| h.is_some()), "the arena admits all");
     let before = cell.counters();
-    let mut executor = Context::from_waker(&Waker::noop());
-    let (probe, polls, saw_executor, _gate_waker) = Probe::new(Waker::noop());
+    let mut executor = Context::from_waker(Waker::noop());
+    let (probe, polls, saw_executor, _gate_waker) = Probe::new(Waker::noop().clone());
     let mut gated = Box::pin(
         SinkContext::from_sink_option(None)
             .for_work(Some(server.clone()))
@@ -487,7 +487,7 @@ fn retirement_then_start_after_retirement_returns_is_inert() {
     let handle = cell
         .register(&server, WorkLane::Worker)
         .expect("registered");
-    let guard = match cell.acquire(&handle, WorkLane::Worker, &Waker::noop()) {
+    let guard = match cell.acquire(&handle, WorkLane::Worker, Waker::noop()) {
         Poll::Ready(guard) => guard,
         Poll::Pending => panic!("the only task is selected immediately"),
     };
@@ -515,7 +515,7 @@ fn retirement_and_start_race_at_a_barrier_stays_single_owner() {
     let handle = cell
         .register(&server, WorkLane::Worker)
         .expect("registered");
-    let guard = match cell.acquire(&handle, WorkLane::Worker, &Waker::noop()) {
+    let guard = match cell.acquire(&handle, WorkLane::Worker, Waker::noop()) {
         Poll::Ready(guard) => guard,
         Poll::Pending => panic!("the only task is selected immediately"),
     };
@@ -574,13 +574,13 @@ fn pre_start_wake_alone_is_consumed_and_grants_the_loser_once() {
     let handle = cell
         .register(&route, WorkLane::Worker)
         .expect("registered");
-    let guard = match cell.acquire(&handle, WorkLane::Worker, &Waker::noop()) {
+    let guard = match cell.acquire(&handle, WorkLane::Worker, Waker::noop()) {
         Poll::Ready(guard) => guard,
         Poll::Pending => panic!("the only queued task is selected immediately"),
     };
     let loser = cell.register(&route, WorkLane::Worker).expect("registered");
     assert!(matches!(
-        cell.acquire(&loser, WorkLane::Worker, &Waker::noop()),
+        cell.acquire(&loser, WorkLane::Worker, Waker::noop()),
         Poll::Pending
     ));
     let before = cell.counters();
@@ -599,7 +599,7 @@ fn pre_start_wake_alone_is_consumed_and_grants_the_loser_once() {
         "the loser was dispatched exactly once"
     );
     assert!(matches!(
-        cell.acquire(&loser, WorkLane::Worker, &Waker::noop()),
+        cell.acquire(&loser, WorkLane::Worker, Waker::noop()),
         Poll::Ready(_)
     ));
 }

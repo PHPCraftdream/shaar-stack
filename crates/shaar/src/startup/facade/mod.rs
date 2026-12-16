@@ -43,7 +43,7 @@ pub use crate::network::observe::LogSink;
 #[cfg(test)]
 pub(crate) use budget::budget_test_hooks;
 pub(crate) use budget::{
-    OwnedPollGuard, PollingGuard, TaskHandle, WorkLane, WorkRole, WorkRoute,
+    TaskHandle, WorkLane, WorkRole, WorkRoute,
 };
 pub use budget::{BudgetError, ProgramBudget, ProgramTotals, ServerActivation, ServerBudget};
 pub(crate) use budget::{attach_builder_budget, attach_config_budget, attach_sdk_config_budget};

@@ -249,7 +249,7 @@ async fn unequal_worker_cost_polls_settle_through_the_real_generation_child() {
             set_test_clock(Some(now()));
             let context = SinkContext::capture();
             let mut gated = Box::pin(context.wrap_gated(CostProbe, WorkLane::Worker));
-            let mut executor = Context::from_waker(&Waker::noop());
+            let mut executor = Context::from_waker(Waker::noop());
             assert!(
                 gated.as_mut().poll(&mut executor).is_pending(),
                 "the covered Worker poll stays pending"

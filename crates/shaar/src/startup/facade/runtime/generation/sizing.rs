@@ -12,7 +12,7 @@ fn test_layout() -> Option<(usize, usize)> {
 /// The typed failure of a configured thread total: below the minimum four
 /// (supervisor + host, one worker, one blocking slot).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct TotalTooSmall;
+pub(in crate::startup::facade::runtime) struct TotalTooSmall;
 
 /// The effective worker/blocking sizing for one shared runtime.
 pub(super) fn sizing() -> Result<(usize, usize), TotalTooSmall> {
@@ -33,7 +33,7 @@ pub(super) fn sizing() -> Result<(usize, usize), TotalTooSmall> {
 
 /// Checked wide-math split of a configured total `T`; totals below the
 /// minimum four are rejected with [`TotalTooSmall`].
-pub(super) fn sized_to_total(
+pub(in crate::startup::facade::runtime) fn sized_to_total(
     total: usize,
     parallelism: usize,
 ) -> Result<(usize, usize), TotalTooSmall> {

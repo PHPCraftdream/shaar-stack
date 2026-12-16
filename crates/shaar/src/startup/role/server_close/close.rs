@@ -16,7 +16,6 @@ use crate::network::{
 use crate::path::{AdapterRegistry, AdapterRegistryBuilder, PathKind};
 use crate::startup::StartupError;
 use crate::startup::facade::ServerBudget;
-use crate::startup::facade::WorkLane;
 use crate::startup::resources::{SharedResources, SharedResourcesStart};
 #[cfg(test)]
 use crate::startup::role::RoleEventLog;
@@ -575,90 +574,84 @@ fn spawn_session_inner(
 ) {
     let stop_rx = stop_rx.clone();
     let context = SinkContext::capture();
-    sessions.spawn(context.wrap_gated(
-        async move {
-            let mut resume = session.hit_resume();
-            let gate = dispatcher.gate();
-            let mut resumes = 0_u8;
-            loop {
-                // The authenticated peer of the live session, bound before the session can drop:
-                // every resume of this socket may only be accepted from the SAME identity (B1),
-                // never another allowlisted one. The shared constructor is the one the resume test
-                // also exercises.
-                let expected = HitDirection::resume_of(session.peer_id());
-                let result = if std::mem::take(&mut forced_path_loss) {
-                    Err(ForwardError::PathUnavailable)
-                } else {
-                    let stop = stopped(stop_rx.clone());
-                    // `serve` enforces the fixed loopback target and pre-admitted peer; a handler
-                    // replaces the target and sees only admitted peers. Both service shapes share
-                    // the one dispatch serving implementation, plan and gate of the dispatcher.
-                    serve_streams_of(&mut session, dispatcher.plan(), gate.clone(), stop).await
-                };
-                // A hit session that the path lost (leaf RESUME-1) is accepted again over its own
-                // socket for a while: the mapping may be alive. Anything else ends the task.
-                let lost = matches!(result, Err(ForwardError::PathUnavailable));
-                let kept = if may_resume(lost, resumes) {
-                    resume.take()
-                } else {
-                    None
-                };
-                drop(session);
-                let Some(kept) = kept else {
-                    return (kind, result);
-                };
-                resumes += 1;
-                // Bounded parked resumes (leaf RESUME-1): an atomic bounded reservation.
-                // Park only while the parked count is below the resume cap (the session
-                // cap); with no resume capacity the resume is DROPPED instead of parked,
-                // so parked resumes can never pile up unbounded nor gate live admissions.
-                let reserved = reserve_parked_resume(&parked, resume_cap);
-                if !reserved {
-                    return (kind, result);
-                }
-                // The increment happened after the loop's last snapshot; publish
-                // the new count so it wakes and recomputes the guards.
-                notify.send_replace(parked.load(std::sync::atomic::Ordering::Relaxed));
-                let began = std::time::Instant::now();
-                let opened = kept
-                    .open_until(expected, RESUME_WINDOW, stopped(stop_rx.clone()))
-                    .await;
-                parked.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-                // Publish the current count on release too: the loop's guards
-                // depend on the parked count, never on a stale snapshot.
-                notify.send_replace(parked.load(std::sync::atomic::Ordering::Relaxed));
-                observe::emit(observe::native_resume_line(
-                    opened.as_ref().map(|_| ()).map_err(|token| *token),
-                    observe::elapsed_ms(began),
-                ));
-                match opened {
-                    Ok(next) => {
-                        // The SAME ingress as every accepted session: the resumed
-                        // session must carry this Server's provenance (its own
-                        // recorded local key and the exact shared pool the
-                        // constructor recorded), and its peer must stay
-                        // allowlisted. A refusal ends the arm exactly like a
-                        // failed resume open. The new session's pool permit was
-                        // taken at the resume open: parked, this task held no
-                        // session and no live count; unparked, it counts once.
-                        let Some(admitted) =
-                            crate::startup::role::server::dispatch::admit_or_reject(
-                                &dispatcher,
-                                next,
-                            )
-                        else {
-                            return (kind, result);
-                        };
-                        let next = admitted.into_inner();
-                        resume = next.hit_resume();
-                        session = next;
-                    }
-                    Err(_) => return (kind, result),
-                }
+    sessions.spawn(context.wrap_worker(async move {
+        let mut resume = session.hit_resume();
+        let gate = dispatcher.gate();
+        let mut resumes = 0_u8;
+        loop {
+            // The authenticated peer of the live session, bound before the session can drop:
+            // every resume of this socket may only be accepted from the SAME identity (B1),
+            // never another allowlisted one. The shared constructor is the one the resume test
+            // also exercises.
+            let expected = HitDirection::resume_of(session.peer_id());
+            let result = if std::mem::take(&mut forced_path_loss) {
+                Err(ForwardError::PathUnavailable)
+            } else {
+                let stop = stopped(stop_rx.clone());
+                // `serve` enforces the fixed loopback target and pre-admitted peer; a handler
+                // replaces the target and sees only admitted peers. Both service shapes share
+                // the one dispatch serving implementation, plan and gate of the dispatcher.
+                serve_streams_of(&mut session, dispatcher.plan(), gate.clone(), stop).await
+            };
+            // A hit session that the path lost (leaf RESUME-1) is accepted again over its own
+            // socket for a while: the mapping may be alive. Anything else ends the task.
+            let lost = matches!(result, Err(ForwardError::PathUnavailable));
+            let kept = if may_resume(lost, resumes) {
+                resume.take()
+            } else {
+                None
+            };
+            drop(session);
+            let Some(kept) = kept else {
+                return (kind, result);
+            };
+            resumes += 1;
+            // Bounded parked resumes (leaf RESUME-1): an atomic bounded reservation.
+            // Park only while the parked count is below the resume cap (the session
+            // cap); with no resume capacity the resume is DROPPED instead of parked,
+            // so parked resumes can never pile up unbounded nor gate live admissions.
+            let reserved = reserve_parked_resume(&parked, resume_cap);
+            if !reserved {
+                return (kind, result);
             }
-        },
-        WorkLane::Worker,
-    ));
+            // The increment happened after the loop's last snapshot; publish
+            // the new count so it wakes and recomputes the guards.
+            notify.send_replace(parked.load(std::sync::atomic::Ordering::Relaxed));
+            let began = std::time::Instant::now();
+            let opened = kept
+                .open_until(expected, RESUME_WINDOW, stopped(stop_rx.clone()))
+                .await;
+            parked.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            // Publish the current count on release too: the loop's guards
+            // depend on the parked count, never on a stale snapshot.
+            notify.send_replace(parked.load(std::sync::atomic::Ordering::Relaxed));
+            observe::emit(observe::native_resume_line(
+                opened.as_ref().map(|_| ()).map_err(|token| *token),
+                observe::elapsed_ms(began),
+            ));
+            match opened {
+                Ok(next) => {
+                    // The SAME ingress as every accepted session: the resumed
+                    // session must carry this Server's provenance (its own
+                    // recorded local key and the exact shared pool the
+                    // constructor recorded), and its peer must stay
+                    // allowlisted. A refusal ends the arm exactly like a
+                    // failed resume open. The new session's pool permit was
+                    // taken at the resume open: parked, this task held no
+                    // session and no live count; unparked, it counts once.
+                    let Some(admitted) =
+                        crate::startup::role::server::dispatch::admit_or_reject(&dispatcher, next)
+                    else {
+                        return (kind, result);
+                    };
+                    let next = admitted.into_inner();
+                    resume = next.hit_resume();
+                    session = next;
+                }
+                Err(_) => return (kind, result),
+            }
+        }
+    }));
 }
 
 /// Atomically reserve one bounded parked-resume slot: increments `parked` only

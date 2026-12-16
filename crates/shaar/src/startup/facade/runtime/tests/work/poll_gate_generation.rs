@@ -147,7 +147,7 @@ async fn gate_parked_role_stages_and_settles_on_the_reset_generation_child() {
                 let context = SinkContext::capture();
                 let mut gated =
                     Box::pin(context.wrap_gated(CostProbe { polls: role_polls }, WorkLane::Worker));
-                let mut executor = Context::from_waker(&Waker::noop());
+                let mut executor = Context::from_waker(Waker::noop());
                 assert!(
                     gated.as_mut().poll(&mut executor).is_pending(),
                     "the covered Worker poll stays pending"

@@ -42,7 +42,7 @@ macro_rules! granted {
         let handle = $cell
             .register($route, WorkLane::Worker)
             .expect("registered");
-        let guard = match $cell.acquire(&handle, WorkLane::Worker, &Waker::noop()) {
+        let guard = match $cell.acquire(&handle, WorkLane::Worker, Waker::noop()) {
             Poll::Ready(guard) => guard,
             Poll::Pending => panic!("the single-slot lane selected the only task"),
         };
@@ -54,7 +54,7 @@ macro_rules! granted {
 fn queued(cell: &Arc<ActivationCell>, route: &WorkRoute) -> TaskHandle {
     let handle = cell.register(route, WorkLane::Worker).expect("registered");
     assert!(matches!(
-        cell.acquire(&handle, WorkLane::Worker, &Waker::noop()),
+        cell.acquire(&handle, WorkLane::Worker, Waker::noop()),
         Poll::Pending
     ));
     handle
@@ -90,7 +90,7 @@ fn self_wake_then_ready_is_terminal_before_dispatch() {
     guard.start().finish_ready();
     assert_eq!(cell.counters().grants, 1, "no second grant");
     // The task is terminal: the next turn of its handle is inert.
-    let inert = match cell.acquire(&handle, WorkLane::Worker, &Waker::noop()) {
+    let inert = match cell.acquire(&handle, WorkLane::Worker, Waker::noop()) {
         Poll::Ready(guard) => guard,
         Poll::Pending => panic!("a terminal task cannot be requeued"),
     };
@@ -147,7 +147,7 @@ fn idle_drop_and_queued_loser_use_no_slot() {
     // The queued loser stays pending without a slot of its own.
     let loser = cell.register(&route, WorkLane::Worker).expect("registered");
     assert!(matches!(
-        cell.acquire(&loser, WorkLane::Worker, &Waker::noop()),
+        cell.acquire(&loser, WorkLane::Worker, Waker::noop()),
         Poll::Pending
     ));
     assert_eq!(cell.counters().grants, 1, "the loser was not granted");
@@ -165,7 +165,7 @@ fn selected_cancel_dispatches_next_worker() {
     // the queued loser directly in the release path.
     drop(guard);
     assert!(matches!(
-        cell.acquire(&loser, WorkLane::Worker, &Waker::noop()),
+        cell.acquire(&loser, WorkLane::Worker, Waker::noop()),
         Poll::Ready(_)
     ));
 }
@@ -180,7 +180,7 @@ fn panic_releases_slot_and_dispatches_next() {
     // settles terminal, releases the slot and dispatches the loser.
     drop(guard.start());
     assert!(matches!(
-        cell.acquire(&loser, WorkLane::Worker, &Waker::noop()),
+        cell.acquire(&loser, WorkLane::Worker, Waker::noop()),
         Poll::Ready(_)
     ));
 }
@@ -232,7 +232,7 @@ fn wake_before_selected_poll_is_consumed_once() {
     guard.gate_waker().wake_by_ref();
     guard.start().finish_ready();
     assert_eq!(cell.counters().grants, 2, "the loser, once");
-    let _ = cell.acquire(&loser, WorkLane::Worker, &Waker::noop());
+    let _ = cell.acquire(&loser, WorkLane::Worker, Waker::noop());
 }
 
 #[test]
@@ -264,7 +264,7 @@ fn wake_during_polling_requeues_once() {
     );
     // The requeued selection is already granted: `acquire` claims it,
     // never adding a third grant.
-    let again = match cell.acquire(&handle, WorkLane::Worker, &Waker::noop()) {
+    let again = match cell.acquire(&handle, WorkLane::Worker, Waker::noop()) {
         Poll::Ready(guard) => guard,
         Poll::Pending => panic!("the requeued task is selected at once"),
     };
@@ -304,11 +304,11 @@ fn unequal_worker_costs_settle_exact_measured_ticks() {
     let light = route(&cell, 14, one());
     let heavy_handle = cell.register(&heavy, WorkLane::Worker).expect("registered");
     let light_handle = cell.register(&light, WorkLane::Worker).expect("registered");
-    let first = match cell.acquire(&heavy_handle, WorkLane::Worker, &Waker::noop()) {
+    let first = match cell.acquire(&heavy_handle, WorkLane::Worker, Waker::noop()) {
         Poll::Ready(guard) => guard,
         Poll::Pending => panic!("two free slots select both tasks"),
     };
-    let second = match cell.acquire(&light_handle, WorkLane::Worker, &Waker::noop()) {
+    let second = match cell.acquire(&light_handle, WorkLane::Worker, Waker::noop()) {
         Poll::Ready(guard) => guard,
         Poll::Pending => panic!("two free slots select both tasks"),
     };
@@ -359,7 +359,7 @@ fn drive_weighted_polls(
     for index in 0..polls {
         let guard = match carried.take() {
             Some(guard) => guard, // the pre-selected opening grant
-            None => match cell.acquire(&handles[expected(index)], WorkLane::Worker, &Waker::noop())
+            None => match cell.acquire(&handles[expected(index)], WorkLane::Worker, Waker::noop())
             {
                 Poll::Ready(guard) => guard,
                 Poll::Pending => panic!("grant {index}: wrong handle selected"),
@@ -404,16 +404,16 @@ fn adapter_fairness_rotation_matches_the_core_oracle() {
     let c_handle = cell.register(&light_c, WorkLane::Worker).expect("registered");
     // Opening heavy grant selected first; B and C queue once while heavy
     // holds the single slot (never by acquiring all before selection).
-    let first_grant = match cell.acquire(&heavy_handle, WorkLane::Worker, &Waker::noop()) {
+    let first_grant = match cell.acquire(&heavy_handle, WorkLane::Worker, Waker::noop()) {
         Poll::Ready(guard) => guard,
         Poll::Pending => panic!("the free slot selected the weight-1024 account at once"),
     };
     assert!(
-        matches!(cell.acquire(&b_handle, WorkLane::Worker, &Waker::noop()), Poll::Pending),
+        matches!(cell.acquire(&b_handle, WorkLane::Worker, Waker::noop()), Poll::Pending),
         "B queues behind the heavy grant"
     );
     assert!(
-        matches!(cell.acquire(&c_handle, WorkLane::Worker, &Waker::noop()), Poll::Pending),
+        matches!(cell.acquire(&c_handle, WorkLane::Worker, Waker::noop()), Poll::Pending),
         "C queues behind the heavy grant"
     );
     let handles = [heavy_handle, b_handle, c_handle];
@@ -459,7 +459,7 @@ fn adapter_weight_three_remainder_accumulates_exactly_unit() {
     let cell = Arc::new(ActivationCell::new(1));
     let route = route(&cell, 24, weight(3));
     let handle = cell.register(&route, WorkLane::Worker).expect("registered");
-    let first_grant = match cell.acquire(&handle, WorkLane::Worker, &Waker::noop()) {
+    let first_grant = match cell.acquire(&handle, WorkLane::Worker, Waker::noop()) {
         Poll::Ready(guard) => guard,
         Poll::Pending => panic!("the free slot selected the only task at once"),
     };

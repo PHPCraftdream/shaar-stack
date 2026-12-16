@@ -176,6 +176,11 @@ impl SinkContext {
         }
     }
 
+    /// [`Self::wrap_gated`] on the Worker lane: call sites keep their layout.
+    pub(crate) fn wrap_worker<F: Future>(self, future: F) -> ContextFuture<F> {
+        self.wrap_gated(future, WorkLane::Worker)
+    }
+
     /// Carries this context through a blocking closure and restores a reused thread afterward.
     /// The construction acquires one per-role activity lease. The closure's
     /// captured values always drop UNDER the role scope — both when the
