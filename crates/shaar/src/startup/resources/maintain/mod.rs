@@ -2,8 +2,6 @@
 
 use std::future::Future;
 use std::pin::Pin;
-#[cfg(test)]
-use std::time::Duration;
 
 use iroh::{EndpointAddr, TransportAddr, Watcher};
 use iroh_base::EndpointId;
@@ -11,13 +9,12 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::config::PublishAddress;
-use crate::native_discovery::compose_published;
 use crate::native_discovery::runtime::owner::{
-    PublicationHandle, ResolvedAddresses, RuntimeError, RuntimeOwner, current_vote, vote_changed,
+    PublicationHandle, ResolvedAddresses, RuntimeError, RuntimeOwner, vote_changed,
 };
 use crate::native_discovery::runtime::publisher::PublicationStatus;
 use crate::network::observe::{SinkContext, emit, server_publication, server_publication_queued};
-use crate::startup::facade::WorkLane;
+use crate::network::signaling::ports::mapping::State;
 
 use super::MAX_SNAPSHOT_ADDRESSES;
 
@@ -25,7 +22,7 @@ pub(super) mod held_lookup;
 mod publication;
 #[cfg(test)]
 use publication::RETRIES;
-use publication::{Publication, SnapshotAction};
+use publication::{Publication, SnapshotAction, keeper_snapshot, mapping_update, recompose};
 
 pub(super) const COMMANDS: usize = 8;
 
@@ -74,6 +71,8 @@ pub(crate) struct Maintenance {
     pub(crate) votes: watch::Receiver<Option<std::net::IpAddr>>,
     /// Single-source reflexive hint for punch candidates only; never published.
     pub(crate) hint: watch::Receiver<Option<std::net::IpAddr>>,
+    /// Nested keeper-state watch; only the Server installs a receiver (PORT-1-3D).
+    pub(super) mapping_watch: watch::Sender<Option<watch::Receiver<State>>>,
     pub(super) stop: Option<oneshot::Sender<()>>,
     pub(super) task: Option<JoinHandle<MaintenanceExit>>,
     pub(super) watcher_stopped: Option<oneshot::Receiver<()>>,
@@ -107,44 +106,44 @@ impl Maintenance {
         watcher: impl Watcher<Value = EndpointAddr> + Send + 'static,
         publish: PublishAddress,
     ) -> Self {
-        let (commands, receiver) = mpsc::channel(COMMANDS);
+        let (commands, rx) = mpsc::channel(COMMANDS);
         let (stop, stopped) = oneshot::channel();
         let (watcher_stopped_tx, watcher_stopped) = oneshot::channel();
+        let (mapping_watch, install) = watch::channel(None);
         let votes = owner.public_address_watch();
         let hint = owner.punch_hint_watch();
         // SDK child: capture the role's sink now (this constructor runs inside the
         // wrapped startup task) and carry it into the maintenance task's polls, so
         // its `emit` lines reach the same sink; JoinHandle ownership is unchanged.
-        let task = tokio::spawn(SinkContext::capture().wrap_gated(
-            async move {
-                // A fault unwinds only to the poll-boundary containment below, so
-                // the owner is always handed back for the joined close.
-                let mut owner = owner;
-                let outcome = {
-                    let mut loop_future =
-                        std::pin::pin!(maintain(&mut owner, watcher, publish, receiver, stopped));
-                    std::future::poll_fn(|cx| {
-                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            loop_future.as_mut().poll(cx)
-                        })) {
-                            Ok(poll) => poll.map(Ok),
-                            Err(payload) => std::task::Poll::Ready(Err(payload)),
-                        }
-                    })
-                    .await
-                };
-                // Truthful stop progress on BOTH exits: the loop future is
-                // finished here and the watcher handle is already dropped (by
-                // maintain on the normal exit, by unwinding on a fault), so the
-                // acknowledgement describes a real stop, not a fault-seam preack.
-                let _ = watcher_stopped_tx.send(());
-                MaintenanceExit {
-                    owner,
-                    faulted: outcome.is_err(),
-                }
-            },
-            WorkLane::Worker,
-        ));
+        let task = tokio::spawn(SinkContext::capture().wrap_worker(async move {
+            // A fault unwinds only to the poll-boundary containment below, so
+            // the owner is always handed back for the joined close.
+            let mut owner = owner;
+            let votes = (publish != PublishAddress::Off).then(|| owner.public_address_watch());
+            let outcome = {
+                let mut loop_future = std::pin::pin!(maintain(
+                    &mut owner, watcher, publish, rx, stopped, install, votes
+                ));
+                std::future::poll_fn(|cx| {
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        loop_future.as_mut().poll(cx)
+                    })) {
+                        Ok(poll) => poll.map(Ok),
+                        Err(payload) => std::task::Poll::Ready(Err(payload)),
+                    }
+                })
+                .await
+            };
+            // Truthful stop progress on BOTH exits: the loop future is
+            // finished here and the watcher handle is already dropped (by
+            // maintain on the normal exit, by unwinding on a fault), so the
+            // acknowledgement describes a real stop, not a fault-seam preack.
+            let _ = watcher_stopped_tx.send(());
+            MaintenanceExit {
+                owner,
+                faulted: outcome.is_err(),
+            }
+        }));
         Self {
             commands,
             votes,
@@ -152,6 +151,7 @@ impl Maintenance {
             stop: Some(stop),
             task: Some(task),
             watcher_stopped: Some(watcher_stopped),
+            mapping_watch,
             terminal_failure: None,
         }
     }
@@ -272,18 +272,20 @@ impl Maintenance {
 }
 
 /// Automatically publishes the initial snapshot; retains one current publish,
-/// one coalesced latest snapshot, and one bounded retry timer.
-async fn maintain(
+/// one coalesced latest snapshot, and one bounded retry timer. `pub(crate)`
+/// only so the test-only constructor in `test_access.rs` can spawn it.
+pub(crate) async fn maintain(
     owner: &mut RuntimeOwner,
     mut watcher: impl Watcher<Value = EndpointAddr> + Send + 'static,
     publish_mode: PublishAddress,
     mut commands: mpsc::Receiver<MaintenanceCommand>,
     mut stop: oneshot::Receiver<()>,
+    mut install: watch::Receiver<Option<watch::Receiver<State>>>,
+    mut votes: Option<watch::Receiver<Option<std::net::IpAddr>>>,
 ) {
     let publisher: PublicationHandle = owner.publication_handle();
     // Opt-in `plain` and `encrypted` modes: the DHT-voted public IP joins the endpoint
     // snapshot in the published list (`compose_published`); `off` never reads the vote.
-    let mut votes = (publish_mode != PublishAddress::Off).then(|| owner.public_address_watch());
     // The exclusive owner access is a MOVED `&mut` lease: while a resolver
     // future is active the lease lives inside that future, the slot below is
     // empty, and a second reborrow cannot even be constructed. Completion,
@@ -292,8 +294,9 @@ async fn maintain(
     // stays in the spawning frame for the joined close.
     let mut owner_lease: Option<&mut RuntimeOwner> = Some(owner);
     let mut base = snapshot(watcher.get());
+    let mut mapping: Option<watch::Receiver<State>> = None;
     let mut publication =
-        Publication::new(compose_published(&base, current_vote(&votes), publish_mode));
+        Publication::new(recompose(&base, &votes, mapping.as_ref(), publish_mode));
     let mut publish: Option<PublishFuture> = None;
     let mut publish_admission: Option<oneshot::Receiver<()>> = None;
     let mut status_query: Option<StatusFuture> = None;
@@ -341,7 +344,7 @@ async fn maintain(
             update = watcher.updated() => match update {
                 Ok(address) => {
                     base = snapshot(address);
-                    Event::Snapshot(compose_published(&base, current_vote(&votes), publish_mode))
+                    Event::Snapshot(recompose(&base, &votes, mapping.as_ref(), publish_mode))
                 }
                 Err(_) => Event::Stop,
             },
@@ -350,7 +353,7 @@ async fn maintain(
                     votes = None;
                     Event::VoteIgnored
                 } else {
-                    let next = compose_published(&base, current_vote(&votes), publish_mode);
+                    let next = recompose(&base, &votes, mapping.as_ref(), publish_mode);
                     // A list equal to the one in flight still counts when another waits: it
                     // returns the desired state to the flight and drops the waiting list.
                     let already = publication.latest() == Some(&next)
@@ -361,6 +364,18 @@ async fn maintain(
                         Event::Snapshot(next)
                     }
                 }
+            },
+            _ = install.changed() => {
+                mapping = install.borrow_and_update().clone();
+                let next = recompose(&base, &votes, mapping.as_ref(), publish_mode);
+                keeper_snapshot(&publication, next)
+            },
+            update = mapping_update(&mut mapping), if mapping.is_some() => {
+                if update.is_err() {
+                    mapping = None;
+                }
+                let next = recompose(&base, &votes, mapping.as_ref(), publish_mode);
+                keeper_snapshot(&publication, next)
             },
             result = publish_result(&mut publish), if publish.is_some() => Event::Published(result),
             _ = async { resolve_reply.as_mut().expect("guarded resolve reply").closed().await }, if resolve_reply.is_some() => Event::ResolveCanceled,
@@ -409,7 +424,7 @@ async fn maintain(
             #[cfg(test)]
             Event::Command(Some(MaintenanceCommand::Submit(address, reply))) => {
                 base = snapshot(address);
-                publication.submit(compose_published(&base, current_vote(&votes), publish_mode));
+                publication.submit(recompose(&base, &votes, mapping.as_ref(), publish_mode));
                 publish = None;
                 publish_admission = None;
                 status_query = None;
@@ -441,6 +456,8 @@ async fn maintain(
             }
             Event::Command(None) => break,
             Event::Snapshot(next) => {
+                // Remember the processed composition even while idle (PORT-1-3D).
+                publication.record_composition(&next);
                 // A publication in flight keeps running and the newest list waits behind it (leaf
                 // PUT-CUT-2); with no flight the new list replaces the old one as before.
                 match publication.snapshot(next) {
@@ -451,13 +468,12 @@ async fn maintain(
                         publish_admission = None;
                         status_query = None;
                         #[cfg(test)]
-                        {
-                            if let Some(reply) = waiting_reply.take() {
-                                let _ = reply.send(Err(RuntimeError::Closed));
-                            }
-                            if let Some(reply) = active_reply.take() {
-                                let _ = reply.send(Err(RuntimeError::Closed));
-                            }
+                        if let Some(reply) = waiting_reply.take() {
+                            let _ = reply.send(Err(RuntimeError::Closed));
+                        }
+                        #[cfg(test)]
+                        if let Some(reply) = active_reply.take() {
+                            let _ = reply.send(Err(RuntimeError::Closed));
                         }
                     }
                 }

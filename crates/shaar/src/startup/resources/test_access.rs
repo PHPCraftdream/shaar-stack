@@ -3,10 +3,12 @@ use super::{
     Maintenance, PublicationStatus, RuntimeError, RuntimeOwner, SharedResources,
     SharedResourcesStart, SignaledEndpoint, slot_lock,
 };
+use crate::config::PublishAddress;
 use crate::identity::Identity;
 use crate::network::Limits;
+use crate::network::observe::SinkContext;
 use crate::startup::preflight::ComposedStartupPlan;
-use iroh::EndpointAddr;
+use iroh::{EndpointAddr, Watcher};
 use std::net::SocketAddr;
 use std::sync::PoisonError;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -237,6 +239,60 @@ impl Maintenance {
             commands,
             votes: watch::channel(None).1,
             hint: watch::channel(None).1,
+            mapping_watch: watch::channel(None).0,
+            stop: Some(stop),
+            task: Some(task),
+            watcher_stopped: Some(watcher_stopped),
+            terminal_failure: None,
+        }
+    }
+
+    /// Test-only spawn of the REAL `maintain` loop (PORT-1-3D, the only test
+    /// constructor, per the round-two scope). Production wiring stays in
+    /// `Maintenance::spawn`; here the vote watch is INJECTED — the owner's
+    /// reflexive `public_address_watch` is never read — so tests drive votes
+    /// directly without awaiting real 60-second windows, and the keeper watch
+    /// installs through the returned handle's `hand_mapping_watch` exactly as
+    /// on the Server. `maintain` itself is `pub(crate)` only for this caller.
+    #[cfg(test)]
+    pub(crate) fn spawn_controlled_for_tests(
+        owner: RuntimeOwner,
+        watcher: impl Watcher<Value = EndpointAddr> + Send + 'static,
+        publish: PublishAddress,
+        votes: watch::Receiver<Option<std::net::IpAddr>>,
+    ) -> Self {
+        let (commands, rx) = mpsc::channel(super::maintain::COMMANDS);
+        let (stop, stopped) = oneshot::channel();
+        let (watcher_stopped_tx, watcher_stopped) = oneshot::channel();
+        let (mapping_watch, install) = watch::channel(None);
+        // The loop gets a CLONE of the injected receiver; the original stays
+        // in the returned handle, never moved and never duplicated elsewhere.
+        let loop_votes = votes.clone();
+        // The sink installed with `install_sink` on the spawning thread is
+        // captured here, so the loop's `emit` lines reach the test channel.
+        let task = tokio::spawn(SinkContext::capture().wrap(async move {
+            let mut owner = owner;
+            super::maintain::maintain(
+                &mut owner,
+                watcher,
+                publish,
+                rx,
+                stopped,
+                install,
+                Some(loop_votes),
+            )
+            .await;
+            let _ = watcher_stopped_tx.send(());
+            super::maintain::MaintenanceExit {
+                owner,
+                faulted: false,
+            }
+        }));
+        Self {
+            commands,
+            votes,
+            hint: watch::channel(None).1,
+            mapping_watch,
             stop: Some(stop),
             task: Some(task),
             watcher_stopped: Some(watcher_stopped),
