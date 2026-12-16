@@ -10,9 +10,9 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::{Duration, Instant};
 
 use libc::{
-    in_addr, iovec, msghdr, pollfd, sockaddr, sockaddr_in, AF_INET, EACCES, EAGAIN, EINTR,
-    ENOPROTOOPT, EOPNOTSUPP, EPERM, IP_RECVERR, IP_TTL, IPPROTO_IP, MSG_CTRUNC, MSG_DONTWAIT,
-    MSG_ERRQUEUE, POLLERR, POLLHUP, POLLIN, POLLNVAL, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_NONBLOCK,
+    AF_INET, EACCES, EAGAIN, EINTR, ENOPROTOOPT, EOPNOTSUPP, EPERM, IP_RECVERR, IP_TTL, IPPROTO_IP,
+    MSG_CTRUNC, MSG_DONTWAIT, MSG_ERRQUEUE, POLLERR, POLLHUP, POLLIN, POLLNVAL, SOCK_CLOEXEC,
+    SOCK_DGRAM, SOCK_NONBLOCK, in_addr, iovec, msghdr, pollfd, sockaddr, sockaddr_in,
 };
 
 use super::unix_parse;
@@ -165,7 +165,9 @@ fn set_int_option(fd: RawFd, optname: i32, value: libc::c_int) -> Option<HopRepl
     }
     let err = std::io::Error::last_os_error();
     match err.raw_os_error() {
-        Some(code) if code == EPERM || code == EACCES || code == ENOPROTOOPT || code == EOPNOTSUPP => {
+        Some(code)
+            if code == EPERM || code == EACCES || code == ENOPROTOOPT || code == EOPNOTSUPP =>
+        {
             return Some(HopReply::Unsupported);
         }
         Some(_) => {}

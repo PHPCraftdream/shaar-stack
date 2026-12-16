@@ -9,12 +9,16 @@ use std::{
 };
 
 use super::{
-    gate::process_gate, gate::PROCESS_TRACE_CAP, gate::{GateRefusal, TraceGate}, hop::classify,
-    hop::HopClass, ChainTrace, HopProber, Reply, TraceEnd, FIRST_TTL, trace_chain,
+    ChainTrace, FIRST_TTL, HopProber, Reply, TraceEnd,
+    gate::PROCESS_TRACE_CAP,
+    gate::process_gate,
+    gate::{GateRefusal, TraceGate},
+    hop::HopClass,
+    hop::classify,
+    trace_chain,
 };
 
-const DESTINATION: SocketAddrV4 =
-    SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 443);
+const DESTINATION: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 443);
 
 /// The classification of every boundary the walk cares about.
 #[test]
@@ -134,7 +138,11 @@ impl HopProber for Script {
 }
 
 fn call_log(script: &Script) -> Vec<(u8, Duration)> {
-    script.calls.lock().expect("the call log is never poisoned").clone()
+    script
+        .calls
+        .lock()
+        .expect("the call log is never poisoned")
+        .clone()
 }
 
 fn expired(source: u8) -> Reply {
@@ -302,7 +310,10 @@ fn public_expiry_from_the_boundary_cannot_become_a_candidate() {
 
 #[test]
 fn other_expiry_from_a_boundary_cannot_become_a_candidate() {
-    for address in [Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(255, 255, 255, 255)] {
+    for address in [
+        Ipv4Addr::new(192, 0, 2, 1),
+        Ipv4Addr::new(255, 255, 255, 255),
+    ] {
         let script = Script::new(&[Reply::Expired(address)]);
         let trace = trace_chain(&script, DESTINATION);
         assert_eq!(
@@ -382,15 +393,14 @@ fn non_consecutive_duplicate_candidates_are_kept() {
 #[test]
 fn exhaustion_probes_every_hop_with_the_full_wait() {
     // Distinct private candidates per step, so the walk only stops on its budget.
-    let script = Script::new(&[
-        expired(9),
-        expired(10),
-        expired(11),
-        expired(12),
-    ]);
+    let script = Script::new(&[expired(9), expired(10), expired(11), expired(12)]);
     let trace = trace_chain(&script, DESTINATION);
     assert_eq!(trace.end, TraceEnd::Exhausted);
-    assert_eq!(trace.hops.len(), 4, "all four budgeted hops are probed and kept");
+    assert_eq!(
+        trace.hops.len(),
+        4,
+        "all four budgeted hops are probed and kept"
+    );
     // The budget oracle is literal on purpose: it must not track production constants.
     assert_eq!(
         call_log(&script),
@@ -411,19 +421,21 @@ fn exhaustion_probes_every_hop_with_the_full_wait() {
 
 #[test]
 fn every_probe_wait_is_nonzero_and_within_the_budget() {
-    let script = Script::new(&[
-        expired(9),
-        expired(10),
-        expired(11),
-        expired(12),
-    ]);
+    let script = Script::new(&[expired(9), expired(10), expired(11), expired(12)]);
     let _ = trace_chain(&script, DESTINATION);
     let calls = call_log(&script);
     assert!(!calls.is_empty());
     let total = calls.iter().map(|(_, wait)| *wait).sum::<Duration>();
-    assert_eq!(total, Duration::from_millis(1000), "the whole budget is debited");
+    assert_eq!(
+        total,
+        Duration::from_millis(1000),
+        "the whole budget is debited"
+    );
     for (ttl, wait) in calls {
-        assert!(!wait.is_zero(), "the wait probed at ttl {ttl} is never zero");
+        assert!(
+            !wait.is_zero(),
+            "the wait probed at ttl {ttl} is never zero"
+        );
         assert!(
             wait <= Duration::from_millis(1000),
             "the wait probed at ttl {ttl} fits the budget"
@@ -439,27 +451,20 @@ fn gate_admits_the_first_generation_once() {
     let permit = gate.try_begin(1).expect("the first admission must succeed");
     drop(permit);
     // After the permit is dropped the same generation is already traced.
-    assert!(matches!(
-        gate.try_begin(1),
-        Err(GateRefusal::AlreadyTraced)
-    ));
+    assert!(matches!(gate.try_begin(1), Err(GateRefusal::AlreadyTraced)));
 }
 
 #[test]
 fn gate_refuses_the_next_generation_while_a_permit_lives() {
     let gate = TraceGate::default();
     let permit = gate.try_begin(1).expect("the first admission must succeed");
-    assert!(matches!(
-        gate.try_begin(2),
-        Err(GateRefusal::InFlight)
-    ));
+    assert!(matches!(gate.try_begin(2), Err(GateRefusal::InFlight)));
     drop(permit);
-    let permit = gate.try_begin(2).expect("a fresh generation admits after the drop");
+    let permit = gate
+        .try_begin(2)
+        .expect("a fresh generation admits after the drop");
     drop(permit);
-    assert!(matches!(
-        gate.try_begin(2),
-        Err(GateRefusal::AlreadyTraced)
-    ));
+    assert!(matches!(gate.try_begin(2), Err(GateRefusal::AlreadyTraced)));
 }
 
 #[test]
@@ -510,7 +515,9 @@ fn concurrent_racers_admit_exactly_one_winner_per_generation() {
                 // Both threads wait at the barrier, then race for one generation.
                 barrier.wait();
                 let won = gate.try_begin(1).is_ok();
-                wins.lock().expect("the win log is never poisoned").push(won);
+                wins.lock()
+                    .expect("the win log is never poisoned")
+                    .push(won);
             });
         }
     });
@@ -538,7 +545,10 @@ fn process_gate_is_one_shared_instance_and_defaults_are_independent() {
     ));
     // A clone of the process gate shares its state.
     let clone = process_gate().clone();
-    assert!(matches!(clone.try_begin(probe), Err(GateRefusal::AlreadyTraced)));
+    assert!(matches!(
+        clone.try_begin(probe),
+        Err(GateRefusal::AlreadyTraced)
+    ));
     // A fresh default gate does not share the process gate's state.
     let fresh = TraceGate::default();
     let permit = fresh.try_begin(probe).expect("a fresh gate has no history");

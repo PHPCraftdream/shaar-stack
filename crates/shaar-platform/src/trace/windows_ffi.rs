@@ -4,12 +4,12 @@ use std::io::ErrorKind;
 use std::net::Ipv4Addr;
 
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_NOT_SUPPORTED, HANDLE, INVALID_HANDLE_VALUE, GetLastError,
+    ERROR_ACCESS_DENIED, ERROR_NOT_SUPPORTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    ICMP_ECHO_REPLY, IP_OPTION_INFORMATION, IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho,
-    IP_DEST_HOST_UNREACHABLE, IP_DEST_NET_UNREACHABLE, IP_DEST_PORT_UNREACHABLE,
-    IP_DEST_PROT_UNREACHABLE, IP_REQ_TIMED_OUT, IP_SUCCESS, IP_TTL_EXPIRED_TRANSIT,
+    ICMP_ECHO_REPLY, IP_DEST_HOST_UNREACHABLE, IP_DEST_NET_UNREACHABLE, IP_DEST_PORT_UNREACHABLE,
+    IP_DEST_PROT_UNREACHABLE, IP_OPTION_INFORMATION, IP_REQ_TIMED_OUT, IP_SUCCESS,
+    IP_TTL_EXPIRED_TRANSIT, IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho,
 };
 
 use super::{HopReply, PROBE_PAYLOAD};
@@ -130,14 +130,14 @@ pub(super) fn send_echo(destination: &Ipv4Addr, ttl: u8, timeout_millis: u32) ->
         Some(end) => end,
         None => return HopReply::Failed(ErrorKind::InvalidData),
     };
-    if data_size != 0 && (reply.Data.is_null() || data_start < storage_start || data_end > storage_end)
+    if data_size != 0
+        && (reply.Data.is_null() || data_start < storage_start || data_end > storage_end)
     {
         return HopReply::Failed(ErrorKind::InvalidData);
     }
 
-    let map = |status: u32, address: u32, data: &[u8]| {
-        map_echo(status, address, data, *destination)
-    };
+    let map =
+        |status: u32, address: u32, data: &[u8]| map_echo(status, address, data, *destination);
     // SAFETY: `reply.Data` is non-null (or `data_size` is zero) and the
     // range `data_start..data_end` was validated above to lie within the
     // 128-byte reply storage that `IcmpSendEcho` wrote for this reply.
@@ -172,7 +172,9 @@ fn map_status(status: u32, address: u32, destination: Ipv4Addr) -> HopReply {
     match status {
         IP_SUCCESS => HopReply::Reached(addr),
         IP_TTL_EXPIRED_TRANSIT => HopReply::Expired(addr),
-        IP_DEST_NET_UNREACHABLE | IP_DEST_HOST_UNREACHABLE | IP_DEST_PROT_UNREACHABLE
+        IP_DEST_NET_UNREACHABLE
+        | IP_DEST_HOST_UNREACHABLE
+        | IP_DEST_PROT_UNREACHABLE
         | IP_DEST_PORT_UNREACHABLE => {
             if addr == destination {
                 HopReply::Reached(addr)
@@ -227,22 +229,10 @@ mod tests {
         );
 
         // Unreachable reported by the destination itself is a reach.
-        assert_eq!(
-            map_status(11002, dest_u32, dest),
-            HopReply::Reached(dest),
-        );
-        assert_eq!(
-            map_status(11003, dest_u32, dest),
-            HopReply::Reached(dest),
-        );
-        assert_eq!(
-            map_status(11004, dest_u32, dest),
-            HopReply::Reached(dest),
-        );
-        assert_eq!(
-            map_status(11005, dest_u32, dest),
-            HopReply::Reached(dest),
-        );
+        assert_eq!(map_status(11002, dest_u32, dest), HopReply::Reached(dest),);
+        assert_eq!(map_status(11003, dest_u32, dest), HopReply::Reached(dest),);
+        assert_eq!(map_status(11004, dest_u32, dest), HopReply::Reached(dest),);
+        assert_eq!(map_status(11005, dest_u32, dest), HopReply::Reached(dest),);
 
         // Timeout is silence.
         assert_eq!(map_status(11010, dest_u32, dest), HopReply::Silent);

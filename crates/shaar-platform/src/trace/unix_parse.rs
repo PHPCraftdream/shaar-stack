@@ -266,7 +266,7 @@ pub(super) fn classify(
 
 #[cfg(test)]
 mod tests {
-    use super::{classify, parse_control, payload_is_probe, AF_INET, ORIGIN_ICMP};
+    use super::{AF_INET, ORIGIN_ICMP, classify, parse_control, payload_is_probe};
     use crate::trace::{HopReply, PROBE_PAYLOAD};
     use std::io::ErrorKind;
     use std::net::Ipv4Addr;
@@ -438,10 +438,7 @@ mod tests {
         let mut msg = recverr_cmsg();
         let (_, _, hdr) = cmsg_layout();
         msg.truncate(hdr - 1);
-        assert_eq!(
-            parse_control(&msg),
-            Err(ErrorKind::InvalidData)
-        );
+        assert_eq!(parse_control(&msg), Err(ErrorKind::InvalidData));
         assert_eq!(parse_control(&[]), Err(ErrorKind::InvalidData));
     }
 
@@ -475,7 +472,14 @@ mod tests {
         // A queued error whose original destination ADDRESS differs is
         // rejected before classification.
         assert_eq!(
-            super::classify_queued_error(&parsed, AF_INET, [192, 0, 2, 2], port.to_be(), dest, port),
+            super::classify_queued_error(
+                &parsed,
+                AF_INET,
+                [192, 0, 2, 2],
+                port.to_be(),
+                dest,
+                port
+            ),
             HopReply::Failed(ErrorKind::InvalidData)
         );
         // A queued error whose original destination PORT differs likewise.

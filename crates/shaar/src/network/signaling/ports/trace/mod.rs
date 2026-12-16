@@ -15,9 +15,9 @@ pub(crate) use gate::{GateRefusal, TraceGate, TracePermit};
 // Entry points of the later wiring leaf; no product caller exists yet.
 #[allow(unused_imports)]
 pub(crate) use gate::process_gate;
+pub(crate) use hop::{HopClass, classify};
 #[allow(unused_imports)]
 pub(crate) use system::{SystemProber, trace_on_blocking_pool};
-pub(crate) use hop::{classify, HopClass};
 
 use std::{
     io,

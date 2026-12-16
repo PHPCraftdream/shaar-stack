@@ -2,13 +2,13 @@
 #![cfg(any(windows, target_os = "linux", target_os = "android"))]
 // Real-router TTL-exceeded responses remain the privileged TRACE-2 namespace fixture.
 
-use shaar_platform::trace::{probe_hop, HopReply};
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use shaar_platform::trace::MAX_WAIT;
+use shaar_platform::trace::{HopReply, probe_hop};
 use std::io::ErrorKind;
-use std::net::{Ipv4Addr, SocketAddrV4};
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use std::net::UdpSocket;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::Duration;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use std::time::Instant;
