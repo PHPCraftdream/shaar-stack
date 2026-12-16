@@ -450,7 +450,11 @@ fn adapter_fairness_rotation_matches_the_core_oracle() {
     // 3,079 polls SETTLED (the driver ran exactly that many); the release
     // after the last settle selected the next waiter once, so the ISSUED
     // count is one more: a selected-unstarted reservation, not a settled poll.
-    assert_eq!(cell.counters().grants, 3080, "3,079 settled plus one selected");
+    assert_eq!(
+        cell.counters().grants,
+        3080,
+        "3,079 settled plus one selected"
+    );
     // Dropping the handles cancels that selected task and refunds its
     // reservation: only settled service remains in the oracle below.
     drop(handles);
