@@ -10,3 +10,20 @@ mod poll_gate_production;
 /// must stage, commit and settle on the CURRENT (post-reset) cell, in an
 /// isolated child process.
 mod poll_gate_generation;
+
+/// Waits, bounded, until exactly `expected` role roots are registered with the
+/// live gate. A root registers on its first poll AFTER its boot commit, which
+/// the periodic tick of the test roles provides; the bound turns a missing
+/// registration into a failure that names `what`.
+async fn wait_active_roots(expected: usize, what: &str) {
+    use crate::startup::facade::runtime::generation::work::active_roots;
+    let deadline = tokio::time::Instant::now() + super::WAIT;
+    while active_roots() != expected {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{what}: expected {expected} live roots, saw {}",
+            active_roots()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}

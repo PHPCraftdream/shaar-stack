@@ -21,6 +21,7 @@ use super::super::super::generation_tests::{sized, totals};
 use super::super::super::probe;
 use super::super::super::{Ready, Running, Stop, spawn_with_role};
 use super::super::{WAIT, marker, pin_layout, run_child};
+use super::wait_active_roots;
 use crate::network::observe::SinkContext;
 use crate::startup::facade::budget::{GateCounters, set_test_clock};
 use crate::startup::facade::runtime::generation::work;
@@ -82,7 +83,18 @@ async fn start_witness() -> Running<()> {
         },
         move |stop: Stop, mut ready: Ready<()>| async move {
             ready.announce(Ok(()));
-            stop.wait().await;
+            // A periodic tick polls the root AFTER its boot commit, so it
+            // registers with the gate (an idle root would never re-poll).
+            let mut tick = tokio::time::interval(Duration::from_millis(10));
+            let stopped = stop.wait();
+            tokio::pin!(stopped);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut stopped => break,
+                    _ = tick.tick() => {}
+                }
+            }
             Ok(())
         },
     )
@@ -185,11 +197,11 @@ async fn gate_parked_role_stages_and_settles_on_the_reset_generation_child() {
         1,
         "the target entered the armed register gate exactly once"
     );
-    assert_eq!(
-        work::active_roots(),
+    wait_active_roots(
         1,
-        "the witness is the only live root: the parked target registered nothing"
-    );
+        "the witness is the only live root: the parked target registered nothing",
+    )
+    .await;
     // The witness join drains the whole generation and replaces the cell.
     let mut witness = witness;
     witness.request_stop();
@@ -229,11 +241,6 @@ async fn gate_parked_role_stages_and_settles_on_the_reset_generation_child() {
         "the NEW cell activated once"
     );
     assert_eq!(
-        work::active_roots(),
-        1,
-        "exactly the target root registered on the reset generation"
-    );
-    assert_eq!(
         probe::sizing_receipt(),
         Some(sized(4)),
         "the reset generation sized to the installed T=4 again"
@@ -257,6 +264,13 @@ async fn gate_parked_role_stages_and_settles_on_the_reset_generation_child() {
         1,
         "the covered Worker source polled exactly once"
     );
+    // The target's Host root polled AFTER its commit (the run signal), so it
+    // is registered on the reset generation's cell now.
+    wait_active_roots(
+        1,
+        "exactly the target root registered on the reset generation",
+    )
+    .await;
     target.request_stop();
     assert!(
         tokio::time::timeout(WAIT, target.wait())

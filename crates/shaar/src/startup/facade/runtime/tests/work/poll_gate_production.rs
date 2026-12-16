@@ -19,6 +19,7 @@ use super::super::super::generation_tests::{sized, totals};
 use super::super::super::probe;
 use super::super::super::{Ready, Running, Stop, spawn_with_role};
 use super::super::{WAIT, marker, pin_layout, run_child};
+use super::wait_active_roots;
 use crate::network::observe::SinkContext;
 use crate::startup::facade::budget::GateCounters;
 use crate::startup::facade::budget::Owner;
@@ -47,7 +48,18 @@ async fn start_running(role: WorkRole) -> Running<()> {
         role,
         move |stop: Stop, mut ready: Ready<()>| async move {
             ready.announce(Ok(()));
-            stop.wait().await;
+            // A periodic tick polls the root AFTER its boot commit, so it
+            // registers with the gate (an idle root would never re-poll).
+            let mut tick = tokio::time::interval(Duration::from_millis(10));
+            let stopped = stop.wait();
+            tokio::pin!(stopped);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut stopped => break,
+                    _ = tick.tick() => {}
+                }
+            }
             Ok(())
         },
     )
@@ -564,16 +576,12 @@ async fn stop_join_restart_at_total_four_sizes_to_the_configured_total_child() {
         booted.grants, 0,
         "no Worker dispatch: Host polls never grant"
     );
-    assert_eq!(
-        work::active_roots(),
-        2,
-        "witness + target: exactly two live roots"
-    );
+    wait_active_roots(2, "witness + target: exactly two live roots").await;
     joins(first).await;
     let stopped = cell_counters();
     assert_eq!(stopped.allocations, 1, "the join did not re-activate");
     assert_eq!(stopped.grants, 0, "the Host-lane stop poll never granted");
-    assert_eq!(work::active_roots(), 1, "only the witness root stays live");
+    wait_active_roots(1, "only the witness root stays live").await;
     let second = start_running(WorkRole::Server {
         explicit_weight: Some(weight(1)),
     })
@@ -587,17 +595,9 @@ async fn stop_join_restart_at_total_four_sizes_to_the_configured_total_child() {
         restarted.grants, 0,
         "still zero Worker grants after the restart"
     );
-    assert_eq!(
-        work::active_roots(),
-        2,
-        "witness + restarted target: no stale record, no missing registration"
-    );
+    wait_active_roots(2, "witness + restarted target: no stale record, no missing registration").await;
     joins(second).await;
-    assert_eq!(
-        work::active_roots(),
-        1,
-        "the joined target left no stale registration: only the witness"
-    );
+    wait_active_roots(1, "the joined target left no stale registration: only the witness").await;
     // The witness joins LAST: only now is the generation fully drained and
     // the cell replaced — no counter is asserted after this point.
     joins(witness).await;
