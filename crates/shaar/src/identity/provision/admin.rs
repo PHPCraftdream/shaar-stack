@@ -62,7 +62,9 @@ impl fmt::Display for ConfigEditError {
             Self::UnknownKey => f.write_str("not an editable setting of this role"),
             Self::ControlCharacter => f.write_str("a value contains a control character"),
             Self::Syntax => f.write_str("the file is not valid ktav text"),
-            Self::NoLosslessEdit => f.write_str("the entry cannot be edited in place (it holds comment lines)"),
+            Self::NoLosslessEdit => {
+                f.write_str("the entry cannot be edited in place (it holds comment lines)")
+            }
             Self::Invalid(error) => write!(f, "the result would be invalid: {error}"),
         }
     }
@@ -110,11 +112,21 @@ pub fn check_config_text(role: Role, text: &str, strict: bool) -> Result<(), Con
 fn pair_completed(text: &str, kind: ValidationKind) -> Option<String> {
     match kind {
         ValidationKind::MissingRequired => {
-            let out = put(text, "address_key_file", &ktav::Value::String(PLACEHOLDER_KEY_FILE.into())).ok()?;
+            let out = put(
+                text,
+                "address_key_file",
+                &ktav::Value::String(PLACEHOLDER_KEY_FILE.into()),
+            )
+            .ok()?;
             Some(out)
         }
         ValidationKind::NotApplicable => {
-            let out = put(text, "publish_address", &ktav::Value::String("encrypted".into())).ok()?;
+            let out = put(
+                text,
+                "publish_address",
+                &ktav::Value::String("encrypted".into()),
+            )
+            .ok()?;
             Some(out)
         }
         _ => None,
@@ -257,7 +269,11 @@ fn without_generated_header(text: &str) -> Option<String> {
         .match_indices(&marker)
         .map(|(index, _)| index)
         .find(|&index| index == 0 || text.as_bytes()[index - 1] == b'\n')?;
-    Some(format!("{}{}", &text[..start], &text[start + header.len()..]))
+    Some(format!(
+        "{}{}",
+        &text[..start],
+        &text[start + header.len()..]
+    ))
 }
 
 fn put(text: &str, key: &str, value: &ktav::Value) -> Result<String, ConfigEditError> {

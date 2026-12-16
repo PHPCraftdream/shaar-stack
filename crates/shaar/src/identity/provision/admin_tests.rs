@@ -7,7 +7,12 @@ const SERVER: &str = "## Sha'ar Server configuration\n## keep me\ntarget: 127.0.
 const CLIENT: &str = "## client file\nserver:: d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a\nserver_address:: 198.51.100.8:49152\nkey_file:: shaar.key\n";
 
 fn string_of(text: &str, key: &str) -> Option<String> {
-    ktav::parse(text).ok()?.as_object()?.get(key)?.as_str().map(str::to_owned)
+    ktav::parse(text)
+        .ok()?
+        .as_object()?
+        .get(key)?
+        .as_str()
+        .map(str::to_owned)
 }
 fn invalid(error: ConfigEditError) -> (&'static str, ValidationKind) {
     match error {
@@ -16,12 +21,14 @@ fn invalid(error: ConfigEditError) -> (&'static str, ValidationKind) {
     }
 }
 
-
 #[test]
 fn setting_a_value_replaces_it_and_keeps_the_comments() {
     let edited = set_config_value(Role::Server, SERVER, "target", "127.0.0.1:9000").unwrap();
     assert!(edited.contains("## keep me"));
-    assert_eq!(string_of(&edited, "target").as_deref(), Some("127.0.0.1:9000"));
+    assert_eq!(
+        string_of(&edited, "target").as_deref(),
+        Some("127.0.0.1:9000")
+    );
     assert!(!edited.contains("8080"));
     assert!(edited.contains("key_file") && edited.contains("allowlist_path"));
     check_config_text(Role::Server, &edited, true).unwrap();
@@ -51,7 +58,10 @@ fn a_file_without_its_required_value_can_be_edited_step_by_step() {
     assert!(check_config_text(Role::Server, fresh, true).is_err());
     assert!(check_config_text(Role::Server, fresh, false).is_ok());
     let with_bind = set_config_value(Role::Server, fresh, "bind", "127.0.0.1:7000").unwrap();
-    assert_eq!(string_of(&with_bind, "bind").as_deref(), Some("127.0.0.1:7000"));
+    assert_eq!(
+        string_of(&with_bind, "bind").as_deref(),
+        Some("127.0.0.1:7000")
+    );
     let with_target =
         set_config_value(Role::Server, &with_bind, "target", "127.0.0.1:8080").unwrap();
     check_config_text(Role::Server, &with_target, true).unwrap();
@@ -203,7 +213,10 @@ fn unknown_keys_and_control_characters_are_refused_before_any_change() {
 #[test]
 fn unsetting_removes_the_entry_and_is_idempotent() {
     let with_address = set_config_value(Role::Client, CLIENT, "listen", "127.0.0.1:3000").unwrap();
-    assert_eq!(string_of(&with_address, "listen").as_deref(), Some("127.0.0.1:3000"));
+    assert_eq!(
+        string_of(&with_address, "listen").as_deref(),
+        Some("127.0.0.1:3000")
+    );
     let without = unset_config_key(Role::Client, &with_address, "listen").unwrap();
     assert!(!without.contains("listen"));
     assert!(without.contains("## client file") && without.contains("server_address"));
@@ -235,7 +248,9 @@ fn the_network_shape_switches_between_public_and_private() {
     assert!(private.contains("target") && private.contains("## keep me"));
     // A key edit keeps a network object that is already there.
     let kept = set_config_value(Role::Server, &public, "fallback", "signal").unwrap();
-    assert!(kept.contains("network: {") && string_of(&kept, "fallback").as_deref() == Some("signal"));
+    assert!(
+        kept.contains("network: {") && string_of(&kept, "fallback").as_deref() == Some("signal")
+    );
     // The composed shape refuses an explicit bind, so the edit is refused as a file would be.
     let bound = set_config_value(Role::Server, &public, "bind", "127.0.0.1:7000").unwrap_err();
     assert_eq!(invalid(bound), ("bind", ValidationKind::NotApplicable));
@@ -258,7 +273,10 @@ fn an_edit_changes_only_the_target_line_in_lf_and_crlf_files() {
         assert_eq!(after.len(), before.len(), "one line replaces one line");
         for (index, (old, new)) in before.iter().zip(&after).enumerate() {
             if old.starts_with("target") {
-                assert!(new.starts_with("target") && new.ends_with(eol), "line {index}");
+                assert!(
+                    new.starts_with("target") && new.ends_with(eol),
+                    "line {index}"
+                );
             } else {
                 assert_eq!(old, new, "line {index} is untouched");
             }
@@ -320,7 +338,12 @@ fn a_file_that_is_not_ktav_is_refused_as_syntax_before_any_edit() {
 fn the_public_network_is_appended_once_with_its_header_and_removed_with_it() {
     let public = set_config_network(Role::Server, PLAIN, NetworkChoice::Public).unwrap();
     assert!(public.starts_with(PLAIN), "the earlier bytes are untouched");
-    assert_eq!(public.matches("## Public networks, written by init").count(), 1);
+    assert_eq!(
+        public
+            .matches("## Public networks, written by init")
+            .count(),
+        1
+    );
     assert_eq!(public.matches("network: {").count(), 1);
     // The same object again is a byte-identical no-op: one object, one header.
     let twice = set_config_network(Role::Server, &public, NetworkChoice::Public).unwrap();
@@ -434,7 +457,10 @@ async fn the_config_command_shows_edits_and_checks_a_server_file() {
         done[0].starts_with("updated: ") && done[1].contains(".bak"),
         "{done:?}"
     );
-    assert_eq!(string_of(&std::fs::read_to_string(&path).unwrap(), "target").as_deref(), Some("127.0.0.1:8080"));
+    assert_eq!(
+        string_of(&std::fs::read_to_string(&path).unwrap(), "target").as_deref(),
+        Some("127.0.0.1:8080")
+    );
     assert_eq!(
         std::fs::read_to_string(dir.join("server.ktav.bak")).unwrap(),
         text
