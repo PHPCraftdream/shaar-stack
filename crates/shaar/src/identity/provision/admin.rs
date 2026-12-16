@@ -75,9 +75,7 @@ impl fmt::Display for ConfigEditError {
                 f,
                 "the value of {setting} has no form that can be written without loss"
             ),
-            Self::UnsupportedEdit => {
-                f.write_str("the entry cannot be edited in place")
-            }
+            Self::UnsupportedEdit => f.write_str("the entry cannot be edited in place"),
             Self::SyntaxField(field) => write!(
                 f,
                 "the file is not valid ktav text (duplicate field `{field}`)"
@@ -388,9 +386,7 @@ fn drop_parsed(text: &str, key: &str) -> Result<String, ConfigEditError> {
 /// generic typed one.
 fn refused(setting: &str, error: ktav::edit::EditError) -> ConfigEditError {
     match error {
-        ktav::edit::EditError::Unsupported { ref reason }
-            if reason.contains("comment lines") =>
-        {
+        ktav::edit::EditError::Unsupported { ref reason } if reason.contains("comment lines") => {
             ConfigEditError::NoLosslessEdit
         }
         ktav::edit::EditError::Unsupported { ref reason }
