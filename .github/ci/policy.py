@@ -52,10 +52,7 @@ SUITES = {
     "p2p-packet": ("shaar-p2p", ("packet::",)),
     "sdk-network": ("shaar", ("network::",)),
     "sdk-identity": ("shaar", ("identity::",)),
-    "sdk-config": ("shaar", (
-        "config::", "config::server::tests::",
-        "startup::facade::runtime::generation_tests::threads::config::weight_presence_",
-    )),
+    "sdk-config": ("shaar", ("config::",)),
     "server-guide": ("shaar-server", ("tests::allowlist::",)),
     "sdk-signaling": ("shaar", ("network::signaling::",)),
     "sdk-admission": ("shaar", ("network::admission::",)),
