@@ -27,6 +27,9 @@ MIN_PORT = 1024
 MAX_MAPPINGS = 4
 MAX_EVENTS = 64
 NFT_SECONDS = 10
+# Shifted leaf: the fixed granted external port of the shifted gateway mode (deliberately below the product's fixed
+# PCP external range that starts at 30000, so a same-port grant of the range can never collide with it).
+SHIFTED_PORT = 29999
 # Not "dnat": the nft grammar reads a chain named like a statement keyword as a syntax error (dispatch 44537954535).
 CHAIN = "mapgw_in"
 ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C", "LC_ALL": "C"}
@@ -42,17 +45,21 @@ def mapped(address):
 
 
 def parse(data, client):
-    """The UDP MAP request of `client` in `data` as (nonce, internal port, lifetime), or None for anything else."""
+    """The UDP MAP request of `client` in `data` as (nonce, internal port, suggested external port, lifetime), or None."""
     if len(data) != MAP_LEN or data[0] != VERSION or data[1] != OPCODE_MAP or data[8:24] != mapped(client) or data[36] != UDP:
         return None
     internal = int.from_bytes(data[40:42], "big")
     if internal < MIN_PORT:
         return None
-    return data[24:36], internal, int.from_bytes(data[4:8], "big")
+    return data[24:36], internal, int.from_bytes(data[42:44], "big"), int.from_bytes(data[4:8], "big")
 
 
-def answer(nonce, internal, external, code, lifetime, wan, epoch):
-    """The MAP response: the granted external endpoint, or the result code of a refusal."""
+def answer(nonce, internal, external, code, lifetime, wan, epoch, reported=None):
+    """The MAP response: the granted external endpoint, or the result code of a refusal.
+
+    `reported` replaces the address field when the fixture gateway must report an address that differs from the
+    DNAT match address (the shifted mode keeps the Router-B WAN address as the actual rule match).
+    """
     out = bytearray(MAP_LEN)
     out[0], out[1], out[3] = VERSION, RESPONSE | OPCODE_MAP, code
     out[4:8] = lifetime.to_bytes(4, "big")
@@ -61,7 +68,7 @@ def answer(nonce, internal, external, code, lifetime, wan, epoch):
     out[36] = UDP
     out[40:42] = internal.to_bytes(2, "big")
     out[42:44] = external.to_bytes(2, "big")
-    out[44:60] = mapped(wan)
+    out[44:60] = mapped(reported or wan)
     return bytes(out)
 
 
@@ -70,11 +77,18 @@ def setup_rules(table):
             f"add chain inet {table} {CHAIN} {{ type nat hook prerouting priority -100; policy accept; }}\n")
 
 
-def dnat_rules(table, wan, client, ports):
-    """The whole DNAT chain for the granted ports, replaced in one transaction (the named counter survives the flush)."""
+def dnat_rules(table, wan, client, grants):
+    """Replace the DNAT chain for granted mappings; legacy grants are a set of same-port values.
+
+    Shifted grants use an external-port -> internal-port mapping, so q -> p renders WAN:q to Client:p.
+    """
+    mapping = ({port: port for port in grants} if type(grants) is set else grants)
+    if type(mapping) is not dict or any(type(external) is not int or type(internal) is not int
+                                        for external, internal in mapping.items()):
+        raise ValueError("gateway DNAT grants must be a same-port set or external-to-internal mapping")
     lines = [f"flush chain inet {table} {CHAIN}"]
-    lines += [f"add rule inet {table} {CHAIN} ip daddr {wan} udp dport {port} counter name hits dnat ip to {client}:{port}"
-              for port in sorted(ports)]
+    lines += [f"add rule inet {table} {CHAIN} ip daddr {wan} udp dport {external} counter name hits dnat ip to {client}:{internal}"
+              for external, internal in sorted(mapping.items())]
     return "\n".join(lines) + "\n"
 
 
@@ -96,18 +110,46 @@ def read_hits(binary, table):
 
 
 class Gateway:
-    """Answers MAP requests; `apply(ports)` installs the DNAT rules for the granted ports."""
+    """Answers MAP requests; `apply(mapping)` installs the DNAT rules for the granted ports."""
 
-    def __init__(self, mode, wan, client, apply):
+    def __init__(self, mode, wan, client, apply, reported=None, nonce=None):
         self.mode, self.wan, self.client, self.apply = mode, wan, client, apply
-        self.ports, self.events, self.dropped, self.ignored = set(), [], 0, 0
+        self.reported, self.nonce = reported, nonce
+        self.ports, self.external, self.nonces, self.events, self.dropped, self.ignored = set(), {}, {}, [], 0, 0
         self.started = time.monotonic()
 
-    def note(self, op, port, lifetime=0):
+    def note(self, op, port, lifetime=0, external=None):
+        event = {"op": op, "port": port, "lifetime": lifetime}
+        if external is not None:
+            event["external"] = external
         if len(self.events) < MAX_EVENTS:
-            self.events.append({"op": op, "port": port, "lifetime": lifetime})
+            self.events.append(event)
         else:
             self.dropped += 1
+
+    def grant(self, nonce, port, lifetime, epoch):
+        """One MAP grant or renewal; the shifted mode maps p to the fixed external port q and reports the decoy address."""
+        renewal = port in self.ports
+        if not renewal:
+            if len(self.ports) >= MAX_MAPPINGS:
+                self.note("refused", port, lifetime)
+                return answer(nonce, port, 0, NO_RESOURCES, 0, self.wan, epoch, self.reported)
+            self.ports.add(port)
+        external = SHIFTED_PORT if self.mode == "shifted" else port
+        self.external[port] = external
+        self.nonces[port] = nonce
+        if not renewal:
+            if self.mode == "shifted":
+                self.apply({self.external[item]: item for item in self.ports})
+                emit("MAP", {"nonce": self.nonce, "pcp_nonce": nonce.hex(), "pid": os.getpid(),
+                             "internal": port, "external": external, "wan": self.wan})
+            else:
+                self.apply(self.ports)
+        granted = min(lifetime, MAX_LIFETIME)
+        self.note("renew" if renewal else "map", port, granted, external=external if self.mode == "shifted" else None)
+        if self.mode == "shifted":
+            self.events[-1]["pcp_nonce"] = nonce.hex()
+        return answer(nonce, port, external, OK, granted, self.wan, epoch, self.reported)
 
     def handle(self, data, source):
         """The reply datagram for one received datagram, or None when it is ignored (another sender, not a MAP request)."""
@@ -115,27 +157,49 @@ class Gateway:
         if request is None:
             self.ignored += 1
             return None
-        nonce, port, lifetime = request
+        nonce, port, suggested, lifetime = request
         epoch = int(time.monotonic() - self.started)
         if self.mode == "refuse":
             self.note("refused", port, lifetime)
             return answer(nonce, port, 0, NOT_AUTHORIZED, 0, self.wan, epoch)
+        if self.mode == "shifted":
+            if port == SHIFTED_PORT:
+                self.note("refused", port, lifetime)
+                return answer(nonce, port, 0, NOT_AUTHORIZED, 0, self.wan, epoch, self.reported)
+            if lifetime == 0:
+                # A delete is valid only for the original nonce, same internal port and suggested external port zero.
+                if suggested == 0 and port in self.ports and self.nonces.get(port) == nonce:
+                    self.ports.discard(port)
+                    self.external.pop(port, None)
+                    self.nonces.pop(port, None)
+                    self.apply({self.external[item]: item for item in self.ports})
+                    self.note("delete", port, external=0)
+                    self.events[-1]["pcp_nonce"] = nonce.hex()
+                    return answer(nonce, port, SHIFTED_PORT, OK, 0, self.wan, epoch, self.reported)
+                self.note("refused", port, lifetime)
+                return answer(nonce, port, 0, NOT_AUTHORIZED, 0, self.wan, epoch, self.reported)
+            if port in self.ports:
+                # A renewal is bound to the original nonce, same p and suggested external q; reject without mutation.
+                if suggested != SHIFTED_PORT or self.nonces.get(port) != nonce:
+                    self.note("refused", port, lifetime)
+                    return answer(nonce, port, 0, NOT_AUTHORIZED, 0, self.wan, epoch, self.reported)
+                return self.grant(nonce, port, lifetime, epoch)
+            # This shifted gateway owns exactly one mapping; another otherwise-valid initial MAP is refused unchanged.
+            if self.ports:
+                self.note("refused", port, lifetime)
+                return answer(nonce, port, 0, NOT_AUTHORIZED, 0, self.wan, epoch, self.reported)
+            # Initial MAP is bound to suggested external p. No state changes on any other tuple.
+            if suggested != port:
+                self.note("refused", port, lifetime)
+                return answer(nonce, port, 0, NOT_AUTHORIZED, 0, self.wan, epoch, self.reported)
+            return self.grant(nonce, port, lifetime, epoch)
         if lifetime == 0:
             if port in self.ports:
                 self.ports.discard(port)
                 self.apply(self.ports)
             self.note("delete", port)
             return answer(nonce, port, port, OK, 0, self.wan, epoch)
-        if port not in self.ports and len(self.ports) >= MAX_MAPPINGS:
-            self.note("refused", port, lifetime)
-            return answer(nonce, port, 0, NO_RESOURCES, 0, self.wan, epoch)
-        renewal = port in self.ports
-        if not renewal:
-            self.ports.add(port)
-            self.apply(self.ports)
-        granted = min(lifetime, MAX_LIFETIME)
-        self.note("renew" if renewal else "map", port, granted)
-        return answer(nonce, port, port, OK, granted, self.wan, epoch)
+        return self.grant(nonce, port, lifetime, epoch)
 
 
 def emit(label, event):
@@ -150,13 +214,23 @@ def check_args(args):
         raise ValueError("the nft tool needs an absolute path")
     for value in (args.listen, args.wan, args.client):
         ipaddress.IPv4Address(value)
+    if args.mode == "shifted":
+        # The shifted response reports a fixture-only address distinct from the DNAT match address.
+        if args.reported is None:
+            raise ValueError("the shifted gateway requires a reported address")
+        ipaddress.IPv4Address(args.reported)
+        if args.reported == args.wan:
+            raise ValueError("the reported address must differ from the DNAT match address")
+    elif args.reported is not None:
+        raise ValueError("only the shifted gateway reports a second address")
 
 
 def parse_args(argv):
     parser = argparse.ArgumentParser(prog="gateway.py")
     for name in ("nonce", "prefix", "nft", "listen", "wan", "client"):
         parser.add_argument("--" + name, required=True)
-    parser.add_argument("--mode", required=True, choices=("grant", "refuse"))
+    parser.add_argument("--reported", default=None)
+    parser.add_argument("--mode", required=True, choices=("grant", "refuse", "shifted"))
     args = parser.parse_args(argv)
     check_args(args)
     return args
@@ -168,7 +242,8 @@ def serve(args):
     sock.bind((args.listen, PCP_PORT))
     run_nft(args.nft, ["--file", "-"], setup_rules(table))
     gateway = Gateway(args.mode, args.wan, args.client,
-                      lambda ports: run_nft(args.nft, ["--file", "-"], dnat_rules(table, args.wan, args.client, ports)))
+                      lambda grants: run_nft(args.nft, ["--file", "-"], dnat_rules(table, args.wan, args.client, grants)),
+                      reported=args.reported, nonce=args.nonce)
 
     def stop(_signum, _frame):
         raise Stop()
@@ -187,8 +262,11 @@ def serve(args):
     finally:
         hits = read_hits(args.nft, table)
         run_nft(args.nft, ["delete", "table", "inet", table])
-    emit("RESULT", {"role": "gateway", "nonce": args.nonce, "pid": os.getpid(), "mode": args.mode, "events": gateway.events,
-                    "dropped": gateway.dropped, "ignored": gateway.ignored, "active": sorted(gateway.ports), "hits": hits})
+    receipt = {"role": "gateway", "nonce": args.nonce, "pid": os.getpid(), "mode": args.mode, "events": gateway.events,
+               "dropped": gateway.dropped, "ignored": gateway.ignored, "active": sorted(gateway.ports), "hits": hits}
+    if args.mode == "shifted":
+        receipt["reported"] = args.reported
+    emit("RESULT", receipt)
     return 0
 
 

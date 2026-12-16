@@ -21,6 +21,11 @@ _PUNCH_RELAY = {**_PUNCH, "tcp_a": ("relay",)}
 # Mapped-port cases (leaf DIRECT-T): the same stateful cone gateways, but the Client is allowed no owned TCP at all (no Ygg rendezvous,
 # no relay), so the only direct path is a port the Server's router forwards after a PCP grant.
 _MAPPED = {**_PUNCH, "tcp_a": ()}
+# Shifted leaf: the mapped topology plus a Router-B-only forwarding guard that makes the exact `V:q -> 10.0.2.2:p`
+# translation the only possible Client-to-Server native ingress: an exact `ct status dnat` accept counts the DNAT'd
+# flow, and every other translated-or-not ingress from the peer is dropped and counted, while the stateful
+# unsolicited-input drops stay in place.
+_SHIFTED = {**_MAPPED, "shifted_guard": True}
 PROFILES = {
     "native-signal": _NATIVE, "native-standby": _NATIVE,
     "blocked-standby": _BLOCKED, "blocked-signal": _BLOCKED,
@@ -39,6 +44,7 @@ PROFILES = {
     "dnat-cone-relaypunch-signal": _PUNCH_RELAY, "dnat-cone-relaypunch-standby": _PUNCH_RELAY,
     "dnat-cone-dhtdrop-signal": {**_PUNCH, "dht_drop": True},
     "dnat-mapped-signal": _MAPPED, "dnat-mapped-standby": _MAPPED, "dnat-mapped-refused-signal": _MAPPED,
+    "dnat-mapped-shifted-signal": _SHIFTED,
     "dnat-sym-signal": {**_DNAT, "tcp_a": ("relay", "transit"), "nat": "random"},
     "dnat-sym-standby": {**_DNAT, "tcp_a": ("relay", "transit"), "nat": "random"},
     "hole-signal": {**_NATIVE, "native_new": True, "hole": True}, "hole-standby": {**_NATIVE, "native_new": True, "hole": True},
@@ -52,7 +58,7 @@ PROFILES = {
 CASES = set(PROFILES)
 COUNTERS = {"quota_drop", "ipv6_drop", "native_drop", "tcp_drop", "udp_nat", "tcp_nat", "native_snat",
             "ygg_tcp", "relay_tcp", "dht_drop", "lan_native", "lan_sent", "peer_sent", "peer_recv", "native_out",
-            "native_new", "hole_in", "lan6_native", "lan6_sent"}
+            "native_new", "hole_in", "lan6_native", "lan6_sent", "shifted_in", "shifted_alt"}
 NAT_FLAVORS = {"range": "masquerade to :41010-41020", "cone": "masquerade", "random": "masquerade fully-random"}
 V6 = {"rtr_a": "2001:db8:13::1", "rtr_b": "2001:db8:13::2"}
 QUOTAS = {"product": 2 * 1024 * 1024, "fault": 2 * 1024 * 1024}
@@ -125,8 +131,10 @@ def rules(prefix, router, case, ports, purpose="product"):
     if profile.get("peer"):
         # Native UDP between the two routers: translated on the way out (any non-DHT port) and de-translated on the way in.
         lines += [f"add rule inet {table} seen ip saddr {wan_ip} meta l4proto udp udp dport != {ports['dht']} ct status snat counter name native_out comment \"p13-native-out\"",
-                  f"add rule inet {table} seen ip saddr {wan_ip} ip daddr {peer_wan} meta l4proto udp ct status snat counter name peer_sent comment \"p13-peer-sent\"",
-                  f"add rule inet {table} paths ip saddr {peer_wan} ip daddr {host} meta l4proto udp counter name peer_recv comment \"p13-peer-recv\""]
+                  f"add rule inet {table} seen ip saddr {wan_ip} ip daddr {peer_wan} meta l4proto udp ct status snat counter name peer_sent comment \"p13-peer-sent\""]
+        if profile.get("shifted_guard") and router == "rtr_b":
+            lines.append(f"add rule inet {table} paths ip saddr {peer_wan} ip daddr {host} meta l4proto udp counter name shifted_alt drop comment \"p13-shifted-alt\"")
+        lines.append(f"add rule inet {table} paths ip saddr {peer_wan} ip daddr {host} meta l4proto udp counter name peer_recv comment \"p13-peer-recv\"")
     if profile.get("hole"):
         # UDP addressed to the router itself: a reply that no longer matches a NAT entry (the hole is gone).
         lines.append(f"add rule inet {table} lanin ip daddr {wan_ip} meta l4proto udp counter name hole_in comment \"p13-hole-in\"")
@@ -146,6 +154,19 @@ def rules(prefix, router, case, ports, purpose="product"):
             lines += [f"add rule inet {table} lanin ip6 saddr {theirs} ip6 daddr {mine} meta l4proto udp counter name lan6_native comment \"p13-lan6-native\"",
                       f"add rule inet {table} lanout ip6 saddr {mine} ip6 daddr {theirs} meta l4proto udp counter name lan6_sent comment \"p13-lan6-sent\""]
     return "\n".join(lines) + "\n"
+
+
+def shifted_guard_rule(prefix, internal, external, wan_ip="203.0.113.2", peer_ip="203.0.113.1", server_ip="10.0.2.2"):
+    """Render the exact shifted MAP guard, installed at the head of Router-B paths before publication/client traffic."""
+    table = table_name(prefix)
+    require(type(internal) is int and 30000 <= internal <= 65535 and external == 29999,
+            "unreviewed shifted PCP tuple")
+    require((wan_ip, peer_ip, server_ip) == ("203.0.113.2", "203.0.113.1", "10.0.2.2"),
+            "shifted guard addresses differ from the owned Router-B topology")
+    return (f"insert rule inet {table} paths ip saddr {peer_ip} ip daddr {server_ip} meta l4proto udp udp dport {internal} "
+            f"ct original ip daddr {wan_ip} ct original proto-dst {external} ct status dnat counter name shifted_in "
+            # Chain-head exact accept counts before the static alternate-drop and peer_recv rules.
+            "accept comment \"p13-shifted-in\"\n")
 
 
 def commands(config, router, nft, ip):
@@ -218,10 +239,13 @@ def snapshot(document, prefix, purpose):
     return {"immutable": immutable, "counters": counters, "quota_used": quotas[0], "comments": comments}
 
 
-def verify(before, after, prefix, purpose, blocked=False, require_nat=False, require_drop=None):
+def verify(before, after, prefix, purpose, blocked=False, require_nat=False, require_drop=None, immutable_reference=None):
     require(not (blocked and require_nat), "blockade and NAT-positive expectations are exclusive")
     initial, final = snapshot(before, prefix, purpose), snapshot(after, prefix, purpose)
-    require(initial["immutable"] == final["immutable"], "installed nft objects changed during the case")
+    reference = immutable_reference if immutable_reference is not None and type(immutable_reference) is dict and "immutable" in immutable_reference else initial
+    if immutable_reference is not None and reference is initial:
+        reference = snapshot(immutable_reference, prefix, purpose)
+    require(reference["immutable"] == final["immutable"], "installed nft objects changed during the case")
     require(final["quota_used"] >= initial["quota_used"], "kernel quota usage rolled back")
     for name in COUNTERS:
         for field in ("packets", "bytes"):

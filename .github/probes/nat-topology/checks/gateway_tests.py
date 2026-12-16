@@ -19,8 +19,9 @@ PREFIX_ARGS = ["--nonce", "a" * 32, "--prefix", "snaabbcc", "--nft", "/usr/sbin/
                "--client", CLIENT, "--mode", "grant"]
 
 
-def request(client=CLIENT, internal=48896, lifetime=7200, protocol=17, nonce=NONCE):
+def request(client=CLIENT, internal=48896, lifetime=7200, protocol=17, nonce=NONCE, suggested=None):
     """A MAP request laid out like the product's `map_request` (crates/shaar pcp.rs)."""
+    suggested = internal if suggested is None else suggested
     data = bytearray(60)
     data[0], data[1] = 2, 1
     data[4:8] = lifetime.to_bytes(4, "big")
@@ -28,7 +29,7 @@ def request(client=CLIENT, internal=48896, lifetime=7200, protocol=17, nonce=NON
     data[24:36] = nonce
     data[36] = protocol
     data[40:42] = internal.to_bytes(2, "big")
-    data[42:44] = internal.to_bytes(2, "big")
+    data[42:44] = suggested.to_bytes(2, "big")
     return bytes(data)
 
 
@@ -39,7 +40,7 @@ class CodecTests(unittest.TestCase):
         self.assertEqual(list(data[:8]), [2, 1, 0, 0, 0, 0, 0x1C, 0x20])
         self.assertEqual(list(data[8:24]), [0] * 10 + [0xFF, 0xFF, 192, 168, 0, 20])
         self.assertEqual(list(data[36:44]), [17, 0, 0, 0, 0xBF, 0x00, 0xBF, 0x00])
-        self.assertEqual(gateway.parse(data, "192.168.0.20"), (NONCE, 48896, 7200))
+        self.assertEqual(gateway.parse(data, "192.168.0.20"), (NONCE, 48896, 48896, 7200))
 
     def test_anything_but_a_udp_map_request_of_the_client_is_not_parsed(self):
         self.assertIsNone(gateway.parse(request()[:59], CLIENT))
@@ -94,6 +95,52 @@ class StateTests(unittest.TestCase):
         self.assertEqual(reply[3], gateway.NOT_AUTHORIZED)
         self.assertEqual((applied, machine.ports, machine.events), ([], set(), [{"op": "refused", "port": 48896, "lifetime": 7200}]))
 
+    def test_the_shifted_gateway_binds_the_exact_map_renew_delete_tuple(self):
+        applied = []
+        machine = gateway.Gateway("shifted", WAN, CLIENT, lambda mapping: applied.append(dict(mapping)),
+                                  reported="198.51.100.7")
+        p, q = 48896, gateway.SHIFTED_PORT
+        # Initial MAP requires suggested p/p and installs exactly {p:q}.
+        reply = machine.handle(request(internal=p, suggested=p), CLIENT)
+        self.assertEqual((reply[3], reply[40:44]), (gateway.OK, p.to_bytes(2, "big") + q.to_bytes(2, "big")))
+        self.assertEqual(applied, [{q: p}])
+        # Invalid initial suggested port is rejected without altering the existing mapping.
+        self.assertEqual(machine.handle(request(internal=48897, suggested=1), CLIENT)[3], gateway.NOT_AUTHORIZED)
+        self.assertEqual(machine.handle(request(internal=48897, suggested=48897), CLIENT)[3], gateway.NOT_AUTHORIZED,
+                         "a second valid initial MAP is refused; shifted mode owns only one mapping")
+        self.assertEqual((machine.ports, applied), ({p}, [{q: p}]))
+        # Renewal requires original nonce and p/q; a wrong suggestion or nonce cannot mutate mapping/nonce.
+        self.assertEqual(machine.handle(request(internal=p, suggested=p), CLIENT)[3], gateway.NOT_AUTHORIZED)
+        self.assertEqual(machine.handle(request(internal=p, suggested=q, nonce=bytes([8] * 12)), CLIENT)[3], gateway.NOT_AUTHORIZED)
+        self.assertEqual(machine.handle(request(internal=48897, suggested=q), CLIENT)[3], gateway.NOT_AUTHORIZED)
+        renewed = machine.handle(request(internal=p, suggested=q), CLIENT)
+        self.assertEqual((renewed[3], renewed[40:44]), (gateway.OK, p.to_bytes(2, "big") + q.to_bytes(2, "big")))
+        self.assertEqual(applied, [{q: p}])
+        # Delete requires original nonce, p/0; all invalid variants leave the active mapping untouched.
+        for changed in (request(internal=p, lifetime=0, suggested=q),
+                        request(internal=p, lifetime=0, nonce=bytes([8] * 12), suggested=0),
+                        request(internal=48897, lifetime=0, suggested=0)):
+            self.assertEqual(machine.handle(changed, CLIENT)[3], gateway.NOT_AUTHORIZED)
+            self.assertEqual((machine.ports, applied), ({p}, [{q: p}]))
+        removed = machine.handle(request(internal=p, lifetime=0, suggested=0), CLIENT)
+        self.assertEqual((removed[3], removed[4:8], machine.ports), (gateway.OK, b"\0\0\0\0", set()))
+        self.assertEqual(applied, [{q: p}, {}])
+        self.assertEqual([item["op"] for item in machine.events], ["map", "refused", "refused", "refused", "refused", "refused", "renew",
+                                                                    "refused", "refused", "refused", "delete"])
+        shifted_events = [item for item in machine.events if item["op"] in ("map", "renew", "delete")]
+        self.assertEqual([(item["port"], item.get("external"), item.get("pcp_nonce")) for item in shifted_events],
+                         [(p, q, NONCE.hex()), (p, q, NONCE.hex()), (p, 0, NONCE.hex())])
+        self.assertEqual([item["lifetime"] for item in shifted_events], [7200, 7200, 0])
+        self.assertEqual(list(reply[44:60]), [0] * 10 + [0xFF, 0xFF, 198, 51, 100, 7])
+
+    def test_the_shifted_gateway_fails_closed_when_the_internal_port_equals_q(self):
+        applied = []
+        machine = gateway.Gateway("shifted", WAN, CLIENT, lambda mapping: applied.append(dict(mapping)),
+                                  reported="198.51.100.7")
+        reply = machine.handle(request(internal=gateway.SHIFTED_PORT, suggested=gateway.SHIFTED_PORT), CLIENT)
+        self.assertEqual(reply[3], gateway.NOT_AUTHORIZED)
+        self.assertEqual((applied, machine.ports), ([], set()))
+
     def test_the_mapping_table_and_the_event_receipt_are_bounded(self):
         machine, applied = self.machine()
         for index in range(gateway.MAX_MAPPINGS):
@@ -116,6 +163,11 @@ class NftTests(unittest.TestCase):
             "add rule inet snaabbcc_mapgw mapgw_in ip daddr 203.0.113.2 udp dport 40000 counter name hits dnat ip to 10.0.2.2:40000",
             "add rule inet snaabbcc_mapgw mapgw_in ip daddr 203.0.113.2 udp dport 40001 counter name hits dnat ip to 10.0.2.2:40001"])
         self.assertEqual(gateway.dnat_rules("t", WAN, CLIENT, set()), "flush chain inet t mapgw_in\n")
+        self.assertEqual(gateway.dnat_rules("t", WAN, CLIENT, {48896}),
+                         "flush chain inet t mapgw_in\nadd rule inet t mapgw_in ip daddr 203.0.113.2 udp dport 48896 counter name hits dnat ip to 10.0.2.2:48896\n")
+        # The shifted callback maps external q to internal p, rendered as WAN:q to Client:p.
+        shifted = gateway.dnat_rules("t", WAN, CLIENT, {gateway.SHIFTED_PORT: 48896})
+        self.assertIn(f"ip daddr {WAN} udp dport {gateway.SHIFTED_PORT} counter name hits dnat ip to {CLIENT}:48896", shifted)
         setup = gateway.setup_rules("snaabbcc_mapgw")
         self.assertIn("add counter inet snaabbcc_mapgw hits\n", setup)
         self.assertIn("add chain inet snaabbcc_mapgw mapgw_in { type nat hook prerouting priority -100; policy accept; }\n", setup)
@@ -145,6 +197,18 @@ class NftTests(unittest.TestCase):
 class ServeTests(unittest.TestCase):
     def test_arguments_are_validated_before_anything_is_bound(self):
         self.assertEqual(gateway.parse_args(PREFIX_ARGS).mode, "grant")
+        shifted = list(PREFIX_ARGS)[:-2] + ["--mode", "shifted", "--reported", "198.51.100.7"]
+        self.assertEqual(gateway.parse_args(shifted).mode, "shifted")
+        for changed in (shifted[:index] + shifted[index + 2:] for index in (-4,)):
+            with self.assertRaises(SystemExit):
+                gateway.parse_args(changed)
+        same = list(shifted)
+        same[same.index("--reported") + 1] = WAN
+        with self.assertRaises(ValueError):
+            gateway.parse_args(same)
+        stray = list(PREFIX_ARGS) + ["--reported", "198.51.100.7"]
+        with self.assertRaises(ValueError):
+            gateway.parse_args(stray)
         for name, value in (("--nonce", "xyz"), ("--prefix", "other"), ("--nft", "nft"), ("--wan", "not-an-ip"), ("--client", "10.0.2.256")):
             changed = list(PREFIX_ARGS)
             changed[changed.index(name) + 1] = value
@@ -191,11 +255,16 @@ class ServeTests(unittest.TestCase):
         self.assertEqual([line.split(" ", 1)[0] for line in lines], ["SHAAR_NAT_READY", "SHAAR_NAT_RESULT"])
         ready, result = (json.loads(line.split(" ", 1)[1]) for line in lines)
         self.assertEqual((ready["role"], ready["nonce"], ready["mode"]), ("gateway", "a" * 32, "grant"))
+        response = sockets[0].sent[0][0]
+        self.assertEqual((response[1], response[3], response[40:44]), (0x81, gateway.OK, b"\xbf\x00\xbf\x00"))
         self.assertEqual([item["op"] for item in result["events"]], ["map", "delete"])
+        self.assertNotIn("external", result["events"][0], "legacy grant receipt remains same-port shape")
         self.assertEqual((result["active"], result["hits"], result["dropped"]), ([], {"packets": 4, "bytes": 400}, 0))
         self.assertIn("add table inet snaabbcc_mapgw", calls[0][1])
         self.assertIn("udp dport 48896", calls[1][1])
         self.assertEqual(calls[2][1], "flush chain inet snaabbcc_mapgw mapgw_in\n")
+        self.assertEqual(calls[3][0], ["--json", "list", "counter", "inet", "snaabbcc_mapgw", "hits"])
+        self.assertEqual(calls[1][1], "flush chain inet snaabbcc_mapgw mapgw_in\nadd rule inet snaabbcc_mapgw mapgw_in ip daddr 203.0.113.2 udp dport 48896 counter name hits dnat ip to 10.0.2.2:48896\n")
         self.assertEqual(calls[-1][0], ["delete", "table", "inet", "snaabbcc_mapgw"])
 
 

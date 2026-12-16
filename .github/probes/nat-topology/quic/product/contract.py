@@ -88,6 +88,11 @@ CASES = {
     "dnat-mapped-signal": {**MAPPED, "mode": "signal", "gateway": "grant", "route_line": True, "target_accepts": 1, "client_exit": 0},
     "dnat-mapped-standby": {**MAPPED, "mode": "standby", "gateway": "grant", "route_line": True, "target_accepts": 1, "client_exit": 0},
     "dnat-mapped-refused-signal": {**MAPPED, "mode": "signal", "gateway": "refuse", "target_accepts": 0, "client_exit": 1},
+    # Shifted-port leaf: the same stateful cone pair, but the fixture gateway grants a DIFFERENT external port (q=29999,
+    # below the product's own fixed PCP range starting at 30000) and reports a documentation-range address that differs
+    # from the Router-B WAN address V, so only the exact signed tuple V:q in one record entry proves the mapping was used.
+    "dnat-mapped-shifted-signal": {**MAPPED, "mode": "signal", "gateway": "shifted", "route_line": True,
+                                   "target_accepts": 1, "client_exit": 0},
     # Deliberate A6 negative control: fully random port mappings, must NOT flip.
     "dnat-sym-signal": {**DNAT, "mode": "signal", "nat": "random", "direct": False, "ygg_client_blocked": False, "target_accepts": 0, "client_exit": 1},
     "dnat-sym-standby": {**DNAT, "mode": "standby", "nat": "random", "direct": False, "ygg_client_blocked": False, "target_accepts": 1, "client_exit": 0},
@@ -116,6 +121,12 @@ SUFFIXES = {"wan": "wan", "host_a": "host-a", "host_b": "host-b", "rtr_a": "rtr-
 IP_KEYS = {"rtr_a": "rtr_a_wan", "rtr_b": "rtr_b_wan"}
 # The Server's default router on its LAN: where the Server's PCP and SSDP datagrams go (the PCP gateway of the mapped cases listens here).
 ROUTER_LAN = {"rtr_b": "10.0.2.1"}
+# Shifted-port leaf (fixture only): the granted external port q of the shifted case (deliberately below the product's
+# fixed PCP external range that starts at 30000, so q can never equal the Server's own port choice of that range) and
+# the documentation-range address the shifted PCP response REPORTS. V (203.0.113.2, Router-B WAN) stays the DNAT match;
+# the reported address is synthetic decoy evidence of a non-preserving gateway, never a live observation.
+SHIFTED_PORT = 29999
+SHIFTED_REPORTED_IP = "198.51.100.7"
 TRANSLATED_RANGE = (41010, 41020)
 # Long-lived owned children whose /proc privilege receipt is read; short-lived keys/app/stop workers are not sampled.
 IDENTITY_ROLES = ("wan", "target", "server", "client")
@@ -278,7 +289,7 @@ def validate_ready(event, role, nonce, pid):
         require(type(peer) is str and 1 <= len(peer) <= 100 and peer.isascii() and peer.isalnum(),
                 "WAN relay public identity malformed")
     elif role == "gateway":
-        require(event.get("mode") in ("grant", "refuse"), "PCP gateway mode invalid")
+        require(event.get("mode") in ("grant", "refuse", "shifted"), "PCP gateway mode invalid")
     elif role not in ("target", "app"):
         raise ValueError("unreviewed helper role")
 
@@ -286,6 +297,11 @@ def validate_ready(event, role, nonce, pid):
 # Record versions a mapped case waits through for the one that names the router address (the Server publishes a second record
 # when two reflexive windows agree, a moment after its first).
 MAX_PUBLICATIONS = 4
+
+
+def names_endpoint(event, endpoint):
+    """Whether the stored record lists exactly `endpoint` (`ip:port`) as one entry (a split IP/port match is no match)."""
+    return any(item == endpoint for item in event.get("native_addresses", []) if type(item) is str)
 
 
 def names_address(event, ip):
