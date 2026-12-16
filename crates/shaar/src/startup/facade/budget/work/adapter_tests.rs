@@ -524,8 +524,9 @@ fn a_handle_dropped_while_polling_frees_the_slot_at_a_pending_settlement() {
     drop(handle);
     polling.finish_pending();
     // Panics inside the macro when the abandoned task still holds the slot.
-    let (_next, next_guard) = granted!(&cell, &route);
+    let (next, next_guard) = granted!(&cell, &route);
     drop(next_guard);
+    drop(next);
     assert_eq!(cell.active_roots(), 0, "the abandoned record was reclaimed");
 }
 
