@@ -11,9 +11,9 @@
 //! success marker after both joined role outcomes.
 
 use std::io::Write as _;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use shaar::config::{Fallback, PublishAddress};
 use shaar::identity::Identity;
@@ -32,102 +32,177 @@ const TRACE_CAP: usize = 256;
 /// How long to wait for the handler's successful completion before stop.
 const HANDLER_SETTLE: Duration = Duration::from_secs(30);
 
+/// Failure-only diagnostic state (`Arc` members: the closures are `'static`).
+struct FailureState {
+    stage: Arc<Mutex<&'static str>>,
+    trace: Arc<Mutex<Vec<String>>>,
+    sink_used: Arc<AtomicBool>,
+    entries: Arc<AtomicUsize>,
+    started: Instant,
+    emitted: AtomicBool,
+}
+
+impl FailureState {
+    fn new() -> Self {
+        Self {
+            stage: Arc::new(Mutex::new("not reached")),
+            trace: Arc::new(Mutex::new(Vec::new())),
+            sink_used: Arc::new(AtomicBool::new(false)),
+            entries: Arc::new(AtomicUsize::new(0)),
+            started: Instant::now(),
+            emitted: AtomicBool::new(false),
+        }
+    }
+
+    /// Synchronous stage update; the guard never spans an await.
+    fn set_stage(&self, value: &'static str) {
+        let mut slot = self.stage.lock().unwrap_or_else(|p| p.into_inner());
+        *slot = value;
+    }
+}
+
+/// One bounded failure-only block on stderr, printed at most once: elapsed
+/// time, the last stage, the handler count and up to 64 retained Client trace
+/// lines of three safe prefix families (each cut to 240 bytes at retention).
+/// No keys, payload or error text; green runs print nothing.
+fn emit_failure(state: &FailureState) {
+    if state.emitted.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let stage = *state.stage.lock().unwrap_or_else(|p| p.into_inner());
+    let invocations = state.entries.load(Ordering::SeqCst);
+    let sink_used = state.sink_used.load(Ordering::SeqCst);
+    let mut block = format!(
+        "composed failure: elapsed_ms={} stage={stage} handler invocations={invocations}\n",
+        state.started.elapsed().as_millis()
+    );
+    let mut safe = Vec::<String>::new();
+    let lines = state.trace.lock().unwrap_or_else(|p| p.into_inner());
+    for line in lines.iter().rev() {
+        let allowed = line.starts_with("shaar-client: direct attempts")
+            || line.starts_with("shaar-client: record lookup")
+            || line.starts_with("shaar-client: route path=");
+        if allowed {
+            safe.push(line.clone());
+            if safe.len() == 64 {
+                break;
+            }
+        }
+    }
+    drop(lines); // never hold the sink lock across the stderr write
+    if !sink_used {
+        block.push_str("composed failure: trace not retained\n");
+    } else if safe.is_empty() {
+        block.push_str("composed failure: sink invoked but no safe trace lines retained\n");
+    } else {
+        for line in safe.iter().rev() {
+            block.push_str(&format!("composed failure: {line}\n"));
+        }
+    }
+    eprint!("{block}");
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let server_identity = Identity::generate();
-    let client_identity = Identity::generate();
-    let server_key = PeerKey::of(&server_identity);
-    let client_key = PeerKey::of(&client_identity);
-    if server_key == client_key {
-        return Err("the two fresh identities produced the same peer key".into());
-    }
-    let (server_responder, client_responder, server_transit, client_transit) = endpoints()?;
-    println!(
-        "KEYS {} {}",
-        hex(server_key.as_bytes()),
-        hex(client_key.as_bytes())
-    );
-    std::io::stdout().flush()?;
-
-    // Handler oracle: one invocation, authenticated peer, exact request and EOF,
-    // exact reply and half-close. Failures are retained, never a worker panic.
-    // The ENTRY counter is incremented as the first statement of the handler
-    // CLOSURE, synchronously before the future is even constructed, so an
-    // invocation whose future is never polled is still counted; completion is
-    // separately recorded in the retained result slot.
-    let entries = Arc::new(AtomicUsize::new(0));
-    let invocations = Arc::new(AsyncMutex::new(Vec::<Result<(), String>>::new()));
-    let handler_entries = entries.clone();
-    let handler_state = invocations.clone();
-    let expected_client_key = client_key;
-    let mut server = Server::builder(server_identity)
-        .allow(AllowList::new([client_key])?)
-        .handler(move |peer: PeerKey, mut stream: ServiceStream| {
-            // Synchronous, first statement of the CLOSURE: counted even if
-            // the returned future is never polled. `fetch_add` takes the
-            // counter by shared reference, so the closure stays `Fn`.
-            handler_entries.fetch_add(1, Ordering::SeqCst);
-            let state = handler_state.clone();
-            async move {
-                let outcome = serve(peer, expected_client_key, &mut stream).await;
-                // Bounded: two retained outcomes are enough to expose a repeat.
-                let mut retained = state.lock().await;
-                if retained.len() < 2 {
-                    retained.push(outcome);
-                }
-            }
-        })
-        .network(Network::Custom(NetworkSpec {
-            bootstrap: vec![server_responder],
-            ygg_peers: vec![server_transit],
-            relay: None,
-        }))
-        .fallback(Fallback::Signal)
-        .publish_address(PublishAddress::Off)
-        .build()?
-        .start()
-        .await?;
-
-    // The Client side (including the GO wait) runs only after the Server is
-    // up; on ANY failure the Server is still stopped and joined by the caller,
-    // unless run_client already waited on it after the joined role stops.
-    let mut server_waited = false;
-    let client_lines = Arc::new(Mutex::new(Vec::<String>::new()));
-    let outcome = run_client(
-        &mut server,
-        &invocations,
-        &entries,
-        &client_lines,
-        server_key,
-        client_identity,
-        client_responder.clone(),
-        client_transit.clone(),
-        &mut server_waited,
-    )
-    .await;
-    // The Result is consumed exactly once: the Err arm performs the Server
-    // cleanup (unless run_client already completed the joined waits) and
-    // returns; only the Ok arm falls through to the APP_OK receipt.
-    match outcome {
-        Err(mut error) => {
-            // Early failures (GO pipe, config/build, Client start) happen
-            // before both roles ran: stop and join the Server here. Once
-            // run_client completed the joined waits, the Server has already
-            // ended — `wait()` is one-shot, and a second call would falsely
-            // report a cleanup failure.
-            if !server_waited {
-                server.request_stop();
-                if let Err(wait_error) = server.wait().await {
-                    error =
-                        format!("{error}; Server cleanup wait also failed: {wait_error}").into();
-                }
-            }
-            return Err(error);
+    let state = FailureState::new();
+    let result = async {
+        let server_identity = Identity::generate();
+        let client_identity = Identity::generate();
+        let server_key = PeerKey::of(&server_identity);
+        let client_key = PeerKey::of(&client_identity);
+        if server_key == client_key {
+            return Err("the two fresh identities produced the same peer key".into());
         }
-        Ok(()) => {}
+        let (server_responder, client_responder, server_transit, client_transit) = endpoints()?;
+        println!(
+            "KEYS {} {}",
+            hex(server_key.as_bytes()),
+            hex(client_key.as_bytes())
+        );
+        std::io::stdout().flush()?;
+
+        // Handler oracle: one invocation, authenticated peer, exact request and EOF,
+        // exact reply and half-close. Failures are retained, never a worker panic.
+        // The ENTRY counter is bumped first in the handler CLOSURE (an unpolled
+        // future still counts); completion is recorded in the retained result slot.
+        let invocations = Arc::new(AsyncMutex::new(Vec::<Result<(), String>>::new()));
+        let handler_entries = state.entries.clone();
+        let handler_state = invocations.clone();
+        let expected_client_key = client_key;
+        let mut server = Server::builder(server_identity)
+            .allow(AllowList::new([client_key])?)
+            .handler(move |peer: PeerKey, mut stream: ServiceStream| {
+                // Synchronous, first statement of the CLOSURE: counted even if
+                // the returned future is never polled. `fetch_add` takes the
+                // counter by shared reference, so the closure stays `Fn`.
+                handler_entries.fetch_add(1, Ordering::SeqCst);
+                let state = handler_state.clone();
+                async move {
+                    let outcome = serve(peer, expected_client_key, &mut stream).await;
+                    // Bounded: two retained outcomes are enough to expose a repeat.
+                    let mut retained = state.lock().await;
+                    if retained.len() < 2 {
+                        retained.push(outcome);
+                    }
+                }
+            })
+            .network(Network::Custom(NetworkSpec {
+                bootstrap: vec![server_responder],
+                ygg_peers: vec![server_transit],
+                relay: None,
+            }))
+            .fallback(Fallback::Signal)
+            .publish_address(PublishAddress::Off)
+            .build()?
+            .start()
+            .await?;
+        state.set_stage("servers started");
+
+        // The Client side (including the GO wait) runs only after the Server is
+        // up; on ANY failure the Server is still stopped and joined by the caller,
+        // unless run_client already waited on it after the joined role stops.
+        let mut server_waited = false;
+        let outcome = run_client(
+            &mut server,
+            &invocations,
+            &state.entries,
+            &state,
+            server_key,
+            client_identity,
+            client_responder.clone(),
+            client_transit.clone(),
+            &mut server_waited,
+        )
+        .await;
+        // The Result is consumed exactly once: the Err arm performs the Server
+        // cleanup (unless run_client already completed the joined waits) and
+        // returns; only the Ok arm falls through to the APP_OK receipt.
+        match outcome {
+            Err(mut error) => {
+                // Early failures (GO pipe, config/build, Client start) happen
+                // before both roles ran: stop and join the Server here. Once
+                // run_client completed the joined waits, the Server has already
+                // ended — `wait()` is one-shot, and a second call would falsely
+                // report a cleanup failure.
+                if !server_waited {
+                    server.request_stop();
+                    if let Err(wait_error) = server.wait().await {
+                        error = format!("{error}; Server cleanup wait also failed: {wait_error}")
+                            .into();
+                    }
+                }
+                return Err(error);
+            }
+            Ok(()) => {}
+        }
+        println!("{APP_OK}");
+        Ok(())
     }
-    println!("{APP_OK}");
-    Ok(())
+    .await;
+    if result.is_err() {
+        emit_failure(&state);
+    }
+    result
 }
 
 /// Client side of the case. The exact exchange, one observed successful
@@ -140,7 +215,7 @@ async fn run_client(
     server: &mut RunningServer,
     invocations: &AsyncMutex<Vec<Result<(), String>>>,
     entries: &AtomicUsize,
-    client_lines: &Arc<Mutex<Vec<String>>>,
+    state: &FailureState,
     server_key: PeerKey,
     client_identity: Identity,
     responder: String,
@@ -152,14 +227,17 @@ async fn run_client(
     // child work is still pending.
     let mut stdin_lines = BufReader::new(tokio::io::stdin()).lines();
     wait_for_go(&mut stdin_lines).await?;
+    state.set_stage("GO received");
     let mut pipe_closed = tokio::spawn(watch_pipe_eof(stdin_lines));
     let client = build_client(
         client_identity,
         server_key,
         responder,
         transit,
-        client_lines.clone(),
+        state.trace.clone(),
+        state.sink_used.clone(),
     )?;
+    state.set_stage("Client built");
     // `Client::start(self)` is cancel-unsafe, so the start future is pinned
     // ONCE and always polled to completion — never dropped, recreated or
     // timed out. Parent pipe EOF is only OBSERVED concurrently during
@@ -191,6 +269,7 @@ async fn run_client(
         // Startup survived a parent EOF: stop BOTH roles before awaiting
         // either, join them, and report; main's Err arm skips its own Server
         // cleanup because `server_waited` is set.
+        emit_failure(state); // before any stop: a stalled stop must not hide it
         client.request_stop();
         server.request_stop();
         let (client_outcome, server_outcome) = tokio::join!(client.wait(), server.wait());
@@ -223,6 +302,7 @@ async fn run_client(
         let mut exchange_fut = std::pin::pin!(async {
             let mut opened = client.connect_with_path().await?;
             path = Some(opened.path());
+            state.set_stage("stream opened");
             let stream = opened.stream_mut();
             stream.write_all(REQUEST).await?;
             stream.shutdown().await?;
@@ -250,6 +330,9 @@ async fn run_client(
     } else {
         exchange
     };
+    if exchange.is_ok() && !parent_eof {
+        state.set_stage("exchange done");
+    }
 
     // Wait for and verify the successful handler completion BEFORE requesting
     // any stop. The entry counter alone is not proof: the retained result must
@@ -262,6 +345,7 @@ async fn run_client(
     // early: the roles are still stopped and joined below so both cleanup
     // outcomes are always inspected.
     let mut pre_stop = Vec::<String>::new();
+    let handler_seen = AtomicBool::new(false);
     if !parent_eof {
         let handler_result = {
             let mut settle_fut = std::pin::pin!(async {
@@ -269,7 +353,12 @@ async fn run_client(
                     if entries.load(Ordering::SeqCst) >= 1 {
                         let outcomes = invocations.lock().await;
                         if let Some(outcome) = outcomes.last() {
-                            break outcome.clone();
+                            // The product reports the answer before it emits the
+                            // trace line: settle only when both hold.
+                            handler_seen.store(true, Ordering::SeqCst);
+                            if outcome.is_err() || verify_traces(&state.trace).is_ok() {
+                                break outcome.clone();
+                            }
                         }
                     }
                     tokio::time::sleep(Duration::from_millis(5)).await;
@@ -289,6 +378,8 @@ async fn run_client(
             Ok(Err(error)) => pre_stop.push(format!("handler outcome failed: {error}")),
             Err(None) => pre_stop
                 .push("parent closed the command pipe before the handler settled".to_owned()),
+            Err(Some(())) if handler_seen.load(Ordering::SeqCst) => pre_stop
+                .push("Client trace lines did not arrive before the settle deadline".to_owned()),
             Err(Some(())) => pre_stop
                 .push("handler did not complete before the EXCHANGE_OK settle deadline".to_owned()),
         }
@@ -309,7 +400,7 @@ async fn run_client(
             pre_stop.push(format!("exact exchange failed before EXCHANGE_OK: {error}"));
         }
     }
-    if let Err(error) = verify_traces(client_lines) {
+    if let Err(error) = verify_traces(&state.trace) {
         pre_stop.push(format!("client traces: {error}"));
     }
     // Exact, code-backed path assertion: this fixture's Client pins
@@ -326,6 +417,7 @@ async fn run_client(
     if parent_eof {
         // The parent is gone: stop ALL started roles BEFORE awaiting either,
         // then join both and report. The EOF watcher has already resolved.
+        emit_failure(state); // before any stop: a stalled stop must not hide it
         client.request_stop();
         server.request_stop();
         let (client_outcome, server_outcome) = tokio::join!(client.wait(), server.wait());
@@ -397,7 +489,7 @@ async fn run_client(
         .into());
     }
     outcomes.into_iter().next().unwrap()?;
-    verify_traces(client_lines)?;
+    verify_traces(&state.trace)?;
     Ok(())
 }
 
@@ -411,13 +503,11 @@ fn build_client(
     responder: String,
     transit: String,
     lines: Arc<Mutex<Vec<String>>>,
+    sink_used: Arc<AtomicBool>,
 ) -> Result<Client, Box<dyn std::error::Error>> {
-    // The sink closure requires 'static, so it owns a cloned Arc, not a
-    // borrowed reference to the caller's shared line buffer. The sink is
-    // bounded and nonblocking per the LogSink contract: a fixed-capacity
-    // buffer capped at TRACE_CAP, `try_lock` instead of a blocking lock, and
-    // lines are DROPPED on contention or a full buffer. No await is possible
-    // while the lock is held, so the callback can never block or panic.
+    // The sink owns cloned Arcs ('static). Bounded by TRACE_CAP (lines dropped
+    // when full). The lock WAITS (poison recovered): `try_lock` dropped required
+    // lines under contention. The guard spans only the capacity check and push.
     let sink_lines = lines;
     let client = Client::builder(identity, server_key)
         .network(Network::Custom(NetworkSpec {
@@ -427,11 +517,15 @@ fn build_client(
         }))
         .fallback(Fallback::Signal)
         .log_sink(move |line: &str| {
-            let Ok(mut lines) = sink_lines.try_lock() else {
-                return; // drop the line on contention; never block
-            };
+            sink_used.store(true, Ordering::SeqCst);
+            let mut end = 240_usize.min(line.len());
+            while !line.is_char_boundary(end) {
+                end -= 1;
+            }
+            let retained = line[..end].to_owned();
+            let mut lines = sink_lines.lock().unwrap_or_else(|p| p.into_inner());
             if lines.len() < TRACE_CAP {
-                lines.push(line.to_owned()); // drop the line when full
+                lines.push(retained); // drop the line when full
             }
         })
         .build()?;
@@ -504,7 +598,7 @@ async fn serve(peer: PeerKey, expected: PeerKey, stream: &mut ServiceStream) -> 
 /// a connected candidate, and its route line a positive record count with zero
 /// configured hints. Elapsed milliseconds are never compared.
 fn verify_traces(lines: &Mutex<Vec<String>>) -> Result<(), Box<dyn std::error::Error>> {
-    let lines = lines.lock().unwrap();
+    let lines = lines.lock().unwrap_or_else(|p| p.into_inner());
     let connected = lines.iter().any(|line| {
         line.starts_with("shaar-client: direct attempts") && line.contains("connected=yes")
     });

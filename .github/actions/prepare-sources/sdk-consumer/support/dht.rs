@@ -6,6 +6,7 @@
 
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use iroh_base::EndpointId;
@@ -46,12 +47,45 @@ pub(crate) async fn capture_publication(
         captured.sequence,
         None,
     );
-    Ok((CapturedRecord { item }, addresses))
+    Ok((
+        CapturedRecord {
+            item,
+            evidence: Mutex::new(RecordEvidence::default()),
+        },
+        addresses,
+    ))
+}
+
+/// Bounded Client GET/reply timing evidence for the failure message of the
+/// marker timeout. The record represents only the Client target: the driver
+/// notes a GET only after a successful matching capture.
+#[derive(Default)]
+struct RecordEvidence {
+    matching_gets_captured: u64,
+    replies_completed: u64,
+    go_deadline: Option<Instant>,
+    go_remaining_ms: Option<u64>,
+    first_reply_remaining_ms: Option<u64>,
+}
+
+/// Remaining scenario-deadline milliseconds; never negative.
+fn remaining_ms(deadline: Instant) -> u64 {
+    deadline
+        .saturating_duration_since(Instant::now())
+        .as_millis() as u64
+}
+
+/// Poison-recovered, short-lived lock: the guard never spans an await.
+fn evidence_lock(mutex: &Mutex<RecordEvidence>) -> MutexGuard<'_, RecordEvidence> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// The immutable retained record.
 pub(crate) struct CapturedRecord {
     item: MutableItem,
+    evidence: Mutex<RecordEvidence>,
 }
 
 impl CapturedRecord {
@@ -60,10 +94,52 @@ impl CapturedRecord {
         MutableItem::target_from_key(self.item.key(), None)
     }
 
+    /// Records the scenario deadline and its remaining milliseconds at GO.
+    /// Synchronous: the guard is short and never spans an await.
+    pub(crate) fn note_go(&self, deadline: Instant) {
+        let mut evidence = evidence_lock(&self.evidence);
+        evidence.go_deadline = Some(deadline);
+        evidence.go_remaining_ms = Some(remaining_ms(deadline));
+    }
+
+    /// Counts one matching GET captured on the Client responder.
+    pub(crate) fn note_get(&self) {
+        evidence_lock(&self.evidence).matching_gets_captured += 1;
+    }
+
+    /// The marker-timeout failure message, enriched with the bounded timing
+    /// evidence collected so far.
+    pub(crate) fn marker_timeout_error(&self) -> String {
+        let evidence = evidence_lock(&self.evidence);
+        format!(
+            "no EXCHANGE_OK marker before the 60 s scenario deadline \
+             (matching GETs captured: {}, replies completed: {}, \
+             scenario deadline remaining at GO: {} ms, \
+             at first completed reply: {} ms)",
+            evidence.matching_gets_captured,
+            evidence.replies_completed,
+            evidence
+                .go_remaining_ms
+                .map(|ms| ms.to_string())
+                .unwrap_or_else(|| "n/a".to_owned()),
+            evidence
+                .first_reply_remaining_ms
+                .map(|ms| ms.to_string())
+                .unwrap_or_else(|| "n/a".to_owned()),
+        )
+    }
+
     /// Replies to the observed Client source and transaction with the captured
     /// fields unchanged; the four item fields are preserved by the wire reply.
+    /// The reply counter and the first-reply evidence are recorded only after
+    /// the send completes; the guard is taken strictly after the await.
     pub(crate) async fn reply(&self, peer: &LoopbackPeer, source: SocketAddr, transaction: &[u8]) {
         peer.reply_get(source, transaction, &self.item).await;
+        let mut evidence = evidence_lock(&self.evidence);
+        evidence.replies_completed += 1;
+        if evidence.first_reply_remaining_ms.is_none() {
+            evidence.first_reply_remaining_ms = evidence.go_deadline.map(remaining_ms);
+        }
     }
 }
 

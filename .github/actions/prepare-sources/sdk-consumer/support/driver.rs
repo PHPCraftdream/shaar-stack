@@ -345,6 +345,7 @@ async fn drive(
         // Fail closed before arming responder loops or the Client: every signed candidate address must be loopback or runner-owned.
         require_owned_addresses(&addresses, &owned)?;
         let target = captured.target();
+        let record = Arc::new(captured);
         // From now on the Server responder OWNS its socket and serves
         // ancillary queries and repeat PUT acknowledgements concurrently; it
         // never returns the record.
@@ -364,11 +365,14 @@ async fn drive(
                 return Err("GO command write missed the 60 s scenario deadline".to_owned());
             }
         }
-        // The Client key-only GET must arrive on its own responder, never on
-        // the Server's; capture_get skips unrelated queries and repeat PUTs.
+        record.note_go(deadline);
+        // The key-only GET must be captured on the Client's own responder, never the Server's; capture_get skips unrelated queries and repeat PUTs.
         let (source, transaction) =
             match timeout_at(deadline, client_peer.capture_get(target)).await {
-                Ok((source, transaction)) => (source, transaction),
+                Ok((source, transaction)) => {
+                    record.note_get();
+                    (source, transaction)
+                }
                 Err(_) => {
                     return Err(
                         "no service-key GET on the Client responder before the deadline".to_owned(),
@@ -379,7 +383,6 @@ async fn drive(
             return Err("Client GET source is not an owned loopback endpoint".to_owned());
         }
         // One replay to the observed source/transaction; the retained record is marked replied only after this send completes.
-        let record = Arc::new(captured);
         if timeout_at(deadline, record.reply(&client_peer, source, &transaction))
             .await
             .is_err()
@@ -387,18 +390,14 @@ async fn drive(
             return Err("Client GET replay missed the 60 s scenario deadline".to_owned());
         }
         // Keep serving the record for Client retries until shutdown; the Client responder task owns its socket.
-        arm_loop(client_loop, serve_record(client_peer, record));
+        arm_loop(client_loop, serve_record(client_peer, record.clone()));
         // The child emits exactly one flushed path line (`native`) then one
         // flushed `EXCHANGE_OK` marker before stopping its roles.
         let mut exchange_markers = 0_usize;
         loop {
             let line = match timeout_at(deadline, bounded_line(reader)).await {
                 Ok(line) => line?,
-                Err(_) => {
-                    return Err(
-                        "no EXCHANGE_OK marker before the 60 s scenario deadline".to_owned()
-                    );
-                }
+                Err(_) => return Err(record.marker_timeout_error()),
             };
             let Some(line) = line else {
                 return Err("child closed stdout before the EXCHANGE_OK marker".to_owned());
@@ -576,6 +575,7 @@ async fn serve_ancillary(mut peer: LoopbackPeer, target: Id) {
 async fn serve_record(mut peer: LoopbackPeer, record: Arc<super::dht::CapturedRecord>) {
     loop {
         let (source, transaction) = peer.capture_get(record.target()).await;
+        record.note_get();
         record.reply(&peer, source, &transaction).await;
     }
 }
