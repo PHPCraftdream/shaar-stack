@@ -13,9 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(test)]
 use crate::startup::facade::budget::GateCounters;
-use crate::startup::facade::budget::work::runtime::{
-    ActivationCell, publish_installed_client_weight,
-};
+use crate::startup::facade::budget::work::runtime::ActivationCell;
 use crate::startup::facade::budget::{
     BudgetError, Owner, WorkRole, WorkRoute, installed_client_weight,
 };
@@ -121,7 +119,7 @@ pub(crate) fn install_total_checked(
         if let (Some(weight), Some(cell)) = (client_weight, work.clone()) {
             // Fallible and all-or-nothing: validates before mutating.
             cell.set_client_weight(weight)?;
-            publish_installed_client_weight(weight);
+            ActivationCell::publish_installed_client_weight(weight);
         }
         return Ok(());
     }
@@ -135,7 +133,7 @@ pub(crate) fn install_total_checked(
     *work = Some(Arc::new(activation_cell(workers, weight)));
     *configured = Some(total);
     if let Some(weight) = weight {
-        publish_installed_client_weight(weight);
+        ActivationCell::publish_installed_client_weight(weight);
     }
     Ok(())
 }
@@ -149,7 +147,7 @@ pub(crate) fn install_client_weight(client_weight: NonZeroU32) -> Result<(), Bud
     if let Some(cell) = work.as_ref() {
         cell.set_client_weight(client_weight)?;
     }
-    publish_installed_client_weight(client_weight);
+    ActivationCell::publish_installed_client_weight(client_weight);
     Ok(())
 }
 

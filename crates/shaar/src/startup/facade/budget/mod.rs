@@ -202,7 +202,7 @@ static PROGRAM_BUDGET: OnceLock<Mutex<BudgetState>> = OnceLock::new();
 /// The installed Client-class work weight of the async-poll work gate; `None`
 /// keeps the default weight of one. Written only inside the validated
 /// runtime install, while the generation `WORK` lock is held (via
-/// `budget::work::runtime::publish_installed_client_weight`), and read by
+/// `ActivationCell::publish_installed_client_weight`), and read by
 /// the generation install and reset under the same `WORK` lock.
 static INSTALLED_CLIENT_WEIGHT: Mutex<Option<NonZeroU32>> = Mutex::new(None);
 
