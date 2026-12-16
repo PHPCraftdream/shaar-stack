@@ -3,6 +3,8 @@
 use super::*;
 use crate::config::{ConfigError, ValidationKind};
 
+mod edge;
+
 const SERVER: &str = "## Sha'ar Server configuration\n## keep me\ntarget: 127.0.0.1:8080\nkey_file:: server.key\nallowlist_path:: allowed.txt\n";
 const CLIENT: &str = "## client file\nserver:: d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a\nserver_address:: 198.51.100.8:49152\nkey_file:: shaar.key\n";
 
@@ -351,11 +353,10 @@ fn the_public_network_is_appended_once_with_its_header_and_removed_with_it() {
     let private = set_config_network(Role::Server, &twice, NetworkChoice::Private).unwrap();
     assert!(private.starts_with("target: 127.0.0.1:8080\n\n## keep\n"));
     assert!(!private.contains("network:") && !private.contains("Public networks"));
-    assert_eq!(
-        ktav::parse(&private).unwrap(),
-        ktav::parse(PLAIN).unwrap(),
-        "only the network entry and its header went"
-    );
+    // Line-range removal drops the header plus the entry: the bytes come back
+    // exactly, so the oracle is byte equality (parse equality still holds).
+    assert_eq!(private, PLAIN, "only the network entry and its header went");
+    assert_eq!(ktav::parse(&private).unwrap(), ktav::parse(PLAIN).unwrap());
 }
 
 #[test]
@@ -370,6 +371,24 @@ fn only_the_exact_generated_header_goes_with_the_network_object() {
     let private = set_config_network(Role::Server, &crlf, NetworkChoice::Private).unwrap();
     assert!(private.contains("## Public networks, written by init"));
     assert!(!private.contains("network:"));
+    // An owner comment glued in front of the exact header keeps all of its
+    // bytes: the no-longer-exact header stays and only the object goes.
+    let header = generated_header_text();
+    let at = public.find(header).unwrap();
+    let owned = format!(
+        "{}## Owner note {}{}",
+        &public[..at],
+        header,
+        &public[at + header.len()..]
+    );
+    let private = set_config_network(Role::Server, &owned, NetworkChoice::Private).unwrap();
+    assert!(private.starts_with(PLAIN), "the earlier plain bytes stay");
+    assert!(
+        private.contains(format!("## Owner note {header}").as_str()),
+        "the header stays contiguous"
+    );
+    assert!(!private.contains("network:"), "the network entry goes");
+    assert_eq!(ktav::parse(&private).unwrap(), ktav::parse(PLAIN).unwrap());
 }
 
 #[test]
@@ -532,4 +551,58 @@ async fn the_config_command_reports_a_missing_file_a_missing_key_and_an_oversize
         .unwrap_err();
     assert_eq!(big, "configuration exceeds size limit");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The five comment lines `init` writes above the generated `network` object.
+fn generated_header_text() -> &'static str {
+    let template = super::network::public_network_text();
+    &template[..template.find("network:").unwrap()]
+}
+
+#[test]
+fn a_header_copy_inside_the_network_object_refuses_the_private_removal() {
+    // A pasted copy of the exact generated header sits at column zero inside
+    // the `bootstrap` array: comment lines inside the container's removal
+    // range make any removal lossy (ktav `remove.rs` refuses container
+    // removal then), so `private` refuses and the original is only read.
+    let input = format!(
+        "target: 127.0.0.1:8080\nkey_file:: server.key\nallowlist_path:: allowed.txt\nnetwork: {{\n    mainline: {{\n        bootstrap: [\n{}network:6881\n        ]\n    }}\n    signaling: {{\n        bind: 0.0.0.0:0\n    }}\n}}\n",
+        generated_header_text()
+    );
+    assert!(ktav::parse(&input).is_ok(), "the copy is ordinary content");
+    let removed = set_config_network(Role::Server, &input, NetworkChoice::Private);
+    assert!(matches!(removed, Err(ConfigEditError::NoLosslessEdit)));
+}
+
+#[test]
+fn a_header_looking_verbatim_value_keeps_its_bytes_when_the_network_goes() {
+    // The header-shaped lines live inside a verbatim `key_file` value, so
+    // only the real object and the real header appended below it may go.
+    let block = format!(
+        "key_file: ((\n{}network: example\n))",
+        generated_header_text()
+    );
+    let base = format!("target: 127.0.0.1:8080\n{block}\nallowlist_path:: allowed.txt\n");
+    let public = set_config_network(Role::Server, &base, NetworkChoice::Public).unwrap();
+    assert_eq!(
+        public
+            .matches("## Public networks, written by init")
+            .count(),
+        2,
+        "one copy in the value, one real header"
+    );
+    let private = set_config_network(Role::Server, &public, NetworkChoice::Private).unwrap();
+    assert!(
+        private.contains(block.as_str()),
+        "verbatim value bytes are unchanged"
+    );
+    assert_eq!(
+        private
+            .matches("## Public networks, written by init")
+            .count(),
+        1
+    );
+    // Removing the appended section restores the original bytes exactly.
+    assert_eq!(private, base);
+    assert_eq!(ktav::parse(&private).unwrap(), ktav::parse(&base).unwrap());
 }

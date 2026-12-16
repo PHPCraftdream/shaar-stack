@@ -278,6 +278,11 @@ impl Server {
         // identity registered exactly once, here. The SDK entry shares the
         // refusing helper's transaction but ACCEPTS `program_threads`.
         let budget = attach_sdk_config_budget(&config, &identity)?;
+        // The config path gates exactly like the builder: only a weight
+        // NAMED in the configuration is explicit (including weight 1);
+        // an absent field keeps the ungated default. Derived before the
+        // literal: `config` moves into the Server below.
+        let explicit_weight = config.weight_named().then(|| config.weight());
         Ok(Self {
             config,
             identity,
@@ -286,9 +291,7 @@ impl Server {
             address_key: None,
             log_sink: None,
             budget,
-            // Config-weight explicitness is a later slice; a configured
-            // Server starts ungated.
-            explicit_weight: None,
+            explicit_weight,
         })
     }
 }
