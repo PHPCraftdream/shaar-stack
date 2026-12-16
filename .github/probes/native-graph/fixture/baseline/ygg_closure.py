@@ -207,16 +207,16 @@ SDK_GROWTH_EDGES = frozenset({
     (('shaar', '0.1.0'), ('webpki-roots', '1.0.10')),
 })
 
-# Stage 2: units the SDK growth compiles for the first time, and the shaar unit edges
-# to units the control already builds. Distinct from FIRST_UNITS and never in CLOSURE.
+# Stage 2: units the SDK growth (and the shaar-platform trace probe on Linux and Android) compile for the first
+# time, and the shaar unit edges to units the control already builds. Distinct from FIRST_UNITS, never in CLOSURE.
 SDK_FIRST_UNITS = frozenset({
     ('argon2', '0.6.0'),
     ('h2', '0.4.20'),
     ('rpassword', '7.5.5'),
     ('rtoolbox', '0.0.6'),
+    ('shaar-platform', '0.1.0'),
 })
-SDK_UNIT_EDGES = frozenset(edge for edge in SDK_GROWTH_EDGES
-                           if edge[0] == ('shaar', '0.1.0') and edge[1] not in SDK_FIRST_UNITS)
+SDK_UNIT_EDGES = frozenset(edge for edge in SDK_GROWTH_EDGES if edge[0] == ('shaar', '0.1.0') and edge[1] not in SDK_FIRST_UNITS)
 
 # Checksum-bound registry growth identities of the same lane.
 SDK_GROWTH = {
