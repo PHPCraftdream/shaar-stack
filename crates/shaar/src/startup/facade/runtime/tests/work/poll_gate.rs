@@ -455,8 +455,11 @@ fn fail_open_task_polls_ungated_exactly_once() {
     }
     assert!(handles.iter().all(|h| h.is_some()), "the arena admits all");
     let before = cell.counters();
-    let mut executor = Context::from_waker(Waker::noop());
-    let (probe, polls, saw_executor, _gate_waker) = Probe::new(Waker::noop().clone());
+    // A flag waker: `will_wake` of two noop wakers is not reliable across
+    // codegen units, so the executor identity must be a real shared waker.
+    let (_flag, outer) = flag_waker();
+    let mut executor = Context::from_waker(&outer);
+    let (probe, polls, saw_executor, _gate_waker) = Probe::new(outer.clone());
     let mut gated = Box::pin(
         SinkContext::from_sink_option(None)
             .for_work(Some(server.clone()))
@@ -540,8 +543,8 @@ fn retirement_and_start_race_at_a_barrier_stays_single_owner() {
     retire_thread.join().expect("the retirement thread joins");
     assert_eq!(
         cell.counters().grants,
-        before.grants + 1,
-        "the single grant: one owner, never a duplicate"
+        before.grants,
+        "the race issues no further grant: one owner, never a duplicate"
     );
     let service = cell
         .service_of(server.owner)

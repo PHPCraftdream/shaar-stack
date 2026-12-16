@@ -447,13 +447,19 @@ fn adapter_fairness_rotation_matches_the_core_oracle() {
         },
         3079,
     );
-    // Every one of the 3,079 polls settled: the final turn finished
-    // Ready, so no extra grant was ever dispatched or left outstanding.
-    assert_eq!(cell.counters().grants, 3079, "exactly 3,079 settled polls");
+    // 3,079 polls SETTLED (the driver ran exactly that many); the release
+    // after the last settle selected the next waiter once, so the ISSUED
+    // count is one more: a selected-unstarted reservation, not a settled poll.
+    assert_eq!(cell.counters().grants, 3080, "3,079 settled plus one selected");
+    // Dropping the handles cancels that selected task and refunds its
+    // reservation: only settled service remains in the oracle below.
+    drop(handles);
     assert_eq!(cell.service_of(heavy.owner), Some(3073 * (UNIT / 1024)));
     assert_eq!(cell.service_of(light_b.owner), Some(3 * UNIT));
     assert_eq!(cell.service_of(light_c.owner), Some(3 * UNIT));
-    drop(handles);
+    cell.retire(heavy.owner);
+    cell.retire(light_b.owner);
+    cell.retire(light_c.owner);
     assert_eq!(
         cell.service_of(heavy.owner),
         None,
@@ -492,8 +498,9 @@ fn adapter_weight_three_remainder_accumulates_exactly_unit() {
         "the remainder carry makes three weight-3 ticks exactly one UNIT"
     );
     // Retire the account explicitly BEFORE checking its disappearance:
-    // dropping the last handle tombstones it, and a stale lookup that
-    // still answered would hide a leaked core account.
+    // retirement waits for the last handle, and a stale lookup that still
+    // answered would hide a leaked core account.
+    cell.retire(route.owner);
     drop(handle);
     assert_eq!(cell.service_of(route.owner), None, "the account freed");
 }
