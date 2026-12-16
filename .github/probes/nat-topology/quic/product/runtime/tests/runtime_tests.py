@@ -1,6 +1,8 @@
 """CI-only pure contracts for the case controller; no namespace, nft, conntrack or product execution."""
 
 import copy
+from collections import deque
+import io
 import json
 import os
 from pathlib import Path
@@ -18,6 +20,8 @@ import case as runcase  # noqa: E402
 import configs  # noqa: E402
 import contract  # noqa: E402
 import controller  # noqa: E402
+import gateway  # noqa: E402
+import processes  # noqa: E402
 import kernel  # noqa: E402
 
 PORTS = {"dht": 42001, "relay": 42002, "transit": 42003}
@@ -26,6 +30,22 @@ KEY = "ab" * 32
 NONCE = "c" * 32
 GOOD_LINE = ("ipv4     2 udp      17 25 src=10.0.1.2 dst=203.0.113.10 sport=33000 dport=40123 "
              "src=203.0.113.10 dst=203.0.113.1 sport=40123 dport=41011 [ASSURED] mark=0 use=1")
+
+
+class GatewayProtocolTests(unittest.TestCase):
+    def test_gateway_map_formatter_emits_a_supervisor_admissible_event(self):
+        supervisor = processes.Supervisor.__new__(processes.Supervisor)
+        child = types.SimpleNamespace(events=deque(), markers={})
+        event = {"nonce": "c" * 32, "pcp_nonce": "ab" * 12, "pid": 42,
+                 "internal": 41011, "external": gateway.SHIFTED_PORT, "wan": "203.0.113.10"}
+        output = io.StringIO()
+        with mock.patch("sys.stdout", output):
+            gateway.emit("MAP", event)
+        line = output.getvalue().rstrip("\n").encode("utf-8")
+        supervisor._line(child, "stdout", line)
+        self.assertEqual(list(child.events), [("SHAAR_NAT_MAP", event)])
+        with self.assertRaisesRegex(ValueError, "unexpected owned helper protocol line"):
+            supervisor._line(child, "stdout", b"SHAAR_NAT_FUTURE {}")
 
 
 class ConfigTests(unittest.TestCase):
@@ -59,6 +79,13 @@ class ConfigTests(unittest.TestCase):
                 self.assertEqual(server.count("address_key_file::"), 1 if sealed else 0, case)
                 self.assertEqual(client.count("address_key_file::"), 1 if sealed else 0, case)
                 self.assertNotIn("publish_address", client)
+
+    def test_the_shifted_case_configs_pin_no_relay_and_no_address_key(self):
+        case = "dnat-mapped-shifted-signal"
+        server = configs.server_text(case, "/w/keys/server.key", "/w/allow.txt", PORTS, None)
+        client = configs.client_text(case, KEY, "/w/keys/client.key", PORTS, None)
+        self.assertNotIn("relay:", server + client)
+        self.assertNotIn("address_key_file", server + client)
 
     def test_relaypunch_cases_pin_the_relay_and_publish_the_reflexive_endpoint(self):
         for case in ("dnat-cone-relaypunch-signal", "dnat-cone-relaypunch-standby"):
@@ -440,6 +467,61 @@ class CaseTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             run.start_gateway("refuse")
 
+    def test_the_shifted_gateway_starts_with_the_reported_address_argument(self):
+        run, child = self.gateway_run(), mock.Mock()
+        child.process.pid = 79
+        run.sup.spawn.return_value = child
+        run.await_event = lambda guarded, kind, deadline, watch=(): {"role": "gateway", "nonce": "a" * 32, "pid": 79, "mode": "shifted"}
+        self.assertIs(run.start_gateway("shifted"), child)
+        name, argv, _environment = run.sup.spawn.call_args.args
+        self.assertEqual(argv[-4:], ["--mode", "shifted", "--reported", contract.SHIFTED_REPORTED_IP])
+
+    def test_shifted_map_event_installs_exact_guard_then_refreshes_router_b_baseline(self):
+        run = object.__new__(runcase.Run)
+        run.gateway = types.SimpleNamespace(process=types.SimpleNamespace(pid=79))
+        run.server, run.nonce = object(), NONCE
+        run.hard, run.cfg, run.tools = time.monotonic() + 60, {"prefix": "snaabbcc"}, {"nft": "nft"}
+        run.ev, run.before = {"observations": {}}, {"rtr_a": {"old": "a"}, "rtr_b": {"old": "b"}}
+        event = {"nonce": NONCE, "pcp_nonce": "c" * 24, "pid": 79, "internal": 40000, "external": contract.SHIFTED_PORT,
+                 "wan": contract.ip_for("rtr_b_wan")}
+        run.await_event = lambda child, kind, deadline, watch=(): event
+        seen = []
+        with mock.patch.object(runcase.kernel, "ns_argv", side_effect=lambda *args: ["nft", "--namespace"]), \
+                mock.patch.object(runcase.kernel, "checked", side_effect=lambda *args: seen.append(("checked", args))), \
+                mock.patch.object(runcase.kernel, "snapshot", side_effect=lambda *args: seen.append(("snapshot", args)) or {"exact": True}):
+            self.assertEqual(run.install_shifted_guard(), event)
+        self.assertEqual([entry[0] for entry in seen], ["checked", "checked", "snapshot"])
+        self.assertEqual(seen[0][1][0], ["nft", "--namespace", "--check", "--file", "-"])
+        self.assertEqual(seen[1][1][0], ["nft", "--namespace", "--file", "-"])
+        self.assertEqual(run.before, {"rtr_a": {"old": "a"}, "rtr_b": {"old": "b"}})
+        self.assertEqual(run.shifted_rule_reference, {"exact": True})
+        self.assertEqual(run.ev["observations"]["shifted_map"], event)
+
+    def test_shifted_guard_does_not_replace_fresh_counter_baseline(self):
+        run = object.__new__(runcase.Run)
+        run.gateway = types.SimpleNamespace(process=types.SimpleNamespace(pid=79))
+        run.server, run.nonce = object(), NONCE
+        run.hard, run.cfg, run.tools = time.monotonic() + 60, {"prefix": "snaabbcc"}, {"nft": "nft"}
+        fresh = {"rtr_a": {"counters": {"peer_recv": 0}}, "rtr_b": {"counters": {"peer_recv": 0}}}
+        post_map = {"rtr_a": {"counters": {"peer_recv": 0}}, "rtr_b": {"counters": {"peer_recv": 3}}}
+        run.before, run.ev = fresh, {"observations": {}}
+        event = {"nonce": NONCE, "pcp_nonce": "c" * 24, "pid": 79, "internal": 40000,
+                 "external": contract.SHIFTED_PORT, "wan": contract.ip_for("rtr_b_wan")}
+        run.await_event = lambda child, kind, deadline, watch=(): event
+        with mock.patch.object(runcase.kernel, "ns_argv", return_value=["nft"]), \
+                mock.patch.object(runcase.kernel, "checked"), \
+                mock.patch.object(runcase.kernel, "snapshot", return_value=post_map):
+            run.install_shifted_guard()
+        self.assertEqual(run.before, fresh)
+        self.assertEqual(run.before["rtr_b"]["counters"]["peer_recv"], 0)
+        self.assertEqual(run.shifted_rule_reference, post_map)
+        self.assertEqual(run.shifted_rule_reference["rtr_b"]["counters"]["peer_recv"], 3)
+        for changed in ({**event, "nonce": "e" * 32}, {**event, "pid": 80}, {**event, "pcp_nonce": "bad"},
+                        {**event, "external": 31000}, {**event, "internal": 29999}, {**event, "wan": "203.0.113.20"}):
+            run.await_event = lambda child, kind, deadline, watch=(), changed=changed: changed
+            with self.assertRaises(ValueError):
+                run.install_shifted_guard()
+
     def test_gateway_is_interrupted_and_its_receipt_kept_and_a_failed_exit_is_an_error(self):
         run, child = self.gateway_run(), mock.Mock()
         run.gateway = child
@@ -452,9 +534,10 @@ class CaseTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             run.stop_gateway()
 
-    def record_run(self, versions):
+    def record_run(self, versions, case="dnat-mapped-signal"):
         run = object.__new__(runcase.Run)
         run.wan, run.server, run.nonce, run.server_key = object(), object(), NONCE, KEY
+        run.spec = contract.CASES[case]
         run.hard, run.waits, run.queue = time.monotonic() + 60, [], list(versions)
         run.await_event = lambda child, kind, deadline, watch=(): (run.waits.append((child, kind, watch)), run.queue.pop(0))[1]
         return run
@@ -471,9 +554,24 @@ class CaseTests(unittest.TestCase):
             self.assertIs(ready.await_router_record(named, False), named)
             self.assertEqual(ready.waits, [], "a record that already names the address needs no wait")
             stale = self.record_run([local] * (contract.MAX_PUBLICATIONS + 2))
-            with self.assertRaisesRegex(ValueError, "never published a record that names the router address"):
+            with self.assertRaisesRegex(ValueError, "never published a record that names the required router endpoint"):
                 stale.await_router_record(local, False)
             self.assertEqual(len(stale.waits), contract.MAX_PUBLICATIONS, "the wait is bounded")
+
+    def test_the_shifted_case_waits_for_the_exact_signed_tuple_v_q_in_one_entry(self):
+        local = {"native_addresses": ["10.0.2.2:54867"]}
+        exact = {"native_addresses": ["10.0.2.2:54867", "203.0.113.2:29999"]}
+        with mock.patch.object(contract, "validate_publication", side_effect=lambda event, *args, **kwargs: event):
+            run = self.record_run([exact], case="dnat-mapped-shifted-signal")
+            self.assertIs(run.await_router_record(local, False), exact)
+            # Split evidence (the right IP and the right port, never in one entry) and the wrong port are never accepted.
+            for split in (["10.0.2.2:54867", "203.0.113.2:54867"], ["10.0.2.2:54867", "203.0.113.10:29999"],
+                          ["10.0.2.2:54867", "198.51.100.7:29999"]):
+                stale = self.record_run([{"native_addresses": split}] * (contract.MAX_PUBLICATIONS + 2),
+                                        case="dnat-mapped-shifted-signal")
+                with self.assertRaises(ValueError):
+                    stale.await_router_record({"native_addresses": split}, False)
+            self.assertEqual(len(stale.waits), contract.MAX_PUBLICATIONS, "the shifted wait stays bounded")
 
 
 class ControllerTests(unittest.TestCase):

@@ -65,11 +65,14 @@ PUNCH_CASES = ("dnat-cone-norelay-signal", "dnat-cone-norelay-standby", "dnat-co
                "dnat-cone-encrypted-signal", "dnat-cone-encrypted-standby")
 # The mapped-port trio (leaf DIRECT-T) is its own dispatch group: 3*2*2 MiB + 2*2*2 MiB = 20 MiB.
 MAPPED_CASES = ("dnat-mapped-signal", "dnat-mapped-standby", "dnat-mapped-refused-signal")
+# The shifted-port leaf (one product case) is its own dispatch group: 1*2*2 MiB + 2*2*2 MiB = 12 MiB.
+SHIFTED_CASES = ("dnat-mapped-shifted-signal",)
 GROUPS = {"base": PLAN,
           "nat": (PLAN[0], *map(product, NAT_CASES), *PLAN[-2:]),
           "faults": (PLAN[0], *map(product, FAULT_CASES), *PLAN[-2:]),
           "punch": (PLAN[0], *map(product, PUNCH_CASES), *PLAN[-2:]),
-          "mapped": (PLAN[0], *map(product, MAPPED_CASES), *PLAN[-2:])}
+          "mapped": (PLAN[0], *map(product, MAPPED_CASES), *PLAN[-2:]),
+          "shifted": (PLAN[0], *map(product, SHIFTED_CASES), *PLAN[-2:])}
 
 
 def allocated(plan):
