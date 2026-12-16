@@ -473,10 +473,12 @@ a reviewed patch of the prepared `iroh-dns`, which was not made and is a decisio
   expire (300 s, the signed-age limit).
 The CI and namespace receipts of the implementation of this note are archived in [the P13 records](history/plan-records/p13.md).
 
-## Shifted-port fixture leaf (PENDING OWNER REVIEW — no dispatch may be run on this text)
+## Shifted-port fixture leaf (owner-reviewed 2026-12-16; one dispatch authorized and executed)
 
-Status: written as a proposal awaiting owner review. Nothing here has been dispatched, and nothing in this section
-requests or implies permission. The six earlier P13 dispatches of the remaining-row work are spent; running the new
+Status: written as a proposal; the owner reviewed it and authorized ONE dispatch of the `shifted` group on the exact green
+source SHA f3120e574d34998e4e031eac3a350007e0fa9f4d on 2026-12-16 (decision log of [north star](north-star.md)). That dispatch
+(workflow run 49783297166) passed: the case `dnat-mapped-shifted-signal` (5.7 s) and the three cleanup controls. Nothing
+else in this section requests or implies permission. The six earlier P13 dispatches of the remaining-row work are spent; running the new
 `shifted` group requires a fresh `workflow_dispatch` on an exact reviewed 40-hex source SHA, given by the owner only
 after ordinary (unprivileged) CI is green. No privileged workflow was invoked while writing this leaf.
 
@@ -537,6 +539,7 @@ rulesets of the new case (case x 2 routers x {product, fault}); this is acceptab
 new profile's product and fault rules on both routers before any case starts.
 
 **Outstanding gate.** Ordinary CI (unprivileged syntax, ownership, bounds and oracle tests) must be green first; then
-the owner must authorize one dispatch of the `shifted` group on the exact green source SHA. No such authorization exists
-yet.
+the owner must authorize one dispatch of the `shifted` group on the exact green source SHA. This gate was met on
+2026-12-16 (ordinary CI run 49755011100 green, owner word, dispatch run 49783297166 passed); every further dispatch needs
+a fresh word.
 
