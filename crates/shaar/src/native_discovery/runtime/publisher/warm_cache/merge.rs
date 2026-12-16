@@ -45,7 +45,9 @@ pub(crate) fn merge(
     // with the persisted entries, then fold in the fresh exports.
     let mut best: HashMap<SocketAddrV4, u64> = HashMap::new();
     for stored in existing {
-        let slot = best.entry(stored.address).or_insert(stored.verified_at_secs);
+        let slot = best
+            .entry(stored.address)
+            .or_insert(stored.verified_at_secs);
         *slot = (*slot).max(stored.verified_at_secs);
     }
     for item in fresh {
@@ -116,7 +118,10 @@ mod tests {
             NOW,
             POLICY,
         );
-        assert_eq!(kept, vec![stored([93, 184, 216, 1], 6881, NOW - MAX_AGE_SECS)]);
+        assert_eq!(
+            kept,
+            vec![stored([93, 184, 216, 1], 6881, NOW - MAX_AGE_SECS)]
+        );
         let stale = merge(
             &[stored([93, 184, 216, 1], 6881, NOW - MAX_AGE_SECS - 1)],
             &[],

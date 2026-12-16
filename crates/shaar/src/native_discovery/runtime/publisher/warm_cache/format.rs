@@ -157,7 +157,9 @@ mod tests {
         }
     }
 
-    fn round_trip(entries: &[super::super::Stored]) -> Result<(Vec<super::super::Stored>, usize), DecodeStatus> {
+    fn round_trip(
+        entries: &[super::super::Stored],
+    ) -> Result<(Vec<super::super::Stored>, usize), DecodeStatus> {
         let document = Document::new(entries);
         let text = ktav::to_string(&document).expect("ktav render");
         let parsed: Document = ktav::from_str(&text).expect("ktav parse");

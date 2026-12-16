@@ -33,9 +33,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::format::{DecodeStatus, Document};
 use super::policy::AddressPolicy;
-use super::{
-    LoadStatus, Loaded, MAX_FILE_BYTES, Stored, WriteStatus,
-};
+use super::{LoadStatus, Loaded, MAX_FILE_BYTES, Stored, WriteStatus};
 
 /// Load and validate the persisted document with a fixed, redacted
 /// [`LoadStatus`] classification of any refusal; at most
@@ -267,7 +265,10 @@ mod tests {
             stored([93, 184, 216, 2], 6882, NOW - 1),
             stored([93, 184, 216, 3], 6883, NOW - 2),
         ];
-        assert_eq!(super::super::write_cache(&path, &entries, AddressPolicy::PublicOnly), Ok(3));
+        assert_eq!(
+            super::super::write_cache(&path, &entries, AddressPolicy::PublicOnly),
+            Ok(3)
+        );
         let loaded = read_cache(&path, NOW, AddressPolicy::PublicOnly);
         assert_eq!(loaded.status, LoadStatus::Loaded);
         assert_eq!(loaded.entries, entries);
@@ -486,7 +487,10 @@ mod tests {
             stored([93, 184, 216, 1], 6881, NOW),
             stored([93, 184, 216, 2], 6882, NOW - 1),
         ];
-        assert_eq!(super::super::write_cache(&path, &entries, AddressPolicy::PublicOnly), Ok(2));
+        assert_eq!(
+            super::super::write_cache(&path, &entries, AddressPolicy::PublicOnly),
+            Ok(2)
+        );
         let leftovers: Vec<String> = fs::read_dir(&dir)
             .expect("read dir")
             .filter_map(|entry| entry.ok())
@@ -532,9 +536,15 @@ mod tests {
             stored([93, 184, 216, 2], 6882, NOW - 1),
             stored([93, 184, 216, 3], 6883, NOW - 2),
         ];
-        assert_eq!(super::super::write_cache(&path, &first, AddressPolicy::PublicOnly), Ok(3));
+        assert_eq!(
+            super::super::write_cache(&path, &first, AddressPolicy::PublicOnly),
+            Ok(3)
+        );
         let second = vec![stored([8, 8, 8, 8], 53, NOW - 5)];
-        assert_eq!(super::super::write_cache(&path, &second, AddressPolicy::PublicOnly), Ok(1));
+        assert_eq!(
+            super::super::write_cache(&path, &second, AddressPolicy::PublicOnly),
+            Ok(1)
+        );
         let loaded = read_cache(&path, NOW, AddressPolicy::PublicOnly);
         assert_eq!(loaded.entries, second);
         let _ = fs::remove_file(&path);
