@@ -33,6 +33,31 @@ def failover_record(spec):
             "app2": {"denied": False, "reply_bytes": 61}, "app3": {"denied": False, "reply_bytes": 61}}
 
 
+def shifted_counter_vector(internal=40000, original_port=29999):
+    exact = network.shifted_guard_rule("snaabbcc", 40000, 29999).strip().replace("insert rule", "add rule")
+    static = network.rules("snaabbcc", "rtr_b", "dnat-mapped-shifted-signal", {
+        "dht": 42001, "relay": 42002, "transit": 42003})
+    rules = [line for line in (exact + "\n" + static).splitlines()
+             if " paths " in line and any("counter name " + name in line for name in ("shifted_in", "shifted_alt", "peer_recv"))]
+    packet = {"translated_port": internal, "original_ip": "203.0.113.2", "original_port": original_port, "dnat": True}
+    counters = {"shifted_in": 0, "shifted_alt": 0, "peer_recv": 0}
+    for rule in rules:
+        if "ip saddr 203.0.113.1" not in rule or "ip daddr 10.0.2.2" not in rule or "meta l4proto udp" not in rule:
+            continue
+        if "udp dport " in rule and int(rule.split("udp dport ", 1)[1].split()[0]) != packet["translated_port"]:
+            continue
+        if "ct original ip daddr " in rule and rule.split("ct original ip daddr ", 1)[1].split()[0] != packet["original_ip"]:
+            continue
+        if "ct original proto-dst " in rule and int(rule.split("ct original proto-dst ", 1)[1].split()[0]) != packet["original_port"]:
+            continue
+        if "ct status dnat" in rule and not packet["dnat"]:
+            continue
+        counters[rule.split("counter name ", 1)[1].split()[0]] += 1
+        if " accept " in rule or " drop " in rule:
+            break
+    return counters
+
+
 def evidence(case):
     spec = contract.CASES[case]
     net = spec["net"]
@@ -71,19 +96,43 @@ def evidence(case):
             routers["rtr_a"]["counters"]["relay_tcp"]["packets"] = 40
     elif net == "mapped":
         result_extra["nat_calibration"] = [{"router": router, "flavor": "cone", "kept": 3, "moved": 0} for router in routers]
-        publication = {"native_addresses": [contract.ip_for(spec["server_ns"]) + ":40000", "203.0.113.2:40000"]}
-        grant = spec["gateway"] == "grant"
-        events = ([{"op": "map", "port": 40000, "lifetime": 7200}, {"op": "delete", "port": 40000, "lifetime": 0}] if grant
-                  else [{"op": "refused", "port": 40000, "lifetime": 7200}])
-        observations["gateway"] = {"role": "gateway", "mode": spec["gateway"], "events": events, "dropped": 0, "ignored": 0, "active": [],
-                                   "hits": {"packets": 9 if grant else 0, "bytes": 1200 if grant else 0}}
+        shifted = spec["gateway"] == "shifted"
+        grant = spec["gateway"] in ("grant", "shifted")
+        publication = {"native_addresses": [contract.ip_for(spec["server_ns"]) + ":40000",
+                                            ("203.0.113.2:" + str(contract.SHIFTED_PORT)) if shifted else "203.0.113.2:40000"]}
+        if shifted:
+            events = [{"op": "map", "port": 40000, "external": contract.SHIFTED_PORT, "pcp_nonce": "c" * 24, "lifetime": 7200},
+                      {"op": "renew", "port": 40000, "external": contract.SHIFTED_PORT, "pcp_nonce": "c" * 24, "lifetime": 7200},
+                      {"op": "delete", "port": 40000, "external": 0, "pcp_nonce": "c" * 24, "lifetime": 0}]
+        elif grant:
+            events = [{"op": "map", "port": 40000, "lifetime": 7200}, {"op": "delete", "port": 40000, "lifetime": 0}]
+        else:
+            events = [{"op": "refused", "port": 40000, "lifetime": 7200}]
+        gateway_receipt = {"role": "gateway", "nonce": NONCE, "pid": 77, "mode": spec["gateway"], "events": events,
+                           "dropped": 0, "ignored": 0, "active": [],
+                           "hits": {"packets": 9 if grant else 0, "bytes": 1200 if grant else 0}}
+        if shifted:
+            gateway_receipt["reported"] = contract.SHIFTED_REPORTED_IP
+            observations["shifted_map"] = {"nonce": NONCE, "pcp_nonce": "c" * 24, "pid": 77, "internal": 40000,
+                                           "external": contract.SHIFTED_PORT, "wan": "203.0.113.2"}
+        observations["gateway"] = gateway_receipt
         if grant:
             routers["rtr_a"]["counters"]["peer_sent"]["packets"] = 5
-            routers["rtr_b"]["counters"]["peer_recv"]["packets"] = 6
+            if not shifted:
+                routers["rtr_b"]["counters"]["peer_recv"]["packets"] = 6
+            if shifted:
+                routers["rtr_b"]["counters"].update({name: {"packets": value, "bytes": 0}
+                                                      for name, value in shifted_counter_vector().items()})
             result_extra["markers"] = {"client": "composed startup: server_address=none", "client_lines": {
                 contract.ROUTE_LINE: contract.ROUTE_LINE + " candidates=record:1,hint:0 resolve=found elapsed_ms=12"}}
         else:
             routers["rtr_b"]["counters"]["hole_in"]["packets"] = 4
+        if shifted:
+            shifted_app = {"request_bytes": len(contract.REQUEST_PREFIX) + 32 + 4, "reply_bytes": len(contract.REPLY_PREFIX) + 32 + 4}
+            observations["app"].update(shifted_app)
+            observations["app"]["denied"] = False
+            observations["target"] = {"accepts": 1, "request_bytes": shifted_app["request_bytes"], "reply_bytes": shifted_app["reply_bytes"]}
+            observations["client_relay_config"] = False
     elif net == "relay":
         observations = {"target": {"accepts": 0}, "relay_full":{"server_exit": 1, "seconds": 31.0,
                                                                   "message": "shaar-server: composed startup: relay reservation failed at startup"}}
@@ -138,6 +187,10 @@ MAPPED_GRANT = ("peer-recv", "peer-sent", "no-route-line", "no-markers", "route-
 MAPPED_REFUSE = ("direct-path", "granted-anyway", "rule-matched", "closed-gateway-unseen", "never-asked")
 MAPPED_MUTATIONS = ("no-gateway-receipt", "gateway-mode", "lost-events", "no-map", "two-ports", "port-not-published", "not-deleted",
                     "no-hits", "late-refusal", "granted-anyway", "rule-matched", "closed-gateway-unseen", "never-asked")
+SHIFTED_COMMON_MUTATIONS = tuple(item for item in MAPPED_MUTATIONS if item not in ("rule-matched", "closed-gateway-unseen"))
+# Shifted-only evidence mutations use disjoint names from both legacy mutation sets.
+SHIFTED_MUTATIONS = ("shifted-vp", "shifted-reported", "shifted-decoy", "shifted-second-grant", "shifted-split", "shifted-in-zero", "shifted-alt-hit",
+                     "shifted-wrong-app-bytes", "shifted-wrong-target-bytes", "shifted-local-missing", "shifted-map-mismatch", "shifted-pcp-nonce")
 
 
 def mutate_mapped(spec, result, counters, name):
@@ -160,11 +213,41 @@ def mutate_mapped(spec, result, counters, name):
     elif name == "late-refusal":
         gateway["events"].insert(1, {"op": "refused", "port": 40000, "lifetime": 7200})
     elif name == "granted-anyway":
-        gateway["events"].append({"op": "map", "port": 40000, "lifetime": 7200})
+        if spec.get("gateway") == "shifted":
+            gateway["events"].insert(2, {"op": "map", "port": 40000, "external": contract.SHIFTED_PORT, "lifetime": 7200})
+        else:
+            gateway["events"].append({"op": "map", "port": 40000, "lifetime": 7200})
     elif name == "closed-gateway-unseen":
         counters["rtr_b"]["counters"]["hole_in"]["packets"] = 0
     elif name == "never-asked":
         gateway["events"] = []
+    elif name == "shifted-vp":
+        result["publication"]["native_addresses"].append("203.0.113.2:40000")
+    elif name == "shifted-reported":
+        result["publication"]["native_addresses"].append(contract.SHIFTED_REPORTED_IP + ":" + str(contract.SHIFTED_PORT))
+    elif name == "shifted-decoy":
+        result["publication"]["native_addresses"].append("198.51.100.9:" + str(contract.SHIFTED_PORT))
+    elif name == "shifted-second-grant":
+        gateway["events"].insert(1, {"op": "map", "port": 40001, "external": 31000, "lifetime": 7200})
+        result["publication"]["native_addresses"].append("203.0.113.2:31000")
+    elif name == "shifted-split":
+        # V:q and local 10.0.2.2:p are split across entries; neither required tuple exists exactly.
+        result["publication"]["native_addresses"] = ["10.0.2.2:29999", "203.0.113.2:40000"]
+    elif name == "shifted-local-missing":
+        # The correct public V:q is present, but the separately captured local Server tuple is absent.
+        result["publication"]["native_addresses"] = ["203.0.113.2:29999"]
+    elif name == "shifted-in-zero":
+        counters["rtr_b"]["counters"]["shifted_in"]["packets"] = 0
+    elif name == "shifted-alt-hit":
+        counters["rtr_b"]["counters"]["shifted_alt"]["packets"] = 1
+    elif name == "shifted-map-mismatch":
+        result["observations"]["shifted_map"]["internal"] += 1
+    elif name == "shifted-pcp-nonce":
+        result["observations"]["gateway"]["events"][1]["pcp_nonce"] = "d" * 24
+    elif name == "shifted-wrong-app-bytes":
+        result["observations"]["app"]["reply_bytes"] -= 1
+    elif name == "shifted-wrong-target-bytes":
+        result["observations"]["target"]["request_bytes"] -= 1
 
 
 def mutate(case, name):
@@ -278,6 +361,8 @@ def mutate(case, name):
         result["markers"]["client_lines"][contract.PUNCH_DIRECT] = contract.PUNCH_TRACE + "0 outcome=direct elapsed_ms=120"
     elif name in MAPPED_MUTATIONS:
         mutate_mapped(spec, result, counters, name)
+    elif spec.get("gateway") == "shifted" and name in SHIFTED_MUTATIONS:
+        mutate_mapped(spec, result, counters, name)
     elif name == "ygg-used":
         counters["rtr_a"]["counters"]["ygg_tcp"]["packets"] = 1
     elif name == "ygg-missing":
@@ -334,11 +419,54 @@ MUTATIONS["flow:switch"] = MUTATIONS["flow:hole"]
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_generated_router_b_rules_first_match_counts_exact_and_drops_alternates(self):
+        exact = network.shifted_guard_rule("snaabbcc", 40000, 29999).strip().replace("insert rule", "add rule")
+        static = network.rules("snaabbcc", "rtr_b", "dnat-mapped-shifted-signal", {
+            "dht": 42001, "relay": 42002, "transit": 42003})
+        rules = [line for line in (exact + "\n" + static).splitlines()
+                 if " paths " in line and ("shifted_in" in line or "shifted_alt" in line or "peer_recv" in line)]
+
+        def evaluate(packet):
+            counters = {"shifted_in": 0, "shifted_alt": 0, "peer_recv": 0}
+            for rule in rules:
+                if "ip saddr 203.0.113.1" not in rule or "ip daddr 10.0.2.2" not in rule or "meta l4proto udp" not in rule:
+                    continue
+                if "udp dport " in rule and int(rule.split("udp dport ", 1)[1].split()[0]) != packet["translated_port"]:
+                    continue
+                if "ct original ip daddr " in rule and rule.split("ct original ip daddr ", 1)[1].split()[0] != packet["original_ip"]:
+                    continue
+                if "ct original proto-dst " in rule and int(rule.split("ct original proto-dst ", 1)[1].split()[0]) != packet["original_port"]:
+                    continue
+                if "ct status dnat" in rule and not packet["dnat"]:
+                    continue
+                name = rule.split("counter name ", 1)[1].split()[0]
+                counters[name] += 1
+                if " accept " in rule:
+                    return "accept", counters
+                if " drop " in rule:
+                    return "drop", counters
+            return "policy", counters
+
+        exact_packet = {"translated_port": 40000, "original_ip": "203.0.113.2", "original_port": 29999, "dnat": True}
+        exact_vector = shifted_counter_vector()
+        self.assertEqual(exact_vector, {"shifted_in": 1, "shifted_alt": 0, "peer_recv": 0})
+        self.assertEqual(evaluate(exact_packet), ("accept", exact_vector))
+        other_internal = {**exact_packet, "translated_port": 40001}
+        other_original = {**exact_packet, "original_port": 31000}
+        for packet in (other_internal, other_original):
+            self.assertEqual(evaluate(packet), ("drop", {"shifted_in": 0, "shifted_alt": 1, "peer_recv": 0}))
+
     def test_each_case_has_an_accepting_synthetic_record_and_closed_mutations(self):
         # Metadata verifier tests only; no namespace, kernel or product behavior is claimed here.
         for case, spec in contract.CASES.items():
             good = evidence(case)
             self.assertEqual(phase.verify_product_case(good, case, SOURCE, NONCE), {"forwarded_bytes": 2000, "active_seconds": 12.5})
+            if spec.get("gateway") == "shifted":
+                no_renewal = copy.deepcopy(good)
+                no_renewal["case_result"]["observations"]["gateway"]["events"] = [
+                    item for item in no_renewal["case_result"]["observations"]["gateway"]["events"]
+                    if item.get("op") != "renew"]
+                phase.verify_product_case(no_renewal, case, SOURCE, NONCE)
             if spec["net"] == "nat":
                 # An unavailable conntrack tuple is recorded, never silently dropped; counters stay mandatory.
                 softer = copy.deepcopy(good)
@@ -360,13 +488,44 @@ class EvidenceTests(unittest.TestCase):
                 names += ("no-dht-drop-seen",) if spec.get("dht_denied") else ()
                 names += ("no-record-candidate",) if spec.get("publish") == "encrypted" else ()
             if spec["net"] == "mapped":
-                names += MAPPED_GRANT if spec["gateway"] == "grant" else MAPPED_REFUSE
+                names += (MAPPED_GRANT if spec["gateway"] == "grant" else
+                          MAPPED_REFUSE if spec["gateway"] == "refuse" else SHIFTED_COMMON_MUTATIONS + SHIFTED_MUTATIONS)
             names += MUTATIONS.get("flow:" + spec.get("flow", "single"), ())
             if spec.get("flow") == "denied-key":
                 names += ("denied-reply", "control-exit")
             for name in names:
-                with self.subTest(case=case, mutation=name), self.assertRaises((ValueError, KeyError, TypeError)):
-                    phase.verify_product_case(mutate(case, name), case, SOURCE, NONCE)
+                with self.subTest(case=case, mutation=name):
+                    if spec.get("gateway") == "shifted" and name in SHIFTED_COMMON_MUTATIONS + SHIFTED_MUTATIONS:
+                        messages = {
+                            "shifted-vp": "must not name V:p",
+                            "shifted-reported": "PCP-reported synthetic decoy address",
+                            "shifted-decoy": "other synthetic decoy address",
+                            "shifted-second-grant": "tuple/grant binding",
+                            "shifted-split": "exact shifted endpoint V:q",
+                            "shifted-local-missing": "exact captured local Server tuple",
+                            "shifted-map-mismatch": "installed shifted guard event does not match the receipt's case nonce/PID, PCP nonce and p/q/V tuple",
+                            "shifted-pcp-nonce": "installed shifted guard event does not match the receipt's case nonce/PID, PCP nonce and p/q/V tuple",
+                            "shifted-in-zero": "exact shifted ingress guard never counted",
+                            "shifted-alt-hit": "alternate Client-to-Server native ingress",
+                            "shifted-wrong-app-bytes": "shifted APP did not report exact request and reply bytes",
+                            "shifted-wrong-target-bytes": "shifted fixed target did not report exact request and reply bytes",
+                            "no-gateway-receipt": "PCP gateway receipt missing",
+                            "gateway-mode": "PCP gateway receipt missing",
+                            "lost-events": "PCP gateway receipt lost events",
+                            "no-map": "exactly one shifted mapping",
+                            "not-deleted": "MAP p/q, zero or more matching renewals, then delete p/0",
+                            "two-ports": "tuple/grant binding",
+                            "port-not-published": "exact shifted endpoint V:q",
+                            "no-hits": "no traffic matched the shifted DNAT rule",
+                            "late-refusal": "the Server did not get exactly one shifted mapping from the gateway",
+                            "granted-anyway": "no other lifecycle events",
+                            "never-asked": "exactly one shifted mapping",
+                        }
+                        with self.assertRaisesRegex((ValueError, KeyError, TypeError), messages[name]):
+                            phase.verify_product_case(mutate(case, name), case, SOURCE, NONCE)
+                    else:
+                        with self.assertRaises((ValueError, KeyError, TypeError)):
+                            phase.verify_product_case(mutate(case, name), case, SOURCE, NONCE)
 
 
     def test_validator_exits_become_recorded_problems_not_process_exits(self):
@@ -387,7 +546,7 @@ class PlanTests(unittest.TestCase):
         products = sum(1 for entry in phase.PLAN if entry[1] == "product")
         controls = len(phase.PLAN) - products
         self.assertEqual((products, controls), (12, 3))
-        self.assertEqual(len(contract.CASES), 38)
+        self.assertEqual(len(contract.CASES), 39)
         # The worst case of every case at its ceiling does not fit 20 minutes; admission control refuses a case
         # that cannot finish, and the expected total (about 8 minutes) leaves the margin recorded in the contract.
         self.assertGreater(products * contract.CASE_SECONDS, contract.PHASE_SECONDS)
@@ -400,7 +559,7 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(flags["live-failure"], ("--fault-inject-fixture",))
 
     def test_groups_cover_every_case_once_and_each_fits_the_privileged_budgets(self):
-        self.assertEqual(set(phase.GROUPS), {"base", "nat", "faults", "punch", "mapped"})
+        self.assertEqual(set(phase.GROUPS), {"base", "nat", "faults", "punch", "mapped", "shifted"})
         self.assertIs(phase.GROUPS["base"], phase.PLAN)
         covered = []
         for group, plan in phase.GROUPS.items():
@@ -416,6 +575,8 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(phase.allocated(phase.GROUPS["faults"]), 32 * 1024 * 1024)
         self.assertEqual(phase.allocated(phase.GROUPS["punch"]), 36 * 1024 * 1024)
         self.assertEqual(phase.allocated(phase.GROUPS["mapped"]), 20 * 1024 * 1024)
+        self.assertEqual(phase.allocated(phase.GROUPS["shifted"]), 12 * 1024 * 1024)
+        self.assertEqual([entry[2] for entry in phase.GROUPS["shifted"] if entry[1] == "product"], list(phase.SHIFTED_CASES))
         self.assertEqual([entry[2] for entry in phase.GROUPS["mapped"] if entry[1] == "product"], list(phase.MAPPED_CASES))
         punch_names = [entry[0] for entry in phase.GROUPS["punch"] if entry[1] == "product"]
         self.assertEqual(punch_names, list(phase.PUNCH_CASES))

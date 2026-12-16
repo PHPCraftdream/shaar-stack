@@ -93,15 +93,22 @@ class Run:
             self.sup.step(deadline)
 
     def await_router_record(self, publication, sealed):
-        """Mapped cases: the Client resolves once and Ygg is closed to it, so it starts on the record that already names the router
-        address. The Server publishes that record after its first one, once two reflexive windows agree (dispatch 44566409803)."""
+        """Mapped cases: the Client resolves once and Ygg is closed to it, so it starts on the record that already names the
+        router address. The Server publishes that record after its first one, once two reflexive windows agree (dispatch
+        44566409803). The shifted case instead waits, bounded, for the EXACT signed tuple V:q as one entry: a separate
+        IP and port match is never accepted, and the exact tuple must exist before the Client starts."""
         router, deadline = contract.ip_for("rtr_b_wan"), self.limit(30)
+        endpoint = (router + ":" + str(contract.SHIFTED_PORT)) if self.spec.get("gateway") == "shifted" else None
+
+        def ready(record):
+            return contract.names_endpoint(record, endpoint) if endpoint else contract.names_address(record, router)
+
         for _ in range(contract.MAX_PUBLICATIONS):
-            if contract.names_address(publication, router):
+            if ready(publication):
                 return publication
             publication = self.await_event(self.wan, "SHAAR_NAT_PUBLICATION", deadline, watch=(self.server,))
             contract.validate_publication(publication, self.nonce, self.server_key, sealed=sealed)
-        contract.require(contract.names_address(publication, router), "the Server never published a record that names the router address")
+        contract.require(ready(publication), "the Server never published a record that names the required router endpoint")
         return publication
 
     def helper(self, name, ns, role, verify=True, **extra):
@@ -215,7 +222,8 @@ class Run:
             client_side = router == "rtr_a"
             report[router] = network.verify(before[router], after, self.cfg["prefix"], self.purpose, blocked=net == "blocked",
                                             require_nat=client_side and net in ("nat", "failover", "recover"),
-                                            require_drop=client_side and net == "blocked")
+                                            require_drop=client_side and net == "blocked",
+                                            immutable_reference=self.shifted_rule_reference if router == "rtr_b" and hasattr(self, "shifted_rule_reference") else None)
             observe.verify_zero(watched[router], router)
         self.ev["kernel"] = report
         self.ev["forwarded_bytes"] = sum(item["quota_used"] for item in report.values())
@@ -278,10 +286,33 @@ class Run:
         argv = kernel.ns_argv(self.tools, self.cfg, "rtr_b", self.tools["python"], "-I", str(GATEWAY),
                               "--nonce", self.nonce, "--prefix", self.cfg["prefix"], "--nft", self.tools["nft"],
                               "--listen", contract.ROUTER_LAN["rtr_b"], "--wan", ip["rtr_b_wan"], "--client", ip["host_b"], "--mode", mode)
+        if mode == "shifted":
+            # The shifted PCP response reports a fixture-only address distinct from the DNAT match address V.
+            argv += ["--reported", contract.SHIFTED_REPORTED_IP]
         child = self.sup.spawn("gateway", argv, {"SHAAR_NAT_ROLE": "gateway", "SHAAR_NAT_NONCE": self.nonce})
         contract.validate_ready(self.await_event(child, "SHAAR_NAT_READY", self.limit(20)), "gateway", self.nonce, child.process.pid)
         self.ev["observations"]["gateway_privilege"] = "root in the owned Server-router namespace, started and reaped by the controller"
         return child
+
+    def install_shifted_guard(self):
+        """Consume the gateway's nonce/PID-bound MAP event, install its exact guard, then refresh Router-B baseline."""
+        mapped = self.await_event(self.gateway, "SHAAR_NAT_MAP", self.limit(20), watch=(self.server,))
+        contract.require(mapped.get("nonce") == self.nonce and mapped.get("pid") == self.gateway.process.pid
+                         and type(mapped.get("pcp_nonce")) is str
+                         and contract.hex_value(mapped.get("pcp_nonce"), 24)
+                         and mapped.get("external") == contract.SHIFTED_PORT
+                         and mapped.get("wan") == contract.ip_for("rtr_b_wan")
+                         and type(mapped.get("internal")) is int,
+                         "shifted MAP event did not bind the owned gateway nonce/PID and exact q tuple")
+        self.ev["observations"]["shifted_map"] = mapped
+        text = network.shifted_guard_rule(self.cfg["prefix"], mapped["internal"], mapped["external"]).encode("ascii")
+        argv = kernel.ns_argv(self.tools, self.cfg, "rtr_b", self.tools["nft"])
+        deadline = self.limit(10)
+        kernel.checked(argv + ["--check", "--file", "-"], deadline, text, "shifted ingress guard syntax check")
+        kernel.checked(argv + ["--file", "-"], deadline, text, "shifted ingress guard install")
+        # Keep the fresh zero-accounting baseline; this post-install snapshot is only the immutable-rule reference.
+        self.shifted_rule_reference = kernel.snapshot(self.cfg, self.tools, "rtr_b", self.limit(10))
+        return mapped
 
     def stop_gateway(self):
         """Ends the gateway after the Server's joined close, so a mapping deleted at close is part of its receipt."""
@@ -356,6 +387,8 @@ class Run:
         self.server = self.product("server", spec["server_ns"], server_cfg, extra=(RESERVE_FAIL,) if failing else ())
         if failing:
             return  # the flow observes the Server's own typed startup failure; no record, Client or live-phase hook
+        if spec.get("gateway") == "shifted":
+            self.install_shifted_guard()
         self.publication = self.await_event(self.wan, "SHAAR_NAT_PUBLICATION", self.limit(45), watch=(self.server,))
         contract.validate_publication(self.publication, self.nonce, self.server_key, sealed=address_key is not None)
         server_ip = contract.ip_for(spec["server_ns"])
@@ -366,8 +399,13 @@ class Run:
             self.publication = self.await_router_record(self.publication, address_key is not None)
         ev["publication"] = self.publication
         hint = self.client_hint()
-        client_cfg = self.owned_file("client.ktav", configs.client_text(
-            self.case, self.server_key, str(self.work / "keys/client.key"), self.ports, self.relay, hint, address_key=address_key))
+        client_config = configs.client_text(
+            self.case, self.server_key, str(self.work / "keys/client.key"), self.ports, self.relay, hint, address_key=address_key)
+        if spec.get("norelay"):
+            contract.require(self.relay is None and "relay:" not in client_config and "relay_address:" not in client_config,
+                             "a no-relay case must have no Client relay configuration fields")
+            ev["observations"]["client_relay_config"] = False
+        client_cfg = self.owned_file("client.ktav", client_config)
         punch = tuple(needle.encode("ascii") for needle in self.client_needles())
         self.client = self.product("client", self.client_ns, client_cfg, extra=punch)
         contract.require(("server_address=" + (hint or "none")) in ev["markers"]["client"],

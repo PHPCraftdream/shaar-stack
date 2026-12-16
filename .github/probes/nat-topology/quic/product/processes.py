@@ -141,7 +141,7 @@ class Supervisor:
                 child.markers[needle] = line[:512].decode("utf-8", errors="replace")
         if channel == "stdout" and line.startswith(b"SHAAR_NAT_"):
             prefix, separator, payload = line.partition(b" ")
-            if not separator or prefix not in (b"SHAAR_NAT_READY", b"SHAAR_NAT_PUBLICATION", b"SHAAR_NAT_RESULT"):
+            if not separator or prefix not in (b"SHAAR_NAT_READY", b"SHAAR_NAT_PUBLICATION", b"SHAAR_NAT_RESULT", b"SHAAR_NAT_MAP"):
                 raise ValueError("unexpected owned helper protocol line")
             event = json.loads(payload.decode("utf-8", errors="strict"))
             if type(event) is not dict or len(child.events) >= MAX_EVENTS:
