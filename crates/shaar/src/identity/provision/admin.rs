@@ -38,8 +38,6 @@ const CLIENT_KEYS: [&str; 6] = [
 const PLACEHOLDER_SERVER: &str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
 /// Loopback target that lets a server file without `target` be edited.
 const PLACEHOLDER_TARGET: &str = "127.0.0.1:1";
-/// Path that completes a half-set `address_key_file` pair while the rest is validated.
-const PLACEHOLDER_KEY_FILE: &str = "address.key";
 
 /// Why a configuration edit was refused; never carries a value of the file.
 #[derive(Debug)]
@@ -50,10 +48,18 @@ pub enum ConfigEditError {
     ControlCharacter,
     /// The file is not valid ktav text.
     Syntax,
-    /// The entry cannot be replaced or removed without losing source comments.
+    /// The entry would have to lose comment lines inside it to be replaced.
     NoLosslessEdit,
+    /// The value has no lossless source form in the file (for example a line
+    /// equal to `))`); names the setting, never the value.
+    UnsupportedValue { setting: String },
+    /// The entry admits no lossless edit for a reason the file does not name.
+    UnsupportedEdit,
     /// The edited file would be invalid; nothing was changed.
     Invalid(ConfigError),
+    /// The file is not valid ktav text and the parse error names a known
+    /// duplicated schema field (a static name, never document text).
+    SyntaxField(&'static str),
 }
 
 impl fmt::Display for ConfigEditError {
@@ -65,6 +71,15 @@ impl fmt::Display for ConfigEditError {
             Self::NoLosslessEdit => {
                 f.write_str("the entry cannot be edited in place (it holds comment lines)")
             }
+            Self::UnsupportedValue { setting } => write!(
+                f,
+                "the value of {setting} has no form that can be written without loss"
+            ),
+            Self::UnsupportedEdit => f.write_str("the entry cannot be edited in place"),
+            Self::SyntaxField(field) => write!(
+                f,
+                "the file is not valid ktav text (duplicate field `{field}`)"
+            ),
             Self::Invalid(error) => write!(f, "the result would be invalid: {error}"),
         }
     }
@@ -98,38 +113,53 @@ pub fn check_config_text(role: Role, text: &str, strict: bool) -> Result<(), Con
         Err(ConfigError::Validation {
             field: "address_key_file",
             kind,
-        }) if !strict && role == Role::Server => pair_completed(text, *kind),
+        }) if !strict && role == Role::Server => pair_twin(text, *kind),
         _ => None,
     };
     match completed {
-        Some(repaired) => check_config_text(role, &repaired, false),
-        None => result,
+        // The twin is the original text with one in-place in-scope edit that
+        // never grows it (a shorter value or an entry removal), so the size
+        // bound the loader checks on real text cannot be tripped by the
+        // synthetic validation text, and the original over-limit input still
+        // fails exactly as before (its own check ran first).
+        Some(twin) if twin.len() <= text.len() => check_config_text(role, &twin, false),
+        _ => result,
     }
 }
 
-/// The text with the missing half of the `publish_address: encrypted` plus `address_key_file`
-/// pair filled in, so the lenient check still validates every other setting of the file.
-fn pair_completed(text: &str, kind: ValidationKind) -> Option<String> {
+/// A same-or-smaller twin of `text` that suppresses exactly the known
+/// `publish_address: encrypted` plus `address_key_file` pair error while
+/// leaving every other setting validated. `None` keeps the original error.
+fn pair_twin(text: &str, kind: ValidationKind) -> Option<String> {
     match kind {
+        // The pair is half-set (`publish_address: encrypted` present, the
+        // address-key path missing): temporarily set the already-present
+        // `publish_address` to the shorter `plain` in place, never appending.
         ValidationKind::MissingRequired => {
             let out = put(
                 text,
-                "address_key_file",
-                &ktav::Value::String(PLACEHOLDER_KEY_FILE.into()),
-            )
-            .ok()?;
-            Some(out)
-        }
-        ValidationKind::NotApplicable => {
-            let out = put(
-                text,
                 "publish_address",
-                &ktav::Value::String("encrypted".into()),
+                &ktav::Value::String("plain".into()),
             )
             .ok()?;
             Some(out)
         }
+        // The pair is half-set the other way (`address_key_file` present):
+        // temporarily remove that entry, which strictly shrinks the text.
+        ValidationKind::NotApplicable => drop_parsed(text, "address_key_file").ok(),
         _ => None,
+    }
+}
+
+/// The typed edit refusal for a ktav parse failure: a known duplicated schema
+/// field is preserved as a static name (never the document key or its value);
+/// every other parse failure stays the plain [`ConfigEditError::Syntax`].
+fn parse_error(error: &ktav::Error) -> ConfigEditError {
+    match ConfigError::from_ktav(error) {
+        ConfigError::Parsing {
+            field: Some(field), ..
+        } => ConfigEditError::SyntaxField(field),
+        _ => ConfigEditError::Syntax,
     }
 }
 
@@ -197,7 +227,7 @@ pub fn set_config_network(
     text: &str,
     choice: NetworkChoice,
 ) -> Result<String, ConfigEditError> {
-    let before = ktav::parse(text).map_err(|_| ConfigEditError::Syntax)?;
+    let before = ktav::parse(text).map_err(|e| parse_error(&e))?;
     let out = match choice {
         NetworkChoice::Public => public_network(text, &before)?,
         NetworkChoice::Private => private_network(text, &before)?,
@@ -208,7 +238,7 @@ pub fn set_config_network(
 
 /// Replaces the `network` object in place, or appends it with the generated header.
 fn public_network(text: &str, before: &ktav::Value) -> Result<String, ConfigEditError> {
-    let parsed = ktav::parse(public_network_text()).map_err(|_| ConfigEditError::Syntax)?;
+    let parsed = ktav::parse(public_network_text()).map_err(|e| parse_error(&e))?;
     let network = parsed
         .as_object()
         .and_then(|map| map.get("network"))
@@ -224,15 +254,21 @@ fn public_network(text: &str, before: &ktav::Value) -> Result<String, ConfigEdit
 }
 
 /// Removes the `network` object together with the exact generated header above it.
-fn private_network(text: &str, before: &ktav::Value) -> Result<String, ConfigEditError> {
-    // The header is a pure comment: it goes only when dropping it leaves the parsed
-    // document unchanged, so text inside a verbatim value is never touched.
-    match without_generated_header(text) {
-        Some(trimmed) if ktav::parse(&trimmed).is_ok_and(|after| &after == before) => {
-            drop_parsed(&trimmed, "network")
-        }
-        _ => drop_parsed(text, "network"),
+fn private_network(text: &str, _before: &ktav::Value) -> Result<String, ConfigEditError> {
+    // The header is a pure comment: the stripped candidate is accepted only when
+    // its parsed document equals the parsed removal result (the `network` entry
+    // is already gone there), and the removed source span sits exactly after the
+    // header at column zero, so a header-looking sequence inside a verbatim value
+    // is never touched. On any uncertainty the removal result is kept verbatim.
+    let removed = drop_parsed(text, "network")?;
+    if let Some(candidate) = strip_generated_header(text, &removed)
+        && let (Ok(removed_parsed), Ok(candidate_parsed)) =
+            (ktav::parse(&removed), ktav::parse(&candidate))
+        && removed_parsed == candidate_parsed
+    {
+        return Ok(candidate);
     }
+    Ok(removed)
 }
 
 /// The comment lines `init` writes above the generated `network` object.
@@ -259,25 +295,68 @@ fn with_generated_header(original: &str, inserted: String) -> String {
     format!("{}{}{}", &inserted[..at], header, &inserted[at..])
 }
 
-/// `text` without the byte-exact generated header that stands on its own lines directly
-/// above a column-zero `network:` line; `None` when there is no such header (an edited
-/// header, a header with text before it or a CRLF file is left alone).
-fn without_generated_header(text: &str) -> Option<String> {
+/// `original` without the exact LF generated header when the span of `original`
+/// that `removed` cut out begins at column zero directly after that header;
+/// `None` on any uncertainty, so the header is then left untouched. The
+/// returned candidate carries no semantic-equality claim on its own; callers
+/// must verify it against the parsed removal result.
+fn strip_generated_header(original: &str, removed: &str) -> Option<String> {
     let header = generated_header();
-    let marker = format!("{header}network:");
-    let start = text
-        .match_indices(&marker)
-        .map(|(index, _)| index)
-        .find(|&index| index == 0 || text.as_bytes()[index - 1] == b'\n')?;
+    if header.is_empty() || !header.ends_with('\n') || header.contains('\r') {
+        return None;
+    }
+    let common = original.len().min(removed.len());
+    // Common prefix of the two texts, clamped back to a UTF-8 boundary of both.
+    let mut start = original
+        .as_bytes()
+        .iter()
+        .zip(removed.as_bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
+    if start > common {
+        start = common;
+    }
+    while start > 0 && (!original.is_char_boundary(start) || !removed.is_char_boundary(start)) {
+        start -= 1;
+    }
+    // Common suffix, clamped so it never overlaps the prefix and stays on
+    // UTF-8 boundaries of both texts.
+    let mut suffix = original.as_bytes()[start..]
+        .iter()
+        .rev()
+        .zip(removed.as_bytes()[start..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    while suffix > 0
+        && (start + suffix > common
+            || !original.is_char_boundary(original.len() - suffix)
+            || !removed.is_char_boundary(removed.len() - suffix))
+    {
+        suffix -= 1;
+    }
+    let end = original.len() - suffix;
+    if start >= end || removed != format!("{}{}", &original[..start], &original[end..]) {
+        return None;
+    }
+    // The exact header must end exactly at the span start, and the header
+    // itself must start at column zero (byte 0, or right after an LF), so a
+    // comment prefixing the first header line blocks the strip.
+    if !original.get(..start)?.ends_with(header) {
+        return None;
+    }
+    let header_start = start - header.len();
+    if header_start > 0 && original.as_bytes()[header_start - 1] != b'\n' {
+        return None;
+    }
     Some(format!(
         "{}{}",
-        &text[..start],
-        &text[start + header.len()..]
+        &original[..start - header.len()],
+        &original[end..]
     ))
 }
 
 fn put(text: &str, key: &str, value: &ktav::Value) -> Result<String, ConfigEditError> {
-    ktav::parse(text).map_err(|_| ConfigEditError::Syntax)?;
+    ktav::parse(text).map_err(|e| parse_error(&e))?;
     put_parsed(text, key, value)
 }
 
@@ -285,9 +364,9 @@ fn put(text: &str, key: &str, value: &ktav::Value) -> Result<String, ConfigEditE
 fn put_parsed(text: &str, key: &str, value: &ktav::Value) -> Result<String, ConfigEditError> {
     match ktav::edit::edit_value_segments(text, &[key], value) {
         Err(ktav::edit::EditError::NotFound) => {
-            ktav::edit::insert_value_segments(text, &[key], value).map_err(refused)
+            ktav::edit::insert_value_segments(text, &[key], value).map_err(|e| refused(key, e))
         }
-        other => other.map_err(refused),
+        other => other.map_err(|e| refused(key, e)),
     }
 }
 
@@ -295,13 +374,28 @@ fn put_parsed(text: &str, key: &str, value: &ktav::Value) -> Result<String, Conf
 fn drop_parsed(text: &str, key: &str) -> Result<String, ConfigEditError> {
     match ktav::edit::remove_value_segments(text, &[key]) {
         Err(ktav::edit::EditError::NotFound) => Ok(text.to_owned()),
-        other => other.map_err(refused),
+        other => other.map_err(|e| refused(key, e)),
     }
 }
 
-/// Every refusal of `ktav::edit` after the absent-key fallback means no lossless patch.
-fn refused(_: ktav::edit::EditError) -> ConfigEditError {
-    ConfigEditError::NoLosslessEdit
+/// Maps a `ktav::edit` refusal: only a refusal whose upstream reason reports comment
+/// lines keeps the comment display, a value without a lossless source form names the
+/// setting (never the value or the free-form reason), and every other refusal is a
+/// generic typed one.
+fn refused(setting: &str, error: ktav::edit::EditError) -> ConfigEditError {
+    match error {
+        ktav::edit::EditError::Unsupported { ref reason } if reason.contains("comment lines") => {
+            ConfigEditError::NoLosslessEdit
+        }
+        ktav::edit::EditError::Unsupported { ref reason }
+            if reason.contains("line equal to '))'") =>
+        {
+            ConfigEditError::UnsupportedValue {
+                setting: setting.to_owned(),
+            }
+        }
+        _ => ConfigEditError::UnsupportedEdit,
+    }
 }
 
 fn edit(
@@ -310,7 +404,7 @@ fn edit(
     key: &str,
     replacement: Option<&str>,
 ) -> Result<String, ConfigEditError> {
-    ktav::parse(text).map_err(|_| ConfigEditError::Syntax)?;
+    ktav::parse(text).map_err(|e| parse_error(&e))?;
     let out = match replacement {
         Some(value) => put_parsed(text, key, &ktav::Value::String(value.into()))?,
         None => drop_parsed(text, key)?,
