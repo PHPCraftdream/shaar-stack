@@ -1,7 +1,13 @@
 use std::time::Duration;
 
 use iroh_base::TransportAddr;
+use tokio::sync::watch;
 use tokio::time::Instant;
+
+use crate::config::PublishAddress;
+use crate::native_discovery::compose_published;
+use crate::native_discovery::runtime::owner::current_vote;
+use crate::network::signaling::ports::mapping::State;
 
 pub(super) const RETRIES: [Duration; 4] = [
     Duration::from_secs(2),
@@ -15,6 +21,10 @@ pub(super) const RETRIES: [Duration; 4] = [
 pub(super) struct Publication {
     current: Option<Vec<TransportAddr>>,
     latest: Option<Vec<TransportAddr>>,
+    /// The last composition the loop processed, kept even while idle: after a
+    /// successful flight both `current` and `latest` are empty, and a keeper
+    /// update with an unchanged effective list must not re-submit (PORT-1-3D).
+    last_composed: Option<Vec<TransportAddr>>,
     active: bool,
     retry_at: Option<Instant>,
     retry_step: usize,
@@ -31,7 +41,8 @@ impl Publication {
     pub(super) fn new(latest: Vec<TransportAddr>) -> Self {
         Self {
             current: None,
-            latest: Some(latest),
+            latest: Some(latest.clone()),
+            last_composed: Some(latest),
             active: false,
             retry_at: None,
             retry_step: 0,
@@ -96,7 +107,8 @@ impl Publication {
     #[cfg(test)]
     pub(super) fn submit(&mut self, next: Vec<TransportAddr>) {
         self.current = None;
-        self.latest = Some(next);
+        self.latest = Some(next.clone());
+        self.last_composed = Some(next);
         self.active = false;
         self.retry_at = None;
         self.retry_step = 0;
@@ -104,6 +116,20 @@ impl Publication {
 
     pub(super) fn retry_elapsed(&mut self) {
         self.retry_at = None;
+    }
+
+    /// Whether `next` equals the last composition the loop processed, in any
+    /// state (flight, waiting, or idle): such an update must not schedule
+    /// another replacement. Endpoint and vote changes record through the
+    /// `Event::Snapshot` handler, so this never goes stale.
+    pub(super) fn same_composition(&self, next: &[TransportAddr]) -> bool {
+        self.last_composed.as_ref().is_some_and(|last| last == next)
+    }
+
+    /// Records `next` as the processed composition; called by the loop's
+    /// `Event::Snapshot` handler and by the force-replacement `submit` seam.
+    pub(super) fn record_composition(&mut self, next: &[TransportAddr]) {
+        self.last_composed = Some(next.to_vec());
     }
 
     /// Finishes a successful flight and returns the retry count printed for it.
@@ -131,6 +157,80 @@ impl Publication {
     }
 }
 
+impl super::Maintenance {
+    /// Synchronous handoff of the Server keeper's state watch (PORT-1-3D);
+    /// `false` when the maintenance handle is closing and its sender is gone.
+    pub(crate) fn hand_mapping_watch(&self, receiver: Option<watch::Receiver<State>>) -> bool {
+        self.mapping_watch.send(receiver).is_ok()
+    }
+}
+
+/// The effective granted external port (PORT-1-3D): only a `State::Mapped`
+/// whose internal port matches the first local IP endpoint's port and whose
+/// granted external port DIFFERS counts; `Pending`, `Unavailable`, a CLOSED
+/// watch or no receiver mean no override. Closure is checked with the
+/// non-mutating `has_changed` probe (its documented contract answers
+/// `Err(Closed)` whenever the sender is gone, seen or unseen), so the loop's
+/// other arms keep their shared borrow of the receiver.
+pub(super) fn granted_port(
+    mapping: Option<&watch::Receiver<State>>,
+    base: &[TransportAddr],
+) -> Option<u16> {
+    let port = base.iter().find_map(|address| match address {
+        TransportAddr::Ip(socket) => Some(socket.port()),
+        _ => None,
+    })?;
+    let receiver = mapping?;
+    // A closed tokio watch keeps its last value: closure is checked BEFORE
+    // the borrowed state is trusted.
+    if receiver.has_changed().is_err() {
+        return None;
+    }
+    match receiver.borrow().clone() {
+        State::Mapped(granted)
+            if granted.internal_port == port
+                && granted.external_port != port
+                && granted.external_port != 0 =>
+        {
+            Some(granted.external_port)
+        }
+        _ => None,
+    }
+}
+
+/// Wakes when the nested keeper state changes; never wakes without a receiver.
+/// A `RecvError` is a withdrawn grant (the keeper, like `Pending`, is gone).
+pub(super) async fn mapping_update(
+    mapping: &mut Option<watch::Receiver<State>>,
+) -> Result<(), watch::error::RecvError> {
+    match mapping.as_mut() {
+        Some(state) => state.changed().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The composed list for the current snapshot, vote and effective grant.
+pub(super) fn recompose(
+    base: &[TransportAddr],
+    votes: &Option<watch::Receiver<Option<std::net::IpAddr>>>,
+    mapping: Option<&watch::Receiver<State>>,
+    publish_mode: PublishAddress,
+) -> Vec<TransportAddr> {
+    let grant = granted_port(mapping, base);
+    compose_published(base, current_vote(votes), grant, publish_mode)
+}
+
+/// A keeper update that leaves the composed list unchanged must not schedule
+/// a replacement, even while idle with no flight or waiting list; a changed
+/// composition flows through the ordinary snapshot path unchanged.
+pub(super) fn keeper_snapshot(publication: &Publication, next: Vec<TransportAddr>) -> super::Event {
+    if publication.same_composition(&next) {
+        super::Event::VoteIgnored
+    } else {
+        super::Event::Snapshot(next)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -147,6 +247,140 @@ mod tests {
         let mut publication = Publication::new(list(1));
         assert_eq!(publication.begin(), Some(list(1)));
         publication
+    }
+
+    #[test]
+    fn an_unchanged_composition_is_ignored_even_when_idle() {
+        let mut publication = Publication::new(list(1));
+        assert!(publication.same_composition(&list(1)));
+        // A completed flight clears both the flight and the waiting list; the
+        // last composition must survive, so an unchanged keeper update, which
+        // never reaches `snapshot`, schedules no replacement.
+        assert_eq!(publication.begin(), Some(list(1)));
+        assert_eq!(publication.succeeded(), 0);
+        assert!(publication.same_composition(&list(1)));
+        assert!(matches!(
+            keeper_snapshot(&publication, list(1)),
+            super::super::Event::VoteIgnored
+        ));
+        // A changed composition flows through the ordinary snapshot path.
+        assert!(!publication.same_composition(&list(2)));
+        assert!(matches!(
+            keeper_snapshot(&publication, list(2)),
+            super::super::Event::Snapshot(_)
+        ));
+    }
+
+    /// The nested keeper watch feeds `granted_port`: `Some(q)` ONLY for a
+    /// `State::Mapped` whose internal port matches the endpoint port and
+    /// whose granted port differs; a mismatched internal port, a same-port
+    /// grant, `Pending`, `Unavailable`, no keeper and a closed receiver (even
+    /// one still holding a matching shifted `Mapped`) all return `None`. The
+    /// mapped cases use REAL keepers against the crate's fake PCP gateway
+    /// (`Mapping` itself cannot be built here: it holds private details).
+    #[tokio::test]
+    async fn granted_port_accepts_only_a_matching_shifted_mapped_state() {
+        use crate::network::signaling::ports::mapping::{
+            Gateway, MapError, RouterMapping, Timing,
+            tests::{Fake, fake, pcp_answer},
+        };
+        use std::net::IpAddr;
+        let gateway_for = |gateway: &Fake| Gateway {
+            address: gateway.address,
+            upnp: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9),
+            local: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        };
+        let timing = Timing {
+            lifetime: Duration::from_secs(7200),
+            request_budget: Duration::from_secs(2),
+            min_renew: Duration::from_secs(30),
+            retry: Duration::from_millis(100),
+            silent_retry: Duration::from_millis(100),
+        };
+        // The mapped endpoint port: a held socket keeps the port taken while
+        // the test runs; both keepers map exactly this port.
+        let bound_socket = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let bound = bound_socket.local_addr().unwrap();
+        let p = bound.port();
+        let base = vec![TransportAddr::Ip(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+            p,
+        ))];
+        let shifted = if p == 51_234 { 51_235 } else { 51_234 };
+        let shifted_gateway = fake(move |_, request| vec![pcp_answer(request, 0, shifted)]).await;
+        let shifted_keeper = RouterMapping::Gateway(gateway_for(&shifted_gateway), timing)
+            .start(bound)
+            .expect("a nonzero bound port starts a keeper");
+        let mut shifted_watch = shifted_keeper.watch();
+        // Owned-clone helper: `wait_for` needs `&mut`, so the helper clones
+        // the shared receiver and awaits on its OWN clone inside the fn body,
+        // never returning a future that borrows a caller-local temporary.
+        async fn wait_mapped(
+            watch: &watch::Receiver<State>,
+            p: u16,
+            q: u16,
+        ) -> Result<(), watch::error::RecvError> {
+            let mut owned = watch.clone();
+            owned
+                .wait_for(move |state| {
+                    matches!(
+                        state,
+                        State::Mapped(m) if m.internal_port == p && m.external_port == q
+                    )
+                })
+                .await
+                .map(|_| ())
+        }
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            wait_mapped(&shifted_watch, p, shifted),
+        )
+        .await
+        .expect("the shifted grant arrived in time")
+        .expect("the keeper is alive");
+        assert_eq!(granted_port(Some(&shifted_watch), &base), Some(shifted));
+        // The same live keeper against a base whose endpoint port differs
+        // from the keeper's mapped internal port: no override.
+        let mismatched = vec![TransportAddr::Ip(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+            p - 1,
+        ))];
+        assert_eq!(granted_port(Some(&shifted_watch), &mismatched), None);
+        // A second live keeper on the same port, granted the SAME port.
+        let same_gateway = fake(move |_, request| vec![pcp_answer(request, 0, p)]).await;
+        let same_keeper = RouterMapping::Gateway(gateway_for(&same_gateway), timing)
+            .start(bound)
+            .expect("a nonzero bound port starts a keeper");
+        let same_watch = same_keeper.watch();
+        tokio::time::timeout(Duration::from_secs(2), wait_mapped(&same_watch, p, p))
+            .await
+            .expect("the same-port grant arrived in time")
+            .expect("the keeper is alive");
+        assert_eq!(granted_port(Some(&same_watch), &base), None);
+        same_keeper.stop().await;
+        // Pending, Unavailable, and no keeper mean no override.
+        let (pending_tx, pending_watch) = watch::channel(State::Pending);
+        assert_eq!(granted_port(Some(&pending_watch), &base), None);
+        drop(pending_tx);
+        let (failed_tx, failed_watch) = watch::channel(State::Unavailable(MapError::Unsupported));
+        assert_eq!(granted_port(Some(&failed_watch), &base), None);
+        drop(failed_tx);
+        assert_eq!(granted_port(None, &base), None);
+        // Closure beats a retained value: dropping the keeper WITHOUT `stop`
+        // aborts its task without publishing, so the receiver still holds the
+        // matching shifted `Mapped`. Cancellation is asynchronous, though: the
+        // sender may briefly stay open, so the test DRAINS the watch under the
+        // existing bound until it actually closes (a renewal cannot fire, the
+        // timing renews only after 30 s), then asserts the `None` oracle.
+        drop(shifted_keeper);
+        let closed = tokio::time::timeout(Duration::from_secs(2), async {
+            while shifted_watch.changed().await.is_ok() {}
+        })
+        .await;
+        assert!(closed.is_ok(), "the watch closed within the bound");
+        assert_eq!(granted_port(Some(&shifted_watch), &base), None);
     }
 
     #[test]
