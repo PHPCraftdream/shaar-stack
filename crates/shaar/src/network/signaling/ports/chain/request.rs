@@ -8,7 +8,7 @@
 
 use std::net::IpAddr;
 
-use super::mapping::{natpmp, pcp};
+use crate::network::signaling::ports::mapping::{natpmp, pcp};
 
 /// The PCP MAP request of the outer step.
 // Caller wiring is a later leaf; unused until then.

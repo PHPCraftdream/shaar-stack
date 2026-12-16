@@ -9,8 +9,8 @@
 //! One mapping is made and released by one call each; keeping it alive is the caller's task.
 
 mod keeper;
-mod natpmp;
-mod pcp;
+pub(crate) mod natpmp;
+pub(crate) mod pcp;
 mod probe;
 #[cfg(test)]
 #[path = "tests/mod.rs"]

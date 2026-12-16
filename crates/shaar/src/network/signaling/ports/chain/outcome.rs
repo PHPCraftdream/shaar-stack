@@ -8,7 +8,7 @@ use std::{
 
 use tokio::time::Instant;
 
-use super::mapping::{FIRST_WAIT, Mapping, Protocol};
+use crate::network::signaling::ports::mapping::{FIRST_WAIT, Mapping, Protocol};
 
 /// Where and as whom the outer gateway is asked.
 // Caller wiring is a later leaf; unused until then.
