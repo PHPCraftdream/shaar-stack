@@ -370,6 +370,7 @@ def audit_lock_delta(before_bytes: bytes, after_bytes: bytes) -> dict[str, list[
                 if any(dep.split()[0] == target_name for dep in deps):
                     if not (owner == ("n0-mainline", "0.7.0", "path") and target_name in {"crc", "dyn-clone"}) and not (owner == ("crc", "3.4.0", REGISTRY) and target_name == "crc-catalog"):
                         raise ValueError(f"unapproved lock dependency to reviewed transitive: {owner} -> {target_name}")
+    platform_edge_key = ("shaar-platform", "0.1.0", "path")
     for key in set(before) | set(after):
         old = before.get(key)
         new = after.get(key)
@@ -379,6 +380,13 @@ def audit_lock_delta(before_bytes: bytes, after_bytes: bytes) -> dict[str, list[
                 or (u2_active and key in u2_edge_changes):
             continue
         if old is not None and new is not None and old != new:
+            if (key == platform_edge_key
+                    and {k for k in before if k[0] == "libc"} == {k for k in after if k[0] == "libc"} == {("libc", "0.2.191", REGISTRY)}
+                    and old.get("dependencies") == ["windows-sys 0.61.2"]
+                    and new.get("dependencies") == ["libc", "windows-sys 0.61.2"]
+                    and {k: v for k, v in old.items() if k != "dependencies"}
+                    == {k: v for k, v in new.items() if k != "dependencies"}):
+                continue
             raise ValueError(f"unchanged lock identity changed fields: {key}")
     source_changes = []
     for old_key, new_key, checksum, label in ((dns_old, dns_new, None, "iroh-dns"), (n0_old, n0_new, "e2ab99dfb861450e68853d34ae665243a88b8c493d01ba957321a1e9b2312bbe", "n0-future")):

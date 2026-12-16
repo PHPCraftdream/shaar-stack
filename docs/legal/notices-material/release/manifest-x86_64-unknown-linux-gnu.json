@@ -1,6 +1,6 @@
 {
  "blockers": [],
- "counts": {"blockers": 0, "complete": 381, "first_party_excluded": 6, "path": 17, "registry": 364, "third_party": 381},
+ "counts": {"blockers": 0, "complete": 381, "first_party_excluded": 7, "path": 17, "registry": 364, "third_party": 381},
  "generator": "shaar-notices 1",
  "inventories": {"prepared": "ab03774b63930c9b5d32bb0124290f312cd71946be192dc975e3c7bbc98ab184", "registry": "239551be9a0172c1a55c8b6c8a45977e6341aed8cb92647cc62028846f4798d3"},
  "linked_source": "cargo-tree",
