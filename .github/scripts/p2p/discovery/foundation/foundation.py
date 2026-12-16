@@ -7,11 +7,19 @@ import re
 import shutil
 import tomllib
 
-# Targeted-CI-verified product graph, minus only the explicit owned-DNS edge.
-BASELINE_LOCK = "2b8b1c609599d898067f4886279149645d19b7c75a23b891a2c5067af6306a25"
+# Targeted-CI-verified product graph, minus only the explicit owned-DNS edge:
+# the SHA-256 hex digest of the UTF-8 Cargo.lock bytes (CRLF normalized to LF)
+# with ONLY the owned-DNS "hickory-resolver" entry removed from the shaar-p2p
+# dependency list; the shaar-platform -> libc and windows-sys edges stay.
+BASELINE_LOCK = "3c3ba5883bdbd013d5e25868f74934c426c104000f3c32d69de7110d64e9f649"
 DEPENDENCY = 'hickory-resolver = { version = "=0.26.3", default-features = false, features = ["tokio"] }\n'
 ANCHOR = 'name = "shaar-p2p"\nversion = "0.1.0"\ndependencies = [\n "asynchronous-codec",\n "futures",\n'
 FORBIDDEN = {"__tls", "__https", "__quic", "__h3", "toml", "recursor"}
+PLATFORM_ANCHOR = 'name = "shaar-platform"\nversion = "0.1.0"\ndependencies = [\n'
+PLATFORM_DIRECT = ' "libc",\n'
+PLATFORM_BASE = ' "windows-sys 0.61.2",\n]\n'
+PLATFORM_ADDED = PLATFORM_ANCHOR + PLATFORM_DIRECT + PLATFORM_BASE
+WINDOWS_SYS_BLOCK = 'name = "windows-sys"\nversion = "0.61.2"\n'
 
 
 def original_lock(current):
@@ -20,7 +28,15 @@ def original_lock(current):
     added = ANCHOR + ' "hickory-resolver",\n'
     if text.count(added) != 1:
         raise ValueError("owned DNS direct lock edge missing or ambiguous")
-    original = text.replace(added, ANCHOR).encode("utf-8")
+    original = text.replace(added, ANCHOR)
+    if original.count(WINDOWS_SYS_BLOCK) != 1:
+        raise ValueError("platform lock edge missing or ambiguous")
+    if original.count(PLATFORM_ADDED) != 1:
+        raise ValueError("platform libc direct lock edge missing or ambiguous")
+    # The shaar-platform -> libc edge is a reviewed platform change: the emitted
+    # baseline fixture keeps its exact libc + windows-sys 0.61.2 array verbatim;
+    # only the owned-DNS shaar-p2p -> hickory-resolver edge is removed.
+    original = original.encode("utf-8")
     if hashlib.sha256(original).hexdigest() != BASELINE_LOCK:
         raise ValueError("owned DNS changed lock bytes beyond its one direct edge")
     return original

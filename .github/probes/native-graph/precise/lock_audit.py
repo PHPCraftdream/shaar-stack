@@ -82,6 +82,18 @@ def audit_reviewed_updates(updates, before: dict, after: dict, added: set, remov
     active_edge_keys = (set(u1_edge_changes) if u1_active else set()) | (set(u2_edge_changes) if u2_active else set())
     expected_retained = {key for key, (start, end) in composed_edges.items() if start != end and key in active_edge_keys and key in before and key in after}
     retained_changed = {key for key in set(before) & set(after) if before[key] != after[key]}
+    # The shaar-platform record's dependency list gained exactly one retained
+    # direct edge (libc). Accept only that exact transition alongside U1/U2/ktav.
+    platform_key = ("shaar-platform", "0.1.0", "path")
+    libc_key = ("libc", "0.2.191", updates.graph.REGISTRY)
+    if (platform_key in retained_changed
+            and {k for k in before if k[0] == "libc"} == {k for k in after if k[0] == "libc"} == {libc_key}
+            and platform_key in before and platform_key in after
+            and before[platform_key].get("dependencies") == ["windows-sys 0.61.2"]
+            and after[platform_key].get("dependencies") == ["libc", "windows-sys 0.61.2"]
+            and {k: v for k, v in before[platform_key].items() if k != "dependencies"}
+            == {k: v for k, v in after[platform_key].items() if k != "dependencies"}):
+        expected_retained = expected_retained | {platform_key}
     if (u1_active or u2_active or ktav_active) and retained_changed != expected_retained:
         mode = "U1" if u1_active and not u2_active else "U2" if u2_active else "ktav"
         raise ValueError(f"{mode} retained lock changes must match the reviewed edge set, got: {sorted(retained_changed ^ expected_retained)}")
