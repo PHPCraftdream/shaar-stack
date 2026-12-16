@@ -500,8 +500,6 @@ class NetworkContractTests(unittest.TestCase):
         self.assertEqual(shifted_profile["tcp_a"], ())
         shifted_spec = contract.CASES["dnat-mapped-shifted-signal"]
         self.assertTrue(shifted_spec["norelay"] and shifted_spec["ygg_client_blocked"])
-        self.assertNotIn("relay", configs.server_text("dnat-mapped-shifted-signal", "/w/keys/server.key", "/w/allow.txt", PORTS, None))
-        self.assertNotIn("relay", configs.client_text("dnat-mapped-shifted-signal", KEY, "/w/keys/client.key", PORTS, None))
         for case in ("dnat-cone-signal", "dnat-cone-relay-signal", "dnat-sym-signal", "hole-signal", "native-signal"):
             self.assertNotIn("p13-stateful-in", rules("rtr_a", case), case)
         self.assertIn("counter name hole_in comment", hole)

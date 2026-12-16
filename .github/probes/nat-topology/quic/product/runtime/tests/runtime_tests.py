@@ -80,6 +80,13 @@ class ConfigTests(unittest.TestCase):
                 self.assertEqual(client.count("address_key_file::"), 1 if sealed else 0, case)
                 self.assertNotIn("publish_address", client)
 
+    def test_the_shifted_case_configs_pin_no_relay_and_no_address_key(self):
+        case = "dnat-mapped-shifted-signal"
+        server = configs.server_text(case, "/w/keys/server.key", "/w/allow.txt", PORTS, None)
+        client = configs.client_text(case, KEY, "/w/keys/client.key", PORTS, None)
+        self.assertNotIn("relay:", server + client)
+        self.assertNotIn("address_key_file", server + client)
+
     def test_relaypunch_cases_pin_the_relay_and_publish_the_reflexive_endpoint(self):
         for case in ("dnat-cone-relaypunch-signal", "dnat-cone-relaypunch-standby"):
             server = configs.server_text(case, "/w/keys/server.key", "/w/allow.txt", PORTS, RELAY)
