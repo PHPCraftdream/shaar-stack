@@ -279,22 +279,22 @@ async fn scenario(
             .unwrap_or_else(|| "scenario ended without observing the child exit".to_owned());
         outcome = Err(fail_child(&mut child, message, teardown_deadline, cleanup_deadline).await);
     }
-    // Pipes reach EOF once the child is gone; the collector join is collected as a Result, never via `?`: the FIRST scenario failure leads when both fail; diagnostics print only when both are Ok.
+    // Pipes reach EOF once the child is gone; the collector join is collected as a Result, never via `?`: the FIRST scenario failure leads when both fail; the child stderr is printed whenever it was collected, so a failed run names its own cause.
     let collector = match timeout_at(cleanup_deadline, diagnostics).await {
         Ok(joined) => joined.map_err(|error| format!("child stderr collector join: {error}")),
         Err(_) => Err("child stderr collector missed its drain deadline".to_owned()),
     };
+    for diagnostic in collector.iter().flatten() {
+        eprintln!("detached example stderr: {diagnostic}");
+    }
     match (outcome, collector) {
         (Err(outcome_error), Err(collector_error)) => {
             Err(format!("{outcome_error}; collector: {collector_error}"))
         }
         (Err(outcome_error), Ok(_)) => Err(outcome_error),
         (Ok(()), Err(collector_error)) => Err(collector_error),
-        (Ok(()), Ok(diagnostics)) => {
-            for diagnostic in &diagnostics {
-                eprintln!("detached example stderr: {diagnostic}");
-            }
-            // The validated path line, relayed only on complete success.
+        // The validated path line, relayed only on complete success.
+        (Ok(()), Ok(_)) => {
             path.ok_or_else(|| "scenario succeeded without a validated path line".to_owned())
         }
     }

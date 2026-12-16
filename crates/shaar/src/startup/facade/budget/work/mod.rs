@@ -1,14 +1,15 @@
 //! Synchronous weighted virtual-service core for runnable SDK tasks.
 //!
-//! Compiled only for tests until integration slice B wires it into a
-//! generation and removes the `#[cfg(test)]` declaration. The core is pure,
+//! Compiled in production: the async-poll work-gate adapter in [`runtime`]
+//! holds ONE instance of this core under its gate lock. The core is pure,
 //! deterministic and synchronous: costs are caller-supplied `u64` ticks, and
 //! there is no clock, async or runtime dependency.
 //!
 //! Each account has a nonzero weight and an exact fixed-point virtual service
 //! at scale `2^64`. A grant reserves one tick and carries a token; the caller
 //! polls the inner future once, and settlement replaces the reservation with
-//! the actual cost (zero for cancellation or unwind) only if the token is
+//! the measured poll wall-time (at least one nanosecond tick, charged also
+//! on cancellation and unwind) only if the token is
 //! still the task's outstanding grant, so a stale or duplicated grant is
 //! inert. Ready tasks live in per-account FIFO queues with intrusive links,
 //! so a wake is `O(1)` and a queued cancellation unlinks without scanning.
@@ -28,7 +29,7 @@
 
 mod ready;
 
-use ready::ServiceHeap;
+pub(crate) mod runtime;
 
 /// Fixed-point scale for virtual service: one tick is `2^64` units.
 const UNIT: u128 = 1u128 << 64;
@@ -41,7 +42,10 @@ pub(crate) struct AccountId {
 }
 
 /// Stable admitted-task handle; the generation invalidates reused slots.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// `Default` is a placeholder only: the derived `generation` of zero is
+/// never a valid handle (account/task validators require generation > 0),
+/// and every live record replaces it at admit time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct TaskId {
     slot: u32,
     generation: u32,
@@ -171,7 +175,7 @@ pub(crate) struct Scheduler {
     free_accounts: Vec<u32>,
     tasks: Vec<Task>,
     free_tasks: Vec<u32>,
-    heap: ServiceHeap,
+    heap: ready::ServiceHeap,
     vtime: u128,
     /// Last issued grant token; monotone, so no two grants share one.
     grant_token: u64,
@@ -184,7 +188,7 @@ impl Scheduler {
             free_accounts: Vec::new(),
             tasks: Vec::new(),
             free_tasks: Vec::new(),
-            heap: ServiceHeap::new(),
+            heap: ready::ServiceHeap::new(),
             vtime: 0,
             grant_token: 0,
         }
@@ -462,6 +466,7 @@ impl Scheduler {
     }
 
     /// The current fixed-point virtual service of a live account.
+    #[cfg(test)]
     pub(crate) fn service(&self, account: AccountId) -> Option<u128> {
         let slot = self.account_slot(account)?;
         Some(self.accounts[slot].service)
@@ -679,3 +684,6 @@ impl Scheduler {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod adapter_tests;

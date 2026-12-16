@@ -9,6 +9,7 @@ use super::punch::{candidate_provider, drive_links};
 use crate::network::HitSink;
 use crate::network::observe::SinkContext;
 use crate::network::signaling::{peer_id, punch};
+use crate::startup::facade::WorkLane;
 use crate::startup::role::server::ServerParts;
 
 /// Spawns the carrier responder when the composition pins a relay; a no-op without an
@@ -39,11 +40,14 @@ pub(in crate::startup::role) fn spawn_carrier_responder(
     let probes = endpoint.probe_handle();
     let (links, router) = punch::route(port, &peers);
     let context = SinkContext::capture();
-    parts.punch_task = Some(tokio::spawn(context.wrap(async move {
-        // The router ends with the transport; the workers end once every link closed.
-        tokio::select! {
-            () = router => {}
-            () = drive_links(links, provider, probes, sink, resources, nodes) => {}
-        }
-    })));
+    parts.punch_task = Some(tokio::spawn(context.wrap_gated(
+        async move {
+            // The router ends with the transport; the workers end once every link closed.
+            tokio::select! {
+                () = router => {}
+                () = drive_links(links, provider, probes, sink, resources, nodes) => {}
+            }
+        },
+        WorkLane::Worker,
+    )));
 }

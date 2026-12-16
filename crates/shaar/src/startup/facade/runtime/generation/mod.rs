@@ -1,6 +1,6 @@
 //! One generation of the shared SDK role factory.
 //!
-//! Every [`super::spawn`](super::spawn) runs on ONE shared infrastructure
+//! Every [`super::spawn_with_role`](super::spawn_with_role) runs on ONE shared infrastructure
 //! set: a supervisor thread, one host OS thread driving a `LocalSet` of the
 //! `!Send` role futures, and one Tokio multi-thread runtime. Lifecycle:
 //! idle -> starting -> running -> draining -> idle; no second generation
@@ -55,9 +55,6 @@ struct GenInner {
 static GENERATION: Mutex<Option<GenInner>> = Mutex::new(None);
 /// Monotonic allocator of generation IDs, bumped at each reset to idle.
 static GENERATION_SEQ: AtomicU64 = AtomicU64::new(1);
-/// A configured process thread total (`T`), installed by the budget install
-/// before the first generation starts.
-static CONFIGURED_TOTAL: Mutex<Option<usize>> = Mutex::new(None);
 
 /// The live lifecycle phase; receipts-only, never a synchronization point.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,90 +111,25 @@ fn lock() -> std::sync::MutexGuard<'static, Option<GenInner>> {
     guard
 }
 
+pub(super) mod work;
+
+mod sizing;
+#[cfg(test)]
+pub(super) use sizing::TotalTooSmall;
+pub(crate) use sizing::layout_for_total;
+pub(super) use sizing::sized_to_total;
+
 /// Installs a crate-internal process thread total; `false` when a different
 /// total was already configured. Called only from the budget install under
 /// the budget singleton mutex, so it never races a competing value.
 pub(crate) fn configure_total_threads(total: usize) -> bool {
-    let mut configured = CONFIGURED_TOTAL
-        .lock()
-        .expect("the thread total is not poisoned");
-    if let Some(existing) = configured.as_ref() {
-        return *existing == total;
-    }
-    *configured = Some(total);
-    true
-}
-
-/// The private test layout: supervisor=1, host=1, one worker, two blocking
-/// slots — the whole SDK topology then fits a five-live-thread ceiling.
-#[cfg(test)]
-fn test_layout() -> Option<(usize, usize)> {
-    *probe::TEST_LAYOUT
-        .lock()
-        .expect("the test layout is not poisoned")
-}
-
-#[cfg(not(test))]
-fn test_layout() -> Option<(usize, usize)> {
-    None
-}
-
-/// The typed failure of a configured thread total: below the minimum four
-/// (supervisor + host, one worker, one blocking slot).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct TotalTooSmall;
-
-/// The worker/blocking sizing for one shared runtime (module documentation).
-fn sizing() -> Result<(usize, usize), TotalTooSmall> {
-    test_layout().map_or_else(
-        || {
-            let parallelism = std::thread::available_parallelism()
-                .map(|count| count.get())
-                .unwrap_or(1);
-            let configured = CONFIGURED_TOTAL
-                .lock()
-                .expect("the thread total is not poisoned")
-                .as_ref()
-                .copied();
-            match configured {
-                Some(total) => sized_to_total(total, parallelism),
-                None => Ok((parallelism, parallelism.min(4))),
-            }
-        },
-        Ok,
-    )
-}
-
-/// Checked wide-math split of a configured total `T`; totals below the
-/// minimum four are rejected with [`TotalTooSmall`].
-pub(super) fn sized_to_total(
-    total: usize,
-    parallelism: usize,
-) -> Result<(usize, usize), TotalTooSmall> {
-    let wide = total as u128;
-    let reserved = 2u128;
-    if wide < reserved + 2 {
-        return Err(TotalTooSmall);
-    }
-    let share = (wide - reserved).div_ceil(2);
-    let workers = (parallelism as u128).min(share);
-    let blocking = (wide - reserved - workers).min(512);
-    Ok((workers as usize, blocking as usize))
-}
-
-/// Shared checked split of the configured total: supervisor and host are
-/// reserved, then the remaining worker/blocking budget is sized once.
-pub(crate) fn layout_for_total(total: u32) -> Result<(usize, usize), TotalTooSmall> {
-    let parallelism = std::thread::available_parallelism()
-        .map(|count| count.get())
-        .unwrap_or(1);
-    sized_to_total(total as usize, parallelism)
+    work::install_total(total)
 }
 
 /// Starts the host thread under the generation lock.
 fn ensure_host(inner: &mut GenInner) -> Result<(), SdkError> {
-    let (workers, blocking) =
-        sizing().map_err(|_| SdkError::Setup("the configured thread total is too small"))?;
+    let (workers, blocking) = sizing::sizing()
+        .map_err(|_| SdkError::Setup("the configured thread total is too small"))?;
     let supervisor_tx = reaping::supervisor()?;
     #[cfg(test)]
     if probe::host_spawn_forced_to_fail() {
@@ -421,8 +353,15 @@ pub(super) fn current_generation_id_for_test() -> u64 {
 }
 
 /// Admits one boot job: waits out a drain, keeps one host alive; `Err` when
-/// the infrastructure cannot be provided.
-pub(super) async fn admit(mut job: Option<RoleTask>, lease: &Arc<Lease>) -> Result<(), SdkError> {
+/// the infrastructure cannot be provided. `stage` runs inside the SAME
+/// critical section that stamps the lease (re-invoked after a drain wait),
+/// so work-gate staging can never observe a generation older than the one
+/// that admits the job.
+pub(super) async fn admit(
+    mut job: Option<RoleTask>,
+    lease: &Arc<Lease>,
+    mut stage: impl FnMut() -> Result<(), SdkError>,
+) -> Result<(), SdkError> {
     loop {
         // All reads/mutations under the generation mutex happen here; the
         // guard ends before any await.
@@ -435,6 +374,9 @@ pub(super) async fn admit(mut job: Option<RoleTask>, lease: &Arc<Lease>) -> Resu
                 probe::note_admission_drain_poll();
                 Action::WaitDrain(inner.generation_id)
             } else {
+                // Staged before the stamp: a refusal (the typed account cap)
+                // neither spins up a host nor consumes a generation start.
+                stage()?;
                 if inner.factory.is_none() {
                     ensure_host(inner)?;
                 }
@@ -661,6 +603,10 @@ fn finalize_drain(inner: &mut GenInner) {
     // Its ingress sender is dead with the host; the next generation gets a
     // FRESH signal: no buffered permit of this drain reaches the new host.
     inner.factory = None;
+    // DECISION C: the work gate's activation cell belongs to the
+    // GENERATION — the reset replaces it with a fresh INACTIVE cell, so a
+    // later Client-only generation never inherits an active gate.
+    work::reset_activation();
     inner.generation_id = GENERATION_SEQ.fetch_add(1, Ordering::SeqCst);
     inner.drain = Arc::new(Notify::new());
     note_phase(inner);

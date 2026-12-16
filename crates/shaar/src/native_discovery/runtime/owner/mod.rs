@@ -26,6 +26,7 @@ use super::publisher::{PublicationStatus, PublishError, PublisherState, SignedSn
 use crate::identity::Identity;
 use crate::identity::address_key::AddressKey;
 use crate::network::observe::SinkContext;
+use crate::startup::facade::WorkLane;
 use iroh_base::{EndpointId, TransportAddr};
 use iroh_dns::pkarr::SignedPacket;
 use tracing::instrument::WithSubscriber;
@@ -247,7 +248,7 @@ impl RuntimeOwner {
         // sink across each task boundary explicitly.
         let context = SinkContext::capture();
         let reflexive = tokio::spawn(
-            context.clone().wrap(
+            context.clone().wrap_gated(
                 resolver::reflexive_loop(
                     reflexive_handle,
                     reflexive_target,
@@ -260,10 +261,11 @@ impl RuntimeOwner {
                     fast_reflexive,
                 )
                 .with_subscriber(dht_trace.clone()),
+                WorkLane::Worker,
             ),
         );
         let publisher = tokio::spawn(
-            context.wrap(
+            context.wrap_gated(
                 loop_state::publisher_loop(
                     identity,
                     PublisherState::new(key)
@@ -276,6 +278,7 @@ impl RuntimeOwner {
                     publication_tx,
                 )
                 .with_subscriber(dht_trace.clone()),
+                WorkLane::Worker,
             ),
         );
         Ok(Self {

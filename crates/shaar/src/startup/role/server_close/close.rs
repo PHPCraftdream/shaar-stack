@@ -574,7 +574,7 @@ fn spawn_session_inner(
 ) {
     let stop_rx = stop_rx.clone();
     let context = SinkContext::capture();
-    sessions.spawn(context.wrap(async move {
+    sessions.spawn(context.wrap_worker(async move {
         let mut resume = session.hit_resume();
         let gate = dispatcher.gate();
         let mut resumes = 0_u8;

@@ -21,6 +21,7 @@ use crate::network::signaling::punch::{
 };
 use crate::network::signaling::spray::KnownNodes;
 use crate::network::{Handover, HitSink, Limits};
+use crate::startup::facade::WorkLane;
 use crate::startup::role::server::ServerParts;
 
 /// Bounded batch backlog; a full channel skips the batch, never queues
@@ -196,22 +197,25 @@ fn spawn_responder(
         .expect("server holds the native endpoint while live")
         .probe_handle();
     let context = SinkContext::capture();
-    let task = tokio::spawn(context.wrap(async move {
-        // One bounded channel open per allowlisted peer; a failed open
-        // silently disables that peer's punching.
-        let mut channels = Vec::with_capacity(peers.len());
-        let mut failed = 0usize;
-        for peer in peers {
-            match PunchChannel::open(&bridge, peer).await {
-                Ok(channel) => channels.push((peer, channel)),
-                Err(_) => failed += 1,
+    let task = tokio::spawn(context.wrap_gated(
+        async move {
+            // One bounded channel open per allowlisted peer; a failed open
+            // silently disables that peer's punching.
+            let mut channels = Vec::with_capacity(peers.len());
+            let mut failed = 0usize;
+            for peer in peers {
+                match PunchChannel::open(&bridge, peer).await {
+                    Ok(channel) => channels.push((peer, channel)),
+                    Err(_) => failed += 1,
+                }
             }
-        }
-        if failed > 0 {
-            observe::emit_str("shaar: punch registration unavailable");
-        }
-        drive_links(channels, provider, probes, sink, resources, nodes).await
-    }));
+            if failed > 0 {
+                observe::emit_str("shaar: punch registration unavailable");
+            }
+            drive_links(channels, provider, probes, sink, resources, nodes).await
+        },
+        WorkLane::Worker,
+    ));
     parts.punch_task = Some(task);
 }
 

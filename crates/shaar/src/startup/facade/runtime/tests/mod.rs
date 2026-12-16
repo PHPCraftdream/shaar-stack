@@ -21,6 +21,9 @@ use crate::startup::facade::{AllowList, Client, RunningClient, RunningServer, Se
 const WAIT: Duration = Duration::from_secs(15);
 const PAYLOAD: &[u8] = b"mk-f3-exact-loopback-payload";
 
+/// The async-poll work-gate regressions (slice B1a).
+mod work;
+
 /// Pins the private shared-generation layout for this module: the blocking
 /// gate scenarios below need two blocking slots. Idempotent; child-process
 /// acceptance tests pin the same layout in their own processes.

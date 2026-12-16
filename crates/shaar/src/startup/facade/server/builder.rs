@@ -34,6 +34,10 @@ pub struct ServerBuilder {
     totals: Option<ProgramTotals>,
     /// Optional slowdown applied to this Server's per-session gates.
     slow: Option<(NonZeroU32, NonZeroU64)>,
+    /// Whether an explicit `.budget(handle, weight)` was called, and its
+    /// weight; independent of whether the transaction resolved a stream
+    /// account. Explicit weight 1 counts for the work gate.
+    explicit_weight: Option<NonZeroU32>,
 }
 
 impl ServerBuilder {
@@ -52,6 +56,7 @@ impl ServerBuilder {
             budget: None,
             totals: None,
             slow: None,
+            explicit_weight: None,
         }
     }
 
@@ -124,6 +129,7 @@ impl ServerBuilder {
     /// Selects an explicit process budget and this Server's positive share weight.
     pub fn budget(mut self, handle: ProgramBudget, weight: u32) -> Self {
         self.budget = Some((handle, weight));
+        self.explicit_weight = NonZeroU32::new(weight);
         self
     }
 
@@ -215,6 +221,9 @@ impl ServerBuilder {
             address_key: self.address_key,
             log_sink: self.log_sink,
             budget: server_budget,
+            // A zero explicit weight was refused by the attach above, so
+            // the surviving `None` here can only mean no explicit call.
+            explicit_weight: self.explicit_weight,
         })
     }
 }
@@ -277,6 +286,9 @@ impl Server {
             address_key: None,
             log_sink: None,
             budget,
+            // Config-weight explicitness is a later slice; a configured
+            // Server starts ungated.
+            explicit_weight: None,
         })
     }
 }

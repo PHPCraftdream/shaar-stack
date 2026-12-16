@@ -2,7 +2,8 @@
 //!
 //! Every expected number below is derived by hand from `service = cost / weight`
 //! in fixed-point units of `2^64`; costs are explicit, so no clock or runtime
-//! participates.
+//! participates. The production-adapter fixtures live in [`adapter_tests`]
+//! alongside this module.
 
 use super::*;
 
@@ -68,7 +69,9 @@ fn one_thousand_twenty_four_to_one_rotates_both_light_accounts() {
     // The first grant is heavy (all zero); then B and C run once; then heavy
     // takes exactly 1024 grants to reach service 1, including the id tie.
     // Each later rotation is heavy x1024, then B, then C: 1026 polls, so both
-    // light accounts recur exactly once, three times over.
+    // light accounts recur exactly once, three times over. The oracle counts
+    // exactly 3,079 SETTLED polls; an extra issuance beyond them, or any
+    // poll-count bound instead of the service invariant, fails below.
     let mut expected = vec![(heavy, heavy_task)];
     for _ in 0..3 {
         expected.push((light_b, light_b_task));
