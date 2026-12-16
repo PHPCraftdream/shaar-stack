@@ -28,7 +28,7 @@ use tokio::{
 use super::{FIRST_WAIT, MapError};
 
 /// The UDP port of SSDP on the gateway.
-pub(super) const SSDP_PORT: u16 = 1900;
+pub(crate) const SSDP_PORT: u16 = 1900;
 /// Per-call cap on received SSDP datagrams: 8 possible answers per M-SEARCH request × 2 requests
 /// per round × 4 rounds = 64.
 pub(super) const SSDP_RECEIVE_CAP: usize = 64;
@@ -182,7 +182,7 @@ fn count_search_invocation(ssdp: SocketAddr) {
 
 /// The control endpoint of the mapping service of one gateway.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Igd {
+pub(crate) struct Igd {
     control: SocketAddr,
     path: String,
     pub(crate) service: &'static str,
@@ -190,8 +190,8 @@ pub(super) struct Igd {
 
 /// Finds the mapping service of the gateway at `ssdp` (its address with [`SSDP_PORT`]).
 /// cancel-safe: yes.
-async fn discover(ssdp: SocketAddr, local: IpAddr, deadline: Instant) -> Result<Igd, MapError> {
-    let location = search(ssdp, local, deadline).await?;
+async fn discover(ssdp: SocketAddr, bind: IpAddr, deadline: Instant) -> Result<Igd, MapError> {
+    let location = search(ssdp, bind, deadline).await?;
     let base = parse_url(&location)
         .filter(|(address, _)| address.ip() == ssdp.ip())
         .ok_or(MapError::Unsupported)?;
@@ -241,10 +241,10 @@ fn search_destination(ssdp: SocketAddr, multicast: bool) -> SocketAddr {
 
 /// The `LOCATION` of the first answer from the gateway address across unicast and multicast
 /// searches; both destinations are sent before receiving answers, then waits double each round.
-async fn search(ssdp: SocketAddr, local: IpAddr, deadline: Instant) -> Result<String, MapError> {
+async fn search(ssdp: SocketAddr, bind: IpAddr, deadline: Instant) -> Result<String, MapError> {
     #[cfg(test)]
     count_search_invocation(ssdp);
-    let bind = match local {
+    let bind = match bind {
         IpAddr::V4(address) => SocketAddr::new(IpAddr::V4(address), 0),
         IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
     };
@@ -437,20 +437,21 @@ fn resolve(url: &str, base: (SocketAddr, &str), gateway: IpAddr) -> Option<(Sock
     Some((base.0, format!("{directory}{url}")))
 }
 
-/// Finds the gateway and asks it to forward UDP `external` to `internal` of `local` for
-/// `lifetime`; gives up after `budget`. Returns the control endpoint and the external address
-/// when the gateway tells it.
+/// Finds the gateway and asks it to forward UDP `external` to `internal` of `client` for
+/// `lifetime`; gives up after `budget`. `bind` is the address the SSDP search socket binds
+/// to; `client` is the internal client the SOAP actions name; they differ only on a chain.
 /// cancel-safe: yes — a cancelled call may leave a mapping that the gateway expires.
-pub(super) async fn map(
+pub(crate) async fn map(
     ssdp: SocketAddr,
-    local: IpAddr,
+    bind: IpAddr,
+    client: IpAddr,
     ports: (u16, u16),
     lifetime: Duration,
     budget: Duration,
 ) -> Result<(Igd, u16, Option<IpAddr>, Option<Instant>), MapError> {
     let deadline = Instant::now() + budget;
-    let igd = discover(ssdp, local, deadline).await?;
-    let (external_port, lease_deadline) = add(&igd, local, ports, lifetime, deadline).await?;
+    let igd = discover(ssdp, bind, deadline).await?;
+    let (external_port, lease_deadline) = add(&igd, client, ports, lifetime, deadline).await?;
     let external = external_address(&igd, Instant::now() + EXTERNAL_BUDGET).await;
     Ok((igd, external_port, external, lease_deadline))
 }

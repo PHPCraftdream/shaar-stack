@@ -15,7 +15,7 @@ mod probe;
 #[cfg(test)]
 #[path = "tests/mod.rs"]
 pub(crate) mod tests;
-mod upnp;
+pub(crate) mod upnp;
 
 pub use keeper::{DEFAULT_TIMING, Keeper, RouterMapping, State, Timing};
 pub use pcp::{EpochObservation, PcpEpoch};
@@ -41,9 +41,9 @@ use tokio::{
 /// The UDP port that PCP and NAT-PMP use on the gateway.
 pub const GATEWAY_PORT: u16 = 5351;
 /// Wait for the first answer; it doubles with every resend of the same request.
-const FIRST_WAIT: Duration = Duration::from_millis(250);
+pub(crate) const FIRST_WAIT: Duration = Duration::from_millis(250);
 /// Bound of the request for the external address that follows a NAT-PMP grant.
-const EXTERNAL_BUDGET: Duration = Duration::from_millis(500);
+pub(crate) const EXTERNAL_BUDGET: Duration = Duration::from_millis(500);
 /// Bound of the deletion of a mapping.
 const RELEASE_BUDGET: Duration = Duration::from_millis(500);
 
@@ -84,16 +84,16 @@ pub struct Mapping {
     /// only grants without a lease (a permanent one) reports the lifetime that was requested,
     /// although it has no expiry.
     pub lifetime: Duration,
-    details: MappingDetails,
+    pub(crate) details: MappingDetails,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct MappingDetails {
+pub(crate) struct MappingDetails {
     /// The grant's expiry; `None` means that the gateway granted no expiry.
-    lease_deadline: Option<Instant>,
-    nonce: pcp::Nonce,
+    pub(crate) lease_deadline: Option<Instant>,
+    pub(crate) nonce: pcp::Nonce,
     /// The control endpoint of a UPnP mapping.
-    igd: Option<Arc<upnp::Igd>>,
+    pub(crate) igd: Option<Arc<upnp::Igd>>,
 }
 
 /// Strict error classes for read-only router-fact queries.
@@ -373,7 +373,8 @@ pub async fn map_upnp(
     budget: Duration,
 ) -> Result<Mapping, MapError> {
     let (igd, external_port, external_ip, lease_deadline) =
-        upnp::map(gateway.upnp, gateway.local, (port, port), lifetime, budget).await?;
+        upnp::map(gateway.upnp, gateway.local, gateway.local, (port, port), lifetime, budget)
+            .await?;
     Ok(Mapping {
         protocol: Protocol::Upnp,
         internal_port: port,

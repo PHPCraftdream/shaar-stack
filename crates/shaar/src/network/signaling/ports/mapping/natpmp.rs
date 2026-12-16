@@ -9,19 +9,19 @@ const REPLY_BIT: u8 = 128;
 
 /// What the gateway granted for a mapping.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Granted {
+pub(crate) struct Granted {
     pub external_port: u16,
     pub lifetime: u32,
 }
 
 /// The request for the external address of the gateway.
-pub(super) const fn external_address_request() -> [u8; 2] {
+pub(crate) const fn external_address_request() -> [u8; 2] {
     [VERSION, OP_EXTERNAL_ADDRESS]
 }
 
 /// The request for a UDP mapping of `internal` to `suggested` (zero: any) for `lifetime` seconds;
 /// a lifetime of zero with a suggested port of zero deletes the mapping.
-pub(super) fn map_request(internal: u16, suggested: u16, lifetime: u32) -> [u8; 12] {
+pub(crate) fn map_request(internal: u16, suggested: u16, lifetime: u32) -> [u8; 12] {
     let mut request = [0_u8; 12];
     request[0] = VERSION;
     request[1] = OP_MAP_UDP;
@@ -37,7 +37,7 @@ fn result_code(reply: &[u8]) -> u16 {
 
 /// The answer to a mapping request for `internal`: `None` for a datagram that is not that answer,
 /// `Some(Err(code))` for a refusal, `Some(Ok(_))` for a grant.
-pub(super) fn decode_map(reply: &[u8], internal: u16) -> Option<Result<Granted, u16>> {
+pub(crate) fn decode_map(reply: &[u8], internal: u16) -> Option<Result<Granted, u16>> {
     if reply.len() != 16 || reply[0] != VERSION || reply[1] != REPLY_BIT | OP_MAP_UDP {
         return None;
     }
@@ -55,7 +55,7 @@ pub(super) fn decode_map(reply: &[u8], internal: u16) -> Option<Result<Granted, 
 }
 
 /// The answer to the external-address request, with the same `None` and `Err` meanings.
-pub(super) fn decode_external(reply: &[u8]) -> Option<Result<Ipv4Addr, u16>> {
+pub(crate) fn decode_external(reply: &[u8]) -> Option<Result<Ipv4Addr, u16>> {
     if reply.len() != 12 || reply[0] != VERSION || reply[1] != REPLY_BIT | OP_EXTERNAL_ADDRESS {
         return None;
     }

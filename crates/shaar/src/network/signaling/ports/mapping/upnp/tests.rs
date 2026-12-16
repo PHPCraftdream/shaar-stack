@@ -16,7 +16,7 @@ const IP2: &str = "urn:schemas-upnp-org:service:WANIPConnection:2";
 const PPP: &str = "urn:schemas-upnp-org:service:WANPPPConnection:1";
 
 async fn map_ports(gateway: &Fake) -> Result<(Igd, Option<IpAddr>), MapError> {
-    map(gateway.ssdp, LOCAL, (INTERNAL, INTERNAL), LIFETIME, BUDGET)
+    map(gateway.ssdp, LOCAL, LOCAL, (INTERNAL, INTERNAL), LIFETIME, BUDGET)
         .await
         .map(|(igd, _, external, _)| (igd, external))
 }
@@ -48,7 +48,7 @@ async fn a_gateway_is_found_described_and_asked_for_the_mapping() {
     let gateway = fake::start(Script::standard()).await;
     let ports = (INTERNAL, 51_000);
     let before = Instant::now();
-    let (igd, _, external, lease_deadline) = map(gateway.ssdp, LOCAL, ports, LIFETIME, BUDGET)
+    let (igd, _, external, lease_deadline) = map(gateway.ssdp, LOCAL, LOCAL, ports, LIFETIME, BUDGET)
         .await
         .unwrap();
     let after = Instant::now();
@@ -234,6 +234,7 @@ async fn a_delayed_grant_is_deadlined_from_the_request_not_the_answer() {
     let ssdp = gateway.ssdp;
     let mapped = tokio::spawn(map(
         ssdp,
+        LOCAL,
         LOCAL,
         (INTERNAL, INTERNAL),
         LIFETIME,
@@ -481,6 +482,7 @@ async fn a_silent_gateway_ends_within_the_budget_after_resending_the_search() {
     let result = map(
         gateway.ssdp,
         LOCAL,
+        LOCAL,
         (INTERNAL, INTERNAL),
         LIFETIME,
         Duration::from_millis(600),
@@ -510,6 +512,7 @@ async fn a_gateway_that_never_answers_http_ends_within_the_budget() {
     let started = StdInstant::now();
     let result = map(
         gateway.ssdp,
+        LOCAL,
         LOCAL,
         (INTERNAL, INTERNAL),
         LIFETIME,

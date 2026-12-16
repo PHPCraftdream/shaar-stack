@@ -58,7 +58,7 @@ async fn v1_ip_and_ppp_keep_the_add_request_and_do_not_probe_v2_actions() {
         };
         let gateway = fake::start(script).await;
         let (igd, _, _, _) =
-            super::super::upnp::map(gateway.ssdp, LOCAL, (INTERNAL, INTERNAL), LIFETIME, BUDGET)
+            super::super::upnp::map(gateway.ssdp, LOCAL, LOCAL, (INTERNAL, INTERNAL), LIFETIME, BUDGET)
                 .await
                 .unwrap();
         assert_eq!(igd.service, service);
