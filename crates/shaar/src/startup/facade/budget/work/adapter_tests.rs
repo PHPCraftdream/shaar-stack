@@ -15,8 +15,8 @@ use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
 use super::super::{OwnedPollGuard, TaskHandle, WorkRoute, now, set_test_clock};
-use super::runtime::ActivationCell;
 use super::UNIT;
+use super::runtime::ActivationCell;
 use crate::startup::facade::budget::WorkLane;
 
 fn one() -> NonZeroU32 {
@@ -359,11 +359,12 @@ fn drive_weighted_polls(
     for index in 0..polls {
         let guard = match carried.take() {
             Some(guard) => guard, // the pre-selected opening grant
-            None => match cell.acquire(&handles[expected(index)], WorkLane::Worker, Waker::noop())
-            {
-                Poll::Ready(guard) => guard,
-                Poll::Pending => panic!("grant {index}: wrong handle selected"),
-            },
+            None => {
+                match cell.acquire(&handles[expected(index)], WorkLane::Worker, Waker::noop()) {
+                    Poll::Ready(guard) => guard,
+                    Poll::Pending => panic!("grant {index}: wrong handle selected"),
+                }
+            }
         };
         let gate_waker = guard.gate_waker();
         set_test_clock(Some(Instant::now()));
@@ -400,8 +401,12 @@ fn adapter_fairness_rotation_matches_the_core_oracle() {
     let light_b = route(&cell, 22, one());
     let light_c = route(&cell, 23, one());
     let heavy_handle = cell.register(&heavy, WorkLane::Worker).expect("registered");
-    let b_handle = cell.register(&light_b, WorkLane::Worker).expect("registered");
-    let c_handle = cell.register(&light_c, WorkLane::Worker).expect("registered");
+    let b_handle = cell
+        .register(&light_b, WorkLane::Worker)
+        .expect("registered");
+    let c_handle = cell
+        .register(&light_c, WorkLane::Worker)
+        .expect("registered");
     // Opening heavy grant selected first; B and C queue once while heavy
     // holds the single slot (never by acquiring all before selection).
     let first_grant = match cell.acquire(&heavy_handle, WorkLane::Worker, Waker::noop()) {
@@ -409,11 +414,17 @@ fn adapter_fairness_rotation_matches_the_core_oracle() {
         Poll::Pending => panic!("the free slot selected the weight-1024 account at once"),
     };
     assert!(
-        matches!(cell.acquire(&b_handle, WorkLane::Worker, Waker::noop()), Poll::Pending),
+        matches!(
+            cell.acquire(&b_handle, WorkLane::Worker, Waker::noop()),
+            Poll::Pending
+        ),
         "B queues behind the heavy grant"
     );
     assert!(
-        matches!(cell.acquire(&c_handle, WorkLane::Worker, Waker::noop()), Poll::Pending),
+        matches!(
+            cell.acquire(&c_handle, WorkLane::Worker, Waker::noop()),
+            Poll::Pending
+        ),
         "C queues behind the heavy grant"
     );
     let handles = [heavy_handle, b_handle, c_handle];
@@ -443,7 +454,11 @@ fn adapter_fairness_rotation_matches_the_core_oracle() {
     assert_eq!(cell.service_of(light_b.owner), Some(3 * UNIT));
     assert_eq!(cell.service_of(light_c.owner), Some(3 * UNIT));
     drop(handles);
-    assert_eq!(cell.service_of(heavy.owner), None, "the heavy account freed");
+    assert_eq!(
+        cell.service_of(heavy.owner),
+        None,
+        "the heavy account freed"
+    );
     assert_eq!(cell.service_of(light_b.owner), None, "B freed");
     assert_eq!(cell.service_of(light_c.owner), None, "C freed");
 }

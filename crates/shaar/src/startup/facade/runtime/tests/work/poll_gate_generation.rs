@@ -68,9 +68,7 @@ impl Drop for RegisterGateRelease {
 }
 
 fn child_name(test: &str) -> String {
-    format!(
-        "startup::facade::runtime::tests::work::poll_gate_generation::{test}_child"
-    )
+    format!("startup::facade::runtime::tests::work::poll_gate_generation::{test}_child")
 }
 
 /// A weighted Server that announces and runs until it is stopped: the
@@ -115,7 +113,11 @@ async fn gate_parked_role_stages_and_settles_on_the_reset_generation_child() {
     // drains the generation and replaces the cell (finalize_drain): it runs
     // until the test asks it to stop.
     let witness = start_witness().await;
-    assert_eq!(work::counters().allocations, 1, "the witness activated the gate");
+    assert_eq!(
+        work::counters().allocations,
+        1,
+        "the witness activated the gate"
+    );
     // Arm the register gate BEFORE the target spawn: the target parks
     // BEFORE its admission (nothing staged yet).
     let (release_tx, gate_rx) = oneshot::channel::<()>();
@@ -221,7 +223,11 @@ async fn gate_parked_role_stages_and_settles_on_the_reset_generation_child() {
     // The CURRENT cell is active with exactly the target's root staged on
     // it; the pre-reset cell is gone, so any stale route would charge
     // nothing visible here.
-    assert_eq!(work::counters().allocations, 1, "the NEW cell activated once");
+    assert_eq!(
+        work::counters().allocations,
+        1,
+        "the NEW cell activated once"
+    );
     assert_eq!(
         work::active_roots(),
         1,
@@ -235,7 +241,9 @@ async fn gate_parked_role_stages_and_settles_on_the_reset_generation_child() {
     // Trigger the Worker poll and observe the exact one-tick settlement on
     // the CURRENT cell (the old pre-staging behavior would have charged the
     // dropped pre-reset cell and left `service_total()` at zero).
-    run_tx.send(()).expect("the target waits for the run signal");
+    run_tx
+        .send(())
+        .expect("the target waits for the run signal");
     let delta = tokio::time::timeout(WAIT, delta_rx)
         .await
         .expect("the target reports the delta in time")

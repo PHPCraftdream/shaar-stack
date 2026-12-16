@@ -342,8 +342,7 @@ static REGISTER_GATE: Mutex<Option<oneshot::Receiver<()>>> = Mutex::new(None);
 /// Receipts that an ARMED register gate was actually entered: incremented
 /// exactly when `await_register_release` takes a live receiver and parks, so
 /// a test proves the spawn deterministically parked BEFORE its admission.
-pub(in crate::startup::facade) static REGISTER_GATE_ENTRIES: AtomicUsize =
-    AtomicUsize::new(0);
+pub(in crate::startup::facade) static REGISTER_GATE_ENTRIES: AtomicUsize = AtomicUsize::new(0);
 
 /// Arms the admission gate; the next `spawn` parks until it is released.
 pub(in crate::startup::facade) fn hold_register_gate(receiver: oneshot::Receiver<()>) {

@@ -329,7 +329,9 @@ where
     let context_slot = Arc::new(Mutex::new(None));
     let stage_context_slot = Arc::clone(&context_slot);
     let stage = move || {
-        *stage_slot.lock().expect("the staged route slot is not poisoned") = None;
+        *stage_slot
+            .lock()
+            .expect("the staged route slot is not poisoned") = None;
         // `None` routes nothing: no role, an unweighted Server, or no
         // installed thread total. A `Some` route is staged for the exact
         // generation this critical section stamps.
@@ -340,7 +342,9 @@ where
         *stage_context_slot
             .lock()
             .expect("the role context slot is not poisoned") = Some(context);
-        *stage_slot.lock().expect("the staged route slot is not poisoned") =
+        *stage_slot
+            .lock()
+            .expect("the staged route slot is not poisoned") =
             route.map(generation::work::StagedRouteGuard::new);
         Ok(())
     };

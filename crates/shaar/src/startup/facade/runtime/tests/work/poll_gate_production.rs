@@ -18,12 +18,12 @@ use std::time::Duration;
 use super::super::super::generation_tests::{sized, totals};
 use super::super::super::probe;
 use super::super::super::{Ready, Running, Stop, spawn_with_role};
-use super::super::{marker, pin_layout, run_child, WAIT};
+use super::super::{WAIT, marker, pin_layout, run_child};
 use crate::network::observe::SinkContext;
-use crate::startup::facade::budget::set_test_clock;
 use crate::startup::facade::budget::GateCounters;
 use crate::startup::facade::budget::Owner;
 use crate::startup::facade::budget::now;
+use crate::startup::facade::budget::set_test_clock;
 use crate::startup::facade::runtime::generation::work;
 use crate::startup::facade::{BudgetError, ProgramBudget, SdkError, WorkLane, WorkRole};
 use tokio::sync::oneshot;
@@ -88,7 +88,11 @@ async fn disabled_path_a_install_total_allocates_nothing_child() {
     marker("disabled-a");
     pin_layout();
     ProgramBudget::install(totals(None, Some(4))).expect("the thread total installs");
-    assert_eq!(cell_counters(), GateCounters::default(), "the child starts ungated");
+    assert_eq!(
+        cell_counters(),
+        GateCounters::default(),
+        "the child starts ungated"
+    );
     let running = start_running(WorkRole::Server {
         explicit_weight: None,
     })
@@ -117,7 +121,11 @@ fn disabled_path_b_explicit_weight_without_total_allocates_nothing() {
 async fn disabled_path_b_explicit_weight_without_total_allocates_nothing_child() {
     marker("disabled-b");
     pin_layout();
-    assert_eq!(cell_counters(), GateCounters::default(), "no total: ungated");
+    assert_eq!(
+        cell_counters(),
+        GateCounters::default(),
+        "no total: ungated"
+    );
     let running = start_running(WorkRole::Server {
         explicit_weight: Some(weight(1)),
     })
@@ -148,7 +156,11 @@ async fn late_activation_gates_the_same_running_client_root_child() {
     marker("late-activation");
     pin_layout();
     ProgramBudget::install(totals(None, Some(4))).expect("the thread total installs");
-    assert_eq!(cell_counters(), GateCounters::default(), "the child starts ungated");
+    assert_eq!(
+        cell_counters(),
+        GateCounters::default(),
+        "the child starts ungated"
+    );
     let client = start_running(WorkRole::Client).await;
     // The Client booted while the gate was inactive: nothing gated yet.
     assert_eq!(cell_counters(), GateCounters::default(), "no gate yet");
@@ -170,8 +182,7 @@ async fn late_activation_gates_the_same_running_client_root_child() {
         "the running Client root registered once, on its first gated poll"
     );
     assert_eq!(
-        after.grants,
-        snapshot.grants,
+        after.grants, snapshot.grants,
         "the Host-lane stop poll never grants a Worker dispatch"
     );
     assert_eq!(after.allocations, 1, "no re-activation");
@@ -225,7 +236,11 @@ async fn unequal_worker_cost_polls_settle_through_the_real_generation_child() {
     marker("unequal-cost");
     pin_layout();
     ProgramBudget::install(totals(None, Some(4))).expect("the thread total installs");
-    assert_eq!(cell_counters(), GateCounters::default(), "the child starts ungated");
+    assert_eq!(
+        cell_counters(),
+        GateCounters::default(),
+        "the child starts ungated"
+    );
     // The role announces, then parks on the run signal so the spawn
     // returns (and commits the route) BEFORE any Worker poll exists. The
     // delta channel carries `after - before` out of the role body.
@@ -239,9 +254,7 @@ async fn unequal_worker_cost_polls_settle_through_the_real_generation_child() {
         },
         move |stop: Stop, mut ready: Ready<()>| async move {
             ready.announce(Ok(()));
-            run_rx
-                .await
-                .expect("the test sends the run signal");
+            run_rx.await.expect("the test sends the run signal");
             // Inside the SAME Host poll, on the HOST thread: snapshot the
             // whole-cell service, pin this thread's clock, settle one
             // covered Worker poll of exactly five ticks.
@@ -285,7 +298,10 @@ async fn unequal_worker_cost_polls_settle_through_the_real_generation_child() {
         after.registrations, 2,
         "the Host root and the Worker descendant each registered once"
     );
-    assert_eq!(after.grants, 1, "Worker dispatches only; Host polls never grant");
+    assert_eq!(
+        after.grants, 1,
+        "Worker dispatches only; Host polls never grant"
+    );
     joins(running).await;
 }
 
@@ -314,10 +330,12 @@ async fn the_account_cap_refusal_surfaces_typed_before_any_root_poll_child() {
     // 63 more accepted weighted Servers: all 64 accounts staged.
     let mut running = Vec::new();
     for _ in 0..63 {
-        running.push(start_running(WorkRole::Server {
-            explicit_weight: Some(weight(1)),
-        })
-        .await);
+        running.push(
+            start_running(WorkRole::Server {
+                explicit_weight: Some(weight(1)),
+            })
+            .await,
+        );
     }
     let snapshot = cell_counters();
     assert_eq!(snapshot.allocations, 1, "one activation for all 64");
@@ -384,7 +402,11 @@ async fn a_cancelled_boot_receiver_releases_the_cap_reservation_child() {
     marker("boot-cancel");
     pin_layout();
     ProgramBudget::install(totals(None, Some(4))).expect("the thread total installs");
-    assert_eq!(cell_counters(), GateCounters::default(), "the child starts ungated");
+    assert_eq!(
+        cell_counters(),
+        GateCounters::default(),
+        "the child starts ungated"
+    );
     // The witness stays alive the WHOLE test: with the witness running,
     // `finalize_drain` can never reset the activation cell before the
     // counters are inspected.
@@ -395,14 +417,19 @@ async fn a_cancelled_boot_receiver_releases_the_cap_reservation_child() {
     // 62 more accepted weighted Servers: with the witness, 63 running.
     let mut running = Vec::new();
     for _ in 0..62 {
-        running.push(start_running(WorkRole::Server {
-            explicit_weight: Some(weight(1)),
-        })
-        .await);
+        running.push(
+            start_running(WorkRole::Server {
+                explicit_weight: Some(weight(1)),
+            })
+            .await,
+        );
     }
     let before = cell_counters();
     assert_eq!(before.allocations, 1, "one activation for all 63");
-    assert_eq!(before.grants, 0, "no Worker dispatch: Host polls never grant");
+    assert_eq!(
+        before.grants, 0,
+        "no Worker dispatch: Host polls never grant"
+    );
     // The 64th reservation: the role drops its Ready sender without any
     // announcement — the boot is cancelled at the REAL boot receiver.
     let outcome = spawn_with_role(
@@ -474,7 +501,11 @@ async fn a_cancelled_boot_receiver_releases_the_cap_reservation_child() {
         before.allocations,
         "the refusal moved no activation"
     );
-    assert_eq!(cell_counters().grants, before.grants, "the refusal never granted");
+    assert_eq!(
+        cell_counters().grants,
+        before.grants,
+        "the refusal never granted"
+    );
     for role in running {
         joins(role).await;
     }
@@ -507,7 +538,11 @@ async fn stop_join_restart_at_total_four_sizes_to_the_configured_total_child() {
     // NO pin_layout() here: the scenario exercises the ACTUAL configured
     // T=4 sizing, not the pinned (1, 2) private test layout.
     ProgramBudget::install(totals(None, Some(4))).expect("the thread total installs");
-    assert_eq!(cell_counters(), GateCounters::default(), "the child starts ungated");
+    assert_eq!(
+        cell_counters(),
+        GateCounters::default(),
+        "the child starts ungated"
+    );
     let witness = start_running(WorkRole::Server {
         explicit_weight: Some(weight(1)),
     })
@@ -525,8 +560,15 @@ async fn stop_join_restart_at_total_four_sizes_to_the_configured_total_child() {
         "the installed T=4 sized the generation"
     );
     assert_eq!(booted.allocations, 1, "one activation");
-    assert_eq!(booted.grants, 0, "no Worker dispatch: Host polls never grant");
-    assert_eq!(work::active_roots(), 2, "witness + target: exactly two live roots");
+    assert_eq!(
+        booted.grants, 0,
+        "no Worker dispatch: Host polls never grant"
+    );
+    assert_eq!(
+        work::active_roots(),
+        2,
+        "witness + target: exactly two live roots"
+    );
     joins(first).await;
     let stopped = cell_counters();
     assert_eq!(stopped.allocations, 1, "the join did not re-activate");
@@ -537,8 +579,14 @@ async fn stop_join_restart_at_total_four_sizes_to_the_configured_total_child() {
     })
     .await;
     let restarted = cell_counters();
-    assert_eq!(restarted.allocations, 1, "the active gate never re-allocates");
-    assert_eq!(restarted.grants, 0, "still zero Worker grants after the restart");
+    assert_eq!(
+        restarted.allocations, 1,
+        "the active gate never re-allocates"
+    );
+    assert_eq!(
+        restarted.grants, 0,
+        "still zero Worker grants after the restart"
+    );
     assert_eq!(
         work::active_roots(),
         2,

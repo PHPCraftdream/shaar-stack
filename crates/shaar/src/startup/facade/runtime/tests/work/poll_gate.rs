@@ -17,9 +17,9 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
 use crate::network::observe::SinkContext;
-use crate::startup::facade::budget::{ActivationCell, Owner, WorkRoute, now};
-use crate::startup::facade::budget::{set_test_clock, BudgetError, MAX_WORK_TASKS};
 use crate::startup::facade::WorkLane;
+use crate::startup::facade::budget::{ActivationCell, Owner, WorkRoute, now};
+use crate::startup::facade::budget::{BudgetError, MAX_WORK_TASKS, set_test_clock};
 
 const UNIT: u128 = 1u128 << 64;
 
@@ -177,7 +177,11 @@ fn self_waking_panic_poll_settles_measured_charge_above_reservation() {
     // answer nothing, proving the unwind left no live lease behind.
     cell.retire(route.owner);
     drop(gated);
-    assert_eq!(cell.service_of(route.owner), None, "freed after the retire and the drop");
+    assert_eq!(
+        cell.service_of(route.owner),
+        None,
+        "freed after the retire and the drop"
+    );
 }
 
 /// Both disabled paths allocate no scheduler world IN A LOCAL CELL: a cell
@@ -571,9 +575,7 @@ fn pre_start_wake_alone_is_consumed_and_grants_the_loser_once() {
     let cell = Arc::new(ActivationCell::new(1));
     let route = server_route(&cell, 12, 1);
     cell.commit(route.owner);
-    let handle = cell
-        .register(&route, WorkLane::Worker)
-        .expect("registered");
+    let handle = cell.register(&route, WorkLane::Worker).expect("registered");
     let guard = match cell.acquire(&handle, WorkLane::Worker, Waker::noop()) {
         Poll::Ready(guard) => guard,
         Poll::Pending => panic!("the only queued task is selected immediately"),

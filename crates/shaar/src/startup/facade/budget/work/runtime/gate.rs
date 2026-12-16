@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::task::Waker;
 
 use super::super::super::GateWaker;
-use super::super::TaskId;
 use super::super::super::{MAX_WORK_TASKS, Owner, State, TaskSlot, WorkLane};
+use super::super::TaskId;
 use super::{TaskRec, WorkGate, lane_worker, next_generation};
 
 impl WorkGate {
