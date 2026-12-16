@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 """Exact Yggdrasil closure that P10 leaf 2a adds to the approved route.
 
-Historical identities and edges were read from the Linux and Windows graph
-jobs (CI run 42068466717). The four direct shaar-ygg declarations are reviewed
-additions awaiting CI evidence. The closure is all or nothing.
+Historical identities and edges were read from the Linux and Windows graph jobs (CI run 42068466717).
+The four direct shaar-ygg declarations are reviewed additions awaiting CI evidence. The closure is all or nothing.
 """
 import json
 
@@ -114,6 +113,7 @@ METADATA_EDGES = frozenset({
     (('shaar-ygg', '0.1.0'), ('noq-udp', '1.3.0')),
     (('shaar-ygg', '0.1.0'), ('tokio', '1.54.1')),
     (('shaar-ygg-core', '0.1.0'), ('zeroize', '1.9.1')),
+    (('shaar-platform', '0.1.0'), ('libc', '0.2.191')),
     (('time', '0.3.55'), ('libc', '0.2.191')),
     (('tokio', '1.54.1'), ('parking_lot', '0.12.5')),
     (('tracing-subscriber', '0.3.20'), ('time', '0.3.55')),
