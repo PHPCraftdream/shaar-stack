@@ -144,7 +144,12 @@ fn live_inner() -> Mapping {
     inner_grant(Some(Instant::now() + LIFETIME))
 }
 
-fn budget(first_wait: Duration, seconds: u64, max_packets: u32, max_out_bytes: u32) -> AttemptBudget {
+fn budget(
+    first_wait: Duration,
+    seconds: u64,
+    max_packets: u32,
+    max_out_bytes: u32,
+) -> AttemptBudget {
     AttemptBudget {
         max_packets,
         max_out_bytes,
@@ -250,8 +255,16 @@ async fn natpmp_only_outer_hop_is_tried_after_pcp_unsupported_version() {
         .iter()
         .find(|request| !is_pcp(request) && request.len() == 12)
         .expect("the outer NAT-PMP map request was sent");
-    assert_eq!(&natpmp[4..6], &P1.to_be_bytes(), "the shifted internal port");
-    assert_eq!(&natpmp[6..8], &PORT.to_be_bytes(), "the key-ordered suggested port");
+    assert_eq!(
+        &natpmp[4..6],
+        &P1.to_be_bytes(),
+        "the shifted internal port"
+    );
+    assert_eq!(
+        &natpmp[6..8],
+        &PORT.to_be_bytes(),
+        "the key-ordered suggested port"
+    );
 }
 
 #[tokio::test]
@@ -294,7 +307,10 @@ async fn a_bounded_silent_hop_is_no_mapping_service() {
     )
     .await;
     assert_eq!(outcome, ChainOutcome::NoMappingService);
-    assert!(gateway.requests().len() <= 16, "the packet budget bounds the silence");
+    assert!(
+        gateway.requests().len() <= 16,
+        "the packet budget bounds the silence"
+    );
 }
 
 #[tokio::test]
@@ -331,7 +347,10 @@ async fn the_packet_budget_is_enforced() {
 #[tokio::test]
 async fn a_missing_inner_grant_sends_zero_packets() {
     let gateway = fake(|request| vec![pcp_answer(request, 0, 50_003)], false).await;
-    for inner in [inner_grant(None), inner_grant(Some(Instant::now() - LIFETIME))] {
+    for inner in [
+        inner_grant(None),
+        inner_grant(Some(Instant::now() - LIFETIME)),
+    ] {
         let outcome = next_gateway(
             first_gateway(),
             &inner,
@@ -362,7 +381,10 @@ async fn a_public_hop_is_a_public_boundary_before_any_packet() {
         NONCE,
     )
     .await;
-    assert_eq!(outcome, ChainOutcome::PublicBoundary(Ipv4Addr::new(203, 0, 113, 7)));
+    assert_eq!(
+        outcome,
+        ChainOutcome::PublicBoundary(Ipv4Addr::new(203, 0, 113, 7))
+    );
 }
 
 #[tokio::test]

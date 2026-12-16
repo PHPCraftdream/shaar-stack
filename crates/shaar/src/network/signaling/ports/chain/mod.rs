@@ -76,7 +76,9 @@ impl Spend {
 
     fn record(&mut self, length: usize) {
         self.packets += 1;
-        self.bytes = self.bytes.saturating_add(u32::try_from(length).unwrap_or(u32::MAX));
+        self.bytes = self
+            .bytes
+            .saturating_add(u32::try_from(length).unwrap_or(u32::MAX));
     }
 }
 
@@ -169,7 +171,12 @@ pub(crate) async fn next_gateway(
     {
         Attempt::Done(Ok(granted)) => {
             let external = external_address(&socket, &budget, &mut spend).await;
-            return mapped(&first, &outer, natpmp_mapping(p1, granted, external, nonce), inner);
+            return mapped(
+                &first,
+                &outer,
+                natpmp_mapping(p1, granted, external, nonce),
+                inner,
+            );
         }
         Attempt::Done(Err(code)) => {
             return ChainOutcome::Refused {
@@ -189,7 +196,16 @@ pub(crate) async fn next_gateway(
     let Some(left) = budget.deadline.checked_duration_since(Instant::now()) else {
         return ChainOutcome::SilentHop;
     };
-    match upnp::map(outer.upnp, outer.bind, outer.client, (p1, port), lifetime, left).await {
+    match upnp::map(
+        outer.upnp,
+        outer.bind,
+        outer.client,
+        (p1, port),
+        lifetime,
+        left,
+    )
+    .await
+    {
         Ok((igd, external_port, external_ip, lease)) => {
             let mapping = Mapping {
                 protocol: Protocol::Upnp,
@@ -205,12 +221,10 @@ pub(crate) async fn next_gateway(
             };
             mapped(&first, &outer, mapping, inner)
         }
-        Err(MapError::Refused(code)) => {
-            ChainOutcome::Refused {
-                protocol: Protocol::Upnp,
-                code,
-            }
-        }
+        Err(MapError::Refused(code)) => ChainOutcome::Refused {
+            protocol: Protocol::Upnp,
+            code,
+        },
         // The gateway spoke but offers no mapping service this chain can use.
         Err(MapError::Unsupported) => ChainOutcome::NoMappingService,
         Err(_) => ChainOutcome::SilentHop,

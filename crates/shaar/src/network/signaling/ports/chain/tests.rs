@@ -11,7 +11,11 @@ const NONCE: [u8; 12] = [9; 12];
 fn outer_pcp_request_carries_the_shifted_predecessor_tuple() {
     let request = request::pcp(IpAddr::V4(A), &NONCE, 40_001, 48_896, 7200);
     assert_eq!(request.len(), 60);
-    assert_eq!(&request[..8], &[2, 1, 0, 0, 0, 0, 0x1c, 0x20], "version, MAP opcode, lifetime 7200");
+    assert_eq!(
+        &request[..8],
+        &[2, 1, 0, 0, 0, 0, 0x1c, 0x20],
+        "version, MAP opcode, lifetime 7200"
+    );
     assert_eq!(
         &request[8..24],
         &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 100, 64, 7, 9],
@@ -58,8 +62,16 @@ fn outer_igd_add_names_the_predecessor_as_internal_client() {
 #[test]
 fn the_suggested_external_port_is_the_key_ordered_port_not_the_inner_grant() {
     let pcp = request::pcp(IpAddr::V4(A), &NONCE, 40_001, 48_896, 7200);
-    assert_eq!(pcp[40..42], 40_001_u16.to_be_bytes(), "internal: the predecessor's grant");
-    assert_eq!(pcp[42..44], 48_896_u16.to_be_bytes(), "suggested: the key-ordered port");
+    assert_eq!(
+        pcp[40..42],
+        40_001_u16.to_be_bytes(),
+        "internal: the predecessor's grant"
+    );
+    assert_eq!(
+        pcp[42..44],
+        48_896_u16.to_be_bytes(),
+        "suggested: the key-ordered port"
+    );
     let natpmp = request::natpmp(40_001, 48_896, 7200);
     assert_eq!(natpmp[4..6], 40_001_u16.to_be_bytes());
     assert_eq!(natpmp[6..8], 48_896_u16.to_be_bytes());

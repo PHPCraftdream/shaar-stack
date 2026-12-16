@@ -55,15 +55,9 @@ pub(crate) enum ChainOutcome {
     /// The outer gateway offers no mapping service, or the packet budget is spent.
     NoMappingService,
     /// The outer gateway refused explicitly in this protocol with this code.
-    Refused {
-        protocol: Protocol,
-        code: u16,
-    },
+    Refused { protocol: Protocol, code: u16 },
     /// Every grant of the chain is held, ordered inside-out.
-    Mapped {
-        depth: u8,
-        grants: Vec<ChainGrant>,
-    },
+    Mapped { depth: u8, grants: Vec<ChainGrant> },
 }
 
 /// The bounded attempt budget of one outer step: counters of the datagrams sent

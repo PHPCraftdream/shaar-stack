@@ -372,9 +372,15 @@ pub async fn map_upnp(
     lifetime: Duration,
     budget: Duration,
 ) -> Result<Mapping, MapError> {
-    let (igd, external_port, external_ip, lease_deadline) =
-        upnp::map(gateway.upnp, gateway.local, gateway.local, (port, port), lifetime, budget)
-            .await?;
+    let (igd, external_port, external_ip, lease_deadline) = upnp::map(
+        gateway.upnp,
+        gateway.local,
+        gateway.local,
+        (port, port),
+        lifetime,
+        budget,
+    )
+    .await?;
     Ok(Mapping {
         protocol: Protocol::Upnp,
         internal_port: port,
