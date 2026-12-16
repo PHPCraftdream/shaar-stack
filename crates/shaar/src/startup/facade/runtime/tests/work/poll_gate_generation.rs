@@ -23,7 +23,7 @@ use super::super::super::{Ready, Running, Stop, spawn_with_role};
 use super::super::{WAIT, marker, pin_layout, run_child};
 use super::wait_active_roots;
 use crate::network::observe::SinkContext;
-use crate::startup::facade::budget::{GateCounters, set_test_clock};
+use crate::startup::facade::budget::{GateCounters, Owner, set_test_clock};
 use crate::startup::facade::runtime::generation::work;
 use crate::startup::facade::{ProgramBudget, SdkError, WorkLane, WorkRole};
 
@@ -278,5 +278,60 @@ async fn gate_parked_role_stages_and_settles_on_the_reset_generation_child() {
             .expect("the target joins in time")
             .is_ok(),
         "the target ended cleanly"
+    );
+}
+
+/// A Server that ends on its own frees its work account when `wait`
+/// reports the end: no stop request and no handle drop are involved, so
+/// finished Servers can never fill the 64-account cap.
+#[test]
+fn a_server_that_ends_on_its_own_frees_its_account_at_wait() {
+    let name = child_name("a_server_that_ends_on_its_own_frees_its_account_at_wait");
+    run_child(&name, "self-end");
+}
+
+#[tokio::test]
+#[ignore = "runs only as a spawned child process"]
+async fn a_server_that_ends_on_its_own_frees_its_account_at_wait_child() {
+    marker("self-end");
+    pin_layout();
+    ProgramBudget::install(totals(None, Some(4))).expect("the thread total installs");
+    // The witness keeps the generation and its cell alive; it is instance 1.
+    let mut witness = start_witness().await;
+    let mut ending = spawn_with_role(
+        "gate-self-end",
+        None,
+        WorkRole::Server {
+            explicit_weight: Some(weight(1)),
+        },
+        move |_stop: Stop, mut ready: Ready<()>| async move {
+            ready.announce(Ok(()));
+            Ok(())
+        },
+    )
+    .await
+    .expect("the self-ending Server starts");
+    assert!(
+        tokio::time::timeout(WAIT, ending.wait())
+            .await
+            .expect("the role ends in time")
+            .is_ok(),
+        "the role ended cleanly"
+    );
+    assert!(
+        work::service_of(Owner::Server(1)).is_some(),
+        "the witness account is live"
+    );
+    assert!(
+        work::service_of(Owner::Server(2)).is_none(),
+        "the Server that ended on its own freed its account at wait"
+    );
+    witness.request_stop();
+    assert!(
+        tokio::time::timeout(WAIT, witness.wait())
+            .await
+            .expect("the witness joins in time")
+            .is_ok(),
+        "the witness ended cleanly"
     );
 }

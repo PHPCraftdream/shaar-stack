@@ -22,7 +22,7 @@ pub(crate) use transaction::{
 };
 
 use std::num::NonZeroU32;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::task::{Wake, Waker};
 use std::time::Instant;
 
@@ -414,13 +414,17 @@ pub(crate) use work::runtime::ActivationCell;
 
 impl Wake for GateWaker {
     fn wake(self: Arc<Self>) {
-        self.cell.wake_task(self.id);
+        // A wake that outlives its cell (a reset generation) is inert.
+        if let Some(cell) = self.cell.upgrade() {
+            cell.wake_task(self.id);
+        }
     }
 }
 
-/// The gate waker of one task slot (`Wake` impl above).
+/// The gate waker of one task slot (`Wake` impl above); it holds its cell
+/// weakly, so a retained clone never pins an old generation.
 pub(crate) struct GateWaker {
-    pub(crate) cell: Arc<ActivationCell>,
+    pub(crate) cell: Weak<ActivationCell>,
     pub(crate) id: TaskSlot,
 }
 

@@ -151,11 +151,13 @@ async fn disabled_path_b_explicit_weight_without_total_allocates_nothing_child()
 }
 
 /// Late activation enrolls the SAME running Client root. Oracle: after the
-/// weighted Server boots, exactly ONE activation allocation; the Client's
-/// next (stop) poll is its FIRST gated poll — a HOST-lane poll, so it adds
-/// exactly ONE registration, ZERO grants (grants count Worker dispatches
-/// only), and settles positive measured service on the Client account. A
-/// design that re-staged or re-created the running root fails the deltas.
+/// weighted Server boots, exactly ONE activation allocation and, once both
+/// roots ticked (bounded wait on the live-root count), exactly TWO
+/// registrations: the Client root's first gated poll and the Server root's.
+/// The Client's stop poll then adds no registration and, on the HOST lane,
+/// no grant (grants count Worker dispatches only), and the Client account
+/// holds positive measured service. A design that re-staged or re-created
+/// the running root fails the exact counts.
 #[test]
 fn late_activation_gates_the_same_running_client_root() {
     let name = child_name("late_activation_gates_the_same_running_client_root");
@@ -183,15 +185,22 @@ async fn late_activation_gates_the_same_running_client_root_child() {
     // The stage activated the gate EXACTLY once and created the shared
     // Client account, inheriting the committed Client boot acceptance.
     assert_eq!(cell_counters().allocations, 1, "one activation, never two");
+    // Both roots tick every 10 ms and register on their first gated poll:
+    // wait, bounded, for exactly two live roots (the running Client root
+    // and the new Server root), so no count below depends on tick timing.
+    wait_active_roots(2, "late activation enrolls the running Client root").await;
     let snapshot = cell_counters();
-    // The SAME running root, no restart: its stop poll is the first gated
-    // one — HOST lane, so exactly one registration, never a Worker grant.
+    assert_eq!(
+        snapshot.registrations, 2,
+        "one registration per root, none for a restarted Client"
+    );
+    // The SAME running root, no restart: its stop poll adds no registration
+    // and, on the HOST lane, never a Worker grant.
     joins(client).await;
     let after = cell_counters();
     assert_eq!(
-        after.registrations,
-        snapshot.registrations + 1,
-        "the running Client root registered once, on its first gated poll"
+        after.registrations, 2,
+        "the stop poll of the enrolled Client root registers nothing"
     );
     assert_eq!(
         after.grants, snapshot.grants,

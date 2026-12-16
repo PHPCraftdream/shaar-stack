@@ -255,8 +255,10 @@ impl WorkGate {
         // ONE gate waker per task record, stored here; every later poll
         // turn clones the shared `Arc` OUTSIDE the lock instead of
         // allocating a fresh waker per turn.
+        // The waker holds the cell WEAKLY: a waker an application retains
+        // never pins a reset generation, and the record owns no cycle.
         let gate = Arc::new(Waker::from(Arc::new(GateWaker {
-            cell: Arc::clone(cell),
+            cell: Arc::downgrade(cell),
             id,
         })));
         self.tasks[task_slot] = TaskRec {
@@ -327,6 +329,8 @@ impl WorkGate {
         let mut notify = Vec::new();
         let mut stale = Vec::new();
         let Some(task_slot) = self.task_slot(id) else {
+            // The unused executor waker drops after unlock, never under it.
+            stale.push(outer);
             return (None, notify, stale);
         };
         if let Some(replaced) = self.tasks[task_slot].outer.replace(Arc::clone(&outer)) {
@@ -523,10 +527,18 @@ impl WorkGate {
             return;
         }
         let Some(account_slot) = self.account_slot_opt_of_task(task_slot) else {
+            // The account unregistered while this poll ran: a dropped handle
+            // can no longer cancel, so the settlement reclaims the record.
+            if self.tasks[task_slot].handle_gone {
+                self.reclaim_task_locked(task_slot, stale);
+            }
             return;
         };
         let had_pending = self.tasks[task_slot].pending;
         let retired = self.accounts[account_slot].retired;
+        // A handle dropped during the poll leaves nobody to poll the task
+        // again: its settlement is terminal and frees the slot.
+        let handle_gone = self.tasks[task_slot].handle_gone;
         if is_host {
             // Host lane: no grant, no slot; charge the measured cost.
             self.sched.charge(self.accounts[account_slot].core, cost);
@@ -539,7 +551,7 @@ impl WorkGate {
                 .expect("the grant matches");
             self.sched.settle(grant, cost);
         }
-        let terminal = retired || !pending_request;
+        let terminal = retired || handle_gone || !pending_request;
         if terminal {
             if is_host {
                 // Terminal Ready/unwind: the charge settled above; the Host

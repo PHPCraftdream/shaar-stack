@@ -508,3 +508,59 @@ fn adapter_weight_three_remainder_accumulates_exactly_unit() {
     drop(handle);
     assert_eq!(cell.service_of(route.owner), None, "the account freed");
 }
+
+/// A handle dropped while its poll runs leaves nobody to poll the task
+/// again: the Pending settlement is terminal and frees the only slot, so a
+/// woken, abandoned task can never be granted it again.
+#[test]
+fn a_handle_dropped_while_polling_frees_the_slot_at_a_pending_settlement() {
+    let cell = Arc::new(ActivationCell::new(1));
+    let route = route(&cell, 30, one());
+    let (handle, guard) = granted!(&cell, &route);
+    let waker = guard.gate_waker();
+    let polling = guard.start();
+    // A wake during the poll would requeue the task at a Pending settlement.
+    waker.wake_by_ref();
+    drop(handle);
+    polling.finish_pending();
+    // Panics inside the macro when the abandoned task still holds the slot.
+    let (_next, next_guard) = granted!(&cell, &route);
+    drop(next_guard);
+    assert_eq!(cell.active_roots(), 0, "the abandoned record was reclaimed");
+}
+
+/// A Host record whose account unregistered while its poll ran (retired,
+/// handle dropped) is reclaimed by the settlement; nothing else could.
+#[test]
+fn a_host_record_of_an_unregistered_account_is_reclaimed_at_its_settlement() {
+    let cell = Arc::new(ActivationCell::new(1));
+    let route = route(&cell, 31, one());
+    let handle = cell.register(&route, WorkLane::Host).expect("registered");
+    let guard = match cell.acquire(&handle, WorkLane::Host, Waker::noop()) {
+        Poll::Ready(guard) => guard,
+        Poll::Pending => panic!("the Host lane is never queued"),
+    };
+    let polling = guard.start();
+    assert!(polling.won(), "the Host poll started");
+    cell.retire(route.owner);
+    drop(handle);
+    polling.finish_pending();
+    assert_eq!(cell.active_roots(), 0, "the Host record was reclaimed");
+}
+
+/// A gate waker an application keeps holds its cell weakly: it never pins
+/// a reset generation, and waking it after the cell is gone is inert.
+#[test]
+fn a_retained_gate_waker_does_not_pin_the_cell() {
+    let cell = Arc::new(ActivationCell::new(1));
+    let route = route(&cell, 32, one());
+    let (handle, guard) = granted!(&cell, &route);
+    let retained = guard.gate_waker();
+    drop(guard);
+    drop(handle);
+    drop(route);
+    let weak = Arc::downgrade(&cell);
+    drop(cell);
+    assert!(weak.upgrade().is_none(), "no waker keeps the cell alive");
+    retained.wake_by_ref();
+}

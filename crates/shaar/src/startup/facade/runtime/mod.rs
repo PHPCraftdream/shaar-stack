@@ -157,7 +157,11 @@ impl<R> Running<R> {
     /// cancel-safe: YES — a dropped call is resumed by the next one, which
     /// returns the original outcome.
     pub(super) async fn wait(&mut self) -> Result<(), SdkError> {
-        if !self.receive_outcome().await {
+        let received = self.receive_outcome().await;
+        // The role is over (stopped, ended on its own or unwound): its work
+        // account is freed now, not only at the stop request or the drop.
+        generation::work::retire(self.retire.as_ref());
+        if !received {
             return Err(SdkError::Closed);
         }
         let joined = if let Some(taken) = self.join_taken {
