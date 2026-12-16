@@ -6,6 +6,9 @@ use crate::config::{ConfigError, ValidationKind};
 const SERVER: &str = "## Sha'ar Server configuration\n## keep me\ntarget: 127.0.0.1:8080\nkey_file:: server.key\nallowlist_path:: allowed.txt\n";
 const CLIENT: &str = "## client file\nserver:: d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a\nserver_address:: 198.51.100.8:49152\nkey_file:: shaar.key\n";
 
+fn string_of(text: &str, key: &str) -> Option<String> {
+    ktav::parse(text).ok()?.as_object()?.get(key)?.as_str().map(str::to_owned)
+}
 fn invalid(error: ConfigEditError) -> (&'static str, ValidationKind) {
     match error {
         ConfigEditError::Invalid(ConfigError::Validation { field, kind }) => (field, kind),
@@ -13,25 +16,33 @@ fn invalid(error: ConfigEditError) -> (&'static str, ValidationKind) {
     }
 }
 
+
 #[test]
 fn setting_a_value_replaces_it_and_keeps_the_comments() {
     let edited = set_config_value(Role::Server, SERVER, "target", "127.0.0.1:9000").unwrap();
     assert!(edited.contains("## keep me"));
-    assert!(edited.contains("target:: 127.0.0.1:9000"));
+    assert_eq!(string_of(&edited, "target").as_deref(), Some("127.0.0.1:9000"));
     assert!(!edited.contains("8080"));
     assert!(edited.contains("key_file") && edited.contains("allowlist_path"));
     check_config_text(Role::Server, &edited, true).unwrap();
 }
 
 #[test]
+fn digit_only_value_remains_a_string_after_setting() {
+    // Digit-only literals stay strings when edited.
+    let edited = set_config_value(Role::Server, SERVER, "key_file", "123").unwrap();
+    assert_eq!(string_of(&edited, "key_file").as_deref(), Some("123"));
+}
+
+#[test]
 fn setting_an_absent_key_appends_it_once() {
     let edited = set_config_value(Role::Server, SERVER, "fallback", "signal").unwrap();
     assert_eq!(edited.matches("fallback").count(), 1);
-    assert!(edited.contains("fallback:: signal"));
+    assert_eq!(string_of(&edited, "fallback").as_deref(), Some("signal"));
     // Setting it again changes the same line.
     let again = set_config_value(Role::Server, &edited, "fallback", "standby").unwrap();
     assert_eq!(again.matches("fallback").count(), 1);
-    assert!(again.contains("fallback:: standby"));
+    assert_eq!(string_of(&again, "fallback").as_deref(), Some("standby"));
 }
 
 #[test]
@@ -40,7 +51,7 @@ fn a_file_without_its_required_value_can_be_edited_step_by_step() {
     assert!(check_config_text(Role::Server, fresh, true).is_err());
     assert!(check_config_text(Role::Server, fresh, false).is_ok());
     let with_bind = set_config_value(Role::Server, fresh, "bind", "127.0.0.1:7000").unwrap();
-    assert!(with_bind.contains("bind:: 127.0.0.1:7000"));
+    assert_eq!(string_of(&with_bind, "bind").as_deref(), Some("127.0.0.1:7000"));
     let with_target =
         set_config_value(Role::Server, &with_bind, "target", "127.0.0.1:8080").unwrap();
     check_config_text(Role::Server, &with_target, true).unwrap();
@@ -192,7 +203,7 @@ fn unknown_keys_and_control_characters_are_refused_before_any_change() {
 #[test]
 fn unsetting_removes_the_entry_and_is_idempotent() {
     let with_address = set_config_value(Role::Client, CLIENT, "listen", "127.0.0.1:3000").unwrap();
-    assert!(with_address.contains("listen:: 127.0.0.1:3000"));
+    assert_eq!(string_of(&with_address, "listen").as_deref(), Some("127.0.0.1:3000"));
     let without = unset_config_key(Role::Client, &with_address, "listen").unwrap();
     assert!(!without.contains("listen"));
     assert!(without.contains("## client file") && without.contains("server_address"));
@@ -224,10 +235,126 @@ fn the_network_shape_switches_between_public_and_private() {
     assert!(private.contains("target") && private.contains("## keep me"));
     // A key edit keeps a network object that is already there.
     let kept = set_config_value(Role::Server, &public, "fallback", "signal").unwrap();
-    assert!(kept.contains("network: {") && kept.contains("fallback:: signal"));
+    assert!(kept.contains("network: {") && string_of(&kept, "fallback").as_deref() == Some("signal"));
     // The composed shape refuses an explicit bind, so the edit is refused as a file would be.
     let bound = set_config_value(Role::Server, &public, "bind", "127.0.0.1:7000").unwrap_err();
     assert_eq!(invalid(bound), ("bind", ValidationKind::NotApplicable));
+}
+
+/// A hand-formatted Server file: blank lines, comments and odd spacing.
+const SPACED: &str = "## head comment\n\ntarget:    127.0.0.1:8080\n## keep me\nkey_file::   server.key\n\nallowlist_path:: allowed.txt\n";
+const PLAIN: &str =
+    "target: 127.0.0.1:8080\n\n## keep\nkey_file:: server.key\nallowlist_path:: allowed.txt\n";
+/// A `network` object with a comment line inside: ktav cannot patch it in place.
+const COMMENTED_NETWORK: &str = "target: 127.0.0.1:8080\nnetwork: {\n    ## keep this\n    signaling: {\n        bind: 0.0.0.0:0\n    }\n}\nkey_file:: server.key\nallowlist_path:: allowed.txt\n";
+
+#[test]
+fn an_edit_changes_only_the_target_line_in_lf_and_crlf_files() {
+    for eol in ["\n", "\r\n"] {
+        let source = SPACED.replace('\n', eol);
+        let before: Vec<&str> = source.split_inclusive('\n').collect();
+        let out = set_config_value(Role::Server, &source, "target", "127.0.0.1:9000").unwrap();
+        let after: Vec<&str> = out.split_inclusive('\n').collect();
+        assert_eq!(after.len(), before.len(), "one line replaces one line");
+        for (index, (old, new)) in before.iter().zip(&after).enumerate() {
+            if old.starts_with("target") {
+                assert!(new.starts_with("target") && new.ends_with(eol), "line {index}");
+            } else {
+                assert_eq!(old, new, "line {index} is untouched");
+            }
+        }
+        assert_eq!(string_of(&out, "target").as_deref(), Some("127.0.0.1:9000"));
+    }
+}
+
+#[test]
+fn a_bom_and_a_missing_final_line_end_survive_an_edit() {
+    let source =
+        "\u{feff}target: 127.0.0.1:8080\nkey_file:: server.key\nallowlist_path:: allowed.txt";
+    let out = set_config_value(Role::Server, source, "target", "127.0.0.1:9000").unwrap();
+    assert!(out.starts_with('\u{feff}'));
+    assert!(out.ends_with("allowlist_path:: allowed.txt"));
+    assert_eq!(string_of(&out, "target").as_deref(), Some("127.0.0.1:9000"));
+}
+
+#[test]
+fn a_no_op_edit_returns_the_input_byte_identical() {
+    let same = set_config_value(Role::Server, SPACED, "target", "127.0.0.1:8080").unwrap();
+    assert_eq!(same, SPACED);
+    let absent = unset_config_key(Role::Server, SPACED, "fallback").unwrap();
+    assert_eq!(absent, SPACED);
+}
+
+#[tokio::test]
+async fn a_no_op_config_command_reports_unchanged_and_writes_nothing() {
+    let dir = fixture("unchanged");
+    let path = dir.join("server.ktav");
+    let text = format!(
+        "## keep\ntarget:  127.0.0.1:8080\nkey_file:: {}\nallowlist_path:: allowed.txt\n",
+        dir.join("server.key").display()
+    );
+    std::fs::write(&path, &text).unwrap();
+    let set = ConfigAction::Set {
+        key: "target".to_owned(),
+        value: "127.0.0.1:8080".to_owned(),
+    };
+    let result = config_command(Role::Server, &path, set).await.unwrap();
+    assert!(result[0].starts_with("unchanged: "), "{result:?}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    assert!(!dir.join("server.ktav.bak").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_file_that_is_not_ktav_is_refused_as_syntax_before_any_edit() {
+    let broken = "target: {";
+    let set = set_config_value(Role::Server, broken, "bind", "127.0.0.1:1");
+    assert!(matches!(set, Err(ConfigEditError::Syntax)));
+    let unset = unset_config_key(Role::Server, broken, "bind");
+    assert!(matches!(unset, Err(ConfigEditError::Syntax)));
+    let network = set_config_network(Role::Server, broken, NetworkChoice::Public);
+    assert!(matches!(network, Err(ConfigEditError::Syntax)));
+}
+
+#[test]
+fn the_public_network_is_appended_once_with_its_header_and_removed_with_it() {
+    let public = set_config_network(Role::Server, PLAIN, NetworkChoice::Public).unwrap();
+    assert!(public.starts_with(PLAIN), "the earlier bytes are untouched");
+    assert_eq!(public.matches("## Public networks, written by init").count(), 1);
+    assert_eq!(public.matches("network: {").count(), 1);
+    // The same object again is a byte-identical no-op: one object, one header.
+    let twice = set_config_network(Role::Server, &public, NetworkChoice::Public).unwrap();
+    assert_eq!(twice, public);
+    let private = set_config_network(Role::Server, &twice, NetworkChoice::Private).unwrap();
+    assert!(private.starts_with("target: 127.0.0.1:8080\n\n## keep\n"));
+    assert!(!private.contains("network:") && !private.contains("Public networks"));
+    assert_eq!(
+        ktav::parse(&private).unwrap(),
+        ktav::parse(PLAIN).unwrap(),
+        "only the network entry and its header went"
+    );
+}
+
+#[test]
+fn only_the_exact_generated_header_goes_with_the_network_object() {
+    let public = set_config_network(Role::Server, PLAIN, NetworkChoice::Public).unwrap();
+    // A header the user edited stays when the object is removed.
+    let edited = public.replacen("## Public networks, written by init", "## Mine", 1);
+    let private = set_config_network(Role::Server, &edited, NetworkChoice::Private).unwrap();
+    assert!(private.contains("## Mine") && !private.contains("network:"));
+    // A CRLF file does not carry the byte-exact LF header: it stays too.
+    let crlf = public.replace('\n', "\r\n");
+    let private = set_config_network(Role::Server, &crlf, NetworkChoice::Private).unwrap();
+    assert!(private.contains("## Public networks, written by init"));
+    assert!(!private.contains("network:"));
+}
+
+#[test]
+fn a_network_object_with_comment_lines_is_refused_in_place_and_left_alone() {
+    let public = set_config_network(Role::Server, COMMENTED_NETWORK, NetworkChoice::Public);
+    assert!(matches!(public, Err(ConfigEditError::NoLosslessEdit)));
+    let private = set_config_network(Role::Server, COMMENTED_NETWORK, NetworkChoice::Private);
+    assert!(matches!(private, Err(ConfigEditError::NoLosslessEdit)));
 }
 
 #[tokio::test]
@@ -307,11 +434,7 @@ async fn the_config_command_shows_edits_and_checks_a_server_file() {
         done[0].starts_with("updated: ") && done[1].contains(".bak"),
         "{done:?}"
     );
-    assert!(
-        std::fs::read_to_string(&path)
-            .unwrap()
-            .contains("target:: 127.0.0.1:8080")
-    );
+    assert_eq!(string_of(&std::fs::read_to_string(&path).unwrap(), "target").as_deref(), Some("127.0.0.1:8080"));
     assert_eq!(
         std::fs::read_to_string(dir.join("server.ktav.bak")).unwrap(),
         text

@@ -1,10 +1,8 @@
 //! Editing of configuration files for the command line: set, unset or switch the
 //! network shape of one top-level key while every comment of the file survives.
 //!
-//! The file is first normalised by `ktav::format_str` (comments and grouping blanks are
-//! kept, compounds get their block form), so a top-level entry is one line or a block that
-//! ends with `}` or `]` in column 0. The edited text must pass the schema of its role
-//! before it is returned.
+//! The file is edited losslessly in place with `ktav::edit`; untouched source bytes survive.
+//! The edited text must pass the schema of its role before it is returned.
 
 use std::fmt;
 use std::io;
@@ -52,6 +50,8 @@ pub enum ConfigEditError {
     ControlCharacter,
     /// The file is not valid ktav text.
     Syntax,
+    /// The entry cannot be replaced or removed without losing source comments.
+    NoLosslessEdit,
     /// The edited file would be invalid; nothing was changed.
     Invalid(ConfigError),
 }
@@ -62,6 +62,7 @@ impl fmt::Display for ConfigEditError {
             Self::UnknownKey => f.write_str("not an editable setting of this role"),
             Self::ControlCharacter => f.write_str("a value contains a control character"),
             Self::Syntax => f.write_str("the file is not valid ktav text"),
+            Self::NoLosslessEdit => f.write_str("the entry cannot be edited in place (it holds comment lines)"),
             Self::Invalid(error) => write!(f, "the result would be invalid: {error}"),
         }
     }
@@ -107,17 +108,15 @@ pub fn check_config_text(role: Role, text: &str, strict: bool) -> Result<(), Con
 /// The text with the missing half of the `publish_address: encrypted` plus `address_key_file`
 /// pair filled in, so the lenient check still validates every other setting of the file.
 fn pair_completed(text: &str, kind: ValidationKind) -> Option<String> {
-    let normalised = ktav::format_str(text).ok()?;
     match kind {
         ValidationKind::MissingRequired => {
-            let line = format!("address_key_file:: {PLACEHOLDER_KEY_FILE}\n");
-            Some(splice(&normalised, "address_key_file", Some(&line)))
+            let out = put(text, "address_key_file", &ktav::Value::String(PLACEHOLDER_KEY_FILE.into())).ok()?;
+            Some(out)
         }
-        ValidationKind::NotApplicable => Some(splice(
-            &normalised,
-            "publish_address",
-            Some("publish_address: encrypted\n"),
-        )),
+        ValidationKind::NotApplicable => {
+            let out = put(text, "publish_address", &ktav::Value::String("encrypted".into())).ok()?;
+            Some(out)
+        }
         _ => None,
     }
 }
@@ -169,7 +168,7 @@ pub fn set_config_value(
     if value.chars().any(char::is_control) {
         return Err(ConfigEditError::ControlCharacter);
     }
-    edit(role, text, key, Some(format!("{key}:: {value}\n")))
+    edit(role, text, key, Some(value))
 }
 
 /// Removes one top-level key; a missing key is not an error.
@@ -186,94 +185,122 @@ pub fn set_config_network(
     text: &str,
     choice: NetworkChoice,
 ) -> Result<String, ConfigEditError> {
-    let replacement = match choice {
-        NetworkChoice::Public => Some(public_network_text().to_owned()),
-        NetworkChoice::Private => None,
+    let before = ktav::parse(text).map_err(|_| ConfigEditError::Syntax)?;
+    let out = match choice {
+        NetworkChoice::Public => public_network(text, &before)?,
+        NetworkChoice::Private => private_network(text, &before)?,
     };
-    edit(role, text, "network", replacement)
+    check_config_text(role, &out, false).map_err(ConfigEditError::Invalid)?;
+    Ok(out)
+}
+
+/// Replaces the `network` object in place, or appends it with the generated header.
+fn public_network(text: &str, before: &ktav::Value) -> Result<String, ConfigEditError> {
+    let parsed = ktav::parse(public_network_text()).map_err(|_| ConfigEditError::Syntax)?;
+    let network = parsed
+        .as_object()
+        .and_then(|map| map.get("network"))
+        .ok_or(ConfigEditError::Syntax)?;
+    if before
+        .as_object()
+        .is_some_and(|map| map.contains_key("network"))
+    {
+        return put_parsed(text, "network", network);
+    }
+    let inserted = put_parsed(text, "network", network)?;
+    Ok(with_generated_header(text, inserted))
+}
+
+/// Removes the `network` object together with the exact generated header above it.
+fn private_network(text: &str, before: &ktav::Value) -> Result<String, ConfigEditError> {
+    // The header is a pure comment: it goes only when dropping it leaves the parsed
+    // document unchanged, so text inside a verbatim value is never touched.
+    match without_generated_header(text) {
+        Some(trimmed) if ktav::parse(&trimmed).is_ok_and(|after| &after == before) => {
+            drop_parsed(&trimmed, "network")
+        }
+        _ => drop_parsed(text, "network"),
+    }
+}
+
+/// The comment lines `init` writes above the generated `network` object.
+fn generated_header() -> &'static str {
+    let template = public_network_text();
+    &template[..template.find("network:").unwrap_or(0)]
+}
+
+/// Puts the generated header right above the entry that was just appended to `original`.
+fn with_generated_header(original: &str, inserted: String) -> String {
+    let Some(tail) = inserted.strip_prefix(original) else {
+        return inserted;
+    };
+    let body = tail.trim_start_matches(['\r', '\n']);
+    if !body.starts_with("network:") {
+        return inserted;
+    }
+    let at = original.len() + (tail.len() - body.len());
+    let header = if tail.contains("\r\n") {
+        generated_header().replace('\n', "\r\n")
+    } else {
+        generated_header().to_owned()
+    };
+    format!("{}{}{}", &inserted[..at], header, &inserted[at..])
+}
+
+/// `text` without the byte-exact generated header that stands on its own lines directly
+/// above a column-zero `network:` line; `None` when there is no such header (an edited
+/// header, a header with text before it or a CRLF file is left alone).
+fn without_generated_header(text: &str) -> Option<String> {
+    let header = generated_header();
+    let marker = format!("{header}network:");
+    let start = text
+        .match_indices(&marker)
+        .map(|(index, _)| index)
+        .find(|&index| index == 0 || text.as_bytes()[index - 1] == b'\n')?;
+    Some(format!("{}{}", &text[..start], &text[start + header.len()..]))
+}
+
+fn put(text: &str, key: &str, value: &ktav::Value) -> Result<String, ConfigEditError> {
+    ktav::parse(text).map_err(|_| ConfigEditError::Syntax)?;
+    put_parsed(text, key, value)
+}
+
+/// Replaces the value of `key` in place, or appends the key when it is absent.
+fn put_parsed(text: &str, key: &str, value: &ktav::Value) -> Result<String, ConfigEditError> {
+    match ktav::edit::edit_value_segments(text, &[key], value) {
+        Err(ktav::edit::EditError::NotFound) => {
+            ktav::edit::insert_value_segments(text, &[key], value).map_err(refused)
+        }
+        other => other.map_err(refused),
+    }
+}
+
+/// Removes `key`; an absent key leaves the text byte-identical.
+fn drop_parsed(text: &str, key: &str) -> Result<String, ConfigEditError> {
+    match ktav::edit::remove_value_segments(text, &[key]) {
+        Err(ktav::edit::EditError::NotFound) => Ok(text.to_owned()),
+        other => other.map_err(refused),
+    }
+}
+
+/// Every refusal of `ktav::edit` after the absent-key fallback means no lossless patch.
+fn refused(_: ktav::edit::EditError) -> ConfigEditError {
+    ConfigEditError::NoLosslessEdit
 }
 
 fn edit(
     role: Role,
     text: &str,
     key: &str,
-    replacement: Option<String>,
+    replacement: Option<&str>,
 ) -> Result<String, ConfigEditError> {
-    let normalised = ktav::format_str(text).map_err(|_| ConfigEditError::Syntax)?;
-    let out = splice(&normalised, key, replacement.as_deref());
+    ktav::parse(text).map_err(|_| ConfigEditError::Syntax)?;
+    let out = match replacement {
+        Some(value) => put_parsed(text, key, &ktav::Value::String(value.into()))?,
+        None => drop_parsed(text, key)?,
+    };
     check_config_text(role, &out, false).map_err(ConfigEditError::Invalid)?;
     Ok(out)
-}
-
-/// Replaces (or removes, with `None`) the top-level entry `key` of a normalised text, or
-/// appends the replacement when the key is absent.
-fn splice(normalised: &str, key: &str, replacement: Option<&str>) -> String {
-    let lines: Vec<&str> = normalised.split_inclusive('\n').collect();
-    let mut out = String::with_capacity(normalised.len() + 64);
-    match entry_span(&lines, key) {
-        Some((start, end)) => {
-            // The comment header `init` writes above the network object belongs to it.
-            let start = if key == "network" {
-                generated_header_start(&lines, start)
-            } else {
-                start
-            };
-            lines[..start].iter().for_each(|line| out.push_str(line));
-            if let Some(new) = replacement {
-                out.push_str(new);
-            }
-            lines[end..].iter().for_each(|line| out.push_str(line));
-        }
-        None => {
-            out.push_str(normalised);
-            if let Some(new) = replacement {
-                if !out.is_empty() && !out.ends_with('\n') {
-                    out.push('\n');
-                }
-                out.push_str(new);
-            }
-        }
-    }
-    out
-}
-
-/// Moves `start` up over the comment header of the generated public network text, when the
-/// lines right above it are exactly that header.
-fn generated_header_start(lines: &[&str], start: usize) -> usize {
-    let header: Vec<&str> = public_network_text()
-        .lines()
-        .take_while(|line| line.starts_with("##"))
-        .collect();
-    let Some(first) = start.checked_sub(header.len()) else {
-        return start;
-    };
-    let same = lines[first..start]
-        .iter()
-        .zip(&header)
-        .all(|(line, expected)| line.trim_end() == *expected);
-    if same { first } else { start }
-}
-
-/// The lines `[start, end)` of the top-level entry `key`: its own line, or the block up to
-/// the closing `}` / `]` in column 0.
-fn entry_span(lines: &[&str], key: &str) -> Option<(usize, usize)> {
-    let start = lines.iter().position(|line| {
-        line.strip_prefix(key)
-            .is_some_and(|rest| rest.starts_with(':'))
-    })?;
-    let first = lines[start].trim_end();
-    let closer = if first.ends_with('{') {
-        "}"
-    } else if first.ends_with('[') {
-        "]"
-    } else {
-        return Some((start, start + 1));
-    };
-    let end = lines[start + 1..]
-        .iter()
-        .position(|line| line.trim_end() == closer)
-        .map(|offset| start + 1 + offset + 1)?;
-    Some((start, end))
 }
 
 /// Writes `text` to `path` through a temporary file in the same directory and a rename, so
