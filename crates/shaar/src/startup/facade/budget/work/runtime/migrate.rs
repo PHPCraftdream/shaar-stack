@@ -151,7 +151,19 @@ impl WorkGate {
             self.maybe_unregister_locked(from_slot);
             return;
         }
-        let requeue = self.tasks[task_slot].state != State::Idle;
+        // Queue eligibility is the CORE's truth, snapshotted BEFORE the
+        // settle/cancel below mutates it: the replacement re-wakes only a
+        // task the core actually holds queued. A selected-but-unstarted
+        // adapter task (core `Granted`, never classified as queued) is
+        // preserved separately: its outstanding grant refunds at zero and
+        // its selection wake is re-issued on the new account. An idle task —
+        // or an adapter-queued record whose core eligibility already lapsed
+        // with no outstanding grant — stays unwoken. Synchronous reads only
+        // — no await and no executor waker runs under this lock; wakers
+        // leave via `notify`. Polling/Terminal tasks never reach this point.
+        let old_core = self.tasks[task_slot].core;
+        let requeue = self.sched.is_queued(old_core)
+            || self.tasks[task_slot].state == State::Selected;
         if self.tasks[task_slot].state == State::Selected {
             if let Some(grant) = self.tasks[task_slot].grant.take() {
                 // The core replaces the reservation and drops its own
@@ -160,7 +172,6 @@ impl WorkGate {
             }
             self.worker_free += 1;
         }
-        let old_core = self.tasks[task_slot].core;
         self.sched.cancel(old_core);
         let new_core = self
             .sched

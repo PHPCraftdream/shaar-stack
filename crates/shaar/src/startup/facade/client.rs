@@ -229,6 +229,12 @@ impl Client {
         PeerKey::of(&self.identity)
     }
 
+    /// The exact work role descriptor [`Client::start`] stages; crate-private
+    /// so tests exercise the same routing seam without starting the Client.
+    pub(crate) fn work_role(&self) -> WorkRole {
+        WorkRole::ClientKeyed { key: self.key() }
+    }
+
     /// The validated configuration.
     pub fn config(&self) -> &ClientConfig {
         &self.config
@@ -240,11 +246,11 @@ impl Client {
     pub async fn start(self) -> Result<RunningClient, SdkError> {
         let server = self.server();
         // Work routes by the Client's OWN key, never its destination.
-        let own_key = self.key();
+        let role = self.work_role();
         let running = runtime::spawn_with_role(
             "shaar-client",
             self.log_sink.clone(),
-            WorkRole::ClientKeyed { key: own_key },
+            role,
             move |stop, mut ready: Ready<Up>| async move {
                 let mut stop = std::pin::pin!(stop.wait());
                 let outcome = self.drive(&mut stop, &mut ready).await;

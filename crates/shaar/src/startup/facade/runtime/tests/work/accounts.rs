@@ -24,7 +24,7 @@ use crate::startup::facade::budget::installed_client_weight;
 use crate::startup::facade::budget::{ActivationCell, GateCounters, Owner, now, set_test_clock};
 use crate::startup::facade::runtime::generation::work;
 use crate::identity::{Identity, PeerKey};
-use crate::startup::facade::{BudgetError, ProgramBudget, WorkRole};
+use crate::startup::facade::{BudgetError, Client, ProgramBudget, WorkRole};
 
 const UNIT: u128 = 1u128 << 64;
 
@@ -51,35 +51,70 @@ fn settle_exactly(guard: crate::startup::facade::budget::OwnedPollGuard, ticks: 
     set_test_clock(None);
 }
 
-/// ORACLE (case 1): two weight-3 three-tick settlements. A weight-3 grant
-/// reserves `floor(UNIT/3)` with carry 1 (`2^64 = 3q + 1`); the settle of
-/// cost 3 advances two more ticks: `floor((2*UNIT + 1)/3) = 2q + 1`, so one
-/// task settles EXACTLY `q + 2q + 1 = UNIT`. Two tasks on the SAME account
-/// settle `2 * UNIT`; the Client class must never be created or charged.
+/// ORACLE (case 1): two weight-3 three-tick settlements on the PRODUCTION
+/// installed cell (totals T=4 — `sized_to_total` reserves supervisor+host
+/// and gives workers = min(parallelism, ceil((T-2)/2)) = 1, exactly ONE
+/// Worker slot — so the two same-key tasks serialize deterministically).
+/// A weight-3 grant reserves `floor(UNIT/3)` with carry 1 (`2^64 = 3q + 1`);
+/// the settle of cost 3 advances two more ticks: `floor((2*UNIT + 1)/3) =
+/// 2q + 1`, so one task settles EXACTLY `q + 2q + 1 = UNIT`. Two tasks on
+/// the SAME account settle `2 * UNIT`; the Client class must never be
+/// created or charged, and a destination-keyed or per-Client duplicate
+/// account fails the exact counters.
 #[test]
 fn same_key_client_and_server_merge_into_one_weight_three_account() {
+    run_child(
+        &child_name("same_key_client_and_server_merge_into_one_weight_three_account"),
+        "accounts-same-key-merge",
+    );
+}
+
+#[test]
+#[ignore = "runs only as a spawned child process"]
+fn same_key_client_and_server_merge_into_one_weight_three_account_child() {
+    marker("accounts-same-key-merge");
+    pin_layout();
+    ProgramBudget::install(totals(None, Some(4)))
+        .expect("the totals install succeeds");
     let key = [0xB1u8; 32];
-    let cell = Arc::new(ActivationCell::new(2));
-    let server = cell
-        .stage_server_keyed(Some(key), 40, weight(3))
-        .expect("a keyed Server stages");
-    cell.commit(server.owner);
-    let client = cell.stage_client(Some(key));
+    let server = work::admit_role(Some(WorkRole::ServerKeyed {
+        key: PeerKey::of(&Identity::from_seed(key)),
+        explicit_weight: Some(weight(3)),
+    }))
+    .expect("the keyed Server admits")
+    .expect("the explicit-weight Server routes");
+    work::commit(Some(&server));
+    let client = work::admit_role(Some(WorkRole::ClientKeyed {
+        key: PeerKey::of(&Identity::from_seed(key)),
+    }))
+    .expect("the keyed Client admits")
+    .expect("the own-key Client routes");
+    assert_eq!(
+        client.owner, server.owner,
+        "the own-key Client merges into K's single Server account"
+    );
+    work::commit(Some(&client));
+    let cell = Arc::clone(&server.cell);
     let server_task = cell
         .register(&server, WorkLane::Worker)
         .expect("the Server-owned Worker registers");
     let client_task = cell
         .register(&client, WorkLane::Worker)
         .expect("the own-key Client Worker shares the Server account");
+    assert_eq!(cell.counters().allocations, 1, "one activation");
     let server_guard = match cell.acquire(&server_task, WorkLane::Worker, Waker::noop()) {
         Poll::Ready(guard) => guard,
-        Poll::Pending => panic!("slot one was free"),
+        Poll::Pending => panic!("the sole Worker slot granted the Server at once"),
     };
+    assert!(
+        matches!(cell.acquire(&client_task, WorkLane::Worker, Waker::noop()), Poll::Pending),
+        "the Client task queues behind the held slot"
+    );
+    settle_exactly(server_guard, 3, false);
     let client_guard = match cell.acquire(&client_task, WorkLane::Worker, Waker::noop()) {
         Poll::Ready(guard) => guard,
-        Poll::Pending => panic!("slot two was free"),
+        Poll::Pending => panic!("the released slot re-granted the queued Client at once"),
     };
-    settle_exactly(server_guard, 3, false);
     settle_exactly(client_guard, 3, false);
     let counters = cell.counters();
     assert_eq!(counters.registrations, 2, "one registration per task");
@@ -98,32 +133,74 @@ fn same_key_client_and_server_merge_into_one_weight_three_account() {
     drop(client_task);
 }
 
-/// ORACLE (case 2): the keyed Client routes by its OWN key K (the only key
-/// the seam carries — there is no destination parameter here; D exists as a
-/// separate Server account that must stay untouched). Three measured ticks
-/// at weight 3 settle EXACTLY UNIT (see case 1's derivation); the
-/// destination-D account stays at exactly zero and the Client class stays
-/// uncreated. Routing by destination or dumping onto the Client class fails.
+/// ORACLE (case 2): the own-key acceptance goes through the EXACT production
+/// registration seam `Client::start` uses. A REAL Client is built by
+/// `Client::builder` — destination key D, address loopback:9 (never dialed;
+/// the role is never started) — and its crate-private `Client::work_role()`
+/// descriptor — the SAME descriptor `Client::start` stages — is admitted as
+/// `WorkRole::ClientKeyed` through the production
+/// `work::{admit_role, commit}` API on the installed T=4 cell (one Worker
+/// slot). The own key K names a live
+/// keyed Server; three measured ticks at weight 3 settle EXACTLY UNIT (see
+/// case 1's derivation); the destination-D account stays at exactly zero
+/// and the Client class stays uncreated. A routing that used the
+/// DESTINATION key would charge D and fail the zero oracle.
 #[test]
 fn own_key_client_charges_the_key_account_never_the_destination() {
-    let key = [0xB2u8; 32];
-    let cell = Arc::new(ActivationCell::new(1));
-    let server_k = cell
-        .stage_server_keyed(Some(key), 41, weight(3))
-        .expect("the keyed Server stages");
-    cell.commit(server_k.owner);
-    let server_d = cell
-        .stage_server(42, weight(1))
-        .expect("the destination Server stages");
-    cell.commit(server_d.owner);
-    let client = cell.stage_client(Some(key));
-    assert!(
-        client.routable(),
-        "the own-key Client resolves the committed same-key Server"
+    run_child(
+        &child_name("own_key_client_charges_the_key_account_never_the_destination"),
+        "accounts-own-key-seam",
     );
+}
+
+#[test]
+#[ignore = "runs only as a spawned child process"]
+fn own_key_client_charges_the_key_account_never_the_destination_child() {
+    marker("accounts-own-key-seam");
+    pin_layout();
+    ProgramBudget::install(totals(None, Some(4)))
+        .expect("the totals install succeeds");
+    let own = Identity::from_seed([0xB2u8; 32]);
+    let destination = Identity::from_seed([0xD2u8; 32]);
+    let client = Client::builder(own, PeerKey::of(&destination))
+        .server_address("127.0.0.1:9".parse().expect("a literal socket address"))
+        .build()
+        .expect("the Client builds without binding or dialing");
+    // The EXACT role descriptor `Client::start` stages — the Client's OWN
+    // key, never the destination key D the configuration carries.
+    let own_key = client.key();
+    let client_role = client.work_role();
+    assert!(
+        matches!(&client_role, WorkRole::ClientKeyed { key } if *key == own_key),
+        "the work_role descriptor carries the Client's own key"
+    );
+    let server_k = work::admit_role(Some(WorkRole::ServerKeyed {
+        key: own_key,
+        explicit_weight: Some(weight(3)),
+    }))
+    .expect("the own-key Server admits")
+    .expect("the explicit-weight Server routes");
+    work::commit(Some(&server_k));
+    let server_d = work::admit_role(Some(WorkRole::ServerKeyed {
+        key: PeerKey::of(&destination),
+        explicit_weight: Some(weight(1)),
+    }))
+    .expect("the destination Server admits")
+    .expect("the explicit-weight Server routes");
+    work::commit(Some(&server_d));
+    let route = work::admit_role(Some(client_role))
+        .expect("the keyed Client admits")
+        .expect("the own-key Client routes");
+    assert_eq!(
+        route.owner, server_k.owner,
+        "the own-key Client resolves K, never the destination D"
+    );
+    work::commit(Some(&route));
+    let cell = Arc::clone(&server_k.cell);
     let task = cell
-        .register(&client, WorkLane::Worker)
+        .register(&route, WorkLane::Worker)
         .expect("the keyed Client registers onto K's account");
+    assert_eq!(cell.counters().allocations, 1, "one activation");
     let guard = match cell.acquire(&task, WorkLane::Worker, Waker::noop()) {
         Poll::Ready(guard) => guard,
         Poll::Pending => panic!("the only queued task is selected immediately"),
@@ -149,6 +226,11 @@ fn own_key_client_charges_the_key_account_never_the_destination() {
 
 mod migration;
 mod weighted;
+
+/// The production `spawn_with_role` keyed-Server RouteLease lifecycle: the
+/// automatic retirement strictly follows the joined drain of every wrapped
+/// descendant, in an isolated child process.
+mod lifecycle;
 
 /// ORACLE (case 4): a Client whose OWN key names no live Server joins the
 /// shared Client class. The gate activates through an unrelated Server (a
@@ -235,13 +317,19 @@ fn two_clients_with_the_same_own_key_share_one_account() {
 /// same-key Client task polls on K while K retires mid-poll. (1) The
 /// in-flight grant keeps the retired K account alive (its service stays
 /// readable). (2) The wake DURING the poll is preserved: the settlement of
-/// exactly 3 ticks lands on the ORIGINAL account (the Client class later
-/// shows only the NEXT poll's UNIT — a settle misrouted to the class would
-/// leave 4*UNIT), the record migrates to the class as QUEUED, and the
-/// release dispatch re-grants it EXACTLY once (lost wake => no grant;
-/// double grant => counter +2). (3) The next poll charges the class, and
-/// the old account tombstones only after its last grant settled and the
-/// record migrated.
+/// exactly 3 ticks lands on the ORIGINAL account (exactly 3*UNIT at weight
+/// 1), the record migrates to the class, and the release dispatch
+/// re-grants it EXACTLY once (lost wake => no grant; double grant =>
+/// counter +2). ORACLE for the replacement grant: the class account had
+/// been idle at service 0, but K's settle left K at 3*UNIT and K's cancel
+/// raised the core virtual time to that least-contending value
+/// (`note_vtime`), so the class's first wake inherits the virtual-time
+/// floor 3*UNIT (`wake`: `floor = max(service, vtime)`); the replacement
+/// grant adds its own one-tick charge (4*UNIT at weight 1) and the
+/// replacement dispatch increments the grant count by EXACTLY one (not
+/// two). (3) The next poll settles at cost 1 (no further advance) and the
+/// old account tombstones only after its grant settled and the record
+/// migrated.
 #[test]
 fn mid_poll_server_retirement_settles_old_and_routes_new_exactly_once() {
     let key = [0xB7u8; 32];
@@ -283,13 +371,21 @@ fn mid_poll_server_retirement_settles_old_and_routes_new_exactly_once() {
     set_test_clock(None);
     assert_eq!(
         cell.counters().grants,
-        before.grants + 2,
-        "the release dispatch re-granted the migrated queued task exactly once"
+        before.grants + 1,
+        "the replacement dispatch re-granted the migrated queued task exactly once"
     );
     assert_eq!(
         cell.counters().registrations,
         before.registrations,
         "migration never re-registers the record"
+    );
+    // ORACLE: the class inherited K's virtual-time floor 3*UNIT (see the
+    // header derivation) and the replacement grant added its own one-tick
+    // reservation at weight 1.
+    assert_eq!(
+        cell.service_of(Owner::Client),
+        Some(4 * UNIT),
+        "the replacement grant charged floor 3*UNIT plus its own one tick"
     );
     // The next poll routes the NEW account (the shared Client class).
     let guard = match cell.acquire(&task, WorkLane::Worker, Waker::noop()) {
@@ -299,8 +395,8 @@ fn mid_poll_server_retirement_settles_old_and_routes_new_exactly_once() {
     settle_exactly(guard, 1, false);
     assert_eq!(
         cell.service_of(Owner::Client),
-        Some(UNIT),
-        "only the post-migration poll charged the class (no double settle)"
+        Some(4 * UNIT),
+        "a cost-1 settle replaces the reservation one-for-one: no double settle"
     );
     assert_eq!(
         cell.service_of(server.owner),
@@ -447,3 +543,148 @@ async fn clients_only_generation_keeps_gate_counters_exactly_zero_child() {
         "the running role ended cleanly"
     );
 }
+
+// --- Install atomicity, keyed lifecycle.
+
+/// ORACLE (equal-total weight install after Client account creation,
+/// child): the shared Client class is created at the default weight 1; a
+/// later conflicting weight cannot be applied because the core scheduler
+/// has NO reweight — the live weight-1 Client account is a hard conflict,
+/// refused TYPED `ConflictingClientWeight` at the exact validation seam
+/// the equal-total install path calls (`set_client_weight` under the
+/// `WORK` lock), and the typed error propagates untranslated through the
+/// full `ProgramBudget::install_with_client_weight`, which
+/// fails atomically: no weight installs, the refused totals/weight state
+/// is unchanged, and the equal-weight install still succeeds afterwards.
+#[test]
+fn conflicting_weight_install_after_client_account_creation_is_atomic() {
+    run_child(
+        &child_name("conflicting_weight_install_after_client_account_creation_is_atomic"),
+        "accounts-weight-after-client",
+    );
+}
+
+#[test]
+#[ignore = "runs only as a spawned child process"]
+fn conflicting_weight_install_after_client_account_creation_is_atomic_child() {
+    marker("accounts-weight-after-client");
+    pin_layout();
+    ProgramBudget::install(totals(None, Some(4)))
+        .expect("the totals-only install succeeds");
+    let server = work::admit_role(Some(WorkRole::ServerKeyed {
+        key: PeerKey::of(&Identity::from_seed([0xCCu8; 32])),
+        explicit_weight: Some(weight(1)),
+    }))
+    .expect("the keyed Server admits")
+    .expect("the explicit-weight Server routes");
+    work::commit(Some(&server));
+    let client_route = work::admit_role(Some(WorkRole::ClientKeyed {
+        key: PeerKey::of(&Identity::from_seed([0xCDu8; 32])),
+    }))
+    .expect("the unmatched keyed Client admits")
+    .expect("the unmatched keyed Client routes");
+    assert_eq!(
+        client_route.owner,
+        Owner::Client,
+        "the unmatched keyed Client resolves the shared class"
+    );
+    work::commit(Some(&client_route));
+    let cell = Arc::clone(&server.cell);
+    assert_eq!(cell.counters().allocations, 1, "one activation");
+    // The typed refusal at the reconfiguration seam: a created Client-class
+    // account at weight 1 conflicts with weight 2 (no core reweight).
+    let error = cell
+        .set_client_weight(weight(2))
+        .expect_err("a created Client account cannot be reweighted");
+    assert!(
+        matches!(error, BudgetError::ConflictingClientWeight),
+        "the typed refusal surfaces at the seam: {error:?}"
+    );
+    // The full program-level install is refused TYPED and atomic: neither
+    // the totals nor any weight installs — the runtime refusal propagates
+    // through the transaction untranslated.
+    let error = ProgramBudget::install_with_client_weight(totals(None, Some(4)), weight(2))
+        .expect_err("the conflicting weight install is refused");
+    assert!(
+        matches!(error, BudgetError::ConflictingClientWeight),
+        "the typed refusal surfaces through the install: {error:?}"
+    );
+    assert_eq!(
+        installed_client_weight(),
+        None,
+        "the refused install left no weight installed"
+    );
+    // The equal-weight install still succeeds afterwards: nothing was
+    // mutated by the refusal.
+    ProgramBudget::install_with_client_weight(totals(None, Some(4)), weight(1))
+        .expect("the equal-weight install shares after the refusal");
+    assert_eq!(
+        installed_client_weight(),
+        Some(weight(1)),
+        "the weight installed only through the equal install"
+    );
+}
+
+/// ORACLE (failed-totals atomicity with a FRESH candidate weight, child):
+/// the previous conflicting-install regression only exercised failures
+/// against an ALREADY-INSTALLED Client weight or a CREATED Client account.
+/// Here the FIRST install is totals-only (no weight installed yet, no Client
+/// account created), and the CONFLICT is invalid totals T=6 carrying a fresh
+/// weight 2. The refusal must be TYPED `ConflictingProgramThreads` and
+/// ATOMIC: `installed_client_weight` stays None (the fresh candidate weight
+/// never published) and the totals stay T=4, proven by an equal-total
+/// T=4 weight-2 install succeeding afterwards (static reads Some(2)) and a
+/// T=6 totals-only install still refusing typed.
+#[test]
+fn failed_totals_install_with_fresh_weight_publishes_nothing() {
+    run_child(
+        &child_name("failed_totals_install_with_fresh_weight_publishes_nothing"),
+        "accounts-fresh-weight-totals-conflict",
+    );
+}
+
+#[test]
+#[ignore = "runs only as a spawned child process"]
+fn failed_totals_install_with_fresh_weight_publishes_nothing_child() {
+    marker("accounts-fresh-weight-totals-conflict");
+    pin_layout();
+    // Totals-only install: no Client weight installed, no Client account.
+    ProgramBudget::install(totals(None, Some(4)))
+        .expect("the totals-only install succeeds");
+    assert_eq!(
+        installed_client_weight(),
+        None,
+        "the totals-only install published no Client weight"
+    );
+    // The conflicting-totals install carries a FRESH candidate weight: the
+    // refusal is typed on the totals and the weight must not publish.
+    let error =
+        ProgramBudget::install_with_client_weight(totals(None, Some(6)), weight(2))
+            .expect_err("the conflicting totals are refused");
+    assert!(
+        matches!(error, BudgetError::ConflictingProgramThreads),
+        "the typed totals refusal surfaces: {error:?}"
+    );
+    assert_eq!(
+        installed_client_weight(),
+        None,
+        "the failed install published neither the candidate weight nor totals"
+    );
+    // The equal-total T=4 install with the same weight succeeds: the failed
+    // attempt mutated nothing, and the weight installs only now.
+    ProgramBudget::install_with_client_weight(totals(None, Some(4)), weight(2))
+        .expect("the equal-total install succeeds after the refusal");
+    assert_eq!(
+        installed_client_weight(),
+        Some(weight(2)),
+        "the weight installed only through the equal-total install"
+    );
+    // The totals stayed T=4 throughout: the T=6 install is still refused.
+    let error = ProgramBudget::install(totals(None, Some(6)))
+        .expect_err("the totals remain 4 after the failed attempt");
+    assert!(
+        matches!(error, BudgetError::ConflictingProgramThreads),
+        "the totals were never clobbered by the failed install: {error:?}"
+    );
+}
+

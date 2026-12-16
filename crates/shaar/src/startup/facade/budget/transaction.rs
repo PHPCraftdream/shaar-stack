@@ -29,7 +29,7 @@ pub(crate) fn attach_builder_budget(
 ) -> Result<Option<ServerBudget>, BudgetError> {
     let mut state = BudgetState::lock();
     let (_, registered) =
-        commit_install_and_attach(&mut state, explicit, slow, totals, weight, Some(key), false)?;
+        commit_install_and_attach(&mut state, explicit, slow, totals, weight, Some(key), false, None)?;
     Ok(registered)
 }
 
@@ -55,6 +55,9 @@ pub(crate) fn attach_builder_budget(
 /// builder default or the configured `weight`; ignored when `explicit`
 /// carries its own). `key: None` marks an install-only transaction: no
 /// registration, no uncapped-build mark (an install is not a Server build).
+/// `client_weight` is the EXPLICITLY installed Client-class weight of an
+/// install carrying one; it is applied (and its static published) only
+/// inside the validated runtime install, never staged before it.
 pub(super) fn commit_install_and_attach(
     state: &mut BudgetState,
     explicit: Option<(ProgramBudget, u32)>,
@@ -63,6 +66,7 @@ pub(super) fn commit_install_and_attach(
     weight: u32,
     key: Option<&PeerKey>,
     client_weight_changed: bool,
+    client_weight: Option<NonZeroU32>,
 ) -> Result<(Option<ProgramBudget>, Option<ServerBudget>), BudgetError> {
     // ---- validation phase: no persistent mutation ----
     if explicit.as_ref().is_some_and(|(_, weight)| *weight == 0) || weight == 0 {
@@ -183,6 +187,7 @@ pub(super) fn commit_install_and_attach(
             threads,
             totals.is_some(),
             client_weight_changed,
+            client_weight,
         )?;
         return Ok((Some(process), None));
     }
@@ -199,6 +204,7 @@ pub(super) fn commit_install_and_attach(
                 threads,
                 totals.is_some(),
                 client_weight_changed,
+                client_weight,
             )?;
             return Ok((Some(process), None));
         }
@@ -240,6 +246,7 @@ pub(super) fn commit_install_and_attach(
         threads,
         totals.is_some(),
         client_weight_changed,
+        client_weight,
     )?;
     Ok((Some(process), Some(registered)))
 }
@@ -258,22 +265,31 @@ fn finalize_totals(
     threads: Option<NonZeroU32>,
     installing: bool,
     client_weight_changed: bool,
+    client_weight: Option<NonZeroU32>,
 ) -> Result<(), BudgetError> {
     if state.threads != threads || client_weight_changed {
         let configured = match threads.map(|threads| usize::try_from(threads.get())) {
-            Some(Ok(total)) => super::super::runtime::configure_total_threads(total),
-            Some(Err(_)) => false,
-            None => true,
+            Some(Ok(total)) => {
+                super::super::runtime::configure_total_threads(total, client_weight)
+            }
+            Some(Err(_)) => Err(BudgetError::ConflictingProgramThreads),
+            None => match client_weight {
+                Some(weight) => super::super::runtime::install_client_weight(weight),
+                None => Ok(()),
+            },
         };
-        if !configured {
+        if let Err(error) = configured {
             // Defensive: the runtime refused a competing value validation
-            // could not see. Roll the registry total back (it cannot be
-            // sealed here: no activation happened) and refuse.
+            // could not see (typed: a conflicting thread total OR a
+            // conflicting already-created Client weight — never translated).
+            // Roll the registry total back (it cannot be sealed here: no
+            // activation happened) and propagate the refusal; the weight was
+            // never staged, so neither totals nor weight moved.
             process
                 .budget
                 .set_total(state.streams.map(NonZeroU32::get))
                 .map_err(BudgetError::from)?;
-            return Err(BudgetError::ConflictingProgramThreads);
+            return Err(error);
         }
     }
     let mut cell = process.total.lock().unwrap_or_else(|p| p.into_inner());

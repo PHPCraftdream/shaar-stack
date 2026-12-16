@@ -20,10 +20,19 @@ use super::*;
 /// weight 3 grants the Server account once and the shared class twice —
 /// with the class tasks admitted in order A then B and FIFO selection,
 /// the exact nine-grant sequence is Server, A, B repeated three times.
-/// The driver holds that sequence exactly: one guard is outstanding at a
-/// time, every settled task (unit cost) self-wakes pending and re-queues
-/// behind the other, so the ninth settlement is terminal, no task is left
-/// queued, and no tenth grant can ever be dispatched.
+/// ALL THREE Worker cores — the Server task first (its account was created
+/// first: the keyed Server stages and activates before the class exists,
+/// so its core slot is the earliest and it wins the equal-service tie),
+/// then A then B — are PRE-QUEUED through the test-only
+/// `enqueue_worker_without_dispatch` helper BEFORE the FIRST grant: the
+/// cores sit in their per-account FIFO queues with NO dispatch and NO
+/// grant, so no task ever wakes at a virtual-time floor another task's
+/// grant advanced, and every later release dispatch is synchronous on the
+/// expected handle.
+/// The first six settlements (unit cost) self-wake pending and re-queue
+/// behind the other; the LAST settlement of each task — grants 7, 8 and 9
+/// — settles TERMINAL, so every task is terminal by the ninth grant, no
+/// task is left queued, and no tenth grant can ever be dispatched.
 /// Server: 3 weight-1 ticks -> exactly 3*UNIT; the class: 6 ticks at
 /// weight 2 -> exactly 3*UNIT. An UNPROPAGATED class weight (weight 1)
 /// would charge 6*UNIT and fail; per-task round-robin quotas without the
@@ -96,13 +105,21 @@ fn client_class_weight_two_rotates_exactly_three_units_each_child() {
     assert_eq!(cell.counters().allocations, 1, "one activation");
     // Exact-schedule driver. T=4 sizes the cell to exactly one Worker slot
     // (`sized_to_total`: reserve supervisor+host, workers = min(parallelism,
-    // ceil((T-2)/2)) = 1), so the tasks queue and the core's least-service
-    // rotation with FIFO task selection yields the fixed sequence Server,
-    // A, B — repeated three times over nine unit-cost grants. Each grant is
-    // taken at the expected handle and settled at exactly one tick; every
-    // settled task self-wakes pending (re-queued behind the other class
-    // task), except the ninth, which is terminal.
+    // ceil((T-2)/2)) = 1).
     let expected = [&server_task, &task_a, &task_b];
+    // Pre-queue ALL THREE Worker cores — Server, A, B — BEFORE the first
+    // grant: the test-only helper wakes each core into its account's FIFO
+    // queue without dispatching (no grant, no slot, no counter). The core's
+    // least-service rotation with FIFO task selection then yields the fixed
+    // sequence Server, A, B — repeated three times over nine unit-cost
+    // grants. Each grant is taken at the expected handle and settled at
+    // exactly one tick; grants 1-6 self-wake pending (re-queued behind the
+    // other class task), and grants 7, 8, 9 — the third of each task —
+    // settle terminal. The opening Server grant dispatches synchronously on
+    // the expected handle below.
+    for task in expected {
+        cell.enqueue_worker_without_dispatch(task);
+    }
     let Poll::Ready(opening) = cell.acquire(expected[0], WorkLane::Worker, Waker::noop())
     else {
         panic!("the opening grant dispatches on the single Worker slot");
@@ -116,7 +133,10 @@ fn client_class_weight_two_rotates_exactly_three_units_each_child() {
                 Poll::Pending => panic!("grant {i} dispatches on the expected handle"),
             }
         });
-        let terminal = i == 8;
+        // Grants 7, 8 and 9 are the THIRD of Server, A and B: settling
+        // them terminal leaves every task terminal by the ninth grant, so
+        // the final release dispatch finds no eligible task at all.
+        let terminal = i >= 6;
         settle_exactly(grant, 1, !terminal);
         // Releasing the single Worker slot on settlement synchronously
         // dispatches the NEXT grant (`dispatch_worker_locked`), so the
@@ -134,6 +154,10 @@ fn client_class_weight_two_rotates_exactly_three_units_each_child() {
     assert_eq!(counters.registrations, 3, "one registration per task");
     assert_eq!(counters.grants, 9, "exactly the nine driven grants");
     assert_eq!(
+        counters.allocations, 1,
+        "exactly one class activation for the whole rotation"
+    );
+    assert_eq!(
         cell.service_of(server.owner),
         Some(3 * UNIT),
         "three weight-1 ticks settle exactly three UNIT"
@@ -143,6 +167,9 @@ fn client_class_weight_two_rotates_exactly_three_units_each_child() {
         Some(3 * UNIT),
         "six weight-2 ticks settle exactly three UNIT, proving the weight"
     );
+    // Post-ninth: the last release dispatch found nothing eligible (every
+    // task settled terminal at its third grant), and no further acquire is
+    // needed to prove it — the counter staying at 9 already names it.
     drop(server_task);
     drop(task_a);
     drop(task_b);

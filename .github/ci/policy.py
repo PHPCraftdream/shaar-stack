@@ -54,7 +54,7 @@ SUITES = {
     "sdk-identity": ("shaar", ("identity::",)),
     "sdk-config": ("shaar", (
         "config::", "config::server::tests::",
-        "startup::facade::runtime::generation_tests::threads::config::weight_presence",
+        "startup::facade::runtime::generation_tests::threads::config::weight_presence_",
     )),
     "server-guide": ("shaar-server", ("tests::allowlist::",)),
     "sdk-signaling": ("shaar", ("network::signaling::",)),
@@ -81,7 +81,7 @@ SUITES = {
     # The B1b work-gate accounts cases: the exact new test module only.
     "sdk-work-gate-b1b": ("shaar", (
         "startup::facade::runtime::tests::work::accounts::",
-        "startup::facade::runtime::generation_tests::threads::config::weight_presence",
+        "startup::facade::runtime::generation_tests::threads::config::weight_presence_",
     )),
     "sdk-startup": ("shaar", ("startup::",)),
     "startup-dht-contract": ("shaar", (

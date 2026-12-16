@@ -200,9 +200,10 @@ impl BudgetState {
 static PROGRAM_BUDGET: OnceLock<Mutex<BudgetState>> = OnceLock::new();
 
 /// The installed Client-class work weight of the async-poll work gate; `None`
-/// keeps the default weight of one. Written only by
-/// [`ProgramBudget::install_with_client_weight`] under the budget singleton
-/// mutex, and read by the generation install when it builds the activation cell.
+/// keeps the default weight of one. Written only inside the validated
+/// runtime install, while the generation `WORK` lock is held (via
+/// `budget::work::runtime::publish_installed_client_weight`), and read by
+/// the generation install and reset under the same `WORK` lock.
 static INSTALLED_CLIENT_WEIGHT: Mutex<Option<NonZeroU32>> = Mutex::new(None);
 
 /// The explicitly installed Client-class work weight, if any (the activation
@@ -245,16 +246,21 @@ impl ProgramBudget {
     /// inherits) through the shared transactional commit; atomic.
     pub fn install(totals: ProgramTotals) -> Result<Self, BudgetError> {
         let mut state = BudgetState::lock();
-        let (handle, _) =
-            transaction::commit_install_and_attach(&mut state, None, None, Some(totals), 1, None, false)?;
+        let (handle, _) = transaction::commit_install_and_attach(
+            &mut state, None, None, Some(totals), 1, None, false, None,
+        )?;
         Ok(handle.expect("an install always resolves the process budget"))
     }
 
     /// Installs the totals and the Client-class work weight atomically: an
     /// equal re-install shares, a conflicting weight is refused typed and
-    /// mutates neither the totals nor the weight. The weight applies to the
-    /// shared Client-class account WHEN CREATED (the normal default stays 1)
-    /// and never activates the gate by itself.
+    /// mutates neither the totals nor the weight. NOTHING is published
+    /// before validation: the weight rides the transaction explicitly and
+    /// the runtime install applies it to the current cell (or builds the
+    /// fresh one) only after every fallible check, publishing the static
+    /// inside the generation `WORK` critical section the reset shares. The
+    /// singleton `client_weight` mirrors the installed value only after the
+    /// commit succeeded.
     pub fn install_with_client_weight(
         totals: ProgramTotals,
         client_weight: NonZeroU32,
@@ -266,16 +272,7 @@ impl ProgramBudget {
         {
             return Err(BudgetError::ConflictingClientWeight);
         }
-        // Staged before the transaction so a fresh activation cell is built
-        // with the weight in the same critical section; both cells are
-        // restored on refusal, so a conflicting or failing install leaves no
-        // trace (the singleton mutex excludes every concurrent observer).
-        let previous_state_weight = state.client_weight;
-        let previous_installed = installed_client_weight();
-        state.client_weight = Some(client_weight.get());
-        *INSTALLED_CLIENT_WEIGHT
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(client_weight);
+        let weight_changed = state.client_weight != Some(client_weight.get());
         let committed = transaction::commit_install_and_attach(
             &mut state,
             None,
@@ -283,13 +280,11 @@ impl ProgramBudget {
             Some(totals),
             1,
             None,
-            previous_state_weight != Some(client_weight.get()),
+            weight_changed,
+            Some(client_weight),
         );
-        if committed.is_err() {
-            state.client_weight = previous_state_weight;
-            *INSTALLED_CLIENT_WEIGHT
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = previous_installed;
+        if committed.is_ok() && weight_changed {
+            state.client_weight = Some(client_weight.get());
         }
         committed.map(|(handle, _)| handle.expect("an install always resolves the process budget"))
     }
@@ -382,13 +377,14 @@ pub(crate) enum WorkLane {
 /// keyed variants carry the role's OWN peer key (never a destination): a
 /// keyed Client routes by that key, sharing the single account of a
 /// same-key explicit-weight Server when one is live, and a keyed Server
-/// names its single account so same-key Clients can find it. The unkeyed
-/// variants keep the pre-keying admission shape (test drivers).
+/// names its single account so same-key Clients can find it; unkeyed variants are test drivers only.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum WorkRole {
+    #[cfg(test)]
     Client,
     /// A Client admitted by its own peer key.
     ClientKeyed { key: PeerKey },
+    #[cfg(test)]
     Server { explicit_weight: Option<NonZeroU32> },
     /// A Server admitted with its own peer key; its single account is
     /// matchable by same-key keyed Clients.

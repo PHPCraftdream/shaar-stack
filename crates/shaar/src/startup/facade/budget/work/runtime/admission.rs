@@ -48,6 +48,9 @@ impl ActivationCell {
     }
 
     /// Stages one explicit-weight Server route; activates the gate.
+    /// Test-only: production boots use the keyed
+    /// [`Self::stage_server_keyed`].
+    #[cfg(test)]
     pub(crate) fn stage_server(
         self: &Arc<Self>,
         instance: u64,
