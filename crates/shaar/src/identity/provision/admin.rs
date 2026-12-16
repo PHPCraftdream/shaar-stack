@@ -261,14 +261,12 @@ fn private_network(text: &str, _before: &ktav::Value) -> Result<String, ConfigEd
     // header at column zero, so a header-looking sequence inside a verbatim value
     // is never touched. On any uncertainty the removal result is kept verbatim.
     let removed = drop_parsed(text, "network")?;
-    if let Some(candidate) = strip_generated_header(text, &removed) {
-        if let (Ok(removed_parsed), Ok(candidate_parsed)) =
+    if let Some(candidate) = strip_generated_header(text, &removed)
+        && let (Ok(removed_parsed), Ok(candidate_parsed)) =
             (ktav::parse(&removed), ktav::parse(&candidate))
-        {
-            if removed_parsed == candidate_parsed {
-                return Ok(candidate);
-            }
-        }
+        && removed_parsed == candidate_parsed
+    {
+        return Ok(candidate);
     }
     Ok(removed)
 }
