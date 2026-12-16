@@ -14,6 +14,39 @@ spec = importlib.util.spec_from_file_location("foundation", Path(__file__).with_
 foundation = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(foundation)
 
+# The native-graph dependency guard (graph.audit_lock_delta) under regression test.
+_GRAPH_SPEC = importlib.util.spec_from_file_location(
+    "publisher_native_graph",
+    Path(__file__).resolve().parents[4] / "probes" / "native-graph" / "graph.py")
+graph = importlib.util.module_from_spec(_GRAPH_SPEC)
+_GRAPH_SPEC.loader.exec_module(graph)
+
+_REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
+
+
+def lock_toml(packages):
+    lines = ["version = 4"]
+    for package in packages:
+        lines.extend(["", "[[package]]", f'name = "{package["name"]}"', f'version = "{package["version"]}"'])
+        for key in ("source", "checksum"):
+            if key in package:
+                lines.append(f'{key} = "{package[key]}"')
+        if "dependencies" in package:
+            lines.append("dependencies = [" + ", ".join(json.dumps(dep) for dep in package["dependencies"]) + "]")
+    return ("\n".join(lines) + "\n").encode()
+
+
+def platform_lock_fixture(platform_dependencies=("windows-sys 0.61.2",)):
+    packages = [
+        {"name": "shaar", "version": "0.1.0", "dependencies": ["serde", "shaar-platform"]},
+        {"name": "serde", "version": "1.0.229", "source": _REGISTRY, "checksum": "s" * 64, "dependencies": []},
+        {"name": "shaar-platform", "version": "0.1.0", "dependencies": list(platform_dependencies)},
+        {"name": "shaar-p2p", "version": "0.1.0", "dependencies": ["windows-sys 0.61.2"]},
+        {"name": "libc", "version": "0.2.191", "source": _REGISTRY, "checksum": "l" * 64},
+        {"name": "windows-sys", "version": "0.61.2", "source": _REGISTRY, "checksum": "w" * 64},
+    ]
+    return {"version": 4, "package": packages}
+
 
 def fixture():
     packages = [{"id": name, "name": name, "version": version, "source": None, "dependencies": []}
@@ -108,17 +141,71 @@ class FoundationGraphChecks(unittest.TestCase):
                     foundation.rebase_fixture_paths(repository, destination)
                 self.assertEqual(manifest.read_bytes(), content)
 
-    def test_exact_product_lock_reverses_only_one_edge(self):
+    def test_exact_product_lock_reverses_only_mechanical_direct_edges(self):
         repository = Path(__file__).resolve().parents[5]
         current = (repository / "Cargo.lock").read_bytes().replace(b"\r\n", b"\n")
         original = foundation.original_lock(current)
         self.assertEqual(foundation.original_lock(current.replace(b"\n", b"\r\n")), original)
         self.assertNotEqual(current, original)
+        # Exactly one edge is removed: the owned-DNS shaar-p2p -> hickory-resolver
+        # entry. The shaar-platform -> libc edge is preserved verbatim.
         self.assertEqual(len(current) - len(original), len(b' "hickory-resolver",\n'))
+        self.assertIn(foundation.PLATFORM_ADDED, original.decode("utf-8"))
         with self.assertRaisesRegex(ValueError, "lock bytes"):
             foundation.original_lock(current + b"\n")
-        with self.assertRaisesRegex(ValueError, "missing or ambiguous"):
+        with self.assertRaisesRegex(ValueError, "DNS direct lock edge missing or ambiguous"):
             foundation.original_lock(original)
+        platform = foundation.PLATFORM_ADDED.replace(foundation.PLATFORM_DIRECT, "")
+        with self.assertRaisesRegex(ValueError, "libc direct lock edge missing or ambiguous"):
+            foundation.original_lock(current.replace(foundation.PLATFORM_ADDED.encode(), platform.encode()))
+        with self.assertRaisesRegex(ValueError, "libc direct lock edge missing or ambiguous"):
+            duplicate = foundation.PLATFORM_ADDED.replace(foundation.PLATFORM_DIRECT,
+                                                          foundation.PLATFORM_DIRECT * 2)
+            foundation.original_lock(current.replace(foundation.PLATFORM_ADDED.encode(),
+                                                     duplicate.encode()))
+
+    def test_platform_lock_edge_accepted_exactly_and_drift_refused(self):
+        before = platform_lock_fixture()
+        after = copy.deepcopy(before)
+        next(p for p in after["package"] if p["name"] == "shaar-platform")[
+            "dependencies"] = ["libc", "windows-sys 0.61.2"]
+        report = graph.audit_lock_delta(lock_toml(before["package"]), lock_toml(after["package"]))
+        self.assertEqual(report, {"added": [], "removed": [], "source_changed": []})
+        identity_mutations = (
+            # Any other extra edge on shaar-platform misses the exact allowance.
+            lambda data: next(p for p in data["package"] if p["name"] == "shaar-platform").update(
+                dependencies=["libc", "serde", "windows-sys 0.61.2"]),
+            # The libc edge is refused on another first-party package.
+            lambda data: next(p for p in data["package"] if p["name"] == "shaar-p2p")["dependencies"].append("libc"),
+        )
+        for mutate in identity_mutations:
+            changed = copy.deepcopy(after)
+            mutate(changed)
+            with self.assertRaisesRegex(ValueError, "unchanged lock identity changed fields"):
+                graph.audit_lock_delta(lock_toml(before["package"]), lock_toml(changed["package"]))
+        # A different libc present in BOTH snapshots is not the pinned 0.2.191
+        # record: the bare "libc" edge must not be accepted for it.
+        older, newer = copy.deepcopy(before), copy.deepcopy(after)
+        for data in (older, newer):
+            next(p for p in data["package"] if p["name"] == "libc").update(version="0.2.192")
+        with self.assertRaisesRegex(ValueError, "unchanged lock identity changed fields"):
+            graph.audit_lock_delta(lock_toml(older["package"]), lock_toml(newer["package"]))
+        # A libc version bump changes the identity triple, so graph.py:348-353
+        # first rejects the unapproved added/removed package identities.
+        changed = copy.deepcopy(after)
+        next(p for p in changed["package"] if p["name"] == "libc").update(version="0.2.192")
+        next(p for p in changed["package"] if p["name"] == "shaar-platform").update(
+            dependencies=["libc 0.2.192", "windows-sys 0.61.2"])
+        with self.assertRaisesRegex(ValueError, "unapproved lock delta"):
+            graph.audit_lock_delta(lock_toml(before["package"]), lock_toml(changed["package"]))
+
+    def test_removal_of_platform_libc_edge_refused(self):
+        before = platform_lock_fixture(("libc", "windows-sys 0.61.2"))
+        after = copy.deepcopy(before)
+        next(p for p in after["package"] if p["name"] == "shaar-platform")[
+            "dependencies"] = ["windows-sys 0.61.2"]
+        with self.assertRaisesRegex(ValueError, "unchanged lock identity changed fields"):
+            graph.audit_lock_delta(lock_toml(before["package"]), lock_toml(after["package"]))
 
 
 if __name__ == "__main__":
