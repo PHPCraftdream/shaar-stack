@@ -137,6 +137,9 @@ pub(crate) struct OwnedActor {
     reseed_trace_for_test: bool,
     request_budget: Arc<RequestBudget>,
     publication_observer: crate::resource::Observer,
+    /// Warm candidates fixed at construction; offered to every cold first round.
+    warm: Vec<SocketAddrV4>,
+    warm_ledger: WarmLedger,
 }
 
 /// Why `prune_waiters` removed its most recent waiter: a sender already closed by the
@@ -156,6 +159,71 @@ enum WaiterRemovalReason {
 #[derive(Debug, Default)]
 struct PrunedWaiters {
     last_removal: WaiterRemovalReason,
+}
+
+/// The bounded ledger of recently verified responders of this actor: every valid
+/// reply whose responder id passes the BEP42 `Node::is_secure()` relation is
+/// recorded at the response ingress, BEFORE any early return of the ordinary reply
+/// handling, so a valid mutable-value reply is recorded too. Only the IPv4 endpoint
+/// and the verification instant are kept — no node id, no token. A repeated endpoint
+/// refreshes its time and moves to the newest end; the oldest is evicted at the
+/// `WARM_LEDGER_MAX` bound.
+#[derive(Debug)]
+pub(super) struct WarmLedger {
+    entries: Vec<(SocketAddrV4, std::time::Instant)>,
+}
+
+impl WarmLedger {
+    pub(super) fn new() -> Self {
+        Self { entries: Vec::new() }
+    }
+
+    pub(super) fn record(&mut self, address: SocketAddrV4) {
+        let now = std::time::Instant::now();
+        if let Some(index) = self
+            .entries
+            .iter()
+            .position(|(known, _)| *known == address)
+        {
+            self.entries.remove(index);
+            self.entries.push((address, now));
+            return;
+        }
+        if self.entries.len() >= crate::owned::warm::WARM_LEDGER_MAX {
+            self.entries.remove(0);
+        }
+        self.entries.push((address, now));
+    }
+
+    pub(super) fn entries(&self) -> &[(SocketAddrV4, std::time::Instant)] {
+        &self.entries
+    }
+}
+
+/// Whether a reply verifies a responder for the warm ledger: the transaction id must
+/// match an outstanding request of this actor's socket (the socket already checked the
+/// source address), the message must be a parseable Response (not an Error), and the
+/// responder id must pass the BEP42 relation (`Id::is_valid_for_ip`, the same check as
+/// `Node::is_secure()`; it accepts private and loopback IPv4 without matching).
+pub(super) fn verified_warm_address(
+    message: &crate::common::Message,
+    from: SocketAddrV4,
+    matched_tid: bool,
+) -> Option<SocketAddrV4> {
+    if !matched_tid {
+        return None;
+    }
+    if !matches!(
+        message.message_type,
+        crate::common::MessageType::Response(_)
+    ) {
+        return None;
+    }
+    let responder_id = message.get_author_id()?;
+    if !responder_id.is_valid_for_ip(*from.ip()) {
+        return None;
+    }
+    Some(from)
 }
 
 impl OwnedActor {
@@ -263,7 +331,22 @@ impl OwnedActor {
             reseed_trace_for_test: false,
             request_budget,
             publication_observer,
+            warm: Vec::new(),
+            warm_ledger: WarmLedger::new(),
         }
+    }
+
+    /// Test-only: records one ledger entry directly, so ledger-bound scenarios do not
+    /// need sixty-five real responder replies.
+    #[cfg(test)]
+    pub(crate) fn warm_ledger_record_for_test(&mut self, address: SocketAddrV4) {
+        self.warm_ledger.record(address);
+    }
+
+    /// Test-only: the number of ledger entries currently kept.
+    #[cfg(test)]
+    pub(crate) fn warm_ledger_len_for_test(&self) -> usize {
+        self.warm_ledger.entries().len()
     }
 
     /// Retires the per-walk trace metadata of `operation` unconditionally: the
@@ -476,6 +559,7 @@ impl Actor {
         );
         if has_response {
             self.socket.classify_owned_reply(&message);
+            self.owned_note_verified_reply(&message, from);
         }
         self.process_message(message, from);
         if has_response {

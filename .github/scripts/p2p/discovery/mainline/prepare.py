@@ -105,8 +105,8 @@ def edit_map() -> dict[str, list[tuple[str, str]]]:
     merged: dict[str, list[tuple[str, str]]] = {}
     for module in (
         "numeric.py", "lifetime.py", "ci/ingress.py", "ci/resources/edits.py",
-        "ci/resources/store_edits.py", "ci/ownership/actor.py", "ci/ownership/queries.py",
-        "ci/ownership/completion.py",
+        "ci/resources/store_edits.py", "ci/ownership/completion.py", "ci/ownership/actor.py",
+        "ci/ownership/queries.py",
     ):
         for path, pairs in load_edits(module).items():
             merged.setdefault(path, []).extend(pairs)
@@ -141,6 +141,7 @@ def recipe() -> dict[str, str]:
         "ci/resources/socket/test_controls.rs", "ci/resources/socket/pacer.rs", "ci/resources/tests/pacer_tests.rs",
         "ci/resources/actor/owned_resources/reseed.rs", "tests/reseed_tests/mod.rs",
         "tests/reseed_tests/protocol_tests.rs", "ci/resources/actor/reseed_release_tests.rs",
+        "ci/resources/actor/warm.rs", "tests/reseed_tests/warm_tests.rs",
         "tests/ingress_tests.rs", "tests/udp_ingress_tests.rs", "tests/owned_api.rs",
     )
     return {name: digest((HERE / name).read_bytes()) for name in names}
@@ -267,6 +268,8 @@ def generated_sources() -> dict[str, bytes]:
         RESEED_RESOURCE: (HERE / "ci/resources/actor/owned_resources/reseed.rs").read_bytes(),
         RESEED_TESTS: (TESTS / "reseed_tests/mod.rs").read_bytes(),
         RESEED_PROTOCOL_TESTS: (TESTS / "reseed_tests/protocol_tests.rs").read_bytes(),
+        "src/actor/reseed_tests/warm_tests.rs": (TESTS / "reseed_tests/warm_tests.rs").read_bytes(),
+        "src/owned/warm.rs": (HERE / "ci/resources/actor/warm.rs").read_bytes(),
         RESEED_RELEASE_TESTS: (HERE / "ci/resources/actor/reseed_release_tests.rs").read_bytes(),
         ACTOR_LIFECYCLE_TESTS: (HERE / "ci/resources/tests/lifecycle/mod.rs").read_bytes(),
         ACTOR_RESOURCE_TESTS: (HERE / "ci/ownership/tests/actor_resource_tests.rs").read_bytes(),

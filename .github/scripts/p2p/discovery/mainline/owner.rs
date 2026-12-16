@@ -14,6 +14,7 @@ use tokio::task::JoinHandle;
 use tracing::instrument::WithSubscriber;
 
 mod get_trace;
+pub mod warm;
 
 use crate::actor;
 use crate::actor::ActorMessage;

@@ -4,6 +4,10 @@
 
 use super::*;
 
+/// Cold first round may spend at most this many requests on the bootstrap-plus-warm
+/// composition — the largest first round four configured bootstraps already send today.
+pub(crate) const FIRST_ROUND_MAX: usize = 4;
+
 impl Actor {
     pub(crate) fn owned_get(
         &mut self,
@@ -171,6 +175,10 @@ impl Actor {
             }
         }
         if query.owner_error().is_none() && bootstrap_needed {
+            // Requests sent by this first round, counted from the start of the
+            // bootstrap-plus-warm composition; the ordinary closest-candidate visits
+            // above stay byte-for-byte as they were.
+            let round_start_room = self.socket.owned_rpc_room(operation);
             for address in self.core.bootstrap.iter().copied() {
                 if self.socket.owned_rpc_room(operation) == 0 {
                     break;
@@ -178,6 +186,32 @@ impl Actor {
                 query.visit(&mut self.socket, address);
                 if query.owner_error().is_some() {
                     break;
+                }
+            }
+            // A cold walk offers the fixed warm candidates after all bootstraps, in
+            // their order, while the first round stays within FIRST_ROUND_MAX and the
+            // operation keeps RPC room. A candidate already visited (it was in the
+            // ordinary table) is skipped by `visit` without using a slot. All
+            // configured bootstraps always stay, so a stale list cannot remove the
+            // configured contact; the reply handling is the ordinary ingress.
+            if query.owner_error().is_none() {
+                let warm = self
+                    .owned_resources
+                    .as_ref()
+                    .map_or(Vec::new(), |owner| owner.warm.clone());
+                for address in warm {
+                    if round_start_room.saturating_sub(self.socket.owned_rpc_room(operation))
+                        >= FIRST_ROUND_MAX
+                    {
+                        break;
+                    }
+                    if self.socket.owned_rpc_room(operation) == 0 {
+                        break;
+                    }
+                    query.visit(&mut self.socket, address);
+                    if query.owner_error().is_some() {
+                        break;
+                    }
                 }
             }
         }
@@ -358,5 +392,54 @@ impl Actor {
             .maintenance_nodes
             .push((address, tid, holder, visited));
         Ok(())
+    }
+
+    /// Fix the warm candidate list; called once at construction, before any walk.
+    pub(crate) fn owned_set_warm_candidates(&mut self, warm: Vec<SocketAddrV4>) {
+        if let Some(owner) = self.owned_resources.as_mut() {
+            owner.warm = warm;
+        }
+    }
+
+    /// Records a verified responder at the reply ingress, before the ordinary reply
+    /// handling can return early. The socket validated the transaction id and the
+    /// source address (`accept_owned_response` ran during `recv_from`); the BEP42
+    /// relation and the Response shape are checked here. Nothing about the ordinary
+    /// ingress changes: no rejection, no table change — only the ledger records.
+    pub(crate) fn owned_note_verified_reply(
+        &mut self,
+        message: &crate::common::Message,
+        from: SocketAddrV4,
+    ) {
+        let matched = self
+            .socket
+            .owned_response_operation()
+            .is_some_and(|(tid, _)| tid == message.transaction_id);
+        let Some(address) = super::verified_warm_address(message, from, matched) else {
+            return;
+        };
+        if let Some(owner) = self.owned_resources.as_mut() {
+            owner.warm_ledger.record(address);
+        }
+    }
+
+    /// Newest-first bounded export of the ledger; ages use the ledger's own
+    /// `std::time::Instant` clock domain and saturate.
+    pub(crate) fn owned_warm_export(&self) -> Vec<crate::owned::warm::WarmEndpoint> {
+        let Some(owner) = self.owned_resources.as_ref() else {
+            return Vec::new();
+        };
+        let now = std::time::Instant::now();
+        owner
+            .warm_ledger
+            .entries()
+            .iter()
+            .rev()
+            .take(crate::owned::warm::WARM_EXPORT_MAX)
+            .map(|(address, at)| crate::owned::warm::WarmEndpoint {
+                address: *address,
+                age: now.saturating_duration_since(*at),
+            })
+            .collect()
     }
 }
