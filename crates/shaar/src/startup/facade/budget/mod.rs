@@ -409,6 +409,7 @@ pub(crate) struct WorkRoute {
     /// — and with it the retirement — strictly follows the drain. A
     /// duplicate retire (stage failure `unstage` already retires) is
     /// idempotent: a retired account is never resolved by owner again.
+    #[allow(dead_code)] // held only for its Drop, never read
     pub(crate) lease: Option<Arc<RouteLease>>,
 }
 

@@ -66,6 +66,7 @@ pub(crate) fn attach_builder_budget(
 /// `client_weight` is the EXPLICITLY installed Client-class weight of an
 /// install carrying one; it is applied (and its static published) only
 /// inside the validated runtime install, never staged before it.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn commit_install_and_attach(
     state: &mut BudgetState,
     explicit: Option<(ProgramBudget, u32)>,

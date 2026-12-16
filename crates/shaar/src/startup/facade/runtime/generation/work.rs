@@ -102,10 +102,10 @@ pub(crate) fn install_total_checked(
             .lock()
             .expect("the install-attempt receipt seam is not poisoned")
             .take();
-        if let Some(receipt) = receipt {
-            if let Err(std::sync::TryLockError::WouldBlock) = CONFIGURED_TOTAL.try_lock() {
-                let _ = receipt.send(());
-            }
+        if let Some(receipt) = receipt
+            && let Err(std::sync::TryLockError::WouldBlock) = CONFIGURED_TOTAL.try_lock()
+        {
+            let _ = receipt.send(());
         }
     }
     let mut configured = CONFIGURED_TOTAL
