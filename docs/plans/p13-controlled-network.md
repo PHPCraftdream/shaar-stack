@@ -540,6 +540,7 @@ new profile's product and fault rules on both routers before any case starts.
 
 **Outstanding gate.** Ordinary CI (unprivileged syntax, ownership, bounds and oracle tests) must be green first; then
 the owner must authorize one dispatch of the `shifted` group on the exact green source SHA. This gate was met on
-2026-12-16 (ordinary CI run 49755011100 green, owner word, dispatch run 49783297166 passed); every further dispatch needs
-a fresh word.
+2026-12-16 (ordinary CI run 49755011100 green, owner word, dispatch run 49783297166 passed); the owner then widened it (decision log
+of [north star](north-star.md), 2026-12-16): further privileged dispatches on the disposable GitHub-hosted runner need no fresh
+question, each on an exact green source SHA and inside this contract's bounds.
 
