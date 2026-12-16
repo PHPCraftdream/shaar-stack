@@ -105,8 +105,8 @@ def edit_map() -> dict[str, list[tuple[str, str]]]:
     merged: dict[str, list[tuple[str, str]]] = {}
     for module in (
         "numeric.py", "lifetime.py", "ci/ingress.py", "ci/resources/edits.py",
-        "ci/resources/store_edits.py", "ci/ownership/actor.py", "ci/ownership/queries.py",
-        "ci/ownership/completion.py",
+        "ci/resources/store_edits.py", "ci/ownership/completion.py", "ci/ownership/actor.py",
+        "ci/ownership/queries.py",
     ):
         for path, pairs in load_edits(module).items():
             merged.setdefault(path, []).extend(pairs)

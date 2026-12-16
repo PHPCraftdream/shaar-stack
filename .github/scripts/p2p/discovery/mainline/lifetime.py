@@ -248,7 +248,7 @@ def edits() -> dict[str, list[tuple[str, str]]]:
         "src/lib.rs": [
             (
                 'mod dht;',
-                'mod dht;\nmod owned;\npub use owned::{OwnedDht, OwnedDhtHandle};',
+                'mod dht;\nmod owned;\npub use owned::warm::{WARM_EXPORT_MAX, WarmEndpoint};\npub use owned::{OwnedDht, OwnedDhtHandle};',
             ),
         ],
         "src/dht.rs": [

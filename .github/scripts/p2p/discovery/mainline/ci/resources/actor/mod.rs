@@ -168,6 +168,7 @@ struct PrunedWaiters {
 /// and the verification instant are kept — no node id, no token. A repeated endpoint
 /// refreshes its time and moves to the newest end; the oldest is evicted at the
 /// `WARM_LEDGER_MAX` bound.
+#[derive(Debug)]
 pub(super) struct WarmLedger {
     entries: Vec<(SocketAddrV4, std::time::Instant)>,
 }
@@ -333,6 +334,19 @@ impl OwnedActor {
             warm: Vec::new(),
             warm_ledger: WarmLedger::new(),
         }
+    }
+
+    /// Test-only: records one ledger entry directly, so ledger-bound scenarios do not
+    /// need sixty-five real responder replies.
+    #[cfg(test)]
+    pub(crate) fn warm_ledger_record_for_test(&mut self, address: SocketAddrV4) {
+        self.warm_ledger.record(address);
+    }
+
+    /// Test-only: the number of ledger entries currently kept.
+    #[cfg(test)]
+    pub(crate) fn warm_ledger_len_for_test(&self) -> usize {
+        self.warm_ledger.entries().len()
     }
 
     /// Retires the per-walk trace metadata of `operation` unconditionally: the

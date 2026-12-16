@@ -25,7 +25,9 @@ pub const WARM_LEDGER_MAX: usize = 64;
 /// One verified responder endpoint and how long ago its last valid reply was verified.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WarmEndpoint {
+    /// The IPv4 endpoint that sent a valid reply with a secure node id.
     pub address: SocketAddrV4,
+    /// How long ago that reply was verified (saturating).
     pub age: Duration,
 }
 
@@ -64,7 +66,7 @@ impl OwnedDhtHandle {
             .send(ActorMessage::OwnedWarmExport(sender))
             .await
             .map_err(|_| self.failure())?;
-        receiver.await.map_err(|_| self.failure())
+        receiver.await.map_err(|_| self.failure())?
     }
 }
 
@@ -103,7 +105,7 @@ impl OwnedDht {
         bootstrap: &[SocketAddrV4],
         warm: &[SocketAddrV4],
     ) -> io::Result<crate::actor::Actor> {
-        let actor = Self::numeric_actor(bind, bootstrap)?;
+        let mut actor = Self::numeric_actor(bind, bootstrap)?;
         actor.owned_set_warm_candidates(admitted_warm(warm, bootstrap));
         Ok(actor)
     }
