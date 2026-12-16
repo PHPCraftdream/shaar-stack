@@ -304,16 +304,11 @@ pub(crate) mod work;
 // The public gate types live here (not in `work::runtime`) so the adapter
 // module stays within the per-file line cap; they are re-exported verbatim.
 /// The lane of one wrapped task: `Host` is the role root, `Worker` a descendant.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum WorkLane {
+    #[default]
     Host,
     Worker,
-}
-
-impl Default for WorkLane {
-    fn default() -> Self {
-        Self::Host
-    }
 }
 /// The admitted role of a spawned root: an explicit weight activates.
 #[derive(Clone, Copy, Debug)]

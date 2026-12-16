@@ -74,7 +74,7 @@ pub(crate) struct GatedFuture<F> {
     route: WorkRoute,
     lane: WorkLane,
     future: Option<Pin<Box<F>>>,
-    lease: ActivityLease,
+    _lease: ActivityLease,
     task: Option<TaskHandle>,
     /// Set once when registration fails: this future stays ungated for
     /// good, so the fail-open counter charges once per wrapped task.
@@ -94,7 +94,7 @@ impl<F: Future> GatedFuture<F> {
             route,
             lane,
             future: Some(Box::pin(future)),
-            lease,
+            _lease: lease,
             task: None,
             fail_open: false,
         }

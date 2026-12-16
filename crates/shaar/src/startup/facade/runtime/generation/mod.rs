@@ -115,7 +115,9 @@ pub(super) mod work;
 
 mod sizing;
 pub(crate) use sizing::layout_for_total;
-pub(super) use sizing::{TotalTooSmall, sized_to_total};
+#[cfg(test)]
+pub(super) use sizing::TotalTooSmall;
+pub(super) use sizing::sized_to_total;
 
 /// Installs a crate-internal process thread total; `false` when a different
 /// total was already configured. Called only from the budget install under

@@ -61,15 +61,16 @@ struct Probe {
     executor: Waker,
 }
 
+/// The probe and its three shared observation handles.
+type ProbeRig = (
+    Probe,
+    Arc<AtomicUsize>,
+    Arc<AtomicBool>,
+    Arc<Mutex<Option<Waker>>>,
+);
+
 impl Probe {
-    fn new(
-        executor: Waker,
-    ) -> (
-        Self,
-        Arc<AtomicUsize>,
-        Arc<AtomicBool>,
-        Arc<Mutex<Option<Waker>>>,
-    ) {
+    fn new(executor: Waker) -> ProbeRig {
         let polls = Arc::new(AtomicUsize::new(0));
         let saw_executor_waker = Arc::new(AtomicBool::new(false));
         let gate_waker = Arc::new(Mutex::new(None));
@@ -169,7 +170,6 @@ fn self_waking_panic_poll_settles_measured_charge_above_reservation() {
         Some(2 * UNIT),
         "exactly the measured two ticks, above the untouched reservation"
     );
-    assert!(2 * UNIT > UNIT, "strictly above the untouched reservation");
     // ORACLE CLEANUP: the wrapper holds only a route clone — dropping it
     // does NOT retire the account (there is no TaskHandle and no retirement
     // on wrapper drop). Retirement is the EXPLICIT `retire` at this point;

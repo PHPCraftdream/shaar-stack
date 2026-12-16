@@ -11,6 +11,10 @@ use super::super::super::{MAX_WORK_TASKS, Owner, State, TaskSlot, WorkLane};
 use super::super::TaskId;
 use super::{TaskRec, WorkGate, lane_worker, next_generation};
 
+/// What one acquire returns: the turn (cost-start flag pair) when granted, the
+/// wakers to notify and the stale wakers to drop, both after unlocking.
+type Acquired = (Option<(u64, bool)>, Vec<Arc<Waker>>, Vec<Arc<Waker>>);
+
 impl WorkGate {
     /// Whether the record's CORE account is still live (not unregistered).
     pub(in crate::startup::facade::budget) fn live(&self, account: &super::AccountRec) -> bool {
@@ -169,12 +173,12 @@ impl WorkGate {
         notify: &mut Vec<Arc<Waker>>,
         stale: &mut Vec<Arc<Waker>>,
     ) {
-        if let Some(cost) = cost {
-            if let Some(grant) = self.tasks[task_slot].grant.take() {
-                // The core replaces the reservation and drops its own
-                // outstanding count for this grant.
-                self.sched.settle(grant, cost);
-            }
+        if let Some(cost) = cost
+            && let Some(grant) = self.tasks[task_slot].grant.take()
+        {
+            // The core replaces the reservation and drops its own
+            // outstanding count for this grant.
+            self.sched.settle(grant, cost);
         }
         let core = self.tasks[task_slot].core;
         self.sched.cancel(core);
@@ -319,7 +323,7 @@ impl WorkGate {
         id: TaskSlot,
         lane: WorkLane,
         outer: Arc<Waker>,
-    ) -> (Option<(u64, bool)>, Vec<Arc<Waker>>, Vec<Arc<Waker>>) {
+    ) -> Acquired {
         let mut notify = Vec::new();
         let mut stale = Vec::new();
         let Some(task_slot) = self.task_slot(id) else {
