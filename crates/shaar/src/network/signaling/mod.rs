@@ -1,5 +1,7 @@
 mod endpoint;
 mod owner;
+#[cfg(test)]
+pub(crate) use owner::CoordinatorFixture;
 pub mod ports;
 pub(crate) use endpoint::SignaledEndpoint;
 

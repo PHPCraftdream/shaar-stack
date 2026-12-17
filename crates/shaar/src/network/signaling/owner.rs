@@ -5,6 +5,8 @@ use shaar_p2p::{Carrier, CarrierHandle, SignalingPump, SignalingTransport};
 use tokio::{sync::oneshot, task::JoinHandle};
 
 use super::{DiscoveryConfig, bind_signaling, bind_signaling_with_discovery};
+use crate::network::observe::SinkContext;
+use crate::startup::facade::WorkLane;
 use crate::{identity::Identity, network::NetworkError};
 
 pub(super) struct Owned {
@@ -29,7 +31,10 @@ impl Owned {
             .map_err(NetworkError::signaling)?;
         let (stop, stopped) = oneshot::channel();
         // One retained coordinator owns both child futures and observes both results.
-        let task = tokio::spawn(run(carrier, pump, stopped));
+        // Captured on the spawning role's context; the coordinator charges its
+        // polls to that account when the work gate is live.
+        let context = SinkContext::capture();
+        let task = tokio::spawn(context.wrap_gated(run(carrier, pump, stopped), WorkLane::Worker));
         Ok(Self {
             handle,
             factory,
@@ -215,5 +220,31 @@ mod tests {
         carrier.run(async {}).await.unwrap();
         assert!(matches!(result, Ok(Ok(()))), "cancelled close detached the retained pending coordinator");
         }).await.expect("cancelled close coordinator ownership deadline");
+    }
+}
+
+/// Test-only handle over a started signaling coordinator (the exact
+/// production wrap and task), for the work-gate raw-seam cases.
+#[cfg(test)]
+pub(crate) struct CoordinatorFixture(Owned);
+
+#[cfg(test)]
+impl CoordinatorFixture {
+    /// Starts on loopback without discovery; the capture in `Owned::start`
+    /// picks up the calling task's context.
+    pub(crate) fn start() -> Result<Self, NetworkError> {
+        Ok(Self(Owned::start(
+            &Identity::generate(),
+            "127.0.0.1:0"
+                .parse()
+                .expect("the loopback socket address parses"),
+            &[],
+            None,
+        )?))
+    }
+
+    /// The production joined close.
+    pub(crate) async fn close(self) -> Result<(), NetworkError> {
+        self.0.close().await
     }
 }

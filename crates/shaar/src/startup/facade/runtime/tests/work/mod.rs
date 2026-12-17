@@ -16,6 +16,8 @@ mod poll_gate_production;
 /// isolated child process.
 mod poll_gate_generation;
 
+mod raw_seams;
+
 /// Waits, bounded, until exactly `expected` role roots are registered with the
 /// live gate. A root registers on its first poll AFTER its boot commit, which
 /// the periodic tick of the test roles provides; the bound turns a missing
