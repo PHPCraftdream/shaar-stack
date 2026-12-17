@@ -528,6 +528,7 @@ async fn warm_restart_reads_the_persisted_node_into_the_first_round() {
     within("run 1 publication", &mut replace)
         .await
         .expect("publication acknowledged");
+    drop(replace);
     within("run 1 close", owner.close())
         .await
         .expect("joined close with warm flush");
@@ -589,6 +590,7 @@ async fn warm_restart_reads_the_persisted_node_into_the_first_round() {
     // The silent warm candidate's own request expiry is the recipe's oracle,
     // not this test's; the drain is bounded and its outcome is not asserted.
     let _ = tokio::time::timeout(std::time::Duration::from_secs(60), &mut replace).await;
+    drop(replace);
     // The fan-out stayed at one request per first-round node (2 <= 4): the
     // warm node never receives a PUT (it never answered a GET) and the
     // bootstrap receives no second one.
@@ -684,6 +686,7 @@ async fn a_read_slower_than_the_bound_starts_the_actor_cold() {
     within("cold publication", &mut replace)
         .await
         .expect("cold publication acknowledged");
+    drop(replace);
     owner.close().await.expect("joined close with warm flush");
     // The late result was never applied anywhere: the persisted document
     // carries only the node this run actually verified.
