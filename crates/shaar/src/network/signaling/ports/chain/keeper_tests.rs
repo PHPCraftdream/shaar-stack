@@ -86,6 +86,16 @@ impl ControlledGateway {
             .expect("gateway task alive")
     }
 
+    /// Only retransmissions of the silent renewal may be queued: none is a release.
+    fn has_no_release(&mut self) {
+        while let Ok((request, _, _)) = self.requests.try_recv() {
+            assert!(
+                !is_release(&request),
+                "the expired outer grant is never released"
+            );
+        }
+    }
+
     fn is_idle(&mut self) {
         assert!(
             matches!(
@@ -331,7 +341,8 @@ async fn an_outer_lease_expires_while_its_renewal_is_silent() {
     assert!(is_release(&request));
     grant_answer(&request, answer, 0, 0);
     chain.keeper.stop().await;
-    chain.outer.is_idle();
+    // The silent renewal was retransmitted while the clock ran to the deadline.
+    chain.outer.has_no_release();
 }
 
 #[tokio::test(start_paused = true)]
