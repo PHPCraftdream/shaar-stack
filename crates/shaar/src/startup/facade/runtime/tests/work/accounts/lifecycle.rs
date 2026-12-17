@@ -76,12 +76,14 @@ async fn keyed_route_lease_retires_only_after_wrapped_child_drain_child() {
         1,
         "the witness activated the gate"
     );
-    // Observed-state baselines: `spawn_with_role` commits the boot BEFORE its
-    // Host task is first polled, so the witness's own root registration (and
-    // with it the exact root/live-account count) may not have landed yet —
-    // never assume it. Read the live counts NOW and make every later receipt
-    // RELATIVE to them: the target adds exactly one Host root and one wrapped
-    // descendant, and retires exactly one account.
+    // Observed-state baselines. The role body is FIRST polled before its boot
+    // commit (the boot announcement happens inside the role's first poll), so
+    // that poll is ungated and registers nothing; an idle role that never
+    // polls again never registers its root. The witness has no tick and parks
+    // on `stop`, so its Host root NEVER appears in `active_roots()`; the
+    // baseline is therefore stable, and every later receipt stays RELATIVE to
+    // it: the target adds exactly one Host root and one wrapped descendant,
+    // and retires exactly one account.
     let roots_before = work::active_roots();
     let accounts_before = work::live_accounts();
     // The target: keyed Server K through the production role-start seam.
@@ -100,7 +102,24 @@ async fn keyed_route_lease_retires_only_after_wrapped_child_drain_child() {
         },
         move |stop: Stop, mut ready: Ready<()>| async move {
             ready.announce(Ok(()));
-            run_rx.await.expect("the test sends the run signal");
+            // A periodic tick re-polls the role AFTER its boot commit, so its
+            // Host root registers with the gate. The parent observes that
+            // registration BEFORE sending the run signal: the biased
+            // `select!` takes a ready run branch at the very next poll, which
+            // would otherwise end the loop before any later tick could
+            // register the root.
+            let mut tick = tokio::time::interval(std::time::Duration::from_millis(10));
+            let mut run_rx = run_rx;
+            loop {
+                tokio::select! {
+                    biased;
+                    signal = &mut run_rx => {
+                        signal.expect("the test sends the run signal");
+                        break;
+                    }
+                    _ = tick.tick() => {}
+                }
+            }
             // Captured INSIDE the role's Host poll: the composite context
             // carries K's route (with its RouteLease clone).
             let context = SinkContext::capture();
@@ -133,6 +152,15 @@ async fn keyed_route_lease_retires_only_after_wrapped_child_drain_child() {
     )
     .await
     .expect("the target starts");
+    // Deterministic ordering: wait until the target's Host root has actually
+    // registered (its tick re-polls it after the boot commit) BEFORE the run
+    // signal. Once the run branch wins, the role loop ends and the root can
+    // never register — the race that made the bounded count below flaky.
+    wait_active_roots(
+        roots_before + 1,
+        "the target's Host root registers on its first tick after the boot commit",
+    )
+    .await;
     run_tx
         .send(())
         .expect("the target waits for the run signal");
@@ -142,7 +170,7 @@ async fn keyed_route_lease_retires_only_after_wrapped_child_drain_child() {
         .expect("the receipt channel stays open");
     wait_active_roots(
         roots_before + 2,
-        "the witness Host root, the target's Host root and the wrapped descendant are the live registrations",
+        "the target's Host root and the wrapped descendant are the live registrations",
     )
     .await;
     assert_eq!(
@@ -175,7 +203,7 @@ async fn keyed_route_lease_retires_only_after_wrapped_child_drain_child() {
     );
     wait_active_roots(
         roots_before + 2,
-        "the witness Host root, the target Host root and the descendant registration remain after the stop request",
+        "the target Host root and the descendant registration remain after the stop request",
     )
     .await;
     assert!(

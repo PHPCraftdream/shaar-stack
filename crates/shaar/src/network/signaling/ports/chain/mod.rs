@@ -400,10 +400,12 @@ fn mapped(
         grants: vec![
             ChainGrant {
                 gateway: first.address,
+                client: first.local,
                 mapping: inner.clone(),
             },
             ChainGrant {
                 gateway: outer.address,
+                client: outer.client,
                 mapping: outer_mapping,
             },
         ],
