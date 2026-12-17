@@ -100,7 +100,21 @@ async fn keyed_route_lease_retires_only_after_wrapped_child_drain_child() {
         },
         move |stop: Stop, mut ready: Ready<()>| async move {
             ready.announce(Ok(()));
-            run_rx.await.expect("the test sends the run signal");
+            // A periodic tick re-polls the role AFTER its boot commit, so its Host root
+            // registers with the gate (an idle root is never re-polled, and the run
+            // signal can arrive before the commit): the bounded root count below needs it.
+            let mut tick = tokio::time::interval(std::time::Duration::from_millis(10));
+            let mut run_rx = run_rx;
+            loop {
+                tokio::select! {
+                    biased;
+                    signal = &mut run_rx => {
+                        signal.expect("the test sends the run signal");
+                        break;
+                    }
+                    _ = tick.tick() => {}
+                }
+            }
             // Captured INSIDE the role's Host poll: the composite context
             // carries K's route (with its RouteLease clone).
             let context = SinkContext::capture();
