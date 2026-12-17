@@ -4,8 +4,8 @@
 
 use super::fixture::LoopbackPeer;
 use crate::identity::Identity;
-use crate::native_discovery::runtime::publisher::warm_cache::{self, LoadStatus, Stored};
 use crate::native_discovery::runtime::publisher::warm_cache::policy::AddressPolicy;
+use crate::native_discovery::runtime::publisher::warm_cache::{self, LoadStatus, Stored};
 use iroh_base::TransportAddr;
 use std::future::Future;
 
@@ -513,9 +513,16 @@ async fn warm_restart_reads_the_persisted_node_into_the_first_round() {
     // The first run persisted exactly the verified responder.
     let path = warm_cache::default_path(&dir);
     let loaded = warm_cache::read_cache(&path, unix_now_secs(), AddressPolicy::AllowLoopback);
-    assert_eq!(loaded.status, LoadStatus::Loaded, "run 1 wrote the document");
+    assert_eq!(
+        loaded.status,
+        LoadStatus::Loaded,
+        "run 1 wrote the document"
+    );
     assert_eq!(loaded.entries.len(), 1, "exactly the verified responder");
-    assert_eq!(loaded.entries[0].address, bootstrap_b, "the responder's endpoint");
+    assert_eq!(
+        loaded.entries[0].address, bootstrap_b,
+        "the responder's endpoint"
+    );
 
     // Run 2: a cold table; the persisted node is a warm candidate next to a
     // NEW bootstrap peer (a candidate equal to a bootstrap would be dropped

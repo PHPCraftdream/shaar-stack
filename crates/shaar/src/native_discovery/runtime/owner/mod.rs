@@ -22,8 +22,8 @@ use super::super::address::SnapshotError;
 use super::clock::TestClock;
 use super::clock::{Clock, ClockSample};
 use super::publisher::relay::{MirrorSpec, MirrorTiming, RelayMirror, RelayReader, RelayUrl};
-use super::publisher::{PublicationStatus, PublishError, PublisherState, SignedSnapshot};
 use super::publisher::warm_cache;
+use super::publisher::{PublicationStatus, PublishError, PublisherState, SignedSnapshot};
 use crate::identity::Identity;
 use crate::identity::address_key::AddressKey;
 use crate::network::observe::SinkContext;
@@ -225,7 +225,10 @@ impl RuntimeOwner {
         )
     }
 
-    #[expect(clippy::too_many_arguments, reason = "the warm directory rides along the start shape")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the warm directory rides along the start shape"
+    )]
     async fn start_with_clock(
         identity: Identity,
         bind: SocketAddrV4,

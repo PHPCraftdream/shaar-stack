@@ -200,7 +200,11 @@ async fn write_entries(dir: &Path, fresh: Vec<Fresh>, stop: bool) {
         let now = unix_now_secs();
         dir_state.entries = merge(&dir_state.entries, &fresh, now, PERSIST_POLICY);
         // At most one spontaneous write per interval after the first write.
-        if !stop && dir_state.last_write.is_some_and(|last| last.elapsed() < WRITE_INTERVAL) {
+        if !stop
+            && dir_state
+                .last_write
+                .is_some_and(|last| last.elapsed() < WRITE_INTERVAL)
+        {
             return None;
         }
         let status = write_cache(&path, &dir_state.entries, PERSIST_POLICY).err();
