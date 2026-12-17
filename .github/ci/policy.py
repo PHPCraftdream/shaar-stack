@@ -75,6 +75,11 @@ SUITES = {
         "startup::role::server::overlay::role_cases::",
         "startup::role::server::overlay::tests::",
     )),
+    # The B1b work-gate accounts cases: the exact new test module only.
+    "sdk-work-gate-b1b": ("shaar", (
+        "startup::facade::runtime::tests::work::accounts::",
+        "startup::facade::runtime::generation_tests::threads::config::weight_presence_",
+    )),
     "sdk-startup": ("shaar", ("startup::",)),
     "startup-dht-contract": ("shaar", (
         "startup::tests::role_tests::lifecycle_cases::efficiency::"
@@ -142,6 +147,23 @@ RULES = (
     ),
     ("crates/shaar/src/startup/role/server/dispatch/", ("server-dispatch", "sdk-startup")),
     ("crates/shaar/src/startup/preflight/secure/", ("sdk-startup",)),
+    # The B1b budget work sources and their accounts test module keep their own
+    # narrower entries ahead of the broad facade runtime/ and startup prefixes.
+    ("crates/shaar/src/startup/facade/budget/", ("sdk-work-gate-b1b", "sdk-startup")),
+    ("crates/shaar/src/startup/facade/runtime/tests/work/accounts.rs",
+     ("sdk-work-gate-b1b", "sdk-startup")),
+    ("crates/shaar/src/startup/facade/runtime/generation/work.rs",
+     ("sdk-work-gate-b1b", "sdk-startup")),
+    ("crates/shaar/src/startup/facade/server/mod.rs",
+     ("sdk-work-gate-b1b", "sdk-startup")),
+    ("crates/shaar/src/startup/facade/client.rs",
+     ("sdk-work-gate-b1b", "sdk-startup")),
+    ("crates/shaar/src/startup/facade/runtime/generation_tests/threads/config.rs",
+     ("sdk-work-gate-b1b", "sdk-startup")),
+    ("crates/shaar/src/startup/facade/runtime/tests/work/accounts/",
+     ("sdk-work-gate-b1b", "sdk-startup")),
+    ("crates/shaar/src/startup/facade/runtime/tests/work/mod.rs",
+     ("sdk-work-gate-b1b", "sdk-startup")),
     ("crates/shaar/src/startup/facade/runtime/", ("sdk-startup",)),
     ("crates/shaar/src/startup/facade/tests/sink.rs", ("sdk-startup",)),
     # The direct reaping suite keeps its own narrower entry ahead of the broad facade tests prefix.

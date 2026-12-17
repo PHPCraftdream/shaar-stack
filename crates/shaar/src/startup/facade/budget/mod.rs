@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::task::{Wake, Waker};
 use std::time::Instant;
 
+use crate::identity::PeerKey;
 use crate::network::{RegistryBudget, RegistryBudgetError};
 
 /// Program-wide concurrent totals; an absent field inherits the installed
@@ -85,6 +86,8 @@ pub enum BudgetError {
     /// The budget registration was made for a different identity than the
     /// Server it was attached to.
     IdentityMismatch,
+    /// A declared Client-class work weight conflicts with the installed one.
+    ConflictingClientWeight,
     /// A role was admitted beyond the 64 explicit Server accounts plus the
     /// one shared Client account of the async-poll work gate. This is the
     /// ONLY new refusal the work gate can produce; it is never a wire or
@@ -130,6 +133,9 @@ impl std::fmt::Display for BudgetError {
             Self::WorkAccountCapacity => {
                 "the work gate admits at most 64 explicit Server accounts plus one Client"
             }
+            Self::ConflictingClientWeight => {
+                "the Client-class work weight conflicts with the installed one"
+            }
         })
     }
 }
@@ -168,6 +174,9 @@ pub(super) struct BudgetState {
     /// Whether a generation (a Client or Server start, or a sink-free run)
     /// already began.
     pub(super) generation_started: bool,
+    /// The explicitly installed Client-class work weight; `None` keeps the
+    /// default weight of one.
+    pub(super) client_weight: Option<u32>,
 }
 
 impl BudgetState {
@@ -177,6 +186,7 @@ impl BudgetState {
         streams: None,
         threads: None,
         generation_started: false,
+        client_weight: None,
     };
 
     pub(super) fn lock() -> std::sync::MutexGuard<'static, Self> {
@@ -188,6 +198,21 @@ impl BudgetState {
 }
 
 static PROGRAM_BUDGET: OnceLock<Mutex<BudgetState>> = OnceLock::new();
+
+/// The installed Client-class work weight of the async-poll work gate; `None`
+/// keeps the default weight of one. Written only inside the validated
+/// runtime install, while the generation `WORK` lock is held (via
+/// `ActivationCell::publish_installed_client_weight`), and read by
+/// the generation install and reset under the same `WORK` lock.
+static INSTALLED_CLIENT_WEIGHT: Mutex<Option<NonZeroU32>> = Mutex::new(None);
+
+/// The explicitly installed Client-class work weight, if any (the activation
+/// cell's shared Client account uses it when created).
+pub(in crate::startup::facade) fn installed_client_weight() -> Option<NonZeroU32> {
+    *INSTALLED_CLIENT_WEIGHT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 impl ProgramBudget {
     /// The critical section of the uncapped-build mark on an already-held
@@ -221,9 +246,54 @@ impl ProgramBudget {
     /// inherits) through the shared transactional commit; atomic.
     pub fn install(totals: ProgramTotals) -> Result<Self, BudgetError> {
         let mut state = BudgetState::lock();
-        let (handle, _) =
-            transaction::commit_install_and_attach(&mut state, None, None, Some(totals), 1, None)?;
+        let (handle, _) = transaction::commit_install_and_attach(
+            &mut state,
+            None,
+            None,
+            Some(totals),
+            1,
+            None,
+            false,
+            None,
+        )?;
         Ok(handle.expect("an install always resolves the process budget"))
+    }
+
+    /// Installs the totals and the Client-class work weight atomically: an
+    /// equal re-install shares, a conflicting weight is refused typed and
+    /// mutates neither the totals nor the weight. NOTHING is published
+    /// before validation: the weight rides the transaction explicitly and
+    /// the runtime install applies it to the current cell (or builds the
+    /// fresh one) only after every fallible check, publishing the static
+    /// inside the generation `WORK` critical section the reset shares. The
+    /// singleton `client_weight` mirrors the installed value only after the
+    /// commit succeeded.
+    pub fn install_with_client_weight(
+        totals: ProgramTotals,
+        client_weight: NonZeroU32,
+    ) -> Result<Self, BudgetError> {
+        let mut state = BudgetState::lock();
+        if state
+            .client_weight
+            .is_some_and(|installed| installed != client_weight.get())
+        {
+            return Err(BudgetError::ConflictingClientWeight);
+        }
+        let weight_changed = state.client_weight != Some(client_weight.get());
+        let committed = transaction::commit_install_and_attach(
+            &mut state,
+            None,
+            None,
+            Some(totals),
+            1,
+            None,
+            weight_changed,
+            Some(client_weight),
+        );
+        if committed.is_ok() && weight_changed {
+            state.client_weight = Some(client_weight.get());
+        }
+        committed.map(|(handle, _)| handle.expect("an install always resolves the process budget"))
     }
 
     /// Atomically claims a generation start: `false` when a thread total is
@@ -254,50 +324,8 @@ impl ProgramBudget {
     }
 }
 
-/// Test-only seam for deterministic serialization of the singleton critical sections: runs `f`
-/// while the singleton budget mutex is held, so a concurrent [`ProgramBudget::install`]
-/// provably cannot complete until `f` returns. The test then observes a mark before
-/// releasing the lock, pinning the "mark wins" interleaving that the barrier-based race
-/// test cannot. No global hook state is added: the guard never leaves this module.
 #[cfg(test)]
-pub(crate) mod budget_test_hooks {
-    /// The locked singleton state; only the mark operation is exposed.
-    pub(crate) struct LockedBudgetState {
-        guard: std::sync::MutexGuard<'static, super::BudgetState>,
-    }
-
-    impl LockedBudgetState {
-        /// Reproduces the uncapped-build mark on an already-held singleton state.
-        pub(crate) fn mark_unbudgeted_server(&mut self) {
-            assert!(
-                super::ProgramBudget::for_new_server_locked(&mut self.guard).is_none(),
-                "no budget is installed before the mark"
-            );
-        }
-    }
-
-    pub(crate) fn lock<R>(f: impl FnOnce(&mut LockedBudgetState) -> R) -> R {
-        let guard = super::BudgetState::lock();
-        f(&mut LockedBudgetState { guard })
-    }
-
-    /// `true` exactly when the singleton budget mutex can be locked right now: the test's
-    /// installer thread reports `false` while the main thread holds the lock through
-    /// [`lock`], proving the blockage without any timed wait. Poisoning is not occupancy:
-    /// `BudgetState::lock` recovers from poison, so only a live holder reports `false`.
-    pub(crate) fn try_lock_available() -> bool {
-        let probe = super::PROGRAM_BUDGET
-            .get_or_init(|| super::Mutex::new(super::BudgetState::UNINSTALLED))
-            .try_lock();
-        !matches!(probe, Err(std::sync::TryLockError::WouldBlock))
-    }
-
-    /// `true` once any generation start (a role start or a sink-free run)
-    /// claimed the startup slot.
-    pub(crate) fn generation_started() -> bool {
-        super::BudgetState::lock().generation_started
-    }
-}
+pub(crate) mod budget_test_hooks;
 
 pub(crate) mod work;
 
@@ -310,11 +338,25 @@ pub(crate) enum WorkLane {
     Host,
     Worker,
 }
-/// The admitted role of a spawned root: an explicit weight activates.
+/// The admitted role of a spawned root: an explicit weight activates. The
+/// keyed variants carry the role's OWN peer key (never a destination): a
+/// keyed Client routes by that key, sharing the single account of a
+/// same-key explicit-weight Server when one is live, and a keyed Server
+/// names its single account so same-key Clients can find it; unkeyed variants are test drivers only.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum WorkRole {
+    #[cfg(test)]
     Client,
+    /// A Client admitted by its own peer key.
+    ClientKeyed { key: PeerKey },
+    #[cfg(test)]
     Server { explicit_weight: Option<NonZeroU32> },
+    /// A Server admitted with its own peer key; its single account is
+    /// matchable by same-key keyed Clients.
+    ServerKeyed {
+        key: PeerKey,
+        explicit_weight: Option<NonZeroU32>,
+    },
 }
 /// Test-visible counters: allocations, registrations, grants, fail-opens.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -343,11 +385,54 @@ pub(crate) enum State {
     Terminal,
 }
 
-/// A role's route into the gate: unroutable routes poll ungated.
+/// A role's route into the gate: unroutable routes poll ungated. `client`
+/// marks a CLIENT route: its unstage only releases its own stage count
+/// (never a Server account), and `key` is the Client's own key, recorded on
+/// every task registered through the route so a live route change can
+/// migrate the task.
 #[derive(Clone)]
 pub(crate) struct WorkRoute {
     pub(crate) cell: Arc<ActivationCell>,
     pub(crate) owner: Owner,
+    pub(crate) client: bool,
+    pub(crate) key: Option<[u8; 32]>,
+    /// The shared retirement lease of a KEYED explicit-weight Server route:
+    /// `Arc`-shared by every clone of this route, and the FINAL clone's drop
+    /// retires the Server's account. Attached ONLY to keyed Server routes —
+    /// never to Client or unkeyed routes. `Running`'s stop/drop retirement
+    /// construction in `startup::facade::runtime` matches only the unkeyed
+    /// `WorkRole::Server` variant, so a keyed Server's account would
+    /// otherwise never receive `Running::retire`; the role's composite sink
+    /// context (and its wrapped descendants) hold route clones, and the
+    /// runtime's post-join `drop(context)` runs only AFTER the per-role
+    /// drain has quiesced every wrapped descendant, so the final inner drop
+    /// — and with it the retirement — strictly follows the drain. A
+    /// duplicate retire (stage failure `unstage` already retires) is
+    /// idempotent: a retired account is never resolved by owner again.
+    #[allow(dead_code)] // held only for its Drop, never read
+    pub(crate) lease: Option<Arc<RouteLease>>,
+}
+
+/// The inner retirement lease shared by all clones of ONE keyed Server
+/// route (`Arc`); the final drop retires the named Server account. The
+/// retire is the ordinary synchronous `ActivationCell::retire`: it takes
+/// the gate lock, forwards retained wakers through `with_dispatch` after
+/// unlock, and never holds a lock across an await.
+pub(crate) struct RouteLease {
+    cell: Arc<ActivationCell>,
+    owner: Owner,
+}
+
+impl RouteLease {
+    pub(crate) fn new(cell: Arc<ActivationCell>, owner: Owner) -> Self {
+        Self { cell, owner }
+    }
+}
+
+impl Drop for RouteLease {
+    fn drop(&mut self) {
+        self.cell.retire(self.owner);
+    }
 }
 
 /// Redacted `Debug`: the route's identity data is never printed.
@@ -430,111 +515,23 @@ pub(crate) struct GateWaker {
 
 /// A role's route into the gate: unroutable routes poll ungated.
 impl WorkRoute {
+    /// Latest poll routability. A keyed Client route is NOT frozen at stage
+    /// time: every check re-resolves its own key under the gate lock (the
+    /// committed live same-key Server account when one exists, else the
+    /// Client class); Server and unkeyed Client routes resolve their
+    /// captured owner exactly as staged.
     pub(crate) fn routable(&self) -> bool {
         let gate = self.cell.lock();
-        gate.account_slot_by_owner(self.owner)
+        let owner = gate.route_owner_of(self);
+        gate.account_slot_by_owner(owner)
             .is_some_and(|slot| gate.accounts[slot].committed && !gate.accounts[slot].retired)
     }
 }
 
+// The stage/commit/retire admission entry points of the cell live in
+// `work::runtime::admission` (per-file line cap); they are inherent methods.
+
 impl ActivationCell {
-    /// Stages one Client route onto the shared Client account (weight 1).
-    /// The stage is a COUNT, not a flag: each Client boot adds one, so a
-    /// later failed boot's unstage can never erase the evidence of another
-    /// still-staged (or already committed) Client. The boot-acceptance
-    /// `commit(Owner::Client)` makes the account routable.
-    pub(crate) fn stage_client(self: &Arc<Self>) -> WorkRoute {
-        self.run(|gate| {
-            gate.staged_clients = gate.staged_clients.saturating_add(1);
-            if gate.active {
-                gate.ensure_client_locked();
-            }
-        });
-        WorkRoute {
-            cell: Arc::clone(self),
-            owner: Owner::Client,
-        }
-    }
-
-    /// Stages one explicit-weight Server route; activates the gate.
-    pub(crate) fn stage_server(
-        self: &Arc<Self>,
-        instance: u64,
-        weight: NonZeroU32,
-    ) -> Result<WorkRoute, BudgetError> {
-        let owner = Owner::Server(instance);
-        let staged = self.run(|gate| {
-            // Capacity: live Server records (never a tombstone) + staged.
-            let servers = gate
-                .accounts
-                .iter()
-                .filter(|a| matches!(a.owner, Owner::Server(_)) && gate.live(a))
-                .count()
-                + gate.staged_servers.len();
-            if servers >= MAX_WORK_ACCOUNTS - 1 {
-                return Err(BudgetError::WorkAccountCapacity);
-            }
-            // A Server instance is unique: never stage a duplicate route.
-            if gate.staged_servers.iter().any(|(o, _)| *o == owner)
-                || gate
-                    .accounts
-                    .iter()
-                    .any(|a| a.owner == owner && gate.live(a))
-            {
-                return Err(BudgetError::WorkAccountCapacity);
-            }
-            gate.staged_servers.push((owner, weight.get()));
-            gate.activate_locked();
-            Ok(())
-        });
-        staged.map(|()| WorkRoute {
-            cell: Arc::clone(self),
-            owner,
-        })
-    }
-
-    /// Kind-aware unstage (DECISION C): a failed SERVER boot releases its
-    /// staged slot/cap; a failed CLIENT boot only releases its own stage
-    /// count — it never retires the shared Client account nor clears the
-    /// staging of another (or a committed) Client boot.
-    pub(crate) fn unstage(self: &Arc<Self>, owner: Owner) {
-        match owner {
-            Owner::Server(_) => {
-                self.run(|gate| gate.staged_servers.retain(|(o, _)| *o != owner));
-                self.retire(owner);
-            }
-            Owner::Client => self.run(|gate| {
-                gate.staged_clients = gate.staged_clients.saturating_sub(1);
-            }),
-        }
-    }
-
-    /// The single boot commit point: the caller accepted the boot message.
-    pub(crate) fn commit(self: &Arc<Self>, owner: Owner) {
-        self.run(|gate| {
-            // The acceptance is remembered for the WHOLE generation: with no
-            // Client account yet, the account created later inherits it.
-            if owner == Owner::Client {
-                gate.client_committed = true;
-            }
-            if let Some(slot) = gate.account_slot_by_owner(owner) {
-                gate.accounts[slot].committed = true;
-            }
-        });
-    }
-
-    /// Retires an account: closes routing, refunds selected-unstarted
-    /// grants and forwards its tasks' retained wakers.
-    pub(crate) fn retire(self: &Arc<Self>, owner: Owner) {
-        self.with_dispatch(|gate| {
-            let (mut notify, mut stale) = (Vec::new(), Vec::new());
-            if let Some(slot) = gate.account_slot_by_owner(owner) {
-                gate.retire_locked(slot, &mut notify, &mut stale);
-            }
-            ((), notify, stale)
-        });
-    }
-
     /// The exact test-visible counters, or zeros while nothing is gated.
     #[cfg(test)]
     pub(crate) fn counters(&self) -> GateCounters {
@@ -660,11 +657,5 @@ impl PollingGuard {
         let cost = elapsed.max(1);
         self.cell
             .settle_turn(self.id, self.token, cost, pending_request);
-    }
-}
-
-impl Drop for PollingGuard {
-    fn drop(&mut self) {
-        self.settle(false);
     }
 }

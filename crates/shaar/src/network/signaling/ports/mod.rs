@@ -8,6 +8,8 @@
 //! the same first port, and the Server, which knows the key of the client, tries the ports in the
 //! same order without any message.
 
+pub(crate) mod chain;
+
 pub mod mapping;
 
 pub(crate) mod trace;
