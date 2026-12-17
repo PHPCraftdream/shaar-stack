@@ -570,16 +570,17 @@ async fn warm_restart_reads_the_persisted_node_into_the_first_round() {
     )
     .await
     .expect("restarted warm-start owner");
-    // Both first-round requests are observed before ANY reply exists: a
-    // request without a single prior reply can only belong to the first round
-    // (later rounds need replies or referrals). The bootstrap's PUT follows
-    // the proven single-responder pattern.
+    // The warm GET is observed first: the bootstrap peer has not read its
+    // socket yet, so no reply exists and the table is still cold when the walk
+    // is admitted. Replying to the bootstrap's own start-up lookup earlier
+    // would fill the table and the cold-walk composition would skip the warm
+    // candidate (a race of the actor start against this replace).
     let mut replace = Box::pin(restarted.replace(vec![TransportAddr::Ip(
         "127.0.0.1:9311".parse().expect("published address"),
     )]));
     let observed = async {
-        let held_c = within("run 2 bootstrap PUT", second.capture_put()).await;
         let warm = within("run 2 warm GET", first.capture_get(record_target)).await;
+        let held_c = within("run 2 bootstrap PUT", second.capture_put()).await;
         second.acknowledge(held_c.0, &held_c.1).await;
         warm
     };

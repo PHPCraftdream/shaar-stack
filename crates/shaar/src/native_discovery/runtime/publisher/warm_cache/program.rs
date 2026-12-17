@@ -353,11 +353,13 @@ mod tests {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
 
     fn unique_dir(tag: &str) -> PathBuf {
-        std::env::temp_dir().join(format!(
+        let dir = std::env::temp_dir().join(format!(
             "shaar-warm-b2-{tag}-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
-        ))
+        ));
+        std::fs::create_dir_all(&dir).expect("test directory");
+        dir
     }
 
     fn stored(address: SocketAddrV4, verified_at_secs: u64) -> Stored {
