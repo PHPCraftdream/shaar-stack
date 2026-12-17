@@ -48,6 +48,38 @@ class GatewayProtocolTests(unittest.TestCase):
             supervisor._line(child, "stdout", b"SHAAR_NAT_FUTURE {}")
 
 
+    def test_natpmp_answers_follow_rfc_6886_and_the_product_encoder(self):
+        client, applied = "10.0.2.2", []
+        g = gateway.Gateway("grant", "203.0.113.2", client, applied.append, protocol="natpmp")
+        self.assertEqual(g.handle(bytes([0, 0]), client), bytes([0, 128, 0, 0, 0, 0, 0, 0, 203, 0, 113, 2]))
+        request = bytes([0, 1, 0, 0]) + (40000).to_bytes(2, "big") * 2 + (7200).to_bytes(4, "big")
+        self.assertEqual(g.handle(request, client), bytes([0, 129, 0, 0, 0, 0, 0, 0, 0x9c, 0x40, 0x9c, 0x40, 0, 0, 0x1c, 0x20]))
+        self.assertEqual(applied, [{40000}])
+        self.assertEqual(g.events, [{"op": "address", "port": 0, "lifetime": 0, "protocol": "natpmp"}, {"op": "map", "port": 40000, "lifetime": 7200, "protocol": "natpmp"}])
+        self.assertIsNone(g.handle(bytes([2, 1]), client), "a PCP datagram is not a NAT-PMP request")
+        self.assertIsNone(g.handle(request, "10.0.2.9"), "another sender is ignored")
+        refused = gateway.Gateway("refuse", "203.0.113.2", client, lambda grants: None, protocol="natpmp")
+        self.assertEqual(refused.handle(request, client), bytes([0, 129, 0, 2, 0, 0, 0, 0, 0x9c, 0x40, 0, 0, 0, 0, 0, 0]))
+        shifted = gateway.Gateway("shifted", "203.0.113.2", client, applied.append, reported="198.51.100.7", protocol="natpmp")
+        self.assertEqual(shifted.handle(bytes([0, 0]), client), bytes([0, 128, 0, 0, 0, 0, 0, 0, 198, 51, 100, 7]))
+        self.assertEqual(shifted.handle(request, client), bytes([0, 129, 0, 0, 0, 0, 0, 0, 0x9c, 0x40]) + (gateway.SHIFTED_PORT).to_bytes(2, "big") + (7200).to_bytes(4, "big"))
+        self.assertEqual(applied, [{40000}, {gateway.SHIFTED_PORT: 40000}])
+        self.assertEqual(shifted.handle(request, client)[2:4], b"\0\x02", "a renewal without the shifted suggested port is refused")
+
+    def test_protocol_selection_rejects_unknown_values_before_a_socket_and_keeps_pcp_default(self):
+        argv = ["--nonce", "a" * 32, "--prefix", "snaabbcc", "--nft", "/usr/sbin/nft", "--listen", "10.0.2.1",
+                "--wan", "203.0.113.2", "--client", "10.0.2.2", "--mode", "grant"]
+        self.assertEqual(gateway.parse_args(argv).protocol, "pcp")
+        for bad, error in (("gopher", SystemExit), ("upnp", NotImplementedError)):
+            with self.assertRaises(error):
+                gateway.parse_args(argv + ["--protocol", bad])
+        data = bytearray(60)
+        data[0], data[1], data[36] = 2, 1, 17
+        data[8:24] = gateway.mapped("10.0.2.2")
+        data[40:44] = (40000).to_bytes(2, "big") * 2
+        self.assertEqual(gateway.parse(bytes(data), "10.0.2.2"), (bytes(data[24:36]), 40000, 40000, 0))
+
+
 class ConfigTests(unittest.TestCase):
     def test_server_and_client_texts_follow_each_case_and_name_only_the_server_key(self):
         for case, spec in contract.CASES.items():
