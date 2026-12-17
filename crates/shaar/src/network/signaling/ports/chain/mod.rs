@@ -13,11 +13,15 @@
 
 #[cfg(test)]
 mod driver_tests;
+mod keeper;
+#[cfg(test)]
+mod keeper_tests;
 mod outcome;
 mod request;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use keeper::{ChainKeeper, ChainState};
 pub(crate) use outcome::{AttemptBudget, ChainGrant, ChainOutcome, OuterGateway};
 
 use std::{
