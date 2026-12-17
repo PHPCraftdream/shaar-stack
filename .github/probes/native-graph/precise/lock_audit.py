@@ -6,6 +6,33 @@ Split out of graph.audit_lock_delta to keep that file under the line limit; the
 caller passes the parsed lock snapshots and the loaded precise-update tables."""
 from __future__ import annotations
 
+# PQ-S1 (task #548) retained pin table: the hybrid-exchange route
+# shaar -> rustls -> aws-lc-rs -> aws-lc-sys is bound to the exact reviewed root
+# Cargo.lock identities. Checksums and dependency arrays are copied by hand from
+# the reviewed lock bytes; the risk closed here is a registry re-upload that keeps
+# name and version but changes the bytes. The records mirror the precise-update
+# _lock_record shape; this file is loaded by path, so it cannot import that helper.
+PQ_S1_RETAINED = (
+    ("aws-lc-rs", "1.18.2",
+     "faac5829c2b74c28f830747e7818ccfb684261b5f48a1118b1e2a13d36dfab13",
+     ("aws-lc-sys", "zeroize")),
+    ("aws-lc-sys", "0.46.0",
+     "f1622d8446a2d4b2ce0c7eefc73dd43a99779028d5ee5c2dd8073a658ba8a2bc",
+     ("cc", "cmake", "dunce", "fs_extra", "pkg-config")),
+    ("rustls", "0.23.46",
+     "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf",
+     ("aws-lc-rs", "log", "once_cell", "ring", "rustls-pki-types",
+      "rustls-webpki", "subtle", "zeroize")),
+)
+
+
+def pq_s1_lock_records(registry: str) -> dict:
+    """The pins as exact lock records, keyed by the parsed lock identity."""
+    return {(name, version, registry):
+            {"name": name, "version": version, "source": registry,
+             "checksum": checksum, "dependencies": list(deps)}
+            for name, version, checksum, deps in PQ_S1_RETAINED}
+
 
 def audit_reviewed_updates(updates, before: dict, after: dict, added: set, removed: set) -> tuple:
     """Fail closed unless the delta is exactly the reviewed U1 and/or U2 transition.
@@ -149,5 +176,12 @@ def audit_reviewed_updates(updates, before: dict, after: dict, added: set, remov
                                      f"edges: {key}")
             elif (old_record, new_record) != updates.U2_EDGE_RECORDS[key]:
                 raise ValueError(f"U2 retained lock record commitment mismatch: {key}")
+    # PQ-S1 (task #548): a pinned identity present in the after lock must carry its
+    # reviewed checksum; absence from a snapshot is not an error, and an unchanged
+    # lock passes because both sides carry the pinned checksums.
+    for key, pinned in pq_s1_lock_records(updates.graph.REGISTRY).items():
+        if key in after and after[key].get("checksum") != pinned["checksum"]:
+            raise ValueError("retained PQ-S1 pinned lock checksum mismatch: "
+                             f"{key[0]}@{key[1]}")
     return (u1_active, u2_active, u1_added_keys, u1_removed_keys, u1_edge_changes,
             u2_edge_changes, ktav_active, ktav_added, ktav_removed)
