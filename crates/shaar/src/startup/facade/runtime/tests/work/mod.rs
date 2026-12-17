@@ -2,6 +2,11 @@
 
 mod poll_gate;
 
+/// The deterministic keyed-account regressions (slice B1b-A): same-key
+/// merge, own-key routing, the Client-class weight, route migration, and
+/// the isolated `ProgramBudget` install receipts.
+mod accounts;
+
 /// The spawn-level (`spawn_with_role`) receipts over the real generation,
 /// each scenario in an isolated child process.
 mod poll_gate_production;

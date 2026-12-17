@@ -14,11 +14,11 @@ const MAP_LEN: usize = 60;
 const UNSUPPORTED_VERSION: u8 = 1;
 
 /// The nonce that ties the answers, renewals and deletions of one mapping together.
-pub(super) type Nonce = [u8; 12];
+pub(crate) type Nonce = [u8; 12];
 
 /// What the gateway granted for a mapping.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Granted {
+pub(crate) struct Granted {
     pub external_ip: IpAddr,
     pub external_port: u16,
     pub lifetime: u32,
@@ -26,7 +26,7 @@ pub(super) struct Granted {
 
 /// What a datagram from the gateway says about a MAP request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Reply {
+pub(crate) enum Reply {
     Granted(Granted),
     /// The gateway refused with this result code.
     Refused(u8),
@@ -85,7 +85,7 @@ fn mapped(address: IpAddr) -> [u8; 16] {
 
 /// The MAP request for a UDP mapping of `internal` to `suggested` (zero: any) for `lifetime`
 /// seconds, made by the host with address `client`; a lifetime of zero deletes the mapping.
-pub(super) fn map_request(
+pub(crate) fn map_request(
     client: IpAddr,
     nonce: &Nonce,
     internal: u16,
@@ -106,7 +106,7 @@ pub(super) fn map_request(
 
 /// Reads a datagram as the answer to the MAP request with this `nonce` and `internal` port;
 /// `None` when it is anything else.
-pub(super) fn decode(reply: &[u8], nonce: &Nonce, internal: u16) -> Option<Reply> {
+pub(crate) fn decode(reply: &[u8], nonce: &Nonce, internal: u16) -> Option<Reply> {
     let version = *reply.first()?;
     if version == 0 {
         let unsupported = reply.len() >= 4 && u16::from_be_bytes([reply[2], reply[3]]) == 1;

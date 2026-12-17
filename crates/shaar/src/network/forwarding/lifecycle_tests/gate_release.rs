@@ -294,7 +294,12 @@ async fn target_failure_and_client_reset_release_charges_and_stop_joins() {
 /// Acceptance (6, second half): a panicking handler is one counted failure
 /// and never ends the session; a session close while streams run ends the
 /// serve loop cleanly and leaves no charge.
-#[tokio::test(flavor = "multi_thread")]
+// One thread on purpose: the handler's charge is released while the panic unwinds, a few
+// instructions BEFORE the worker task completes. On a multi-thread runtime the test could see
+// the released charge, send `stop`, and win against that last stretch of the worker (a loaded
+// runner made it lose the verdict: failed 0). On one thread the worker's poll finishes before
+// the test can observe the release, so a worker whose charge is gone is already joinable.
+#[tokio::test(flavor = "current_thread")]
 async fn handler_panic_then_session_close_end_serving_with_no_charges() {
     tokio::time::timeout(Duration::from_secs(30), async {
         let (server, client, mut accepted, connected) = sessions().await;

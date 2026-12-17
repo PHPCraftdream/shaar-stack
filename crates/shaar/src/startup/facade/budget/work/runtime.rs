@@ -12,13 +12,18 @@
 //! or dropped under the lock, and the executor waker is cloned BEFORE it;
 //! capacity is fail-open; role admission is the only refusal; retirement
 //! forwards retained wakers to outer.
+mod admission;
 mod gate;
+mod migrate;
+mod polling_drop;
 
+use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 use std::task::{Poll, Waker};
 
 use super::super::{
-    GateCounters, OwnedPollGuard, Owner, State, TaskHandle, TaskSlot, WorkLane, WorkRoute,
+    BudgetError, GateCounters, OwnedPollGuard, Owner, State, TaskHandle, TaskSlot, WorkLane,
+    WorkRoute,
 };
 use super::{AccountId, Grant, Scheduler, TaskId};
 
@@ -29,6 +34,9 @@ use super::{AccountId, Grant, Scheduler, TaskId};
 pub(in crate::startup::facade::budget) struct AccountRec {
     pub(in crate::startup::facade::budget) core: AccountId,
     pub(in crate::startup::facade::budget) owner: Owner,
+    /// The Server account's own peer key, for same-key Client matching;
+    /// cleared at the tombstone.
+    pub(in crate::startup::facade::budget) key: Option<[u8; 32]>,
     pub(in crate::startup::facade::budget) committed: bool,
     pub(in crate::startup::facade::budget) retired: bool,
     handles: u32,
@@ -54,6 +62,10 @@ struct TaskRec {
     state: State,
     pending: bool,
     grant: Option<Grant>,
+    /// The Client route's OWN key, recorded at admission so a live route
+    /// change can migrate the task between the Client-class account and the
+    /// matching same-key Server account.
+    route_key: Option<[u8; 32]>,
     outer: Option<Arc<Waker>>,
     gate: Option<Arc<Waker>>,
     reclaimed: bool,
@@ -75,12 +87,15 @@ pub(in crate::startup::facade::budget) struct WorkGate {
     core_index: Vec<Option<u32>>,
     /// The ONE shared Worker slot counter `W` (the generation's worker slots).
     worker_free: usize,
-    pub(in crate::startup::facade::budget) staged_servers: Vec<(Owner, u32)>,
+    pub(in crate::startup::facade::budget) staged_servers: Vec<(Owner, u32, Option<[u8; 32]>)>,
     /// The generation's Client boot acceptance (see `commit(Client)`):
     /// an account created later inherits it, so an already-accepted Client
     /// boot is routable as soon as the account exists.
     pub(in crate::startup::facade::budget) client_committed: bool,
     pub(in crate::startup::facade::budget) staged_clients: u32,
+    /// The weight of the shared Client-class account WHEN CREATED; one is
+    /// the normal default, an installed Client-class weight overrides it.
+    client_weight: u32,
     pub(in crate::startup::facade::budget) counters: GateCounters,
 }
 
@@ -93,6 +108,40 @@ fn next_generation(generation: u64) -> u64 {
     generation.wrapping_add(1).max(1)
 }
 
+/// Test-only hold used by the reset/install interleaving fixture: armed
+/// with an (entered, release) channel pair, [`Self::with_client_weight`]
+/// — the ONE runtime seam the generation reset's cell rebuild calls inside
+/// its `CONFIGURED_TOTAL`+`WORK` critical section — signals the receipt
+/// and parks until released. Never armed in production: the arm/disarm is
+/// itself test-only.
+#[cfg(test)]
+static CELL_REBUILD_HOLD: Mutex<
+    Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+> = Mutex::new(None);
+
+/// Arms (or disarms with `None`) the test-only cell-rebuild hold.
+#[cfg(test)]
+pub(crate) fn arm_cell_rebuild_hold(
+    hold: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+) {
+    *CELL_REBUILD_HOLD
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = hold;
+}
+
+/// Runs the armed hold, if any (test-only, see [`CELL_REBUILD_HOLD`]).
+#[cfg(test)]
+fn run_cell_rebuild_hold() {
+    if let Some((entered, release)) = CELL_REBUILD_HOLD
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+    {
+        let _ = entered.send(());
+        let _ = release.recv();
+    }
+}
+
 /// Whether `lane` queues through the Worker slot counter `W`.
 fn lane_worker(lane: WorkLane) -> bool {
     lane == WorkLane::Worker
@@ -100,7 +149,21 @@ fn lane_worker(lane: WorkLane) -> bool {
 
 impl ActivationCell {
     /// Creates the cell for one layout; unallocated until activation.
+    /// Test-only: production builds the cell with the installed Client-class
+    /// weight through [`Self::with_client_weight`].
+    #[cfg(test)]
     pub(crate) fn new(worker_slots: usize) -> Self {
+        Self::with_client_weight(worker_slots, None)
+    }
+
+    /// Creates the cell with an installed Client-class weight for the
+    /// shared Client-class account; nothing else changes.
+    pub(crate) fn with_client_weight(
+        worker_slots: usize,
+        client_weight: Option<NonZeroU32>,
+    ) -> Self {
+        #[cfg(test)]
+        run_cell_rebuild_hold();
         Self {
             gate: Mutex::new(WorkGate {
                 sched: Scheduler::new(),
@@ -114,9 +177,45 @@ impl ActivationCell {
                 staged_servers: Vec::new(),
                 client_committed: false,
                 staged_clients: 0,
+                client_weight: client_weight.map(NonZeroU32::get).unwrap_or(1),
                 counters: GateCounters::default(),
             }),
         }
+    }
+
+    /// Applies a newly installed Client-class weight to accounts created
+    /// LATER. Fallible and all-or-nothing: a live Client-class account with
+    /// a DIFFERENT core weight refuses typed, and neither the stored weight
+    /// nor anything else moves (the core scheduler has no reweight, so a
+    /// conflicting already-created Client account is a hard conflict).
+    pub(crate) fn set_client_weight(&self, client_weight: NonZeroU32) -> Result<(), BudgetError> {
+        let mut gate = self
+            .gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let conflicting = gate.accounts.iter().any(|account| {
+            account.owner == Owner::Client
+                && gate.live(account)
+                && gate
+                    .sched
+                    .account_weight(account.core)
+                    .is_some_and(|weight| weight != client_weight.get())
+        });
+        if conflicting {
+            return Err(BudgetError::ConflictingClientWeight);
+        }
+        gate.client_weight = client_weight.get();
+        Ok(())
+    }
+
+    /// Publishes the installed Client-class static weight; the caller holds
+    /// the generation `WORK` lock (lock order `WORK` -> this static, never
+    /// inverted), so a reset that re-reads the weight under `WORK` cannot
+    /// observe a half install. Called only AFTER every validation succeeded.
+    pub(crate) fn publish_installed_client_weight(client_weight: NonZeroU32) {
+        *super::super::INSTALLED_CLIENT_WEIGHT
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(client_weight);
     }
 
     pub(in crate::startup::facade::budget) fn lock(&self) -> std::sync::MutexGuard<'_, WorkGate> {
@@ -151,13 +250,38 @@ impl ActivationCell {
         self.with_dispatch(move |gate| (f(gate), Vec::new(), Vec::new()))
     }
 
+    /// Test-only: enqueues the task's Worker core into the core ready queue
+    /// WITHOUT dispatching — no grant, no Worker slot and no counter moves
+    /// (the adapter record stays idle; its next `acquire` dispatches it).
+    /// Used to pre-queue tasks before the FIRST grant so no task wakes at a
+    /// virtual-time floor another task's grant advanced.
+    #[cfg(test)]
+    pub(crate) fn enqueue_worker_without_dispatch(self: &Arc<Self>, task: &TaskHandle) {
+        self.run(|gate| {
+            let record = gate.tasks.get(task.id.slot as usize)?;
+            let core = (record.generation == task.id.generation
+                && record.generation > 0
+                && lane_worker(record.lane))
+            .then_some(record.core)?;
+            let _ = gate.sched.wake(core);
+            Some(())
+        });
+    }
+
     /// Registers one task; `None` means arena full (fail open, counted).
     pub(crate) fn register(
         self: &Arc<Self>,
         route: &WorkRoute,
         lane: WorkLane,
     ) -> Option<TaskHandle> {
-        let id = self.run(|gate| gate.register_locked(route.owner, lane, self));
+        let id = self.run(|gate| {
+            // Registration resolves the route's owner NOW, under the lock:
+            // a keyed Client never trusts its stage-time owner (a same-key
+            // Server may have activated or retired since), it re-resolves
+            // its own key; Server and unkeyed Client routes are unchanged.
+            let owner = gate.route_owner_of(route);
+            gate.register_locked(owner, route.key, lane, self)
+        });
         id.map(|id| TaskHandle {
             cell: Arc::clone(self),
             id,
@@ -246,6 +370,19 @@ impl ActivationCell {
         let stored = self.run(|gate| gate.task_gate_waker(id));
         let stored = stored.expect("an acquired turn has a live task record");
         (*stored).clone()
+    }
+
+    /// Test-only exact count of LIVE account records — cores still
+    /// registered (`gate.live`) — so a retire fixture proves the account
+    /// was UNREGISTERED, not merely left zero-service behind a tombstone
+    /// (`service_total` alone cannot tell the two apart).
+    #[cfg(test)]
+    pub(crate) fn live_accounts(&self) -> usize {
+        let gate = self.lock();
+        gate.accounts
+            .iter()
+            .filter(|account| gate.live(account))
+            .count()
     }
 }
 

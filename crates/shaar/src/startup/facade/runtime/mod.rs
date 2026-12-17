@@ -41,8 +41,9 @@ use tokio::sync::oneshot;
 use tokio::task::LocalSet;
 
 use super::SdkError;
-use super::budget::{WorkLane, WorkRole, WorkRoute};
+use super::budget::{BudgetError, WorkLane, WorkRole, WorkRoute};
 use crate::network::observe::{SinkContext, SinkHandle};
+use std::num::NonZeroU32;
 
 #[cfg(test)]
 mod cleanup_tests;
@@ -57,10 +58,31 @@ mod tests;
 
 use generation::{Lease, RoleLease, RoleTask};
 
-/// Installs the shared-runtime thread total before the first generation; used
-/// by the process budget install while it holds the budget singleton mutex.
-pub(super) fn configure_total_threads(total: usize) -> bool {
-    generation::configure_total_threads(total)
+/// Installs (or re-validates) the shared-runtime thread total before the
+/// first generation; used by the process budget install while it holds the
+/// budget singleton mutex. Typed: a conflicting total is
+/// [`BudgetError::ConflictingProgramThreads`], and a Client-class weight
+/// install against an already-created differing Client account is
+/// [`BudgetError::ConflictingClientWeight`] — never translated. With an
+/// explicit weight the validated install also publishes the installed
+/// static under the generation `WORK` lock; without one the plain untyped
+/// path re-reads the installed weight, preserving the previous behavior.
+pub(super) fn configure_total_threads(
+    total: usize,
+    client_weight: Option<NonZeroU32>,
+) -> Result<(), BudgetError> {
+    match client_weight {
+        Some(weight) => generation::work::install_total_checked(total, Some(weight)),
+        None => generation::configure_total_threads(total)
+            .then_some(())
+            .ok_or(BudgetError::ConflictingProgramThreads),
+    }
+}
+
+/// Applies a changed Client-class weight to the CURRENT cell without
+/// touching the configured total (the threads-less weight install), typed.
+pub(super) fn install_client_weight(client_weight: NonZeroU32) -> Result<(), BudgetError> {
+    generation::work::install_client_weight(client_weight)
 }
 
 /// Worker and blocking-slot layout for a configured total, shared with the CLI.
@@ -85,8 +107,9 @@ pub(super) struct Running<R> {
     join_taken: Option<JoinResult>,
     /// The shared lifecycle lease of this role.
     lease: Arc<Lease>,
-    /// The work-gate route of an explicit-weight Server role: dropping the
-    /// handle or requesting its stop retires that account.
+    /// The work-gate route of the unkeyed test-driver Server role: dropping the
+    /// handle or requesting its stop retires that account. A keyed Server
+    /// retires when the last clone of its route (the `RouteLease`) drops.
     retire: Option<WorkRoute>,
     pub(super) ready: R,
 }
@@ -460,6 +483,9 @@ where
     );
     let work_route = staged.as_ref().and_then(|guard| guard.route());
     let retire = match (role, work_route.as_ref()) {
+        // The unkeyed Server role is a test driver; keyed Server boots
+        // retire through the route's `RouteLease` drop instead.
+        #[cfg(test)]
         (
             Some(WorkRole::Server {
                 explicit_weight: Some(_),

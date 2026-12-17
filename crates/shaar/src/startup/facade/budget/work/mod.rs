@@ -27,6 +27,7 @@
 //! order-preserving offset exists, so the advancing account saturates instead
 //! of merging keys. A rebase never removes a live account from contention.
 
+mod query;
 mod ready;
 
 pub(crate) mod runtime;

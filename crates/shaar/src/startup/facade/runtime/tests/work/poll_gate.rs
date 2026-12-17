@@ -198,7 +198,7 @@ fn disabled_gate_paths_allocate_nothing() {
     assert_eq!(counters.grants, 0);
     assert_eq!(counters.ungated_fail_open, 0);
     // A Client staged while the gate is inactive stages, activates nothing.
-    let client = cell.stage_client();
+    let client = cell.stage_client(None);
     assert!(!client.routable());
     let counters = cell.counters();
     assert_eq!(counters.allocations, 0);
@@ -218,7 +218,7 @@ fn disabled_gate_paths_allocate_nothing() {
 #[test]
 fn late_activation_enrolls_same_running_client() {
     let cell = Arc::new(ActivationCell::new(1));
-    let client = cell.stage_client();
+    let client = cell.stage_client(None);
     assert!(!client.routable(), "the gate is not active yet");
     assert_eq!(cell.counters().allocations, 0);
     // The accepted Client boot commits BEFORE any weighted Server exists:

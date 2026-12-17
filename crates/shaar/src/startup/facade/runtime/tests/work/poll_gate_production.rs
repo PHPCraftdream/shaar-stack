@@ -310,6 +310,9 @@ async fn unequal_worker_cost_polls_settle_through_the_real_generation_child() {
     // smear (the clock was pinned on the host thread across the settle).
     assert_eq!(delta, 5 * UNIT, "exactly the measured five ticks");
     assert_ne!(delta, UNIT, "never the one-tick counterfactual");
+    // The delta is sent from INSIDE the Host poll; the root registers when that poll
+    // settles, which the test thread may outrun: wait, bounded, for the live root.
+    wait_active_roots(1, "the Host root registers when its poll settles").await;
     // Counters read while the role is ALIVE: the Worker descendant
     // registered once and was granted once; the Host-lane boot poll
     // registered the root but NEVER grants.
