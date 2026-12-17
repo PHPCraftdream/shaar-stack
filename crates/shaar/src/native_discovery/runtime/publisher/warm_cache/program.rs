@@ -106,12 +106,12 @@ pub(crate) fn disarm_slow_read_for_test(dir: &Path) {
 }
 
 #[cfg(test)]
-fn spin_if_slow_read_for_test(path: &Path) {
+fn spin_if_slow_read_for_test(dir: &Path) {
     let armed = SLOW_READ_PATHS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
-        .any(|armed| armed == path);
+        .any(|armed| armed == dir);
     if armed {
         let deadline = std::time::Instant::now() + Duration::from_millis(400);
         while std::time::Instant::now() < deadline {
@@ -128,9 +128,11 @@ pub(crate) async fn warm_candidates(dir: &Path) -> Vec<SocketAddrV4> {
     let path = default_path(dir);
     let now = unix_now_secs();
     let read_path = path.clone();
+    #[cfg(test)]
+    let armed_dir = dir.to_path_buf();
     let read = tokio::task::spawn_blocking(move || {
         #[cfg(test)]
-        spin_if_slow_read_for_test(&read_path);
+        spin_if_slow_read_for_test(&armed_dir);
         read_cache(&read_path, now, PERSIST_POLICY)
     });
     let loaded = match tokio::time::timeout(READ_BOUND, read).await {
