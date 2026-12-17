@@ -143,14 +143,16 @@ async fn poll_after_both_changes_sees_the_latest_phase_child() {
     loop {
         rounds += 1;
         assert!(rounds <= 8, "the Running publication never arrived");
-        let mut changed = pin!(rx.changed());
-        match Future::poll(changed.as_mut(), &mut cx) {
+        // The block ends the borrow of `rx` held by the pinned future.
+        let polled = {
+            let mut changed = pin!(rx.changed());
+            Future::poll(changed.as_mut(), &mut cx)
+        };
+        match polled {
             Poll::Pending => {
-                drop(changed);
                 tokio::task::yield_now().await;
             }
             Poll::Ready(result) => {
-                drop(changed);
                 result.expect("the state sender is alive");
                 let snapshot = rx.borrow_and_update();
                 assert_eq!(
