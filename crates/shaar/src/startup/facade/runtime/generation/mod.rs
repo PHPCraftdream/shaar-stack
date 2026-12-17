@@ -69,9 +69,9 @@ pub(super) enum Phase {
 
 mod notify;
 
-use notify::{lock, note_phase, GenGuard, Published};
 #[cfg(test)]
 pub(super) use notify::generation_lock_is_free_for_test;
+use notify::{GenGuard, Published, lock, note_phase};
 
 pub(super) mod work;
 
@@ -135,9 +135,7 @@ fn ensure_host(guard: &mut GenGuard) -> Result<(), SdkError> {
     if !registered {
         return Err(SdkError::Setup("could not register the shared host"));
     }
-    guard.as_mut()
-        .expect("the generation is installed")
-        .factory = Some(factory_tx);
+    guard.as_mut().expect("the generation is installed").factory = Some(factory_tx);
     // The receiver half of the host join is dropped: the flip owns the
     // `join_tx`; the durable record is the only visible join result.
     drop(join_rx);
@@ -274,11 +272,13 @@ impl Drop for IngressLease {
                 } else if !draining && has_factory {
                     // Host alive and owns the drain: it (or its flip)
                     // finalizes after the join.
-                    guard.as_mut()
+                    guard
+                        .as_mut()
                         .expect("the generation is installed")
                         .draining = true;
                     note_phase(&mut guard);
-                    guard.as_ref()
+                    guard
+                        .as_ref()
                         .expect("the generation is installed")
                         .drain
                         .notify_one();
@@ -315,13 +315,15 @@ fn note_failed_send(guard: &mut GenGuard, id: u64) -> bool {
         !inner.draining
     };
     if not_draining {
-        guard.as_mut()
+        guard
+            .as_mut()
             .expect("the generation is installed")
             .draining = true;
         #[cfg(test)]
         probe::note_failed_send_drain();
         note_phase(guard);
-        guard.as_ref()
+        guard
+            .as_ref()
             .expect("the generation is installed")
             .drain
             .notify_one();
@@ -537,12 +539,14 @@ impl Drop for RoleLease {
                         // to idle when THIS generation's record exists.
                         finalize_drain(&mut guard)
                     } else if !draining {
-                        guard.as_mut()
+                        guard
+                            .as_mut()
                             .expect("the generation is installed")
                             .draining = true;
                         self.0.triggered.store(true, Ordering::SeqCst);
                         note_phase(&mut guard);
-                        guard.as_ref()
+                        guard
+                            .as_ref()
                             .expect("the generation is installed")
                             .drain
                             .notify_one();

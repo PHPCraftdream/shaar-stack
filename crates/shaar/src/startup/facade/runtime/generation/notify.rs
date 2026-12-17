@@ -13,15 +13,15 @@
 //! when its sequence number is newer than the published one, so a late
 //! guard can never overwrite a newer phase with an older one.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
 use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::sync::{Notify, watch};
 
-use super::{GENERATION, GENERATION_SEQ, GenInner, Phase};
 #[cfg(test)]
 use super::probe;
+use super::{GENERATION, GENERATION_SEQ, GenInner, Phase};
 
 /// One published generation state: the versioned record admissions park
 /// on. `seq` is the monotonic publication sequence number assigned under
@@ -121,11 +121,14 @@ pub(super) fn lock() -> GenGuard {
             completions: std::collections::BTreeMap::new(),
             factory: None,
             drain: Arc::new(Notify::new()),
-            state: Arc::new(watch::channel(Published {
-                generation_id,
-                phase: Phase::Idle,
-                seq: 0,
-            }).0),
+            state: Arc::new(
+                watch::channel(Published {
+                    generation_id,
+                    phase: Phase::Idle,
+                    seq: 0,
+                })
+                .0,
+            ),
         });
         #[cfg(test)]
         probe::note_phase("idle");

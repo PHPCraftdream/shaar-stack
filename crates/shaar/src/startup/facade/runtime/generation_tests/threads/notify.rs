@@ -175,7 +175,10 @@ async fn poll_after_both_changes_sees_the_latest_phase_child() {
             }
         }
     }
-    assert!(seen_running, "the receiver ended on the latest Running phase");
+    assert!(
+        seen_running,
+        "the receiver ended on the latest Running phase"
+    );
     running.request_stop();
     bounded("the role joins", running.wait())
         .await
