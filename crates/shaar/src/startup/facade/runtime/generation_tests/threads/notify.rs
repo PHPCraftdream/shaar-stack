@@ -47,9 +47,6 @@ impl LockProbe {
 
 impl Wake for LockProbe {
     fn wake(self: Arc<Self>) {
-        Wake::wake_by_ref(Arc::clone(&self));
-    }
-    fn wake_by_ref(self: Arc<Self>) {
         self.wakes.fetch_add(1, Ordering::SeqCst);
         if !generation_lock_is_free_for_test() {
             self.saw_locked.store(true, Ordering::SeqCst);

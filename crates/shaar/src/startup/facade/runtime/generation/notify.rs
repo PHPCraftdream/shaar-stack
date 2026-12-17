@@ -13,7 +13,6 @@
 //! when its sequence number is newer than the published one, so a late
 //! guard can never overwrite a newer phase with an older one.
 
-use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -27,12 +26,15 @@ use super::{GENERATION, GENERATION_SEQ, GenInner, Phase};
 /// on. `seq` is the monotonic publication sequence number assigned under
 /// the generation lock; it orders the deferred publications (see
 /// [`GenGuard`]).
+// `generation_id` and `phase` are read by the lifecycle tests only; receivers re-check the
+// state under the lock after a wake and use the publication as a wake source.
+#[allow(dead_code)]
 #[derive(Clone, Copy)]
-pub(super) struct Published {
+pub(in crate::startup::facade::runtime) struct Published {
     /// The generation the phase belongs to.
-    pub(super) generation_id: u64,
+    pub(in crate::startup::facade::runtime) generation_id: u64,
     /// The computed lifecycle phase.
-    pub(super) phase: Phase,
+    pub(in crate::startup::facade::runtime) phase: Phase,
     /// Monotonic publication sequence, assigned by [`note_phase`] while
     /// the caller holds the generation lock, so sequence order equals
     /// lock-acquisition order.
