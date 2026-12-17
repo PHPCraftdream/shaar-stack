@@ -492,7 +492,9 @@ async fn warm_restart_reads_the_persisted_node_into_the_first_round() {
         std::net::SocketAddr::V4(address) => address,
         std::net::SocketAddr::V6(_) => panic!("peer must bind IPv4 loopback"),
     };
-    // Run 1: a controlled responder is verified by its PUT acknowledgement.
+    // Run 1: the proven single-responder pattern; the peer's PUT
+    // acknowledgement verifies it into the ledger, and the joined close
+    // flushes it into the document.
     let mut owner = super::super::RuntimeOwner::start_mirrored(
         Identity::from_seed([0x77; 32]),
         "127.0.0.1:0".parse().expect("loopback bind"),
@@ -524,16 +526,22 @@ async fn warm_restart_reads_the_persisted_node_into_the_first_round() {
         "the responder's endpoint"
     );
 
-    // Run 2: a cold table; the persisted node is a warm candidate next to a
-    // NEW bootstrap peer (a candidate equal to a bootstrap would be dropped
-    // by the admission filter).
+    // Run 2: a cold table; the persisted node is the warm candidate next to a
+    // NEW bootstrap peer (a candidate equal to a bootstrap would be dropped by
+    // the admission filter). The warm node's request is observed with
+    // `capture_get` — the first-round walk request to a warm candidate is the
+    // contract under test — and it is NEVER answered: a `put` follows only a
+    // token-bearing GET reply, so awaiting a PUT here would wait forever.
     let mut second = LoopbackPeer::bind().await;
     let bootstrap_c = match second.address {
         std::net::SocketAddr::V4(address) => address,
         std::net::SocketAddr::V6(_) => panic!("peer must bind IPv4 loopback"),
     };
+    let restarted_identity = Identity::from_seed([0x78; 32]);
+    let record_target =
+        n0_mainline::MutableItem::target_from_key(&restarted_identity.public_key_bytes(), None);
     let mut restarted = super::super::RuntimeOwner::start_mirrored(
-        Identity::from_seed([0x78; 32]),
+        restarted_identity,
         "127.0.0.1:0".parse().expect("loopback bind"),
         &[bootstrap_c],
         None,
@@ -542,18 +550,22 @@ async fn warm_restart_reads_the_persisted_node_into_the_first_round() {
     )
     .await
     .expect("restarted warm-start owner");
-    // The first round reaches BOTH peers before ANY reply exists: a request
-    // to the persisted node without a single prior reply can only belong to
-    // the first round (later rounds need replies or referrals).
+    // Both first-round requests are observed before ANY reply exists: a
+    // request without a single prior reply can only belong to the first round
+    // (later rounds need replies or referrals). The bootstrap's PUT follows
+    // the proven single-responder pattern.
     let replace = restarted.replace(vec![TransportAddr::Ip(
         "127.0.0.1:9311".parse().expect("published address"),
     )]);
     let held_c = second.capture_put().await;
-    let held_b = first.capture_put().await;
+    let (_warm_source, _warm_transaction) = first.capture_get(record_target).await;
     second.acknowledge(held_c.0, &held_c.1).await;
-    first.acknowledge(held_b.0, &held_b.1).await;
-    replace.await.expect("restarted publication acknowledged");
-    // The fan-out stayed at one request per first-round node (2 <= 4).
+    // The silent warm candidate's own request expiry is the recipe's oracle,
+    // not this test's; the await only drains the bounded caller future.
+    let _ = replace.await;
+    // The fan-out stayed at one request per first-round node (2 <= 4): the
+    // warm node never receives a PUT (it never answered a GET) and the
+    // bootstrap receives no second one.
     first
         .assert_no_put_for(std::time::Duration::from_millis(300))
         .await;
@@ -564,6 +576,26 @@ async fn warm_restart_reads_the_persisted_node_into_the_first_round() {
         .close()
         .await
         .expect("joined close with warm flush");
+    // The restart lost no node: the re-verified bootstrap joins the persisted
+    // candidate that this run never re-verified (the prime keeps it).
+    let loaded = warm_cache::read_cache(&path, unix_now_secs(), AddressPolicy::AllowLoopback);
+    assert_eq!(loaded.status, LoadStatus::Loaded);
+    assert_eq!(
+        loaded.entries.len(),
+        2,
+        "no node is lost across the restart"
+    );
+    assert!(
+        loaded
+            .entries
+            .iter()
+            .any(|stored| stored.address == bootstrap_b)
+            && loaded
+                .entries
+                .iter()
+                .any(|stored| stored.address == bootstrap_c),
+        "the persisted candidate and the re-verified bootstrap both survive"
+    );
 }
 
 #[tokio::test]

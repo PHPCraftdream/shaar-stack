@@ -78,39 +78,40 @@ fn unix_now_secs() -> u64 {
 }
 
 #[cfg(test)]
-static SLOW_READ_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
+static SLOW_READ_PATHS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 /// Test-only: makes the cold reads of exactly this directory exceed
 /// [`READ_BOUND`] (a bounded spin on the blocking pool; no sleep call, no
-/// other directory is affected).
+/// other directory is affected). Concurrent tests arm their own directories
+/// independently.
 #[cfg(test)]
 pub(crate) fn arm_slow_read_for_test(dir: &Path) -> bool {
-    let mut slot = SLOW_READ_PATH
+    let mut paths = SLOW_READ_PATHS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let fresh = slot.is_none();
-    *slot = Some(dir.to_path_buf());
-    fresh
+    if paths.iter().any(|armed| armed == dir) {
+        return false;
+    }
+    paths.push(dir.to_path_buf());
+    true
 }
 
 /// Test-only: disarms the slow-read fault of exactly this directory.
 #[cfg(test)]
 pub(crate) fn disarm_slow_read_for_test(dir: &Path) {
-    let mut slot = SLOW_READ_PATH
+    SLOW_READ_PATHS
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if slot.as_deref() == Some(dir) {
-        *slot = None;
-    }
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|armed| armed != dir);
 }
 
 #[cfg(test)]
 fn spin_if_slow_read_for_test(path: &Path) {
-    let armed = SLOW_READ_PATH
+    let armed = SLOW_READ_PATHS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .as_deref()
-        == Some(path);
+        .iter()
+        .any(|armed| armed == path);
     if armed {
         let deadline = std::time::Instant::now() + Duration::from_millis(400);
         while std::time::Instant::now() < deadline {
@@ -298,7 +299,12 @@ impl WarmRole {
     /// Idempotent: only the first call writes. A failed export or write is
     /// logged once and never fails the close.
     pub(crate) async fn flush(&mut self, dht: Option<&n0_mainline::OwnedDht>) {
-        self.abort_ticker();
+        if let Some(ticker) = self.ticker.take() {
+            ticker.abort();
+            // Join the cancelled ticker so no late export can race the final
+            // write; an aborted task resolves its handle promptly.
+            let _ = ticker.await;
+        }
         let Some(dir) = self.dir.take() else {
             return;
         };
