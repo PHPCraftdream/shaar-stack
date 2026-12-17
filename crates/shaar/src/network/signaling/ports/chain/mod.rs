@@ -21,6 +21,8 @@ mod request;
 #[cfg(test)]
 mod tests;
 
+// Consumed by the publication wiring of leaf C3.
+#[allow(unused_imports)]
 pub(crate) use keeper::{ChainKeeper, ChainState};
 pub(crate) use outcome::{AttemptBudget, ChainGrant, ChainOutcome, OuterGateway};
 

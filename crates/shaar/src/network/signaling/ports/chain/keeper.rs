@@ -182,7 +182,7 @@ async fn release_chain(hops: &[Hop]) {
 
 async fn keep(
     timing: Timing,
-    hops: Vec<Hop>,
+    mut hops: Vec<Hop>,
     state: watch::Sender<ChainState>,
     mut stopped: oneshot::Receiver<()>,
 ) {
