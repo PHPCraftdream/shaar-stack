@@ -122,6 +122,32 @@ async fn coordinate(
     carrier_result.and(pump_result)
 }
 
+/// Test-only handle over a started signaling coordinator (the exact
+/// production wrap and task), for the work-gate raw-seam cases.
+#[cfg(test)]
+pub(crate) struct CoordinatorFixture(Owned);
+
+#[cfg(test)]
+impl CoordinatorFixture {
+    /// Starts on loopback without discovery; the capture in `Owned::start`
+    /// picks up the calling task's context.
+    pub(crate) fn start() -> Result<Self, NetworkError> {
+        Ok(Self(Owned::start(
+            &Identity::generate(),
+            "127.0.0.1:0"
+                .parse()
+                .expect("the loopback socket address parses"),
+            &[],
+            None,
+        )?))
+    }
+
+    /// The production joined close.
+    pub(crate) async fn close(self) -> Result<(), NetworkError> {
+        self.0.close().await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,31 +246,5 @@ mod tests {
         carrier.run(async {}).await.unwrap();
         assert!(matches!(result, Ok(Ok(()))), "cancelled close detached the retained pending coordinator");
         }).await.expect("cancelled close coordinator ownership deadline");
-    }
-}
-
-/// Test-only handle over a started signaling coordinator (the exact
-/// production wrap and task), for the work-gate raw-seam cases.
-#[cfg(test)]
-pub(crate) struct CoordinatorFixture(Owned);
-
-#[cfg(test)]
-impl CoordinatorFixture {
-    /// Starts on loopback without discovery; the capture in `Owned::start`
-    /// picks up the calling task's context.
-    pub(crate) fn start() -> Result<Self, NetworkError> {
-        Ok(Self(Owned::start(
-            &Identity::generate(),
-            "127.0.0.1:0"
-                .parse()
-                .expect("the loopback socket address parses"),
-            &[],
-            None,
-        )?))
-    }
-
-    /// The production joined close.
-    pub(crate) async fn close(self) -> Result<(), NetworkError> {
-        self.0.close().await
     }
 }

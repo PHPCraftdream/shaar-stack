@@ -12,7 +12,7 @@
 //! dispatch.
 
 use std::future::Future;
-use std::net::{SocketAddr, SocketAddrV4};
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -523,6 +523,9 @@ async fn raw_seams_stay_ungated_without_total_or_weight_child() {
     )
     .await
     .expect("the unweighted Server starts without a total");
+    run_tx
+        .send(())
+        .expect("the role waits for the run signal");
     timeout(WAIT, done_rx)
         .await
         .expect("the three seam cycles finish in time")
