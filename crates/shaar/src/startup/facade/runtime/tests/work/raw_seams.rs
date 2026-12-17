@@ -151,12 +151,16 @@ async fn controlled_spray_trial() -> bool {
         };
         let _ = easy.send_to(&datagram(&token, Mark::Ack), target).await;
     });
+    // The cancel sender stays alive for the whole trial: a dropped watch
+    // sender closes the channel, and `cancelled` treats a closed channel
+    // as a cancellation, ending the trial before any probe is answered.
+    let (cancel_tx, cancel_rx) = watch::channel(false);
     let mut opener = UdpOpener;
     let trial = Trial {
         token,
         counters: Arc::new(Counters::new()),
         deadline: Instant::now() + Duration::from_secs(5),
-        cancel: watch::channel(false).1,
+        cancel: cancel_rx,
     };
     let found = timeout(
         WAIT,
@@ -164,6 +168,7 @@ async fn controlled_spray_trial() -> bool {
     )
     .await
     .expect("the trial ends in time");
+    drop(cancel_tx);
     responder.await.expect("the easy responder joins");
     found.is_some()
 }
@@ -331,6 +336,7 @@ async fn the_signaling_coordinator_registers_once_under_the_gate_child() {
         "the stop drain was charged to the same account"
     );
     assert_eq!(closed.ungated_fail_open, 0, "no fail-open after close");
+    wait_active_roots(1, "the joined coordinator close releases its registration").await;
     joins(running).await;
 }
 
@@ -467,6 +473,7 @@ async fn overlay_acceptors_register_per_adapter_under_the_gate_child() {
                     .expect("no acceptor task panicked")
                     .expect("the adapter close succeeded");
             }
+            wait_active_roots(1, "the stopped acceptors release their registrations").await;
             let _ = done_tx.send(());
             stop.wait().await;
             Ok(())
