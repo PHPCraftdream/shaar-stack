@@ -47,9 +47,11 @@ struct GenInner {
     /// stale permit can wake a new host.
     drain: Arc<Notify>,
     /// Publishes (generation ID, phase) on every lifecycle mutation: the
-    /// versioned state admissions park on; each send bumps the watch
-    /// version so waiters wake on a CHANGE, not a stale record.
-    state: watch::Sender<(u64, Phase)>,
+    /// versioned state admissions park on; the publication is DEFERRED
+    /// to the lock guard's drop (see the `notify` module), so a receiver
+    /// waker never runs under the generation lock; each send bumps the
+    /// watch version so waiters wake on a CHANGE, not a stale record.
+    state: Arc<watch::Sender<Published>>,
 }
 
 static GENERATION: Mutex<Option<GenInner>> = Mutex::new(None);
@@ -65,51 +67,11 @@ pub(super) enum Phase {
     Draining,
 }
 
-fn phase_of(inner: &GenInner) -> Phase {
-    if inner.draining {
-        Phase::Draining
-    } else if inner.ready > 0 {
-        Phase::Running
-    } else if inner.live > 0 {
-        Phase::Starting
-    } else {
-        Phase::Idle
-    }
-}
+mod notify;
 
-fn note_phase(inner: &GenInner) {
-    let phase = phase_of(inner);
-    #[cfg(test)]
-    probe::note_phase(match phase {
-        Phase::Idle => "idle",
-        Phase::Starting => "starting",
-        Phase::Running => "running",
-        Phase::Draining => "draining",
-    });
-    // The versioned publication; a failed send only means no waiters.
-    let _ = inner.state.send((inner.generation_id, phase));
-}
-
-fn lock() -> std::sync::MutexGuard<'static, Option<GenInner>> {
-    let mut guard = GENERATION.lock().expect("the generation is not poisoned");
-    if guard.is_none() {
-        // First use installs the idle generation.
-        let generation_id = GENERATION_SEQ.fetch_add(1, Ordering::SeqCst);
-        *guard = Some(GenInner {
-            live: 0,
-            ready: 0,
-            draining: false,
-            generation_id,
-            completions: std::collections::BTreeMap::new(),
-            factory: None,
-            drain: Arc::new(Notify::new()),
-            state: watch::channel((generation_id, Phase::Idle)).0,
-        });
-        #[cfg(test)]
-        probe::note_phase("idle");
-    }
-    guard
-}
+use notify::{lock, note_phase, GenGuard, Published};
+#[cfg(test)]
+pub(super) use notify::generation_lock_is_free_for_test;
 
 pub(super) mod work;
 
@@ -127,7 +89,7 @@ pub(crate) fn configure_total_threads(total: usize) -> bool {
 }
 
 /// Starts the host thread under the generation lock.
-fn ensure_host(inner: &mut GenInner) -> Result<(), SdkError> {
+fn ensure_host(guard: &mut GenGuard) -> Result<(), SdkError> {
     let (workers, blocking) = sizing::sizing()
         .map_err(|_| SdkError::Setup("the configured thread total is too small"))?;
     let supervisor_tx = reaping::supervisor()?;
@@ -140,8 +102,10 @@ fn ensure_host(inner: &mut GenInner) -> Result<(), SdkError> {
     let host_id = reaping::next_role_id();
     // The supervisor's flip owns this ID's teardown: the join result
     // publishes only if the ID matches.
-    let generation_id = inner.generation_id;
-    let drain = Arc::clone(&inner.drain);
+    let (generation_id, drain) = {
+        let inner = guard.as_ref().expect("the generation is installed");
+        (inner.generation_id, Arc::clone(&inner.drain))
+    };
     let flip: reaping::Flip = Box::new(move |result| host_generation_joined(result, generation_id));
     let supervisor_for_host = supervisor_tx.clone();
     let host_handle = std::thread::Builder::new()
@@ -171,11 +135,13 @@ fn ensure_host(inner: &mut GenInner) -> Result<(), SdkError> {
     if !registered {
         return Err(SdkError::Setup("could not register the shared host"));
     }
-    inner.factory = Some(factory_tx);
+    guard.as_mut()
+        .expect("the generation is installed")
+        .factory = Some(factory_tx);
     // The receiver half of the host join is dropped: the flip owns the
     // `join_tx`; the durable record is the only visible join result.
     drop(join_rx);
-    note_phase(inner);
+    note_phase(guard);
     Ok(())
 }
 
@@ -258,12 +224,16 @@ struct IngressLease {
 
 impl IngressLease {
     /// Reserves one live-count unit under the caller's held lock.
-    fn reserve(inner: &mut GenInner) -> Self {
-        inner.live += 1;
-        note_phase(inner);
+    fn reserve(guard: &mut GenGuard) -> Self {
+        let generation_id = {
+            let inner = guard.as_mut().expect("the generation is installed");
+            inner.live += 1;
+            inner.generation_id
+        };
+        note_phase(guard);
         Self {
             armed: true,
-            generation_id: inner.generation_id,
+            generation_id,
         }
     }
 
@@ -278,31 +248,47 @@ impl Drop for IngressLease {
         }
         {
             let mut guard = lock();
-            let inner = guard.as_mut().expect("the generation is installed");
-            // A late reservation from a superseded generation never
-            // touches the current one's counts, factory, drain, or state.
-            if inner.generation_id != self.generation_id {
-                return;
+            {
+                let inner = guard.as_mut().expect("the generation is installed");
+                // A late reservation from a superseded generation never
+                // touches the current one's counts, factory, drain, or state.
+                if inner.generation_id != self.generation_id {
+                    return;
+                }
+                inner.live -= 1;
             }
-            inner.live -= 1;
-            if inner.live == 0 {
-                if inner.completions.contains_key(&inner.generation_id) {
+            let (live_zero, recorded, draining, has_factory) = {
+                let inner = guard.as_ref().expect("the generation is installed");
+                (
+                    inner.live == 0,
+                    inner.completions.contains_key(&inner.generation_id),
+                    inner.draining,
+                    inner.factory.is_some(),
+                )
+            };
+            if live_zero {
+                if recorded {
                     // The flip already ran for THIS generation: reset to
                     // idle HERE even if the failed-send arm set `draining`.
-                    finalize_drain(inner)
-                } else if !inner.draining && inner.factory.is_some() {
+                    finalize_drain(&mut guard)
+                } else if !draining && has_factory {
                     // Host alive and owns the drain: it (or its flip)
                     // finalizes after the join.
-                    inner.draining = true;
-                    note_phase(inner);
-                    inner.drain.notify_one();
+                    guard.as_mut()
+                        .expect("the generation is installed")
+                        .draining = true;
+                    note_phase(&mut guard);
+                    guard.as_ref()
+                        .expect("the generation is installed")
+                        .drain
+                        .notify_one();
                 } else {
                     // Already draining with no record: this generation's
                     // pending flip owns the finalize; or already idle.
-                    note_phase(inner);
+                    note_phase(&mut guard);
                 }
             } else {
-                note_phase(inner);
+                note_phase(&mut guard);
             }
         }
     }
@@ -319,17 +305,26 @@ enum Action {
 /// — dropping
 /// the dead ingress and, if not draining, marking draining and notifying —
 /// only when `id` is still CURRENT.
-fn note_failed_send(inner: &mut GenInner, id: u64) -> bool {
-    if inner.generation_id != id {
-        return false;
-    }
-    inner.factory = None;
-    if !inner.draining {
-        inner.draining = true;
+fn note_failed_send(guard: &mut GenGuard, id: u64) -> bool {
+    let not_draining = {
+        let inner = guard.as_mut().expect("the generation is installed");
+        if inner.generation_id != id {
+            return false;
+        }
+        inner.factory = None;
+        !inner.draining
+    };
+    if not_draining {
+        guard.as_mut()
+            .expect("the generation is installed")
+            .draining = true;
         #[cfg(test)]
         probe::note_failed_send_drain();
-        note_phase(inner);
-        inner.drain.notify_one();
+        note_phase(guard);
+        guard.as_ref()
+            .expect("the generation is installed")
+            .drain
+            .notify_one();
     }
     true
 }
@@ -339,8 +334,7 @@ fn note_failed_send(inner: &mut GenInner, id: u64) -> bool {
 /// CURRENT; a stale ID is rejected with no mutation.
 pub(super) fn fail_send(generation_id: u64) -> bool {
     let mut guard = lock();
-    let inner = guard.as_mut().expect("the generation is installed");
-    note_failed_send(inner, generation_id)
+    note_failed_send(&mut guard, generation_id)
 }
 
 /// TEST-ONLY seam: the CURRENT generation's ID under the lock.
@@ -367,24 +361,42 @@ pub(super) async fn admit(
         // guard ends before any await.
         let action: Action = {
             let mut guard = lock();
-            let inner = guard.as_mut().expect("the generation is installed");
-            if inner.draining {
+            if guard
+                .as_ref()
+                .expect("the generation is installed")
+                .draining
+            {
                 // Receipt: polled while draining (test-only restart evidence).
                 #[cfg(test)]
                 probe::note_admission_drain_poll();
-                Action::WaitDrain(inner.generation_id)
+                Action::WaitDrain(
+                    guard
+                        .as_ref()
+                        .expect("the generation is installed")
+                        .generation_id,
+                )
             } else {
                 // Staged before the stamp: a refusal (the typed account cap)
                 // neither spins up a host nor consumes a generation start.
                 stage()?;
-                if inner.factory.is_none() {
-                    ensure_host(inner)?;
+                if guard
+                    .as_ref()
+                    .expect("the generation is installed")
+                    .factory
+                    .is_none()
+                {
+                    ensure_host(&mut guard)?;
                 }
-                let sender = inner.factory.as_ref().expect("the host is up").clone();
+                let (sender, generation_id) = {
+                    let inner = guard.as_ref().expect("the generation is installed");
+                    (
+                        inner.factory.as_ref().expect("the host is up").clone(),
+                        inner.generation_id,
+                    )
+                };
                 // The draining check, stamp, and reservation are atomic.
-                lease.stamp(inner.generation_id);
-                let reservation = IngressLease::reserve(inner);
-                let generation_id = inner.generation_id;
+                lease.stamp(generation_id);
+                let reservation = IngressLease::reserve(&mut guard);
                 // Cancellation-safe: the reservation disarms exactly when
                 // the HOST runs the job; a refused send drops it armed.
                 let job = job.take().expect("the job is pending until it is sent");
@@ -468,9 +480,11 @@ impl Lease {
     pub(super) fn mark_announced(&self) {
         if !self.announced.swap(true, Ordering::SeqCst) {
             let mut guard = lock();
-            let inner = guard.as_mut().expect("the generation is installed");
-            inner.ready += 1;
-            note_phase(inner);
+            {
+                let inner = guard.as_mut().expect("the generation is installed");
+                inner.ready += 1;
+            }
+            note_phase(&mut guard);
         }
     }
 
@@ -494,33 +508,53 @@ impl Drop for RoleLease {
     fn drop(&mut self) {
         {
             let mut guard = lock();
-            let inner = guard.as_mut().expect("the generation is installed");
-            // A live role pins its generation, so IDs always match on a
-            // real drop; the check stops a stray drop corrupting a newer one.
-            if self.0.generation_id() == inner.generation_id {
-                inner.live -= 1;
-                if self.0.announced.load(Ordering::SeqCst) {
-                    inner.ready -= 1;
+            let matched = {
+                let inner = guard.as_mut().expect("the generation is installed");
+                // A live role pins its generation, so IDs always match on a
+                // real drop; the check stops a stray drop corrupting a newer one.
+                if self.0.generation_id() == inner.generation_id {
+                    inner.live -= 1;
+                    if self.0.announced.load(Ordering::SeqCst) {
+                        inner.ready -= 1;
+                    }
+                    true
+                } else {
+                    false
                 }
-                if inner.live == 0 {
-                    if inner.completions.contains_key(&inner.generation_id) {
+            };
+            if matched {
+                let (live_zero, recorded, draining) = {
+                    let inner = guard.as_ref().expect("the generation is installed");
+                    (
+                        inner.live == 0,
+                        inner.completions.contains_key(&inner.generation_id),
+                        inner.draining,
+                    )
+                };
+                if live_zero {
+                    if recorded {
                         // Defensive twin of the reservation path: reset
                         // to idle when THIS generation's record exists.
-                        finalize_drain(inner)
-                    } else if !inner.draining {
-                        inner.draining = true;
+                        finalize_drain(&mut guard)
+                    } else if !draining {
+                        guard.as_mut()
+                            .expect("the generation is installed")
+                            .draining = true;
                         self.0.triggered.store(true, Ordering::SeqCst);
-                        note_phase(inner);
-                        inner.drain.notify_one();
+                        note_phase(&mut guard);
+                        guard.as_ref()
+                            .expect("the generation is installed")
+                            .drain
+                            .notify_one();
                     } else {
                         // Already draining with no record: the pending flip
                         // of this exact generation owns the finalize (a
                         // stale lease cannot reach here: `finalize_drain`
                         // bumps the ID, so the check above skips it).
-                        note_phase(inner);
+                        note_phase(&mut guard);
                     }
                 } else {
-                    note_phase(inner);
+                    note_phase(&mut guard);
                 }
             }
         }
@@ -559,8 +593,9 @@ pub(super) async fn await_host_teardown(expected: u64) -> Result<JoinResult, Sdk
     }
 }
 
-/// A fresh state-watch receiver baselined at the live version.
-fn state_rx() -> watch::Receiver<(u64, Phase)> {
+/// A fresh state-watch receiver baselined at the live version
+/// (the publication itself is deferred to the lock guard's drop, see the `notify` module).
+pub(super) fn state_rx() -> watch::Receiver<Published> {
     lock()
         .as_ref()
         .expect("the generation is installed")
@@ -598,18 +633,21 @@ pub(super) fn factory_alive() -> bool {
 /// Resets a draining generation to idle; called with the lock held by a
 /// durable teardown owner or the last pinning drop. Allocates the next ID
 /// and a fresh drain signal; the new phase publishes on the watch.
-fn finalize_drain(inner: &mut GenInner) {
-    inner.draining = false;
-    // Its ingress sender is dead with the host; the next generation gets a
-    // FRESH signal: no buffered permit of this drain reaches the new host.
-    inner.factory = None;
-    // DECISION C: the work gate's activation cell belongs to the
-    // GENERATION — the reset replaces it with a fresh INACTIVE cell, so a
-    // later Client-only generation never inherits an active gate.
-    work::reset_activation();
-    inner.generation_id = GENERATION_SEQ.fetch_add(1, Ordering::SeqCst);
-    inner.drain = Arc::new(Notify::new());
-    note_phase(inner);
+fn finalize_drain(guard: &mut GenGuard) {
+    {
+        let inner = guard.as_mut().expect("the generation is installed");
+        inner.draining = false;
+        // Its ingress sender is dead with the host; the next generation gets a
+        // FRESH signal: no buffered permit of this drain reaches the new host.
+        inner.factory = None;
+        // DECISION C: the work gate's activation cell belongs to the
+        // GENERATION — the reset replaces it with a fresh INACTIVE cell, so a
+        // later Client-only generation never inherits an active gate.
+        work::reset_activation();
+        inner.generation_id = GENERATION_SEQ.fetch_add(1, Ordering::SeqCst);
+        inner.drain = Arc::new(Notify::new());
+    }
+    note_phase(guard);
 }
 
 /// The durable teardown owner's publication on the supervisor thread after
@@ -617,25 +655,34 @@ fn finalize_drain(inner: &mut GenInner) {
 fn host_generation_joined(result: JoinResult, generation_id: u64) {
     {
         let mut guard = lock();
-        let inner = guard.as_mut().expect("the generation is installed");
-        // Publish only for the generation this flip owns: a stale flip
-        // never touches a newer generation's state or records.
-        if inner.generation_id != generation_id {
-            return;
+        {
+            let inner = guard.as_mut().expect("the generation is installed");
+            // Publish only for the generation this flip owns: a stale flip
+            // never touches a newer generation's state or records.
+            if inner.generation_id != generation_id {
+                return;
+            }
+            // The completion record is durable from this moment.
+            inner.completions.insert(generation_id, result);
         }
-        // The completion record is durable from this moment.
-        inner.completions.insert(generation_id, result);
+        let (live_zero, draining) = {
+            let inner = guard.as_ref().expect("the generation is installed");
+            (inner.live == 0, inner.draining)
+        };
         // Outstanding reservations or live roles pin the flip; never bump
         // while a rejected send's reservation is pending.
-        if inner.live == 0 {
-            finalize_drain(inner)
+        if live_zero {
+            finalize_drain(&mut guard)
         } else {
-            if !inner.draining {
+            if !draining {
                 // Host gone with live units outstanding: hold admissions on
                 // this generation's teardown; finalize on the last drop.
-                inner.draining = true;
-                inner.factory = None;
-                note_phase(inner);
+                {
+                    let inner = guard.as_mut().expect("the generation is installed");
+                    inner.draining = true;
+                    inner.factory = None;
+                }
+                note_phase(&mut guard);
             }
             // The recorded completion alone does NOT settle a waiter: the
             // generation stays draining, so watch waiters keep parking
