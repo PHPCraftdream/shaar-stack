@@ -18,6 +18,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from precise import updates
+from precise import lock_audit
 import graph
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[4]
@@ -483,6 +484,87 @@ class KtavRootLockDeltaGuardTests(unittest.TestCase):
             first, second = (changed, after) if side == "before" else (before, changed)
             with self.subTest(mutation=label), self.assertRaises(ValueError):
                 graph.audit_lock_delta(self._lock_bytes(first), self._lock_bytes(second))
+
+
+class PqS1RetainedPinTests(unittest.TestCase):
+    """PQ-S1 pins the hybrid-exchange route to exact reviewed lock checksums."""
+
+    _lock_bytes = staticmethod(U1RootLockDeltaGuardTests._lock_bytes)
+
+    @staticmethod
+    def _expected_pins():
+        return {
+            ("aws-lc-rs", "1.18.2", graph.REGISTRY):
+                {"name": "aws-lc-rs", "version": "1.18.2", "source": graph.REGISTRY,
+                 "checksum":
+                     "faac5829c2b74c28f830747e7818ccfb684261b5f48a1118b1e2a13d36dfab13",
+                 "dependencies": ["aws-lc-sys", "zeroize"]},
+            ("aws-lc-sys", "0.46.0", graph.REGISTRY):
+                {"name": "aws-lc-sys", "version": "0.46.0", "source": graph.REGISTRY,
+                 "checksum":
+                     "f1622d8446a2d4b2ce0c7eefc73dd43a99779028d5ee5c2dd8073a658ba8a2bc",
+                 "dependencies": ["cc", "cmake", "dunce", "fs_extra", "pkg-config"]},
+            ("rustls", "0.23.46", graph.REGISTRY):
+                {"name": "rustls", "version": "0.23.46", "source": graph.REGISTRY,
+                 "checksum":
+                     "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf",
+                 "dependencies": ["aws-lc-rs", "log", "once_cell", "ring",
+                                  "rustls-pki-types", "rustls-webpki", "subtle",
+                                  "zeroize"]},
+        }
+
+    def _records(self, broken=None):
+        """Lock records carrying the exact pins; `broken` corrupts one checksum."""
+        base = {"name": "pq-base", "version": "1.0.0", "source": graph.REGISTRY,
+                "checksum": "base", "dependencies": []}
+        pins = lock_audit.pq_s1_lock_records(graph.REGISTRY)
+        before = [dict(base)] + [dict(record) for record in pins.values()]
+        after = copy.deepcopy(before)
+        if broken is not None:
+            name, version = broken
+            stale = next(record for record in after
+                         if record["name"] == name and record["version"] == version)
+            stale["checksum"] = "0" * 64
+        return before, after
+
+    def test_the_pin_table_holds_the_exact_reviewed_lock_records(self):
+        # Copied by hand from the reviewed root Cargo.lock bytes; a wrong byte here
+        # must fail this assert, not silently pass.
+        self.assertEqual(lock_audit.pq_s1_lock_records(graph.REGISTRY),
+                         self._expected_pins())
+
+    def test_an_unchanged_lock_with_the_pins_passes(self):
+        before, after = self._records()
+        report = graph.audit_lock_delta(self._lock_bytes(before),
+                                        self._lock_bytes(after))
+        self.assertEqual(report["added"], [])
+        self.assertEqual(report["removed"], [])
+
+    def test_a_wrong_aws_lc_sys_checksum_fails_specifically(self):
+        before, after = self._records(broken=("aws-lc-sys", "0.46.0"))
+        with self.assertRaisesRegex(ValueError, "retained PQ-S1 pinned lock "
+                                               "checksum mismatch: aws-lc-sys@0.46.0"):
+            graph.audit_lock_delta(self._lock_bytes(before), self._lock_bytes(after))
+
+    def test_a_wrong_aws_lc_rs_checksum_fails(self):
+        before, after = self._records(broken=("aws-lc-rs", "1.18.2"))
+        with self.assertRaisesRegex(ValueError, "retained PQ-S1 pinned lock "
+                                               "checksum mismatch: aws-lc-rs@1.18.2"):
+            graph.audit_lock_delta(self._lock_bytes(before), self._lock_bytes(after))
+
+    def test_a_wrong_rustls_checksum_fails(self):
+        before, after = self._records(broken=("rustls", "0.23.46"))
+        with self.assertRaisesRegex(ValueError, "retained PQ-S1 pinned lock "
+                                               "checksum mismatch: rustls@0.23.46"):
+            graph.audit_lock_delta(self._lock_bytes(before), self._lock_bytes(after))
+
+    def test_an_after_lock_without_the_pins_passes(self):
+        base = {"name": "pq-base", "version": "1.0.0", "source": graph.REGISTRY,
+                "checksum": "base", "dependencies": []}
+        report = graph.audit_lock_delta(self._lock_bytes([dict(base)]),
+                                        self._lock_bytes([dict(base)]))
+        self.assertEqual(report["added"], [])
+        self.assertEqual(report["removed"], [])
 
 
 class IsolatedLoaderTests(unittest.TestCase):
