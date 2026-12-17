@@ -19,8 +19,8 @@
 use std::collections::HashMap;
 use std::net::SocketAddrV4;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 use n0_mainline::OwnedDhtHandle;
@@ -64,7 +64,8 @@ struct DirState {
     last_write: Option<std::time::Instant>,
 }
 
-static STATE: Mutex<HashMap<PathBuf, DirState>> = Mutex::new(HashMap::new());
+static STATE: LazyLock<Mutex<HashMap<PathBuf, DirState>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 static READ_FAULT_LOGGED: AtomicBool = AtomicBool::new(false);
 static WRITE_FAULT_LOGGED: AtomicBool = AtomicBool::new(false);
@@ -225,7 +226,7 @@ async fn write_entries(dir: &Path, fresh: Vec<Fresh>, stop: bool) {
 /// The running export ticker: the first tick fires immediately (the first
 /// write), then once per [`WRITE_INTERVAL`]. Aborted by `WarmRole` at the
 /// joined close.
-async fn export_loop(mut handle: OwnedDhtHandle, dir: PathBuf) {
+async fn export_loop(handle: OwnedDhtHandle, dir: PathBuf) {
     let mut ticker = tokio::time::interval(WRITE_INTERVAL);
     loop {
         ticker.tick().await;

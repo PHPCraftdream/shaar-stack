@@ -131,6 +131,7 @@ impl RuntimeOwner {
                 warm_dir: None,
             },
         )
+        .await
     }
 
     /// `start` with the address key of the encrypted publication (the Server seals its address
@@ -159,6 +160,7 @@ impl RuntimeOwner {
                 warm_dir,
             },
         )
+        .await
     }
 
     #[cfg(test)]
@@ -180,6 +182,7 @@ impl RuntimeOwner {
                 warm_dir: None,
             },
         )
+        .await
     }
 
     /// Starts a controlled owner for the scoped-trace process fixtures of the network module.
@@ -195,6 +198,7 @@ impl RuntimeOwner {
             bootstrap,
             TestClock::new(1_700_000_000_000_000),
         )
+        .await
     }
 
     /// `start_controlled` with the address key and the pkarr relays of a Client (leaf PKARR-4).
@@ -219,6 +223,7 @@ impl RuntimeOwner {
                 warm_dir: None,
             },
         )
+        .await
     }
 
     #[cfg(test)]
@@ -240,6 +245,7 @@ impl RuntimeOwner {
                 warm_dir: None,
             },
         )
+        .await
     }
 
     async fn start_with_clock(
