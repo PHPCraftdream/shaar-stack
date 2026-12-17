@@ -18,11 +18,13 @@ fn unix_now_secs() -> u64 {
 
 fn unique_warm_dir(tag: &str) -> std::path::PathBuf {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    std::env::temp_dir().join(format!(
+    let dir = std::env::temp_dir().join(format!(
         "shaar-warm-b2-lifetime-{tag}-{}-{}",
         std::process::id(),
         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ))
+    ));
+    std::fs::create_dir_all(&dir).expect("the warm test directory");
+    dir
 }
 
 #[tokio::test]
@@ -513,12 +515,17 @@ async fn warm_restart_reads_the_persisted_node_into_the_first_round() {
     )
     .await
     .expect("warm-start owner");
-    let replace = owner.replace(vec![TransportAddr::Ip(
+    // `replace` is a lazy future: it runs only while it is polled, so the peer and
+    // the publication are driven together (the pattern of the neighbouring tests).
+    let mut replace = Box::pin(owner.replace(vec![TransportAddr::Ip(
         "127.0.0.1:9310".parse().expect("published address"),
-    )]);
-    let held = within("run 1 PUT", first.capture_put()).await;
+    )]));
+    let held = tokio::select! {
+        held = within("run 1 PUT", first.capture_put()) => held,
+        result = &mut replace => panic!("replace finished before its PUT: {result:?}"),
+    };
     first.acknowledge(held.0, &held.1).await;
-    within("run 1 publication", replace)
+    within("run 1 publication", &mut replace)
         .await
         .expect("publication acknowledged");
     within("run 1 close", owner.close())
@@ -566,16 +573,22 @@ async fn warm_restart_reads_the_persisted_node_into_the_first_round() {
     // request without a single prior reply can only belong to the first round
     // (later rounds need replies or referrals). The bootstrap's PUT follows
     // the proven single-responder pattern.
-    let replace = restarted.replace(vec![TransportAddr::Ip(
+    let mut replace = Box::pin(restarted.replace(vec![TransportAddr::Ip(
         "127.0.0.1:9311".parse().expect("published address"),
-    )]);
-    let held_c = within("run 2 bootstrap PUT", second.capture_put()).await;
-    let (_warm_source, _warm_transaction) =
-        within("run 2 warm GET", first.capture_get(record_target)).await;
-    second.acknowledge(held_c.0, &held_c.1).await;
+    )]));
+    let observed = async {
+        let held_c = within("run 2 bootstrap PUT", second.capture_put()).await;
+        let warm = within("run 2 warm GET", first.capture_get(record_target)).await;
+        second.acknowledge(held_c.0, &held_c.1).await;
+        warm
+    };
+    let (_warm_source, _warm_transaction) = tokio::select! {
+        warm = observed => warm,
+        result = &mut replace => panic!("replace finished before its requests: {result:?}"),
+    };
     // The silent warm candidate's own request expiry is the recipe's oracle,
-    // not this test's; the await only drains the bounded caller future.
-    let _ = within("run 2 publication drain", replace).await;
+    // not this test's; the drain is bounded and its outcome is not asserted.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(60), &mut replace).await;
     // The fan-out stayed at one request per first-round node (2 <= 4): the
     // warm node never receives a PUT (it never answered a GET) and the
     // bootstrap receives no second one.
@@ -653,10 +666,13 @@ async fn a_read_slower_than_the_bound_starts_the_actor_cold() {
     .expect("cold-started owner");
     warm_cache::program::disarm_slow_read_for_test(&dir);
     // The cold actor contacts ONLY the bootstrap.
-    let replace = owner.replace(vec![TransportAddr::Ip(
+    let mut replace = Box::pin(owner.replace(vec![TransportAddr::Ip(
         "127.0.0.1:9312".parse().expect("published address"),
-    )]);
-    let held = within("cold start PUT", peer.capture_put()).await;
+    )]));
+    let held = tokio::select! {
+        held = within("cold start PUT", peer.capture_put()) => held,
+        result = &mut replace => panic!("replace finished before its PUT: {result:?}"),
+    };
     let mut datagram = [0; 2048];
     let quiet = tokio::time::timeout(
         std::time::Duration::from_millis(400),
@@ -665,7 +681,9 @@ async fn a_read_slower_than_the_bound_starts_the_actor_cold() {
     .await;
     assert!(quiet.is_err(), "the dropped read applied no warm candidate");
     peer.acknowledge(held.0, &held.1).await;
-    replace.await.expect("cold publication acknowledged");
+    within("cold publication", &mut replace)
+        .await
+        .expect("cold publication acknowledged");
     owner.close().await.expect("joined close with warm flush");
     // The late result was never applied anywhere: the persisted document
     // carries only the node this run actually verified.
