@@ -71,6 +71,9 @@ use crate::path::{AdapterError, AdmissionSlots, BackupId, Bearer, OverlayAdapter
 
 use super::dispatch::Rejection;
 
+use crate::network::observe::SinkContext;
+use crate::startup::facade::WorkLane;
+
 /// Bound of one adapter acceptance attempt, per acceptor turn.
 pub(in crate::startup::role) const ACCEPT_WINDOW: Duration = Duration::from_secs(5);
 /// Bound of one bearer's carrier handshake. Production keeps the five-second
@@ -287,15 +290,37 @@ pub(in crate::startup::role) fn spawn_acceptors(
     let (results, receiver) = mpsc::channel(ACCEPTOR_CHANNEL_CAP);
     let (stop, stop_rx) = watch::channel(false);
     let mut tasks = AcceptorTasks::new();
+    // Captured on the spawning role's context; each acceptor task charges
+    // its polls to that account when the work gate is live.
+    let context = SinkContext::capture();
     for (id, adapter) in overlay.take_adapters() {
-        tasks.push(tokio::spawn(acceptor_task(
-            id,
-            adapter,
-            slots.clone(),
-            stop_rx.clone(),
-            results.clone(),
-            returned.clone(),
+        tasks.push(tokio::spawn(context.clone().wrap_gated(
+            acceptor_task(
+                id,
+                adapter,
+                slots.clone(),
+                stop_rx.clone(),
+                results.clone(),
+                returned.clone(),
+            ),
+            WorkLane::Worker,
         )));
     }
     (receiver, stop, tasks)
+}
+
+/// Test-only seam for the work-gate raw-seam cases: spawns the acceptor
+/// tasks for a caller-built registry over fresh admission slots, exactly
+/// as the production start path does. The result receiver is dropped here
+/// on purpose: the raw-seam cases assert through the gate counters, and a
+/// dropped receiver makes every later result send fail, which only ends
+/// the acceptor loop early.
+#[cfg(test)]
+pub(crate) fn test_spawn_acceptors(
+    overlay: &mut crate::path::AdapterRegistry,
+) -> (watch::Sender<bool>, AcceptorTasks) {
+    let (receiver, stop, tasks) =
+        spawn_acceptors(overlay, &AdmissionSlots::of(4), returned_adapters());
+    drop(receiver);
+    (stop, tasks)
 }

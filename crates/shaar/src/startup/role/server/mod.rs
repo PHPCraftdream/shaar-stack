@@ -36,7 +36,7 @@ use crate::startup::role::{RoleOptions, StreamHandler, server_close};
 mod test_seams;
 
 pub(in crate::startup) mod dispatch;
-pub(in crate::startup::role) mod overlay;
+pub(in crate::startup) mod overlay;
 mod serve;
 
 /// Bounded test-only log of the EXACT worker-completion labels: fed from each joined
