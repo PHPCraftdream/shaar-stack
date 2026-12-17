@@ -18,7 +18,9 @@ use super::{
     Counters, DATAGRAM_LEN, MAX_PROBES, MAX_SOCKETS, Mark, Report, Rng, Role, TRIAL_WINDOW, Token,
     datagram, random_ports, read_datagram,
 };
+use crate::network::observe::SinkContext;
 use crate::network::signaling::punch::peer_claimed_probe_allowed;
+use crate::startup::facade::WorkLane;
 
 /// Receive buffer of one socket; the datagrams of the trial are 21 bytes.
 const RECV_BUFFER: usize = 128;
@@ -217,6 +219,9 @@ pub(crate) async fn run_hard<O: Opener>(
     if !peer_claimed_probe_allowed(SocketAddr::V4(easy)) {
         return None;
     }
+    // Captured on the caller's context; each drive worker charges its
+    // polls to that account when the work gate is live.
+    let context = SinkContext::capture();
     let mut wanted = plan.sockets.min(MAX_SOCKETS);
     let mut opened = 0_usize;
     let mut tasks = JoinSet::new();
@@ -230,12 +235,15 @@ pub(crate) async fn run_hard<O: Opener>(
                 Ok(port) => {
                     trial.counters.note_socket();
                     opened += 1;
-                    tasks.spawn(drive(
-                        port,
-                        easy,
-                        trial.token,
-                        Arc::clone(&trial.counters),
-                        trial.deadline,
+                    tasks.spawn(context.clone().wrap_gated(
+                        drive(
+                            port,
+                            easy,
+                            trial.token,
+                            Arc::clone(&trial.counters),
+                            trial.deadline,
+                        ),
+                        WorkLane::Worker,
                     ));
                 }
                 Err(_) => {
