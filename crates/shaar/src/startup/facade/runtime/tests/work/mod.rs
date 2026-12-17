@@ -24,10 +24,13 @@ async fn wait_active_roots(expected: usize, what: &str) {
     use crate::startup::facade::runtime::generation::work::active_roots;
     let deadline = tokio::time::Instant::now() + super::WAIT;
     while active_roots() != expected {
+        // Failure-only evidence: the cumulative counters tell a registration that never
+        // happened (registrations, ungated_fail_open) from one that was reclaimed.
         assert!(
             tokio::time::Instant::now() < deadline,
-            "{what}: expected {expected} live roots, saw {}",
-            active_roots()
+            "{what}: expected {expected} live roots, saw {}; counters {:?}",
+            active_roots(),
+            crate::startup::facade::runtime::generation::work::counters()
         );
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
