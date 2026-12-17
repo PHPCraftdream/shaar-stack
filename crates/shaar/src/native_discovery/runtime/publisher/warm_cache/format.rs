@@ -28,7 +28,6 @@ use super::MAX_ENTRIES;
 use super::policy::AddressPolicy;
 
 /// Document format version; only version 1 is accepted.
-#[allow(dead_code)] // wired by leaf B2
 pub(crate) const VERSION: u32 = 1;
 
 /// One persisted endpoint: address text and last verification time in
@@ -51,7 +50,6 @@ pub(crate) struct Document {
 }
 
 /// Fixed classification of a decode/validation failure; redacted.
-#[allow(dead_code)] // wired by leaf B2
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DecodeStatus {
     /// The document declares a format version other than 1.
@@ -65,7 +63,6 @@ impl Document {
     /// Build a document carrying the FIRST [`MAX_ENTRIES`] entries (the
     /// caller passes newest-first); no reordering, no age eviction — the
     /// policy/merge layers own that.
-    #[allow(dead_code)] // wired by leaf B2
     pub(crate) fn new(entries: &[super::Stored]) -> Document {
         let entries: Vec<Entry> = entries
             .iter()
@@ -90,7 +87,6 @@ impl Document {
     /// NOT refusals — they are silently dropped and counted (untrusted but
     /// well-formed entries, droppable). Returns the surviving entries
     /// newest-first AS READ (file order preserved) plus the drop count.
-    #[allow(dead_code)] // wired by leaf B2
     pub(crate) fn validated(
         self,
         now_secs: u64,

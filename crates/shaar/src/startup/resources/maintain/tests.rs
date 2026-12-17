@@ -57,7 +57,9 @@ async fn rig(seed: u8, publish: PublishAddress, seal: Option<AddressKey>) -> Rig
         &[bootstrap],
         seal,
         &[],
+        None,
     )
+    .await
     .expect("owned runtime owner");
     let (votes_tx, votes) = watch::channel(None);
     // Capacity 1: each test phase expects at most ONE queue event. The

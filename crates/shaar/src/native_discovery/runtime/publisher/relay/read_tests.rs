@@ -388,6 +388,7 @@ async fn start_rig(relays: &[RelayUrl], timing: MirrorTiming, seal: Option<Addre
         seal,
         spec(relays, timing),
     )
+    .await
     .expect("owner on loopback");
     Rig { peer, owner }
 }

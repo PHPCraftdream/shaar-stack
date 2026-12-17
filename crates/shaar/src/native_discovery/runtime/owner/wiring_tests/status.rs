@@ -16,6 +16,7 @@ async fn actual_put_acknowledgment_and_withdrawal_drive_owner_readiness() {
         "127.0.0.1:0".parse().expect("bind"),
         &[peer_v4(&peer)],
     )
+    .await
     .expect("owner starts");
     let mut request = Box::pin(owner.replace(vec![TransportAddr::Ip(
         "127.0.0.1:9001".parse().expect("address"),

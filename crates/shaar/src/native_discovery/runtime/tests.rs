@@ -81,6 +81,7 @@ mod refresh_tests {
             &[bootstrap],
             clock.clone(),
         )
+        .await
         .expect("owned loopback DHT");
         let replace = owner.replace(vec![TransportAddr::Ip(
             "127.0.0.1:9011".parse().expect("published address"),

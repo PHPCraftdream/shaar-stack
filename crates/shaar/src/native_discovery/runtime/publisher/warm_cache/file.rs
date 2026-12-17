@@ -40,7 +40,6 @@ use super::{LoadStatus, Loaded, MAX_FILE_BYTES, WriteStatus};
 /// [`MAX_FILE_BYTES`] plus one byte are ever read. On EVERY refusal the
 /// entry list is empty and `dropped` is 0 (it counts only policy drops of
 /// a VALID document).
-#[allow(dead_code)] // wired by leaf B2
 pub(crate) fn read_cache(path: &Path, now_secs: u64, policy: AddressPolicy) -> Loaded {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
@@ -138,7 +137,6 @@ pub(crate) fn read_cache(path: &Path, now_secs: u64, policy: AddressPolicy) -> L
 /// Render and atomically write the document; `Ok(count)` is the number of
 /// entries the written document contains. The size guard runs BEFORE any
 /// filesystem touch.
-#[allow(dead_code)] // wired by leaf B2
 pub(crate) fn write_cache(path: &Path, document: &Document) -> Result<usize, WriteStatus> {
     let text = match ktav::to_string(document) {
         Ok(text) => text,

@@ -4,8 +4,26 @@
 
 use super::fixture::LoopbackPeer;
 use crate::identity::Identity;
+use crate::native_discovery::runtime::publisher::warm_cache::{self, LoadStatus, Stored};
+use crate::native_discovery::runtime::publisher::warm_cache::policy::AddressPolicy;
 use iroh_base::TransportAddr;
 use std::future::Future;
+
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+fn unique_warm_dir(tag: &str) -> std::path::PathBuf {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    std::env::temp_dir().join(format!(
+        "shaar-warm-b2-lifetime-{tag}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ))
+}
 
 #[tokio::test]
 async fn requester_cancellation_revokes_a_held_initial_put() {
@@ -19,6 +37,7 @@ async fn requester_cancellation_revokes_a_held_initial_put() {
         "127.0.0.1:0".parse().expect("loopback bind"),
         &[bootstrap],
     )
+    .await
     .expect("owned DHT");
 
     let before = owner.barrier().await.expect("owner barrier before request");
@@ -62,6 +81,7 @@ async fn empty_replacement_withdraws_held_publication_and_owner_stays_live() {
         "127.0.0.1:0".parse().expect("loopback bind"),
         &[bootstrap],
     )
+    .await
     .expect("owned DHT");
 
     let mut initial = Box::pin(owner.replace(vec![TransportAddr::Ip(
@@ -101,6 +121,7 @@ async fn valid_replacement_publishes_new_signed_generation_after_old_cleanup() {
         "127.0.0.1:0".parse().expect("loopback bind"),
         &[bootstrap],
     )
+    .await
     .expect("owned DHT");
     let observer = owner
         .dht_handle()
@@ -178,6 +199,7 @@ async fn deadline_expiring_during_real_put_cleans_generation_and_owner_recovers(
         "127.0.0.1:0".parse().expect("loopback bind"),
         &[bootstrap],
     )
+    .await
     .expect("owned DHT");
     let observer = owner
         .dht_handle()
@@ -256,6 +278,7 @@ async fn close_timeout_and_cancellation_retain_real_resources_until_cleanup_join
         "127.0.0.1:0".parse().expect("loopback bind"),
         &[bootstrap],
     )
+    .await
     .expect("owned DHT");
     let actor_handle = owner.dht_handle().expect("actual owned DHT handle");
     let observer = actor_handle.publication_observer();
@@ -344,6 +367,7 @@ async fn wall_clock_rollback_remains_terminal_after_wall_time_catches_up() {
         &[bootstrap],
         clock.clone(),
     )
+    .await
     .expect("owned DHT");
     let initial = owner.replace(vec![TransportAddr::Ip(
         "127.0.0.1:9017".parse().expect("published address"),
@@ -417,6 +441,7 @@ async fn invalid_replacement_revokes_held_generation_before_validation() {
             "127.0.0.1:0".parse().expect("loopback bind"),
             &[bootstrap],
         )
+        .await
         .expect("owned DHT");
         let observer = owner
             .dht_handle()
@@ -457,4 +482,145 @@ async fn invalid_replacement_revokes_held_generation_before_validation() {
             .await
             .expect("publisher and DHT joins observed");
     }
+}
+
+#[tokio::test]
+async fn warm_restart_reads_the_persisted_node_into_the_first_round() {
+    let dir = unique_warm_dir("restart");
+    let mut first = LoopbackPeer::bind().await;
+    let bootstrap_b = match first.address {
+        std::net::SocketAddr::V4(address) => address,
+        std::net::SocketAddr::V6(_) => panic!("peer must bind IPv4 loopback"),
+    };
+    // Run 1: a controlled responder is verified by its PUT acknowledgement.
+    let mut owner = super::super::RuntimeOwner::start_mirrored(
+        Identity::from_seed([0x77; 32]),
+        "127.0.0.1:0".parse().expect("loopback bind"),
+        &[bootstrap_b],
+        None,
+        &[],
+        Some(dir.clone()),
+    )
+    .await
+    .expect("warm-start owner");
+    let replace = owner.replace(vec![TransportAddr::Ip(
+        "127.0.0.1:9310".parse().expect("published address"),
+    )]);
+    let held = first.capture_put().await;
+    first.acknowledge(held.0, &held.1).await;
+    replace.await.expect("publication acknowledged");
+    owner.close().await.expect("joined close with warm flush");
+    // The first run persisted exactly the verified responder.
+    let path = warm_cache::default_path(&dir);
+    let loaded = warm_cache::read_cache(&path, unix_now_secs(), AddressPolicy::AllowLoopback);
+    assert_eq!(loaded.status, LoadStatus::Loaded, "run 1 wrote the document");
+    assert_eq!(loaded.entries.len(), 1, "exactly the verified responder");
+    assert_eq!(loaded.entries[0].address, bootstrap_b, "the responder's endpoint");
+
+    // Run 2: a cold table; the persisted node is a warm candidate next to a
+    // NEW bootstrap peer (a candidate equal to a bootstrap would be dropped
+    // by the admission filter).
+    let mut second = LoopbackPeer::bind().await;
+    let bootstrap_c = match second.address {
+        std::net::SocketAddr::V4(address) => address,
+        std::net::SocketAddr::V6(_) => panic!("peer must bind IPv4 loopback"),
+    };
+    let mut restarted = super::super::RuntimeOwner::start_mirrored(
+        Identity::from_seed([0x78; 32]),
+        "127.0.0.1:0".parse().expect("loopback bind"),
+        &[bootstrap_c],
+        None,
+        &[],
+        Some(dir.clone()),
+    )
+    .await
+    .expect("restarted warm-start owner");
+    // The first round reaches BOTH peers before ANY reply exists: a request
+    // to the persisted node without a single prior reply can only belong to
+    // the first round (later rounds need replies or referrals).
+    let replace = restarted.replace(vec![TransportAddr::Ip(
+        "127.0.0.1:9311".parse().expect("published address"),
+    )]);
+    let held_c = second.capture_put().await;
+    let held_b = first.capture_put().await;
+    second.acknowledge(held_c.0, &held_c.1).await;
+    first.acknowledge(held_b.0, &held_b.1).await;
+    replace.await.expect("restarted publication acknowledged");
+    // The fan-out stayed at one request per first-round node (2 <= 4).
+    first
+        .assert_no_put_for(std::time::Duration::from_millis(300))
+        .await;
+    second
+        .assert_no_put_for(std::time::Duration::from_millis(300))
+        .await;
+    restarted
+        .close()
+        .await
+        .expect("joined close with warm flush");
+}
+
+#[tokio::test]
+async fn a_read_slower_than_the_bound_starts_the_actor_cold() {
+    let dir = unique_warm_dir("cold");
+    let warm_socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("warm node socket");
+    let warm_address = match warm_socket.local_addr().expect("warm node address") {
+        std::net::SocketAddr::V4(address) => address,
+        std::net::SocketAddr::V6(_) => panic!("warm node must bind IPv4 loopback"),
+    };
+    // A previous run persisted exactly one warm node.
+    let path = warm_cache::default_path(&dir);
+    let written = warm_cache::write_cache(
+        &path,
+        &[Stored {
+            address: warm_address,
+            verified_at_secs: unix_now_secs().saturating_sub(60),
+        }],
+        AddressPolicy::AllowLoopback,
+    )
+    .expect("seed document");
+    assert_eq!(written, 1);
+    assert!(
+        warm_cache::program::arm_slow_read_for_test(&dir),
+        "the slow-read hook arms once"
+    );
+    let mut peer = LoopbackPeer::bind().await;
+    let bootstrap = match peer.address {
+        std::net::SocketAddr::V4(address) => address,
+        std::net::SocketAddr::V6(_) => panic!("peer must bind IPv4 loopback"),
+    };
+    let mut owner = super::super::RuntimeOwner::start_mirrored(
+        Identity::from_seed([0x79; 32]),
+        "127.0.0.1:0".parse().expect("loopback bind"),
+        &[bootstrap],
+        None,
+        &[],
+        Some(dir.clone()),
+    )
+    .await
+    .expect("cold-started owner");
+    warm_cache::program::disarm_slow_read_for_test(&dir);
+    // The cold actor contacts ONLY the bootstrap.
+    let replace = owner.replace(vec![TransportAddr::Ip(
+        "127.0.0.1:9312".parse().expect("published address"),
+    )]);
+    let held = peer.capture_put().await;
+    let mut datagram = [0; 2048];
+    let quiet = tokio::time::timeout(
+        std::time::Duration::from_millis(400),
+        warm_socket.recv_from(&mut datagram),
+    )
+    .await;
+    assert!(quiet.is_err(), "the dropped read applied no warm candidate");
+    peer.acknowledge(held.0, &held.1).await;
+    replace.await.expect("cold publication acknowledged");
+    owner.close().await.expect("joined close with warm flush");
+    // The late result was never applied anywhere: the persisted document
+    // carries only the node this run actually verified.
+    let loaded = warm_cache::read_cache(&path, unix_now_secs(), AddressPolicy::AllowLoopback);
+    assert_eq!(loaded.status, LoadStatus::Loaded);
+    assert_eq!(loaded.entries.len(), 1, "only the re-verified bootstrap");
+    assert_eq!(loaded.entries[0].address, bootstrap);
+    assert_ne!(loaded.entries[0].address, warm_address);
 }

@@ -94,6 +94,7 @@ async fn resolve_until_classifies_growth_only_while_an_empty_responder_joins_mid
         &[bootstrap],
         clock.clone(),
     )
+    .await
     .expect("actual runtime owner");
     let item = record_at(0x60, WALL, "127.0.0.1:9102".parse().expect("address"));
     let key = EndpointId::from_bytes(item.key()).expect("key");
