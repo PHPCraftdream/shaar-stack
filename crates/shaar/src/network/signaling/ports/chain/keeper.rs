@@ -210,7 +210,10 @@ async fn keep(
         let wake = due
             .iter()
             .copied()
-            .chain(hops.iter().filter_map(|hop| hop.mapping.details.lease_deadline))
+            .chain(
+                hops.iter()
+                    .filter_map(|hop| hop.mapping.details.lease_deadline),
+            )
             .min()
             .expect("the chain holds at least one hop");
         tokio::select! {
@@ -265,9 +268,10 @@ async fn keep(
         // grant that arrived dead — ends the chain.
         if let Ok(mapping) = &result
             && is_live(mapping)
-            && hops.iter().enumerate().all(|(position, hop)| {
-                position == index || is_live(&hop.mapping)
-            })
+            && hops
+                .iter()
+                .enumerate()
+                .all(|(position, hop)| position == index || is_live(&hop.mapping))
         {
             due[index] = renewal_due(mapping, timing.min_renew);
             hops[index].mapping = result.expect("the renewal was granted");

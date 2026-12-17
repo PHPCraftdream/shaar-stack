@@ -225,10 +225,7 @@ async fn lost_state(state: &mut watch::Receiver<ChainState>) {
 /// The outer release is taken and answered; the still-empty queue of the inner
 /// gateway proves the outer release was requested first. Then the inner release
 /// is taken and answered.
-async fn outer_release_then_inner(
-    outer: &mut ControlledGateway,
-    inner: &mut ControlledGateway,
-) {
+async fn outer_release_then_inner(outer: &mut ControlledGateway, inner: &mut ControlledGateway) {
     let (request, answer, _) = outer.request().await;
     assert!(
         is_release(&request),
@@ -376,13 +373,19 @@ async fn the_earliest_due_hop_is_renewed_first() {
     mapped_state(&mut chain.state, OUTER_ENDPOINT).await;
     tokio::time::advance(Duration::from_secs(1)).await;
     let (request, answer, _) = chain.outer.request().await;
-    assert!(!is_release(&request), "the outer hop, due first, is renewed");
+    assert!(
+        !is_release(&request),
+        "the outer hop, due first, is renewed"
+    );
     chain.inner.is_idle();
     grant_answer(&request, answer, OUTER_EXTERNAL_PORT, 7200);
     tokio::time::advance(Duration::from_secs(1)).await;
     chain.outer.is_idle();
     let (request, answer, _) = chain.inner.request().await;
-    assert!(!is_release(&request), "the inner renewal is due at two seconds");
+    assert!(
+        !is_release(&request),
+        "the inner renewal is due at two seconds"
+    );
     grant_answer(&request, answer, INNER_EXTERNAL_PORT, 7200);
     let stopper = tokio::spawn(chain.keeper.stop());
     outer_release_then_inner(&mut chain.outer, &mut chain.inner).await;
