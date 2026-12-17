@@ -484,6 +484,14 @@ async fn invalid_replacement_revokes_held_generation_before_validation() {
     }
 }
 
+/// Bounds one fixture wait: a message that never comes fails the test by name
+/// instead of hanging the whole batch.
+async fn within<T>(what: &str, future: impl Future<Output = T>) -> T {
+    tokio::time::timeout(std::time::Duration::from_secs(20), future)
+        .await
+        .unwrap_or_else(|_| panic!("{what} did not complete within 20 s"))
+}
+
 #[tokio::test]
 async fn warm_restart_reads_the_persisted_node_into_the_first_round() {
     let dir = unique_warm_dir("restart");
@@ -508,10 +516,14 @@ async fn warm_restart_reads_the_persisted_node_into_the_first_round() {
     let replace = owner.replace(vec![TransportAddr::Ip(
         "127.0.0.1:9310".parse().expect("published address"),
     )]);
-    let held = first.capture_put().await;
+    let held = within("run 1 PUT", first.capture_put()).await;
     first.acknowledge(held.0, &held.1).await;
-    replace.await.expect("publication acknowledged");
-    owner.close().await.expect("joined close with warm flush");
+    within("run 1 publication", replace)
+        .await
+        .expect("publication acknowledged");
+    within("run 1 close", owner.close())
+        .await
+        .expect("joined close with warm flush");
     // The first run persisted exactly the verified responder.
     let path = warm_cache::default_path(&dir);
     let loaded = warm_cache::read_cache(&path, unix_now_secs(), AddressPolicy::AllowLoopback);
@@ -557,12 +569,13 @@ async fn warm_restart_reads_the_persisted_node_into_the_first_round() {
     let replace = restarted.replace(vec![TransportAddr::Ip(
         "127.0.0.1:9311".parse().expect("published address"),
     )]);
-    let held_c = second.capture_put().await;
-    let (_warm_source, _warm_transaction) = first.capture_get(record_target).await;
+    let held_c = within("run 2 bootstrap PUT", second.capture_put()).await;
+    let (_warm_source, _warm_transaction) =
+        within("run 2 warm GET", first.capture_get(record_target)).await;
     second.acknowledge(held_c.0, &held_c.1).await;
     // The silent warm candidate's own request expiry is the recipe's oracle,
     // not this test's; the await only drains the bounded caller future.
-    let _ = replace.await;
+    let _ = within("run 2 publication drain", replace).await;
     // The fan-out stayed at one request per first-round node (2 <= 4): the
     // warm node never receives a PUT (it never answered a GET) and the
     // bootstrap receives no second one.
@@ -572,8 +585,7 @@ async fn warm_restart_reads_the_persisted_node_into_the_first_round() {
     second
         .assert_no_put_for(std::time::Duration::from_millis(300))
         .await;
-    restarted
-        .close()
+    within("run 2 close", restarted.close())
         .await
         .expect("joined close with warm flush");
     // The restart lost no node: the re-verified bootstrap joins the persisted
@@ -644,7 +656,7 @@ async fn a_read_slower_than_the_bound_starts_the_actor_cold() {
     let replace = owner.replace(vec![TransportAddr::Ip(
         "127.0.0.1:9312".parse().expect("published address"),
     )]);
-    let held = peer.capture_put().await;
+    let held = within("cold start PUT", peer.capture_put()).await;
     let mut datagram = [0; 2048];
     let quiet = tokio::time::timeout(
         std::time::Duration::from_millis(400),
