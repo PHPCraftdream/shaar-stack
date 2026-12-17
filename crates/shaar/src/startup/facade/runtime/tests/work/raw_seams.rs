@@ -28,15 +28,14 @@ use super::wait_active_roots;
 use crate::identity::PeerKey;
 use crate::network::signaling::CoordinatorFixture;
 use crate::network::signaling::spray::{
-    Counters, HardPlan, Mark, Token, TOKEN_LEN, Trial, UdpOpener, datagram, read_datagram,
-    run_hard,
+    Counters, HardPlan, Mark, TOKEN_LEN, Token, Trial, UdpOpener, datagram, read_datagram, run_hard,
 };
 use crate::path::{
     AdapterError, AdapterRegistryBuilder, AdmissionSlots, BackupId, Bearer, OverlayAdapter,
 };
-use crate::startup::facade::{ProgramBudget, WorkRole};
 use crate::startup::facade::budget::GateCounters;
 use crate::startup::facade::runtime::generation::work;
+use crate::startup::facade::{ProgramBudget, WorkRole};
 use crate::startup::role::server::overlay::test_spawn_acceptors;
 
 fn child_name(test: &str) -> String {
@@ -103,7 +102,10 @@ async fn controlled_spray_trial() -> bool {
     let easy = UdpSocket::bind("127.0.0.1:0")
         .await
         .expect("the easy socket binds");
-    let easy_v4 = match easy.local_addr().expect("the easy socket names its endpoint") {
+    let easy_v4 = match easy
+        .local_addr()
+        .expect("the easy socket names its endpoint")
+    {
         SocketAddr::V4(v4) => v4,
         SocketAddr::V6(_) => panic!("the loopback endpoint is IPv4"),
     };
@@ -138,10 +140,12 @@ async fn controlled_spray_trial() -> bool {
         deadline: Instant::now() + Duration::from_secs(5),
         cancel: watch::channel(false).1,
     };
-    let found =
-        timeout(WAIT, run_hard(&mut opener, easy_v4, HardPlan::new(2), trial))
-            .await
-            .expect("the trial ends in time");
+    let found = timeout(
+        WAIT,
+        run_hard(&mut opener, easy_v4, HardPlan::new(2), trial),
+    )
+    .await
+    .expect("the trial ends in time");
     responder.await.expect("the easy responder joins");
     found.is_some()
 }
@@ -285,7 +289,8 @@ async fn the_signaling_coordinator_registers_once_under_the_gate_child() {
     let registered = cell_counters();
     assert_eq!(registered.allocations, 1, "one activation");
     assert_eq!(
-        registered.registrations, baseline + 1,
+        registered.registrations,
+        baseline + 1,
         "EXACTLY one registration for the coordinator task"
     );
     assert!(
@@ -299,7 +304,8 @@ async fn the_signaling_coordinator_registers_once_under_the_gate_child() {
         .expect("the close receipt channel stays open");
     let closed = cell_counters();
     assert_eq!(
-        closed.registrations, baseline + 1,
+        closed.registrations,
+        baseline + 1,
         "the joined close adds no registration: the delta stays exact"
     );
     assert!(
@@ -360,11 +366,13 @@ async fn spray_drive_workers_register_and_grant_exactly_child() {
     let after = cell_counters();
     assert_eq!(after.allocations, 1, "one activation");
     assert_eq!(
-        after.registrations, baseline.registrations + 2,
+        after.registrations,
+        baseline.registrations + 2,
         "EXACTLY one registration per drive worker"
     );
     assert_eq!(
-        after.grants, baseline.grants + 3,
+        after.grants,
+        baseline.grants + 3,
         "two first dispatches plus the acked second dispatch"
     );
     assert_eq!(after.ungated_fail_open, 0, "no fail-open");
@@ -459,11 +467,13 @@ async fn overlay_acceptors_register_per_adapter_under_the_gate_child() {
     let after = cell_counters();
     assert_eq!(after.allocations, 1, "one activation");
     assert_eq!(
-        after.registrations, baseline_registrations + 2,
+        after.registrations,
+        baseline_registrations + 2,
         "EXACTLY one registration per acceptor task"
     );
     assert_eq!(
-        after.grants, grants_baseline + 4,
+        after.grants,
+        grants_baseline + 4,
         "two first dispatches plus one ending dispatch per acceptor"
     );
     assert_eq!(after.ungated_fail_open, 0, "no fail-open");
