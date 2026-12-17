@@ -62,7 +62,7 @@ class GatewayProtocolTests(unittest.TestCase):
         self.assertEqual(refused.handle(request, client), bytes([0, 129, 0, 2, 0, 0, 0, 0, 0x9c, 0x40, 0, 0, 0, 0, 0, 0]))
         shifted = gateway.Gateway("shifted", "203.0.113.2", client, applied.append, reported="198.51.100.7", protocol="natpmp")
         self.assertEqual(shifted.handle(bytes([0, 0]), client), bytes([0, 128, 0, 0, 0, 0, 0, 0, 198, 51, 100, 7]))
-        self.assertEqual(shifted.handle(request, client), bytes([0, 129, 0, 0, 0, 0, 0, 0, 0x9c, 0x40, 0, 0]) + (gateway.SHIFTED_PORT).to_bytes(2, "big") + (7200).to_bytes(4, "big"))
+        self.assertEqual(shifted.handle(request, client), bytes([0, 129, 0, 0, 0, 0, 0, 0, 0x9c, 0x40]) + (gateway.SHIFTED_PORT).to_bytes(2, "big") + (7200).to_bytes(4, "big"))
         self.assertEqual(applied, [{40000}, {gateway.SHIFTED_PORT: 40000}])
         self.assertEqual(shifted.handle(request, client)[2:4], b"\0\x02", "a renewal without the shifted suggested port is refused")
 
