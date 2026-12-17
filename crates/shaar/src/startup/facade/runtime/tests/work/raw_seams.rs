@@ -38,6 +38,24 @@ use crate::startup::facade::runtime::generation::work;
 use crate::startup::facade::{ProgramBudget, WorkRole};
 use crate::startup::role::server::overlay::test_spawn_acceptors;
 
+/// Waits for the run signal while a 10 ms tick re-polls the role: a root registers with the
+/// gate on its first poll AFTER its boot commit, and an idle role is never re-polled, so
+/// without the tick the live-root waits of these cases would time out.
+async fn run_signal_ticking(run_rx: oneshot::Receiver<()>) {
+    let mut tick = tokio::time::interval(Duration::from_millis(10));
+    let mut run_rx = run_rx;
+    loop {
+        tokio::select! {
+            biased;
+            signal = &mut run_rx => {
+                signal.expect("the test sends the run signal");
+                return;
+            }
+            _ = tick.tick() => {}
+        }
+    }
+}
+
 fn child_name(test: &str) -> String {
     format!("startup::facade::runtime::tests::work::raw_seams::{test}_child")
 }
@@ -263,7 +281,7 @@ async fn the_signaling_coordinator_registers_once_under_the_gate_child() {
         },
         move |stop: Stop, mut ready: Ready<()>| async move {
             ready.announce(Ok(()));
-            run_rx.await.expect("the test sends the run signal");
+            run_signal_ticking(run_rx).await;
             let baseline = cell_counters().registrations;
             let coordinator = CoordinatorFixture::start().expect("the coordinator starts");
             wait_registrations(baseline, 1, "the coordinator registers").await;
@@ -340,7 +358,7 @@ async fn spray_drive_workers_register_and_grant_exactly_child() {
         },
         move |stop: Stop, mut ready: Ready<()>| async move {
             ready.announce(Ok(()));
-            run_rx.await.expect("the test sends the run signal");
+            run_signal_ticking(run_rx).await;
             let hit = controlled_spray_trial().await;
             let _ = hit_tx.send(hit);
             stop.wait().await;
@@ -403,7 +421,7 @@ async fn overlay_acceptors_register_per_adapter_under_the_gate_child() {
         },
         move |stop: Stop, mut ready: Ready<()>| async move {
             ready.announce(Ok(()));
-            run_rx.await.expect("the test sends the run signal");
+            run_signal_ticking(run_rx).await;
             // Snapshot taken before any acceptor can be polled: no grants
             // move between the parent's baseline and this snapshot.
             let grants_baseline = cell_counters().grants;
@@ -509,7 +527,7 @@ async fn raw_seams_stay_ungated_without_total_or_weight_child() {
         },
         move |stop: Stop, mut ready: Ready<()>| async move {
             ready.announce(Ok(()));
-            run_rx.await.expect("the test sends the run signal");
+            run_signal_ticking(run_rx).await;
             coordinator_cycle().await;
             assert!(
                 controlled_spray_trial().await,
