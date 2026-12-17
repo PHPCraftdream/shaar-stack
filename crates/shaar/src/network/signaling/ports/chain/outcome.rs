@@ -26,12 +26,17 @@ pub(crate) struct OuterGateway {
 }
 
 /// One mapping of the chain with the gateway that granted it. Grants are ordered
-/// inside-out: the inner grant first.
+/// inside-out: the inner grant first. The client is the address the mapping was
+/// claimed from — the one `renew` and `release` of that hop must be called with.
 // Caller wiring is a later leaf; unused until then.
 #[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ChainGrant {
     pub(crate) gateway: SocketAddr,
+    /// The client address this hop's mapping was claimed from: for the inner hop
+    /// the local address facing that gateway, for the outer hop the inner
+    /// grant's external address.
+    pub(crate) client: IpAddr,
     pub(crate) mapping: Mapping,
 }
 
