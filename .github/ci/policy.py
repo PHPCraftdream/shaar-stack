@@ -75,9 +75,10 @@ SUITES = {
         "startup::role::server::overlay::role_cases::",
         "startup::role::server::overlay::tests::",
     )),
-    # The B1b work-gate accounts cases: the exact new test module only.
+    # The B1b work-gate accounts and raw-seam cases: the exact new test modules only.
     "sdk-work-gate-b1b": ("shaar", (
         "startup::facade::runtime::tests::work::accounts::",
+        "startup::facade::runtime::tests::work::raw_seams::",
         "startup::facade::runtime::generation_tests::threads::config::weight_presence_",
     )),
     "sdk-startup": ("shaar", ("startup::",)),
@@ -142,6 +143,10 @@ RULES = (
         ("server-dispatch",),
     ),
     (
+        "crates/shaar/src/startup/role/server/overlay/mod.rs",
+        ("sdk-work-gate-b1b", "server-overlay"),
+    ),
+    (
         "crates/shaar/src/startup/role/server/overlay/",
         ("server-overlay",),
     ),
@@ -161,6 +166,8 @@ RULES = (
     ("crates/shaar/src/startup/facade/runtime/generation_tests/threads/config.rs",
      ("sdk-work-gate-b1b", "sdk-startup")),
     ("crates/shaar/src/startup/facade/runtime/tests/work/accounts/",
+     ("sdk-work-gate-b1b", "sdk-startup")),
+    ("crates/shaar/src/startup/facade/runtime/tests/work/raw_seams.rs",
      ("sdk-work-gate-b1b", "sdk-startup")),
     ("crates/shaar/src/startup/facade/runtime/tests/work/mod.rs",
      ("sdk-work-gate-b1b", "sdk-startup")),
@@ -186,6 +193,14 @@ RULES = (
     ("docs/guide/examples/allowlist", ("server-guide",)),
     ("docs/guide/examples/server", ("sdk-config",)),
     ("docs/guide/examples/client", ("sdk-config",)),
+    (
+        "crates/shaar/src/network/signaling/owner.rs",
+        ("sdk-work-gate-b1b", "sdk-signaling"),
+    ),
+    (
+        "crates/shaar/src/network/signaling/spray/run.rs",
+        ("sdk-work-gate-b1b", "sdk-signaling"),
+    ),
     ("crates/shaar/src/network/signaling/", ("sdk-signaling",)),
     ("crates/shaar/src/network/admission/budget/", ("sdk-admission",)),
     ("crates/shaar/src/network/admission/", ("sdk-admission",)),
