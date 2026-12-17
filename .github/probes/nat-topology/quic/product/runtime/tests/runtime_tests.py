@@ -53,7 +53,7 @@ class GatewayProtocolTests(unittest.TestCase):
         g = gateway.Gateway("grant", "203.0.113.2", client, applied.append, protocol="natpmp")
         self.assertEqual(g.handle(bytes([0, 0]), client), bytes([0, 128, 0, 0, 0, 0, 0, 0, 203, 0, 113, 2]))
         request = bytes([0, 1, 0, 0]) + (40000).to_bytes(2, "big") * 2 + (7200).to_bytes(4, "big")
-        self.assertEqual(g.handle(request, client), bytes([0, 129, 0, 0, 0, 0, 0, 0, 0x9c, 0x40, 0x9c, 0x40, 0x1c, 0x20]))
+        self.assertEqual(g.handle(request, client), bytes([0, 129, 0, 0, 0, 0, 0, 0, 0x9c, 0x40, 0x9c, 0x40, 0, 0, 0x1c, 0x20]))
         self.assertEqual(applied, [{40000}])
         self.assertEqual(g.events, [{"op": "address", "port": 0, "lifetime": 0, "protocol": "natpmp"}, {"op": "map", "port": 40000, "lifetime": 7200, "protocol": "natpmp"}])
         self.assertIsNone(g.handle(bytes([2, 1]), client), "a PCP datagram is not a NAT-PMP request")
