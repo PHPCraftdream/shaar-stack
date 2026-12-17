@@ -24,6 +24,19 @@ fn test_clock_sample(wall_us: i64) -> ClockSample {
     }
 }
 
+/// Whether a resolution ended as the typed empty-record miss (the plain one or its
+/// growth-classified sibling, which renders identically): lets the scoped-trace process
+/// fixtures of the network module check the typed outcome without naming private modules.
+pub(crate) fn is_cache_miss<T>(result: &Result<T, RuntimeError>) -> bool {
+    matches!(
+        result,
+        Err(RuntimeError::Resolve(
+            ResolveError::Policy(crate::native_discovery::policy::RecordError::CacheMiss)
+                | ResolveError::CacheMissAfterGrowth
+        ))
+    )
+}
+
 #[test]
 fn mutable_conversion_preserves_signed_packet_sequence_and_key() {
     let identity = Identity::from_seed([0x51; 32]);

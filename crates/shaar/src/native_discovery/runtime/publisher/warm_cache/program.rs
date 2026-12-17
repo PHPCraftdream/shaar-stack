@@ -125,10 +125,11 @@ fn spin_if_slow_read_for_test(path: &Path) {
 pub(crate) async fn warm_candidates(dir: &Path) -> Vec<SocketAddrV4> {
     let path = default_path(dir);
     let now = unix_now_secs();
+    let read_path = path.clone();
     let read = tokio::task::spawn_blocking(move || {
         #[cfg(test)]
-        spin_if_slow_read_for_test(&path);
-        read_cache(&path, now, PERSIST_POLICY)
+        spin_if_slow_read_for_test(&read_path);
+        read_cache(&read_path, now, PERSIST_POLICY)
     });
     let loaded = match tokio::time::timeout(READ_BOUND, read).await {
         Ok(Ok(loaded)) => loaded,

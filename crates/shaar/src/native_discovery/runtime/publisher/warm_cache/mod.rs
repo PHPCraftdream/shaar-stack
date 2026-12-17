@@ -19,6 +19,8 @@ pub(crate) mod merge;
 pub(crate) mod policy;
 pub(crate) mod program;
 
+pub(crate) use program::{WarmRole, data_dir};
+
 use std::fmt;
 use std::net::SocketAddrV4;
 use std::path::{Path, PathBuf};
