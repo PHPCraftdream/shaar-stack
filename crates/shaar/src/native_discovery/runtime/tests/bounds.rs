@@ -33,6 +33,7 @@ async fn expired_absolute_deadline_does_not_enqueue_or_change_cleanup_state() {
         "127.0.0.1:0".parse().expect("loopback bind"),
         &[bootstrap(&peer)],
     )
+    .await
     .expect("owned loopback DHT");
     let before = owner
         .barrier()
@@ -62,6 +63,7 @@ async fn cancelled_real_put_cleanup_allows_later_real_publication() {
         "127.0.0.1:0".parse().expect("loopback bind"),
         &[bootstrap(&peer)],
     )
+    .await
     .expect("owned loopback DHT");
     let mut old = Box::pin(owner.replace(vec![address(9121)]));
     let (source, transaction, _) = tokio::select! {
@@ -101,6 +103,7 @@ async fn periodic_refresh_observes_one_fresh_put_after_elapsed_intervals() {
         &[bootstrap(&peer)],
         clock.clone(),
     )
+    .await
     .expect("owned loopback DHT");
     let (first_result, initial) =
         tokio::join!(owner.replace(vec![address(9123)]), peer.serve_until_put());
@@ -138,6 +141,7 @@ async fn queued_replace_keeps_original_deadline_through_held_cleanup() {
         "127.0.0.1:0".parse().expect("loopback bind"),
         &[bootstrap(&peer)],
     )
+    .await
     .expect("owned loopback DHT");
     let mut old = Box::pin(owner.replace(vec![address(9401)]));
     let held = peer.capture_put();
@@ -219,6 +223,7 @@ async fn request_budget_capacity_recovers_after_admission_cleanup() {
         "127.0.0.1:0".parse().expect("loopback bind"),
         &[bootstrap(&peer)],
     )
+    .await
     .expect("owned loopback DHT");
     let handle = owner.dht_handle().expect("actual owned DHT handle");
     let mut admissions = Vec::with_capacity(24);

@@ -10,7 +10,7 @@ use tokio::task::JoinHandle;
 
 use crate::config::PublishAddress;
 use crate::native_discovery::runtime::owner::{
-    PublicationHandle, ResolvedAddresses, RuntimeError, RuntimeOwner, vote_changed,
+    PublicationHandle, ResolvedAddresses, RuntimeError, RuntimeOwner,
 };
 use crate::native_discovery::runtime::publisher::PublicationStatus;
 use crate::network::observe::{SinkContext, emit, server_publication, server_publication_queued};
@@ -348,7 +348,7 @@ pub(crate) async fn maintain(
                 }
                 Err(_) => Event::Stop,
             },
-            alive = vote_changed(&mut votes), if votes.is_some() => {
+            alive = publication::vote_changed(&mut votes), if votes.is_some() => {
                 if !alive {
                     votes = None;
                     Event::VoteIgnored

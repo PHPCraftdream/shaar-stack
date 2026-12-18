@@ -37,6 +37,7 @@ async fn setup(seed: u8) -> (LoopbackPeer, RuntimeOwner, TestClock) {
         &[bootstrap],
         clock.clone(),
     )
+    .await
     .expect("actual runtime owner");
     (peer, owner, clock)
 }
@@ -62,6 +63,7 @@ async fn setup_two(
         &[bootstrap_a, bootstrap_b],
         clock.clone(),
     )
+    .await
     .expect("actual runtime owner");
     (owner, clock)
 }

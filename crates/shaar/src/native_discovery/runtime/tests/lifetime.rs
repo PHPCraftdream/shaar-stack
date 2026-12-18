@@ -4,8 +4,28 @@
 
 use super::fixture::LoopbackPeer;
 use crate::identity::Identity;
+use crate::native_discovery::runtime::publisher::warm_cache::policy::AddressPolicy;
+use crate::native_discovery::runtime::publisher::warm_cache::{self, LoadStatus, Stored};
 use iroh_base::TransportAddr;
 use std::future::Future;
+
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+fn unique_warm_dir(tag: &str) -> std::path::PathBuf {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "shaar-warm-b2-lifetime-{tag}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).expect("the warm test directory");
+    dir
+}
 
 #[tokio::test]
 async fn requester_cancellation_revokes_a_held_initial_put() {
@@ -19,6 +39,7 @@ async fn requester_cancellation_revokes_a_held_initial_put() {
         "127.0.0.1:0".parse().expect("loopback bind"),
         &[bootstrap],
     )
+    .await
     .expect("owned DHT");
 
     let before = owner.barrier().await.expect("owner barrier before request");
@@ -62,6 +83,7 @@ async fn empty_replacement_withdraws_held_publication_and_owner_stays_live() {
         "127.0.0.1:0".parse().expect("loopback bind"),
         &[bootstrap],
     )
+    .await
     .expect("owned DHT");
 
     let mut initial = Box::pin(owner.replace(vec![TransportAddr::Ip(
@@ -101,6 +123,7 @@ async fn valid_replacement_publishes_new_signed_generation_after_old_cleanup() {
         "127.0.0.1:0".parse().expect("loopback bind"),
         &[bootstrap],
     )
+    .await
     .expect("owned DHT");
     let observer = owner
         .dht_handle()
@@ -178,6 +201,7 @@ async fn deadline_expiring_during_real_put_cleans_generation_and_owner_recovers(
         "127.0.0.1:0".parse().expect("loopback bind"),
         &[bootstrap],
     )
+    .await
     .expect("owned DHT");
     let observer = owner
         .dht_handle()
@@ -256,6 +280,7 @@ async fn close_timeout_and_cancellation_retain_real_resources_until_cleanup_join
         "127.0.0.1:0".parse().expect("loopback bind"),
         &[bootstrap],
     )
+    .await
     .expect("owned DHT");
     let actor_handle = owner.dht_handle().expect("actual owned DHT handle");
     let observer = actor_handle.publication_observer();
@@ -344,6 +369,7 @@ async fn wall_clock_rollback_remains_terminal_after_wall_time_catches_up() {
         &[bootstrap],
         clock.clone(),
     )
+    .await
     .expect("owned DHT");
     let initial = owner.replace(vec![TransportAddr::Ip(
         "127.0.0.1:9017".parse().expect("published address"),
@@ -417,6 +443,7 @@ async fn invalid_replacement_revokes_held_generation_before_validation() {
             "127.0.0.1:0".parse().expect("loopback bind"),
             &[bootstrap],
         )
+        .await
         .expect("owned DHT");
         let observer = owner
             .dht_handle()
@@ -457,4 +484,216 @@ async fn invalid_replacement_revokes_held_generation_before_validation() {
             .await
             .expect("publisher and DHT joins observed");
     }
+}
+
+/// Bounds one fixture wait: a message that never comes fails the test by name
+/// instead of hanging the whole batch.
+async fn within<T>(what: &str, future: impl Future<Output = T>) -> T {
+    tokio::time::timeout(std::time::Duration::from_secs(20), future)
+        .await
+        .unwrap_or_else(|_| panic!("{what} did not complete within 20 s"))
+}
+
+#[tokio::test]
+async fn warm_restart_reads_the_persisted_node_into_the_first_round() {
+    let dir = unique_warm_dir("restart");
+    let mut first = LoopbackPeer::bind().await;
+    let bootstrap_b = match first.address {
+        std::net::SocketAddr::V4(address) => address,
+        std::net::SocketAddr::V6(_) => panic!("peer must bind IPv4 loopback"),
+    };
+    // Run 1: the proven single-responder pattern; the peer's PUT
+    // acknowledgement verifies it into the ledger, and the joined close
+    // flushes it into the document.
+    let mut owner = super::super::RuntimeOwner::start_mirrored(
+        Identity::from_seed([0x77; 32]),
+        "127.0.0.1:0".parse().expect("loopback bind"),
+        &[bootstrap_b],
+        None,
+        &[],
+        Some(dir.clone()),
+    )
+    .await
+    .expect("warm-start owner");
+    // `replace` is a lazy future: it runs only while it is polled, so the peer and
+    // the publication are driven together (the pattern of the neighbouring tests).
+    let mut replace = Box::pin(owner.replace(vec![TransportAddr::Ip(
+        "127.0.0.1:9310".parse().expect("published address"),
+    )]));
+    let held = tokio::select! {
+        held = within("run 1 PUT", first.capture_put()) => held,
+        result = &mut replace => panic!("replace finished before its PUT: {result:?}"),
+    };
+    first.acknowledge(held.0, &held.1).await;
+    within("run 1 publication", &mut replace)
+        .await
+        .expect("publication acknowledged");
+    drop(replace);
+    within("run 1 close", owner.close())
+        .await
+        .expect("joined close with warm flush");
+    // The first run persisted exactly the verified responder.
+    let path = warm_cache::default_path(&dir);
+    let loaded = warm_cache::read_cache(&path, unix_now_secs(), AddressPolicy::AllowLoopback);
+    assert_eq!(
+        loaded.status,
+        LoadStatus::Loaded,
+        "run 1 wrote the document"
+    );
+    assert_eq!(loaded.entries.len(), 1, "exactly the verified responder");
+    assert_eq!(
+        loaded.entries[0].address, bootstrap_b,
+        "the responder's endpoint"
+    );
+
+    // Run 2: a cold table; the persisted node is the warm candidate next to a
+    // NEW bootstrap peer (a candidate equal to a bootstrap would be dropped by
+    // the admission filter). The warm node's request is observed with
+    // `capture_get` — the first-round walk request to a warm candidate is the
+    // contract under test — and it is NEVER answered: a `put` follows only a
+    // token-bearing GET reply, so awaiting a PUT here would wait forever.
+    let mut second = LoopbackPeer::bind().await;
+    let bootstrap_c = match second.address {
+        std::net::SocketAddr::V4(address) => address,
+        std::net::SocketAddr::V6(_) => panic!("peer must bind IPv4 loopback"),
+    };
+    let restarted_identity = Identity::from_seed([0x78; 32]);
+    let record_target =
+        n0_mainline::MutableItem::target_from_key(&restarted_identity.public_key_bytes(), None);
+    let mut restarted = super::super::RuntimeOwner::start_mirrored(
+        restarted_identity,
+        "127.0.0.1:0".parse().expect("loopback bind"),
+        &[bootstrap_c],
+        None,
+        &[],
+        Some(dir.clone()),
+    )
+    .await
+    .expect("restarted warm-start owner");
+    // The warm GET is observed first: the bootstrap peer has not read its
+    // socket yet, so no reply exists and the table is still cold when the walk
+    // is admitted. Replying to the bootstrap's own start-up lookup earlier
+    // would fill the table and the cold-walk composition would skip the warm
+    // candidate (a race of the actor start against this replace).
+    let mut replace = Box::pin(restarted.replace(vec![TransportAddr::Ip(
+        "127.0.0.1:9311".parse().expect("published address"),
+    )]));
+    let observed = async {
+        let warm = within("run 2 warm GET", first.capture_get(record_target)).await;
+        let held_c = within("run 2 bootstrap PUT", second.capture_put()).await;
+        second.acknowledge(held_c.0, &held_c.1).await;
+        warm
+    };
+    let (_warm_source, _warm_transaction) = tokio::select! {
+        warm = observed => warm,
+        result = &mut replace => panic!("replace finished before its requests: {result:?}"),
+    };
+    // The silent warm candidate's own request expiry is the recipe's oracle,
+    // not this test's; the drain is bounded and its outcome is not asserted.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(60), &mut replace).await;
+    drop(replace);
+    // The fan-out stayed at one request per first-round node (2 <= 4): the
+    // warm node never receives a PUT (it never answered a GET) and the
+    // bootstrap receives no second one.
+    first
+        .assert_no_put_for(std::time::Duration::from_millis(300))
+        .await;
+    second
+        .assert_no_put_for(std::time::Duration::from_millis(300))
+        .await;
+    within("run 2 close", restarted.close())
+        .await
+        .expect("joined close with warm flush");
+    // The restart lost no node: the re-verified bootstrap joins the persisted
+    // candidate that this run never re-verified (the prime keeps it).
+    let loaded = warm_cache::read_cache(&path, unix_now_secs(), AddressPolicy::AllowLoopback);
+    assert_eq!(loaded.status, LoadStatus::Loaded);
+    assert_eq!(
+        loaded.entries.len(),
+        2,
+        "no node is lost across the restart"
+    );
+    assert!(
+        loaded
+            .entries
+            .iter()
+            .any(|stored| stored.address == bootstrap_b)
+            && loaded
+                .entries
+                .iter()
+                .any(|stored| stored.address == bootstrap_c),
+        "the persisted candidate and the re-verified bootstrap both survive"
+    );
+}
+
+#[tokio::test]
+async fn a_read_slower_than_the_bound_starts_the_actor_cold() {
+    let dir = unique_warm_dir("cold");
+    let warm_socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("warm node socket");
+    let warm_address = match warm_socket.local_addr().expect("warm node address") {
+        std::net::SocketAddr::V4(address) => address,
+        std::net::SocketAddr::V6(_) => panic!("warm node must bind IPv4 loopback"),
+    };
+    // A previous run persisted exactly one warm node.
+    let path = warm_cache::default_path(&dir);
+    let written = warm_cache::write_cache(
+        &path,
+        &[Stored {
+            address: warm_address,
+            verified_at_secs: unix_now_secs().saturating_sub(60),
+        }],
+        AddressPolicy::AllowLoopback,
+    )
+    .expect("seed document");
+    assert_eq!(written, 1);
+    assert!(
+        warm_cache::program::arm_slow_read_for_test(&dir),
+        "the slow-read hook arms once"
+    );
+    let mut peer = LoopbackPeer::bind().await;
+    let bootstrap = match peer.address {
+        std::net::SocketAddr::V4(address) => address,
+        std::net::SocketAddr::V6(_) => panic!("peer must bind IPv4 loopback"),
+    };
+    let mut owner = super::super::RuntimeOwner::start_mirrored(
+        Identity::from_seed([0x79; 32]),
+        "127.0.0.1:0".parse().expect("loopback bind"),
+        &[bootstrap],
+        None,
+        &[],
+        Some(dir.clone()),
+    )
+    .await
+    .expect("cold-started owner");
+    warm_cache::program::disarm_slow_read_for_test(&dir);
+    // The cold actor contacts ONLY the bootstrap.
+    let mut replace = Box::pin(owner.replace(vec![TransportAddr::Ip(
+        "127.0.0.1:9312".parse().expect("published address"),
+    )]));
+    let held = tokio::select! {
+        held = within("cold start PUT", peer.capture_put()) => held,
+        result = &mut replace => panic!("replace finished before its PUT: {result:?}"),
+    };
+    let mut datagram = [0; 2048];
+    let quiet = tokio::time::timeout(
+        std::time::Duration::from_millis(400),
+        warm_socket.recv_from(&mut datagram),
+    )
+    .await;
+    assert!(quiet.is_err(), "the dropped read applied no warm candidate");
+    peer.acknowledge(held.0, &held.1).await;
+    within("cold publication", &mut replace)
+        .await
+        .expect("cold publication acknowledged");
+    drop(replace);
+    owner.close().await.expect("joined close with warm flush");
+    // The late result was never applied anywhere: the persisted document
+    // carries only the node this run actually verified.
+    let loaded = warm_cache::read_cache(&path, unix_now_secs(), AddressPolicy::AllowLoopback);
+    assert_eq!(loaded.status, LoadStatus::Loaded);
+    assert_eq!(loaded.entries.len(), 1, "only the re-verified bootstrap");
+    assert_eq!(loaded.entries[0].address, bootstrap);
+    assert_ne!(loaded.entries[0].address, warm_address);
 }

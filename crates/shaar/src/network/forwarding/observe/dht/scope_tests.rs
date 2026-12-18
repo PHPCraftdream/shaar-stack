@@ -123,6 +123,7 @@ async fn child_body(host_first: bool) {
         "127.0.0.1:0".parse().expect("loopback bind"),
         &[bootstrap],
     )
+    .await
     .expect("actual product RuntimeOwner");
     // Order invariant: in host-first mode the global subscriber already exists when the
     // traced owner starts; in SDK-first mode it is installed only after startup.
