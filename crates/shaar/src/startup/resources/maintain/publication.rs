@@ -1,3 +1,4 @@
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use iroh_base::TransportAddr;
@@ -6,6 +7,7 @@ use tokio::time::Instant;
 
 use crate::config::PublishAddress;
 use crate::native_discovery::compose_published;
+use crate::network::signaling::ports::chain::ChainState;
 use crate::network::signaling::ports::mapping::State;
 
 pub(super) const RETRIES: [Duration; 4] = [
@@ -208,15 +210,42 @@ pub(super) async fn mapping_update(
     }
 }
 
-/// The composed list for the current snapshot, vote and effective grant.
+/// The composed list for the current snapshot, vote and effective grant. Leaf
+/// C3b passes the chain candidate here; until then there is none.
 pub(super) fn recompose(
     base: &[TransportAddr],
     votes: &Option<watch::Receiver<Option<std::net::IpAddr>>>,
     mapping: Option<&watch::Receiver<State>>,
     publish_mode: PublishAddress,
 ) -> Vec<TransportAddr> {
+    recompose_with_chain(base, votes, mapping, None, publish_mode)
+}
+
+/// `recompose` with the chain candidate passed through to the composition.
+pub(super) fn recompose_with_chain(
+    base: &[TransportAddr],
+    votes: &Option<watch::Receiver<Option<std::net::IpAddr>>>,
+    mapping: Option<&watch::Receiver<State>>,
+    chain: Option<SocketAddr>,
+    publish_mode: PublishAddress,
+) -> Vec<TransportAddr> {
     let grant = granted_port(mapping, base);
-    compose_published(base, current_vote(votes), grant, publish_mode)
+    compose_published(base, chain, current_vote(votes), grant, publish_mode)
+}
+
+/// The chain candidate for the published record (leaf C3a): only a live chain
+/// publishes the outer router's granted address; `Pending` and `Lost` map to
+/// `None`, so a later recomposition withdraws the candidate and the
+/// vote-derived entry returns.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "chain watch wiring is leaf C3b")
+)]
+pub(super) fn chain_candidate(state: &ChainState) -> Option<SocketAddr> {
+    match state {
+        ChainState::Mapped { outer } => Some(*outer),
+        ChainState::Pending | ChainState::Lost => None,
+    }
 }
 
 /// A keeper update that leaves the composed list unchanged must not schedule
@@ -251,7 +280,7 @@ pub(super) async fn vote_changed(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{Ipv4Addr, SocketAddr};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
     fn list(last_octet: u8) -> Vec<TransportAddr> {
         vec![TransportAddr::Ip(SocketAddr::from((
@@ -544,5 +573,35 @@ mod tests {
         assert_eq!(publication.retry_at(), None);
         assert!(RETRIES.windows(2).all(|pair| pair[0] < pair[1]));
         assert_eq!(RETRIES[RETRIES.len() - 1], Duration::from_secs(60));
+    }
+
+    /// `Mapped` yields the outer address; `Pending` and `Lost` yield `None`.
+    /// `recompose_with_chain` passes the candidate through and a withdrawn
+    /// candidate restores the vote-derived entry.
+    #[test]
+    fn the_chain_state_maps_to_a_candidate_and_recompose_passes_it_through() {
+        let outer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)), 51_234);
+        assert_eq!(chain_candidate(&ChainState::Mapped { outer }), Some(outer));
+        assert_eq!(chain_candidate(&ChainState::Pending), None);
+        assert_eq!(chain_candidate(&ChainState::Lost), None);
+        let (_, votes) = watch::channel(Some(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
+        let base = list(1);
+        let mapped = recompose_with_chain(&base, &votes, None, Some(outer), PublishAddress::Plain);
+        assert_eq!(mapped.len(), 2);
+        assert_eq!(mapped.last(), Some(&TransportAddr::Ip(outer)));
+        let withdrawn = recompose_with_chain(
+            &base,
+            &votes,
+            None,
+            chain_candidate(&ChainState::Lost),
+            PublishAddress::Plain,
+        );
+        assert_eq!(
+            withdrawn.last(),
+            Some(&TransportAddr::Ip(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+                443
+            )))
+        );
     }
 }
