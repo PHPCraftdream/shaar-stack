@@ -13,7 +13,6 @@ use std::net::SocketAddrV4;
 
 /// Which addresses the cache may hold. No serde is derived: the policy is
 /// a compile-time choice, never read from disk.
-#[allow(dead_code)] // wired by leaf B2
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AddressPolicy {
     /// Only globally reachable (public) IPv4 addresses.
@@ -25,7 +24,6 @@ pub(crate) enum AddressPolicy {
 
 impl AddressPolicy {
     /// Whether `address` may enter the cache. Port 0 is never accepted.
-    #[allow(dead_code)] // wired by leaf B2
     pub(crate) fn accepts(&self, address: SocketAddrV4) -> bool {
         if address.port() == 0 {
             return false;

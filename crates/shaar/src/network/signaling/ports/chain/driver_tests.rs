@@ -295,6 +295,11 @@ async fn natpmp_only_outer_hop_is_tried_after_pcp_unsupported_version() {
         &PORT.to_be_bytes(),
         "the key-ordered suggested port"
     );
+    // Inside-out: hop 1 claims the local address it was mapped from, hop 2
+    // claims the inner grant's external address A (the address the outer
+    // router sees).
+    assert_eq!(grants[0].client, IpAddr::V4(Ipv4Addr::LOCALHOST));
+    assert_eq!(grants[1].client, IpAddr::V4(A));
 }
 
 #[tokio::test]
@@ -522,4 +527,9 @@ async fn a_silent_udp_hop_falls_through_to_upnp_which_names_the_predecessor() {
                 .body
                 .contains("<NewExternalPort>48896</NewExternalPort>")
     );
+    // Inside-out: hop 1 claims the local address it was mapped from, hop 2
+    // claims the inner grant's external address A (the address the outer
+    // router sees).
+    assert_eq!(grants[0].client, IpAddr::V4(Ipv4Addr::LOCALHOST));
+    assert_eq!(grants[1].client, IpAddr::V4(A));
 }

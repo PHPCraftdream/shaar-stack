@@ -61,6 +61,7 @@ async fn closed_owner_withdrawal_drives_shutdown_then_permits_quiescence() {
         SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
         &[bootstrap],
     )
+    .await
     .expect("mainline owner starts");
     let endpoint = SignaledEndpoint::bind(
         &identity,
@@ -147,6 +148,7 @@ async fn faulted_maintenance_retains_owner_and_joined_close_releases_resources()
         SocketAddrV4::new(Ipv4Addr::LOCALHOST, mainline_port),
         &[bootstrap],
     )
+    .await
     .expect("mainline owner starts");
     let endpoint = SignaledEndpoint::bind(
         &identity,
@@ -247,6 +249,7 @@ async fn joined_close_error_after_terminal_withdrawal_permits_quiescence() {
         SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
         &[bootstrap],
     )
+    .await
     .expect("mainline owner starts");
     let endpoint = SignaledEndpoint::bind(
         &identity,
