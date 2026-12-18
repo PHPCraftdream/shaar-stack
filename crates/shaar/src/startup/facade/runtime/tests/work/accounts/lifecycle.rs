@@ -215,6 +215,12 @@ async fn keyed_route_lease_retires_only_after_wrapped_child_drain_child() {
     // composite context — whose final RouteLease clone retires K — before
     // the joined receipt. `wait` returning Ok therefore PROVES the
     // automatic retire followed the wrapped child drain.
+    // M3 stillness baseline: the counters are cumulative, so "at baseline"
+    // means ZERO MOVEMENT from here through the release, drain, retire and
+    // join window. Nothing in this window registers or grants: the
+    // descendant settles its already-outstanding grant, retirement only
+    // cancels, and the witness stays parked on its stop signal.
+    let counters_before_retire = work::counters();
     release_tx.send(()).expect("the descendant is released");
     tokio::time::timeout(WAIT, done_rx)
         .await
@@ -256,6 +262,54 @@ async fn keyed_route_lease_retires_only_after_wrapped_child_drain_child() {
         Owner::Client,
         "the retired key resolves only the shared Client class"
     );
+    // M3 stillness: the whole retire window above moved NO counter at all.
+    assert_eq!(
+        work::counters(),
+        counters_before_retire,
+        "the release, drain, retire and join window moved no gate counter"
+    );
+    // Post-retire work on ANOTHER account, driven explicitly: commit the
+    // class route, register one gated Worker task on it, and settle exactly
+    // one measured tick. The retired key's account cannot be charged — the
+    // live-account oracle above proved it unregistered — so the only
+    // counter movement is this one driven registration and grant.
+    work::commit(Some(&route));
+    let class_task = route
+        .cell
+        .register(&route, WorkLane::Worker)
+        .expect("the class task registers (never fail-open)");
+    let class_guard = match route.cell.acquire(&class_task, WorkLane::Worker, Waker::noop()) {
+        Poll::Ready(guard) => guard,
+        Poll::Pending => panic!("the freed Worker slot granted the class task"),
+    };
+    settle_exactly(class_guard, 1, false);
+    assert_eq!(
+        work::service_of(Owner::Client),
+        Some(UNIT),
+        "the driven class poll charged the shared class exactly one UNIT"
+    );
+    let after = work::counters();
+    assert_eq!(
+        after.registrations,
+        counters_before_retire.registrations + 1,
+        "exactly the driven registration after retirement"
+    );
+    assert_eq!(
+        after.grants,
+        counters_before_retire.grants + 1,
+        "exactly the driven grant after retirement"
+    );
+    assert_eq!(
+        after.allocations,
+        counters_before_retire.allocations,
+        "no new account activation after retirement"
+    );
+    assert_eq!(
+        after.ungated_fail_open,
+        counters_before_retire.ungated_fail_open,
+        "no fail-open registration after retirement"
+    );
+    drop(class_task);
     witness.request_stop();
     assert!(
         tokio::time::timeout(WAIT, witness.wait())
