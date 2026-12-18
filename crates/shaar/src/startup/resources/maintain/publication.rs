@@ -6,7 +6,6 @@ use tokio::time::Instant;
 
 use crate::config::PublishAddress;
 use crate::native_discovery::compose_published;
-use crate::native_discovery::runtime::owner::current_vote;
 use crate::network::signaling::ports::mapping::State;
 
 pub(super) const RETRIES: [Duration; 4] = [
@@ -228,6 +227,24 @@ pub(super) fn keeper_snapshot(publication: &Publication, next: Vec<TransportAddr
         super::Event::VoteIgnored
     } else {
         super::Event::Snapshot(next)
+    }
+}
+
+/// The latest voted public IP; `None` without the opt-in watch or a vote.
+pub(super) fn current_vote(
+    votes: &Option<watch::Receiver<Option<std::net::IpAddr>>>,
+) -> Option<std::net::IpAddr> {
+    votes.as_ref().and_then(|receiver| *receiver.borrow())
+}
+
+/// Resolves when the vote changes (`true`) or its sender is gone (`false`).
+/// cancel-safe: yes — `watch::Receiver::changed` is.
+pub(super) async fn vote_changed(
+    votes: &mut Option<watch::Receiver<Option<std::net::IpAddr>>>,
+) -> bool {
+    match votes.as_mut() {
+        Some(receiver) => receiver.changed().await.is_ok(),
+        None => std::future::pending().await,
     }
 }
 

@@ -421,7 +421,11 @@ async fn run_startup(
         &mainline_bootstrap,
         address_key,
         &mainline_relays,
-    ) {
+        // The warm-cache directory resolves internally (leaf DHT-WARM-1 B2).
+        None,
+    )
+    .await
+    {
         Ok(owner) => owner,
         Err(_) => return finish_fatal(shared, StartupError::MainlineStart, owner_requests).await,
     };

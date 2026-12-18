@@ -64,9 +64,9 @@ async fn start_owner_with(
     let identity = Identity::from_seed([seed; 32]);
     let bind = "127.0.0.1:0".parse().expect("loopback");
     let owner = if fast {
-        RuntimeOwner::start_controlled_fast(identity, bind, &binds, TestClock::new(WALL))
+        RuntimeOwner::start_controlled_fast(identity, bind, &binds, TestClock::new(WALL)).await
     } else {
-        RuntimeOwner::start_controlled(identity, bind, &binds, TestClock::new(WALL))
+        RuntimeOwner::start_controlled(identity, bind, &binds, TestClock::new(WALL)).await
     }
     .expect("actual runtime owner");
     let watch = owner.public_address_watch();
