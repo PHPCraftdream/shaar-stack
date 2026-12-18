@@ -426,7 +426,8 @@ mod tests {
         write_entries(&dir, as_fresh(&[stored(a, now)], now), true).await;
         let loaded = warm_candidates(&dir).await;
         assert_eq!(loaded, vec![a], "the persisted candidate loads");
-        write_entries(&dir, as_fresh(&[stored(b, now)], unix_now_secs()), false).await;
+        // A joined-close write: a spontaneous one right after the first write is gated.
+        write_entries(&dir, as_fresh(&[stored(b, now)], unix_now_secs()), true).await;
         let path = default_path(&dir);
         let loaded = read_cache(&path, unix_now_secs(), PERSIST_POLICY);
         assert_eq!(loaded.entries.len(), 2, "the loaded entry is not lost");
