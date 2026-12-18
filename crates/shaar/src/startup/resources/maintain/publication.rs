@@ -584,7 +584,8 @@ mod tests {
         assert_eq!(chain_candidate(&ChainState::Mapped { outer }), Some(outer));
         assert_eq!(chain_candidate(&ChainState::Pending), None);
         assert_eq!(chain_candidate(&ChainState::Lost), None);
-        let (_, votes) = watch::channel(Some(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
+        let (_vote_tx, vote_rx) = watch::channel(Some(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
+        let votes = Some(vote_rx);
         let base = list(1);
         let mapped = recompose_with_chain(&base, &votes, None, Some(outer), PublishAddress::Plain);
         assert_eq!(mapped.len(), 2);

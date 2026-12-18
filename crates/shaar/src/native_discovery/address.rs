@@ -86,7 +86,7 @@ fn valid_chain_candidate(candidate: SocketAddr) -> bool {
     }
     match candidate.ip().to_canonical() {
         IpAddr::V4(v4) => classify(v4) == HopClass::Public || is_documentation_or_reserved(v4),
-        IpAddr::V6(v6) => v6.is_documentation(),
+        IpAddr::V6(v6) => v6.segments()[..2] == [0x2001, 0x0db8],
     }
 }
 
