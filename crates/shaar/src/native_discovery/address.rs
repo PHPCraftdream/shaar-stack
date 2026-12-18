@@ -496,16 +496,16 @@ mod publish_tests {
     /// admits: it is published, including the IPv6 documentation range.
     #[test]
     fn a_documentation_chain_candidate_is_published() {
-        let outer = Some(SocketAddr::new("203.0.113.9".parse().unwrap(), 51_234));
+        let outer = SocketAddr::new("203.0.113.9".parse().unwrap(), 51_234);
         let composed = compose_published(
             &local(),
-            outer,
+            Some(outer),
             vote("8.8.8.8"),
             None,
             PublishAddress::Plain,
         );
         assert_eq!(composed.len(), local().len() + 1);
-        assert_eq!(composed.last(), Some(&TransportAddr::Ip(outer.unwrap())));
+        assert_eq!(composed.last(), Some(&TransportAddr::Ip(outer)));
         assert!(valid_chain_candidate(SocketAddr::new(
             "2001:db8::9".parse().unwrap(),
             51_234
