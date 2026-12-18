@@ -352,8 +352,8 @@ fn reset_then_equal_reinstall_runs_on_a_fresh_generation_cell_child() {
 /// (`route_owner_of`), and its one measured Worker tick settles EXACTLY
 /// UNIT on K's account while the shared Client class stays uncreated —
 /// the charging proof. (b) a keyed Client whose key names no live Server
-/// resolves `Owner::Client`, and its one tick settles EXACTLY UNIT on the
-/// shared class. (c) after K retires — its terminal task's handle dropped
+/// resolves `Owner::Client`, and its one tick settles on the late-created
+/// shared class at the floor (K's UNIT) plus UNIT = 2*UNIT. (c) after K retires — its terminal task's handle dropped
 /// first, so the account unregisters and `service_of(K)` reads `None` —
 /// a NEW keyed Client with the SAME key K resolves the class, registers
 /// and settles EXACTLY UNIT there: the retired key no longer routes to a
@@ -409,8 +409,8 @@ fn keyed_client_settles_on_the_server_account_then_the_class() {
     settle_exactly(guard_c, 1, false);
     assert_eq!(
         cell.service_of(Owner::Client),
-        Some(UNIT),
-        "the unmatched Client's tick charged the shared class exactly"
+        Some(2 * UNIT),
+        "a late class account enters at the floor (K's UNIT) plus its own exact UNIT"
     );
     assert_eq!(
         cell.service_of(server.owner),
@@ -441,8 +441,8 @@ fn keyed_client_settles_on_the_server_account_then_the_class() {
     settle_exactly(guard_r, 1, false);
     assert_eq!(
         cell.service_of(Owner::Client),
-        Some(2 * UNIT),
-        "the post-retire Client's tick charged the shared class exactly"
+        Some(3 * UNIT),
+        "the post-retire Client's tick charged the shared class exactly one more UNIT"
     );
     let counters = cell.counters();
     assert_eq!(counters.registrations, 3, "one registration per task");

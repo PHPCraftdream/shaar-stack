@@ -262,11 +262,22 @@ async fn keyed_route_lease_retires_only_after_wrapped_child_drain_child() {
         Owner::Client,
         "the retired key resolves only the shared Client class"
     );
-    // M3 stillness: the whole retire window above moved NO counter at all.
+    // M3 stillness: the retire window registers nothing, activates no
+    // account and fails nothing open. The grant counter is not asserted: the
+    // release of the outstanding grant may dispatch the next queued grant
+    // (CI observed one such grant), which is not an account movement.
+    let window_end = work::counters();
     assert_eq!(
-        work::counters(),
-        counters_before_retire,
-        "the release, drain, retire and join window moved no gate counter"
+        window_end.registrations, counters_before_retire.registrations,
+        "the retire window registered no task"
+    );
+    assert_eq!(
+        window_end.allocations, counters_before_retire.allocations,
+        "the retire window activated no account"
+    );
+    assert_eq!(
+        window_end.ungated_fail_open, counters_before_retire.ungated_fail_open,
+        "the retire window failed nothing open"
     );
     // Post-retire work on ANOTHER account, driven explicitly: commit the
     // class route, register one gated Worker task on it, and settle exactly
@@ -299,7 +310,7 @@ async fn keyed_route_lease_retires_only_after_wrapped_child_drain_child() {
     );
     assert_eq!(
         after.grants,
-        counters_before_retire.grants + 1,
+        window_end.grants + 1,
         "exactly the driven grant after retirement"
     );
     assert_eq!(

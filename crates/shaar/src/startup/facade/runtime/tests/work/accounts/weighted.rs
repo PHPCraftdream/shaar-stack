@@ -193,7 +193,7 @@ fn client_class_weight_two_rotates_exactly_three_units_each_child() {
 /// fully determined by those fixed-point values — never by the wall
 /// clock. B settles TERMINAL at its second grant (index 5) and A at the
 /// eighth, so the final release dispatch finds nothing eligible and no
-/// ninth grant exists. Final settled service: A = 6*(UNIT/3) — three
+/// ninth grant exists. Final settled service: A = 6*UNIT/3 = 2*UNIT — three
 /// times B's tick count, the weight-3 : weight-1 split in TIME — and
 /// B = 2*UNIT.
 #[test]
@@ -273,8 +273,8 @@ fn keyed_weight_three_and_one_split_eight_grants_exactly_child() {
     assert_eq!(counters.allocations, 1, "exactly one activation");
     assert_eq!(
         cell.service_of(server_a.owner),
-        Some(6 * (UNIT / 3)),
-        "six weight-3 ticks settle exactly 6*(UNIT/3): three times B's tick count"
+        Some(2 * UNIT),
+        "six weight-3 ticks settle exactly 6*UNIT/3 = 2*UNIT: three times B's tick count"
     );
     assert_eq!(
         cell.service_of(server_b.owner),
