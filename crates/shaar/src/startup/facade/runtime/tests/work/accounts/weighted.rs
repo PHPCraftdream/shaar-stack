@@ -233,7 +233,9 @@ fn keyed_weight_three_and_one_split_eight_grants_exactly_child() {
         .expect("the weight-1 task registers");
     assert_eq!(cell.counters().allocations, 1, "one activation");
     // Pre-queue BOTH Worker cores before the first grant (see the header).
-    let sequence = [&task_a, &task_b, &task_a, &task_a, &task_a, &task_b, &task_a, &task_a];
+    let sequence = [
+        &task_a, &task_b, &task_a, &task_a, &task_a, &task_b, &task_a, &task_a,
+    ];
     // B's second grant (index 5) and A's sixth (index 7) settle terminal.
     let terminal_at = [false, false, false, false, false, true, false, true];
     for task in [&task_a, &task_b] {

@@ -278,7 +278,10 @@ async fn keyed_route_lease_retires_only_after_wrapped_child_drain_child() {
         .cell
         .register(&route, WorkLane::Worker)
         .expect("the class task registers (never fail-open)");
-    let class_guard = match route.cell.acquire(&class_task, WorkLane::Worker, Waker::noop()) {
+    let class_guard = match route
+        .cell
+        .acquire(&class_task, WorkLane::Worker, Waker::noop())
+    {
         Poll::Ready(guard) => guard,
         Poll::Pending => panic!("the freed Worker slot granted the class task"),
     };
@@ -300,13 +303,11 @@ async fn keyed_route_lease_retires_only_after_wrapped_child_drain_child() {
         "exactly the driven grant after retirement"
     );
     assert_eq!(
-        after.allocations,
-        counters_before_retire.allocations,
+        after.allocations, counters_before_retire.allocations,
         "no new account activation after retirement"
     );
     assert_eq!(
-        after.ungated_fail_open,
-        counters_before_retire.ungated_fail_open,
+        after.ungated_fail_open, counters_before_retire.ungated_fail_open,
         "no fail-open registration after retirement"
     );
     drop(class_task);
