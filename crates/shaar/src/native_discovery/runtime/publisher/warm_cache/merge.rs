@@ -19,7 +19,6 @@ use super::{MAX_AGE_SECS, MAX_ENTRIES, Stored};
 /// One fresh live export: the endpoint and its age (how long ago it was
 /// verified). A small LOCAL type: leaf B2 converts the n0 `WarmEndpoint`;
 /// this module does NOT depend on the n0-mainline crate.
-#[allow(dead_code)] // wired by leaf B2
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Fresh {
     pub(crate) address: SocketAddrV4,
@@ -34,7 +33,6 @@ pub(crate) struct Fresh {
 /// policy-rejected addresses are dropped silently. The result is
 /// newest-first with ascending-address ties, truncated to
 /// [`MAX_ENTRIES`].
-#[allow(dead_code)] // wired by leaf B2
 pub(crate) fn merge(
     existing: &[Stored],
     fresh: &[Fresh],

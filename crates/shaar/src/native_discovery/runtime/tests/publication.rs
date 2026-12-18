@@ -35,6 +35,7 @@ async fn initial_put_uses_the_native_endpoint_address_watcher() {
         "127.0.0.1:0".parse().expect("Mainline bind"),
         &[bootstrap],
     )
+    .await
     .expect("separate Mainline runtime");
     let actor_handle = owner.dht_handle().expect("owned Mainline handle");
     let local_address = actor_handle.info().await.expect("actor bound").local_addr();
@@ -107,6 +108,7 @@ async fn rejected_put_does_not_persist_and_owner_can_publish_replacement() {
         "127.0.0.1:0".parse().expect("loopback bind"),
         &[bootstrap],
     )
+    .await
     .expect("owned DHT binds on loopback");
     let actor_handle = owner.dht_handle().expect("sender-only actor handle");
     let local_address = actor_handle
@@ -194,6 +196,7 @@ async fn superseded_pending_put_completion_cannot_mark_published() {
         "127.0.0.1:0".parse().expect("loopback bind"),
         &[bootstrap],
     )
+    .await
     .expect("owned DHT binds on loopback");
 
     let first_address = TransportAddr::Ip("127.0.0.1:9012".parse().expect("first address"));
@@ -293,6 +296,7 @@ async fn refresh_failure_clears_published() {
         &[bootstrap],
         clock.clone(),
     )
+    .await
     .expect("owned DHT binds on loopback");
 
     let address = TransportAddr::Ip("127.0.0.1:9200".parse().expect("published address"));
@@ -372,6 +376,7 @@ async fn delayed_put_ack_does_not_extend_signed_freshness() {
         &[bootstrap],
         clock.clone(),
     )
+    .await
     .expect("owned DHT binds on loopback");
 
     let address = TransportAddr::Ip("127.0.0.1:9201".parse().expect("published address"));

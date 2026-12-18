@@ -22,6 +22,7 @@ use super::super::address::SnapshotError;
 use super::clock::TestClock;
 use super::clock::{Clock, ClockSample};
 use super::publisher::relay::{MirrorSpec, MirrorTiming, RelayMirror, RelayReader, RelayUrl};
+use super::publisher::warm_cache;
 use super::publisher::{PublicationStatus, PublishError, PublisherState, SignedSnapshot};
 use crate::identity::Identity;
 use crate::identity::address_key::AddressKey;
@@ -53,6 +54,13 @@ impl RuntimeError {
     pub(crate) fn trace_token(&self) -> String {
         flight::trace_token(self)
     }
+}
+
+/// The trailing start parameters shared by every constructor shape.
+struct StartExtras<'a> {
+    address_key: Option<AddressKey>,
+    mirror: MirrorSpec<'a>,
+    warm_dir: Option<std::path::PathBuf>,
 }
 
 pub(super) enum Command {
@@ -91,6 +99,7 @@ pub(crate) struct RuntimeOwner {
     reflexive: Option<JoinHandle<()>>,
     reflexive_stop: Option<oneshot::Sender<()>>,
     dht: Option<OwnedDht>,
+    warm: warm_cache::WarmRole,
     close_error: Option<RuntimeError>,
     clock: Clock,
     clock_fault: Arc<AtomicBool>,
@@ -103,7 +112,7 @@ pub(crate) struct RuntimeOwner {
 }
 
 impl RuntimeOwner {
-    pub(crate) fn start(
+    pub(crate) async fn start(
         identity: Identity,
         bind: SocketAddrV4,
         bootstrap: &[SocketAddrV4],
@@ -116,20 +125,25 @@ impl RuntimeOwner {
             bootstrap,
             Clock::system(),
             !cfg!(test),
-            None,
-            MirrorSpec::NONE,
+            StartExtras {
+                address_key: None,
+                mirror: MirrorSpec::NONE,
+                warm_dir: None,
+            },
         )
+        .await
     }
 
     /// `start` with the address key of the encrypted publication (the Server seals its address
     /// list under it and the Client opens a sealed record with it) and the public pkarr relays
     /// that every signed packet is also mirrored to (leaf PKARR-1); an empty list mirrors nothing.
-    pub(crate) fn start_mirrored(
+    pub(crate) async fn start_mirrored(
         identity: Identity,
         bind: SocketAddrV4,
         bootstrap: &[SocketAddrV4],
         address_key: Option<AddressKey>,
         relays: &[RelayUrl],
+        warm_dir: Option<std::path::PathBuf>,
     ) -> std::io::Result<Self> {
         Self::start_with_clock(
             identity,
@@ -137,16 +151,20 @@ impl RuntimeOwner {
             bootstrap,
             Clock::system(),
             !cfg!(test),
-            address_key,
-            MirrorSpec {
-                relays,
-                timing: MirrorTiming::PRODUCT,
+            StartExtras {
+                address_key,
+                mirror: MirrorSpec {
+                    relays,
+                    timing: MirrorTiming::PRODUCT,
+                },
+                warm_dir,
             },
         )
+        .await
     }
 
     #[cfg(test)]
-    pub(super) fn start_controlled(
+    pub(super) async fn start_controlled(
         identity: Identity,
         bind: SocketAddrV4,
         bootstrap: &[SocketAddrV4],
@@ -158,14 +176,18 @@ impl RuntimeOwner {
             bootstrap,
             clock.clock(),
             false,
-            None,
-            MirrorSpec::NONE,
+            StartExtras {
+                address_key: None,
+                mirror: MirrorSpec::NONE,
+                warm_dir: None,
+            },
         )
+        .await
     }
 
     /// Starts a controlled owner for the scoped-trace process fixtures of the network module.
     #[cfg(test)]
-    pub(crate) fn start_scoped_test(
+    pub(crate) async fn start_scoped_test(
         identity: Identity,
         bind: SocketAddrV4,
         bootstrap: &[SocketAddrV4],
@@ -176,11 +198,12 @@ impl RuntimeOwner {
             bootstrap,
             TestClock::new(1_700_000_000_000_000),
         )
+        .await
     }
 
     /// `start_controlled` with the address key and the pkarr relays of a Client (leaf PKARR-4).
     #[cfg(test)]
-    pub(super) fn start_controlled_relays(
+    pub(super) async fn start_controlled_relays(
         identity: Identity,
         bind: SocketAddrV4,
         bootstrap: &[SocketAddrV4],
@@ -194,13 +217,17 @@ impl RuntimeOwner {
             bootstrap,
             clock.clock(),
             false,
-            address_key,
-            mirror,
+            StartExtras {
+                address_key,
+                mirror,
+                warm_dir: None,
+            },
         )
+        .await
     }
 
     #[cfg(test)]
-    pub(super) fn start_controlled_fast(
+    pub(super) async fn start_controlled_fast(
         identity: Identity,
         bind: SocketAddrV4,
         bootstrap: &[SocketAddrV4],
@@ -212,25 +239,33 @@ impl RuntimeOwner {
             bootstrap,
             clock.clock(),
             true,
-            None,
-            MirrorSpec::NONE,
+            StartExtras {
+                address_key: None,
+                mirror: MirrorSpec::NONE,
+                warm_dir: None,
+            },
         )
+        .await
     }
 
-    fn start_with_clock(
+    async fn start_with_clock(
         identity: Identity,
         bind: SocketAddrV4,
         bootstrap: &[SocketAddrV4],
         clock: Clock,
         fast_reflexive: bool,
-        address_key: Option<AddressKey>,
-        mirror: MirrorSpec<'_>,
+        extras: StartExtras<'_>,
     ) -> std::io::Result<Self> {
         // The library's query counters reach the operator trace through a scoped dispatcher
         // passed to the library; no global subscriber is installed (leaf SDK-TRACING-HOST-1).
         let dht_trace = crate::network::observe::dht_trace_dispatch();
-        let dht = n0_mainline::OwnedDht::new_traced(&dht_trace, bind, bootstrap)?;
+        // The bounded warm-cache read runs BEFORE the actor is created
+        // (leaf DHT-WARM-1 B2); a read slower than the bound starts cold.
+        let (mut warm, warm_nodes) =
+            warm_cache::WarmRole::prepare(extras.warm_dir.or_else(warm_cache::data_dir)).await;
+        let dht = OwnedDht::new_traced_warm(&dht_trace, bind, bootstrap, &warm_nodes)?;
         let handle = dht.handle();
+        warm.spawn_ticker(dht.handle());
         let key = endpoint_key(&identity)?;
         // Self-lookup target computed before `key` moves into the publisher spawn.
         let reflexive_target = MutableItem::target_from_key(key.as_bytes(), None);
@@ -269,8 +304,8 @@ impl RuntimeOwner {
                 loop_state::publisher_loop(
                     identity,
                     PublisherState::new(key)
-                        .with_seal(address_key.as_ref().map(AddressKey::duplicate))
-                        .with_mirror(RelayMirror::start(key, mirror)),
+                        .with_seal(extras.address_key.as_ref().map(AddressKey::duplicate))
+                        .with_mirror(RelayMirror::start(key, extras.mirror)),
                     handle,
                     receiver,
                     stop_receiver,
@@ -288,11 +323,12 @@ impl RuntimeOwner {
             reflexive: Some(reflexive),
             reflexive_stop: Some(reflexive_stop),
             dht: Some(dht),
+            warm,
             close_error: None,
             clock: owner_clock.clone(),
             clock_fault: Arc::new(AtomicBool::new(false)),
-            resolver: ResolverState::new(owner_clock, address_key),
-            reader: RelayReader::start(mirror),
+            resolver: ResolverState::new(owner_clock, extras.address_key),
+            reader: RelayReader::start(extras.mirror),
             publication,
             public_address,
             punch_hint,
@@ -548,6 +584,10 @@ impl RuntimeOwner {
     }
 
     async fn close_inner(&mut self) -> Result<(), RuntimeError> {
+        // The final warm-cache write of the verified export (leaf DHT-WARM-1
+        // B2): the actor is still live here, so the export joins before the
+        // resource joins.
+        self.warm.flush(self.dht.as_ref()).await;
         if let Some(publisher) = self.publisher.as_mut() {
             match publisher.await {
                 Ok(()) => self.publisher = None,
@@ -619,21 +659,9 @@ mod tests;
 #[path = "wiring_tests/mod.rs"]
 mod wiring_tests;
 #[cfg(test)]
-pub(crate) use tests::fixture::LoopbackPeer;
-
-/// Whether a resolution ended as the typed empty-record miss (the plain one or its
-/// growth-classified sibling, which renders identically): lets the scoped-trace process
-/// fixtures of the network module check the typed outcome without naming private modules.
+pub(crate) use self::tests::is_cache_miss;
 #[cfg(test)]
-pub(crate) fn is_cache_miss<T>(result: &Result<T, RuntimeError>) -> bool {
-    matches!(
-        result,
-        Err(RuntimeError::Resolve(
-            ResolveError::Policy(crate::native_discovery::policy::RecordError::CacheMiss)
-                | ResolveError::CacheMissAfterGrowth
-        ))
-    )
-}
+pub(crate) use tests::fixture::LoopbackPeer;
 
 pub(super) fn to_mutable(packet: &SignedSnapshot) -> Result<MutableItem, RuntimeError> {
     let bytes = &packet.bytes;
@@ -662,18 +690,4 @@ pub(super) fn to_mutable(packet: &SignedSnapshot) -> Result<MutableItem, Runtime
 pub(super) fn endpoint_key(identity: &Identity) -> std::io::Result<EndpointId> {
     EndpointId::from_bytes(&identity.public_key_bytes())
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid identity key"))
-}
-
-/// The latest voted public IP; `None` without the opt-in watch or a vote.
-pub(crate) fn current_vote(votes: &Option<watch::Receiver<Option<IpAddr>>>) -> Option<IpAddr> {
-    votes.as_ref().and_then(|receiver| *receiver.borrow())
-}
-
-/// Resolves when the vote changes (`true`) or its sender is gone (`false`).
-/// cancel-safe: yes — `watch::Receiver::changed` is.
-pub(crate) async fn vote_changed(votes: &mut Option<watch::Receiver<Option<IpAddr>>>) -> bool {
-    match votes.as_mut() {
-        Some(receiver) => receiver.changed().await.is_ok(),
-        None => std::future::pending().await,
-    }
 }

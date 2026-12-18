@@ -63,7 +63,9 @@ impl NativeDiscoveredEndpoint {
             options.identity().clone(),
             options.bind(),
             options.bootstrap(),
-        ) {
+        )
+        .await
+        {
             Ok(runtime) => runtime,
             Err(error) => {
                 endpoint.close().await;
@@ -97,7 +99,9 @@ impl NativeDiscoveredEndpoint {
             options.bind(),
             options.bootstrap(),
             clock,
-        ) {
+        )
+        .await
+        {
             Ok(runtime) => runtime,
             Err(error) => {
                 endpoint.close().await;

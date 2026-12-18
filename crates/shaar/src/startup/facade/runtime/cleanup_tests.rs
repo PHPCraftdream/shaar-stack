@@ -322,6 +322,7 @@ fn one_shared_multithread_runtime_reuses_worker_and_blocking_threads() {
             "127.0.0.1:0".parse().expect("loopback bind"),
             &[bootstrap],
         )
+        .await
         .expect("the DHT actor starts");
         let target_identity = Identity::from_seed([0x91; 32]);
         let target = iroh_base::EndpointId::from_bytes(&target_identity.public_key_bytes())

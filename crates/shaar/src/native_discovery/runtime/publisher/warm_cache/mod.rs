@@ -17,34 +17,31 @@ pub(crate) mod file;
 pub(crate) mod format;
 pub(crate) mod merge;
 pub(crate) mod policy;
+pub(crate) mod program;
+
+pub(crate) use program::{WarmRole, data_dir};
 
 use std::fmt;
 use std::net::SocketAddrV4;
 use std::path::{Path, PathBuf};
 
 /// Persisted document file name under the data directory.
-#[allow(dead_code)] // wired by leaf B2
 pub(crate) const FILE_NAME: &str = "dht-warm-v1.ktav";
 /// Upper bound for one persisted document file in bytes.
-#[allow(dead_code)] // wired by leaf B2
 pub(crate) const MAX_FILE_BYTES: u64 = 4096;
 /// Upper bound for persisted entries; mirrors the merge truncation bound.
-#[allow(dead_code)] // wired by leaf B2
 pub(crate) const MAX_ENTRIES: usize = 16;
 /// Entries older than this (7 days) are dropped on merge/load refresh.
-#[allow(dead_code)] // wired by leaf B2
 pub(crate) const MAX_AGE_SECS: u64 = 604_800;
 
 /// The data-directory-relative default path (a PURE function: B1 never
 /// calls `crate::identity::default_data_dir`; the caller supplies the dir).
-#[allow(dead_code)] // wired by leaf B2
 pub(crate) fn default_path(data_dir: &Path) -> PathBuf {
     data_dir.join(FILE_NAME)
 }
 
 /// One persisted warm-start endpoint with its last verification time in
 /// whole Unix seconds.
-#[allow(dead_code)] // wired by leaf B2
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Stored {
     pub(crate) address: SocketAddrV4,
@@ -54,7 +51,6 @@ pub(crate) struct Stored {
 /// The outcome of a cache read. Every refusal carries an EMPTY entry list
 /// and a zero drop count; `dropped` counts only policy drops of a VALID
 /// document.
-#[allow(dead_code)] // wired by leaf B2
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Loaded {
     pub(crate) status: LoadStatus,
@@ -65,7 +61,6 @@ pub(crate) struct Loaded {
 /// Fixed, redacted classification of a cache read. The variant set is
 /// closed: NO path, file name, document content, or address is ever
 /// carried; both `Debug` and `Display` render only the fixed phrase.
-#[allow(dead_code)] // wired by leaf B2
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LoadStatus {
     /// No persisted document exists yet (a first run) — not a failure.
@@ -102,10 +97,10 @@ impl fmt::Display for LoadStatus {
 /// Fixed classification of a cache write. `Written` carries only the
 /// entry COUNT (a bare number is allowed in redaction), never a path or
 /// an address.
-#[allow(dead_code)] // wired by leaf B2
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WriteStatus {
     /// The document was written; the count is its entry count.
+    #[allow(dead_code)] // still test-only: constructed by the redaction tests
     Written(usize),
     /// Every input entry was rejected by the policy; nothing was written.
     Empty,
@@ -129,7 +124,6 @@ impl fmt::Display for WriteStatus {
 
 /// Load usable persisted entries as of `now_secs` (Unix seconds) with the
 /// given address policy; any non-loaded status means an EMPTY warm list.
-#[allow(dead_code)] // wired by leaf B2
 pub(crate) fn read_cache(path: &Path, now_secs: u64, policy: policy::AddressPolicy) -> Loaded {
     file::read_cache(path, now_secs, policy)
 }
@@ -139,7 +133,6 @@ pub(crate) fn read_cache(path: &Path, now_secs: u64, policy: policy::AddressPoli
 /// and atomically write the document. `Ok(count)` is the number of entries
 /// the written document contains. When nothing survives the filter, the
 /// filesystem is NOT touched and `Err(WriteStatus::Empty)` is returned.
-#[allow(dead_code)] // wired by leaf B2
 pub(crate) fn write_cache(
     path: &Path,
     entries: &[Stored],
@@ -161,7 +154,6 @@ pub(crate) fn write_cache(
 /// The loaded endpoints' addresses, newest first (entries are stored
 /// newest-first and the loader preserves file order); empty for every
 /// non-loaded status.
-#[allow(dead_code)] // wired by leaf B2
 pub(crate) fn candidates(loaded: &Loaded) -> Vec<SocketAddrV4> {
     loaded.entries.iter().map(|stored| stored.address).collect()
 }
