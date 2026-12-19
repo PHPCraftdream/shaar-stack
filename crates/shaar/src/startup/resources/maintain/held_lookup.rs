@@ -25,11 +25,11 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use iroh_base::EndpointId;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout_at};
 
-use crate::native_discovery::runtime::owner::{ResolvedAddresses, RuntimeError};
+use crate::native_discovery::runtime::owner::{ResolvedAddresses, RuntimeError, RuntimeOwner};
 #[cfg(test)]
 use crate::network::observe::SinkContext;
 use crate::network::observe::{client_lookup, duration_ms, emit};
@@ -422,5 +422,44 @@ impl<T: Send + 'static> HeldLookup<T> {
         if let Some(task) = self.task.take() {
             let _ = task.await;
         }
+    }
+}
+
+/// Runs one owner-leased walk; a cancel answers `Closed`, and the lease is
+/// always handed back with the result.
+pub(super) async fn resolve_owned(
+    owner: &mut RuntimeOwner,
+    key: EndpointId,
+    deadline: Instant,
+    mut canceled: oneshot::Receiver<()>,
+    fresh: bool,
+) -> (&mut RuntimeOwner, Result<ResolvedAddresses, RuntimeError>) {
+    let mut operation = Box::pin(async {
+        if fresh {
+            owner.resolve_fresh_until(key, deadline).await
+        } else {
+            owner.resolve_until(key, deadline).await
+        }
+    });
+    let result = tokio::select! {
+        biased;
+        _ = &mut canceled => Err(RuntimeError::Closed),
+        result = &mut operation => result,
+    };
+    // End the backend borrow before the exclusive lease is moved out.
+    drop(operation);
+    (owner, result)
+}
+
+pub(super) async fn resolve_result<'a>(
+    resolve: &mut Option<super::ResolveFuture<'a>>,
+    output: &mut Option<(
+        &'a mut RuntimeOwner,
+        Result<ResolvedAddresses, RuntimeError>,
+    )>,
+) {
+    match resolve.as_mut() {
+        Some(future) => *output = Some(future.as_mut().await),
+        None => std::future::pending::<()>().await,
     }
 }
