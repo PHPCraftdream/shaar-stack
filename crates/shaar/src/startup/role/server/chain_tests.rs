@@ -281,6 +281,43 @@ async fn o2_a_public_grant_never_traces() {
     harness.end().await;
 }
 
+// O6: the controlled fixture lives in documentation space, so a documentation-range vote
+// is a valid trace destination; a private vote never is.
+#[tokio::test]
+async fn o6_a_documentation_vote_is_a_trace_destination() {
+    let r2 = mapping::tests::fake(|_, request| vec![pcp_answer(request, 0, 50_002)]).await;
+    let harness = spawn_run(
+        ok_trace(),
+        Some(first_gateway()),
+        Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 2))),
+        Some(budget_at(r2.address)),
+    );
+    harness
+        .state
+        .send_replace(mapping::State::Mapped(inner_grant(INNER_GRANTED)));
+    let mut chain_watch = wait_handoff(&harness).await;
+    assert_eq!(harness.trace_calls.load(Ordering::Relaxed), 1);
+    assert_mapped(&mut chain_watch).await;
+    harness.end().await;
+}
+
+#[tokio::test]
+async fn o7_a_private_vote_is_never_a_trace_destination() {
+    let harness = spawn_run(
+        ok_trace(),
+        Some(first_gateway()),
+        Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9))),
+        None,
+    );
+    harness
+        .state
+        .send_replace(mapping::State::Mapped(inner_grant(INNER_GRANTED)));
+    settle().await;
+    assert_eq!(harness.trace_calls.load(Ordering::Relaxed), 0);
+    assert!(handoff_never(&harness).await);
+    harness.end().await;
+}
+
 // O3: an explicitly refused outer step starts no keeper and consumes the episode: a
 // second Mapped event of the same grant does not retry.
 #[tokio::test]

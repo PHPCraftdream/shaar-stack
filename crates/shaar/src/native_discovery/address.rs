@@ -85,9 +85,16 @@ fn valid_chain_candidate(candidate: SocketAddr) -> bool {
         return false;
     }
     match candidate.ip().to_canonical() {
-        IpAddr::V4(v4) => classify(v4) == HopClass::Public || is_documentation_or_reserved(v4),
+        IpAddr::V4(v4) => traceable_vote(v4),
         IpAddr::V6(v6) => v6.segments()[..2] == [0x2001, 0x0db8],
     }
+}
+
+/// An IPv4 address the chain machinery accepts as a public one: globally routable, or
+/// documentation space (the controlled fixture's whole address plan lives there). The
+/// trace destination and the publishable chain candidate share this one rule.
+pub(crate) fn traceable_vote(v4: Ipv4Addr) -> bool {
+    classify(v4) == HopClass::Public || is_documentation_or_reserved(v4)
 }
 
 /// Mirrors the frozen documentation and reserved table of the trace
