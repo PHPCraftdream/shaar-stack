@@ -197,6 +197,13 @@ impl Keeper {
         *self.gateway.borrow()
     }
 
+    /// A receiver of the first-gateway cell, cloned for the chain orchestrator
+    /// (leaf PORT-CHAIN C3c-3): it reads the gateway without holding the keeper.
+    #[must_use]
+    pub fn gateway_watch(&self) -> watch::Receiver<Option<Gateway>> {
+        self.gateway.clone()
+    }
+
     /// Stops the task and deletes the mapping at the gateway, within a short bound.
     /// cancel-safe: yes — a cancelled stop leaves the task stopped and the mapping to expire.
     pub async fn stop(mut self) {

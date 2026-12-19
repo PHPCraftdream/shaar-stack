@@ -35,6 +35,7 @@ use crate::startup::role::{RoleOptions, StreamHandler, server_close};
 #[path = "../server_seams.rs"]
 mod test_seams;
 
+pub(in crate::startup::role) mod chain;
 pub(in crate::startup) mod dispatch;
 pub(in crate::startup) mod overlay;
 mod serve;
@@ -362,10 +363,23 @@ impl ServerRole {
                         Some((endpoint, relay_ops)) => {
                             // Starting the keeper does not wait, so the phase
                             // below stays cancel-safe.
-                            parts.mapping =
-                                self.options.router_mapping.start(endpoint.local_addr());
-                            let watch = parts.mapping.as_ref().map(|keeper| keeper.watch());
+                            let keeper = self.options.router_mapping.start(endpoint.local_addr());
+                            let watch = keeper.as_ref().map(|keeper| keeper.watch());
                             parts.resources.hand_router_mapping_watch(watch);
+                            // The chain orchestrator (leaf PORT-CHAIN C3c-3) watches the
+                            // single-gateway keeper and extends a private or shared grant
+                            // through the observed next gateway; the joined close stops it
+                            // BEFORE this keeper, releasing the outer grants first.
+                            let votes = parts.resources.vote_watch();
+                            parts.chain = keeper.as_ref().zip(votes).map(|(keeper, votes)| {
+                                chain::ChainOrchestrator::spawn(
+                                    keeper.watch(),
+                                    keeper.gateway_watch(),
+                                    votes,
+                                    &parts.resources,
+                                )
+                            });
+                            parts.mapping = keeper;
                             parts.endpoint = Some(endpoint);
                             parts.relay_ops = Some(relay_ops);
                             // The account counts toward the shares only while its role can serve.
@@ -621,54 +635,6 @@ impl ServerRole {
     async fn begin_close(&mut self, parts: Box<ServerParts>) -> Result<(), StartupError> {
         self.phase = ServerPhase::Closing(Box::pin(server_close::close_parts(*parts)));
         self.shutdown().await
-    }
-}
-
-#[cfg(test)]
-impl ServerRole {
-    /// Test-only observation of the parked hit-resume count (leaf RESUME-1):
-    /// the counter the resume reservation bounds; `None` while not live.
-    pub(crate) fn hit_parked_for_tests(
-        &self,
-    ) -> Option<std::sync::Arc<std::sync::atomic::AtomicUsize>> {
-        match &self.phase {
-            ServerPhase::Admitted(parts) | ServerPhase::Live(parts) => {
-                Some(parts.hit_parked.clone())
-            }
-            _ => None,
-        }
-    }
-
-    /// Test-only observation of the LIVE adapter registry ids: red if the
-    /// start transfer (`overlay.take().build()`) is deleted or if a late
-    /// registration could sneak into an unconsumable builder.
-    pub(crate) fn overlay_ids_for_tests(&self) -> Vec<BackupId> {
-        match &self.phase {
-            ServerPhase::Admitted(parts) | ServerPhase::Live(parts) => parts.overlay.ids(),
-            _ => Vec::new(),
-        }
-    }
-
-    /// Test-only observation of the ids in the RETURNED adapter slot: red if
-    /// the closed adapters never come back to the role after `shutdown`.
-    pub(crate) fn overlay_returned_ids_for_tests(&self) -> Vec<BackupId> {
-        self.overlay_returned
-            .lock()
-            .expect("the returned-adapter slot locks")
-            .iter()
-            .map(|(id, _)| *id)
-            .collect()
-    }
-
-    /// Test-only observation of the exact worker-completion labels, recorded
-    /// from each joined session task's `(kind, result)` outcome in both the
-    /// normal loop and the joined close; bounded, and readable after shutdown
-    /// because the log lives on the role, not on the consumed parts.
-    pub(crate) fn worker_labels_for_tests(&self) -> Vec<PathKind> {
-        self.worker_labels
-            .lock()
-            .expect("the worker label log locks")
-            .clone()
     }
 }
 
