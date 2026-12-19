@@ -289,6 +289,9 @@ async fn keyed_route_lease_retires_only_after_wrapped_child_drain_child() {
         .cell
         .register(&route, WorkLane::Worker)
         .expect("the class task registers (never fail-open)");
+    // A late account enters at the virtual-time floor of the other accounts,
+    // so the oracle is the delta from its entry level, not an absolute.
+    let class_floor = work::service_of(Owner::Client).expect("the class account is live");
     let class_guard = match route
         .cell
         .acquire(&class_task, WorkLane::Worker, Waker::noop())
@@ -299,8 +302,8 @@ async fn keyed_route_lease_retires_only_after_wrapped_child_drain_child() {
     settle_exactly(class_guard, 1, false);
     assert_eq!(
         work::service_of(Owner::Client),
-        Some(UNIT),
-        "the driven class poll charged the shared class exactly one UNIT"
+        Some(class_floor + UNIT),
+        "the driven class poll charged the shared class exactly one UNIT above its entry level"
     );
     let after = work::counters();
     assert_eq!(
