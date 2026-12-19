@@ -229,3 +229,52 @@ fn role_new_without_budget_fields_uncapped_child() {
         "with neither install nor declaration the role stays uncapped"
     );
 }
+
+/// Test-only observation accessors of the live role, moved from the module body for
+/// the 700-line rule.
+impl ServerRole {
+    /// Test-only observation of the parked hit-resume count (leaf RESUME-1):
+    /// the counter the resume reservation bounds; `None` while not live.
+    pub(crate) fn hit_parked_for_tests(
+        &self,
+    ) -> Option<std::sync::Arc<std::sync::atomic::AtomicUsize>> {
+        match &self.phase {
+            ServerPhase::Admitted(parts) | ServerPhase::Live(parts) => {
+                Some(parts.hit_parked.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// Test-only observation of the LIVE adapter registry ids: red if the
+    /// start transfer (`overlay.take().build()`) is deleted or if a late
+    /// registration could sneak into an unconsumable builder.
+    pub(crate) fn overlay_ids_for_tests(&self) -> Vec<BackupId> {
+        match &self.phase {
+            ServerPhase::Admitted(parts) | ServerPhase::Live(parts) => parts.overlay.ids(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Test-only observation of the ids in the RETURNED adapter slot: red if the
+    /// closed adapters never come back to the role after `shutdown`.
+    pub(crate) fn overlay_returned_ids_for_tests(&self) -> Vec<BackupId> {
+        self.overlay_returned
+            .lock()
+            .expect("the returned-adapter slot locks")
+            .iter()
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// Test-only observation of the exact worker-completion labels, recorded
+    /// from each joined session task's `(kind, result)` outcome in both the
+    /// normal loop and the joined close; bounded, and readable after shutdown
+    /// because the log lives on the role, not on the consumed parts.
+    pub(crate) fn worker_labels_for_tests(&self) -> Vec<PathKind> {
+        self.worker_labels
+            .lock()
+            .expect("the worker label log locks")
+            .clone()
+    }
+}

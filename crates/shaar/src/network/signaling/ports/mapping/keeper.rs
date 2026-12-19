@@ -137,6 +137,9 @@ impl RouterMapping {
 /// The task that keeps the mapping of one UDP port.
 pub struct Keeper {
     state: watch::Receiver<State>,
+    /// The first gateway the task uses, published as soon as it is known. The watch is a plain
+    /// single-value cell: the reader never waits on it, so nothing is held across an await.
+    gateway: watch::Receiver<Option<Gateway>>,
     stop: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<()>>,
 }
@@ -150,6 +153,11 @@ impl Keeper {
 
     fn spawn(source: Source, port: u16, timing: Timing) -> Self {
         let (sender, state) = watch::channel(State::Pending);
+        // A named gateway is known before the task runs; a home router only after its lookup.
+        let (gateway, seen) = watch::channel(match source {
+            Source::Fixed(gateway) => Some(gateway),
+            Source::Home => None,
+        });
         let (stop, stopped) = oneshot::channel();
         // The keeper announces outcome changes through the thread-local sink;
         // carry the role sink captured at this spawn edge into the task.
@@ -158,11 +166,13 @@ impl Keeper {
             port,
             timing,
             sender,
+            gateway,
             stopped,
             home_gateway,
         )));
         Self {
             state,
+            gateway: seen,
             stop: Some(stop),
             task: Some(task),
         }
@@ -178,6 +188,20 @@ impl Keeper {
     #[must_use]
     pub fn watch(&self) -> watch::Receiver<State> {
         self.state.clone()
+    }
+
+    /// The first gateway the keeper uses, once it is known: at once for a named gateway, after
+    /// the home-router lookup for the home-router source.
+    #[must_use]
+    pub fn gateway(&self) -> Option<Gateway> {
+        *self.gateway.borrow()
+    }
+
+    /// A receiver of the first-gateway cell, cloned for the chain orchestrator
+    /// (leaf PORT-CHAIN C3c-3): it reads the gateway without holding the keeper.
+    #[must_use]
+    pub fn gateway_watch(&self) -> watch::Receiver<Option<Gateway>> {
+        self.gateway.clone()
     }
 
     /// Stops the task and deletes the mapping at the gateway, within a short bound.
@@ -255,6 +279,7 @@ async fn keep<F, Fut>(
     port: u16,
     timing: Timing,
     state: watch::Sender<State>,
+    gateway: watch::Sender<Option<Gateway>>,
     mut stopped: oneshot::Receiver<()>,
     mut lookup: F,
 ) where
@@ -292,6 +317,8 @@ async fn keep<F, Fut>(
                 continue;
             };
             known = Some(found);
+            // Expose the gateway as soon as it is known; a later lookup replaces the value.
+            gateway.send_replace(Some(found));
             found
         };
         let result = if let Some(mapping) = held.as_ref() {
