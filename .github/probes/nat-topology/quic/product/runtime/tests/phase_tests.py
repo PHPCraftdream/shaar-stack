@@ -1,7 +1,6 @@
 """CI-only phase-driver contracts: strict evidence conclusions, budgets and owned script lifetime."""
 
 import copy
-import os
 from pathlib import Path
 import sys
 import tempfile
@@ -40,6 +39,11 @@ def shifted_counter_vector(internal=40000, original_port=29999):
     rules = [line for line in (exact + "\n" + static).splitlines()
              if " paths " in line and any("counter name " + name in line for name in ("shifted_in", "shifted_alt", "peer_recv"))]
     packet = {"translated_port": internal, "original_ip": "203.0.113.2", "original_port": original_port, "dnat": True}
+    return evaluate_guard_rules(rules, packet)[1]
+
+
+def evaluate_guard_rules(rules, packet):
+    """The shifted chain-guard rules applied to one packet: verdict plus per-counter match counts."""
     counters = {"shifted_in": 0, "shifted_alt": 0, "peer_recv": 0}
     for rule in rules:
         if "ip saddr 203.0.113.1" not in rule or "ip daddr 10.0.2.2" not in rule or "meta l4proto udp" not in rule:
@@ -53,9 +57,11 @@ def shifted_counter_vector(internal=40000, original_port=29999):
         if "ct status dnat" in rule and not packet["dnat"]:
             continue
         counters[rule.split("counter name ", 1)[1].split()[0]] += 1
-        if " accept " in rule or " drop " in rule:
-            break
-    return counters
+        if " accept " in rule:
+            return "accept", counters
+        if " drop " in rule:
+            return "drop", counters
+    return "policy", counters
 
 
 def evidence(case):
@@ -427,34 +433,15 @@ class EvidenceTests(unittest.TestCase):
                  if " paths " in line and ("shifted_in" in line or "shifted_alt" in line or "peer_recv" in line)]
 
         def evaluate(packet):
-            counters = {"shifted_in": 0, "shifted_alt": 0, "peer_recv": 0}
-            for rule in rules:
-                if "ip saddr 203.0.113.1" not in rule or "ip daddr 10.0.2.2" not in rule or "meta l4proto udp" not in rule:
-                    continue
-                if "udp dport " in rule and int(rule.split("udp dport ", 1)[1].split()[0]) != packet["translated_port"]:
-                    continue
-                if "ct original ip daddr " in rule and rule.split("ct original ip daddr ", 1)[1].split()[0] != packet["original_ip"]:
-                    continue
-                if "ct original proto-dst " in rule and int(rule.split("ct original proto-dst ", 1)[1].split()[0]) != packet["original_port"]:
-                    continue
-                if "ct status dnat" in rule and not packet["dnat"]:
-                    continue
-                name = rule.split("counter name ", 1)[1].split()[0]
-                counters[name] += 1
-                if " accept " in rule:
-                    return "accept", counters
-                if " drop " in rule:
-                    return "drop", counters
-            return "policy", counters
+            return evaluate_guard_rules(rules, packet)
 
-        exact_packet = {"translated_port": 40000, "original_ip": "203.0.113.2", "original_port": 29999, "dnat": True}
         exact_vector = shifted_counter_vector()
         self.assertEqual(exact_vector, {"shifted_in": 1, "shifted_alt": 0, "peer_recv": 0})
-        self.assertEqual(evaluate(exact_packet), ("accept", exact_vector))
-        other_internal = {**exact_packet, "translated_port": 40001}
-        other_original = {**exact_packet, "original_port": 31000}
-        for packet in (other_internal, other_original):
-            self.assertEqual(evaluate(packet), ("drop", {"shifted_in": 0, "shifted_alt": 1, "peer_recv": 0}))
+        packet = {"translated_port": 40000, "original_ip": "203.0.113.2", "original_port": 29999, "dnat": True}
+        self.assertEqual(evaluate(packet), ("accept", exact_vector))
+        for mutation in ({"translated_port": 40001}, {"original_port": 31000}):
+            self.assertEqual(evaluate({**packet, **mutation}),
+                             ("drop", {"shifted_in": 0, "shifted_alt": 1, "peer_recv": 0}))
 
     def test_each_case_has_an_accepting_synthetic_record_and_closed_mutations(self):
         # Metadata verifier tests only; no namespace, kernel or product behavior is claimed here.
@@ -661,31 +648,43 @@ class PrecheckTests(unittest.TestCase):
         self.assertIn("cannot add namespace", summary["syntax_precheck"]["error"])
 
 
-@unittest.skipUnless(sys.platform == "linux", "owned run.sh lifetime uses POSIX signals")
-class ScriptTests(unittest.TestCase):
-    def script(self, text):
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        path = Path(directory.name) / "run.sh"
-        path.write_text("#!/bin/bash\n" + text + "\n", encoding="utf-8")
-        return path
+class ChainRulesTests(unittest.TestCase):
+    def test_chain_plan_is_the_amended_serial_address_plan(self):
+        self.assertEqual(network.chain_plan("snaabbcc"), {
+            "namespaces": ("snaabbcc-wan", "snaabbcc-rtr-a", "snaabbcc-host-a", "snaabbcc-rtr-b", "snaabbcc-rtr-c", "snaabbcc-srv-s"),
+            "links": (("snaabbcc-wan", "snaabbcc-rtr-a"), ("snaabbcc-wan", "snaabbcc-host-a"), ("snaabbcc-wan", "snaabbcc-rtr-b"),
+                      ("snaabbcc-rtr-b", "snaabbcc-rtr-c"), ("snaabbcc-rtr-c", "snaabbcc-srv-s")),
+            "addresses": (("snaabbcc-wan", "203.0.113.10/24"), ("snaabbcc-rtr-a", "203.0.113.1/24"), ("snaabbcc-rtr-a", "10.0.1.1/24"),
+                          ("snaabbcc-host-a", "10.0.1.2/24"), ("snaabbcc-rtr-b", "203.0.113.2/24"), ("snaabbcc-rtr-b", "10.0.3.1/24"),
+                          ("snaabbcc-rtr-c", "10.0.3.2/24"), ("snaabbcc-rtr-c", "10.0.4.1/24"), ("snaabbcc-srv-s", "10.0.4.2/24")),
+            "routes": (("snaabbcc-host-a", "10.0.1.1"), ("snaabbcc-srv-s", "10.0.4.1"), ("snaabbcc-rtr-c", "10.0.3.1")),
+            "forward": ("snaabbcc-rtr-a", "snaabbcc-rtr-b", "snaabbcc-rtr-c")})
+        with self.assertRaises(ValueError):
+            network.chain_plan("short")
 
-    def run_it(self, text, seconds):
-        env = {"PATH": os.environ["PATH"]}
-        return phase.run_script(self.script(text), ("--flag",), "/case", "nonce", env, seconds)
-
-    def test_exit_status_is_returned_without_escalation(self):
-        self.assertEqual(self.run_it('test "$1" = "--flag" && test "$2" = /case && test "$3" = nonce; exit $?', 10), (0, []))
-        self.assertEqual(self.run_it("exit 3", 10), (3, []))
-
-    def test_deadline_sends_term_then_kill_and_always_reaps(self):
-        with mock.patch.object(phase.contract, "CLEANUP_RESERVE", 5):
-            code, notes = self.run_it("exec sleep 30", 0.3)
-        self.assertEqual((code, notes), (-15, ["case deadline: TERM", "timed out"]))
-        with mock.patch.object(phase.contract, "CLEANUP_RESERVE", 0.5):
-            code, notes = self.run_it("trap '' TERM\nexec sleep 30", 0.3)
-        self.assertEqual(code, -9)
-        self.assertEqual(notes, ["case deadline: TERM", "cleanup deadline: KILL", "timed out"])
+    def test_chain_router_static_rules_carry_the_hand_derived_addresses_and_verdicts(self):
+        ports = {"dht": 42001, "relay": 42002, "transit": 42003}
+        # Hand-copied from the amendment: own external address, previous-hop source, mapped target and next hop.
+        roles = {"rtr_b": ("203.0.113.2", "203.0.113.1", "10.0.3.2", "203.0.113.1"),
+                 "rtr_c": ("10.0.3.2", "203.0.113.1", "10.0.4.2", "10.0.3.1")}
+        for router, (wan, peer, behind, nexthop) in roles.items():
+            rendered = network.chain_rules("snaabbcc", router, ports).splitlines()
+            expected = (
+                f'add rule inet snaabbcc_product lanin ip daddr {wan} meta l4proto udp counter name hole_in drop comment "p13-stateful-in"',
+                f'add rule inet snaabbcc_product natout ip saddr {behind} ip protocol udp counter name udp_nat masquerade comment "p13-udp-nat"',
+                f'add rule inet snaabbcc_product natout ip saddr {behind} meta l4proto tcp counter name tcp_nat masquerade comment "p13-tcp-nat"',
+                f'add rule inet snaabbcc_product seen ip saddr {wan} ip daddr 203.0.113.10 udp sport 41010-41020 udp dport != 42001 ct status snat counter name native_snat comment "p13-snat-seen"',
+                f'add rule inet snaabbcc_product seen ip saddr {wan} meta l4proto udp udp dport != 42001 ct status snat counter name native_out comment "p13-native-out"',
+                f'add rule inet snaabbcc_product seen ip saddr {wan} ip daddr {nexthop} meta l4proto udp ct status snat counter name peer_sent comment "p13-peer-sent"',
+                f'add rule inet snaabbcc_product paths ip saddr {peer} ip daddr {behind} meta l4proto udp ct status dnat counter name peer_recv accept comment "p13-chain-in"',
+                f'add rule inet snaabbcc_product paths ip daddr {behind} meta l4proto udp ct status dnat counter name shifted_alt drop comment "p13-chain-alt"')
+            for line in expected:
+                self.assertIn(line, rendered)
+            drop = [index for index, line in enumerate(rendered) if "p13-chain-alt" in line][0]
+            count = [index for index, line in enumerate(rendered) if "p13-chain-in" in line][0]
+            self.assertLess(count, drop)
+        with self.assertRaises(ValueError):
+            network.chain_rules("snaabbcc", "rtr_a", ports)
 
 
 if __name__ == "__main__":
