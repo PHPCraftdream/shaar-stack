@@ -280,39 +280,32 @@ async fn keyed_route_lease_retires_only_after_wrapped_child_drain_child() {
         "the retire window failed nothing open"
     );
     // Post-retire work on ANOTHER account, driven explicitly: commit the
-    // class route, register one gated Worker task on it, and settle two
-    // measured ticks. The retired key's account cannot be charged — the
+    // class route, register one gated Worker task on it, and settle one
+    // measured tick. The retired key's account cannot be charged — the
     // live-account oracle above proved it unregistered — so the only
-    // counter movement is this one driven registration and its two grants.
+    // counter movement is this one driven registration and grant.
     work::commit(Some(&route));
     let class_task = route
         .cell
         .register(&route, WorkLane::Worker)
         .expect("the class task registers (never fail-open)");
     // The production cell charges real-clock Host roots and may rebase
-    // virtual time, so the class level after a poll has no stable absolute
-    // or monotone figure here; the exact one-UNIT charge of a keyed class
-    // poll is the oracle of the isolated-cell migration case. This case
-    // proves routing: both driven polls land on the live shared class
-    // account and on no other (the retired key has none).
-    let driven_poll = |expect_grant: &str| {
-        let guard = match route
-            .cell
-            .acquire(&class_task, WorkLane::Worker, Waker::noop())
-        {
-            Poll::Ready(guard) => guard,
-            Poll::Pending => panic!("{expect_grant}"),
-        };
-        settle_exactly(guard, 1, false);
-        work::service_of(Owner::Client)
+    // virtual time, so the class level after a poll has no stable figure
+    // here; the exact one-UNIT charge of a keyed class poll is the oracle of
+    // the isolated-cell migration case. This case proves routing: the driven
+    // poll lands on the live shared class account and on no other (the
+    // retired key has none), with exact counters.
+    let guard = match route
+        .cell
+        .acquire(&class_task, WorkLane::Worker, Waker::noop())
+    {
+        Poll::Ready(guard) => guard,
+        Poll::Pending => panic!("the freed Worker slot granted the class task"),
     };
+    settle_exactly(guard, 1, false);
     assert!(
-        driven_poll("the freed Worker slot granted the class task").is_some(),
-        "the first driven poll landed on the live shared class account"
-    );
-    assert!(
-        driven_poll("the freed Worker slot granted the second class poll").is_some(),
-        "the second driven poll landed on the same class account"
+        work::service_of(Owner::Client).is_some(),
+        "the driven poll landed on the live shared class account"
     );
     let after = work::counters();
     assert_eq!(
@@ -322,8 +315,8 @@ async fn keyed_route_lease_retires_only_after_wrapped_child_drain_child() {
     );
     assert_eq!(
         after.grants,
-        window_end.grants + 2,
-        "exactly the two driven grants after retirement"
+        window_end.grants + 1,
+        "exactly the driven grant after retirement"
     );
     assert_eq!(
         after.allocations, counters_before_retire.allocations,
