@@ -159,9 +159,22 @@ async fn held_save_is_followed_by_one_complete_save_of_the_newer_state() {
         )
         .expect("valid document");
         let captured_b = &record.captured()[1];
-        assert_eq!(&entries, captured_b);
-        assert_eq!(captured_b.last().expect("beta row").0.as_str(), "beta.test");
-        let beta_secs = captured_b.last().expect("beta row").2 / 1_000;
+        // The document stores whole seconds, so the loaded times are the
+        // captured ones truncated to the second.
+        let loaded: Vec<_> = entries.iter().map(|e| (e.0.as_str(), e.1, e.2)).collect();
+        let sent: Vec<_> = captured_b
+            .iter()
+            .map(|e| (e.0.as_str(), e.1, e.2 / 1_000 * 1_000))
+            .collect();
+        assert_eq!(loaded, sent);
+        // Rows agreed within one millisecond tie in the export order, so
+        // the rows are found by name, never by position.
+        assert!(captured_b.iter().any(|row| row.0 == "alpha.test"));
+        let beta = captured_b
+            .iter()
+            .find(|row| row.0 == "beta.test")
+            .expect("beta row");
+        let beta_secs = beta.2 / 1_000;
         assert!(beta_secs >= before_b / 1_000 && beta_secs <= after_b / 1_000);
         std::fs::remove_dir_all(dir).expect("cleanup");
     })
@@ -175,8 +188,11 @@ async fn a_failed_save_keeps_the_revision_for_the_next_agreement() {
     bounded(async {
         let (resolver, dir, record) = writer_resolver("retain").await;
         let path = dir.join(persist::FILE_NAME);
-        // Make the physical save genuinely fail: the directory is gone.
+        // Make the physical save genuinely fail: a regular file takes the
+        // directory path, so the save cannot create its parent (a merely
+        // missing directory is recreated by the save and would succeed).
         std::fs::remove_dir_all(&dir).expect("removed directory");
+        std::fs::write(&dir, b"blocker").expect("a file in place of the directory");
         agree(&resolver, "alpha.test").await;
         save_seam::until_completed(&path, 1).await;
         // Hand-derived oracle: exactly ONE attempted save, it failed, and
@@ -185,6 +201,7 @@ async fn a_failed_save_keeps_the_revision_for_the_next_agreement() {
         assert!(!path.exists(), "the failed save left no document");
         // Recreate the directory; the NEXT agreement wakes the writer and
         // its single save covers BOTH entries (the retained revision).
+        std::fs::remove_file(&dir).expect("removed blocker file");
         std::fs::create_dir_all(&dir).expect("recreated directory");
         agree(&resolver, "beta.test").await;
         save_seam::until_completed(&path, 2).await;
@@ -195,9 +212,9 @@ async fn a_failed_save_keeps_the_revision_for_the_next_agreement() {
             unix_now_ms(),
         )
         .expect("valid document");
-        assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].0.as_str(), "alpha.test");
-        assert_eq!(entries[1].0.as_str(), "beta.test");
+        let mut names: Vec<_> = entries.iter().map(|row| row.0.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["alpha.test", "beta.test"]);
         std::fs::remove_dir_all(dir).expect("cleanup");
     })
     .await;
