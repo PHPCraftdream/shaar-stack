@@ -32,6 +32,12 @@ use super::secure::{BootstrapDnsFailure, verified_resolver};
 #[path = "persist/mod.rs"]
 pub(crate) mod persist;
 
+// The crate-level last-role drain of the coalescing bootstrap DNS writer
+// (leaf DNS-CACHE-B3b), re-exported here: the writer module path is
+// preflight-private and the generation runtime (`facade`) reaches the
+// preflight only through this module.
+pub(crate) use crate::startup::preflight::secure::select::cache::program::writer::drain_last_role_finish;
+
 /// Upper bound for resolving every bootstrap host name; one absolute
 /// deadline shared by the whole concurrent batch.
 pub(crate) const RESOLVE_DEADLINE: Duration = Duration::from_secs(5);
@@ -101,11 +107,9 @@ pub(crate) async fn resolve_network(
                 pending
             })
             .await;
-            // One best-effort flush per batch: whatever agreements the
-            // process recorded land on disk (the write runs on tokio's
-            // blocking pool, after the batch — never inside a per-name
-            // attempt window and never on the async executor).
-            resolver.persist_best_effort().await;
+            // Agreements are persisted by the resolver's coalescing writer
+            // at insert time (leaf DNS-CACHE-B3b); a hit-only, stale or
+            // failed batch writes nothing.
             resolved
         },
         // The real system lookup; the only path that calls the system resolver.
@@ -129,13 +133,10 @@ pub(crate) async fn resolve_network(
                         system_lookup,
                     )
                     .await;
-                    // One best-effort flush per batch: whatever agreements
-                    // the process recorded land on disk (the write runs on
-                    // tokio's blocking pool, after the batch — never inside
-                    // a per-name attempt window and never on the async
-                    // executor). Only agreements reach the resolver's own
-                    // cache; a system fallback answer never does.
-                    resolver.persist_best_effort().await;
+                    // Agreements are persisted by the resolver's coalescing
+                    // writer at insert time (leaf DNS-CACHE-B3b); only
+                    // agreements reach the resolver's own cache, a system
+                    // fallback answer never does.
                     return resolved;
                 }
                 // No usable encrypted resolver at all: the whole encrypted

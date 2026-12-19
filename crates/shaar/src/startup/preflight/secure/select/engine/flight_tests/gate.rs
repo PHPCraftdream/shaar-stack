@@ -43,6 +43,8 @@ fn gated(
         seed: 0,
         cache,
         health,
+        persist_notify: None,
+        persist_dirty: false,
         flights: std::collections::HashMap::new(),
         name_permits: std::collections::HashMap::new(),
     };

@@ -310,8 +310,15 @@ fn restore_entries(selector: Selector, entries: &[persist::Exported]) -> Selecto
     selector
 }
 
+// Wider than this subtree ONLY so `resolve.rs` can path to the writer's
+// crate-level last-role drain entry (leaf DNS-CACHE-B3b).
+pub(in crate::startup::preflight) mod writer;
+
 #[cfg(test)]
 mod cold_tests;
+
+#[cfg(test)]
+mod writer_tests;
 
 /// The production result cell and the process-local one-owner coordinator.
 /// The boolean's successful false-to-true swap has release/acquire ordering;
@@ -514,23 +521,42 @@ fn build_resolver(with_read: bool) -> Result<VerifiedResolver, BootstrapDnsFailu
     match super::super::persistence_data_dir() {
         Some(dir) if with_read => {
             let (selector, persisted, _status) = load_and_restore(selector, dir);
-            Ok(VerifiedResolver {
-                selector,
-                persisted: Some(persisted),
-            })
+            Ok(with_writer(selector, persisted))
         }
-        Some(dir) => Ok(VerifiedResolver {
+        Some(dir) => Ok(with_writer(
             selector,
-            persisted: Some(Persisted {
+            Persisted {
                 path: dir.join(persist::FILE_NAME),
                 fingerprint: catalog_fingerprint(),
-            }),
-        }),
+            },
+        )),
         None => Ok(VerifiedResolver {
             selector,
             persisted: None,
+            writer: None,
         }),
     }
+}
+
+/// Assemble the resolver WITH its coalescing writer attached (leaf
+/// DNS-CACHE-B3b): the writer installs its wake handle into the selector's
+/// insert critical section and saves complete exports when the engine
+/// marks a new agreement. The task itself launches at the first async
+/// resolver entry.
+fn with_writer(selector: Selector, persisted: Persisted) -> VerifiedResolver {
+    let writer = writer::Writer::new(selector.clone(), &persisted);
+    VerifiedResolver {
+        selector,
+        persisted: Some(persisted),
+        writer: Some(writer),
+    }
+}
+
+/// The published production resolver, if any: the last-role drain entry of
+/// `writer.rs` reads it; `None` before the cold start published.
+pub(in crate::startup::preflight::secure::select) fn published_resolver()
+-> Option<&'static VerifiedResolver> {
+    RESOLVER.get().and_then(|result| result.as_ref().ok())
 }
 
 /// Obtain the single process-wide cold result; a dedicated owner thread
@@ -539,7 +565,13 @@ fn build_resolver(with_read: bool) -> Result<VerifiedResolver, BootstrapDnsFailu
 /// system and numeric-only dispatch returns before this function is called.
 pub(in crate::startup::preflight::secure::select) async fn resolver()
 -> Result<&'static VerifiedResolver, BootstrapDnsFailure> {
-    PRODUCTION_COLD
+    let result = PRODUCTION_COLD
         .resolver(&RESOLVER, || build_resolver(true), || build_resolver(false))
-        .await
+        .await;
+    // Leaf DNS-CACHE-B3b: launch the coalescing writer exactly once on the
+    // first caller's runtime; later calls are a cheap idempotent no-op.
+    if let Ok(resolver) = result {
+        resolver.launch_writer();
+    }
+    result
 }
