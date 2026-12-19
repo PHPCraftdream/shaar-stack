@@ -240,6 +240,7 @@ impl Maintenance {
             votes: watch::channel(None).1,
             hint: watch::channel(None).1,
             mapping_watch: watch::channel(None).0,
+            chain_watch: watch::channel(None).0,
             stop: Some(stop),
             task: Some(task),
             watcher_stopped: Some(watcher_stopped),
@@ -265,6 +266,7 @@ impl Maintenance {
         let (stop, stopped) = oneshot::channel();
         let (watcher_stopped_tx, watcher_stopped) = oneshot::channel();
         let (mapping_watch, install) = watch::channel(None);
+        let (chain_watch, chain_install) = watch::channel(None);
         // The loop gets a CLONE of the injected receiver; the original stays
         // in the returned handle, never moved and never duplicated elsewhere.
         let loop_votes = votes.clone();
@@ -278,7 +280,7 @@ impl Maintenance {
                 publish,
                 rx,
                 stopped,
-                install,
+                (install, chain_install),
                 Some(loop_votes),
             )
             .await;
@@ -293,6 +295,7 @@ impl Maintenance {
             votes,
             hint: watch::channel(None).1,
             mapping_watch,
+            chain_watch,
             stop: Some(stop),
             task: Some(task),
             watcher_stopped: Some(watcher_stopped),

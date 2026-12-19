@@ -529,3 +529,62 @@ async fn a_sealed_server_record_opens_to_the_shifted_tuple() {
     drop(keeper);
     teardown(rig).await;
 }
+
+const OUTER: &str = "203.0.113.50";
+
+fn outer_socket() -> SocketAddr {
+    SocketAddr::new(OUTER.parse().expect("outer address"), 50_999)
+}
+
+/// Oracle: signed PUTs exactly 3 — base, the chain record `base + O:p2` once
+/// the chain is `Mapped` (`Pending` publishes nothing), then the plain base
+/// again when the chain is `Lost`.
+#[tokio::test]
+async fn a_mapped_chain_publishes_its_outer_endpoint_and_lost_withdraws_it() {
+    let seed = 0xC1;
+    let mut rig = rig(seed, PublishAddress::Plain, None).await;
+    let base = acknowledge_initial(&mut rig, seed).await;
+    let (chain_tx, chain_rx) = watch::channel(ChainState::Pending);
+    assert!(rig.maintenance.hand_chain_watch(Some(chain_rx)));
+    grant_barrier(&rig).await;
+    rig.peer.assert_no_put_for(QUIET).await;
+    chain_tx.send_replace(ChainState::Mapped {
+        outer: outer_socket(),
+    });
+    let (mapped, _) = acknowledge_next_put(&mut rig, seed).await;
+    let mut expected = base.clone();
+    expected.push(outer_socket());
+    assert_eq!(mapped, expected);
+    chain_tx.send_replace(ChainState::Lost);
+    let (lost, _) = acknowledge_next_put(&mut rig, seed).await;
+    assert_eq!(lost, base);
+    rig.peer.assert_no_put_for(QUIET).await;
+    teardown(rig).await;
+}
+
+/// Oracle: signed PUTs exactly 4 — base, the vote record `base + V:p`, the
+/// chain record `base + O:p2` REPLACING the vote entry, then the vote record
+/// again when the keeper stops and its watch closes (a withdrawn candidate).
+#[tokio::test]
+async fn a_chain_replaces_the_vote_entry_and_a_closed_watch_restores_it() {
+    let seed = 0xC2;
+    let mut rig = rig(seed, PublishAddress::Plain, None).await;
+    let base = acknowledge_initial(&mut rig, seed).await;
+    let internal = base.first().expect("the base has a candidate").port();
+    publish_vote(&mut rig);
+    let (voted, _) = acknowledge_next_put(&mut rig, seed).await;
+    assert_eq!(voted, with_voted(&base, internal));
+    let (chain_tx, chain_rx) = watch::channel(ChainState::Mapped {
+        outer: outer_socket(),
+    });
+    assert!(rig.maintenance.hand_chain_watch(Some(chain_rx)));
+    let (chained, _) = acknowledge_next_put(&mut rig, seed).await;
+    let mut expected = base.clone();
+    expected.push(outer_socket());
+    assert_eq!(chained, expected);
+    drop(chain_tx);
+    let (restored, _) = acknowledge_next_put(&mut rig, seed).await;
+    assert_eq!(restored, with_voted(&base, internal));
+    rig.peer.assert_no_put_for(QUIET).await;
+    teardown(rig).await;
+}

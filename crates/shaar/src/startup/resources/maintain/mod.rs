@@ -14,15 +14,20 @@ use crate::native_discovery::runtime::owner::{
 };
 use crate::native_discovery::runtime::publisher::PublicationStatus;
 use crate::network::observe::{SinkContext, emit, server_publication, server_publication_queued};
+use crate::network::signaling::ports::chain::ChainState;
 use crate::network::signaling::ports::mapping::State;
 
 use super::MAX_SNAPSHOT_ADDRESSES;
 
 pub(super) mod held_lookup;
 mod publication;
+use held_lookup::{resolve_owned, resolve_result};
 #[cfg(test)]
 use publication::RETRIES;
-use publication::{Publication, SnapshotAction, keeper_snapshot, mapping_update, recompose};
+use publication::{
+    Publication, SnapshotAction, chain_update, keeper_snapshot, mapping_update, publish_result,
+    recompose, retry, status_future, status_query_result,
+};
 
 pub(super) const COMMANDS: usize = 8;
 
@@ -40,6 +45,11 @@ type ResolveFuture<'a> = Pin<
 >;
 type PublishFuture = Pin<Box<dyn Future<Output = Result<(), RuntimeError>> + Send + 'static>>;
 type StatusFuture = Pin<Box<dyn Future<Output = Option<PublicationStatus>> + Send + 'static>>;
+/// The keeper-state handoff channels: single-gateway mapping and chain.
+type Installs = (
+    watch::Receiver<Option<watch::Receiver<State>>>,
+    watch::Receiver<Option<watch::Receiver<ChainState>>>,
+);
 #[cfg(test)]
 type TestReply = oneshot::Sender<Result<(), RuntimeError>>;
 
@@ -73,6 +83,8 @@ pub(crate) struct Maintenance {
     pub(crate) hint: watch::Receiver<Option<std::net::IpAddr>>,
     /// Nested keeper-state watch; only the Server installs a receiver (PORT-1-3D).
     pub(super) mapping_watch: watch::Sender<Option<watch::Receiver<State>>>,
+    /// Nested chain-keeper state watch (PORT-CHAIN C3b); installed by the chain starter.
+    pub(super) chain_watch: watch::Sender<Option<watch::Receiver<ChainState>>>,
     pub(super) stop: Option<oneshot::Sender<()>>,
     pub(super) task: Option<JoinHandle<MaintenanceExit>>,
     pub(super) watcher_stopped: Option<oneshot::Receiver<()>>,
@@ -110,6 +122,7 @@ impl Maintenance {
         let (stop, stopped) = oneshot::channel();
         let (watcher_stopped_tx, watcher_stopped) = oneshot::channel();
         let (mapping_watch, install) = watch::channel(None);
+        let (chain_watch, chain_install) = watch::channel(None);
         let votes = owner.public_address_watch();
         let hint = owner.punch_hint_watch();
         // SDK child: capture the role's sink now (this constructor runs inside the
@@ -122,7 +135,13 @@ impl Maintenance {
             let votes = (publish != PublishAddress::Off).then(|| owner.public_address_watch());
             let outcome = {
                 let mut loop_future = std::pin::pin!(maintain(
-                    &mut owner, watcher, publish, rx, stopped, install, votes
+                    &mut owner,
+                    watcher,
+                    publish,
+                    rx,
+                    stopped,
+                    (install, chain_install),
+                    votes
                 ));
                 std::future::poll_fn(|cx| {
                     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -152,6 +171,7 @@ impl Maintenance {
             task: Some(task),
             watcher_stopped: Some(watcher_stopped),
             mapping_watch,
+            chain_watch,
             terminal_failure: None,
         }
     }
@@ -280,7 +300,7 @@ pub(crate) async fn maintain(
     publish_mode: PublishAddress,
     mut commands: mpsc::Receiver<MaintenanceCommand>,
     mut stop: oneshot::Receiver<()>,
-    mut install: watch::Receiver<Option<watch::Receiver<State>>>,
+    (mut install, mut chain_install): Installs,
     mut votes: Option<watch::Receiver<Option<std::net::IpAddr>>>,
 ) {
     let publisher: PublicationHandle = owner.publication_handle();
@@ -295,8 +315,14 @@ pub(crate) async fn maintain(
     let mut owner_lease: Option<&mut RuntimeOwner> = Some(owner);
     let mut base = snapshot(watcher.get());
     let mut mapping: Option<watch::Receiver<State>> = None;
-    let mut publication =
-        Publication::new(recompose(&base, &votes, mapping.as_ref(), publish_mode));
+    let mut chain: Option<watch::Receiver<ChainState>> = None;
+    let mut publication = Publication::new(recompose(
+        &base,
+        &votes,
+        mapping.as_ref(),
+        chain.as_ref(),
+        publish_mode,
+    ));
     let mut publish: Option<PublishFuture> = None;
     let mut publish_admission: Option<oneshot::Receiver<()>> = None;
     let mut status_query: Option<StatusFuture> = None;
@@ -344,7 +370,7 @@ pub(crate) async fn maintain(
             update = watcher.updated() => match update {
                 Ok(address) => {
                     base = snapshot(address);
-                    Event::Snapshot(recompose(&base, &votes, mapping.as_ref(), publish_mode))
+                    Event::Snapshot(recompose(&base, &votes, mapping.as_ref(), chain.as_ref(), publish_mode))
                 }
                 Err(_) => Event::Stop,
             },
@@ -353,7 +379,7 @@ pub(crate) async fn maintain(
                     votes = None;
                     Event::VoteIgnored
                 } else {
-                    let next = recompose(&base, &votes, mapping.as_ref(), publish_mode);
+                    let next = recompose(&base, &votes, mapping.as_ref(), chain.as_ref(), publish_mode);
                     // A list equal to the one in flight still counts when another waits: it
                     // returns the desired state to the flight and drops the waiting list.
                     let already = publication.latest() == Some(&next)
@@ -367,14 +393,26 @@ pub(crate) async fn maintain(
             },
             _ = install.changed() => {
                 mapping = install.borrow_and_update().clone();
-                let next = recompose(&base, &votes, mapping.as_ref(), publish_mode);
+                let next = recompose(&base, &votes, mapping.as_ref(), chain.as_ref(), publish_mode);
                 keeper_snapshot(&publication, next)
             },
             update = mapping_update(&mut mapping), if mapping.is_some() => {
                 if update.is_err() {
                     mapping = None;
                 }
-                let next = recompose(&base, &votes, mapping.as_ref(), publish_mode);
+                let next = recompose(&base, &votes, mapping.as_ref(), chain.as_ref(), publish_mode);
+                keeper_snapshot(&publication, next)
+            },
+            _ = chain_install.changed() => {
+                chain = chain_install.borrow_and_update().clone();
+                let next = recompose(&base, &votes, mapping.as_ref(), chain.as_ref(), publish_mode);
+                keeper_snapshot(&publication, next)
+            },
+            update = chain_update(&mut chain), if chain.is_some() => {
+                if update.is_err() {
+                    chain = None;
+                }
+                let next = recompose(&base, &votes, mapping.as_ref(), chain.as_ref(), publish_mode);
                 keeper_snapshot(&publication, next)
             },
             result = publish_result(&mut publish), if publish.is_some() => Event::Published(result),
@@ -424,7 +462,13 @@ pub(crate) async fn maintain(
             #[cfg(test)]
             Event::Command(Some(MaintenanceCommand::Submit(address, reply))) => {
                 base = snapshot(address);
-                publication.submit(recompose(&base, &votes, mapping.as_ref(), publish_mode));
+                publication.submit(recompose(
+                    &base,
+                    &votes,
+                    mapping.as_ref(),
+                    chain.as_ref(),
+                    publish_mode,
+                ));
                 publish = None;
                 publish_admission = None;
                 status_query = None;
@@ -608,75 +652,6 @@ enum Event {
     StatusQueried(Option<PublicationStatus>),
     ResolveCanceled,
     Resolved,
-}
-
-async fn retry(at: Option<tokio::time::Instant>) {
-    match at {
-        Some(at) => tokio::time::sleep_until(at).await,
-        None => std::future::pending().await,
-    }
-}
-
-async fn publish_result(publish: &mut Option<PublishFuture>) -> Result<(), RuntimeError> {
-    match publish.as_mut() {
-        Some(future) => future.as_mut().await,
-        None => std::future::pending().await,
-    }
-}
-
-async fn status_query_result(query: &mut Option<StatusFuture>) -> Option<PublicationStatus> {
-    match query.as_mut() {
-        Some(future) => future.as_mut().await,
-        None => std::future::pending().await,
-    }
-}
-
-fn status_future(
-    publisher: PublicationHandle,
-    admission: Option<oneshot::Receiver<()>>,
-) -> Option<StatusFuture> {
-    Some(Box::pin(async move {
-        if let Some(admission) = admission {
-            admission.await.ok()?;
-        }
-        publisher.query_publication_status().await
-    }))
-}
-async fn resolve_owned(
-    owner: &mut RuntimeOwner,
-    key: EndpointId,
-    deadline: tokio::time::Instant,
-    mut canceled: oneshot::Receiver<()>,
-    fresh: bool,
-) -> (&mut RuntimeOwner, Result<ResolvedAddresses, RuntimeError>) {
-    let mut operation = Box::pin(async {
-        if fresh {
-            owner.resolve_fresh_until(key, deadline).await
-        } else {
-            owner.resolve_until(key, deadline).await
-        }
-    });
-    let result = tokio::select! {
-        biased;
-        _ = &mut canceled => Err(RuntimeError::Closed),
-        result = &mut operation => result,
-    };
-    // End the backend borrow before the exclusive lease is moved out.
-    drop(operation);
-    (owner, result)
-}
-
-async fn resolve_result<'a>(
-    resolve: &mut Option<ResolveFuture<'a>>,
-    output: &mut Option<(
-        &'a mut RuntimeOwner,
-        Result<ResolvedAddresses, RuntimeError>,
-    )>,
-) {
-    match resolve.as_mut() {
-        Some(future) => *output = Some(future.as_mut().await),
-        None => std::future::pending::<()>().await,
-    }
 }
 
 /// Consumes at most five IP candidates; over-cap and empty inputs produce an empty replacement.

@@ -2,11 +2,14 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use iroh_base::TransportAddr;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio::time::Instant;
 
+use super::{PublishFuture, StatusFuture};
 use crate::config::PublishAddress;
 use crate::native_discovery::compose_published;
+use crate::native_discovery::runtime::owner::{PublicationHandle, RuntimeError};
+use crate::native_discovery::runtime::publisher::PublicationStatus;
 use crate::network::signaling::ports::chain::ChainState;
 use crate::network::signaling::ports::mapping::State;
 
@@ -210,15 +213,16 @@ pub(super) async fn mapping_update(
     }
 }
 
-/// The composed list for the current snapshot, vote and effective grant. Leaf
-/// C3b passes the chain candidate here; until then there is none.
+/// The composed list for the current snapshot, vote, effective grant and the
+/// live chain candidate (`current_chain`).
 pub(super) fn recompose(
     base: &[TransportAddr],
     votes: &Option<watch::Receiver<Option<std::net::IpAddr>>>,
     mapping: Option<&watch::Receiver<State>>,
+    chain: Option<&watch::Receiver<ChainState>>,
     publish_mode: PublishAddress,
 ) -> Vec<TransportAddr> {
-    recompose_with_chain(base, votes, mapping, None, publish_mode)
+    recompose_with_chain(base, votes, mapping, current_chain(chain), publish_mode)
 }
 
 /// `recompose` with the chain candidate passed through to the composition.
@@ -237,11 +241,7 @@ pub(super) fn recompose_with_chain(
 /// publishes the outer router's granted address; `Pending` and `Lost` map to
 /// `None`, so a later recomposition withdraws the candidate and the
 /// vote-derived entry returns.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "chain watch wiring is leaf C3b")
-)]
-pub(super) fn chain_candidate(state: &ChainState) -> Option<SocketAddr> {
+fn chain_candidate(state: &ChainState) -> Option<SocketAddr> {
     match state {
         ChainState::Mapped { outer } => Some(*outer),
         ChainState::Pending | ChainState::Lost => None,
@@ -273,6 +273,77 @@ pub(super) async fn vote_changed(
 ) -> bool {
     match votes.as_mut() {
         Some(receiver) => receiver.changed().await.is_ok(),
+        None => std::future::pending().await,
+    }
+}
+
+pub(super) async fn retry(at: Option<Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+pub(super) async fn publish_result(
+    publish: &mut Option<PublishFuture>,
+) -> Result<(), RuntimeError> {
+    match publish.as_mut() {
+        Some(future) => future.as_mut().await,
+        None => std::future::pending().await,
+    }
+}
+
+pub(super) async fn status_query_result(
+    query: &mut Option<StatusFuture>,
+) -> Option<PublicationStatus> {
+    match query.as_mut() {
+        Some(future) => future.as_mut().await,
+        None => std::future::pending().await,
+    }
+}
+
+pub(super) fn status_future(
+    publisher: PublicationHandle,
+    admission: Option<oneshot::Receiver<()>>,
+) -> Option<StatusFuture> {
+    Some(Box::pin(async move {
+        if let Some(admission) = admission {
+            admission.await.ok()?;
+        }
+        publisher.query_publication_status().await
+    }))
+}
+
+impl super::Maintenance {
+    /// Synchronous handoff of the chain keeper's state watch (PORT-CHAIN C3b);
+    /// `false` when the maintenance handle is closing and its sender is gone.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the chain keeper start is a later leaf")
+    )]
+    pub(crate) fn hand_chain_watch(&self, receiver: Option<watch::Receiver<ChainState>>) -> bool {
+        self.chain_watch.send(receiver).is_ok()
+    }
+}
+
+/// The published chain candidate: `None` without a keeper, for a CLOSED watch
+/// (checked before the last value is trusted, as in `granted_port`), and for
+/// every state but `Mapped`.
+pub(super) fn current_chain(chain: Option<&watch::Receiver<ChainState>>) -> Option<SocketAddr> {
+    let receiver = chain?;
+    if receiver.has_changed().is_err() {
+        return None;
+    }
+    chain_candidate(&receiver.borrow())
+}
+
+/// Wakes when the chain state changes; never wakes without a receiver. A
+/// `RecvError` is a stopped keeper: its candidate is withdrawn.
+pub(super) async fn chain_update(
+    chain: &mut Option<watch::Receiver<ChainState>>,
+) -> Result<(), watch::error::RecvError> {
+    match chain.as_mut() {
+        Some(state) => state.changed().await,
         None => std::future::pending().await,
     }
 }
