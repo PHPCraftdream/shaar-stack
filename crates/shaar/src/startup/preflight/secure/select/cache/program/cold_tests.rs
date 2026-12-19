@@ -59,6 +59,7 @@ fn live_resolver() -> VerifiedResolver {
     VerifiedResolver {
         selector,
         persisted: None,
+        writer: None,
     }
 }
 
@@ -116,6 +117,7 @@ async fn concurrent_callers_share_one_read_and_publication() {
                         Ok(VerifiedResolver {
                             selector,
                             persisted: Some(persisted),
+                            writer: None,
                         })
                     },
                     || panic!("first caller must win the election, not time out"),
@@ -190,6 +192,7 @@ async fn dropping_first_waiter_does_not_start_a_second_owner() {
                         Ok(VerifiedResolver {
                             selector,
                             persisted: Some(persisted),
+                            writer: None,
                         })
                     },
                     || panic!("first caller must win the election, not time out"),
@@ -264,6 +267,7 @@ async fn delayed_snapshot_times_out_and_late_read_cannot_republish() {
                         Ok(VerifiedResolver {
                             selector,
                             persisted: Some(persisted),
+                            writer: None,
                         })
                     },
                     // The empty fallback: a fresh fake live resolver, no read.

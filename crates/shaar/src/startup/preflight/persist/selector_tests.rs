@@ -237,9 +237,15 @@ async fn a_reloaded_snapshot_answers_with_zero_upstream_attempts() {
         // The first cold start over an EMPTY directory is a clean
         // first run: the fixed `Missing` class, not a failure.
         assert_eq!(status, Some(persist::CacheIoStatus::Missing));
+        let record = crate::startup::preflight::secure::select::cache::program::writer::save_seam::install(&path);
         assert_eq!(first.resolve("a.test").await, Ok(Ipv4Addr::from(CACHED)));
         assert_eq!(client.call_count(), 2);
-        first.persist_best_effort().await;
+        // Leaf DNS-CACHE-B3b: the agreement marked the resolver dirty;
+        // launching its writer flushes it exactly once, counted by the
+        // save seam installed above.
+        first.launch_writer();
+        crate::startup::preflight::secure::select::cache::program::writer::save_seam::until_completed(&path, 1).await;
+        assert_eq!(record.counts(), (1, 1));
         assert!(path.is_file(), "flush wrote the snapshot");
         // Raw oracle: name and pinned keys; stamp is flush-time wall now.
         let raw = std::fs::read_to_string(&path).expect("raw snapshot");

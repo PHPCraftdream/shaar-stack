@@ -16,7 +16,7 @@ use std::task::Poll;
 
 use futures::Stream;
 use futures::stream::{FuturesUnordered, StreamExt};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 use super::super::cache::MAX_TTL_SECS;
 use super::super::descriptor::CanonicalName;
@@ -144,6 +144,21 @@ impl Selector {
     /// samples taken inside and outside the engine.
     pub(in crate::startup::preflight) fn engine_now_ms(&self) -> u64 {
         self.clock.now_ms()
+    }
+
+    /// Install the coalescing writer's wake handle (leaf DNS-CACHE-B3b),
+    /// once, at resolver assembly: agreements clone this handle out of the
+    /// insert critical section and notify AFTER the lock is released.
+    pub(in crate::startup::preflight) fn install_persist_wake(&self, notify: Arc<Notify>) {
+        let mut shared = self.shared.lock().expect("selector mutex poisoned");
+        shared.persist_notify = Some(notify);
+    }
+
+    /// Take the writer dirty flag; the writer runs OUTSIDE the selector
+    /// lock and this is its only read of it.
+    pub(in crate::startup::preflight) fn take_persist_dirty(&self) -> bool {
+        let mut shared = self.shared.lock().expect("selector mutex poisoned");
+        std::mem::take(&mut shared.persist_dirty)
     }
 }
 
@@ -528,7 +543,16 @@ fn agree(
             // borrows `shared.cache` (E0502). The cloned handle owns its own
             // `Arc`, so the method borrow no longer aliases `*shared`.
             let health = shared.health.clone();
-            let cache = &mut shared.cache;
+            // Field-split borrows (same E0502 reasoning as above): the
+            // wake handle is cloned out, and the dirty flag of the
+            // coalescing writer (leaf DNS-CACHE-B3b) is marked INSIDE this
+            // same critical section as the cache insert.
+            let wake = shared.persist_notify.clone();
+            // Two disjoint fields of the guarded state, split through one reborrow
+            // (the guard would otherwise be mutably dereferenced twice).
+            let state = &mut *shared;
+            let dirty = &mut state.persist_dirty;
+            let cache = &mut state.cache;
             let agreed = health.if_epoch(generation, |_health| {
                 // Strict expiry re-check on the ACTUAL acceptance clock,
                 // before any zero-TTL consideration: an answer whose expiry
@@ -552,13 +576,23 @@ fn agree(
                     return None;
                 }
                 cache.insert(name, address, ttl_secs, accepted_at);
+                *dirty = true;
                 Some(VerifiedAddress { address, ttl_secs })
             });
             match agreed {
                 // Epoch stale (a peer reset landed): the whole pre-reset
                 // drive is dead — return without retaining the witness.
                 None => return None,
-                Some(Some(verified)) => return Some(verified),
+                Some(Some(verified)) => {
+                    // Wake the writer AFTER the critical section: no
+                    // notification is ever sent while the selector mutex
+                    // is held (parent decision f).
+                    drop(shared);
+                    if let Some(notify) = wake {
+                        notify.notify_one();
+                    }
+                    return Some(verified);
+                }
                 // Expired, sub-second, or zero-TTL pair: try the next prior.
                 Some(None) => continue,
             }

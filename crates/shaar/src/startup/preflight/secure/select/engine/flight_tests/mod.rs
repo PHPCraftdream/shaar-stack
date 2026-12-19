@@ -287,6 +287,8 @@ fn shared_state(closed: bool, generation: u64) -> Shared {
         seed: 0,
         cache: AnswerCache::new(),
         health,
+        persist_notify: None,
+        persist_dirty: false,
         flights: std::collections::HashMap::new(),
         name_permits: std::collections::HashMap::new(),
     }

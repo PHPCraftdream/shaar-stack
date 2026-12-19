@@ -272,4 +272,6 @@ impl AnswerCache {
 #[cfg(test)]
 mod tests;
 
-pub(in crate::startup::preflight::secure::select) mod program;
+// Wider than the select subtree ONLY so `resolve.rs` can re-export the
+// writer's crate-level last-role drain entry; nothing else escapes.
+pub(in crate::startup::preflight) mod program;
