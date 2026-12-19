@@ -58,12 +58,14 @@ async fn a_silent_home_gateway_is_looked_up_again() {
     let lookups = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&lookups);
     let (sender, mut state) = watch::channel(State::Pending);
+    let (gateway, _seen) = watch::channel(None);
     let (stop, stopped) = oneshot::channel();
     let task = tokio::spawn(keep(
         Source::Home,
         INTERNAL,
         FAST,
         sender,
+        gateway,
         stopped,
         move || {
             let found = if counted.fetch_add(1, Ordering::SeqCst) == 0 {
@@ -97,12 +99,15 @@ async fn a_named_gateway_is_never_looked_up() {
     let lookups = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&lookups);
     let (sender, mut state) = watch::channel(State::Pending);
+    let named = gateway(named.address);
+    let (gateway, _seen) = watch::channel(Some(named));
     let (stop, stopped) = oneshot::channel();
     let task = tokio::spawn(keep(
-        Source::Fixed(gateway(named.address)),
+        Source::Fixed(named),
         INTERNAL,
         FAST,
         sender,
+        gateway,
         stopped,
         move || {
             counted.fetch_add(1, Ordering::SeqCst);
@@ -505,4 +510,40 @@ async fn a_failed_renewal_while_the_grant_is_live_keeps_it_for_the_release_on_st
     assert_eq!(releases.len(), 1, "the live old grant is released on stop");
     assert_eq!(&releases[0][4..8], &[0, 0, 0, 0], "lifetime zero");
     assert_eq!(&releases[0][24..36], &request[24..36], "same nonce");
+}
+
+#[tokio::test]
+async fn a_fixed_keeper_exposes_its_gateway_at_once() {
+    let named = fake(|_, request| vec![grant(request, INTERNAL, 2)]).await;
+    let named_gateway = gateway(named.address);
+    let keeper = Keeper::start(named_gateway, INTERNAL, FAST);
+    assert_eq!(
+        keeper.gateway(),
+        Some(named_gateway),
+        "known before the task runs"
+    );
+    keeper.stop().await;
+}
+
+#[tokio::test]
+async fn a_home_keeper_exposes_the_gateway_only_after_its_lookup() {
+    let home = fake(|_, request| vec![grant(request, INTERNAL, 2)]).await;
+    let found = gateway(home.address);
+    let (gateway, seen) = watch::channel(None);
+    let (sender, mut state) = watch::channel(State::Pending);
+    let (stop, stopped) = oneshot::channel();
+    let task = tokio::spawn(keep(
+        Source::Home,
+        INTERNAL,
+        FAST,
+        sender,
+        gateway,
+        stopped,
+        move || async move { Some(found) },
+    ));
+    assert_eq!(*seen.borrow(), None, "the lookup has not run yet");
+    reaches(&mut state, INTERNAL).await;
+    assert_eq!(*seen.borrow(), Some(found));
+    let _ = stop.send(());
+    task.await.expect("keeper task joins");
 }
