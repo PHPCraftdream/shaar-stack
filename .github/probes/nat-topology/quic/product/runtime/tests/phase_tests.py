@@ -15,8 +15,9 @@ import network  # noqa: E402
 import phase  # noqa: E402
 
 NONCE, SOURCE, UID = "d" * 32, "a" * 40, 1001
-# Every case x 2 routers x {product, fault}, 2 calibration tables, 2 NAT probes, the observation table and 3 dynamic blocks.
-TOTAL_RULESETS = len(contract.CASES) * 2 * 2 + 2 + 2 + 1 + 3
+# Every case x its routers x {product, fault} (the chain cases add inner router R1: 4 cases x 1 extra router x 2 purposes),
+# 2 calibration tables, 2 NAT probes, the observation table and 3 dynamic blocks.
+TOTAL_RULESETS = len(contract.CASES) * 2 * 2 + 8 + 2 + 2 + 1 + 3
 
 
 def zero_counters():
@@ -533,7 +534,7 @@ class PlanTests(unittest.TestCase):
         products = sum(1 for entry in phase.PLAN if entry[1] == "product")
         controls = len(phase.PLAN) - products
         self.assertEqual((products, controls), (12, 3))
-        self.assertEqual(len(contract.CASES), 39)
+        self.assertEqual(len(contract.CASES), 43)
         # The worst case of every case at its ceiling does not fit 20 minutes; admission control refuses a case
         # that cannot finish, and the expected total (about 8 minutes) leaves the margin recorded in the contract.
         self.assertGreater(products * contract.CASE_SECONDS, contract.PHASE_SECONDS)
@@ -546,7 +547,7 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(flags["live-failure"], ("--fault-inject-fixture",))
 
     def test_groups_cover_every_case_once_and_each_fits_the_privileged_budgets(self):
-        self.assertEqual(set(phase.GROUPS), {"base", "nat", "faults", "punch", "mapped", "shifted"})
+        self.assertEqual(set(phase.GROUPS), {"base", "nat", "faults", "punch", "mapped", "shifted", "chain"})
         self.assertIs(phase.GROUPS["base"], phase.PLAN)
         covered = []
         for group, plan in phase.GROUPS.items():
@@ -563,6 +564,8 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(phase.allocated(phase.GROUPS["punch"]), 36 * 1024 * 1024)
         self.assertEqual(phase.allocated(phase.GROUPS["mapped"]), 20 * 1024 * 1024)
         self.assertEqual(phase.allocated(phase.GROUPS["shifted"]), 12 * 1024 * 1024)
+        self.assertEqual(phase.allocated(phase.GROUPS["chain"]), 24 * 1024 * 1024)
+        self.assertEqual([entry[2] for entry in phase.GROUPS["chain"] if entry[1] == "product"], list(phase.CHAIN_CASES))
         self.assertEqual([entry[2] for entry in phase.GROUPS["shifted"] if entry[1] == "product"], list(phase.SHIFTED_CASES))
         self.assertEqual([entry[2] for entry in phase.GROUPS["mapped"] if entry[1] == "product"], list(phase.MAPPED_CASES))
         punch_names = [entry[0] for entry in phase.GROUPS["punch"] if entry[1] == "product"]

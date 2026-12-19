@@ -45,6 +45,10 @@ PROFILES = {
     "dnat-cone-dhtdrop-signal": {**_PUNCH, "dht_drop": True},
     "dnat-mapped-signal": _MAPPED, "dnat-mapped-standby": _MAPPED, "dnat-mapped-refused-signal": _MAPPED,
     "dnat-mapped-shifted-signal": _SHIFTED,
+    # Chain group (leaf D): the Client-side router keeps the mapped profile; the two Server-side routers
+    # (R2 outer, R1 inner) render through chain_rules below.
+    "chain-full-signal": {**_MAPPED, "chain": True}, "chain-hop2-natpmp-only": {**_MAPPED, "chain": True},
+    "chain-hop2-refused-signal": {**_MAPPED, "chain": True}, "chain-hop2-silent-signal": {**_MAPPED, "chain": True},
     "dnat-sym-signal": {**_DNAT, "tcp_a": ("relay", "transit"), "nat": "random"},
     "dnat-sym-standby": {**_DNAT, "tcp_a": ("relay", "transit"), "nat": "random"},
     "hole-signal": {**_NATIVE, "native_new": True, "hole": True}, "hole-standby": {**_NATIVE, "native_new": True, "hole": True},
@@ -56,6 +60,14 @@ PROFILES = {
     "recover-standby": _FAILOVER,
 }
 CASES = set(PROFILES)
+
+
+def routers(case):
+    """Routers whose product-table rulesets one case generates; the chain cases add inner router R1."""
+    require(case in PROFILES, "unreviewed case")
+    return ("rtr_a", "rtr_b", "rtr_c") if PROFILES[case].get("chain") else ("rtr_a", "rtr_b")
+
+
 COUNTERS = {"quota_drop", "ipv6_drop", "native_drop", "tcp_drop", "udp_nat", "tcp_nat", "native_snat",
             "ygg_tcp", "relay_tcp", "dht_drop", "lan_native", "lan_sent", "peer_sent", "peer_recv", "native_out",
             "native_new", "hole_in", "lan6_native", "lan6_sent", "shifted_in", "shifted_alt"}
@@ -88,17 +100,21 @@ def table_name(prefix):
 
 def rules(prefix, router, case, ports, purpose="product"):
     table = table_name(prefix)
-    require(router in ("rtr_a", "rtr_b") and case in PROFILES, "unreviewed router/case")
+    require(case in PROFILES, "unreviewed router/case")
+    profile = PROFILES[case]
+    require(router in (("rtr_a", "rtr_b", "rtr_c") if profile.get("chain") else ("rtr_a", "rtr_b")),
+            "unreviewed router/case")
     require(purpose in QUOTAS, "unreviewed traffic allocation")
     require(type(ports) is dict and set(ports) == {"dht", "relay", "transit"}, "fixture port inventory differs")
     require(all(type(value) is int and 1024 <= value <= 65535 for value in ports.values()),
             "invalid owned fixture port")
     # DHT uses UDP; relay and Ygg share TCP, so their listeners must be distinct.
     require(ports["relay"] != ports["transit"], "TCP fixture listeners overlap")
+    if profile.get("chain") and router != "rtr_a":
+        return chain_rules(prefix, router, ports, purpose)
     host = "10.0.1.2" if router == "rtr_a" else "10.0.2.2"
     wan_ip = "203.0.113.1" if router == "rtr_a" else "203.0.113.2"
     peer_wan = "203.0.113.2" if router == "rtr_a" else "203.0.113.1"
-    profile = PROFILES[case]
     # Source match of the NAT rules: one host, or its whole /24 when the case changes the host address at runtime.
     nat_source = host.rpartition(".")[0] + ".0/24" if profile.get("subnet") else host
     nat_udp = NAT_FLAVORS[profile.get("nat", "range")]
