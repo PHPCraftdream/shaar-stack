@@ -18,6 +18,7 @@ use std::net::{IpAddr, SocketAddrV4};
 
 use tokio::{sync::watch, task::JoinHandle};
 
+use crate::native_discovery::traceable_vote;
 use crate::network::observe::{SinkContext, emit};
 use crate::network::ports::chain::{
     AttemptBudget, ChainKeeper, ChainOutcome, ChainState, next_gateway,
@@ -139,7 +140,7 @@ async fn run<F, Fut>(
             && matches!(classify(granted), HopClass::Private | HopClass::Shared)
             && let Some(first) = known_gateway
             && let Some(IpAddr::V4(destination)) = voted
-            && classify(destination) == HopClass::Public
+            && traceable_vote(destination)
         {
             armed = false;
             let walked = tokio::select! {
