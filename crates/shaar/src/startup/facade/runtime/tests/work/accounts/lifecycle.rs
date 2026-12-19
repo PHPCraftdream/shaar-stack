@@ -280,30 +280,40 @@ async fn keyed_route_lease_retires_only_after_wrapped_child_drain_child() {
         "the retire window failed nothing open"
     );
     // Post-retire work on ANOTHER account, driven explicitly: commit the
-    // class route, register one gated Worker task on it, and settle exactly
-    // one measured tick. The retired key's account cannot be charged — the
+    // class route, register one gated Worker task on it, and settle two
+    // measured ticks. The retired key's account cannot be charged — the
     // live-account oracle above proved it unregistered — so the only
-    // counter movement is this one driven registration and grant.
+    // counter movement is this one driven registration and its two grants.
     work::commit(Some(&route));
     let class_task = route
         .cell
         .register(&route, WorkLane::Worker)
         .expect("the class task registers (never fail-open)");
-    // A late account enters at the virtual-time floor of the other accounts,
-    // so the oracle is the delta from its entry level, not an absolute.
-    let class_floor = work::service_of(Owner::Client).expect("the class account is live");
-    let class_guard = match route
-        .cell
-        .acquire(&class_task, WorkLane::Worker, Waker::noop())
-    {
-        Poll::Ready(guard) => guard,
-        Poll::Pending => panic!("the freed Worker slot granted the class task"),
+    // A late account is lifted to the virtual-time floor the other accounts
+    // accrued (real-clock Host root charges, never predictable), so the first
+    // poll's level is not an absolute figure; every later poll adds exactly
+    // one UNIT on top of it.
+    let driven_poll = |expect_grant: &str| {
+        let guard = match route
+            .cell
+            .acquire(&class_task, WorkLane::Worker, Waker::noop())
+        {
+            Poll::Ready(guard) => guard,
+            Poll::Pending => panic!("{expect_grant}"),
+        };
+        settle_exactly(guard, 1, false);
+        work::service_of(Owner::Client).expect("the class account is live")
     };
-    settle_exactly(class_guard, 1, false);
+    let entered = driven_poll("the freed Worker slot granted the class task");
+    assert!(
+        entered >= UNIT,
+        "the first driven class poll charged at least one UNIT"
+    );
+    let second = driven_poll("the freed Worker slot granted the second class poll");
     assert_eq!(
-        work::service_of(Owner::Client),
-        Some(class_floor + UNIT),
-        "the driven class poll charged the shared class exactly one UNIT above its entry level"
+        second,
+        entered + UNIT,
+        "the second driven class poll charged the shared class exactly one UNIT"
     );
     let after = work::counters();
     assert_eq!(
@@ -313,8 +323,8 @@ async fn keyed_route_lease_retires_only_after_wrapped_child_drain_child() {
     );
     assert_eq!(
         after.grants,
-        window_end.grants + 1,
-        "exactly the driven grant after retirement"
+        window_end.grants + 2,
+        "exactly the two driven grants after retirement"
     );
     assert_eq!(
         after.allocations, counters_before_retire.allocations,
