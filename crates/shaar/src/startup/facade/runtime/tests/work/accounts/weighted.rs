@@ -177,6 +177,119 @@ fn client_class_weight_two_rotates_exactly_three_units_each_child() {
     drop(task_b);
 }
 
+/// ORACLE (M1, keyed weighted split through the production keyed path):
+/// two keyed explicit-weight Servers — A at weight 3 staged FIRST, B at
+/// weight 1 staged SECOND — on the installed T=4 cell, which sizes exactly
+/// ONE Worker slot (`sized_to_total`: workers = min(parallelism,
+/// ceil((T-2)/2)) = 1). Both Worker cores are pre-queued through
+/// `enqueue_worker_without_dispatch` BEFORE the first grant, so no task
+/// ever wakes at a virtual-time floor another grant advanced. A grant
+/// reserves `floor(UNIT / weight)` at grant time (`q = UNIT / 3` for A,
+/// `UNIT` for B) and the settle of one measured tick replaces it
+/// one-for-one, so the core's least-service rotation (ties by account id;
+/// A's account was created first) yields the EXACT eight-grant sequence
+/// A, B, A, A, A, B, A, A: after each settled grant the services are
+/// A = k*q (k = 1..6) and B = j*UNIT (j = 1..2), and each next grant is
+/// fully determined by those fixed-point values — never by the wall
+/// clock. B settles TERMINAL at its second grant (index 5) and A at the
+/// eighth, so the final release dispatch finds nothing eligible and no
+/// ninth grant exists. Final settled service: A = 6*UNIT/3 = 2*UNIT — three
+/// times B's tick count, the weight-3 : weight-1 split in TIME — and
+/// B = 2*UNIT.
+#[test]
+fn keyed_weight_three_and_one_split_eight_grants_exactly() {
+    run_child(
+        &child_name("keyed_weight_three_and_one_split_eight_grants_exactly"),
+        "accounts-keyed-weighted-split",
+    );
+}
+
+#[test]
+#[ignore = "runs only as a spawned child process"]
+fn keyed_weight_three_and_one_split_eight_grants_exactly_child() {
+    marker("accounts-keyed-weighted-split");
+    pin_layout();
+    ProgramBudget::install(totals(None, Some(4))).expect("the totals install succeeds");
+    let server_a = work::admit_role(Some(WorkRole::ServerKeyed {
+        key: PeerKey::of(&Identity::from_seed([0xC7u8; 32])),
+        explicit_weight: Some(weight(3)),
+    }))
+    .expect("the weight-3 keyed Server admits")
+    .expect("the explicit-weight Server routes");
+    work::commit(Some(&server_a));
+    let server_b = work::admit_role(Some(WorkRole::ServerKeyed {
+        key: PeerKey::of(&Identity::from_seed([0xC8u8; 32])),
+        explicit_weight: Some(weight(1)),
+    }))
+    .expect("the weight-1 keyed Server admits")
+    .expect("the explicit-weight Server routes");
+    work::commit(Some(&server_b));
+    let cell = Arc::clone(&server_a.cell);
+    let task_a = cell
+        .register(&server_a, WorkLane::Worker)
+        .expect("the weight-3 task registers");
+    let task_b = cell
+        .register(&server_b, WorkLane::Worker)
+        .expect("the weight-1 task registers");
+    assert_eq!(cell.counters().allocations, 1, "one activation");
+    // Pre-queue BOTH Worker cores before the first grant (see the header).
+    let sequence = [
+        &task_a, &task_b, &task_a, &task_a, &task_a, &task_b, &task_a, &task_a,
+    ];
+    // B's second grant (index 5) and A's sixth (index 7) settle terminal.
+    let terminal_at = [false, false, false, false, false, true, false, true];
+    for task in [&task_a, &task_b] {
+        cell.enqueue_worker_without_dispatch(task);
+    }
+    let opening = match cell.acquire(sequence[0], WorkLane::Worker, Waker::noop()) {
+        Poll::Ready(guard) => guard,
+        Poll::Pending => panic!("the opening grant dispatches on the single Worker slot"),
+    };
+    let mut guard = Some(opening);
+    for i in 0..8 {
+        let handle = sequence[i];
+        let grant = guard.take().unwrap_or_else(|| {
+            match cell.acquire(handle, WorkLane::Worker, Waker::noop()) {
+                Poll::Ready(guard) => guard,
+                Poll::Pending => panic!("grant {i} dispatches on the expected handle"),
+            }
+        });
+        let terminal = terminal_at[i];
+        settle_exactly(grant, 1, !terminal);
+        // Releasing the single Worker slot on settlement synchronously
+        // dispatches the NEXT grant, so after index i < 7 the counter
+        // already names grant i + 2; after the terminal eighth it stays
+        // at 8 — no ninth task remains eligible.
+        let expected_grants: u64 = if i == 7 { 8 } else { i as u64 + 2 };
+        assert_eq!(
+            cell.counters().grants,
+            expected_grants,
+            "no grant beyond the eight driven ones is ever dispatched"
+        );
+    }
+    let counters = cell.counters();
+    assert_eq!(counters.grants, 8, "exactly the eight driven grants");
+    assert_eq!(counters.registrations, 2, "one registration per keyed task");
+    assert_eq!(counters.allocations, 1, "exactly one activation");
+    assert_eq!(
+        cell.service_of(server_a.owner),
+        Some(2 * UNIT),
+        "six weight-3 ticks settle exactly 6*UNIT/3 = 2*UNIT: three times B's tick count"
+    );
+    assert_eq!(
+        cell.service_of(server_b.owner),
+        Some(2 * UNIT),
+        "two weight-1 ticks settle exactly two UNIT"
+    );
+    assert_eq!(
+        cell.service_of(Owner::Client),
+        None,
+        "no Client class is ever created by two keyed Servers"
+    );
+    drop(task_a);
+    drop(task_b);
+}
+
 /// The child test now lives at
 /// `startup::facade::runtime::tests::work::accounts::weighted::{test}_child`,
 /// so the child-process test name is built here with the `weighted` segment.
