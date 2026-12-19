@@ -174,7 +174,7 @@ impl fmt::Display for MapError {
 }
 
 /// A fresh nonce from the random keys the standard library seeds its hashers with.
-fn fresh_nonce() -> pcp::Nonce {
+pub(crate) fn fresh_nonce() -> pcp::Nonce {
     let mut nonce = [0_u8; 12];
     nonce[..8].copy_from_slice(&RandomState::new().hash_one(0_u8).to_be_bytes());
     nonce[8..].copy_from_slice(&RandomState::new().hash_one(1_u8).to_be_bytes()[..4]);

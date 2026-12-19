@@ -315,12 +315,9 @@ pub(super) fn status_future(
 }
 
 impl super::Maintenance {
-    /// Synchronous handoff of the chain keeper's state watch (PORT-CHAIN C3b);
+    /// Synchronous handoff of the chain keeper's state watch (PORT-CHAIN C3b): the
+    /// Server's chain orchestrator hands the started chain keeper's watch here;
     /// `false` when the maintenance handle is closing and its sender is gone.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the chain keeper start is a later leaf")
-    )]
     pub(crate) fn hand_chain_watch(&self, receiver: Option<watch::Receiver<ChainState>>) -> bool {
         self.chain_watch.send(receiver).is_ok()
     }

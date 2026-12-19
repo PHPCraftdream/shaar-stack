@@ -14,6 +14,7 @@ use crate::identity::{Identity, PeerKey};
 use crate::native_discovery::runtime::owner::RuntimeOwner;
 use crate::native_discovery::runtime::publisher::relay::RelayUrl;
 use crate::network::observe::SinkContext;
+use crate::network::ports::chain::ChainState;
 use crate::network::{Allowlist, Limits, SignaledEndpoint, YggEndpoint};
 use crate::startup::StartupError;
 use crate::startup::facade::WorkLane;
@@ -646,4 +647,31 @@ fn terminal_result(
     shared.set_status(Status::Closed);
     let _ = shared.completion_tx.send_replace(Some(result.clone()));
     result
+}
+
+// The chain-orchestrator wiring of the shared resources (leaf PORT-CHAIN C3c-3): the
+// Server's chain orchestrator reads the DHT vote and hands the chain keeper's watch to
+// the publication maintenance through this path, next to the router-mapping handoff.
+impl SharedResources {
+    /// Clone of the DHT-vote watch of the publication maintenance: the chain orchestrator
+    /// picks its trace destination from the vote, and no vote means no attempt.
+    /// Synchronous and cancel-safe; `None` when no maintenance is alive.
+    pub(crate) fn vote_watch(&self) -> Option<watch::Receiver<Option<std::net::IpAddr>>> {
+        slot_lock(&self.shared.slot)
+            .resources
+            .as_ref()
+            .and_then(|resources| resources.maintenance.as_ref())
+            .map(|maintenance| maintenance.votes.clone())
+    }
+
+    /// Hands the chain keeper's state watch to the retained publication maintenance:
+    /// only the Server's chain orchestrator installs a receiver. Synchronous and
+    /// cancel-safe; `false` when no maintenance is alive.
+    pub(crate) fn hand_chain_watch(&self, receiver: Option<watch::Receiver<ChainState>>) -> bool {
+        slot_lock(&self.shared.slot)
+            .resources
+            .as_ref()
+            .and_then(|resources| resources.maintenance.as_ref())
+            .is_some_and(|maintenance| maintenance.hand_chain_watch(receiver))
+    }
 }

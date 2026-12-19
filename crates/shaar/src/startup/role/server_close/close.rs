@@ -6,6 +6,7 @@ use shaar_ygg::YggPump;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
+use super::{reap_session, stopped};
 use crate::network::observe;
 use crate::network::observe::SinkContext;
 use crate::network::signaling::RelayOperations;
@@ -96,6 +97,13 @@ pub(in crate::startup::role) struct ServerParts {
     /// The keeper of the router mapping of the endpoint's port (leaf PORT-1, step 3c); stopped,
     /// which deletes the mapping, by the joined close, and ended by `Drop` otherwise.
     pub(in crate::startup::role) mapping: Option<crate::network::ports::mapping::Keeper>,
+    /// The chain orchestrator of the role (leaf PORT-CHAIN C3c-3): it watches the
+    /// single-gateway keeper, starts the chain keeper on a granted outer step and hands
+    /// its watch to the publication maintenance. The joined close stops it BEFORE the
+    /// single-gateway keeper, so the outer hops are released while the inner mapping
+    /// still lives; a degraded drop signals the same stop.
+    pub(in crate::startup::role) chain:
+        Option<crate::startup::role::server::chain::ChainOrchestrator>,
     /// The frozen registry of the registered overlay adapters (ADAPTER-B4);
     /// empty by default, so a Server without adapters behaves as before.
     /// Once the role START spawned the acceptor tasks (ADAPTER-B4
@@ -190,6 +198,7 @@ impl ServerParts {
             hit_parked: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             parked_notify: watch::channel(0).0,
             mapping: None,
+            chain: None,
             overlay: AdapterRegistryBuilder::new().build(),
             overlay_returned: crate::startup::role::server::overlay::returned_adapters(),
             acceptor_rx: None,
@@ -274,28 +283,6 @@ impl Drop for ServerParts {
         self.resources
             .restore_live_owners(self.endpoint.take(), self.payload.take());
     }
-}
-
-/// Completes when the stop signal is set or its sender is gone.
-async fn stopped(mut stop: watch::Receiver<bool>) {
-    if *stop.borrow() {
-        return;
-    }
-    let _ = stop.changed().await;
-}
-
-/// Emits the stable OBS-1 session line for one reaped session and answers
-/// whether the outcome is fatal for the serving role (a task failure is).
-pub(in crate::startup::role) fn reap_session(
-    outcome: &(PathKind, Result<ServeReport, ForwardError>),
-) -> bool {
-    let (kind, result) = outcome;
-    observe::emit(observe::session_line(
-        observe::Product::Server,
-        observe::RoutePath::from_kind(*kind),
-        observe::SessionOutcome::of_session(result),
-    ));
-    matches!(result, Err(ForwardError::TaskFailure))
 }
 
 /// Bounded per-child wait when the joined close drains the tracked carrier
@@ -450,6 +437,12 @@ pub(in crate::startup::role) async fn close_parts(
                 stage: "overlay-close",
             });
         }
+    }
+    // Stop the chain orchestrator FIRST (leaf C3c-4 close order): it releases the
+    // chain outer-first, so no outer grant outlives the inner mapping that the
+    // single-gateway keeper deletes below.
+    if let Some(chain) = parts.chain.take() {
+        chain.stop().await;
     }
     // Delete the router mapping of the endpoint's port, within the keeper's short bound.
     if let Some(keeper) = parts.mapping.take() {
