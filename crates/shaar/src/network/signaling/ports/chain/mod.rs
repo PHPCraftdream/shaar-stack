@@ -13,11 +13,17 @@
 
 #[cfg(test)]
 mod driver_tests;
+mod keeper;
+#[cfg(test)]
+mod keeper_tests;
 mod outcome;
 mod request;
 #[cfg(test)]
 mod tests;
 
+// Consumed by the publication wiring of leaf C3.
+#[allow(unused_imports)]
+pub(crate) use keeper::{ChainKeeper, ChainState};
 pub(crate) use outcome::{AttemptBudget, ChainGrant, ChainOutcome, OuterGateway};
 
 use std::{
@@ -400,10 +406,12 @@ fn mapped(
         grants: vec![
             ChainGrant {
                 gateway: first.address,
+                client: first.local,
                 mapping: inner.clone(),
             },
             ChainGrant {
                 gateway: outer.address,
+                client: outer.client,
                 mapping: outer_mapping,
             },
         ],

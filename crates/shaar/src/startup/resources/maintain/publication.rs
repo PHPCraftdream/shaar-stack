@@ -1,12 +1,16 @@
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use iroh_base::TransportAddr;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio::time::Instant;
 
+use super::{PublishFuture, StatusFuture};
 use crate::config::PublishAddress;
 use crate::native_discovery::compose_published;
-use crate::native_discovery::runtime::owner::current_vote;
+use crate::native_discovery::runtime::owner::{PublicationHandle, RuntimeError};
+use crate::native_discovery::runtime::publisher::PublicationStatus;
+use crate::network::signaling::ports::chain::ChainState;
 use crate::network::signaling::ports::mapping::State;
 
 pub(super) const RETRIES: [Duration; 4] = [
@@ -209,15 +213,39 @@ pub(super) async fn mapping_update(
     }
 }
 
-/// The composed list for the current snapshot, vote and effective grant.
+/// The composed list for the current snapshot, vote, effective grant and the
+/// live chain candidate (`current_chain`).
 pub(super) fn recompose(
     base: &[TransportAddr],
     votes: &Option<watch::Receiver<Option<std::net::IpAddr>>>,
     mapping: Option<&watch::Receiver<State>>,
+    chain: Option<&watch::Receiver<ChainState>>,
+    publish_mode: PublishAddress,
+) -> Vec<TransportAddr> {
+    recompose_with_chain(base, votes, mapping, current_chain(chain), publish_mode)
+}
+
+/// `recompose` with the chain candidate passed through to the composition.
+pub(super) fn recompose_with_chain(
+    base: &[TransportAddr],
+    votes: &Option<watch::Receiver<Option<std::net::IpAddr>>>,
+    mapping: Option<&watch::Receiver<State>>,
+    chain: Option<SocketAddr>,
     publish_mode: PublishAddress,
 ) -> Vec<TransportAddr> {
     let grant = granted_port(mapping, base);
-    compose_published(base, current_vote(votes), grant, publish_mode)
+    compose_published(base, chain, current_vote(votes), grant, publish_mode)
+}
+
+/// The chain candidate for the published record (leaf C3a): only a live chain
+/// publishes the outer router's granted address; `Pending` and `Lost` map to
+/// `None`, so a later recomposition withdraws the candidate and the
+/// vote-derived entry returns.
+fn chain_candidate(state: &ChainState) -> Option<SocketAddr> {
+    match state {
+        ChainState::Mapped { outer } => Some(*outer),
+        ChainState::Pending | ChainState::Lost => None,
+    }
 }
 
 /// A keeper update that leaves the composed list unchanged must not schedule
@@ -231,10 +259,99 @@ pub(super) fn keeper_snapshot(publication: &Publication, next: Vec<TransportAddr
     }
 }
 
+/// The latest voted public IP; `None` without the opt-in watch or a vote.
+pub(super) fn current_vote(
+    votes: &Option<watch::Receiver<Option<std::net::IpAddr>>>,
+) -> Option<std::net::IpAddr> {
+    votes.as_ref().and_then(|receiver| *receiver.borrow())
+}
+
+/// Resolves when the vote changes (`true`) or its sender is gone (`false`).
+/// cancel-safe: yes — `watch::Receiver::changed` is.
+pub(super) async fn vote_changed(
+    votes: &mut Option<watch::Receiver<Option<std::net::IpAddr>>>,
+) -> bool {
+    match votes.as_mut() {
+        Some(receiver) => receiver.changed().await.is_ok(),
+        None => std::future::pending().await,
+    }
+}
+
+pub(super) async fn retry(at: Option<Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+pub(super) async fn publish_result(
+    publish: &mut Option<PublishFuture>,
+) -> Result<(), RuntimeError> {
+    match publish.as_mut() {
+        Some(future) => future.as_mut().await,
+        None => std::future::pending().await,
+    }
+}
+
+pub(super) async fn status_query_result(
+    query: &mut Option<StatusFuture>,
+) -> Option<PublicationStatus> {
+    match query.as_mut() {
+        Some(future) => future.as_mut().await,
+        None => std::future::pending().await,
+    }
+}
+
+pub(super) fn status_future(
+    publisher: PublicationHandle,
+    admission: Option<oneshot::Receiver<()>>,
+) -> Option<StatusFuture> {
+    Some(Box::pin(async move {
+        if let Some(admission) = admission {
+            admission.await.ok()?;
+        }
+        publisher.query_publication_status().await
+    }))
+}
+
+impl super::Maintenance {
+    /// Synchronous handoff of the chain keeper's state watch (PORT-CHAIN C3b);
+    /// `false` when the maintenance handle is closing and its sender is gone.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the chain keeper start is a later leaf")
+    )]
+    pub(crate) fn hand_chain_watch(&self, receiver: Option<watch::Receiver<ChainState>>) -> bool {
+        self.chain_watch.send(receiver).is_ok()
+    }
+}
+
+/// The published chain candidate: `None` without a keeper, for a CLOSED watch
+/// (checked before the last value is trusted, as in `granted_port`), and for
+/// every state but `Mapped`.
+pub(super) fn current_chain(chain: Option<&watch::Receiver<ChainState>>) -> Option<SocketAddr> {
+    let receiver = chain?;
+    if receiver.has_changed().is_err() {
+        return None;
+    }
+    chain_candidate(&receiver.borrow())
+}
+
+/// Wakes when the chain state changes; never wakes without a receiver. A
+/// `RecvError` is a stopped keeper: its candidate is withdrawn.
+pub(super) async fn chain_update(
+    chain: &mut Option<watch::Receiver<ChainState>>,
+) -> Result<(), watch::error::RecvError> {
+    match chain.as_mut() {
+        Some(state) => state.changed().await,
+        None => std::future::pending().await,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{Ipv4Addr, SocketAddr};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
     fn list(last_octet: u8) -> Vec<TransportAddr> {
         vec![TransportAddr::Ip(SocketAddr::from((
@@ -527,5 +644,36 @@ mod tests {
         assert_eq!(publication.retry_at(), None);
         assert!(RETRIES.windows(2).all(|pair| pair[0] < pair[1]));
         assert_eq!(RETRIES[RETRIES.len() - 1], Duration::from_secs(60));
+    }
+
+    /// `Mapped` yields the outer address; `Pending` and `Lost` yield `None`.
+    /// `recompose_with_chain` passes the candidate through and a withdrawn
+    /// candidate restores the vote-derived entry.
+    #[test]
+    fn the_chain_state_maps_to_a_candidate_and_recompose_passes_it_through() {
+        let outer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)), 51_234);
+        assert_eq!(chain_candidate(&ChainState::Mapped { outer }), Some(outer));
+        assert_eq!(chain_candidate(&ChainState::Pending), None);
+        assert_eq!(chain_candidate(&ChainState::Lost), None);
+        let (_vote_tx, vote_rx) = watch::channel(Some(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
+        let votes = Some(vote_rx);
+        let base = list(1);
+        let mapped = recompose_with_chain(&base, &votes, None, Some(outer), PublishAddress::Plain);
+        assert_eq!(mapped.len(), 2);
+        assert_eq!(mapped.last(), Some(&TransportAddr::Ip(outer)));
+        let withdrawn = recompose_with_chain(
+            &base,
+            &votes,
+            None,
+            chain_candidate(&ChainState::Lost),
+            PublishAddress::Plain,
+        );
+        assert_eq!(
+            withdrawn.last(),
+            Some(&TransportAddr::Ip(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+                443
+            )))
+        );
     }
 }

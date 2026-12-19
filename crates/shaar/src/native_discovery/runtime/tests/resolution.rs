@@ -28,6 +28,7 @@ async fn setup() -> (LoopbackPeer, RuntimeOwner, TestClock) {
         &[bootstrap],
         clock.clone(),
     )
+    .await
     .expect("actual runtime owner");
     (peer, owner, clock)
 }

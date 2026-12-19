@@ -520,7 +520,9 @@ async fn a_hanging_relay_changes_nothing_in_the_dht_publication() {
         &[bootstrap],
         None,
         &relays,
+        None,
     )
+    .await
     .expect("owned DHT binds on loopback");
     let address = TransportAddr::Ip("127.0.0.1:9001".parse().expect("test address"));
     let mut replacement = Box::pin(owner.replace(vec![address]));

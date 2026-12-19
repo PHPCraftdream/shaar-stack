@@ -294,7 +294,19 @@ async fn unequal_worker_cost_polls_settle_through_the_real_generation_child() {
             let after = work::service_total();
             set_test_clock(None);
             let _ = delta_tx.send(after - before);
-            stop.wait().await;
+            // A periodic tick re-polls the role after its boot commit, so its Host
+            // root registers with the gate even when the run signal was polled
+            // before the commit (an idle root is never re-polled otherwise).
+            let mut tick = tokio::time::interval(Duration::from_millis(10));
+            let stopped = stop.wait();
+            tokio::pin!(stopped);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut stopped => break,
+                    _ = tick.tick() => {}
+                }
+            }
             Ok(())
         },
     )

@@ -3,7 +3,7 @@
 Runs as root inside the Server's router namespace, started and reaped by the case controller like its nft commands (it is
 the one privileged child of a product case and is never listed among the unprivileged identities). It answers the PCP MAP
 requests of the one Server host on the router's LAN address and keeps one DNAT rule per granted port in a table of its own,
-so the router's product table stays immutable. PCP only: no NAT-PMP, no UPnP and no lease expiry (a case lasts minutes).
+so the router's product table stays immutable. The `--protocol` profile picks the one protocol family the router answers: `pcp` (default, byte-for-byte unchanged), `natpmp` (RFC 6886 twin of the same modes), or `none` (no responder at all). No UPnP and no lease expiry (a case lasts minutes).
 Self-contained on purpose: it runs under `python -I`, so nothing here imports a sibling module.
 """
 
@@ -27,6 +27,12 @@ MIN_PORT = 1024
 MAX_MAPPINGS = 4
 MAX_EVENTS = 64
 NFT_SECONDS = 10
+# Leaf D1: the profile picks the one protocol family this router answers; `none` starts no responder at all.
+PROTOCOLS = ("pcp", "natpmp", "upnp", "none")
+# NAT-PMP (RFC 6886) request/reply shapes, mirrored from the product encoder in the mapping crate.
+NP_VERSION, NP_REPLY, NP_ADDRESS, NP_MAP = 0, 0x80, 0, 1
+NP_MAP_LEN, NP_MAP_REPLY_LEN, NP_ADDRESS_REPLY_LEN = 12, 16, 12
+NP_NOT_AUTHORIZED, NP_OUT_OF_RESOURCES = 2, 4
 # Shifted leaf: the fixed granted external port of the shifted gateway mode (deliberately below the product's fixed
 # PCP external range that starts at 30000, so a same-port grant of the range can never collide with it).
 SHIFTED_PORT = 29999
@@ -42,6 +48,42 @@ class Stop(Exception):
 def mapped(address):
     """The IPv4 address as the 16-byte IPv4-mapped IPv6 form PCP carries."""
     return b"\0" * 10 + b"\xff\xff" + ipaddress.IPv4Address(address).packed
+
+
+def parse_natpmp(data):
+    """A NAT-PMP request (RFC 6886): ("address",), or ("map", internal port, suggested external port, lifetime), or None."""
+    if len(data) < 2 or data[0] != NP_VERSION:
+        return None
+    if data[1] == NP_ADDRESS and len(data) == 2:
+        return ("address",)
+    if data[1] == NP_MAP and len(data) == NP_MAP_LEN:
+        internal = int.from_bytes(data[4:6], "big")
+        if internal < MIN_PORT:
+            return None
+        return ("map", internal, int.from_bytes(data[6:8], "big"), int.from_bytes(data[8:12], "big"))
+    return None
+
+
+def answer_natpmp_address(address, code, epoch):
+    """The 12-byte external-address answer; the shifted profile reports the decoy address here."""
+    out = bytearray(NP_ADDRESS_REPLY_LEN)
+    out[0], out[1] = NP_VERSION, NP_REPLY | NP_ADDRESS
+    out[2:4] = code.to_bytes(2, "big")
+    out[4:8] = epoch.to_bytes(4, "big")
+    out[8:12] = ipaddress.IPv4Address(address).packed
+    return bytes(out)
+
+
+def answer_natpmp_map(code, epoch, internal=0, external=0, lifetime=0):
+    """The 16-byte MAP answer: the granted external port and lifetime, or the result code of a refusal."""
+    out = bytearray(NP_MAP_REPLY_LEN)
+    out[0], out[1] = NP_VERSION, NP_REPLY | NP_MAP
+    out[2:4] = code.to_bytes(2, "big")
+    out[4:8] = epoch.to_bytes(4, "big")
+    out[8:10] = internal.to_bytes(2, "big")
+    out[10:12] = external.to_bytes(2, "big")
+    out[12:16] = lifetime.to_bytes(4, "big")
+    return bytes(out)
 
 
 def parse(data, client):
@@ -112,14 +154,16 @@ def read_hits(binary, table):
 class Gateway:
     """Answers MAP requests; `apply(mapping)` installs the DNAT rules for the granted ports."""
 
-    def __init__(self, mode, wan, client, apply, reported=None, nonce=None):
-        self.mode, self.wan, self.client, self.apply = mode, wan, client, apply
+    def __init__(self, mode, wan, client, apply, reported=None, nonce=None, protocol="pcp"):
+        self.mode, self.wan, self.client, self.apply, self.protocol = mode, wan, client, apply, protocol
         self.reported, self.nonce = reported, nonce
         self.ports, self.external, self.nonces, self.events, self.dropped, self.ignored = set(), {}, {}, [], 0, 0
         self.started = time.monotonic()
 
     def note(self, op, port, lifetime=0, external=None):
         event = {"op": op, "port": port, "lifetime": lifetime}
+        if self.protocol != "pcp":
+            event["protocol"] = self.protocol
         if external is not None:
             event["external"] = external
         if len(self.events) < MAX_EVENTS:
@@ -151,8 +195,71 @@ class Gateway:
             self.events[-1]["pcp_nonce"] = nonce.hex()
         return answer(nonce, port, external, OK, granted, self.wan, epoch, self.reported)
 
+    def natpmp(self, data, source):
+        """The NAT-PMP twin of the PCP semantics: same client, same modes; the wire carries no nonce (RFC 6886)."""
+        request = parse_natpmp(data) if source == self.client else None
+        if request is None:
+            self.ignored += 1
+            return None
+        epoch = int(time.monotonic() - self.started)
+        if request[0] == "address":
+            self.note("address", 0)
+            reported = self.reported if self.mode == "shifted" else self.wan
+            return answer_natpmp_address(reported, OK, epoch)
+        _kind, port, suggested, lifetime = request
+        if self.mode == "refuse":
+            self.note("refused", port, lifetime)
+            return answer_natpmp_map(NP_NOT_AUTHORIZED, epoch, internal=port)
+        if self.mode == "shifted":
+            if lifetime == 0:
+                if suggested == 0 and port in self.ports:
+                    self.ports.discard(port)
+                    self.external.pop(port, None)
+                    self.apply({self.external[item]: item for item in self.ports})
+                    self.note("delete", port, external=0)
+                    return answer_natpmp_map(OK, epoch, internal=port, external=SHIFTED_PORT)
+                self.note("refused", port, lifetime)
+                return answer_natpmp_map(NP_NOT_AUTHORIZED, epoch, internal=port)
+            if port == SHIFTED_PORT or (self.ports and port not in self.ports) or (port in self.ports and suggested != SHIFTED_PORT) \
+                    or (port not in self.ports and suggested != port):
+                self.note("refused", port, lifetime)
+                return answer_natpmp_map(NP_NOT_AUTHORIZED, epoch, internal=port)
+            return self.grant_natpmp(port, lifetime, epoch)
+        if lifetime == 0:
+            granted = self.external.get(port, port)
+            if port in self.ports:
+                self.ports.discard(port)
+                self.external.pop(port, None)
+                self.apply(self.ports)
+            self.note("delete", port)
+            return answer_natpmp_map(OK, epoch, internal=port, external=granted)
+        return self.grant_natpmp(port, lifetime, epoch)
+
+    def grant_natpmp(self, port, lifetime, epoch):
+        """One NAT-PMP grant or renewal; the shifted mode maps p to the fixed external port q like the PCP one."""
+        renewal = port in self.ports
+        if not renewal:
+            if len(self.ports) >= MAX_MAPPINGS:
+                self.note("refused", port, lifetime)
+                return answer_natpmp_map(NP_OUT_OF_RESOURCES, epoch, internal=port)
+            self.ports.add(port)
+        external = SHIFTED_PORT if self.mode == "shifted" else port
+        self.external[port] = external
+        if not renewal:
+            if self.mode == "shifted":
+                self.apply({self.external[item]: item for item in self.ports})
+                emit("MAP", {"nonce": self.nonce, "pid": os.getpid(), "internal": port, "external": external,
+                             "wan": self.wan, "protocol": "natpmp"})
+            else:
+                self.apply(self.ports)
+        granted = min(lifetime, MAX_LIFETIME)
+        self.note("renew" if renewal else "map", port, granted, external=external if self.mode == "shifted" else None)
+        return answer_natpmp_map(OK, epoch, internal=port, external=external, lifetime=granted)
+
     def handle(self, data, source):
-        """The reply datagram for one received datagram, or None when it is ignored (another sender, not a MAP request)."""
+        """The reply datagram for one received datagram, or None when it is ignored (another sender, not a protocol request)."""
+        if self.protocol == "natpmp":
+            return self.natpmp(data, source)
         request = parse(data, self.client) if source == self.client else None
         if request is None:
             self.ignored += 1
@@ -208,6 +315,8 @@ def emit(label, event):
 
 
 def check_args(args):
+    if args.protocol == "upnp":
+        raise NotImplementedError("the upnp gateway profile is not part of leaf D1")
     if re.fullmatch("[0-9a-f]{32}", args.nonce) is None or re.fullmatch("sn[0-9a-f]{6}", args.prefix) is None:
         raise ValueError("invalid nonce or namespace prefix")
     if not args.nft.startswith("/") or "\0" in args.nft:
@@ -231,26 +340,51 @@ def parse_args(argv):
         parser.add_argument("--" + name, required=True)
     parser.add_argument("--reported", default=None)
     parser.add_argument("--mode", required=True, choices=("grant", "refuse", "shifted"))
+    parser.add_argument("--protocol", default="pcp", choices=PROTOCOLS)
     args = parser.parse_args(argv)
     check_args(args)
     return args
 
 
+def silent(args):
+    """The `none` profile: no responder, no socket and no nft table; only the controller's READY/RESULT framing."""
+    def stop(_signum, _frame):
+        raise Stop()
+
+    signal.signal(signal.SIGINT, stop)
+    signal.signal(signal.SIGTERM, stop)
+    ready = {"role": "gateway", "nonce": args.nonce, "pid": os.getpid(), "mode": args.mode, "protocol": "none"}
+    emit("READY", ready)
+    try:
+        signal.pause()
+    except Stop:
+        pass
+    receipt = {"role": "gateway", "nonce": args.nonce, "pid": os.getpid(), "mode": args.mode, "protocol": "none",
+               "events": [], "dropped": 0, "ignored": 0, "active": []}
+    emit("RESULT", receipt)
+    return 0
+
+
 def serve(args):
+    if args.protocol == "none":
+        return silent(args)
     table = args.prefix + "_mapgw"
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.bind((args.listen, PCP_PORT))
     run_nft(args.nft, ["--file", "-"], setup_rules(table))
     gateway = Gateway(args.mode, args.wan, args.client,
                       lambda grants: run_nft(args.nft, ["--file", "-"], dnat_rules(table, args.wan, args.client, grants)),
-                      reported=args.reported, nonce=args.nonce)
+                      reported=args.reported, nonce=args.nonce, protocol=args.protocol)
 
     def stop(_signum, _frame):
         raise Stop()
 
     signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGTERM, stop)
-    emit("READY", {"role": "gateway", "nonce": args.nonce, "pid": os.getpid(), "mode": args.mode})
+    ready = {"role": "gateway", "nonce": args.nonce, "pid": os.getpid(), "mode": args.mode}
+    if args.protocol != "pcp":
+        ready["protocol"] = args.protocol
+    emit("READY", ready)
     try:
         while True:
             data, (host, port) = sock.recvfrom(2048)
@@ -264,6 +398,8 @@ def serve(args):
         run_nft(args.nft, ["delete", "table", "inet", table])
     receipt = {"role": "gateway", "nonce": args.nonce, "pid": os.getpid(), "mode": args.mode, "events": gateway.events,
                "dropped": gateway.dropped, "ignored": gateway.ignored, "active": sorted(gateway.ports), "hits": hits}
+    if args.protocol != "pcp":
+        receipt["protocol"] = args.protocol
     if args.mode == "shifted":
         receipt["reported"] = args.reported
     emit("RESULT", receipt)

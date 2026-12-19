@@ -6,6 +6,7 @@ use iroh_base::TransportAddr;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV6};
 
 use crate::config::PublishAddress;
+use crate::network::signaling::ports::trace::{HopClass, classify};
 
 const MAX_ADDRESSES: usize = 4;
 
@@ -21,9 +22,13 @@ const MAX_ADDRESSES: usize = 4;
 /// they are unrouted on the internet and the WAN of the namespace matrix.
 /// When the Server keeper holds a live mapping of the local port with a
 /// DIFFERENT granted external port, that granted port replaces the local
-/// port in the extra entry; every other keeper state keeps `V:p`.
+/// port in the extra entry; every other keeper state keeps `V:p`. A valid
+/// chain candidate replaces the vote-derived extra entry entirely: the extra
+/// entry is then the outer router's granted address and the vote contributes
+/// nothing; an absent or invalid candidate keeps the vote composition.
 pub(crate) fn compose_published(
     base: &[TransportAddr],
+    chain: Option<SocketAddr>,
     vote: Option<IpAddr>,
     granted_port: Option<u16>,
     publish: PublishAddress,
@@ -32,32 +37,70 @@ pub(crate) fn compose_published(
     if publish == PublishAddress::Off {
         return addresses;
     }
-    let Some(ip) = vote else {
+    let Some(candidate) = chain
+        .filter(|candidate| valid_chain_candidate(*candidate))
+        .or_else(|| vote_extra(base, vote, granted_port))
+    else {
         return addresses;
     };
-    let Some(port) = base.iter().find_map(|address| match address {
-        TransportAddr::Ip(socket) => Some(socket.port()),
-        _ => None,
-    }) else {
-        return addresses;
-    };
-    let port = match granted_port {
-        Some(external) if external != port => external,
-        _ => port,
-    };
-    let candidate = SocketAddr::new(ip, port);
-    if !usable_vote(candidate) {
-        return addresses;
-    }
-    let reflexive = TransportAddr::Ip(candidate);
-    if addresses.contains(&reflexive) {
+    let extra = TransportAddr::Ip(candidate);
+    if addresses.contains(&extra) {
         return addresses;
     }
     if addresses.len() >= MAX_ADDRESSES {
         addresses.pop();
     }
-    addresses.push(reflexive);
+    addresses.push(extra);
     addresses
+}
+
+/// The vote-derived extra candidate: the voted public IP with the effective
+/// port (a shifted grant replaces the local port), or `None` when the vote is
+/// missing or unusable or the snapshot has no local IP endpoint.
+fn vote_extra(
+    base: &[TransportAddr],
+    vote: Option<IpAddr>,
+    granted_port: Option<u16>,
+) -> Option<SocketAddr> {
+    let ip = vote?;
+    let port = base.iter().find_map(|address| match address {
+        TransportAddr::Ip(socket) => Some(socket.port()),
+        _ => None,
+    })?;
+    let port = match granted_port {
+        Some(external) if external != port => external,
+        _ => port,
+    };
+    let candidate = SocketAddr::new(ip, port);
+    usable_vote(candidate).then_some(candidate)
+}
+
+/// A chain candidate is publishable only when the vote rules hold (nonzero
+/// port, no special or Yggdrasil address, portable v6) AND the trace
+/// classifier calls it public or it is documentation space the vote path
+/// already admits. A private, shared (CGNAT), link-local, loopback or
+/// unspecified candidate is never published.
+fn valid_chain_candidate(candidate: SocketAddr) -> bool {
+    if !usable_vote(candidate) {
+        return false;
+    }
+    match candidate.ip().to_canonical() {
+        IpAddr::V4(v4) => classify(v4) == HopClass::Public || is_documentation_or_reserved(v4),
+        IpAddr::V6(v6) => v6.segments()[..2] == [0x2001, 0x0db8],
+    }
+}
+
+/// Mirrors the frozen documentation and reserved table of the trace
+/// classifier (`network/signaling/ports/trace/hop.rs`), which is read-only
+/// for leaf C3a.
+fn is_documentation_or_reserved(v4: Ipv4Addr) -> bool {
+    let [a, b, c, _d] = v4.octets();
+    (a == 192 && b == 0 && (c == 0 || c == 2))
+        || (a == 192 && b == 88 && c == 99)
+        || (a == 198 && b == 18)
+        || (a == 198 && b == 19)
+        || (a == 198 && b == 51 && c == 100)
+        || (a == 203 && b == 0 && c == 113)
 }
 
 /// A vote is publishable only when it is a plausible public address that the
@@ -195,22 +238,23 @@ mod publish_tests {
     fn off_and_missing_votes_leave_the_snapshot_untouched() {
         let base = local();
         assert_eq!(
-            compose_published(&base, vote("8.8.8.8"), None, PublishAddress::Off),
+            compose_published(&base, None, vote("8.8.8.8"), None, PublishAddress::Off),
             base
         );
         assert_eq!(
-            compose_published(&base, None, None, PublishAddress::Plain),
+            compose_published(&base, None, None, None, PublishAddress::Plain),
             base
         );
         assert_eq!(
-            compose_published(&[], vote("8.8.8.8"), None, PublishAddress::Plain),
+            compose_published(&[], None, vote("8.8.8.8"), None, PublishAddress::Plain),
             Vec::new()
         );
     }
 
     #[test]
     fn plain_with_a_vote_adds_exactly_one_entry_with_the_local_port() {
-        let composed = compose_published(&local(), vote("8.8.8.8"), None, PublishAddress::Plain);
+        let composed =
+            compose_published(&local(), None, vote("8.8.8.8"), None, PublishAddress::Plain);
         let mut expected = local();
         expected.push(ip("8.8.8.8", 7777));
         assert_eq!(composed, expected);
@@ -220,10 +264,10 @@ mod publish_tests {
     #[test]
     fn encrypted_composes_the_same_list_as_plain_and_the_sealing_happens_later() {
         let encrypted = |base: &[TransportAddr], voted| {
-            compose_published(base, voted, None, PublishAddress::Encrypted)
+            compose_published(base, None, voted, None, PublishAddress::Encrypted)
         };
         let plain = |base: &[TransportAddr], voted| {
-            compose_published(base, voted, None, PublishAddress::Plain)
+            compose_published(base, None, voted, None, PublishAddress::Plain)
         };
         for voted in [
             vote("8.8.8.8"),
@@ -245,7 +289,7 @@ mod publish_tests {
             ip("10.0.0.3", 7777),
             ip("10.0.0.4", 7777),
         ];
-        let composed = compose_published(&full, vote("8.8.8.8"), None, PublishAddress::Plain);
+        let composed = compose_published(&full, None, vote("8.8.8.8"), None, PublishAddress::Plain);
         assert_eq!(composed.len(), MAX_ADDRESSES);
         assert_eq!(composed[..3], full[..3]);
         assert_eq!(composed[3], ip("8.8.8.8", 7777));
@@ -256,15 +300,16 @@ mod publish_tests {
     fn a_vote_already_in_the_snapshot_is_not_duplicated() {
         let base = vec![ip("8.8.8.8", 7777), ip("10.0.0.2", 7777)];
         assert_eq!(
-            compose_published(&base, vote("8.8.8.8"), None, PublishAddress::Plain),
+            compose_published(&base, None, vote("8.8.8.8"), None, PublishAddress::Plain),
             base
         );
     }
 
     #[test]
     fn a_changed_vote_replaces_the_entry_in_the_next_composition() {
-        let first = compose_published(&local(), vote("8.8.8.8"), None, PublishAddress::Plain);
-        let second = compose_published(&local(), vote("1.1.1.1"), None, PublishAddress::Plain);
+        let first = compose_published(&local(), None, vote("8.8.8.8"), None, PublishAddress::Plain);
+        let second =
+            compose_published(&local(), None, vote("1.1.1.1"), None, PublishAddress::Plain);
         assert_ne!(first, second);
         assert_eq!(second.last(), Some(&ip("1.1.1.1", 7777)));
         assert_eq!(second.len(), first.len());
@@ -276,6 +321,7 @@ mod publish_tests {
     fn a_shifted_grant_replaces_the_voted_extra_port() {
         let composed = compose_published(
             &local(),
+            None,
             vote("8.8.8.8"),
             Some(51_234),
             PublishAddress::Plain,
@@ -291,7 +337,8 @@ mod publish_tests {
     fn a_missing_or_same_port_grant_keeps_the_voted_local_port() {
         let base = local();
         for grant in [None, Some(7777)] {
-            let composed = compose_published(&base, vote("8.8.8.8"), grant, PublishAddress::Plain);
+            let composed =
+                compose_published(&base, None, vote("8.8.8.8"), grant, PublishAddress::Plain);
             let mut expected = base.clone();
             expected.push(ip("8.8.8.8", 7777));
             assert_eq!(composed, expected, "{grant:?}");
@@ -303,12 +350,19 @@ mod publish_tests {
     fn an_off_mode_or_unusable_vote_ignores_even_a_shifted_grant() {
         let base = local();
         assert_eq!(
-            compose_published(&base, vote("8.8.8.8"), Some(51_234), PublishAddress::Off),
+            compose_published(
+                &base,
+                None,
+                vote("8.8.8.8"),
+                Some(51_234),
+                PublishAddress::Off
+            ),
             base
         );
         assert_eq!(
             compose_published(
                 &base,
+                None,
                 vote("127.0.0.1"),
                 Some(51_234),
                 PublishAddress::Plain
@@ -325,6 +379,7 @@ mod publish_tests {
         assert_eq!(
             compose_published(
                 &duplicate,
+                None,
                 vote("8.8.8.8"),
                 Some(51_234),
                 PublishAddress::Plain
@@ -337,8 +392,13 @@ mod publish_tests {
             ip("10.0.0.3", 7777),
             ip("10.0.0.4", 7777),
         ];
-        let composed =
-            compose_published(&full, vote("8.8.8.8"), Some(51_234), PublishAddress::Plain);
+        let composed = compose_published(
+            &full,
+            None,
+            vote("8.8.8.8"),
+            Some(51_234),
+            PublishAddress::Plain,
+        );
         assert_eq!(composed.len(), MAX_ADDRESSES);
         assert_eq!(composed[..3], full[..3]);
         assert_eq!(composed[3], ip("8.8.8.8", 51_234));
@@ -348,8 +408,13 @@ mod publish_tests {
     #[test]
     fn documentation_range_votes_are_published() {
         for documentation in ["203.0.113.1", "198.51.100.7", "192.0.2.5", "2001:db8::7"] {
-            let composed =
-                compose_published(&local(), vote(documentation), None, PublishAddress::Plain);
+            let composed = compose_published(
+                &local(),
+                None,
+                vote(documentation),
+                None,
+                PublishAddress::Plain,
+            );
             assert_eq!(composed.len(), local().len() + 1, "{documentation}");
             assert!(
                 validate_transport_addresses(&composed).is_ok(),
@@ -372,10 +437,137 @@ mod publish_tests {
             "fd15:70a:510b::1",
         ] {
             assert_eq!(
-                compose_published(&local(), vote(hostile), None, PublishAddress::Plain),
+                compose_published(&local(), None, vote(hostile), None, PublishAddress::Plain),
                 local(),
                 "{hostile} must be refused"
             );
         }
+    }
+
+    /// A valid public chain candidate replaces the vote-derived extra entry:
+    /// the vote and its shifted grant never add a second extra address, and a
+    /// candidate already in the snapshot is not duplicated.
+    #[test]
+    fn a_valid_chain_candidate_replaces_the_vote_extra_entry() {
+        let outer = Some(SocketAddr::new("8.8.8.8".parse().unwrap(), 51_234));
+        let composed = compose_published(
+            &local(),
+            outer,
+            vote("1.1.1.1"),
+            Some(51_234),
+            PublishAddress::Plain,
+        );
+        let mut expected = local();
+        expected.push(ip("8.8.8.8", 51_234));
+        assert_eq!(composed, expected);
+        assert!(validate_transport_addresses(&composed).is_ok());
+        let duplicate = vec![ip("8.8.8.8", 51_234), ip("10.0.0.2", 7777)];
+        assert_eq!(
+            compose_published(
+                &duplicate,
+                outer,
+                vote("1.1.1.1"),
+                None,
+                PublishAddress::Plain
+            ),
+            duplicate
+        );
+    }
+
+    /// The cap of four holds for a chain candidate: the last local entry
+    /// yields its slot.
+    #[test]
+    fn the_cap_of_four_holds_for_a_chain_candidate() {
+        let full = vec![
+            ip("192.168.1.5", 7777),
+            ip("10.0.0.2", 7777),
+            ip("10.0.0.3", 7777),
+            ip("10.0.0.4", 7777),
+        ];
+        let outer = Some(SocketAddr::new("8.8.8.8".parse().unwrap(), 51_234));
+        let composed =
+            compose_published(&full, outer, vote("8.8.8.8"), None, PublishAddress::Plain);
+        assert_eq!(composed.len(), MAX_ADDRESSES);
+        assert_eq!(composed[..3], full[..3]);
+        assert_eq!(composed[3], ip("8.8.8.8", 51_234));
+    }
+
+    /// A TEST-NET candidate is documentation space the vote path already
+    /// admits: it is published, including the IPv6 documentation range.
+    #[test]
+    fn a_documentation_chain_candidate_is_published() {
+        let outer = SocketAddr::new("203.0.113.9".parse().unwrap(), 51_234);
+        let composed = compose_published(
+            &local(),
+            Some(outer),
+            vote("8.8.8.8"),
+            None,
+            PublishAddress::Plain,
+        );
+        assert_eq!(composed.len(), local().len() + 1);
+        assert_eq!(composed.last(), Some(&TransportAddr::Ip(outer)));
+        assert!(valid_chain_candidate(SocketAddr::new(
+            "2001:db8::9".parse().unwrap(),
+            51_234
+        )));
+    }
+
+    /// A private, shared (CGNAT), link-local, loopback or unspecified
+    /// candidate, or one with a zero port, is never published: the
+    /// vote-derived entry stays.
+    #[test]
+    fn an_invalid_chain_candidate_never_replaces_the_vote_entry() {
+        let mut expected = local();
+        expected.push(ip("8.8.8.8", 7777));
+        for refused in [
+            "10.0.0.9",
+            "172.16.0.9",
+            "192.168.0.9",
+            "100.64.0.9",
+            "169.254.9.9",
+            "127.0.0.1",
+            "0.0.0.0",
+        ] {
+            let candidate = Some(SocketAddr::new(refused.parse().unwrap(), 51_234));
+            let composed = compose_published(
+                &local(),
+                candidate,
+                vote("8.8.8.8"),
+                None,
+                PublishAddress::Plain,
+            );
+            assert_eq!(composed, expected, "{refused} must be refused");
+        }
+        let zero_port = Some(SocketAddr::new("8.8.8.8".parse().unwrap(), 0));
+        assert_eq!(
+            compose_published(
+                &local(),
+                zero_port,
+                vote("8.8.8.8"),
+                None,
+                PublishAddress::Plain
+            ),
+            expected
+        );
+    }
+
+    /// Losing the chain withdraws the candidate: the vote-derived entry
+    /// returns in the next composition.
+    #[test]
+    fn a_withdrawn_candidate_restores_the_vote_entry() {
+        let outer = Some(SocketAddr::new("8.8.8.8".parse().unwrap(), 51_234));
+        let chained = compose_published(
+            &local(),
+            outer,
+            vote("1.1.1.1"),
+            None,
+            PublishAddress::Plain,
+        );
+        let withdrawn =
+            compose_published(&local(), None, vote("1.1.1.1"), None, PublishAddress::Plain);
+        let mut expected = local();
+        expected.push(ip("1.1.1.1", 7777));
+        assert_eq!(withdrawn, expected);
+        assert_ne!(chained, withdrawn);
     }
 }

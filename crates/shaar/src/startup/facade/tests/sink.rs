@@ -208,6 +208,7 @@ async fn t3b_same_runtime_role_interleaving_keeps_actor_dht_line_role_scoped() {
             "127.0.0.1:0".parse().expect("loopback bind"),
             &[bootstrap],
         )
+        .await
         .expect("the DHT actor starts");
         let _ = started_tx.send(());
         let _ = continue_rx.await;
