@@ -155,7 +155,9 @@ pub(super) async fn start_composed_peer(
 }
 
 fn target(peer: &Peer) -> PeerTarget {
-    let address = peer.local_addr().expect("a started Peer has a bound address");
+    let address = peer
+        .local_addr()
+        .expect("a started Peer has a bound address");
     let address = if address.ip().is_unspecified() {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), address.port())
     } else {
@@ -487,8 +489,7 @@ async fn the_destination_limit_is_typed_and_checked_before_any_client_starts() {
     };
     let (transit, transit_port) = super::local_transit_listener_seed(transit_seed(2)).await;
     let (a_probe, _a_signal) = Probe::new(None);
-    let mut a =
-        start_composed_peer(A, Vec::new(), a_probe, bootstrap_address, transit_port).await;
+    let mut a = start_composed_peer(A, Vec::new(), a_probe, bootstrap_address, transit_port).await;
     assert_eq!(MAX_PEERS, 16);
     for offset in 0..MAX_PEERS {
         let destination = key(100 + u8::try_from(offset).expect("a small offset"));
@@ -550,7 +551,11 @@ async fn a_direct_peer_has_no_lookup_for_resolve() {
         matches!(error, SdkError::Peer(PeerError::NotComposed)),
         "unexpected refusal: {error}"
     );
-    assert_eq!(a.destination_count(), 0, "resolve registered no destination");
+    assert_eq!(
+        a.destination_count(),
+        0,
+        "resolve registered no destination"
+    );
     stop(&mut a).await;
 }
 
@@ -571,7 +576,10 @@ fn peer_target_conversion_and_peer_error_text_are_stable() {
         not_composed.to_string(),
         "peer: a Direct Peer has no Mainline lookup"
     );
-    assert!(not_composed.source().is_some(), "the typed cause is carried");
+    assert!(
+        not_composed.source().is_some(),
+        "the typed cause is carried"
+    );
     let not_found = SdkError::Peer(PeerError::NotFound);
     assert_eq!(
         not_found.to_string(),
@@ -583,7 +591,10 @@ fn peer_target_conversion_and_peer_error_text_are_stable() {
         lookup_failed.to_string(),
         "peer: the address record lookup failed"
     );
-    assert!(lookup_failed.source().is_some(), "the typed cause is carried");
+    assert!(
+        lookup_failed.source().is_some(),
+        "the typed cause is carried"
+    );
     let limit = SdkError::Peer(PeerError::LimitReached { limit: MAX_PEERS });
     assert_eq!(
         limit.to_string(),
