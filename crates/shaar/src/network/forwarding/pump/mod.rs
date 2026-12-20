@@ -1,3 +1,4 @@
+pub(super) mod framed;
 mod limited;
 mod rate;
 #[cfg(test)]
