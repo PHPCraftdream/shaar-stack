@@ -51,7 +51,8 @@ def checked(argv, deadline, data=None, what="setup command"):
 
 
 def ns_argv(tools, cfg, key, *argv):
-    contract.require(key in contract.SUFFIXES and cfg["ns"][key] == cfg["prefix"] + "-" + contract.SUFFIXES[key],
+    suffix = contract.SUFFIXES.get(key) or contract.CHAIN_SUFFIXES.get(key)
+    contract.require(suffix is not None and cfg["ns"].get(key) == cfg["prefix"] + "-" + suffix,
                      "foreign namespace")
     contract.require(all(type(item) is str and item.startswith("/") for item in tools.values()),
                      "tools must be absolute verified paths")
