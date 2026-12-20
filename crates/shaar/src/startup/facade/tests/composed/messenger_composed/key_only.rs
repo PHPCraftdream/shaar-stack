@@ -387,7 +387,11 @@ async fn typed_refusals_keep_direct_and_composed_missing_key_paths_distinct() {
         "unexpected outcome: {outcome:?}"
     );
     assert!(served.get() >= 1, "the walk issued a real GET");
-    assert_eq!(composed.destination_count(), 1);
+    assert_eq!(
+        composed.destination_count(),
+        0,
+        "a failed first build frees its slot"
+    );
     assert_eq!(composed.attach_count(), Some(0));
     let after_first = served.get();
     let again = timeout(WAIT, async {
@@ -405,7 +409,11 @@ async fn typed_refusals_keep_direct_and_composed_missing_key_paths_distinct() {
         "unexpected second outcome: {again:?}"
     );
     assert!(served.get() > after_first, "the second call walks again");
-    assert_eq!(composed.destination_count(), 1);
+    assert_eq!(
+        composed.destination_count(),
+        0,
+        "a failed first build frees its slot"
+    );
     assert_eq!(composed.attach_count(), Some(0));
     stop(&mut composed).await;
     timeout(WAIT, transit.close())
@@ -440,6 +448,73 @@ async fn a_direct_target_from_a_composed_peer_stays_direct_and_leaves_the_gate_z
     assert_eq!(a.attach_count(), Some(0));
     stop(&mut a).await;
     stop(&mut b).await;
+    timeout(WAIT, transit.close())
+        .await
+        .expect("the transit closes in time")
+        .expect("the transit closes");
+    drop(bootstrap);
+}
+
+#[tokio::test]
+async fn failed_first_builds_never_exhaust_the_destination_bound() {
+    const A: u8 = 76;
+    const MISSING_A: u8 = 99;
+    const MISSING_B: u8 = 100;
+    // Fifteen reserved slots leave exactly two free slots under MAX_PEERS.
+    const RESERVED: [u8; 15] = [77, 78, 79, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 101, 102];
+    let (mut bootstrap, bootstrap_address) = bootstrap_loopback().await;
+    let (transit, transit_port) = super::super::local_transit_listener_seed(transit_seed(14)).await;
+    let (a_probe, _a_signal) = Probe::new(None);
+    let mut peer_a =
+        start_composed_peer(A, Vec::new(), a_probe, bootstrap_address, transit_port).await;
+    for tag in RESERVED {
+        peer_a
+            .reserve_destination(key(tag))
+            .expect("a reserved destination registers below the bound");
+    }
+    assert_eq!(MAX_PEERS, 16);
+    assert_eq!(peer_a.destination_count(), MAX_PEERS - 1);
+    let served_a = std::cell::Cell::new(0_u32);
+    let first = timeout(WAIT, async {
+        tokio::select! {
+            result = peer_a.connect(PeerTarget::by_key(key(MISSING_A))) => result,
+            _ = empty_server(&mut bootstrap, key(MISSING_A).as_bytes(), &served_a) => {
+                unreachable!("the empty responder serves until the connect resolves")
+            }
+        }
+    })
+    .await
+    .expect("the first missing-key connect resolves in time");
+    assert!(
+        matches!(&first, Err(SdkError::Peer(PeerError::NotFound))),
+        "the first missing key answers NotFound, never LimitReached: {first:?}"
+    );
+    assert_eq!(
+        peer_a.destination_count(),
+        MAX_PEERS - 1,
+        "the failed first build freed its slot"
+    );
+    let served_b = std::cell::Cell::new(0_u32);
+    let second = timeout(WAIT, async {
+        tokio::select! {
+            result = peer_a.connect(PeerTarget::by_key(key(MISSING_B))) => result,
+            _ = empty_server(&mut bootstrap, key(MISSING_B).as_bytes(), &served_b) => {
+                unreachable!("the empty responder serves until the connect resolves")
+            }
+        }
+    })
+    .await
+    .expect("the second missing-key connect resolves in time");
+    assert!(
+        matches!(&second, Err(SdkError::Peer(PeerError::NotFound))),
+        "the second missing key also answers NotFound: {second:?}"
+    );
+    assert_eq!(
+        peer_a.destination_count(),
+        MAX_PEERS - 1,
+        "both failed first builds freed their slots"
+    );
+    stop(&mut peer_a).await;
     timeout(WAIT, transit.close())
         .await
         .expect("the transit closes in time")

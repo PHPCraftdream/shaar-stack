@@ -229,7 +229,10 @@ impl Peer {
     /// through the live Server's native stack, native only. A Direct
     /// destination that went away answers [`PeerError::PeerDown`], and the
     /// next open rebuilds its lane (the peer may have come back); a key-only
-    /// destination's errors stay `SdkError::Forward(..)`. A new destination
+    /// destination's errors stay `SdkError::Forward(..)`. A first build that
+    /// fails (a lookup without a record, a failed lookup, a failed start) frees
+    /// the destination slot again before the error returns, so failed dials
+    /// never exhaust [`MAX_PEERS`]. A new destination
     /// beyond [`MAX_PEERS`] is refused with [`PeerError::LimitReached`] before
     /// its lane starts. A stop request refuses new opens with
     /// [`SdkError::Closed`], and an open waiting for room in a lane's bounded
@@ -261,30 +264,11 @@ impl Peer {
                         if let Some(ended) = ended {
                             let _ = ended.await;
                         }
-                        let client = match target.address() {
-                            Some(address) => LaneClient::Direct(
-                                start_client(&self.identity, target.key(), address)
-                                    .await
-                                    .map_err(|error| {
-                                        if peer_down(&error) {
-                                            SdkError::Peer(PeerError::PeerDown)
-                                        } else {
-                                            error
-                                        }
-                                    })?,
-                            ),
-                            None => {
-                                let addresses = self.resolve_addresses(target.key()).await?;
-                                let stack = self.stack.clone().ok_or(SdkError::Closed)?;
-                                LaneClient::Attached(
-                                    AttachedClient::start(
-                                        stack,
-                                        self.address,
-                                        target.key(),
-                                        addresses,
-                                    )
-                                    .await?,
-                                )
+                        let client = match self.build_lane_client(target).await {
+                            Ok(client) => client,
+                            Err(error) => {
+                                self.forget_failed_lane(&lane, target.key());
+                                return Err(error);
                             }
                         };
                         let (opens, commands) = mpsc::channel(LANE_QUEUE);
@@ -473,6 +457,60 @@ impl Peer {
         lanes.by_key.insert(key, Arc::clone(&lane));
         lanes.order.push(Arc::clone(&lane));
         Ok(lane)
+    }
+
+    /// Builds the lane client of a first-time target: a Direct Client for a
+    /// Direct target, or the attached Client role after one record lookup for
+    /// a key-only target. The caller forgets the lane slot when this fails.
+    async fn build_lane_client(&self, target: PeerTarget) -> Result<LaneClient, SdkError> {
+        match target.address() {
+            Some(address) => Ok(LaneClient::Direct(
+                start_client(&self.identity, target.key(), address)
+                    .await
+                    .map_err(|error| {
+                        if peer_down(&error) {
+                            SdkError::Peer(PeerError::PeerDown)
+                        } else {
+                            error
+                        }
+                    })?,
+            )),
+            None => {
+                let addresses = self.resolve_addresses(target.key()).await?;
+                let stack = self.stack.clone().ok_or(SdkError::Closed)?;
+                Ok(LaneClient::Attached(
+                    AttachedClient::start(stack, self.address, target.key(), addresses).await?,
+                ))
+            }
+        }
+    }
+
+    /// Forgets a destination whose FIRST build failed before the lane
+    /// obtained a handle; otherwise the slot would stay registered forever
+    /// with no handle and no join, and failed dials to momentarily down
+    /// peers would exhaust [`MAX_PEERS`]. The removal is safe against
+    /// [`Peer::wait`]: `wait` walks `Lanes::order` through `self.next`, but
+    /// it takes `&mut self` and so cannot run concurrently with this
+    /// `connect(&self)`; the lane-map lock below is the only concurrent
+    /// reader of the maps. The lane is dropped from BOTH maps only when it
+    /// is provably unused: under the lane-map lock it has no installed
+    /// handle, no stored join, and exactly THREE strong holders — the
+    /// `by_key` entry, the `order` entry and this call's own clone. A
+    /// concurrent connect for the same key holds a fourth clone while it
+    /// waits on the lane's starting lock, so it keeps the lane and the slot
+    /// until its own failure. A lane whose build SUCCEEDED and later ended
+    /// is never forgotten here.
+    fn forget_failed_lane(&self, lane: &Arc<Lane>, key: PeerKey) {
+        let used = lane.current().is_some()
+            || lane.join.lock().expect("the peer lane join lock").is_some();
+        let mut lanes = self.lanes.lock().expect("the peer lane map lock");
+        if used || Arc::strong_count(lane) != 3 {
+            return;
+        }
+        lanes.by_key.remove(&key);
+        lanes
+            .order
+            .retain(|registered| !Arc::ptr_eq(registered, lane));
     }
 
     /// Takes the next registered lane, if any; the index advances before the
