@@ -1,6 +1,7 @@
-//! The attached Client role (MES-1b): one live Server A dials a second live
-//! Server B through A's own native stack, with the attach guard gating A's
-//! close and the sessions charged to A's one admission pool.
+// The attached Client role (MES-1b): one live Server A dials a second live
+// Server B through A's own native stack, with the attach guard gating A's
+// close and the sessions charged to A's one admission pool. Included into the
+// test module of `attached.rs`, so no inner doc comment is allowed here.
 
 use std::future::Future;
 use std::pin::Pin;

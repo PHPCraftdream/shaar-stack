@@ -616,6 +616,9 @@ mod tests {
             .expect("transit B closes cleanly");
     }
 
-    #[path = "../../tests/attached_role_cases.rs"]
-    mod attached_role_cases;
+    // Included, not `#[path]`: a path inside this inline module resolves through
+    // the absent `attached/tests/` directory, which a Linux open refuses.
+    mod attached_role_cases {
+        include!("tests/attached_role_cases.rs");
+    }
 }
