@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 //! The SDK in two functions: a Server with an in-process handler, a Client that reaches it by
-//! the Server's key, and one exact exchange (direct shape, loopback); and a Direct messenger
+//! the Server's key, and one exact exchange (direct shape, loopback); and a messenger
 //! Peer with one Server start, N destination connects, and one joined stop.
 //!
 //! The tests of `shaar` compile and run this file verbatim
@@ -57,10 +57,11 @@ pub async fn echo() -> Result<String, SdkError> {
     Ok(reply)
 }
 
-/// Runs one Direct messenger Peer: one `Server::builder(..).build()` and start,
+/// Runs one messenger Peer: one `Server::builder(..).build()` and start,
 /// N `connect` opens (one lazily started Client per distinct target), and one
-/// joined stop. A composed Server would refuse `connect` with
-/// `SdkError::Peer(PeerError::ComposedUnsupported)`; this example is Direct.
+/// joined stop. This example uses the Direct shape; a composed Peer accepts the
+/// same Direct targets and its `resolve` looks a key's record up through its
+/// own composed Server.
 pub async fn messenger(targets: Vec<PeerTarget>) -> Result<(), SdkError> {
     // The inbound allowlist is the caller's: exactly the supplied target keys, which is
     // what makes this identity reachable — connecting out admits nobody by itself.

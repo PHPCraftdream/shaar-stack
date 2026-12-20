@@ -154,12 +154,16 @@ const TRACKED_CLIENT: u8 = 0xEF;
 const TRACKED_TRANSIT: u8 = 0xF0;
 
 async fn local_transit_listener(seed: u8) -> (YggTransport, u16) {
+    local_transit_listener_seed([seed; 32]).await
+}
+
+async fn local_transit_listener_seed(seed: [u8; 32]) -> (YggTransport, u16) {
     for _ in 0..50 {
         let reservation = TcpListener::bind(loopback()).await.unwrap();
         let port = reservation.local_addr().unwrap().port();
         drop(reservation);
         let config = YggConfig {
-            seed: [seed; 32],
+            seed,
             listen: vec![format!("tcp://127.0.0.1:{port}")],
             peers: Vec::new(),
             allowed_public_keys: Vec::new(),
@@ -352,6 +356,7 @@ fn assert_target_validation(error: SdkError, kind: ValidationKind) {
 
 mod instances;
 mod messenger;
+mod messenger_composed;
 mod replacement;
 mod tracked_open;
 mod weighted;

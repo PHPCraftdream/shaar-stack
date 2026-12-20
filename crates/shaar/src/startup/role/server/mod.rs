@@ -26,7 +26,7 @@ use crate::startup::facade::{
     BudgetError, SdkError, ServerBudget, attach_config_budget, attach_sdk_config_budget,
 };
 use crate::startup::preflight::{preflight_server, resolve::resolve_for_role};
-use crate::startup::resources::SharedResourcesStart;
+use crate::startup::resources::{SharedResources, SharedResourcesStart};
 #[cfg(test)]
 use crate::startup::role::{RoleEvent, RoleEventLog};
 use crate::startup::role::{RoleOptions, StreamHandler, server_close};
@@ -243,6 +243,17 @@ impl ServerRole {
         match &self.phase {
             ServerPhase::Admitted(parts) | ServerPhase::Live(parts) => {
                 parts.endpoint.as_ref().map(SignaledEndpoint::local_addr)
+            }
+            _ => None,
+        }
+    }
+
+    /// Clone of the retained composition handle while the role is admitted or
+    /// live; `None` before admission and after close.
+    pub(crate) fn shared_resources(&self) -> Option<SharedResources> {
+        match &self.phase {
+            ServerPhase::Admitted(parts) | ServerPhase::Live(parts) => {
+                Some(parts.resources.clone())
             }
             _ => None,
         }

@@ -24,6 +24,7 @@ use crate::config::{PublishAddress, ServerConfig};
 use crate::identity::{AddressKey, Identity};
 use crate::network::observe::{LogSink, SinkContext, SinkHandle};
 use crate::network::{Endpoint, ForwardError, Limits, NetworkError, ServeReport, ServiceStream};
+use crate::startup::resources::SharedResources;
 use crate::startup::role::server::dispatch::{
     AdmittedSession, Dispatcher, ServicePlan, admit_or_reject,
 };
@@ -138,7 +139,7 @@ impl Server {
                 return Err(SdkError::Budget(BudgetError::SinkFreeRunThreadsInstalled));
             }
             let mut shutdown = std::pin::pin!(shutdown);
-            return self.drive(&mut shutdown, |_| {}).await;
+            return self.drive(&mut shutdown, |_, _| {}).await;
         }
         let mut running = self.start().await?;
         let role_result = tokio::select! {
@@ -166,10 +167,12 @@ impl Server {
                 key: address,
                 explicit_weight,
             },
-            move |stop, mut ready: Ready<Option<SocketAddr>>| async move {
+            move |stop, mut ready: Ready<ServerReady>| async move {
                 let mut stop = std::pin::pin!(stop.wait());
                 let outcome = self
-                    .drive(&mut stop, |bound| ready.announce(Ok(bound)))
+                    .drive(&mut stop, |bound, resources| {
+                        ready.announce(Ok(ServerReady { bound, resources }))
+                    })
                     .await;
                 match outcome {
                     // A start failure goes to the waiting `start` call.
@@ -188,7 +191,7 @@ impl Server {
     async fn drive(
         self,
         shutdown: &mut Pin<&mut impl Future<Output = ()>>,
-        ready: impl FnOnce(Option<SocketAddr>),
+        ready: impl FnOnce(Option<SocketAddr>, Option<SharedResources>),
     ) -> Result<(), SdkError> {
         let Server {
             mut config,
@@ -245,7 +248,7 @@ async fn composed(
     address_key: Option<&AddressKey>,
     budget: Option<ServerBudget>,
     shutdown: &mut Pin<&mut impl Future<Output = ()>>,
-    ready: impl FnOnce(Option<SocketAddr>),
+    ready: impl FnOnce(Option<SocketAddr>, Option<SharedResources>),
 ) -> Result<(), SdkError> {
     let limits = Limits::new(MAX_SESSIONS).map_err(SdkError::Network)?;
     // The budget was attached once in `from_config` (or by the builder); hand it to the
@@ -272,7 +275,7 @@ async fn composed(
     };
     let mut primary = match started {
         Some(Ok(())) => {
-            ready(role.native_addr());
+            ready(role.native_addr(), role.shared_resources());
             role.run(shutdown).await.err()
         }
         Some(Err(error)) => Some(error),
@@ -298,7 +301,7 @@ async fn direct(
     service: Service,
     budget: Option<ServerBudget>,
     shutdown: &mut Pin<&mut impl Future<Output = ()>>,
-    ready: impl FnOnce(Option<SocketAddr>),
+    ready: impl FnOnce(Option<SocketAddr>, Option<SharedResources>),
 ) -> Result<(), SdkError> {
     let limits = Limits::new(MAX_SESSIONS).map_err(SdkError::Network)?;
     let allow_network = allow.to_network();
@@ -320,7 +323,7 @@ async fn direct(
         .map(ServerBudget::activate)
         .transpose()
         .map_err(SdkError::Budget)?;
-    ready(Some(endpoint.local_addr()));
+    ready(Some(endpoint.local_addr()), None);
     let outcome = accept_loop(&mut endpoint, &dispatcher, shutdown).await;
     drop(activation);
     endpoint.close().await;
@@ -418,7 +421,15 @@ fn spawn_admitted(
 #[derive(Debug)]
 pub struct RunningServer {
     address: PeerKey,
-    running: Running<Option<SocketAddr>>,
+    running: Running<ServerReady>,
+}
+
+/// What a started Server announces: its bound native address and, for a
+/// composed Server, the retained composition handle that [`Peer::resolve`]
+/// looks address records up through.
+struct ServerReady {
+    bound: Option<SocketAddr>,
+    resources: Option<SharedResources>,
 }
 
 impl RunningServer {
@@ -429,7 +440,13 @@ impl RunningServer {
 
     /// The native (QUIC) socket address; a wildcard IP means all interfaces.
     pub fn local_addr(&self) -> Option<SocketAddr> {
-        self.running.ready
+        self.running.ready.bound
+    }
+
+    /// Crate-internal handle to the Server's composition resources for the
+    /// facade's lookup; `None` for a Direct Server.
+    pub(in crate::startup::facade) fn resources(&self) -> Option<&SharedResources> {
+        self.running.ready.resources.as_ref()
     }
 
     /// Stops the Server and waits for its ordered shutdown.

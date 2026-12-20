@@ -1,4 +1,4 @@
-//! The Direct messenger facade: one started [`Server`] plus one lazily started
+//! The messenger facade: one started [`Server`] plus one lazily started
 //! Direct [`Client`] for each distinct destination, with a single joined stop.
 //!
 //! [`Peer::start`] starts the caller's Server through the shared generation and
@@ -13,19 +13,27 @@
 //! allowlist of the Server: the Server has already started with the caller's
 //! list, which this module never reads or edits.
 //!
+//! A composed Server is accepted: its Direct targets dial through the Direct
+//! Clients above, and [`Peer::resolve`] looks a key's address record up through
+//! the Server's own live composition, returning the record's native candidate
+//! addresses as Direct targets. The resolved address dials only the Direct
+//! lane: key-directed punching, relay negotiation and Yggdrasil standby for
+//! the dialed leg are not part of this step; the attached-client role of later
+//! leaves adds them. A Direct Peer has no network object, so [`Peer::resolve`]
+//! answers [`PeerError::NotComposed`].
+//!
 //! A control task per destination owns the mutable join handle of its Client,
 //! so callers may open streams to different destinations concurrently while
 //! `request_stop` stays synchronous. Its open queue is bounded and its stop
-//! signal is separate, so a full queue never delays a stop. A composed Server
-//! is refused by `connect` before any I/O: this slice supports Direct targets
-//! only.
+//! signal is separate, so a full queue never delays a stop.
 //!
-//! Error selection: the two refusals of this slice (a composed Peer and the
-//! destination limit) share ONE carried type, [`PeerError`], reachable as
-//! [`SdkError::Peer`]. They are both Peer-level precondition failures, not
-//! configuration, network or forwarding failures, and a caller must be able to
-//! tell them apart from a failed open; one small enum keeps that decision
-//! explicit without adding a second error carrier.
+//! Error selection: the Peer-level outcomes (the destination limit, a Direct
+//! Peer asked to resolve, a lookup without a record and a lookup that ended
+//! without an answer) share ONE carried type, [`PeerError`], reachable as
+//! [`SdkError::Peer`]. They are Peer-level outcomes, not configuration, network
+//! or forwarding failures, and a caller must be able to tell them apart from a
+//! failed open; one small enum keeps that decision explicit without adding a
+//! second error carrier.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -38,10 +46,13 @@ use tokio::task::JoinHandle;
 
 use super::Server;
 use crate::identity::Identity;
+use crate::native_discovery::RecordError;
+use crate::native_discovery::runtime::owner::{LOOKUP_BOUND, ResolveError, RuntimeError};
 use crate::network::ForwardError;
 use crate::startup::facade::{
     Client, Network, OpenedStream, PeerKey, RunningClient, RunningServer, SdkError,
 };
+use iroh_base::EndpointId;
 
 /// The most distinct destination Clients one Peer holds.
 ///
@@ -49,12 +60,15 @@ use crate::startup::facade::{
 /// Client is built or started, so reaching it performs no network I/O.
 pub const MAX_PEERS: usize = 16;
 
-/// Why a [`Peer`] refused a destination before any I/O.
+/// Why a [`Peer`] refused a connect or could not resolve a key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PeerError {
-    /// The Peer's own Server is composed; only Direct targets are supported in
-    /// this slice.
-    ComposedUnsupported,
+    /// A Direct Peer has no Mainline lookup for [`Peer::resolve`].
+    NotComposed,
+    /// The looked-up key has no published address record.
+    NotFound,
+    /// The address record lookup ended without an answer.
+    LookupFailed,
     /// The Peer already holds [`MAX_PEERS`] distinct destination Clients.
     LimitReached {
         /// The bound that was reached; always [`MAX_PEERS`].
@@ -65,9 +79,9 @@ pub enum PeerError {
 impl fmt::Display for PeerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::ComposedUnsupported => {
-                f.write_str("only Direct targets are supported by a composed Peer in this slice")
-            }
+            Self::NotComposed => f.write_str("a Direct Peer has no Mainline lookup"),
+            Self::NotFound => f.write_str("no address record was found for the key"),
+            Self::LookupFailed => f.write_str("the address record lookup failed"),
             Self::LimitReached { limit } => {
                 write!(
                     f,
@@ -110,7 +124,7 @@ impl From<(PeerKey, SocketAddr)> for PeerTarget {
     }
 }
 
-/// One started Server acting as a Direct messenger peer.
+/// One started Server acting as a messenger peer.
 ///
 /// `connect` takes `&self`, so distinct destinations may be opened concurrently.
 /// `request_stop` and `wait` take `&mut self`, so they never race a shared open.
@@ -181,18 +195,15 @@ impl Peer {
     /// The first call for a distinct key builds and starts one Direct Client
     /// with a clone of this Peer's identity; later calls reuse it, and a later
     /// target with the same key keeps the first registered address. Concurrent
-    /// calls for the same destination share that one Client. A composed Peer is
-    /// refused with [`PeerError::ComposedUnsupported`] before any I/O, and a
-    /// new destination beyond [`MAX_PEERS`] is refused with
+    /// calls for the same destination share that one Client. Both Direct and
+    /// composed Peers accept a Direct target; a composed Peer dials only the
+    /// Direct lane. A new destination beyond [`MAX_PEERS`] is refused with
     /// [`PeerError::LimitReached`] before its Client starts. A stop request
     /// refuses new opens with [`SdkError::Closed`], and an open waiting for
     /// room in a lane's bounded queue ends with [`SdkError::Closed`] when the
     /// stop arrives. cancel-safe: NO — cancellation abandons the caller's
     /// result; the destination may still observe the open.
     pub async fn connect(&self, target: PeerTarget) -> Result<OpenedStream, SdkError> {
-        if !self.direct {
-            return Err(SdkError::Peer(PeerError::ComposedUnsupported));
-        }
         if self.stopping.load(Ordering::SeqCst) {
             return Err(SdkError::Closed);
         }
@@ -220,6 +231,60 @@ impl Peer {
             .await
             .map_err(|_| SdkError::Closed)?;
         answer.await.map_err(|_| SdkError::Closed)?
+    }
+
+    /// Resolves `key`'s address record through this Peer's own Server composition.
+    ///
+    /// A composed Peer asks the Mainline lookup of its Server's live composition
+    /// once, with one absolute deadline at the existing lookup bound, and returns
+    /// the record's native candidate addresses as Direct targets in record order;
+    /// private and loopback addresses are returned like any other. A Direct Peer
+    /// has no network object and answers [`PeerError::NotComposed`]; a key without
+    /// a record answers [`PeerError::NotFound`]; a lookup that ends without an
+    /// answer answers [`PeerError::LookupFailed`]; a stopped Peer or a closed
+    /// Server answers [`SdkError::Closed`]. The lookup registers no destination
+    /// lane, holds no lock across an await and never publishes or withdraws a
+    /// record. The returned targets dial only the Direct lane: key-directed
+    /// punching, relay negotiation and Yggdrasil standby for the dialed leg are
+    /// not part of this step. cancel-safe: NO — cancellation abandons the caller's
+    /// result.
+    pub async fn resolve(&self, key: PeerKey) -> Result<Vec<PeerTarget>, SdkError> {
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err(SdkError::Closed);
+        }
+        if self.direct {
+            return Err(SdkError::Peer(PeerError::NotComposed));
+        }
+        let Some(resources) = self
+            .server
+            .as_ref()
+            .and_then(RunningServer::resources)
+            .cloned()
+        else {
+            return Err(SdkError::Closed);
+        };
+        let endpoint =
+            EndpointId::from_bytes(key.as_bytes()).expect("a PeerKey is an endpoint key");
+        let deadline = tokio::time::Instant::now() + LOOKUP_BOUND;
+        match resources.resolve_until(endpoint, false, deadline).await {
+            Ok(resolved) => {
+                let targets: Vec<PeerTarget> = resolved
+                    .addresses()
+                    .iter()
+                    .map(|address| PeerTarget::direct(key, *address))
+                    .collect();
+                if targets.is_empty() {
+                    Err(SdkError::Peer(PeerError::NotFound))
+                } else {
+                    Ok(targets)
+                }
+            }
+            Err(RuntimeError::Closed) => Err(SdkError::Closed),
+            Err(RuntimeError::Resolve(
+                ResolveError::Policy(RecordError::CacheMiss) | ResolveError::CacheMissAfterGrowth,
+            )) => Err(SdkError::Peer(PeerError::NotFound)),
+            Err(_) => Err(SdkError::Peer(PeerError::LookupFailed)),
+        }
     }
 
     /// Asks the Server and every destination Client to stop, synchronously and
