@@ -29,7 +29,7 @@ MAPPED = {**DNAT, "net": "mapped", "nat": "cone", "norelay": True, "dht_observed
           "ygg_client_blocked": True}
 # Chain group (leaf D): the same relay-less stateful cone pair, but the Server sits one hop deeper behind inner router R1,
 # which sits behind outer router R2 (203.0.113.2) on its own 10.0.3.0/24 link; the Client side is unchanged. "gateway" is
-# the OUTER router's answer and "chain" names the (R1, R2) responder profiles ("none" = true silence). The signed record
+# the OUTER router's answer and "chain" names the (R1, R2) responder profiles ("none" = true silence: no socket, no answer). The signed record
 # carries the outer tuple only when the whole chain is mapped. No DHT vote stamping: the mapping comes from the gateways.
 CHAIN = {**DNAT, "net": "mapped", "nat": "cone", "norelay": True, "publish": "plain", "ygg_client_blocked": True,
          "server_ns": "srv"}

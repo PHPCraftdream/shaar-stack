@@ -247,7 +247,8 @@ class Run:
                                             require_nat=client_side and net in ("nat", "failover", "recover"),
                                             require_drop=client_side and net == "blocked",
                                             immutable_reference=self.shifted_rule_reference if router == "rtr_b" and hasattr(self, "shifted_rule_reference") else None)
-            observe.verify_zero(watched[router], router)
+            if not (self.spec.get("chain") is not None and router in ("rtr_b", "rtr_c")):
+                observe.verify_zero(watched[router], router)  # the bounded chain walk is judged by verdicts.no_outside_contact
         self.ev["kernel"] = report
         self.ev["forwarded_bytes"] = sum(item["quota_used"] for item in report.values())
 
@@ -321,7 +322,7 @@ class Run:
 
     def start_chain_gateway(self, router, profile):
         """Chain cases: one privileged gateway per Server-side router, started before the Server and reaped after
-        it, never counted among the unprivileged identities; `none` is the honest silent hop (no responder)."""
+        it, never counted among the unprivileged identities; `none` is the honest silent hop (a responder process that opens no socket)."""
         listen, wan, behind = contract.CHAIN_GATEWAYS[router]
         argv = kernel.ns_argv(self.tools, self.cfg, router, self.tools["python"], "-I", str(GATEWAY),
                               "--nonce", self.nonce, "--prefix", self.cfg["prefix"], "--nft", self.tools["nft"],

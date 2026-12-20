@@ -536,6 +536,26 @@ class ChainObservationTests(unittest.TestCase):
                     self.assertTrue(all(last_traffic < index < labels.index("rules")
                                         for index, label in enumerate(labels) if label == "rezero"))
 
+    def test_the_end_of_case_kernel_check_lets_only_the_server_side_chain_routers_carry_the_walk(self):
+        """Dispatch 2 review D8 (F1): verify_kernel ran the all-zero check before the bounded-walk oracle could see it."""
+        walk = {"rtr_a": {}, "rtr_b": {"outside_fwd": 1, "udp53": 1}, "rtr_c": {"outside_fwd": 2, "udp53": 2}}
+        for case, observed, passes in (("chain-full-signal", walk, True),
+                                       ("chain-full-signal", {**walk, "rtr_a": {"outside_fwd": 1}}, False),
+                                       ("native-signal", {"rtr_a": {}, "rtr_b": {"outside_fwd": 1, "udp53": 1}}, False)):
+            with self.subTest(case=case, passes=passes):
+                run = chain_run()
+                run.case, run.spec, run.purpose, run.limit = case, contract.CASES[case], "product", lambda seconds: 99
+                with mock.patch.object(runcase.kernel, "snapshot", lambda cfg, tools, router, deadline: {}), \
+                        mock.patch.object(runcase.observe, "read",
+                                          lambda cfg, tools, router, deadline: {name: observed[router].get(name, 0) for name in observe.COUNTERS}), \
+                        mock.patch.object(runcase.network, "verify", lambda *args, **kwargs: {"quota_used": 0}):
+                    if passes:
+                        run.verify_kernel({router: {} for router in observed})
+                        self.assertEqual(run.ev["forwarded_bytes"], 0)
+                    else:
+                        with self.assertRaises(ValueError):
+                            run.verify_kernel({router: {} for router in observed})
+
     def test_failure_diagnostics_cover_every_router_of_the_case(self):
         cfg = {"ns": {name: "snaabbcc-" + suffix for name, suffix in contract.CHAIN_SUFFIXES.items()}}
         with tempfile.TemporaryDirectory() as directory, \

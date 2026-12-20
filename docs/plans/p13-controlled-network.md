@@ -128,7 +128,7 @@ Notes on the oracles.
   destinations. Before each case the exact installed rules are proven live by known probes
   to TEST-NET-1 `192.0.2.77` (a destination no namespace routes or answers), then the
   table is reinstalled with zero counters. The case fails if any observation counter is
-  nonzero at the end. Limits: IPv4 only (IPv6 forwarding is separately dropped and counted);
+  nonzero at the end, except the bounded TTL-limited chain walk at the two Server-side routers of the `chain` group (see its amendment). Limits: IPv4 only (IPv6 forwarding is separately dropped and counted);
   products running in the WAN namespace have no route out at all, so their attempts are
   prevented rather than counted; traffic that never leaves a host namespace is not seen.
 - **Rule dependencies.** `nft --check` of every generated ruleset (now 53: the 48 case
@@ -189,7 +189,7 @@ Notes on the oracles.
   public endpoints it knows. The outcome is recorded (`pass` or `fail` with receipts) and
   never decides a product verdict; a miss means the fixture could not show a punched path in
   that run.
-- **The relay-configured A5 cones stay unflipped after L4b.** `dnat-cone-relay-*` drop the Client's DHT answers and publish no reflexive address, so neither side has a candidate to exchange over the carrier link, and they block Ygg; fail closed is still the expected behavior and the regression control for a config that names a relay without any reflexive source. The L4b proof is the `dnat-cone-relaypunch-*` pair in the `punch` dispatch group (five product cases, 28 MiB allocated).
+- **The relay-configured A5 cones stay unflipped after L4b.** `dnat-cone-relay-*` drop the Client's DHT answers and publish no reflexive address, so neither side has a candidate to exchange over the carrier link, and they block Ygg; fail closed is still the expected behavior and the regression control for a config that names a relay without any reflexive source. The L4b proof is the `dnat-cone-relaypunch-*` pair in the `punch` dispatch group (seven product cases, 36 MiB allocated).
 - **Stateful gateway for the punch group.** The `dnat-cone-norelay-*`, `relaypunch` and `dhtdrop` cases
   drop UDP addressed to the router itself on input (counter `hole_in`, rule `p13-stateful-in`),
   as a gateway firewall does. Without it, dispatch 43742025339 (preserved) failed with both
@@ -554,7 +554,7 @@ The client now maps through R1, and R1 maps through R2: R1's grant is a private 
 
 **Namespace accounting.** The seven-namespace bound holds: WAN host, Router A, Client A, R2, R1, Server S are six namespaces, plus the WAN bridge role, = 7. The off-router calibration namespace of the base address table is NOT instantiated in the `chain` group; its freed slot hosts inner router R1. This is a stated reading of the bound (per-group instantiation of roles, with the calibration namespace treated as a control of the `base` group's tables, not a per-case requirement) and is open to the owner's correction; if the owner requires the calibration control in every group, the serial chain does not fit the bound without dropping another role.
 
-**Responder profiles and cases.** The fixture gateway gains per-router responder profiles: `pcp` (the existing behavior), `natpmp`, `upnp`, and `none` — true silence, no responder process at all, not a simulated refusal. The four product cases, oracles written before any run:
+**Responder profiles and cases.** The fixture gateway gains per-router responder profiles: `pcp` (the existing behavior), `natpmp`, `upnp`, and `none` — true silence: a responder process runs but opens no socket and answers nothing, not a simulated refusal. The four product cases, oracles written before any run:
 
 | Case | Profiles (R1 / R2) | Acceptance (all exact) |
 | --- | --- | --- |
