@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 use tokio::time::Instant;
 
 use super::super::standby_tests::block::GateSnapshot;
-use super::{AcceptLog, LegTrace, PathRow, Side, elapsed_ms};
+use super::{AcceptLog, Checkpoint, LegTrace, PathRow, Side, elapsed_ms};
 
 pub(super) fn render_rows(rows: &[PathRow], out: &mut String) {
     for (index, row) in rows.iter().enumerate() {
@@ -16,6 +16,50 @@ pub(super) fn render_rows(rows: &[PathRow], out: &mut String) {
         }
         row.render(out);
     }
+}
+
+/// Renders the initial connection's paths, or `null` when it was not observed.
+pub(super) fn render_initial(rows: Option<&[PathRow]>, out: &mut String) {
+    match rows {
+        Some(rows) => {
+            out.push('[');
+            render_rows(rows, out);
+            out.push(']');
+        }
+        None => out.push_str("null"),
+    }
+}
+
+/// Renders a connection's close reason as a string, or `null` while it is open.
+pub(super) fn render_reason(reason: Option<&str>, out: &mut String) {
+    match reason {
+        Some(reason) => out.push_str(&format!("{reason:?}")),
+        None => out.push_str("null"),
+    }
+}
+
+/// One checkpoint object: it closes exactly the brace it opened.
+pub(super) fn render_checkpoint(checkpoint: &Checkpoint, out: &mut String) {
+    let _ = write!(
+        out,
+        "{{\"phase\":{:?},\"at_ms\":{:.3},\"gate\":",
+        checkpoint.phase.label(),
+        checkpoint.at_ms
+    );
+    render_gate(&checkpoint.gate, out);
+    out.push_str(",\"client_paths\":[");
+    render_rows(&checkpoint.client, out);
+    out.push_str("],\"server_paths\":[");
+    render_rows(&checkpoint.server, out);
+    out.push_str("],\"initial_paths\":");
+    render_initial(checkpoint.initial.as_deref(), out);
+    out.push_str(",\"client_close_reason\":");
+    render_reason(checkpoint.client_close.as_deref(), out);
+    out.push_str(",\"server_close_reason\":");
+    render_reason(checkpoint.server_close.as_deref(), out);
+    out.push_str(",\"initial_close_reason\":");
+    render_reason(checkpoint.initial_close.as_deref(), out);
+    out.push('}');
 }
 
 pub(super) fn render_gate(gate: &Option<GateSnapshot>, out: &mut String) {
