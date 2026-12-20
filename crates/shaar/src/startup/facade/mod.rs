@@ -23,7 +23,7 @@ mod client;
 mod peers;
 mod runtime;
 pub(crate) use runtime::layout_for_total;
-mod server;
+pub(in crate::startup) mod server;
 
 #[cfg(test)]
 mod tests;

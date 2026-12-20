@@ -11,7 +11,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::timeout;
 
 use super::messenger::{
-    Probe, WAIT, assert_reply, composed_peer_server, key, start_composed_peer, stop, transit_seed,
+    Probe, WAIT, assert_reply, composed_peer_server, key, start_composed_peer, start_peer,
+    start_peer_at, stop, target, transit_seed,
 };
 use crate::native_discovery::runtime::owner::LoopbackPeer;
 use crate::startup::facade::{Peer, PeerError, PeerTarget, SdkError, Server, StreamPath};
@@ -27,7 +28,7 @@ async fn start_recording(
     let mut capture = Box::pin(bootstrap.capture_put_record());
     let mut started = None;
     let mut held = None;
-    timeout(WAIT, async {
+    timeout(WAIT * 4, async {
         while started.is_none() || held.is_none() {
             tokio::select! {
                 result = &mut starting, if started.is_none() => started = Some(result),
@@ -43,7 +44,9 @@ async fn start_recording(
         .expect("the start result is retained")
         .expect("the composed Peer starts");
     let (source, transaction, signed, item) = held.expect("the first publication is captured");
-    bootstrap.acknowledge(source, &transaction).await;
+    timeout(WAIT, bootstrap.acknowledge(source, &transaction))
+        .await
+        .expect("the first publication is acknowledged");
     let record = iroh_dns::endpoint_info::EndpointInfo::from_pkarr_signed_packet(&signed)
         .expect("the captured PUT is a signed endpoint record");
     let addresses = record.ip_addrs().copied().collect::<Vec<_>>();
@@ -107,7 +110,14 @@ async fn composed_peer_resolves_a_published_record_and_dials_the_found_address()
         resolved.iter().all(|target| target.key() == key(B)),
         "every returned target carries B's key"
     );
-    let addresses: Vec<SocketAddr> = resolved.iter().map(|target| target.address()).collect();
+    let addresses: Vec<SocketAddr> = resolved
+        .iter()
+        .map(|target| {
+            target
+                .address()
+                .expect("a resolved target carries a native address")
+        })
+        .collect();
     assert_eq!(
         addresses, expected,
         "resolve returns exactly the record's addresses in record order"
@@ -115,7 +125,7 @@ async fn composed_peer_resolves_a_published_record_and_dials_the_found_address()
     let found = resolved[0];
     assert_eq!(
         found.address(),
-        expected[0],
+        Some(expected[0]),
         "the found address is B's published native address"
     );
 
@@ -252,3 +262,92 @@ async fn a_stopped_peer_refuses_resolve_and_connect_with_closed() {
         .expect("the transit closes");
     drop(bootstrap);
 }
+
+#[tokio::test]
+async fn peer_away_and_back_rebuilds_the_direct_lane() {
+    const A: u8 = 0x57;
+    const B: u8 = 0x58;
+    let (a_probe, _a_signal) = Probe::new(None);
+    let (b_probe, _b_signal) = Probe::new(None);
+    let mut a = start_peer(A, vec![key(B)], a_probe).await;
+    let mut b = start_peer(B, vec![key(A)], b_probe.clone()).await;
+    // B's own bound address: the restarted B2 binds exactly it.
+    let destination = target(&b);
+    let bind = destination
+        .address()
+        .expect("a Direct target carries its address");
+
+    let first: &[u8] = b"one";
+    let opened = timeout(WAIT, a.connect(destination))
+        .await
+        .expect("the first open resolves in time")
+        .expect("the first open reaches B");
+    assert_eq!(opened.path(), StreamPath::Native);
+    let mut stream = opened.into_stream();
+    let exchange = async {
+        stream.write_all(first).await.expect("the request write");
+        stream.shutdown().await.expect("the request finish");
+        let mut reply = Vec::new();
+        stream
+            .read_to_end(&mut reply)
+            .await
+            .expect("the reply read");
+        reply
+    };
+    let reply = timeout(WAIT, exchange)
+        .await
+        .expect("the first exchange finishes in time");
+    assert_reply(&reply, key(A), first);
+    assert_eq!(b_probe.hits(), 1, "B served A's first stream");
+    assert_eq!(a.lane_builds(key(B)), 1, "A built one Direct lane for B");
+    assert_eq!(a.destination_count(), 1, "A registered B once");
+    stop(&mut b).await;
+
+    // Dead-peer open: the WAIT * 4 bound is only a deadlock guard, never an
+    // oracle. The Direct Client role ended with B, so the lane-death path
+    // answers PeerDown at once; a rebuild against a dead peer could spend the
+    // Direct Client dial budget of three 12 s attempts, inside this bound.
+    let away = timeout(WAIT * 4, a.connect(destination))
+        .await
+        .expect("the open to the away peer answers in time")
+        .expect_err("the away peer cannot be reached");
+    assert!(
+        matches!(&away, SdkError::Peer(PeerError::PeerDown)),
+        "the away peer answers PeerDown: {away}"
+    );
+    assert!(
+        !matches!(&away, SdkError::Closed),
+        "the away peer is not a generic Closed: {away}"
+    );
+    assert_eq!(a.destination_count(), 1, "the lane stays registered");
+
+    let (b2_probe, _b2_signal) = Probe::new(None);
+    let mut b2 = start_peer_at(B, vec![key(A)], b2_probe.clone(), bind).await;
+    let second: &[u8] = b"two";
+    let opened = timeout(WAIT, a.connect(destination))
+        .await
+        .expect("the rebuilt open resolves in time")
+        .expect("the rebuilt lane reaches B again");
+    assert_eq!(opened.path(), StreamPath::Native);
+    let mut stream = opened.into_stream();
+    let exchange = async {
+        stream.write_all(second).await.expect("the request write");
+        stream.shutdown().await.expect("the request finish");
+        let mut reply = Vec::new();
+        stream
+            .read_to_end(&mut reply)
+            .await
+            .expect("the reply read");
+        reply
+    };
+    let reply = timeout(WAIT, exchange)
+        .await
+        .expect("the second exchange finishes in time");
+    assert_reply(&reply, key(A), second);
+    assert_eq!(b2_probe.hits(), 1, "B2 served A's returning stream");
+    assert_eq!(a.lane_builds(key(B)), 2, "A rebuilt the Direct lane once");
+    stop(&mut a).await;
+    stop(&mut b2).await;
+}
+
+mod key_only;

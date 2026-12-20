@@ -5,6 +5,7 @@ use std::{error::Error, net::IpAddr};
 use tokio::net::UdpSocket;
 
 use crate::identity::PeerKey;
+use crate::network::{bind_attempts, ports};
 
 fn identity(seed: u8) -> Identity {
     Identity::from_seed([seed; 32])

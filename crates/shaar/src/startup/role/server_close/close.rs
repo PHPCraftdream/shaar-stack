@@ -6,7 +6,7 @@ use shaar_ygg::YggPump;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
-use super::{reap_session, stopped};
+use super::{AttachGate, attach_bound, reap_session, stopped};
 use crate::network::observe;
 use crate::network::observe::SinkContext;
 use crate::network::signaling::RelayOperations;
@@ -147,6 +147,8 @@ pub(in crate::startup::role) struct ServerParts {
     /// close drain over it is kept, so the close totals stay as bounded.
     pub(in crate::startup::role) overlay_children:
         crate::startup::role::server::overlay::HandshakeSet,
+    /// The attach-count gate every attached role holds (MES-1a).
+    pub(in crate::startup::role) attach: AttachGate,
     /// The stream-budget registration of this Server key, when a program budget is on. The two
     /// budget fields come last, so that a drop releases them after the session set.
     pub(in crate::startup::role) budget: Option<ServerBudget>,
@@ -206,6 +208,7 @@ impl ServerParts {
             acceptors: crate::startup::role::server::overlay::AcceptorTasks::new(),
             acceptors_down: false,
             overlay_children: crate::startup::role::server::overlay::HandshakeSet::new(),
+            attach: AttachGate::new(),
             #[cfg(test)]
             force_next_hit_path_loss: false,
             #[cfg(test)]
@@ -301,6 +304,10 @@ const OVERLAY_ACCEPTOR_ABORT_GRACE: std::time::Duration = std::time::Duration::f
 /// Bounded TOTAL wait for the whole acceptor join, so close stays bounded no
 /// matter how many (at most `MAX_BACKUPS` = 8) acceptors are tracked.
 const OVERLAY_ACCEPTOR_TOTAL_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
+/// Bounded wait for the attached roles to release their guards (MES-1a): the
+/// joined close awaits it via `attach_bound`; expiry proceeds typed.
+pub(in crate::startup::role) const ATTACHED_ATTACH_BOUND: std::time::Duration =
+    std::time::Duration::from_secs(2);
 
 /// Joined owned close: watch stop, session drain, reservation release while
 /// signaling is alive, owner restore, then the ordered composition shutdown.
@@ -326,6 +333,11 @@ pub(in crate::startup::role) async fn close_parts(
     if let Some(stop) = parts.acceptor_stop.take() {
         let _ = stop.send(true);
     }
+    // Attached roles (MES-1a): wait bounded for their guards; expiry proceeds typed.
+    if !parts.attach.wait_zero_bounded(attach_bound()).await {
+        first_error.get_or_insert(StartupError::Close { stage: "attached" });
+    }
+
     // Drop the acceptor channel receiver first: any acceptor still trying to
     // report sees the closed channel and ends instead of blocking on it, and
     // stop-cancellation during a pending accept/handshake is normal, never a
