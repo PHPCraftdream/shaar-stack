@@ -296,6 +296,8 @@ async fn holder_exhaustion_fails_put_but_preserves_completed_get_waiters() {
 
         let (first_get, first_source) = receive_request(&first).await;
         let (second_get, second_source) = receive_request(&second).await;
+        let (independent_get, _) = receive_request(&first).await;
+        let (maintenance_ping, _) = receive_request(&maintenance_peer).await;
         let record = |transaction_id, responder_id| Message {
             transaction_id,
             version: Some([82, 83, 0, 6]),
@@ -344,6 +346,10 @@ async fn holder_exhaustion_fails_put_but_preserves_completed_get_waiters() {
         if mode == 1 {
             tokio::time::pause();
             tokio::time::advance(get_deadline.saturating_duration_since(Instant::now())).await;
+            // The unrelated requests departed before the advance and stay in flight.
+            let alive = std::time::Duration::ZERO;
+            actor.socket.set_owned_request_age(independent_get.transaction_id, alive);
+            actor.socket.set_owned_request_age(maintenance_ping.transaction_id, alive);
         }
         if mode == 2 {
             drop(get_receiver.take());
