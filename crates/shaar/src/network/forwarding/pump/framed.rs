@@ -310,10 +310,7 @@ mod tests {
         ) -> Poll<io::Result<()>> {
             let remaining = &self.data[self.pos..];
             if remaining.is_empty() {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::ConnectionReset,
-                    "reset",
-                )));
+                return Poll::Ready(Err(io::Error::new(io::ErrorKind::ConnectionReset, "reset")));
             }
             let n = remaining.len().min(buf.remaining());
             buf.put_slice(&remaining[..n]);
@@ -358,10 +355,7 @@ mod tests {
             _cx: &mut Context<'_>,
             _buf: &[u8],
         ) -> Poll<io::Result<usize>> {
-            Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::ConnectionReset,
-                "reset",
-            )))
+            Poll::Ready(Err(io::Error::new(io::ErrorKind::ConnectionReset, "reset")))
         }
 
         fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
