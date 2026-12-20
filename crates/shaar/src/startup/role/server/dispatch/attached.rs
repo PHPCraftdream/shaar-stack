@@ -352,7 +352,9 @@ mod tests {
 
     /// Exactly one poll of the future: asserts it is still parked, with no
     /// sleep and no clock manipulation involved.
-    async fn one_poll_parked<T>(mut waiter: std::pin::Pin<&mut impl std::future::Future<Output = T>>) {
+    async fn one_poll_parked<T>(
+        mut waiter: std::pin::Pin<&mut impl std::future::Future<Output = T>>,
+    ) {
         poll_fn(|cx| {
             assert!(
                 matches!(waiter.as_mut().poll(cx), Poll::Pending),
@@ -550,34 +552,34 @@ mod tests {
 
         // B's live loop accepts while A dials and exchanges one stream.
         {
-        let mut shutdown_b = std::pin::pin!(std::future::pending::<()>());
-        let mut run_b = std::pin::pin!(role_b.run(&mut shutdown_b));
-        let exchange = async {
-            let session = tokio::time::timeout(WAIT, stack.dial.dial(key_b, address_b))
-                .await
-                .expect("the dial resolves within the budget")
-                .expect("the dial handle opens the session to the live server");
-            let mut stream = tokio::time::timeout(WAIT, session.open_stream())
-                .await
-                .expect("the stream opens within the budget")
-                .expect("the stream opens");
-            stream
-                .write_all(b"attach-dial")
-                .await
-                .expect("the request is written");
-            stream.shutdown().await.expect("the request is finished");
-            let mut reply = Vec::new();
-            stream
-                .read_to_end(&mut reply)
-                .await
-                .expect("the reply is read");
-            reply
-        };
-        let reply = tokio::select! {
-            result = &mut run_b => panic!("the dialed server ended early: {result:?}"),
-            reply = exchange => reply,
-        };
-        assert_eq!(reply, REPLY);
+            let mut shutdown_b = std::pin::pin!(std::future::pending::<()>());
+            let mut run_b = std::pin::pin!(role_b.run(&mut shutdown_b));
+            let exchange = async {
+                let session = tokio::time::timeout(WAIT, stack.dial.dial(key_b, address_b))
+                    .await
+                    .expect("the dial resolves within the budget")
+                    .expect("the dial handle opens the session to the live server");
+                let mut stream = tokio::time::timeout(WAIT, session.open_stream())
+                    .await
+                    .expect("the stream opens within the budget")
+                    .expect("the stream opens");
+                stream
+                    .write_all(b"attach-dial")
+                    .await
+                    .expect("the request is written");
+                stream.shutdown().await.expect("the request is finished");
+                let mut reply = Vec::new();
+                stream
+                    .read_to_end(&mut reply)
+                    .await
+                    .expect("the reply is read");
+                reply
+            };
+            let reply = tokio::select! {
+                result = &mut run_b => panic!("the dialed server ended early: {result:?}"),
+                reply = exchange => reply,
+            };
+            assert_eq!(reply, REPLY);
         }
 
         // A closes first, with the stack in hand and no guard taken: the
