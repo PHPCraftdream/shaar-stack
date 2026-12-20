@@ -126,6 +126,13 @@ impl Drop for AttachGuard {
 pub(crate) struct AttachedStack {
     pub(crate) gate: AttachGate,
     pub(crate) dial: NativeDial,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the attached role needs no composition handle; a test pins that the stack carries the retained one"
+        )
+    )]
     pub(crate) resources: SharedResources,
 }
 
