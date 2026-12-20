@@ -315,6 +315,9 @@ impl Peer {
         if self.direct {
             return Err(SdkError::Peer(PeerError::NotComposed));
         }
+        if self.server.as_ref().is_some_and(RunningServer::ended) {
+            return Err(SdkError::Closed);
+        }
         let Some(resources) = self
             .server
             .as_ref()

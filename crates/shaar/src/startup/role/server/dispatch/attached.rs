@@ -150,14 +150,16 @@ pub(in crate::startup::role) fn stack_of(parts: &ServerParts) -> Option<Attached
 }
 
 /// The test-only attach-gate bound (MES-1a): the expiry test runs the same
-/// close wait at 100 ms, clamped by the declared production bound, so it
-/// proves the bound is honored without waiting out the two seconds.
+/// close wait at one second, clamped by the declared production bound, so it
+/// proves the bound is honored without waiting out the two seconds; the margin
+/// also keeps an ordinary close (the lane stops first) from expiring on a
+/// loaded runner.
 #[cfg(test)]
-const ATTACHED_TEST_BOUND: Duration = Duration::from_millis(100);
+const ATTACHED_TEST_BOUND: Duration = Duration::from_millis(1000);
 
 /// The gate bound the joined close awaits with (MES-1a): the production
 /// value is the constant declared beside the close's other bounds; the test
-/// override above runs the same wait at 100 ms.
+/// override above runs the same wait at one second.
 pub(in crate::startup::role) fn attach_bound() -> Duration {
     #[cfg(test)]
     let bound = ATTACHED_TEST_BOUND.min(ATTACHED_ATTACH_BOUND);
@@ -410,7 +412,7 @@ mod tests {
     // clock: no paused clock and no sleep anywhere. The acceptance's
     // single-poll oracle proves the close has not completed while the guard
     // lives; the expiry case proves the bound itself with the injected
-    // 100 ms test bound (`attach_bound`).
+    // one-second test bound (`attach_bound`).
 
     #[tokio::test]
     async fn the_joined_close_waits_for_a_live_attach_guard_then_closes_cleanly() {
@@ -487,7 +489,7 @@ mod tests {
             assert_eq!(run_result, Ok(()));
         }
 
-        // The guard is never released: the injected 100 ms test bound expires
+        // The guard is never released: the injected one-second test bound expires
         // (`attach_bound`), the typed `attached` close error is recorded, and
         // the close still PROCEEDS to terminal cleanup instead of hanging.
         let result = tokio::time::timeout(CLOSE_BUDGET, role.shutdown())

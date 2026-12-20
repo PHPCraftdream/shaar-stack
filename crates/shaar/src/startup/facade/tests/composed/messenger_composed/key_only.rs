@@ -36,14 +36,15 @@ async fn bootstrap_loopback() -> (LoopbackPeer, SocketAddrV4) {
     (bootstrap, address)
 }
 
-/// Serves `item` to one by-key connect and returns its outcome inside [`WAIT`].
+/// Serves `item` to one by-key connect and returns its outcome inside four times [`WAIT`]
+/// (the lookup, the candidate walk and the handshake have product bounds of 30, 20 and 10 s).
 async fn connect_by_key(
     peer: &Peer,
     destination: PeerKey,
     bootstrap: &mut LoopbackPeer,
     item: &n0_mainline::MutableItem,
 ) -> Result<OpenedStream, SdkError> {
-    timeout(WAIT, async {
+    timeout(WAIT * 4, async {
         tokio::select! {
             result = peer.connect(PeerTarget::by_key(destination)) => result,
             _ = bootstrap.serve_record(item) => {

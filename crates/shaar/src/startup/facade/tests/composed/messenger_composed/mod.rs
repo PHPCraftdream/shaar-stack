@@ -27,7 +27,7 @@ async fn start_recording(
     let mut capture = Box::pin(bootstrap.capture_put_record());
     let mut started = None;
     let mut held = None;
-    timeout(WAIT, async {
+    timeout(WAIT * 4, async {
         while started.is_none() || held.is_none() {
             tokio::select! {
                 result = &mut starting, if started.is_none() => started = Some(result),
@@ -43,7 +43,9 @@ async fn start_recording(
         .expect("the start result is retained")
         .expect("the composed Peer starts");
     let (source, transaction, signed, item) = held.expect("the first publication is captured");
-    bootstrap.acknowledge(source, &transaction).await;
+    timeout(WAIT, bootstrap.acknowledge(source, &transaction))
+        .await
+        .expect("the first publication is acknowledged");
     let record = iroh_dns::endpoint_info::EndpointInfo::from_pkarr_signed_packet(&signed)
         .expect("the captured PUT is a signed endpoint record");
     let addresses = record.ip_addrs().copied().collect::<Vec<_>>();

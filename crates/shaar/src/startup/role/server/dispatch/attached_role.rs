@@ -127,11 +127,12 @@ impl AttachedRole {
 }
 
 /// Maps the native dial's typed failure to the tracked-open forwarding error:
-/// a denial or key mismatch stays a denial, a deadline a deadline, a full pool
-/// a stream-capacity refusal, and every other transport failure is unavailable.
+/// a denial stays a denial, a deadline a deadline, a full pool a
+/// stream-capacity refusal, and every other failure (a key mismatch included:
+/// the address does not lead to the expected peer) is unavailable.
 fn forward_error(error: NetworkError) -> ForwardError {
     match error {
-        NetworkError::AccessDenied | NetworkError::PeerMismatch => ForwardError::AccessDenied,
+        NetworkError::AccessDenied => ForwardError::AccessDenied,
         NetworkError::Deadline => ForwardError::Deadline,
         NetworkError::Capacity => ForwardError::Capacity,
         _ => ForwardError::PathUnavailable,

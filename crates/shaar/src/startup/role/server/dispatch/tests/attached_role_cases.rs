@@ -15,9 +15,9 @@ use crate::startup::facade::{SdkError, StreamPath};
 
 use super::*;
 
-/// The existing 10 s native handshake bound plus margin: a hang detector for
-/// the typed failure, never an oracle.
-const OPEN_BOUND: Duration = Duration::from_secs(15);
+/// Several times the 10 s native handshake bound: a hang detector for the
+/// typed failure, never an oracle.
+const OPEN_BOUND: Duration = Duration::from_secs(45);
 
 /// Answers with the authenticated client key, then `|`, then the exact request.
 fn replying_handler(hits: Arc<AtomicUsize>) -> StreamHandler {
@@ -191,7 +191,9 @@ async fn an_attached_client_opens_one_native_stream_and_its_guard_gates_the_serv
             4,
             "the stopped role returned its session to A's pool"
         );
-        let after_stop = attached.open().await;
+        let after_stop = timeout(OPEN_BOUND, attached.open())
+            .await
+            .expect("the open after the stop answers within the budget");
         assert!(
             matches!(&after_stop, Err(SdkError::Closed)),
             "a stopped attached role refuses new opens: {after_stop:?}"
@@ -329,7 +331,9 @@ async fn an_attached_open_to_an_unreachable_destination_is_typed_and_releases_th
     let identity_a = Identity::from_seed(attach_seed(0x51));
     let key_a = PeerKey::of(&identity_a);
     let destination = PeerKey::of(&Identity::from_seed(attach_seed(0x53)));
-    let unreachable = SocketAddr::from(reserved_udp_bind());
+    // The port stays bound (and silent) for the whole test: no other test can take it.
+    let held = std::net::UdpSocket::bind("127.0.0.1:0").expect("the silent destination binds");
+    let unreachable = held.local_addr().expect("the silent destination address");
     let (mut role_a, config_a, transit_a, _bootstrap_a) =
         start_live_role(0x51, 0x52, allow_of(0x5f), None).await;
     let stack_a = role_a
