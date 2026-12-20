@@ -3,11 +3,14 @@
 import importlib.util
 from pathlib import Path
 import copy
+import json
+import os
 import re
 import subprocess
 import sys
 import tempfile
 import time
+import types
 import unittest
 from unittest import mock
 
@@ -377,6 +380,97 @@ class MatrixWorkflowTests(unittest.TestCase):
                 self.assertEqual(selected["suites"], ["ci_policy"])
                 self.assertEqual(selected["targets"], [])
                 self.assertFalse(selected["selection"]["full"])
+
+
+def run_sh_text():
+    return (ROOT / ".github/probes/nat-topology/run.sh").read_text(encoding="utf-8")
+
+
+def emitted_config(environ):
+    """Execute the real FIXTURE_CONFIG python block of run.sh (stdlib only, no namespace, no root)."""
+    text = run_sh_text()
+    head = text.index('FIXTURE_CONFIG="$(RUN_DIR=')
+    start = text.index("python3 -I -c '", head) + len("python3 -I -c '")
+    body = text[start:text.index("'", start)].strip("\n")
+    if not body.startswith("import json, os\n"):
+        raise AssertionError("the FIXTURE_CONFIG block header changed")
+    printed = []
+    environment = types.SimpleNamespace(environ=dict(environ), path=os.path)
+    exec(compile(body.split("\n", 1)[1], "FIXTURE_CONFIG", "exec"),
+         {"json": json, "os": environment, "print": printed.append})
+    return json.loads(printed[0])
+
+
+def fixture_environ(directory, **changes):
+    values = {"RUN_DIR": directory, "NONCE": "a" * 32, "PREFIX": "snaabbcc",
+              "TOK_A": "b" * 32, "TOK_B": "c" * 32, "TOK_WRONG": "d" * 32, "TOK_TUPLE": "e" * 32, "TOK_OFF": "f" * 32,
+              "NS_WAN": "snaabbcc-wan", "NS_A": "snaabbcc-host-a", "NS_B": "snaabbcc-host-b",
+              "NS_RA": "snaabbcc-rtr-a", "NS_RB": "snaabbcc-rtr-b",
+              "NS_HOFF": "snaabbcc-host-off", "NS_ROFF": "snaabbcc-rtr-off",
+              "WAN_IP": "203.0.113.10", "RA_WAN": "203.0.113.1", "RB_WAN": "203.0.113.2", "RO_WAN": "203.0.113.3",
+              "A_IP": "10.0.1.2", "B_IP": "10.0.2.2", "OFF_IP": "10.0.3.2", "RUN_PID": "42123",
+              "QUIC_BINARY": "", "QUIC_CASE": "positive", "CHAIN_MODE": "0",
+              "NS_RC": "", "NS_SV": "", "RC_WAN": "", "SV_IP": ""}
+    values.update(changes)
+    return values
+
+
+class RunShEmittedConfigTests(unittest.TestCase):
+    """Leaf D6 regression: the config run.sh really emits must validate against the contract."""
+
+    def validated(self, directory, case, **changes):
+        cfg = emitted_config(fixture_environ(directory, **changes))
+        cfg.update({"nonce": "a" * 32, "run_pid": 42123, "helper_uid": 1001, "helper_gid": 1001})
+        self.assertEqual(contract.validate_config(cfg, "a" * 40, case), Path(directory).resolve())
+        return cfg
+
+    def allowed_directory(self):
+        allowed = Path(contract.__file__).resolve().parents[2] / "out"
+        allowed.mkdir(exist_ok=True)
+        return allowed
+
+    def test_run_sh_emits_a_base_config_that_the_contract_validates(self):
+        with tempfile.TemporaryDirectory(dir=self.allowed_directory()) as directory:
+            cfg = self.validated(directory, "native-signal")
+            self.assertEqual(cfg["ip"], contract.IPS)
+            self.assertEqual(cfg["ns"], {name: "snaabbcc-" + suffix for name, suffix in contract.SUFFIXES.items()})
+            self.assertEqual(cfg["translated_ports"], [41010, 41020])
+
+    def test_run_sh_emits_a_chain_config_that_the_contract_validates(self):
+        with tempfile.TemporaryDirectory(dir=self.allowed_directory()) as directory:
+            cfg = self.validated(directory, "chain-full-signal", CHAIN_MODE="1",
+                                 NS_WAN="snaabbcc-wan", NS_RA="snaabbcc-rtr-a", NS_A="snaabbcc-host-a",
+                                 NS_RB="snaabbcc-rtr-b", NS_RC="snaabbcc-rtr-c", NS_SV="snaabbcc-srv-s",
+                                 RC_WAN="10.0.3.2", SV_IP="10.0.4.2")
+            self.assertEqual(cfg["ip"], contract.CHAIN_IPS)
+            self.assertEqual(cfg["ns"], {name: "snaabbcc-" + suffix for name, suffix in contract.CHAIN_SUFFIXES.items()})
+            self.assertEqual(cfg["translated_ports"], [41010, 41020])
+
+    def test_the_chain_case_table_of_run_sh_is_exactly_the_contract_chain_cases(self):
+        pattern = re.search(r"^  (chain-full-signal\|[^\n]*)\) CHAIN_MODE=1 ;;$", run_sh_text(), re.MULTILINE)[1]
+        self.assertEqual(tuple(pattern.split("|")), contract.CHAIN_CASES)
+
+    def test_the_chain_builder_is_the_tracked_plan_and_installs_no_rule(self):
+        text = (ROOT / ".github/probes/nat-topology/quic/chain_topo.sh").read_text(encoding="utf-8")
+        self.assertEqual(sorted(set(re.findall(r'\$\{PREFIX\}-([a-z-]+)"', text))),
+                         sorted(contract.CHAIN_SUFFIXES.values()))
+        self.assertEqual(text.count('addns "$'), 6)
+        self.assertEqual(len(re.findall(r"^  mkveth ", text, re.MULTILINE)), 5)
+        for forbidden in ("iptables", "nft", "setup_nat", "ip netns add", 'link add "$IF'):
+            self.assertNotIn(forbidden, text)
+        self.assertEqual(set(re.findall(r'="([0-9.]+)"', text)), set(network.CHAIN_ADDRESSES.values()))
+        forwarding = set(re.findall(r'ip netns exec "(\$\w+)" sysctl -q -w net\.ipv4\.ip_forward=1', text))
+        self.assertEqual(forwarding, {"$NS_RA", "$NS_RB", "$NS_RC"})
+        self.assertNotIn("ip_forward=0", text)
+        routes = re.findall(r'ip -n "(\$\w+)" route add default via "(\$\w+)"', text)
+        self.assertEqual(sorted(routes), sorted([("$NS_A", "$RA_LAN"), ("$NS_RA", "$WAN_IP"),
+                                                 ("$NS_RB", "$WAN_IP"), ("$NS_RC", "$RB_LAN"), ("$NS_SV", "$RC_LAN")]))
+        self.assertIn('for ns in "$NS_WAN" "$NS_RA" "$NS_A" "$NS_RB" "$NS_RC" "$NS_SV"; do ip -n "$ns" link set lo up; done', text)
+
+    def test_the_chain_server_address_comes_from_the_chain_table_only(self):
+        self.assertNotIn("srv", contract.IPS)
+        self.assertEqual(contract.ip_for("srv"), contract.CHAIN_IPS["srv"])
+        self.assertEqual(contract.ip_for("host_a"), contract.IPS["host_a"])
 
 
 if __name__ == "__main__":

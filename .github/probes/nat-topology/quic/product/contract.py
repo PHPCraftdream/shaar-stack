@@ -134,10 +134,8 @@ CASES = {
                         "target_accepts": 1, "client_exit": 1, "client2_exit": 0},
 }
 CHAIN_CASES = ("chain-full-signal", "chain-hop2-natpmp-only", "chain-hop2-refused-signal", "chain-hop2-silent-signal")
-# "srv" is the chain group's Server S behind the two serial Server-side routers (leaf D).
 IPS = {"wan": "203.0.113.10", "rtr_a_wan": "203.0.113.1", "rtr_b_wan": "203.0.113.2",
-       "rtr_off_wan": "203.0.113.3", "host_a": "10.0.1.2", "host_b": "10.0.2.2", "host_off": "10.0.3.2",
-       "srv": "10.0.4.2"}
+       "rtr_off_wan": "203.0.113.3", "host_a": "10.0.1.2", "host_b": "10.0.2.2", "host_off": "10.0.3.2"}
 SUFFIXES = {"wan": "wan", "host_a": "host-a", "host_b": "host-b", "rtr_a": "rtr-a",
             "rtr_b": "rtr-b", "host_off": "host-off", "rtr_off": "rtr-off"}
 IP_KEYS = {"rtr_a": "rtr_a_wan", "rtr_b": "rtr_b_wan"}
@@ -206,8 +204,8 @@ def require(condition, message):
 
 
 def ip_for(namespace):
-    """Address a product binds in an owned namespace; router namespaces use their WAN-segment address."""
-    return IPS[IP_KEYS.get(namespace, namespace)]
+    """Address a product binds in an owned namespace; routers use their WAN-segment address, the chain Server reads CHAIN_IPS."""
+    return (CHAIN_IPS if namespace == "srv" else IPS)[IP_KEYS.get(namespace, namespace)]
 
 
 def client_ns(spec):
@@ -361,7 +359,7 @@ def validate_publication(event, nonce, server_key, sealed=False):
         # addresses appears in its real bytes, neither as text nor as octets.
         require(event.get("sealed") is True and addresses == [], "the encrypted publication is not a sealed record without plain addresses")
         raw = bytes.fromhex(envelope)
-        for value in IPS.values():
+        for value in {**IPS, **CHAIN_IPS}.values():
             octets = bytes(int(part) for part in value.split("."))
             require(value.encode("ascii") not in raw and octets not in raw, "an owned address appears in the sealed record")
         return event

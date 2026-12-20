@@ -55,7 +55,7 @@ class ProductContractTests(unittest.TestCase):
             self.assertIn(spec["net"], contract.NETS, name)
             self.assertEqual(spec["udp_blocked"], spec["net"] == "blocked", name)
             self.assertIn(contract.client_ns(spec), ("host_a", "rtr_a"), name)
-            self.assertIn(contract.ip_for(spec["server_ns"]), contract.IPS.values(), name)
+            self.assertIn(contract.ip_for(spec["server_ns"]), {**contract.IPS, **contract.CHAIN_IPS}.values(), name)
         self.assertEqual(contract.ip_for("rtr_b"), "203.0.113.2")
         self.assertEqual(contract.final_client_exit(contract.CASES["denied-blocked-standby"]), 1)
         self.assertEqual(contract.final_client_exit(contract.CASES["native-signal"]), 0)
@@ -114,7 +114,7 @@ class ProductContractTests(unittest.TestCase):
         # The DNAT match and the record endpoint stay on V; the reported PCP address is a fixture-only decoy.
         self.assertEqual(contract.ip_for("rtr_b_wan"), "203.0.113.2")
         self.assertEqual(contract.SHIFTED_PORT, 29999)
-        self.assertNotIn(contract.SHIFTED_REPORTED_IP, contract.IPS.values())
+        self.assertNotIn(contract.SHIFTED_REPORTED_IP, {**contract.IPS, **contract.CHAIN_IPS}.values())
         self.assertNotEqual(contract.SHIFTED_REPORTED_IP, contract.ip_for("rtr_b_wan"))
         record = {"native_addresses": ["10.0.2.2:40000", "203.0.113.2:29999"]}
         self.assertTrue(contract.names_endpoint(record, "203.0.113.2:29999"))
@@ -320,7 +320,7 @@ class ProductContractTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 contract.validate_publication(sealed, nonce, key)
         base = key + "0" * 128 + (7).to_bytes(8, "big").hex()
-        for value in contract.IPS.values():
+        for value in {**contract.IPS, **contract.CHAIN_IPS}.values():
             for leaked in (value.encode("ascii"), bytes(int(part) for part in value.split("."))):
                 changed = {"nonce": nonce, "sequence": 7, "signed_envelope_hex": base + b"xx".hex() + leaked.hex(),
                            "native_addresses": [], "sealed": True}

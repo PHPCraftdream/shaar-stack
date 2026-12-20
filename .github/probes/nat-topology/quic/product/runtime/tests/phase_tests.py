@@ -661,12 +661,12 @@ class ChainRulesTests(unittest.TestCase):
     def test_chain_plan_is_the_amended_serial_address_plan(self):
         self.assertEqual(network.chain_plan("snaabbcc"), {
             "namespaces": ("snaabbcc-wan", "snaabbcc-rtr-a", "snaabbcc-host-a", "snaabbcc-rtr-b", "snaabbcc-rtr-c", "snaabbcc-srv-s"),
-            "links": (("snaabbcc-wan", "snaabbcc-rtr-a"), ("snaabbcc-wan", "snaabbcc-host-a"), ("snaabbcc-wan", "snaabbcc-rtr-b"),
+            "links": (("snaabbcc-wan", "snaabbcc-rtr-a"), ("snaabbcc-rtr-a", "snaabbcc-host-a"), ("snaabbcc-wan", "snaabbcc-rtr-b"),
                       ("snaabbcc-rtr-b", "snaabbcc-rtr-c"), ("snaabbcc-rtr-c", "snaabbcc-srv-s")),
             "addresses": (("snaabbcc-wan", "203.0.113.10/24"), ("snaabbcc-rtr-a", "203.0.113.1/24"), ("snaabbcc-rtr-a", "10.0.1.1/24"),
                           ("snaabbcc-host-a", "10.0.1.2/24"), ("snaabbcc-rtr-b", "203.0.113.2/24"), ("snaabbcc-rtr-b", "10.0.3.1/24"),
                           ("snaabbcc-rtr-c", "10.0.3.2/24"), ("snaabbcc-rtr-c", "10.0.4.1/24"), ("snaabbcc-srv-s", "10.0.4.2/24")),
-            "routes": (("snaabbcc-host-a", "10.0.1.1"), ("snaabbcc-srv-s", "10.0.4.1"), ("snaabbcc-rtr-c", "10.0.3.1")),
+            "routes": (("snaabbcc-host-a", "10.0.1.1"), ("snaabbcc-srv-s", "10.0.4.1"), ("snaabbcc-rtr-c", "10.0.3.1"), ("snaabbcc-rtr-a", "203.0.113.10"), ("snaabbcc-rtr-b", "203.0.113.10")),
             "forward": ("snaabbcc-rtr-a", "snaabbcc-rtr-b", "snaabbcc-rtr-c")})
         with self.assertRaises(ValueError):
             network.chain_plan("short")

@@ -22,7 +22,7 @@ def owned_path(value):
 def network_text(bind_ip, ports, relay_peer=None):
     """Shared network object: owned DHT, relay and Ygg transit on the WAN address only; relay_peer None omits the relay."""
     wan = contract.IPS["wan"]
-    contract.require(bind_ip in contract.IPS.values() or bind_ip == WILDCARD, "bind address outside the owned plan")
+    contract.require(bind_ip in {**contract.IPS, **contract.CHAIN_IPS}.values() or bind_ip == WILDCARD, "bind address outside the owned plan")
     contract.require(type(ports) is dict and set(ports) >= {"dht", "relay", "transit"}
                      and all(type(ports[key]) is int and 1024 <= ports[key] <= 65535 for key in ("dht", "relay", "transit")),
                      "owned WAN fixture ports invalid")
