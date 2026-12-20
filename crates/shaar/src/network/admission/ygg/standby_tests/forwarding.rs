@@ -629,6 +629,7 @@ async fn partial_proxy_loss_preserves_an_independently_reachable_native_address(
             .await
             .expect("proxied Native authenticates");
         trace.mark("initial-authenticated");
+        trace.partial.observe_initial(&initial.test_connection_observer());
         forward_exact(&initial, b"proxied-native").await;
         trace.mark("initial-forwarded");
         let direct = client

@@ -4,7 +4,8 @@
 //! Hand-derived expectations of the bounded recorder; the string is returned,
 //! never printed.
 
-use super::{EventRecord, EventRing, render_record};
+use super::render::render_checkpoint;
+use super::{Checkpoint, EventRecord, EventRing, PathRow, Phase, render_record};
 
 fn record(at_ms: u64) -> EventRecord {
     EventRecord {
@@ -68,4 +69,127 @@ fn record_renders_named_path_remote_and_detail() {
         "\"remote\":\"Ip(127.0.0.1:9)\",\"detail\":\"missed=2\"}",
     );
     assert_eq!(render_record(&record), expected);
+}
+
+fn sample_row(id: &str, selected: bool) -> PathRow {
+    PathRow {
+        id: id.to_owned(),
+        remote: "Ip(127.0.0.1:53308)".to_owned(),
+        selected,
+        status_event: "closed",
+        rtt_ms: 1.5,
+        ping_tx: 3,
+        ping_rx: 2,
+        stream_tx: 1,
+        stream_rx: 4,
+        ack_tx: 5,
+        ack_rx: 6,
+        path_abandon_tx: 7,
+        path_abandon_rx: 8,
+        path_status_available_tx: 9,
+        path_status_available_rx: 10,
+        path_status_backup_tx: 11,
+        path_status_backup_rx: 12,
+    }
+}
+
+fn row_json(id: &str, selected: bool) -> String {
+    format!(
+        concat!(
+            "{{\"id\":\"{}\",\"remote\":\"Ip(127.0.0.1:53308)\",\"selected\":{},",
+            "\"path_status\":null,\"validated\":null,\"status_event\":\"closed\",",
+            "\"rtt_ms\":1.500,\"ping_tx\":3,\"ping_rx\":2,",
+            "\"stream_tx\":1,\"stream_rx\":4,\"ack_tx\":5,\"ack_rx\":6,",
+            "\"path_abandon_tx\":7,\"path_abandon_rx\":8,",
+            "\"path_status_available_tx\":9,\"path_status_available_rx\":10,",
+            "\"path_status_backup_tx\":11,\"path_status_backup_rx\":12}}",
+        ),
+        id,
+        selected,
+    )
+}
+
+#[test]
+fn path_row_renders_path_frame_counters_and_unexposed_flags() {
+    let mut out = String::new();
+    sample_row("PathId(0)", true).render(&mut out);
+    let expected = concat!(
+        "{\"id\":\"PathId(0)\",\"remote\":\"Ip(127.0.0.1:53308)\",\"selected\":true,",
+        "\"path_status\":null,\"validated\":null,\"status_event\":\"closed\",",
+        "\"rtt_ms\":1.500,\"ping_tx\":3,\"ping_rx\":2,",
+        "\"stream_tx\":1,\"stream_rx\":4,\"ack_tx\":5,\"ack_rx\":6,",
+        "\"path_abandon_tx\":7,\"path_abandon_rx\":8,",
+        "\"path_status_available_tx\":9,\"path_status_available_rx\":10,",
+        "\"path_status_backup_tx\":11,\"path_status_backup_rx\":12}",
+    );
+    assert_eq!(out, expected);
+    assert_eq!(out, row_json("PathId(0)", true));
+}
+
+#[test]
+fn checkpoint_renders_initial_paths_and_close_reasons() {
+    let checkpoint = Checkpoint {
+        phase: Phase::Failure,
+        at_ms: 10106.25,
+        gate: None,
+        client: vec![sample_row("PathId(1)", false)],
+        server: vec![sample_row("PathId(0)", true)],
+        initial: Some(vec![sample_row("PathId(0)", true)]),
+        client_close: None,
+        server_close: Some("TimedOut".to_owned()),
+        initial_close: Some("LocallyClosed".to_owned()),
+    };
+    let mut out = String::new();
+    render_checkpoint(&checkpoint, &mut out);
+    let expected = format!(
+        concat!(
+            "{{\"phase\":\"failure\",\"at_ms\":10106.250,\"gate\":null,",
+            "\"client_paths\":[{}],\"server_paths\":[{}],\"initial_paths\":[{}],",
+            "\"client_close_reason\":null,\"server_close_reason\":\"TimedOut\",",
+            "\"initial_close_reason\":\"LocallyClosed\"}}",
+        ),
+        row_json("PathId(1)", false),
+        row_json("PathId(0)", true),
+        row_json("PathId(0)", true),
+    );
+    assert_eq!(out, expected);
+}
+
+#[test]
+fn checkpoint_renders_absent_and_empty_initial_paths_distinctly() {
+    let absent = Checkpoint {
+        phase: Phase::Failure,
+        at_ms: 0.0,
+        gate: None,
+        client: Vec::new(),
+        server: Vec::new(),
+        initial: None,
+        client_close: Some("TimedOut".to_owned()),
+        server_close: None,
+        initial_close: None,
+    };
+    let mut out = String::new();
+    render_checkpoint(&absent, &mut out);
+    let expected = concat!(
+        "{\"phase\":\"failure\",\"at_ms\":0.000,\"gate\":null,",
+        "\"client_paths\":[],\"server_paths\":[],\"initial_paths\":null,",
+        "\"client_close_reason\":\"TimedOut\",\"server_close_reason\":null,",
+        "\"initial_close_reason\":null}",
+    );
+    assert_eq!(out, expected);
+    let empty = Checkpoint {
+        initial: Some(Vec::new()),
+        client_close: None,
+        initial_close: Some("LocallyClosed".to_owned()),
+        ..absent
+    };
+    let mut out = String::new();
+    render_checkpoint(&empty, &mut out);
+    let expected = concat!(
+        "{\"phase\":\"failure\",\"at_ms\":0.000,\"gate\":null,",
+        "\"client_paths\":[],\"server_paths\":[],\"initial_paths\":[],",
+        "\"client_close_reason\":null,\"server_close_reason\":null,",
+        "\"initial_close_reason\":\"LocallyClosed\"}",
+    );
+    assert_eq!(out, expected);
 }
