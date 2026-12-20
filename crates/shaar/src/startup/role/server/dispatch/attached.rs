@@ -105,13 +105,6 @@ impl AttachGate {
 /// One attached role's stake in the live Server (MES-1a): owning, `Send`,
 /// never cloned — a second stake calls [`AttachGate::attach`] again. Dropping
 /// the guard releases the stake, also when a spawn failed before the role ran.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "MES-1b holds guards in the attached role; tests take them now"
-    )
-)]
 pub(crate) struct AttachGuard {
     gate: Arc<GateInner>,
 }
@@ -359,7 +352,7 @@ mod tests {
 
     /// Exactly one poll of the future: asserts it is still parked, with no
     /// sleep and no clock manipulation involved.
-    async fn one_poll_parked<T>(waiter: std::pin::Pin<&mut impl std::future::Future<Output = T>>) {
+    async fn one_poll_parked<T>(mut waiter: std::pin::Pin<&mut impl std::future::Future<Output = T>>) {
         poll_fn(|cx| {
             assert!(
                 matches!(waiter.as_mut().poll(cx), Poll::Pending),
@@ -556,6 +549,7 @@ mod tests {
         );
 
         // B's live loop accepts while A dials and exchanges one stream.
+        {
         let mut shutdown_b = std::pin::pin!(std::future::pending::<()>());
         let mut run_b = std::pin::pin!(role_b.run(&mut shutdown_b));
         let exchange = async {
@@ -584,7 +578,7 @@ mod tests {
             reply = exchange => reply,
         };
         assert_eq!(reply, REPLY);
-        drop(run_b);
+        }
 
         // A closes first, with the stack in hand and no guard taken: the
         // close is clean, and a later dial through the same handle answers
