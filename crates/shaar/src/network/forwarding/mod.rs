@@ -34,6 +34,7 @@ mod pump;
 mod service;
 
 pub use pump::ForwardStats;
+pub use pump::framed::{DEFAULT_MAX_FRAME, FrameError, Framed};
 pub use service::ServiceStream;
 
 /// One forwarding input of a serve worker: an accepted local TCP stream, or a
