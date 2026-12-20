@@ -80,6 +80,14 @@ def read(cfg, tools, router, deadline):
     return counts(json.loads(kernel.checked(argv, deadline, what="observation snapshot")), cfg["prefix"])
 
 
+def rezero(cfg, tools, router, deadline):
+    """Replace the observation table by a fresh one and prove that every counter is zero again."""
+    kernel.checked(kernel.ns_argv(tools, cfg, router, tools["nft"], "delete", "table", "inet", table_name(cfg["prefix"])),
+                   deadline, what="observation table removal")
+    install(cfg, tools, router, deadline)
+    return verify_zero(read(cfg, tools, router, deadline), router)
+
+
 def calibrate(cfg, tools, router, host, deadline):
     """Prove the exact installed rules detect outside destinations, then reinstall them with zero counters."""
     install(cfg, tools, router, deadline)
@@ -87,8 +95,5 @@ def calibrate(cfg, tools, router, host, deadline):
         kernel.checked(kernel.ns_argv(tools, cfg, namespace, tools["python"], "-I", "-c", PROBE), deadline,
                        what="observation probe")
     detected = check_detector(read(cfg, tools, router, deadline))
-    kernel.checked(kernel.ns_argv(tools, cfg, router, tools["nft"], "delete", "table", "inet", table_name(cfg["prefix"])),
-                   deadline, what="observation table removal")
-    install(cfg, tools, router, deadline)
-    verify_zero(read(cfg, tools, router, deadline), router)
+    rezero(cfg, tools, router, deadline)
     return {"router": router, "detected": detected}

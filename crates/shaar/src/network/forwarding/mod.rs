@@ -34,6 +34,7 @@ mod pump;
 mod service;
 
 pub use pump::ForwardStats;
+pub use pump::framed::{DEFAULT_MAX_FRAME, FrameError, Framed};
 pub use service::ServiceStream;
 
 /// One forwarding input of a serve worker: an accepted local TCP stream, or a
@@ -261,7 +262,7 @@ impl StreamGate {
         }
     }
 
-    /// Configures the soft threshold and the aggregate paced-band byte rate;
+    /// Configures the soft threshold and the byte rate of each paced stream;
     /// absent keeps every admitted stream unpaced.
     pub(crate) fn with_slow_policy(
         mut self,

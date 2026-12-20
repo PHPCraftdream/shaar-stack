@@ -12,6 +12,8 @@ import subprocess
 import time
 
 MAX_CHILDREN = 16
+# The closed shape of a child log identity (it names the child's log files).
+CHILD_NAME = re.compile(r"[a-z][a-z0-9-]{0,31}")
 MAX_LINE = 8192
 MAX_LOG = 1024 * 1024
 MAX_EVENTS = 32
@@ -100,7 +102,7 @@ class Supervisor:
             raise TimeoutError("child admission deadline")
         if len(self.children) >= MAX_CHILDREN:
             raise ValueError("owned child admission budget exhausted")
-        if re.fullmatch(r"[a-z][a-z0-9-]{0,31}", name) is None or any(c.name == name for c in self.children):
+        if CHILD_NAME.fullmatch(name) is None or any(c.name == name for c in self.children):
             raise ValueError("child log identity must be unique and closed")
         environment = child_environment(environment)
         logs, process, pidfd = {}, None, None

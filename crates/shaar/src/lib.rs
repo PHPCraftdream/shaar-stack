@@ -12,7 +12,7 @@ pub mod network;
 mod path;
 pub mod startup;
 
-pub use network::ServiceStream;
+pub use network::{DEFAULT_MAX_FRAME, FrameError, Framed, ServiceStream};
 #[doc(hidden)]
 pub use startup::facade::{AllowAction, allowlist_command};
 pub use startup::facade::{

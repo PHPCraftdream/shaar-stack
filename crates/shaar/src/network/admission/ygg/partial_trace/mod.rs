@@ -31,7 +31,7 @@ mod tests;
 mod timeline;
 
 use render::{
-    render_accepts, render_events, render_gate, render_legs, render_ms, render_rows, render_strings,
+    render_accepts, render_checkpoint, render_events, render_legs, render_ms, render_strings,
 };
 pub(super) use timeline::FailureTimeline;
 
@@ -243,8 +243,9 @@ impl Sink {
     }
 }
 
-/// One path at one checkpoint; `status_event` is its latest retained path event,
-/// never the transport path status, so `path_status` renders as `null`.
+/// One path at one checkpoint; `status_event` is its latest retained path event.
+/// iroh's `endpoint::Path` exposes no transport status, validated flag or open
+/// state, so `path_status` and `validated` render as `null`.
 struct PathRow {
     id: String,
     remote: String,
@@ -257,6 +258,12 @@ struct PathRow {
     stream_rx: u64,
     ack_tx: u64,
     ack_rx: u64,
+    path_abandon_tx: u64,
+    path_abandon_rx: u64,
+    path_status_available_tx: u64,
+    path_status_available_rx: u64,
+    path_status_backup_tx: u64,
+    path_status_backup_rx: u64,
 }
 
 impl PathRow {
@@ -269,7 +276,7 @@ impl PathRow {
         );
         let _ = write!(
             out,
-            "\"path_status\":null,\"status_event\":{:?},",
+            "\"path_status\":null,\"validated\":null,\"status_event\":{:?},",
             self.status_event
         );
         let _ = write!(out, "\"rtt_ms\":{:.3},", self.rtt_ms);
@@ -285,8 +292,23 @@ impl PathRow {
         );
         let _ = write!(
             out,
-            "\"ack_tx\":{},\"ack_rx\":{}}}",
+            "\"ack_tx\":{},\"ack_rx\":{},",
             self.ack_tx, self.ack_rx
+        );
+        let _ = write!(
+            out,
+            "\"path_abandon_tx\":{},\"path_abandon_rx\":{},",
+            self.path_abandon_tx, self.path_abandon_rx
+        );
+        let _ = write!(
+            out,
+            "\"path_status_available_tx\":{},\"path_status_available_rx\":{},",
+            self.path_status_available_tx, self.path_status_available_rx
+        );
+        let _ = write!(
+            out,
+            "\"path_status_backup_tx\":{},\"path_status_backup_rx\":{}}}",
+            self.path_status_backup_tx, self.path_status_backup_rx
         );
     }
 }
@@ -346,10 +368,22 @@ impl Side {
                     stream_rx: stats.frame_rx.stream,
                     ack_tx: stats.frame_tx.acks,
                     ack_rx: stats.frame_rx.acks,
+                    path_abandon_tx: stats.frame_tx.path_abandon,
+                    path_abandon_rx: stats.frame_rx.path_abandon,
+                    path_status_available_tx: stats.frame_tx.path_status_available,
+                    path_status_available_rx: stats.frame_rx.path_status_available,
+                    path_status_backup_tx: stats.frame_tx.path_status_backup,
+                    path_status_backup_rx: stats.frame_rx.path_status_backup,
                     id,
                 }
             })
             .collect()
+    }
+
+    /// Current close reason, if the connection is closed.
+    fn close_reason(&self) -> Option<String> {
+        let reason = self.connection.close_reason()?;
+        Some(format!("{reason:?}"))
     }
 }
 
@@ -359,30 +393,17 @@ impl Drop for Side {
     }
 }
 
-/// Both ends and the relay counters taken at one label.
+/// The observed connections and the relay counters taken at one label.
 struct Checkpoint {
     phase: Phase,
     at_ms: f64,
     gate: Option<GateSnapshot>,
     client: Vec<PathRow>,
     server: Vec<PathRow>,
-}
-
-impl Checkpoint {
-    fn render(&self, out: &mut String) {
-        let _ = write!(
-            out,
-            "{{\"phase\":{:?},\"at_ms\":{:.3},\"gate\":",
-            self.phase.label(),
-            self.at_ms
-        );
-        render_gate(&self.gate, out);
-        out.push_str(",\"client_paths\":[");
-        render_rows(&self.client, out);
-        out.push_str("],\"server_paths\":[");
-        render_rows(&self.server, out);
-        out.push_str("]}");
-    }
+    initial: Option<Vec<PathRow>>,
+    client_close: Option<String>,
+    server_close: Option<String>,
+    initial_close: Option<String>,
 }
 
 /// One TCP or forward leg result and the instant it returned.
@@ -470,6 +491,7 @@ pub(super) struct PartialTrace {
     sockets: Option<Sockets>,
     client: Option<Side>,
     server: Option<Side>,
+    initial: Option<Side>,
     gate: Option<GateHandle>,
     target: Option<AcceptLog>,
     causes: Vec<String>,
@@ -490,6 +512,7 @@ impl PartialTrace {
             sockets: None,
             client: None,
             server: None,
+            initial: None,
             gate: None,
             target: None,
             causes: Vec::new(),
@@ -515,6 +538,11 @@ impl PartialTrace {
     /// Subscribes to the second (direct) client connection before validation.
     pub(super) fn observe_client(&mut self, connection: &Connection) {
         self.client = Some(side(connection, self.start));
+    }
+
+    /// Subscribes to the initial (proxied) client connection before forwarding.
+    pub(super) fn observe_initial(&mut self, connection: &Connection) {
+        self.initial = Some(side(connection, self.start));
     }
 
     pub(super) fn attach_gate(&mut self, gate: GateHandle) {
@@ -543,17 +571,25 @@ impl PartialTrace {
         self.synced = Some(received);
     }
 
-    /// Takes one checkpoint of both ends and of the relay counters; reads only.
+    /// Takes one checkpoint of all connections and of the relay counters; reads only.
     pub(super) fn checkpoint(&mut self, phase: Phase) {
         self.drain();
         let client = self.client.as_mut().map(Side::sample).unwrap_or_default();
         let server = self.server.as_mut().map(Side::sample).unwrap_or_default();
+        let initial = self.initial.as_mut().map(Side::sample);
+        let client_close = self.client.as_ref().and_then(Side::close_reason);
+        let server_close = self.server.as_ref().and_then(Side::close_reason);
+        let initial_close = self.initial.as_ref().and_then(Side::close_reason);
         self.checkpoints.push(Checkpoint {
             phase,
             at_ms: elapsed_ms(self.start, Instant::now()),
             gate: self.gate.as_ref().map(GateHandle::snapshot),
             client,
             server,
+            initial,
+            client_close,
+            server_close,
+            initial_close,
         });
     }
 
@@ -618,7 +654,7 @@ impl PartialTrace {
             if index > 0 {
                 out.push(',');
             }
-            checkpoint.render(&mut out);
+            render_checkpoint(checkpoint, &mut out);
         }
         out.push_str("],\"client_events\":");
         render_events(self.client.as_ref(), &mut out);

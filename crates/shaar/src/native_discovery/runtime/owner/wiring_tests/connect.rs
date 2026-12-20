@@ -5,7 +5,7 @@
 use super::super::endpoint::NativeEndpointError;
 use super::super::tests::fixture::LoopbackPeer;
 use super::super::{endpoint_key, to_mutable};
-use super::{bind, free_port, options, peer_v4};
+use super::{bind, options, peer_v4};
 use crate::identity::{Identity, PeerKey};
 use crate::native_discovery::runtime::clock::ClockSample;
 use crate::native_discovery::runtime::publisher::PublisherState;
@@ -63,12 +63,9 @@ pub(super) async fn server(seed: u8, allowed: PeerKey) -> Endpoint {
 #[tokio::test]
 async fn resolved_address_connects_with_the_expected_key() {
     let mut peer = LoopbackPeer::bind().await;
-    let mut client = bind(
-        free_port().await,
-        options(free_port().await, peer_v4(&peer)),
-    )
-    .await
-    .expect("client binds");
+    let mut client = bind(0, options(0, peer_v4(&peer)))
+        .await
+        .expect("client binds");
     let identity_b = Identity::from_seed([0x62; 32]);
     let key_b = endpoint_key(&identity_b).expect("key");
     let mut server_b = server(0x62, client.id()).await;
@@ -96,12 +93,9 @@ async fn resolved_address_connects_with_the_expected_key() {
 #[tokio::test]
 async fn a_signed_address_hosting_another_identity_yields_no_session() {
     let mut peer = LoopbackPeer::bind().await;
-    let mut client = bind(
-        free_port().await,
-        options(free_port().await, peer_v4(&peer)),
-    )
-    .await
-    .expect("client binds");
+    let mut client = bind(0, options(0, peer_v4(&peer)))
+        .await
+        .expect("client binds");
     let key_b = endpoint_key(&Identity::from_seed([0x62; 32])).expect("key");
     // The record is signed by B but advertises the address of an endpoint owned by C.
     let mut impostor = server(0x63, client.id()).await;
@@ -135,12 +129,9 @@ async fn a_signed_address_hosting_another_identity_yields_no_session() {
 #[tokio::test]
 async fn an_expired_deadline_fails_before_any_resolution_traffic() {
     let mut peer = LoopbackPeer::bind().await;
-    let mut client = bind(
-        free_port().await,
-        options(free_port().await, peer_v4(&peer)),
-    )
-    .await
-    .expect("client binds");
+    let mut client = bind(0, options(0, peer_v4(&peer)))
+        .await
+        .expect("client binds");
     let key_b = endpoint_key(&Identity::from_seed([0x62; 32])).expect("key");
     assert!(matches!(
         client.connect_until(key_b, Instant::now()).await,

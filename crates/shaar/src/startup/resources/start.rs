@@ -650,20 +650,9 @@ fn terminal_result(
 }
 
 // The chain-orchestrator wiring of the shared resources (leaf PORT-CHAIN C3c-3): the
-// Server's chain orchestrator reads the DHT vote and hands the chain keeper's watch to
-// the publication maintenance through this path, next to the router-mapping handoff.
+// Server's chain orchestrator hands the chain keeper's watch to the publication
+// maintenance through this path, next to the router-mapping handoff.
 impl SharedResources {
-    /// Clone of the DHT-vote watch of the publication maintenance: the chain orchestrator
-    /// picks its trace destination from the vote, and no vote means no attempt.
-    /// Synchronous and cancel-safe; `None` when no maintenance is alive.
-    pub(crate) fn vote_watch(&self) -> Option<watch::Receiver<Option<std::net::IpAddr>>> {
-        slot_lock(&self.shared.slot)
-            .resources
-            .as_ref()
-            .and_then(|resources| resources.maintenance.as_ref())
-            .map(|maintenance| maintenance.votes.clone())
-    }
-
     /// Hands the chain keeper's state watch to the retained publication maintenance:
     /// only the Server's chain orchestrator installs a receiver. Synchronous and
     /// cancel-safe; `false` when no maintenance is alive.
