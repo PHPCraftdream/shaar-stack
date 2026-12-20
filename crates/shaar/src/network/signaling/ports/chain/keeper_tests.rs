@@ -456,7 +456,8 @@ async fn a_silent_outer_renewal_with_a_live_lease_loses_the_chain() {
     grant_answer(&request, answer, INNER_EXTERNAL_PORT, 7200);
     // The outer renewal is already due when the inner answer is processed.
     tokio::time::advance(Duration::from_secs(1)).await;
-    let (renewal, answer, _) = chain.outer.request().await;
+    // The answer handle stays alive, unused, so that the renewal is silent and not closed.
+    let (renewal, _silent_answer, _) = chain.outer.request().await;
     assert!(!is_release(&renewal), "the outer request is a renewal");
     // The whole request budget passes without an answer while the outer lease
     // is still live: the silence itself loses the chain.
