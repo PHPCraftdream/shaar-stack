@@ -51,22 +51,10 @@ mod tests {
 
     #[test]
     fn test_the_generation_picks_the_target() {
-        assert_eq!(
-            trace_destination(1),
-            SocketAddrV4::new(K_ROOT, TARGET_PORT)
-        );
-        assert_eq!(
-            trace_destination(2),
-            SocketAddrV4::new(I_ROOT, TARGET_PORT)
-        );
-        assert_eq!(
-            trace_destination(3),
-            SocketAddrV4::new(F_ROOT, TARGET_PORT)
-        );
-        assert_eq!(
-            trace_destination(4),
-            SocketAddrV4::new(K_ROOT, TARGET_PORT)
-        );
+        assert_eq!(trace_destination(1), SocketAddrV4::new(K_ROOT, TARGET_PORT));
+        assert_eq!(trace_destination(2), SocketAddrV4::new(I_ROOT, TARGET_PORT));
+        assert_eq!(trace_destination(3), SocketAddrV4::new(F_ROOT, TARGET_PORT));
+        assert_eq!(trace_destination(4), SocketAddrV4::new(K_ROOT, TARGET_PORT));
     }
 
     #[test]

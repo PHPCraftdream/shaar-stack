@@ -19,9 +19,9 @@ pub(crate) use gate::{GateRefusal, TraceGate};
 #[allow(unused_imports)]
 pub(crate) use gate::process_gate;
 pub(crate) use hop::{HopClass, classify};
-pub(crate) use targets::trace_destination;
 #[allow(unused_imports)]
 pub(crate) use system::{SystemProber, trace_on_blocking_pool};
+pub(crate) use targets::trace_destination;
 
 use std::{
     io,

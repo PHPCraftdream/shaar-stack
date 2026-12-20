@@ -268,7 +268,11 @@ async fn o1_a_private_grant_maps_the_outer_step() {
         .send_replace(mapping::State::Mapped(inner_grant(INNER_GRANTED)));
     let mut chain_watch = wait_handoff(&harness).await;
     assert_eq!(harness.trace_calls.load(Ordering::Relaxed), 1);
-    let walks = harness.trace_log.lock().expect("the trace log locks").clone();
+    let walks = harness
+        .trace_log
+        .lock()
+        .expect("the trace log locks")
+        .clone();
     assert_eq!(
         walks,
         vec![(trace_destination(1), 1)],
@@ -368,7 +372,11 @@ async fn a_grant_walks_without_any_vote() {
         .send_replace(mapping::State::Mapped(inner_grant(INNER_GRANTED)));
     let mut chain_watch = wait_handoff(&harness).await;
     assert_eq!(harness.trace_calls.load(Ordering::Relaxed), 1);
-    let walks = harness.trace_log.lock().expect("the trace log locks").clone();
+    let walks = harness
+        .trace_log
+        .lock()
+        .expect("the trace log locks")
+        .clone();
     assert_eq!(
         walks,
         vec![(trace_destination(1), 1)],
@@ -387,7 +395,11 @@ async fn a_second_granted_episode_walks_toward_the_next_target() {
         .state
         .send_replace(mapping::State::Mapped(inner_grant(INNER_GRANTED)));
     settle().await;
-    let walks = harness.trace_log.lock().expect("the trace log locks").clone();
+    let walks = harness
+        .trace_log
+        .lock()
+        .expect("the trace log locks")
+        .clone();
     assert_eq!(
         walks,
         vec![(trace_destination(1), 1)],
@@ -399,13 +411,14 @@ async fn a_second_granted_episode_walks_toward_the_next_target() {
         .state
         .send_replace(mapping::State::Mapped(inner_grant(INNER_GRANTED)));
     settle().await;
-    let walks = harness.trace_log.lock().expect("the trace log locks").clone();
+    let walks = harness
+        .trace_log
+        .lock()
+        .expect("the trace log locks")
+        .clone();
     assert_eq!(
         walks,
-        vec![
-            (trace_destination(1), 1),
-            (trace_destination(2), 2),
-        ],
+        vec![(trace_destination(1), 1), (trace_destination(2), 2),],
         "the second episode walks toward the I root on port 53"
     );
     assert!(handoff_never(&harness).await);
