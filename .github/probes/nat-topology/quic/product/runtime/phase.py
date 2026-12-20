@@ -67,12 +67,17 @@ PUNCH_CASES = ("dnat-cone-norelay-signal", "dnat-cone-norelay-standby", "dnat-co
 MAPPED_CASES = ("dnat-mapped-signal", "dnat-mapped-standby", "dnat-mapped-refused-signal")
 # The shifted-port leaf (one product case) is its own dispatch group: 1*2*2 MiB + 2*2*2 MiB = 12 MiB.
 SHIFTED_CASES = ("dnat-mapped-shifted-signal",)
+# The chain group (leaf D): the Server-side serial NAT of depth 2 (inner router R1 behind outer router R2); 4 product
+# cases x 2 routers x 2 MiB plus the two live controls = 24 MiB allocated, inside the amendment's 28 MiB ceiling and the
+# 64 MiB phase bound (the setup-failure control starts no traffic and takes no quota).
+CHAIN_CASES = ("chain-full-signal", "chain-hop2-natpmp-only", "chain-hop2-refused-signal", "chain-hop2-silent-signal")
 GROUPS = {"base": PLAN,
           "nat": (PLAN[0], *map(product, NAT_CASES), *PLAN[-2:]),
           "faults": (PLAN[0], *map(product, FAULT_CASES), *PLAN[-2:]),
           "punch": (PLAN[0], *map(product, PUNCH_CASES), *PLAN[-2:]),
           "mapped": (PLAN[0], *map(product, MAPPED_CASES), *PLAN[-2:]),
-          "shifted": (PLAN[0], *map(product, SHIFTED_CASES), *PLAN[-2:])}
+          "shifted": (PLAN[0], *map(product, SHIFTED_CASES), *PLAN[-2:]),
+          "chain": (PLAN[0], *map(product, CHAIN_CASES), *PLAN[-2:])}
 
 
 def allocated(plan):
@@ -213,10 +218,10 @@ def namespaces(tools):
 
 
 def precheck_rulesets(prefix):
-    """Every generated ruleset: cases x 2 routers x {product, fault}, both calibration tables, NAT probes, observation and dynamic blocks."""
+    """Every generated ruleset: cases x their routers x {product, fault} (the chain cases add inner router R1), both calibration tables, NAT probes, observation and dynamic blocks."""
     ports = {"dht": 42001, "relay": 42002, "transit": 42003}
     found = [(f"{case}/{router}/{purpose}", network.rules(prefix, router, case, ports, purpose))
-             for case in sorted(contract.CASES) for router in ("rtr_a", "rtr_b") for purpose in ("product", "fault")]
+             for case in sorted(contract.CASES) for router in network.routers(case) for purpose in ("product", "fault")]
     found += [(f"calibration/{host}", kernel.probe_rules(prefix, contract.IPS[host])[1]) for host in ("host_a", "host_b")]
     found += [(f"natprobe/{flavor}", natprobe.rules(prefix, flavor, contract.IPS["host_a"], contract.IPS["rtr_a_wan"]))
               for flavor in sorted(natprobe.STATEMENTS)]

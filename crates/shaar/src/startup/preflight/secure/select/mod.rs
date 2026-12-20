@@ -50,7 +50,9 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::catalog;
+#[cfg(test)]
 use crate::startup::preflight::resolve::persist;
+use cache::program::writer::Writer;
 use engine::Selector;
 use outcome::Outcome;
 
@@ -124,11 +126,16 @@ pub(crate) struct VerifiedResolver {
     /// adapter-side copy: persisted entries are restored into it at cold
     /// start and exported from it at flush time. `None` in test builds.
     persisted: Option<Persisted>,
+    /// Coalescing writer of NEW agreements (leaf DNS-CACHE-B3b): the
+    /// engine marks the resolver dirty inside the insert critical section
+    /// and wakes this writer; `None` without persistence and in plain
+    /// test assemblies.
+    pub(in crate::startup::preflight) writer: Option<Writer>,
 }
 
 /// Where, and for which catalog, the agreed positives persist (`None`
 /// fingerprint only when the embedded catalog itself is unavailable).
-struct Persisted {
+pub(in crate::startup::preflight) struct Persisted {
     path: PathBuf,
     fingerprint: Option<u64>,
 }
@@ -232,27 +239,13 @@ impl VerifiedResolver {
         }
     }
 
-    /// Best-effort flush of the agreed positives to the persistence data
-    /// dir; a no-op without persistence. Called by the preflight resolution
-    /// after a batch — at most one filesystem write per startup, ON TOKIO'S
-    /// BLOCKING POOL: entries are exported under the engine's own short
-    /// lock (no await while held), never on the async executor nor inside
-    /// any per-name attempt window.
-    pub(in crate::startup::preflight) async fn persist_best_effort(&self) {
-        let Some(state) = &self.persisted else {
-            return;
-        };
-        let Some(fingerprint) = state.fingerprint else {
-            return;
-        };
-        // One explicit wall+engine pair, never a second independent sample.
-        let unix_now = unix_now_ms();
-        let engine_now = self.selector.engine_now_ms();
-        let entries = self.selector.export_persisted(unix_now, engine_now);
-        let path = state.path.clone();
-        // Best-effort: a classified write failure is dropped, never surfaced.
-        let _ =
-            tokio::task::spawn_blocking(move || persist::save(&path, fingerprint, &entries)).await;
+    /// Launch the coalescing writer task exactly once (leaf DNS-CACHE-B3b):
+    /// idempotent, and a no-op without an attached writer (no persistence
+    /// target). Called on the first async resolver entry of every runtime.
+    pub(in crate::startup::preflight) fn launch_writer(&self) {
+        if let Some(writer) = self.writer.as_ref() {
+            writer.launch();
+        }
     }
 }
 
@@ -277,10 +270,14 @@ impl VerifiedResolver {
     ) -> (Self, Option<persist::CacheIoStatus>) {
         let (selector, persisted, status) =
             cache::program::load_and_restore_bounded(selector, data_dir).await;
+        // The writer attaches but LAUNCHES only on explicit opt-in, so
+        // unrelated persistence tests never gain a background task.
+        let writer = Writer::new(selector.clone(), &persisted);
         (
             Self {
                 selector,
                 persisted: Some(persisted),
+                writer: Some(writer),
             },
             status,
         )
@@ -304,6 +301,7 @@ impl VerifiedResolver {
         Self {
             selector,
             persisted: None,
+            writer: None,
         }
     }
 }
@@ -452,6 +450,7 @@ mod verified_tests {
         VerifiedResolver {
             selector,
             persisted: None,
+            writer: None,
         }
     }
 
@@ -590,6 +589,7 @@ mod verified_tests {
 // `select/tests/mod.rs`. Of the two pure-glue seams that need the real
 // embedded catalog, the `verified_resolver` cold start IS directly
 // exercised — by the B3a child process test of `cache/program/cold_tests.rs`
-// (one single-flight read, one publication) — while the `persist_best_effort`
-// flush seam (spawn_blocking save) remains thin plumbing over exactly those
-// tested paths and is NOT directly exercised by any test.
+// (one single-flight read, one publication) — while the coalescing writer
+// of new agreements (leaf DNS-CACHE-B3b, `cache/program/writer.rs`) is
+// thin plumbing over exactly those tested export/save paths and its
+// behavior is covered by `cache/program/writer_tests.rs`.

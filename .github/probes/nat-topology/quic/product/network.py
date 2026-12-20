@@ -45,6 +45,10 @@ PROFILES = {
     "dnat-cone-dhtdrop-signal": {**_PUNCH, "dht_drop": True},
     "dnat-mapped-signal": _MAPPED, "dnat-mapped-standby": _MAPPED, "dnat-mapped-refused-signal": _MAPPED,
     "dnat-mapped-shifted-signal": _SHIFTED,
+    # Chain group (leaf D): the Client-side router keeps the mapped profile; the two Server-side routers
+    # (R2 outer, R1 inner) render through chain_rules below.
+    "chain-full-signal": {**_MAPPED, "chain": True}, "chain-hop2-natpmp-only": {**_MAPPED, "chain": True},
+    "chain-hop2-refused-signal": {**_MAPPED, "chain": True}, "chain-hop2-silent-signal": {**_MAPPED, "chain": True},
     "dnat-sym-signal": {**_DNAT, "tcp_a": ("relay", "transit"), "nat": "random"},
     "dnat-sym-standby": {**_DNAT, "tcp_a": ("relay", "transit"), "nat": "random"},
     "hole-signal": {**_NATIVE, "native_new": True, "hole": True}, "hole-standby": {**_NATIVE, "native_new": True, "hole": True},
@@ -56,6 +60,14 @@ PROFILES = {
     "recover-standby": _FAILOVER,
 }
 CASES = set(PROFILES)
+
+
+def routers(case):
+    """Routers whose product-table rulesets one case generates; the chain cases add inner router R1."""
+    require(case in PROFILES, "unreviewed case")
+    return ("rtr_a", "rtr_b", "rtr_c") if PROFILES[case].get("chain") else ("rtr_a", "rtr_b")
+
+
 COUNTERS = {"quota_drop", "ipv6_drop", "native_drop", "tcp_drop", "udp_nat", "tcp_nat", "native_snat",
             "ygg_tcp", "relay_tcp", "dht_drop", "lan_native", "lan_sent", "peer_sent", "peer_recv", "native_out",
             "native_new", "hole_in", "lan6_native", "lan6_sent", "shifted_in", "shifted_alt"}
@@ -65,6 +77,14 @@ QUOTAS = {"product": 2 * 1024 * 1024, "fault": 2 * 1024 * 1024}
 CHAINS = {"budget": ("filter", "forward", -300), "paths": ("filter", "forward", -200),
           "natout": ("nat", "postrouting", 100), "seen": ("filter", "postrouting", 200),
           "lanin": ("filter", "input", -200), "lanout": ("filter", "output", -200)}
+# Chain group (leaf D): Server S sits behind inner router R1, which sits behind outer router R2 on its own
+# dedicated link (R2 LAN 10.0.3.1 to R1 WAN 10.0.3.2); R2 alone faces the WAN segment, the Client side is
+# unchanged, and the base group's off-router calibration namespace is not instantiated in this group (its freed
+# slot hosts R1): six namespaces plus the WAN bridge role stay within the seven bound.
+CHAIN_SUFFIXES = {"wan": "wan", "rtr_a": "rtr-a", "host_a": "host-a", "rtr_b": "rtr-b", "rtr_c": "rtr-c", "srv": "srv-s"}
+CHAIN_ADDRESSES = {"wan_host": "203.0.113.10", "rtr_a_wan": "203.0.113.1", "rtr_a_lan": "10.0.1.1",
+                   "client": "10.0.1.2", "r2_wan": "203.0.113.2", "r2_lan": "10.0.3.1",
+                   "r1_wan": "10.0.3.2", "r1_lan": "10.0.4.1", "srv": "10.0.4.2"}
 
 
 def require(condition, message):
@@ -80,17 +100,21 @@ def table_name(prefix):
 
 def rules(prefix, router, case, ports, purpose="product"):
     table = table_name(prefix)
-    require(router in ("rtr_a", "rtr_b") and case in PROFILES, "unreviewed router/case")
+    require(case in PROFILES, "unreviewed router/case")
+    profile = PROFILES[case]
+    require(router in (("rtr_a", "rtr_b", "rtr_c") if profile.get("chain") else ("rtr_a", "rtr_b")),
+            "unreviewed router/case")
     require(purpose in QUOTAS, "unreviewed traffic allocation")
     require(type(ports) is dict and set(ports) == {"dht", "relay", "transit"}, "fixture port inventory differs")
     require(all(type(value) is int and 1024 <= value <= 65535 for value in ports.values()),
             "invalid owned fixture port")
     # DHT uses UDP; relay and Ygg share TCP, so their listeners must be distinct.
     require(ports["relay"] != ports["transit"], "TCP fixture listeners overlap")
+    if profile.get("chain") and router != "rtr_a":
+        return chain_rules(prefix, router, ports, purpose)
     host = "10.0.1.2" if router == "rtr_a" else "10.0.2.2"
     wan_ip = "203.0.113.1" if router == "rtr_a" else "203.0.113.2"
     peer_wan = "203.0.113.2" if router == "rtr_a" else "203.0.113.1"
-    profile = PROFILES[case]
     # Source match of the NAT rules: one host, or its whole /24 when the case changes the host address at runtime.
     nat_source = host.rpartition(".")[0] + ".0/24" if profile.get("subnet") else host
     nat_udp = NAT_FLAVORS[profile.get("nat", "range")]
@@ -167,6 +191,74 @@ def shifted_guard_rule(prefix, internal, external, wan_ip="203.0.113.2", peer_ip
             f"ct original ip daddr {wan_ip} ct original proto-dst {external} ct status dnat counter name shifted_in "
             # Chain-head exact accept counts before the static alternate-drop and peer_recv rules.
             "accept comment \"p13-shifted-in\"\n")
+
+
+def chain_plan(prefix):
+    """The deterministic chain-group network plan: namespaces, links, addresses, host routes and forwarding routers."""
+    require(re.fullmatch(r"sn[0-9a-f]{6}", prefix) is not None, "invalid owned network prefix")
+    ns = {role: prefix + "-" + suffix for role, suffix in CHAIN_SUFFIXES.items()}
+    a = CHAIN_ADDRESSES
+    return {"namespaces": (ns["wan"], ns["rtr_a"], ns["host_a"], ns["rtr_b"], ns["rtr_c"], ns["srv"]),
+            "links": ((ns["wan"], ns["rtr_a"]), (ns["wan"], ns["host_a"]), (ns["wan"], ns["rtr_b"]),
+                      (ns["rtr_b"], ns["rtr_c"]), (ns["rtr_c"], ns["srv"])),
+            "addresses": ((ns["wan"], a["wan_host"] + "/24"), (ns["rtr_a"], a["rtr_a_wan"] + "/24"),
+                          (ns["rtr_a"], a["rtr_a_lan"] + "/24"), (ns["host_a"], a["client"] + "/24"),
+                          (ns["rtr_b"], a["r2_wan"] + "/24"), (ns["rtr_b"], a["r2_lan"] + "/24"),
+                          (ns["rtr_c"], a["r1_wan"] + "/24"), (ns["rtr_c"], a["r1_lan"] + "/24"),
+                          (ns["srv"], a["srv"] + "/24")),
+            "routes": ((ns["host_a"], a["rtr_a_lan"]), (ns["srv"], a["r1_lan"]), (ns["rtr_c"], a["r2_lan"])),
+            "forward": (ns["rtr_a"], ns["rtr_b"], ns["rtr_c"])}
+
+
+def chain_rules(prefix, router, ports, purpose="product"):
+    """Static product-table rules of the chain group's two Server-side routers (leaf D).
+
+    Each hop keeps the stateful mapped-case scaffolding and adds an alternate-ingress guard pair: UDP that a
+    gateway DNAT translated toward the mapped target from the previous-hop router is counted as peer_recv and
+    accepted, while any other translated ingress toward that target bypassed this hop's mapping and is dropped
+    and counted as shifted_alt. R2 (`rtr_b`) holds the outer DNAT and masquerades the inner side; R1 (`rtr_c`)
+    holds the inner DNAT and masquerades its LAN, so a Client datagram to the published outer endpoint crosses
+    both routers and is counted at each.
+    """
+    table = table_name(prefix)
+    require(router in ("rtr_b", "rtr_c"), "unreviewed chain router")
+    require(purpose in QUOTAS, "unreviewed traffic allocation")
+    require(type(ports) is dict and set(ports) == {"dht", "relay", "transit"}, "fixture port inventory differs")
+    require(all(type(value) is int and 1024 <= value <= 65535 for value in ports.values()),
+            "invalid owned fixture port")
+    require(ports["relay"] != ports["transit"], "TCP fixture listeners overlap")
+    wan, peer, behind, nexthop = {"rtr_b": ("203.0.113.2", "203.0.113.1", "10.0.3.2", "203.0.113.1"),
+                                  "rtr_c": ("10.0.3.2", "203.0.113.1", "10.0.4.2", "10.0.3.1")}[router]
+    lines = [f"add table inet {table}"]
+    for name in sorted(COUNTERS):
+        lines.append(f"add counter inet {table} {name}")
+    lines += [f"add quota inet {table} phase_budget {{ over {QUOTAS[purpose]} bytes }}",
+              f"add chain inet {table} budget {{ type filter hook forward priority -300; policy accept; }}",
+              f"add rule inet {table} budget quota name phase_budget counter name quota_drop drop comment \"p13-budget\"",
+              f"add chain inet {table} paths {{ type filter hook forward priority -200; policy accept; }}",
+              f"add chain inet {table} lanin {{ type filter hook input priority -200; policy accept; }}",
+              f"add chain inet {table} lanout {{ type filter hook output priority -200; policy accept; }}",
+              f"add rule inet {table} paths meta nfproto ipv6 counter name ipv6_drop drop comment \"p13-no-ipv6\"",
+              # Stateful gateway: unsolicited UDP addressed to the router itself is dropped before conntrack confirms.
+              f"add rule inet {table} lanin ip daddr {wan} meta l4proto udp counter name hole_in drop comment \"p13-stateful-in\""]
+    for service, counter in (("relay", "relay_tcp"), ("transit", "ygg_tcp")):
+        port = ports[service]
+        lines += [f"add rule inet {table} paths ip daddr 203.0.113.10 tcp dport {port} counter name {counter} accept comment \"p13-owned-tcp-query\"",
+                  f"add rule inet {table} paths ip saddr 203.0.113.10 tcp sport {port} counter name {counter} accept comment \"p13-owned-tcp-reply\""]
+    lines += [f"add rule inet {table} paths meta l4proto tcp counter name tcp_drop drop comment \"p13-other-tcp-block\"",
+              f"add chain inet {table} natout {{ type nat hook postrouting priority 100; policy accept; }}",
+              f"add rule inet {table} natout ip saddr {behind} ip protocol udp counter name udp_nat masquerade comment \"p13-udp-nat\"",
+              f"add rule inet {table} natout ip saddr {behind} meta l4proto tcp counter name tcp_nat masquerade comment \"p13-tcp-nat\""]
+    lines += [f"add chain inet {table} seen {{ type filter hook postrouting priority 200; policy accept; }}",
+              f"add rule inet {table} seen ip saddr {wan} ip daddr 203.0.113.10 udp sport 41010-41020 udp dport != {ports['dht']} "
+              f"ct status snat counter name native_snat comment \"p13-snat-seen\"",
+              f"add rule inet {table} seen ip saddr {wan} meta l4proto udp udp dport != {ports['dht']} ct status snat counter name native_out comment \"p13-native-out\"",
+              f"add rule inet {table} seen ip saddr {wan} ip daddr {nexthop} meta l4proto udp ct status snat counter name peer_sent comment \"p13-peer-sent\"",
+              # Translated mapped ingress from the previous hop is counted and accepted; any other translated ingress
+              # toward the mapped target reached this hop without its mapping and is dropped.
+              f"add rule inet {table} paths ip saddr {peer} ip daddr {behind} meta l4proto udp ct status dnat counter name peer_recv accept comment \"p13-chain-in\"",
+              f"add rule inet {table} paths ip daddr {behind} meta l4proto udp ct status dnat counter name shifted_alt drop comment \"p13-chain-alt\""]
+    return "\n".join(lines) + "\n"
 
 
 def commands(config, router, nft, ip):

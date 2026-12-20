@@ -27,6 +27,15 @@ DNAT = {"server_ns": "host_b", "net": "dnat", "udp_blocked": False}
 # QUIC port. "gateway" says how the controller-owned PCP responder of the Server's router answers: "grant" or "refuse".
 MAPPED = {**DNAT, "net": "mapped", "nat": "cone", "norelay": True, "dht_observed": True, "publish": "plain",
           "ygg_client_blocked": True}
+# Chain group (leaf D): the same relay-less stateful cone pair, but the Server sits one hop deeper behind inner router R1,
+# which sits behind outer router R2 (203.0.113.2) on its own 10.0.3.0/24 link; the Client side is unchanged. "gateway" is
+# the OUTER router's answer and "chain" names the (R1, R2) responder profiles ("none" = true silence). The signed record
+# carries the outer tuple only when the whole chain is mapped. No DHT vote stamping: the mapping comes from the gateways.
+CHAIN = {**DNAT, "net": "mapped", "nat": "cone", "norelay": True, "publish": "plain", "ygg_client_blocked": True,
+         "server_ns": "srv"}
+# Expected verdict fields of the chain group's cases: a granted chain versus a refused or silent outer hop.
+CHAIN_GRANTED = (1, 0)
+CHAIN_CLOSED = (0, 1)
 CASES = {
     "native-signal": {"mode": "signal", "server_ns": "wan", "net": "nat", "udp_blocked": False, "ygg_client_blocked": True, "target_accepts": 1, "client_exit": 0},
     "native-standby": {"mode": "standby", "server_ns": "wan", "net": "nat", "udp_blocked": False, "ygg_client_blocked": True, "target_accepts": 1, "client_exit": 0},
@@ -93,6 +102,16 @@ CASES = {
     # from the Router-B WAN address V, so only the exact signed tuple V:q in one record entry proves the mapping was used.
     "dnat-mapped-shifted-signal": {**MAPPED, "mode": "signal", "gateway": "shifted", "route_line": True,
                                    "target_accepts": 1, "client_exit": 0},
+    # Chain group (leaf D): serial NAT of depth 2. Grant cases expect the direct path over the published outer endpoint;
+    # a refused or silent outer hop must fail closed with the inner grant released and no chain entry in the record.
+    "chain-full-signal": {**CHAIN, "mode": "signal", "gateway": "grant", "chain": ("natpmp", "pcp"), "route_line": True,
+                          "target_accepts": CHAIN_GRANTED[0], "client_exit": CHAIN_GRANTED[1]},
+    "chain-hop2-natpmp-only": {**CHAIN, "mode": "signal", "gateway": "grant", "chain": ("pcp", "natpmp"), "route_line": True,
+                               "target_accepts": CHAIN_GRANTED[0], "client_exit": CHAIN_GRANTED[1]},
+    "chain-hop2-refused-signal": {**CHAIN, "mode": "signal", "gateway": "refuse", "chain": ("pcp", "pcp"),
+                                  "target_accepts": CHAIN_CLOSED[0], "client_exit": CHAIN_CLOSED[1]},
+    "chain-hop2-silent-signal": {**CHAIN, "mode": "signal", "gateway": "grant", "chain": ("pcp", "none"),
+                                 "target_accepts": CHAIN_CLOSED[0], "client_exit": CHAIN_CLOSED[1]},
     # Deliberate A6 negative control: fully random port mappings, must NOT flip.
     "dnat-sym-signal": {**DNAT, "mode": "signal", "nat": "random", "direct": False, "ygg_client_blocked": False, "target_accepts": 0, "client_exit": 1},
     "dnat-sym-standby": {**DNAT, "mode": "standby", "nat": "random", "direct": False, "ygg_client_blocked": False, "target_accepts": 1, "client_exit": 0},
@@ -114,8 +133,11 @@ CASES = {
     "recover-standby": {"mode": "standby", "server_ns": "wan", "net": "recover", "flow": "outage-recovery", "udp_blocked": False, "ygg_client_blocked": False,
                         "target_accepts": 1, "client_exit": 1, "client2_exit": 0},
 }
+CHAIN_CASES = ("chain-full-signal", "chain-hop2-natpmp-only", "chain-hop2-refused-signal", "chain-hop2-silent-signal")
+# "srv" is the chain group's Server S behind the two serial Server-side routers (leaf D).
 IPS = {"wan": "203.0.113.10", "rtr_a_wan": "203.0.113.1", "rtr_b_wan": "203.0.113.2",
-       "rtr_off_wan": "203.0.113.3", "host_a": "10.0.1.2", "host_b": "10.0.2.2", "host_off": "10.0.3.2"}
+       "rtr_off_wan": "203.0.113.3", "host_a": "10.0.1.2", "host_b": "10.0.2.2", "host_off": "10.0.3.2",
+       "srv": "10.0.4.2"}
 SUFFIXES = {"wan": "wan", "host_a": "host-a", "host_b": "host-b", "rtr_a": "rtr-a",
             "rtr_b": "rtr-b", "host_off": "host-off", "rtr_off": "rtr-off"}
 IP_KEYS = {"rtr_a": "rtr_a_wan", "rtr_b": "rtr_b_wan"}
