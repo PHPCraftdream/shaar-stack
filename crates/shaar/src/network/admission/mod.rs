@@ -446,7 +446,10 @@ impl Endpoint {
     /// cancel-safe: NO — an unpublished session closes on failure or cancellation, not drain.
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "tests call this finish; live path shares finish_dial (MES-1a)")
+        expect(
+            dead_code,
+            reason = "tests call this finish; live path shares finish_dial (MES-1a)"
+        )
     )]
     async fn finish_connect(
         &self,
