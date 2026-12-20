@@ -59,13 +59,13 @@ async fn connect_by_key(
 async fn exchange(opened: OpenedStream, payload: &[u8]) -> Vec<u8> {
     let mut stream = opened.into_stream();
     let io = async {
-        stream
-            .write_all(payload)
-            .await
-            .expect("the request write");
+        stream.write_all(payload).await.expect("the request write");
         stream.shutdown().await.expect("the request finish");
         let mut reply = Vec::new();
-        stream.read_to_end(&mut reply).await.expect("the reply read");
+        stream
+            .read_to_end(&mut reply)
+            .await
+            .expect("the reply read");
         reply
     };
     timeout(WAIT, io)
@@ -111,13 +111,7 @@ async fn a_composed_peer_dials_a_record_found_key_natively() {
         transit_port,
     );
     let (mut peer_b, item_b, _expected) = start_recording(b_server, &mut bootstrap).await;
-    let a_server = composed_peer_server(
-        A,
-        vec![key(B)],
-        a_probe,
-        bootstrap_address,
-        transit_port,
-    );
+    let a_server = composed_peer_server(A, vec![key(B)], a_probe, bootstrap_address, transit_port);
     let mut peer_a = timeout(WAIT, Peer::start(a_server))
         .await
         .expect("the composed Peer A starts in time")
@@ -158,21 +152,9 @@ async fn a_composed_peer_dials_two_keys_and_keeps_the_destination_bound() {
     let (a_probe, _a_signal) = Probe::new(None);
     let (b_probe, _b_signal) = Probe::new(None);
     let (c_probe, _c_signal) = Probe::new(None);
-    let b_server = composed_peer_server(
-        B,
-        vec![key(A)],
-        b_probe,
-        bootstrap_address,
-        transit_port,
-    );
+    let b_server = composed_peer_server(B, vec![key(A)], b_probe, bootstrap_address, transit_port);
     let (mut peer_b, item_b, _expected_b) = start_recording(b_server, &mut bootstrap).await;
-    let c_server = composed_peer_server(
-        C,
-        vec![key(A)],
-        c_probe,
-        bootstrap_address,
-        transit_port,
-    );
+    let c_server = composed_peer_server(C, vec![key(A)], c_probe, bootstrap_address, transit_port);
     let (mut peer_c, item_c, _expected_c) = start_recording(c_server, &mut bootstrap).await;
     let a_server = composed_peer_server(
         A,
@@ -243,13 +225,7 @@ async fn a_by_key_dial_refused_by_the_allowlist_is_a_typed_forward_error() {
         transit_port,
     );
     let (mut peer_b, item_b, _expected) = start_recording(b_server, &mut bootstrap).await;
-    let a_server = composed_peer_server(
-        A,
-        vec![key(B)],
-        a_probe,
-        bootstrap_address,
-        transit_port,
-    );
+    let a_server = composed_peer_server(A, vec![key(B)], a_probe, bootstrap_address, transit_port);
     let mut peer_a = timeout(WAIT, Peer::start(a_server))
         .await
         .expect("the composed Peer A starts in time")
@@ -293,13 +269,7 @@ async fn two_sequential_by_key_opens_reuse_one_attached_lane() {
         transit_port,
     );
     let (mut peer_b, item_b, _expected) = start_recording(b_server, &mut bootstrap).await;
-    let a_server = composed_peer_server(
-        A,
-        vec![key(B)],
-        a_probe,
-        bootstrap_address,
-        transit_port,
-    );
+    let a_server = composed_peer_server(A, vec![key(B)], a_probe, bootstrap_address, transit_port);
     let mut peer_a = timeout(WAIT, Peer::start(a_server))
         .await
         .expect("the composed Peer A starts in time")
@@ -341,21 +311,9 @@ async fn a_clean_stop_releases_the_attached_guard_and_keeps_the_destination() {
     let (transit, transit_port) = super::super::local_transit_listener_seed(transit_seed(11)).await;
     let (a_probe, _a_signal) = Probe::new(None);
     let (b_probe, _b_signal) = Probe::new(None);
-    let b_server = composed_peer_server(
-        B,
-        vec![key(A)],
-        b_probe,
-        bootstrap_address,
-        transit_port,
-    );
+    let b_server = composed_peer_server(B, vec![key(A)], b_probe, bootstrap_address, transit_port);
     let (mut peer_b, item_b, _expected) = start_recording(b_server, &mut bootstrap).await;
-    let a_server = composed_peer_server(
-        A,
-        vec![key(B)],
-        a_probe,
-        bootstrap_address,
-        transit_port,
-    );
+    let a_server = composed_peer_server(A, vec![key(B)], a_probe, bootstrap_address, transit_port);
     let mut peer_a = timeout(WAIT, Peer::start(a_server))
         .await
         .expect("the composed Peer A starts in time")
@@ -368,7 +326,10 @@ async fn a_clean_stop_releases_the_attached_guard_and_keeps_the_destination() {
     let joined = timeout(WAIT, peer_a.wait())
         .await
         .expect("the joined stop resolves in time");
-    assert!(matches!(&joined, Ok(())), "the joined stop is clean: {joined:?}");
+    assert!(
+        matches!(&joined, Ok(())),
+        "the joined stop is clean: {joined:?}"
+    );
     assert_eq!(peer_a.attach_count(), Some(0));
     assert_eq!(peer_a.destination_count(), 1);
     drop(opened);
@@ -461,14 +422,8 @@ async fn a_direct_target_from_a_composed_peer_stays_direct_and_leaves_the_gate_z
     let (transit, transit_port) = super::super::local_transit_listener_seed(transit_seed(13)).await;
     let (a_probe, _a_signal) = Probe::new(None);
     let (b_probe, mut b_signal) = Probe::new(None);
-    let mut a = start_composed_peer(
-        A,
-        vec![key(B)],
-        a_probe,
-        bootstrap_address,
-        transit_port,
-    )
-    .await;
+    let mut a =
+        start_composed_peer(A, vec![key(B)], a_probe, bootstrap_address, transit_port).await;
     let mut b = start_peer(B, vec![key(A)], b_probe.clone()).await;
     let address = loopback_of(b.local_addr().expect("B has a bound address"));
     let opened = timeout(WAIT, a.connect(PeerTarget::direct(key(B), address)))

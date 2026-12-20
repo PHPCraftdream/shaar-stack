@@ -46,8 +46,8 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{OnceCell, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
-use super::attached::AttachedClient;
 use super::Server;
+use super::attached::AttachedClient;
 use crate::identity::Identity;
 use crate::native_discovery::RecordError;
 use crate::native_discovery::runtime::owner::{LOOKUP_BOUND, ResolveError, RuntimeError};
@@ -119,10 +119,7 @@ impl PeerTarget {
     /// A key-only destination that must present `key`; only a composed Peer
     /// accepts it ([`PeerError::NotComposed`] otherwise).
     pub const fn by_key(key: PeerKey) -> Self {
-        Self {
-            key,
-            address: None,
-        }
+        Self { key, address: None }
     }
 
     /// The destination Server's key.

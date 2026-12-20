@@ -26,10 +26,10 @@ use crate::identity::{AddressKey, Identity};
 use crate::network::observe::{LogSink, SinkContext, SinkHandle};
 use crate::network::{Endpoint, ForwardError, Limits, NetworkError, ServeReport, ServiceStream};
 use crate::startup::resources::SharedResources;
+use crate::startup::role::server::dispatch::attached::AttachedStack;
 use crate::startup::role::server::dispatch::{
     AdmittedSession, Dispatcher, ServicePlan, admit_or_reject,
 };
-use crate::startup::role::server::dispatch::attached::AttachedStack;
 use crate::startup::{RoleOptions, ServerRole, StartupError, StreamHandler};
 use std::num::NonZeroU32;
 
@@ -281,7 +281,11 @@ async fn composed(
     };
     let mut primary = match started {
         Some(Ok(())) => {
-            ready(role.native_addr(), role.shared_resources(), role.attached_stack());
+            ready(
+                role.native_addr(),
+                role.shared_resources(),
+                role.attached_stack(),
+            );
             role.run(shutdown).await.err()
         }
         Some(Err(error)) => Some(error),
