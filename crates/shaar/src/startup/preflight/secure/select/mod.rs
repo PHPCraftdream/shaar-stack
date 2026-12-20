@@ -52,6 +52,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use super::catalog;
 #[cfg(test)]
 use crate::startup::preflight::resolve::persist;
+use cache::program::report::CacheReceipt;
 use cache::program::writer::Writer;
 use engine::Selector;
 use outcome::Outcome;
@@ -131,6 +132,11 @@ pub(crate) struct VerifiedResolver {
     /// and wakes this writer; `None` without persistence and in plain
     /// test assemblies.
     pub(in crate::startup::preflight) writer: Option<Writer>,
+    /// Immutable startup receipt of the ONE cold snapshot load (leaf
+    /// DNS-CACHE-B3c): computed at `load_and_restore`, never recomputed or
+    /// mutated afterwards; `None` only in test assemblies without a cold
+    /// load.
+    pub(in crate::startup::preflight) receipt: Option<CacheReceipt>,
 }
 
 /// Where, and for which catalog, the agreed positives persist (`None`
@@ -268,7 +274,7 @@ impl VerifiedResolver {
         selector: Selector,
         data_dir: PathBuf,
     ) -> (Self, Option<persist::CacheIoStatus>) {
-        let (selector, persisted, status) =
+        let (selector, persisted, status, receipt) =
             cache::program::load_and_restore_bounded(selector, data_dir).await;
         // The writer attaches but LAUNCHES only on explicit opt-in, so
         // unrelated persistence tests never gain a background task.
@@ -278,6 +284,7 @@ impl VerifiedResolver {
                 selector,
                 persisted: Some(persisted),
                 writer: Some(writer),
+                receipt: Some(receipt),
             },
             status,
         )
@@ -302,6 +309,7 @@ impl VerifiedResolver {
             selector,
             persisted: None,
             writer: None,
+            receipt: None,
         }
     }
 }
@@ -451,6 +459,7 @@ mod verified_tests {
             selector,
             persisted: None,
             writer: None,
+            receipt: None,
         }
     }
 

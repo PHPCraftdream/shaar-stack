@@ -38,6 +38,9 @@ pub(crate) mod persist;
 // preflight only through this module.
 pub(crate) use crate::startup::preflight::secure::select::cache::program::writer::drain_last_role_finish;
 
+// One truthful cold-load receipt line per verified-host preflight (leaf B3c).
+use crate::startup::preflight::secure::select::cache::program::report::emit_receipt_line;
+
 /// Upper bound for resolving every bootstrap host name; one absolute
 /// deadline shared by the whole concurrent batch.
 pub(crate) const RESOLVE_DEADLINE: Duration = Duration::from_secs(5);
@@ -80,11 +83,14 @@ pub(crate) async fn resolve_network(
         // an unusable resolver; `auto` tolerates it and downgrades every
         // name to the system last resort instead.
         if network.is_some_and(|network| network.bootstrap_dns() == BootstrapDns::Verified) {
-            verified_resolver()
+            // Leaf DNS-CACHE-B3c: the receipt line precedes the batch, so a
+            // later resolution failure still carries it.
+            let resolver = verified_resolver()
                 .await
                 .map_err(StartupError::BootstrapDns)?;
-        } else {
-            let _ = verified_resolver().await;
+            emit_receipt_line(resolver);
+        } else if let Ok(resolver) = verified_resolver().await {
+            emit_receipt_line(resolver);
         }
     }
     let deadline = Instant::now() + RESOLVE_DEADLINE;

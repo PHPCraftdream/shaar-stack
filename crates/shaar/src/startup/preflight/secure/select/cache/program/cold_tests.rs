@@ -60,6 +60,7 @@ fn live_resolver() -> VerifiedResolver {
         selector,
         persisted: None,
         writer: None,
+        receipt: None,
     }
 }
 
@@ -112,12 +113,13 @@ async fn concurrent_callers_share_one_read_and_publication() {
                     cell,
                     move || {
                         let selector = live_resolver().selector;
-                        let (selector, persisted, _status) =
+                        let (selector, persisted, _status, _receipt) =
                             super::load_and_restore(selector, first_dir);
                         Ok(VerifiedResolver {
                             selector,
                             persisted: Some(persisted),
                             writer: None,
+                            receipt: None,
                         })
                     },
                     || panic!("first caller must win the election, not time out"),
@@ -187,12 +189,13 @@ async fn dropping_first_waiter_does_not_start_a_second_owner() {
                     cell,
                     move || {
                         let selector = live_resolver().selector;
-                        let (selector, persisted, _status) =
+                        let (selector, persisted, _status, _receipt) =
                             super::load_and_restore(selector, first_dir);
                         Ok(VerifiedResolver {
                             selector,
                             persisted: Some(persisted),
                             writer: None,
+                            receipt: None,
                         })
                     },
                     || panic!("first caller must win the election, not time out"),
@@ -262,12 +265,13 @@ async fn delayed_snapshot_times_out_and_late_read_cannot_republish() {
                     cell,
                     move || {
                         let selector = live_resolver().selector;
-                        let (selector, persisted, _status) =
+                        let (selector, persisted, _status, _receipt) =
                             super::load_and_restore(selector, late_dir);
                         Ok(VerifiedResolver {
                             selector,
                             persisted: Some(persisted),
                             writer: None,
+                            receipt: None,
                         })
                     },
                     // The empty fallback: a fresh fake live resolver, no read.

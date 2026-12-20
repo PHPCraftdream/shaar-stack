@@ -167,11 +167,24 @@ pub(super) async fn until_reads_completed(path: &Path, target: usize) {
 /// Under tests the existing path-keyed gate can hold only this read; an
 /// unrelated path never waits on that gate. The wall-clock sample passed to
 /// `persist::load` validates future rows.
+/// The fourth element is the immutable startup receipt (leaf DNS-CACHE-B3c):
+/// computed ONCE here from the loaded rows at the load clock; ages are the
+/// ages AT LOAD.
+#[allow(clippy::type_complexity)]
 fn load_and_restore(
     selector: Selector,
     data_dir: PathBuf,
-) -> (Selector, Persisted, Option<persist::CacheIoStatus>) {
+) -> (
+    Selector,
+    Persisted,
+    Option<persist::CacheIoStatus>,
+    report::CacheReceipt,
+) {
     let path = data_dir.join(persist::FILE_NAME);
+    // Wall clock sampled ONCE per load: the future-stamp validation of
+    // `persist::load` and the receipt ages share this exact sample, so the
+    // reported ages are the ages AT LOAD (leaf DNS-CACHE-B3c).
+    let now_ms = unix_now_ms();
     // No embedded catalog: no load and no later save; the selector keeps
     // its handed-in state and B1 behavior is unchanged.
     let Some(fingerprint) = catalog_fingerprint() else {
@@ -182,11 +195,15 @@ fn load_and_restore(
                 fingerprint: None,
             },
             None,
+            report::CacheReceipt::disabled(),
         );
     };
-    match snapshot_read(&path, fingerprint) {
+    match snapshot_read(&path, fingerprint, now_ms) {
         Ok(entries) => {
-            let selector = restore_entries(selector, &entries);
+            // The age filter lives HERE at the adapter cold path only; the
+            // lower-level persist round trip is unchanged (leaf B3c).
+            let (kept, receipt) = report::classify_at_load(&entries, now_ms);
+            let selector = restore_entries(selector, &kept);
             (
                 selector,
                 Persisted {
@@ -194,6 +211,7 @@ fn load_and_restore(
                     fingerprint: Some(fingerprint),
                 },
                 None,
+                receipt,
             )
         }
         Err(status) => (
@@ -203,6 +221,7 @@ fn load_and_restore(
                 fingerprint: Some(fingerprint),
             },
             Some(status),
+            report::CacheReceipt::failed(status),
         ),
     }
 }
@@ -216,10 +235,16 @@ fn load_and_restore(
 /// rows stay unreachable and its late result owns its own rows, never
 /// mutating the caller's resolver.
 #[cfg(test)]
+#[allow(clippy::type_complexity)]
 pub(in crate::startup::preflight::secure::select) async fn load_and_restore_bounded(
     selector: Selector,
     data_dir: PathBuf,
-) -> (Selector, Persisted, Option<persist::CacheIoStatus>) {
+) -> (
+    Selector,
+    Persisted,
+    Option<persist::CacheIoStatus>,
+    report::CacheReceipt,
+) {
     let path = data_dir.join(persist::FILE_NAME);
     let Some(fingerprint) = catalog_fingerprint() else {
         return (
@@ -229,10 +254,13 @@ pub(in crate::startup::preflight::secure::select) async fn load_and_restore_boun
                 fingerprint: None,
             },
             None,
+            report::CacheReceipt::disabled(),
         );
     };
+    let now_ms = unix_now_ms();
     let read_path = path.clone();
-    let pending = tokio::task::spawn_blocking(move || snapshot_read(&read_path, fingerprint));
+    let pending =
+        tokio::task::spawn_blocking(move || snapshot_read(&read_path, fingerprint, now_ms));
     let read = match tokio::time::timeout(COLD_LOAD_BOUND, pending).await {
         Ok(Ok(read)) => read,
         Ok(Err(_join)) => Err(persist::CacheIoStatus::Io),
@@ -244,12 +272,16 @@ pub(in crate::startup::preflight::secure::select) async fn load_and_restore_boun
                     fingerprint: Some(fingerprint),
                 },
                 Some(persist::CacheIoStatus::Timeout),
+                report::CacheReceipt::timeout(),
             );
         }
     };
     match read {
         Ok(entries) => {
-            let selector = restore_entries(selector, &entries);
+            // The age filter lives HERE at the adapter cold path only; the
+            // lower-level persist round trip is unchanged (leaf B3c).
+            let (kept, receipt) = report::classify_at_load(&entries, now_ms);
+            let selector = restore_entries(selector, &kept);
             (
                 selector,
                 Persisted {
@@ -257,6 +289,7 @@ pub(in crate::startup::preflight::secure::select) async fn load_and_restore_boun
                     fingerprint: Some(fingerprint),
                 },
                 None,
+                receipt,
             )
         }
         Err(status) => (
@@ -266,6 +299,7 @@ pub(in crate::startup::preflight::secure::select) async fn load_and_restore_boun
                 fingerprint: Some(fingerprint),
             },
             Some(status),
+            report::CacheReceipt::failed(status),
         ),
     }
 }
@@ -276,6 +310,7 @@ pub(in crate::startup::preflight::secure::select) async fn load_and_restore_boun
 fn snapshot_read(
     path: &Path,
     fingerprint: u64,
+    now_ms: u64,
 ) -> Result<Vec<persist::Exported>, persist::CacheIoStatus> {
     #[cfg(test)]
     let counts = counts_for(path);
@@ -286,10 +321,10 @@ fn snapshot_read(
     // drop guard, so a failed assertion releases the worker.
     #[cfg(test)]
     super::super::tests::hold_if_armed(path);
-    // Wall clock (future-agreement stamp check only) sampled here,
-    // immediately before the read; the REBASE clock is sampled after the
-    // I/O in [`restore_entries`].
-    let now_ms = unix_now_ms();
+    // Wall clock (future-agreement stamp check and receipt ages) sampled
+    // once by the CALLER before the read (a test gate may delay the read
+    // itself); the REBASE clock is sampled after the I/O in
+    // [`restore_entries`].
     #[cfg(test)]
     counts.begin_read();
     let result = persist::load(path, fingerprint, now_ms);
@@ -314,11 +349,18 @@ fn restore_entries(selector: Selector, entries: &[persist::Exported]) -> Selecto
 // crate-level last-role drain entry (leaf DNS-CACHE-B3b).
 pub(in crate::startup::preflight) mod writer;
 
+// Wider than this subtree ONLY so `resolve.rs` can emit the cold-load
+// receipt line (leaf DNS-CACHE-B3c).
+pub(in crate::startup::preflight) mod report;
+
 #[cfg(test)]
 mod cold_tests;
 
 #[cfg(test)]
 mod writer_tests;
+
+#[cfg(test)]
+mod report_tests;
 
 /// The production result cell and the process-local one-owner coordinator.
 /// The boolean's successful false-to-true swap has release/acquire ordering;
@@ -520,8 +562,8 @@ fn build_resolver(with_read: bool) -> Result<VerifiedResolver, BootstrapDnsFailu
     let selector = Selector::new(catalog.descriptors.clone(), super::super::SEED);
     match super::super::persistence_data_dir() {
         Some(dir) if with_read => {
-            let (selector, persisted, _status) = load_and_restore(selector, dir);
-            Ok(with_writer(selector, persisted))
+            let (selector, persisted, _status, receipt) = load_and_restore(selector, dir);
+            Ok(with_writer(selector, persisted, Some(receipt)))
         }
         Some(dir) => Ok(with_writer(
             selector,
@@ -529,11 +571,15 @@ fn build_resolver(with_read: bool) -> Result<VerifiedResolver, BootstrapDnsFailu
                 path: dir.join(persist::FILE_NAME),
                 fingerprint: catalog_fingerprint(),
             },
+            // Leaf DNS-CACHE-B3c: the timeout fallback target performed no
+            // read; its receipt is the production `Timeout` class.
+            Some(report::CacheReceipt::timeout()),
         )),
         None => Ok(VerifiedResolver {
             selector,
             persisted: None,
             writer: None,
+            receipt: Some(report::CacheReceipt::disabled()),
         }),
     }
 }
@@ -542,13 +588,19 @@ fn build_resolver(with_read: bool) -> Result<VerifiedResolver, BootstrapDnsFailu
 /// DNS-CACHE-B3b): the writer installs its wake handle into the selector's
 /// insert critical section and saves complete exports when the engine
 /// marks a new agreement. The task itself launches at the first async
-/// resolver entry.
-fn with_writer(selector: Selector, persisted: Persisted) -> VerifiedResolver {
+/// resolver entry. The receipt argument is the immutable cold-load receipt
+/// carried by the assembled resolver (leaf DNS-CACHE-B3c).
+fn with_writer(
+    selector: Selector,
+    persisted: Persisted,
+    receipt: Option<report::CacheReceipt>,
+) -> VerifiedResolver {
     let writer = writer::Writer::new(selector.clone(), &persisted);
     VerifiedResolver {
         selector,
         persisted: Some(persisted),
         writer: Some(writer),
+        receipt,
     }
 }
 
