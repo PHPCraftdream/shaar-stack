@@ -157,6 +157,13 @@ up through a composed Peer's own Server, `connect` performs N opens (one lazily 
 distinct destination), and one `request_stop()` followed by `wait()` joins the Server and every
 destination Client. Streams carry raw bytes; the optional `Framed` helper adds whole-message
 framing (see [Framing messages](#framing-messages)).
+
+A messenger connect is admitted by the REMOTE Server, which admits only the keys it was
+built with: each side must put the other side's key in its own allowlist
+(`Server::builder(..).allow(..)`). A composed Server refuses to start when its own key
+appears among its allowed application peers, reporting `identity role conflict:
+application identity collides with a distinct required role`.
+
 `Peer::connect` takes `&self`, so distinct destinations may be opened concurrently; a destination's
 lane entry is created once per distinct key and reused, and at most `MAX_PEERS = 16` distinct
 destinations are held. A new destination beyond that bound is refused with
@@ -170,7 +177,11 @@ a key without a record answers `PeerError::NotFound`, a lookup without an answer
 `PeerError::LookupFailed`, and a closed Server answers `SdkError::Closed`.
 
 **By key.** A consumer builds one composed `Server`, starts it through `Peer::start`, and calls
-`peer.connect(PeerTarget::by_key(key))`. Only a composed Peer accepts a key-only target (a Direct
+`peer.connect(PeerTarget::by_key(key))`. A composed destination publishes its address record
+under its own key; the `publish_address` setting only decides whether the NAT-observed public
+address is added to that record (`Off` excludes it, `Encrypted` additionally seals the record
+with an address key). A Direct destination publishes no record, so a key-only dial to it
+answers `PeerError::NotFound`. Only a composed Peer accepts a key-only target (a Direct
 Peer answers `PeerError::NotComposed` before any destination is registered). A key-only
 destination's lane resolves the key's published record once through the Peer's own Server
 composition (one absolute lookup deadline of 30 s) and walks the record's native candidate
@@ -178,10 +189,16 @@ addresses through the live Server's native stack: the attached Client role dials
 order under one 20 s total walk bound, with a 10 s handshake bound per candidate. That leg has no
 key-directed punching, relay negotiation or Yggdrasil standby; its dial and open failures stay
 `SdkError::Forward(..)` (a denial as `ForwardError::AccessDenied`; a deadline as `Deadline`, a full
-pool as `Capacity`, other dial failures as `PathUnavailable`), and a stopped Peer or a Server that
-has ended answers `SdkError::Closed`. While the attached role lives it holds one attach guard on
+pool as `Capacity`, other dial failures as `PathUnavailable`, a key mismatch at the
+dialed address included); a stopped Peer, a Server that has ended, a missing attach
+stack, or an attached lane whose role ended answers `SdkError::Closed`. While the attached role
+lives it holds one attach guard on
 the live Server, and the Server's joined close waits (bounded, 2 s) for that guard to be released;
 `Peer::wait` stops and joins every lane before the Server.
+
+Each destination's lane queues at most `LANE_QUEUE = 8` pending opens; an open that
+finds the queue full waits for room and ends with `SdkError::Closed` only when a stop
+arrives — the caller's own timeout is the only other deadline.
 
 **When a peer goes away.** A Direct destination that went away answers
 `SdkError::Peer(PeerError::PeerDown)` and the next `connect` rebuilds that destination's lane (no
@@ -191,11 +208,34 @@ destination keeps its lane: the attached role re-dials at every open, and its fa
 `SdkError::Forward(..)`.
 
 `Peer::wait` is cancel-safe to resume and returns the Server outcome; destination Client outcomes
-are joined but not surfaced. Outbound targets are never added to the inbound allowlist: a Server
+are joined but not surfaced, except that a destination control task that panicked is reported as
+`SdkError::Forward(ForwardError::TaskFailure)` and replaces the Server outcome.
+
+Dropping a `Peer` without `request_stop()` and `wait()` still winds the stack down: the
+dropped `RunningServer` sends its best-effort stop signal, each lane's stop sender goes
+away, and every lane control task (which holds only a `Weak` lane reference) observes
+the stop, stops and joins its destination Client. No outcome is observed. Prefer
+`request_stop()` plus `wait()` for a joined, observable stop.
+
+Outbound targets are never added to the inbound allowlist: a Server
 admits only the keys it was built with. This surface lives at `shaar::startup::facade`; the
 `shaar-root-declarations` block is unchanged because no root re-export is needed. See the
 `messenger` function in [`sdk-example.rs`](sdk-example.rs) for the one build/start, N connects,
 one stop/join shape (it uses the Direct shape).
+
+**A composed messenger in practice.** Build one composed `Server` with a network, start
+it through `Peer::start`, and dial destinations by key alone:
+
+```rust
+// Excerpt: real signatures; not a compiled example.
+let server = Server::builder(identity)
+    .allow(AllowList::new([peer_key])?)
+    .network(Network::Public)
+    .handler(|peer: PeerKey, stream: ServiceStream| async move { /* serve */ })
+    .build()?;
+let mut peer = Peer::start(server).await?;
+let opened = peer.connect(PeerTarget::by_key(peer_key)).await?;
+```
 
 Network defaults: bootstrap entries of `network.mainline.bootstrap` may be `host:port`; the composed
 roles resolve host names concurrently at start (at most four at once); the encrypted stage has a
