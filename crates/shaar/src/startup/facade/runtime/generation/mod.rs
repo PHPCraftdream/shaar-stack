@@ -311,9 +311,9 @@ fn note_failed_send(guard: &mut GenGuard, id: u64) -> bool {
         if inner.generation_id != id {
             return false;
         }
-        inner.factory = None;
         !inner.draining
     };
+    guard.retire_factory();
     if not_draining {
         guard
             .as_mut()
@@ -641,12 +641,12 @@ pub(super) fn factory_alive() -> bool {
 /// durable teardown owner or the last pinning drop. Allocates the next ID
 /// and a fresh drain signal; the new phase publishes on the watch.
 fn finalize_drain(guard: &mut GenGuard) {
+    // Its ingress sender is dead with the host; the next generation gets a
+    // FRESH signal: no buffered permit of this drain reaches the new host.
+    guard.retire_factory();
     {
         let inner = guard.as_mut().expect("the generation is installed");
         inner.draining = false;
-        // Its ingress sender is dead with the host; the next generation gets a
-        // FRESH signal: no buffered permit of this drain reaches the new host.
-        inner.factory = None;
         // DECISION C: the work gate's activation cell belongs to the
         // GENERATION — the reset replaces it with a fresh INACTIVE cell, so a
         // later Client-only generation never inherits an active gate.
@@ -687,8 +687,8 @@ fn host_generation_joined(result: JoinResult, generation_id: u64) {
                 {
                     let inner = guard.as_mut().expect("the generation is installed");
                     inner.draining = true;
-                    inner.factory = None;
                 }
+                guard.retire_factory();
                 note_phase(&mut guard);
             }
             // The recorded completion alone does NOT settle a waiter: the
