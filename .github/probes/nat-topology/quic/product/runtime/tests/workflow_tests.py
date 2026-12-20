@@ -2,15 +2,28 @@
 
 import importlib.util
 from pathlib import Path
+import copy
 import re
 import subprocess
 import sys
+import tempfile
+import time
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[7]
 WORKFLOW = ROOT / ".github/workflows/sdk-lock.yml"
 JOB = "controlled-network-matrix"
 MATRIX_IF = "    if: ${{ inputs.controlled_network_matrix && !inputs.controlled_network_preflight && !inputs.direct_feedback }}\n"
+
+PRODUCT = ROOT / ".github/probes/nat-topology/quic/product"
+for _path in (PRODUCT, PRODUCT / "runtime", PRODUCT / "flows"):
+    sys.path.insert(0, str(_path))
+import case as runcase  # noqa: E402
+import contract  # noqa: E402
+import network  # noqa: E402
+import processes  # noqa: E402
+import verdicts as checks  # noqa: E402
 
 
 def jobs(text):
@@ -31,6 +44,250 @@ def policy():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def chain_config(directory, case="chain-full-signal"):
+    prefix = "snaabbcc"
+    return {"prefix": prefix, "nonce": "a" * 32, "out_dir": str(directory), "run_pid": 42,
+            "helper_uid": 1001, "helper_gid": 1001, "ip": dict(contract.CHAIN_IPS), "translated_ports": [41010, 41020],
+            "ns": {name: prefix + "-" + suffix for name, suffix in contract.CHAIN_SUFFIXES.items()},
+            "case": case}
+
+
+def chain_run():
+    run = object.__new__(runcase.Run)
+    run.cfg = {"prefix": "snaabbcc", "ns": {name: "snaabbcc-" + suffix for name, suffix in contract.CHAIN_SUFFIXES.items()}}
+    run.tools = {"ip": "/usr/sbin/ip", "nft": "/usr/sbin/nft", "python": "/usr/bin/python3"}
+    run.nonce, run.hard, run.ev = "a" * 32, time.monotonic() + 60, {"observations": {}}
+    run.sup = mock.Mock()
+    return run
+
+
+def chain_evidence(spec, routers, observations, publication, result_extra):
+    """Canned chain-group receipts for phase_tests.evidence: per-router grants, the record and R1/R2 counters.
+
+    The mapped branch above is chain-blind (its `grant` flag reads only the OUTER gateway mode), so a closed chain
+    case must undo its translated-UDP counters and route-line markers: a refused or silent outer hop publishes no
+    chain entry and no translated Native UDP reaches either Server-side router."""
+    inner_events = [{"op": "map", "port": 40000, "lifetime": 7200}, {"op": "delete", "port": 40000, "lifetime": 0}]
+    inner = {"role": "gateway", "mode": "grant", "events": inner_events, "dropped": 0, "ignored": 0, "active": [],
+             "hits": {"packets": 9, "bytes": 1200}}
+    outer = dict(inner, events=[dict(item) for item in inner_events])
+    for receipt, profile in ((inner, spec["chain"][0]), (outer, spec["chain"][1])):
+        if contract.CHAIN_GATEWAY_PROTOCOLS[profile] != "pcp":
+            receipt["protocol"] = receipt["events"][0]["protocol"] = contract.CHAIN_GATEWAY_PROTOCOLS[profile]
+    grant = spec["chain"][1] != "none"
+    if not grant:
+        outer = ({"role": "gateway", "mode": "grant", "events": [], "dropped": 0, "ignored": 0, "active": [],
+                  "protocol": "none"} if spec["chain"][1] == "none" else
+                 {"role": "gateway", "mode": "refuse", "events": [{"op": "refused", "port": 40000, "lifetime": 7200}],
+                  "dropped": 0, "ignored": 0, "active": [], "hits": {"packets": 0, "bytes": 0}})
+        publication["native_addresses"] = [contract.ip_for(spec["server_ns"]) + ":40000"]
+        routers["rtr_a"]["counters"]["peer_sent"]["packets"] = 0
+        routers["rtr_b"]["counters"]["peer_recv"]["packets"] = 0
+        result_extra.pop("markers", None)
+    else:
+        routers["rtr_c"]["counters"]["peer_recv"]["packets"] = 6
+    observations["gateway"], observations["chain_inner"] = outer, inner
+
+
+def grant_receipt(protocol):
+    events = [{"op": "map", "port": 40000, "lifetime": 7200}, {"op": "delete", "port": 40000, "lifetime": 0}]
+    receipt = {"role": "gateway", "mode": "grant", "events": events, "dropped": 0, "ignored": 0, "active": [],
+               "hits": {"packets": 9, "bytes": 1200}}
+    if protocol != "pcp":
+        receipt["protocol"] = events[0]["protocol"] = protocol
+    return receipt
+
+
+def chain_vector(case):
+    """Hand-derived passing receipts of one chain case: (counters, result) for verdicts.verify_class."""
+    spec = contract.CASES[case]
+    granted = spec["chain"][1] != "none"
+    inner = grant_receipt(contract.CHAIN_GATEWAY_PROTOCOLS[spec["chain"][0]])
+    if granted:
+        outer = grant_receipt(contract.CHAIN_GATEWAY_PROTOCOLS[spec["chain"][1]])
+    elif spec["chain"][1] == "none":
+        outer = {"role": "gateway", "mode": "grant", "events": [], "dropped": 0, "ignored": 0, "active": [], "protocol": "none"}
+    else:
+        outer = {"role": "gateway", "mode": "refuse", "events": [{"op": "refused", "port": 40000, "lifetime": 7200}],
+                 "dropped": 0, "ignored": 0, "active": [], "hits": {"packets": 0, "bytes": 0}}
+    counters = {router: {name: {"packets": 0, "bytes": 0} for name in network.COUNTERS}
+                for router in ("rtr_a", "rtr_b", "rtr_c")}
+    result = {"observe": {router: {name: 0 for name in checks.OBSERVE_NAMES} for router in ("rtr_a", "rtr_b", "rtr_c")},
+              "observe_calibration": [{"detected": {"outside_fwd": 2, "outside_out": 2}} for _ in range(3)],
+              "nat_calibration": [{"router": router, "flavor": "cone", "kept": 3, "moved": 0} for router in ("rtr_a", "rtr_b")],
+              "publication": {"native_addresses": [contract.ip_for("srv") + ":40000"] + (["203.0.113.2:40000"] if granted else [])},
+              "observations": {"gateway": outer, "chain_inner": inner}}
+    if granted:
+        counters["rtr_a"]["peer_sent"]["packets"] = 5
+        counters["rtr_b"]["peer_recv"]["packets"] = 6
+        counters["rtr_c"]["peer_recv"]["packets"] = 6
+        result["markers"] = {"client_lines": {contract.ROUTE_LINE: contract.ROUTE_LINE + " via 203.0.113.2"}}
+    return counters, result
+
+
+CHAIN_MUTATIONS = ("chain-entry", "chain-inner-entry", "chain-inner-recv", "chain-outer-recv", "chain-active",
+                   "chain-no-active", "chain-hits", "chain-inner-protocol", "chain-outer-protocol", "chain-inner-events",
+                   "chain-missing-outer", "chain-missing-inner", "chain-observe", "chain-calibration")
+
+
+def mutate_chain(case, counters, result, name):
+    """One single-field breakage of the chain oracle; every name must fail every chain case."""
+    granted = contract.CASES[case]["chain"][1] != "none"
+    outer, inner = result["observations"]["gateway"], result["observations"]["chain_inner"]
+    if name == "chain-entry":
+        result["publication"]["native_addresses"].append("203.0.113.2:40000")
+    elif name == "chain-inner-entry":
+        result["publication"]["native_addresses"].append("10.0.3.2:40000")
+    elif name in ("chain-inner-recv", "chain-outer-recv"):
+        counters["rtr_c" if name == "chain-inner-recv" else "rtr_b"]["peer_recv"]["packets"] = 0 if granted else 1
+    elif name == "chain-active":
+        inner["active"] = [40000]
+    elif name == "chain-no-active":
+        outer.pop("active")
+    elif name == "chain-hits":
+        outer["hits"] = {"packets": 0 if granted else 9, "bytes": 0 if granted else 120}
+    elif name in ("chain-inner-protocol", "chain-outer-protocol"):
+        (inner if name == "chain-inner-protocol" else outer)["protocol"] = "upnp"
+    elif name == "chain-inner-events":
+        inner["events"] = inner["events"][1:]
+    elif name == "chain-missing-outer":
+        del result["observations"]["gateway"]
+    elif name == "chain-missing-inner":
+        del result["observations"]["chain_inner"]
+    elif name == "chain-observe":
+        del result["observe"]["rtr_c"]
+    else:
+        result["observe_calibration"] = result["observe_calibration"][:2]
+
+
+class ChainInventoryTests(unittest.TestCase):
+    def test_chain_inventory_is_the_six_serial_namespaces_and_addresses(self):
+        self.assertEqual(contract.CHAIN_SUFFIXES,
+                         {"wan": "wan", "rtr_a": "rtr-a", "host_a": "host-a", "rtr_b": "rtr-b", "rtr_c": "rtr-c", "srv": "srv-s"})
+        self.assertEqual(contract.CHAIN_SUFFIXES, network.CHAIN_SUFFIXES)
+        self.assertEqual(contract.CHAIN_IPS, {"wan": "203.0.113.10", "rtr_a_wan": "203.0.113.1", "rtr_b_wan": "203.0.113.2",
+                                              "host_a": "10.0.1.2", "rtr_c": "10.0.3.2", "srv": "10.0.4.2"})
+        self.assertEqual(set(contract.CHAIN_SUFFIXES) & set(contract.SUFFIXES), {"wan", "rtr_a", "host_a", "rtr_b"})
+        self.assertEqual(network.chain_plan("snaabbcc")["namespaces"],
+                         tuple("snaabbcc-" + contract.CHAIN_SUFFIXES[key]
+                               for key in ("wan", "rtr_a", "host_a", "rtr_b", "rtr_c", "srv")))
+        self.assertEqual(set(network.routers("chain-full-signal")), {"rtr_a", "rtr_b", "rtr_c"})
+
+    def test_validate_config_accepts_only_the_matching_inventory_per_group(self):
+        allowed = Path(contract.__file__).resolve().parents[2] / "out"
+        allowed.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=allowed) as directory:
+            good = chain_config(directory)
+            self.assertEqual(contract.validate_config(good, "a" * 40, "chain-full-signal"), Path(directory))
+            for name, mutation in (("wan", {"wan": "default"}), ("srv-missing", None), ("srv-ip", {"srv": "192.0.2.9"})):
+                changed = copy.deepcopy(good)
+                if name == "srv-missing":
+                    del changed["ns"]["srv"]
+                elif name == "srv-ip":
+                    changed["ip"]["srv"] = mutation["srv"]
+                else:
+                    changed["ns"].update(mutation)
+                with self.subTest(mutation=name), self.assertRaises(ValueError):
+                    contract.validate_config(changed, "a" * 40, "chain-full-signal")
+            # The base inventory is not a chain inventory, and the chain inventory is not a base one.
+            base = {**good, "ns": {key: "snaabbcc-" + suffix for key, suffix in contract.SUFFIXES.items()},
+                    "ip": dict(contract.IPS)}
+            with self.assertRaises(ValueError):
+                contract.validate_config(base, "a" * 40, "chain-full-signal")
+            with self.assertRaises(ValueError):
+                contract.validate_config({**base, "ns": {key: "snaabbcc-" + suffix
+                                                         for key, suffix in contract.CHAIN_SUFFIXES.items()}},
+                                         "a" * 40, "native-signal")
+
+    def test_the_chain_server_namespace_is_an_owned_product_role(self):
+        config = {"prefix": "snaabbcc", "ns": {"srv": "snaabbcc-srv-s"}, "helper_uid": 1001, "helper_gid": 1002}
+        argv = processes.namespace_command(config, "srv", "/opt/products/shaar-server", ["--config", "/w/s.ktav"],
+                                           "/usr/sbin/ip", "/usr/sbin/setpriv")
+        self.assertEqual(argv[:4], ["/usr/sbin/ip", "netns", "exec", "snaabbcc-srv-s"])
+        with self.assertRaises(ValueError):
+            processes.namespace_command({**config, "ns": {}}, "srv", "/x", [], "/usr/sbin/ip", "/usr/sbin/setpriv")
+        with self.assertRaises(ValueError):
+            processes.namespace_command({**config, "ns": {"rtr_b": "snaabbcc-rtr-b"}}, "rtr_b", "/x", [],
+                                        "/usr/sbin/ip", "/usr/sbin/setpriv")
+
+
+class ChainGatewayTests(unittest.TestCase):
+    def test_profiles_map_to_exactly_one_gateway_answer_per_router(self):
+        self.assertEqual(contract.CHAIN_GATEWAY_MODES, {"pcp": "grant", "natpmp": "grant", "refuse": "refuse", "none": "grant"})
+        self.assertEqual(contract.CHAIN_GATEWAY_PROTOCOLS, {"pcp": "pcp", "natpmp": "natpmp", "refuse": "pcp", "none": "none"})
+        self.assertEqual(contract.CHAIN_GATEWAYS,
+                         {"rtr_b": ("10.0.3.1", "203.0.113.2", "10.0.3.2"), "rtr_c": ("10.0.4.1", "10.0.3.2", "10.0.4.2")})
+        for name in contract.CHAIN_CASES:
+            profiles = contract.CASES[name]["chain"]
+            self.assertEqual(len(profiles), 2, name)
+            self.assertTrue(all(profile in contract.CHAIN_GATEWAY_MODES for profile in profiles), name)
+
+    def test_each_chain_gateway_starts_in_its_own_router_namespace_without_setpriv(self):
+        for router, profile, mode, protocol in (("rtr_c", "pcp", "grant", "pcp"), ("rtr_b", "natpmp", "grant", "natpmp"),
+                                                ("rtr_b", "refuse", "refuse", "pcp"), ("rtr_b", "none", "grant", "none")):
+            with self.subTest(router=router, profile=profile):
+                run, child = chain_run(), mock.Mock()
+                child.process.pid = 77
+                run.sup.spawn.return_value = child
+                run.await_event = lambda guarded, kind, deadline, watch=(): {"role": "gateway", "nonce": "a" * 32,
+                                                                             "pid": 77, "mode": mode, "protocol": protocol}
+                self.assertIs(run.start_chain_gateway(router, profile), child)
+                name, argv, environment = run.sup.spawn.call_args.args
+                self.assertEqual(name, "gateway-" + router)
+                self.assertEqual(environment, {"SHAAR_NAT_ROLE": "gateway", "SHAAR_NAT_NONCE": "a" * 32})
+                self.assertEqual(argv[:4], ["/usr/sbin/ip", "netns", "exec", "snaabbcc-" + contract.CHAIN_SUFFIXES[router]])
+                self.assertNotIn("setpriv", argv)
+                self.assertEqual(argv[-10:], ["--listen", contract.CHAIN_GATEWAYS[router][0], "--wan", contract.CHAIN_GATEWAYS[router][1],
+                                              "--client", contract.CHAIN_GATEWAYS[router][2], "--mode", mode, "--protocol", protocol])
+                self.assertIn("gateway_privilege", run.ev["observations"])
+                run.await_event = lambda guarded, kind, deadline, watch=(): {"role": "gateway", "nonce": "a" * 32, "pid": 78,
+                                                                             "mode": mode, "protocol": "upnp"}
+                with self.assertRaises(ValueError):
+                    run.start_chain_gateway(router, profile)
+
+    def test_stop_chain_gateway_records_the_receipt_and_requires_a_clean_exit(self):
+        run = chain_run()
+        child = mock.Mock()
+        run.gateways = {"rtr_c": child}
+        receipt = {"role": "gateway", "mode": "grant", "events": [], "active": []}
+        run.await_event = lambda guarded, kind, deadline, watch=(): receipt
+        run.stop_chain_gateway("rtr_c")
+        run.sup.interrupt.assert_called_once_with(child)
+        self.assertEqual(run.ev["observations"]["chain_inner"], receipt)
+        run.sup.wait.return_value = 1
+        with self.assertRaises(ValueError):
+            run.stop_chain_gateway("rtr_c")
+
+
+class ChainOracleTests(unittest.TestCase):
+    def test_each_chain_case_passes_only_on_its_exact_receipts(self):
+        for case in contract.CHAIN_CASES:
+            counters, result = chain_vector(case)
+            with self.subTest(case=case):
+                checks.verify_class(contract.CASES[case], copy.deepcopy(result), copy.deepcopy(counters))
+                for name in CHAIN_MUTATIONS:
+                    broken_result, broken_counters = copy.deepcopy(result), copy.deepcopy(counters)
+                    mutate_chain(case, broken_counters, broken_result, name)
+                    with self.subTest(mutation=name), self.assertRaises((ValueError, KeyError, TypeError)):
+                        checks.verify_class(contract.CASES[case], broken_result, broken_counters)
+
+    def test_the_silent_outer_hop_is_distinguished_from_the_refusal_only_by_its_receipt(self):
+        counters, silent = chain_vector("chain-hop2-silent-signal")
+        _, refused = chain_vector("chain-hop2-refused-signal")
+        self.assertEqual(silent["observations"]["gateway"]["events"], [])
+        self.assertNotIn("hits", silent["observations"]["gateway"])
+        self.assertEqual(silent["observations"]["gateway"]["protocol"], "none")
+        self.assertEqual(refused["observations"]["gateway"]["events"][0]["op"], "refused")
+        self.assertEqual(refused["observations"]["gateway"]["hits"], {"packets": 0, "bytes": 0})
+        # The refusal receipt answers (events, zero hits); the silent receipt has neither.
+        muted = copy.deepcopy(refused)
+        muted["observations"]["gateway"] = dict(muted["observations"]["gateway"], events=[], protocol="none")
+        del muted["observations"]["gateway"]["hits"]
+        checks.verify_class(contract.CASES["chain-hop2-silent-signal"], muted, copy.deepcopy(counters))
+        with self.assertRaises(ValueError):
+            checks.verify_class(contract.CASES["chain-hop2-silent-signal"], copy.deepcopy(refused), copy.deepcopy(counters))
 
 
 class MatrixWorkflowTests(unittest.TestCase):

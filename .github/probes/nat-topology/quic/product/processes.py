@@ -36,7 +36,7 @@ def namespace_command(config, namespace, executable, arguments, ip, setpriv, lan
     prefix = config.get("prefix", "")
     if re.fullmatch(r"sn[0-9a-f]{6}", prefix) is None:
         raise ValueError("invalid owned namespace prefix")
-    suffixes = {"wan": "wan", "host_a": "host-a", "host_b": "host-b"}
+    suffixes = {"wan": "wan", "host_a": "host-a", "host_b": "host-b", "srv": "srv-s"}
     if lan:
         # LAN cases run the unprivileged products as hosts on the router namespaces' shared segment.
         suffixes.update(rtr_a="rtr-a", rtr_b="rtr-b")

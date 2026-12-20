@@ -143,6 +143,19 @@ SUFFIXES = {"wan": "wan", "host_a": "host-a", "host_b": "host-b", "rtr_a": "rtr-
 IP_KEYS = {"rtr_a": "rtr_a_wan", "rtr_b": "rtr_b_wan"}
 # The Server's default router on its LAN: where the Server's PCP and SSDP datagrams go (the PCP gateway of the mapped cases listens here).
 ROUTER_LAN = {"rtr_b": "10.0.2.1"}
+# Chain group (leaf D): the six namespaces of the serial topology (the base group's off-router calibration pair is
+# not instantiated in this group; inner router R1 uses its freed slot) and their owned addresses; network.chain_plan
+# renders exactly this inventory.
+CHAIN_SUFFIXES = {"wan": "wan", "rtr_a": "rtr-a", "host_a": "host-a", "rtr_b": "rtr-b", "rtr_c": "rtr-c", "srv": "srv-s"}
+CHAIN_IPS = {"wan": "203.0.113.10", "rtr_a_wan": "203.0.113.1", "rtr_b_wan": "203.0.113.2",
+             "host_a": "10.0.1.2", "rtr_c": "10.0.3.2", "srv": "10.0.4.2"}
+# The two Server-side gateways of a chain case: per router the (LAN listen address, mapped "wan" address the gateway
+# answers with, host behind the gateway) tuple. R2 (`rtr_b`) holds the outer DNAT toward R1; R1 (`rtr_c`) toward Server S.
+CHAIN_GATEWAYS = {"rtr_b": ("10.0.3.1", "203.0.113.2", "10.0.3.2"), "rtr_c": ("10.0.4.1", "10.0.3.2", "10.0.4.2")}
+# Responder profile (the "chain" spec tuple) to gateway.py arguments: `refuse` answers PCP NOT_AUTHORIZED, `none`
+# starts no responder at all, `pcp`/`natpmp` grant.
+CHAIN_GATEWAY_MODES = {"pcp": "grant", "natpmp": "grant", "refuse": "refuse", "none": "grant"}
+CHAIN_GATEWAY_PROTOCOLS = {"pcp": "pcp", "natpmp": "natpmp", "refuse": "pcp", "none": "none"}
 # Shifted-port leaf (fixture only): the granted external port q of the shifted case (deliberately below the product's
 # fixed PCP external range that starts at 30000, so q can never equal the Server's own port choice of that range) and
 # the documentation-range address the shifted PCP response REPORTS. V (203.0.113.2, Router-B WAN) stays the DNAT match;
@@ -232,9 +245,10 @@ def validate_config(config, source, case):
     require(hex_value(config.get("nonce"), 32), "invalid case nonce")
     prefix = config.get("prefix", "")
     require(re.fullmatch(r"sn[0-9a-f]{6}", prefix) is not None, "invalid owned namespace prefix")
-    require(config.get("ns") == {key: prefix + "-" + value for key, value in SUFFIXES.items()},
+    suffixes, addresses = (CHAIN_SUFFIXES, CHAIN_IPS) if case in CHAIN_CASES else (SUFFIXES, IPS)
+    require(config.get("ns") == {key: prefix + "-" + value for key, value in suffixes.items()},
             "namespace inventory differs from the owned topology")
-    require(config.get("ip") == IPS and config.get("translated_ports") == [41010, 41020],
+    require(config.get("ip") == addresses and config.get("translated_ports") == [41010, 41020],
             "address/translation targets differ from the controlled contract")
     for value in config["ip"].values():
         ipaddress.IPv4Address(value)

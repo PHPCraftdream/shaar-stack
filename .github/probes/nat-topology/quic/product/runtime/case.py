@@ -68,7 +68,7 @@ class Run:
         self.hard = supervisor.deadline
         self.client_ns = contract.client_ns(self.spec)
         self.live = {}
-        self.client, self.fillers, self.gateway = None, [], None
+        self.client, self.fillers, self.gateway, self.gateways = None, [], None, {}
         self.ev = {"case": case, "purpose": purpose, "identities": {}, "observations": {}, "markers": {}}
 
     def limit(self, seconds):
@@ -109,6 +109,22 @@ class Run:
             publication = self.await_event(self.wan, "SHAAR_NAT_PUBLICATION", deadline, watch=(self.server,))
             contract.validate_publication(publication, self.nonce, self.server_key, sealed=sealed)
         contract.require(ready(publication), "the Server never published a record that names the required router endpoint")
+        return publication
+
+    def await_chain_record(self, publication, sealed):
+        """Chain grant cases: the Client starts once a record names the OUTER router address at all; the exact
+        tuple (address and port together) is the verdict's oracle once the receipts name the granted outer port."""
+        outer, deadline = contract.ip_for("rtr_b_wan"), self.limit(30)
+
+        def ready(record):
+            return contract.names_address(record, outer)
+
+        for _ in range(contract.MAX_PUBLICATIONS):
+            if ready(publication):
+                return publication
+            publication = self.await_event(self.wan, "SHAAR_NAT_PUBLICATION", deadline, watch=(self.server,))
+            contract.validate_publication(publication, self.nonce, self.server_key, sealed=sealed)
+        contract.require(ready(publication), "the Server never published a record that names the outer chain endpoint")
         return publication
 
     def helper(self, name, ns, role, verify=True, **extra):
@@ -170,7 +186,9 @@ class Run:
 
     def calibrate_and_install(self, ports):
         deadline = self.limit(45)
-        pairs = (("rtr_a", "host_a"), ("rtr_b", "host_b"))
+        chain = self.spec.get("chain") is not None
+        pairs = ((("rtr_a", "host_a"), ("rtr_b", "rtr_c"), ("rtr_c", "srv")) if chain
+                 else (("rtr_a", "host_a"), ("rtr_b", "host_b")))
         self.ev["quota_calibration"] = [kernel.calibrate_quota(self.cfg, self.tools, router, host, deadline)
                                         for router, host in pairs]
         self.ev["observe_calibration"] = [observe.calibrate(self.cfg, self.tools, router, host, deadline)
@@ -178,12 +196,12 @@ class Run:
         flavor = network.PROFILES[self.case].get("nat")
         if flavor in natprobe.STATEMENTS:
             self.ev["nat_calibration"] = [natprobe.calibrate(self.cfg, self.tools, router, host, flavor, deadline)
-                                          for router, host in pairs]
-        if flavor == "cone":
+                                          for router, host in pairs[:2]]
+        if flavor == "cone" and not chain:
             self.ev["punch_control"] = natprobe.punch(self.cfg, self.tools, deadline)
         self.ev["rules"] = [kernel.install_rules(self.cfg, self.tools, router, self.case, ports, self.purpose, deadline)
-                            for router in ("rtr_a", "rtr_b")]
-        return {router: kernel.snapshot(self.cfg, self.tools, router, deadline) for router in ("rtr_a", "rtr_b")}
+                            for router in network.routers(self.case)]
+        return {router: kernel.snapshot(self.cfg, self.tools, router, deadline) for router in network.routers(self.case)}
 
     def counters(self, router):
         """Validated packet counters of the case's product table right now."""
@@ -215,7 +233,7 @@ class Run:
         net = self.spec["net"]
         deadline = self.limit(20)
         report, watched = {}, {}
-        for router in ("rtr_a", "rtr_b"):
+        for router in network.routers(self.case):
             after = kernel.snapshot(self.cfg, self.tools, router, deadline)
             watched[router] = observe.read(self.cfg, self.tools, router, deadline)
             self.ev["observe"] = watched  # recorded before any verdict so a violation keeps its evidence
@@ -260,6 +278,8 @@ class Run:
         contract.require(sup.wait(self.server, self.limit(30)) == server_expected, "Server exit status differs from the case")
         if self.gateway is not None:
             self.stop_gateway()
+        for router in self.gateways:
+            self.stop_chain_gateway(router)
         for filler in self.fillers:
             sup.interrupt(filler)
             contract.require(sup.wait(filler, self.limit(30)) == 0, "filler Server did not shut down normally")
@@ -294,6 +314,23 @@ class Run:
         self.ev["observations"]["gateway_privilege"] = "root in the owned Server-router namespace, started and reaped by the controller"
         return child
 
+    def start_chain_gateway(self, router, profile):
+        """Chain cases: one privileged gateway per Server-side router, started before the Server and reaped after
+        it, never counted among the unprivileged identities; `none` is the honest silent hop (no responder)."""
+        listen, wan, behind = contract.CHAIN_GATEWAYS[router]
+        argv = kernel.ns_argv(self.tools, self.cfg, router, self.tools["python"], "-I", str(GATEWAY),
+                              "--nonce", self.nonce, "--prefix", self.cfg["prefix"], "--nft", self.tools["nft"],
+                              "--listen", listen, "--wan", wan, "--client", behind,
+                              "--mode", contract.CHAIN_GATEWAY_MODES[profile],
+                              "--protocol", contract.CHAIN_GATEWAY_PROTOCOLS[profile])
+        child = self.sup.spawn("gateway-" + router, argv, {"SHAAR_NAT_ROLE": "gateway", "SHAAR_NAT_NONCE": self.nonce})
+        ready = self.await_event(child, "SHAAR_NAT_READY", self.limit(20))
+        contract.validate_ready(ready, "gateway", self.nonce, child.process.pid)
+        contract.require(ready.get("protocol", "pcp") == contract.CHAIN_GATEWAY_PROTOCOLS[profile],
+                         "the chain gateway started the wrong protocol family")
+        self.ev["observations"]["gateway_privilege"] = "root in the owned chain router namespaces, started and reaped by the controller"
+        return child
+
     def install_shifted_guard(self):
         """Consume the gateway's nonce/PID-bound MAP event, install its exact guard, then refresh Router-B baseline."""
         mapped = self.await_event(self.gateway, "SHAAR_NAT_MAP", self.limit(20), watch=(self.server,))
@@ -319,6 +356,14 @@ class Run:
         self.sup.interrupt(self.gateway)
         self.ev["observations"]["gateway"] = self.await_event(self.gateway, "SHAAR_NAT_RESULT", self.limit(20))
         contract.require(self.sup.wait(self.gateway, self.limit(20)) == 0, "PCP gateway did not stop gracefully")
+
+    def stop_chain_gateway(self, router):
+        """Ends one chain gateway after the Server's joined close, so its mapping lifecycle is in the receipt."""
+        child = self.gateways[router]
+        self.sup.interrupt(child)
+        receipt = self.await_event(child, "SHAAR_NAT_RESULT", self.limit(20))
+        self.ev["observations"]["gateway" if router == "rtr_b" else "chain_inner"] = receipt
+        contract.require(self.sup.wait(child, self.limit(20)) == 0, "chain gateway did not stop gracefully")
 
     def settle(self, seconds):
         """Bounded fixed delay for an effect with no observable signal; owned children stay supervised meanwhile."""
@@ -382,7 +427,10 @@ class Run:
         self.active_start = time.monotonic()
         self.active_end = min(self.active_start + ACTIVE_SECONDS, wan_started + 95)
         failing = contract.server_fails(spec)
-        if spec.get("gateway"):
+        if spec.get("chain"):
+            for router, profile in zip(("rtr_c", "rtr_b"), spec["chain"]):
+                self.gateways[router] = self.start_chain_gateway(router, profile)
+        elif spec.get("gateway"):
             self.gateway = self.start_gateway(spec["gateway"])
         self.server = self.product("server", spec["server_ns"], server_cfg, extra=(RESERVE_FAIL,) if failing else ())
         if failing:
@@ -395,8 +443,10 @@ class Run:
         if address_key is None:
             contract.require(any(item.rpartition(":")[0] == server_ip for item in self.publication["native_addresses"]),
                              "signed Server record lacks its namespace Native address")
-        if spec.get("gateway"):
+        if spec.get("gateway") and not spec.get("chain") and spec["target_accepts"] > 0:
             self.publication = self.await_router_record(self.publication, address_key is not None)
+        if spec.get("chain") and spec["target_accepts"] > 0:
+            self.publication = self.await_chain_record(self.publication, address_key is not None)
         ev["publication"] = self.publication
         hint = self.client_hint()
         client_config = configs.client_text(
