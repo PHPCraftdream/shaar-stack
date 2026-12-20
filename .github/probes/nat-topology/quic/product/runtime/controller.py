@@ -14,6 +14,7 @@ sys.path.insert(0, str(HERE.parent))
 import case as runcase  # noqa: E402
 import contract  # noqa: E402
 import kernel  # noqa: E402
+import network  # noqa: E402
 import preflight  # noqa: E402
 import processes  # noqa: E402
 
@@ -90,11 +91,11 @@ def child_report(supervisor, spec, passed):
     return entries, errors
 
 
-def diagnostics(cfg, tools, root):
-    """Bounded failure snapshots; their own failures are recorded, never hidden."""
+def diagnostics(cfg, tools, root, routers=("rtr_a", "rtr_b")):
+    """Bounded failure snapshots of every router of the case (4 s each); their own failures are recorded, never hidden."""
     found = []
-    deadline = time.monotonic() + 8
-    for router in ("rtr_a", "rtr_b"):
+    deadline = time.monotonic() + 4 * len(routers)
+    for router in routers:
         try:
             text = json.dumps(kernel.snapshot(cfg, tools, router, deadline))
             (root / f"failure-nft-{router}.json").write_text(text[:contract.MAX_REPORT], encoding="utf-8")
@@ -143,7 +144,7 @@ def main():
         ev["controls"]["exception"] = {"status": "fail"}
         ev["failed_controls"] = ["exception"]
         if tools is not None and run is not None:
-            ev["diagnostic_errors"] = diagnostics(cfg, tools, root)
+            ev["diagnostic_errors"] = diagnostics(cfg, tools, root, network.routers(case))
         raise
     finally:
         # Reaping failures turn a pass into a failure; they never convert a failure into a pass.

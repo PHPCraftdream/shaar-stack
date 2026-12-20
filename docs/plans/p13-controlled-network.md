@@ -128,7 +128,7 @@ Notes on the oracles.
   destinations. Before each case the exact installed rules are proven live by known probes
   to TEST-NET-1 `192.0.2.77` (a destination no namespace routes or answers), then the
   table is reinstalled with zero counters. The case fails if any observation counter is
-  nonzero at the end. Limits: IPv4 only (IPv6 forwarding is separately dropped and counted);
+  nonzero at the end, except the bounded TTL-limited chain walk at the two Server-side routers of the `chain` group (see its amendment). Limits: IPv4 only (IPv6 forwarding is separately dropped and counted);
   products running in the WAN namespace have no route out at all, so their attempts are
   prevented rather than counted; traffic that never leaves a host namespace is not seen.
 - **Rule dependencies.** `nft --check` of every generated ruleset (now 53: the 48 case
@@ -189,7 +189,7 @@ Notes on the oracles.
   public endpoints it knows. The outcome is recorded (`pass` or `fail` with receipts) and
   never decides a product verdict; a miss means the fixture could not show a punched path in
   that run.
-- **The relay-configured A5 cones stay unflipped after L4b.** `dnat-cone-relay-*` drop the Client's DHT answers and publish no reflexive address, so neither side has a candidate to exchange over the carrier link, and they block Ygg; fail closed is still the expected behavior and the regression control for a config that names a relay without any reflexive source. The L4b proof is the `dnat-cone-relaypunch-*` pair in the `punch` dispatch group (five product cases, 28 MiB allocated).
+- **The relay-configured A5 cones stay unflipped after L4b.** `dnat-cone-relay-*` drop the Client's DHT answers and publish no reflexive address, so neither side has a candidate to exchange over the carrier link, and they block Ygg; fail closed is still the expected behavior and the regression control for a config that names a relay without any reflexive source. The L4b proof is the `dnat-cone-relaypunch-*` pair in the `punch` dispatch group (seven product cases, 36 MiB allocated).
 - **Stateful gateway for the punch group.** The `dnat-cone-norelay-*`, `relaypunch` and `dhtdrop` cases
   drop UDP addressed to the router itself on input (counter `hole_in`, rule `p13-stateful-in`),
   as a gateway firewall does. Without it, dispatch 43742025339 (preserved) failed with both
@@ -554,7 +554,7 @@ The client now maps through R1, and R1 maps through R2: R1's grant is a private 
 
 **Namespace accounting.** The seven-namespace bound holds: WAN host, Router A, Client A, R2, R1, Server S are six namespaces, plus the WAN bridge role, = 7. The off-router calibration namespace of the base address table is NOT instantiated in the `chain` group; its freed slot hosts inner router R1. This is a stated reading of the bound (per-group instantiation of roles, with the calibration namespace treated as a control of the `base` group's tables, not a per-case requirement) and is open to the owner's correction; if the owner requires the calibration control in every group, the serial chain does not fit the bound without dropping another role.
 
-**Responder profiles and cases.** The fixture gateway gains per-router responder profiles: `pcp` (the existing behavior), `natpmp`, `upnp`, and `none` — true silence, no responder process at all, not a simulated refusal. The four product cases, oracles written before any run:
+**Responder profiles and cases.** The fixture gateway gains per-router responder profiles: `pcp` (the existing behavior), `natpmp`, `upnp`, and `none` — true silence: a responder process runs but opens no socket and answers nothing, not a simulated refusal. The four product cases, oracles written before any run:
 
 | Case | Profiles (R1 / R2) | Acceptance (all exact) |
 | --- | --- | --- |
@@ -569,7 +569,9 @@ A named follow-up row `chain-loss` (runtime withdrawal of the outer address afte
 
 **Non-goals.** Chain depth 3 or deeper; UPnP SSDP floods on the WAN segment (an UPnP profile on R2 must bind SSDP to its LAN side only, or the quota arithmetic changes); the phone; any public peer; a second privileged dispatch without a new exact green source SHA.
 
-**Resource allocation.** Four product cases plus the three existing cleanup controls (setup-failure, fixture-failure, interruption), each with its own 2 MiB per router quota: 4\*2\*2 MiB + 3\*2\*2 MiB = **28 MiB**, under the 64 MiB phase maximum. The in-dispatch `nft --check` precheck runs first and covers the new routers' generated rulesets. Cleanup and evidence follow the existing contract: nonce-bound resource deletion only, pre/post host-state comparison, zero-survivor reaping, the three cleanup controls, and the mandatory-evidence rules of this contract (see "Enforceable resource and lifetime bounds" and "Mandatory evidence and cleanup" above), unchanged.
+**Observed no-n0 in the chain group (added 2026-12-20, after the audit of dispatch 2).** The Server's chain walk sends at most four TTL-limited UDP datagrams per walk to port 53 of a fixed far third-party address (leaf TRACE-2); they expire inside the owned world (R2 answers the datagram of TTL 2, the WAN host namespace does not forward), so no packet leaves the runner. The observation oracle therefore accepts, at the two Server-side routers only, forwarded traffic to an outside destination that is exactly UDP port 53 (`outside_fwd` equals `udp53`, at most 16 packets, no router-originated packet, no TCP 443), and it requires that the walk crossed R1 at least once; the Client-side router stays at zero, and a chain case whose walk never crossed R1 fails. Before every chain case all three observation tables are renewed after the last calibration probe, because a calibration probe of one pair crosses the routers of another.
+
+**Resource allocation.** Four product cases, each with its own 2 MiB quota on each of the THREE routers of the chain topology, plus the two live cleanup controls (fixture-failure, interruption; the setup-failure control starts no traffic and takes no quota) on the two-router base topology: 4\*3\*2 MiB + 2\*2\*2 MiB = **32 MiB**, under the 64 MiB phase maximum. (The first text of this amendment counted two routers per chain case and three controls, 28 MiB; the count was corrected on 2026-12-20, and the 64 MiB bound was never at risk.) The in-dispatch `nft --check` precheck runs first and covers the new routers' generated rulesets. Cleanup and evidence follow the existing contract: nonce-bound resource deletion only, pre/post host-state comparison, zero-survivor reaping, the three cleanup controls, and the mandatory-evidence rules of this contract (see "Enforceable resource and lifetime bounds" and "Mandatory evidence and cleanup" above), unchanged.
 
 **Open points for the owner.** (1) The calibration namespace: the `chain` group does not instantiate it and reuses its slot for inner router R1; correction wanted if the control must run in every group. (2) The follow-up status of `chain-loss`: first dispatch or later; the recommendation is later. (3) True silence (`none`) instead of a fake refusal for the silent outer hop: the honest mechanism is chosen; confirmation wanted.
 

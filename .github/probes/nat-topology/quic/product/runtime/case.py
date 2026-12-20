@@ -199,6 +199,11 @@ class Run:
                                           for router, host in pairs[:2]]
         if flavor == "cone" and not chain:
             self.ev["punch_control"] = natprobe.punch(self.cfg, self.tools, deadline)
+        if chain:
+            # A later pair probes THROUGH routers calibrated earlier (the rtr_c and srv probes cross rtr_b), so every
+            # observation table starts the case from a fresh zero after the last calibration traffic.
+            for router in network.routers(self.case):
+                observe.rezero(self.cfg, self.tools, router, deadline)
         self.ev["rules"] = [kernel.install_rules(self.cfg, self.tools, router, self.case, ports, self.purpose, deadline)
                             for router in network.routers(self.case)]
         return {router: kernel.snapshot(self.cfg, self.tools, router, deadline) for router in network.routers(self.case)}
@@ -242,7 +247,8 @@ class Run:
                                             require_nat=client_side and net in ("nat", "failover", "recover"),
                                             require_drop=client_side and net == "blocked",
                                             immutable_reference=self.shifted_rule_reference if router == "rtr_b" and hasattr(self, "shifted_rule_reference") else None)
-            observe.verify_zero(watched[router], router)
+            if not (self.spec.get("chain") is not None and router in ("rtr_b", "rtr_c")):
+                observe.verify_zero(watched[router], router)  # the bounded chain walk is judged by verdicts.no_outside_contact
         self.ev["kernel"] = report
         self.ev["forwarded_bytes"] = sum(item["quota_used"] for item in report.values())
 
@@ -316,14 +322,16 @@ class Run:
 
     def start_chain_gateway(self, router, profile):
         """Chain cases: one privileged gateway per Server-side router, started before the Server and reaped after
-        it, never counted among the unprivileged identities; `none` is the honest silent hop (no responder)."""
+        it, never counted among the unprivileged identities; `none` is the honest silent hop (a responder process that opens no socket)."""
         listen, wan, behind = contract.CHAIN_GATEWAYS[router]
         argv = kernel.ns_argv(self.tools, self.cfg, router, self.tools["python"], "-I", str(GATEWAY),
                               "--nonce", self.nonce, "--prefix", self.cfg["prefix"], "--nft", self.tools["nft"],
                               "--listen", listen, "--wan", wan, "--client", behind,
                               "--mode", contract.CHAIN_GATEWAY_MODES[profile],
                               "--protocol", contract.CHAIN_GATEWAY_PROTOCOLS[profile])
-        child = self.sup.spawn("gateway-" + router, argv, {"SHAAR_NAT_ROLE": "gateway", "SHAAR_NAT_NONCE": self.nonce})
+        # The router key has an underscore; a child log identity is lowercase letters, digits and hyphens only.
+        child = self.sup.spawn("gateway-" + router.replace("_", "-"), argv,
+                               {"SHAAR_NAT_ROLE": "gateway", "SHAAR_NAT_NONCE": self.nonce})
         ready = self.await_event(child, "SHAAR_NAT_READY", self.limit(20))
         contract.validate_ready(ready, "gateway", self.nonce, child.process.pid)
         contract.require(ready.get("protocol", "pcp") == contract.CHAIN_GATEWAY_PROTOCOLS[profile],

@@ -199,14 +199,15 @@ def chain_plan(prefix):
     ns = {role: prefix + "-" + suffix for role, suffix in CHAIN_SUFFIXES.items()}
     a = CHAIN_ADDRESSES
     return {"namespaces": (ns["wan"], ns["rtr_a"], ns["host_a"], ns["rtr_b"], ns["rtr_c"], ns["srv"]),
-            "links": ((ns["wan"], ns["rtr_a"]), (ns["wan"], ns["host_a"]), (ns["wan"], ns["rtr_b"]),
+            "links": ((ns["wan"], ns["rtr_a"]), (ns["rtr_a"], ns["host_a"]), (ns["wan"], ns["rtr_b"]),
                       (ns["rtr_b"], ns["rtr_c"]), (ns["rtr_c"], ns["srv"])),
             "addresses": ((ns["wan"], a["wan_host"] + "/24"), (ns["rtr_a"], a["rtr_a_wan"] + "/24"),
                           (ns["rtr_a"], a["rtr_a_lan"] + "/24"), (ns["host_a"], a["client"] + "/24"),
                           (ns["rtr_b"], a["r2_wan"] + "/24"), (ns["rtr_b"], a["r2_lan"] + "/24"),
                           (ns["rtr_c"], a["r1_wan"] + "/24"), (ns["rtr_c"], a["r1_lan"] + "/24"),
                           (ns["srv"], a["srv"] + "/24")),
-            "routes": ((ns["host_a"], a["rtr_a_lan"]), (ns["srv"], a["r1_lan"]), (ns["rtr_c"], a["r2_lan"])),
+            "routes": ((ns["host_a"], a["rtr_a_lan"]), (ns["srv"], a["r1_lan"]), (ns["rtr_c"], a["r2_lan"]),
+                       (ns["rtr_a"], a["wan_host"]), (ns["rtr_b"], a["wan_host"])),
             "forward": (ns["rtr_a"], ns["rtr_b"], ns["rtr_c"])}
 
 

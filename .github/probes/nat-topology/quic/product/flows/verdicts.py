@@ -19,12 +19,22 @@ def packets(counters, router, name):
 
 
 def no_outside_contact(result, chain=False):
-    """F1: every router counter for destinations outside the owned address set is exactly zero."""
+    """F1: every router counter for destinations outside the owned address set is exactly zero. The one exception is
+    the chain Server's TTL-limited walk: toward an outside address on UDP port 53 only, bounded, crossing R1 for sure
+    (the evidence that the walk ran) and R2 at most, and never anything the routers themselves send."""
     expected = ("rtr_a", "rtr_b", "rtr_c") if chain else ("rtr_a", "rtr_b")
     watched = result.get("observe", {})
-    contract.require(set(watched) == set(expected)
-                     and all(set(item) == set(OBSERVE_NAMES) and all(value == 0 for value in item.values())
-                             for item in watched.values()), "observed traffic outside the owned address set, or receipt missing")
+    contract.require(set(watched) == set(expected) and all(set(item) == set(OBSERVE_NAMES) for item in watched.values()),
+                     "observation receipt missing or incomplete")
+    for router, item in watched.items():
+        if chain and router in ("rtr_b", "rtr_c"):
+            contract.require(item["outside_out"] == 0 and item["tcp443"] == 0
+                             and item["outside_fwd"] == item["udp53"] <= contract.TRACE_PROBE_CAP,
+                             f"{router} forwarded traffic outside the owned set that is not the bounded chain trace")
+        else:
+            contract.require(all(value == 0 for value in item.values()),
+                             f"observed traffic outside the owned address set at {router}")
+    contract.require(not chain or watched["rtr_c"]["udp53"] >= 1, "the chain trace walk never crossed the inner router")
     detected = result.get("observe_calibration", [])
     contract.require(len(detected) == len(expected) and all(item["detected"]["outside_fwd"] >= 2 and item["detected"]["outside_out"] >= 2
                                                             for item in detected), "outside-destination detector was not proven live")
