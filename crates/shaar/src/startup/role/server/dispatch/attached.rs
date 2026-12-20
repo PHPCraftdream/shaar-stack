@@ -362,7 +362,7 @@ mod tests {
     async fn one_poll_parked<T>(waiter: std::pin::Pin<&mut impl std::future::Future<Output = T>>) {
         poll_fn(|cx| {
             assert!(
-                matches!(waiter.poll(cx), Poll::Pending),
+                matches!(waiter.as_mut().poll(cx), Poll::Pending),
                 "the future must stay parked on this single poll"
             );
             Poll::Ready(())
@@ -436,17 +436,19 @@ mod tests {
         let guard = stack.gate.attach();
         assert_eq!(stack.gate.count(), 1);
 
-        // Request the stop: the live loop ends while the parts stay owned.
-        let (stop_tx, stop_rx) = oneshot::channel();
-        let mut shutdown = std::pin::pin!(async move {
-            let _ = stop_rx.await;
-        });
-        let _ = stop_tx.send(());
-        let mut run = std::pin::pin!(role.run(&mut shutdown));
-        let run_result = tokio::time::timeout(RUN_BUDGET, &mut run)
-            .await
-            .expect("the live loop ends on the stop signal within the budget");
-        assert_eq!(run_result, Ok(()));
+        {
+            // Request the stop: the live loop ends while the parts stay owned.
+            let (stop_tx, stop_rx) = oneshot::channel();
+            let mut shutdown = std::pin::pin!(async move {
+                let _ = stop_rx.await;
+            });
+            let _ = stop_tx.send(());
+            let mut run = std::pin::pin!(role.run(&mut shutdown));
+            let run_result = tokio::time::timeout(RUN_BUDGET, &mut run)
+                .await
+                .expect("the live loop ends on the stop signal within the budget");
+            assert_eq!(run_result, Ok(()));
+        }
 
         // With the guard live the joined close must not have completed: the
         // acceptance's single-poll oracle (one poll, no sleep; the ordered
@@ -479,16 +481,18 @@ mod tests {
         let guard = stack.gate.attach();
         assert_eq!(stack.gate.count(), 1);
 
-        let (stop_tx, stop_rx) = oneshot::channel();
-        let mut shutdown = std::pin::pin!(async move {
-            let _ = stop_rx.await;
-        });
-        let _ = stop_tx.send(());
-        let mut run = std::pin::pin!(role.run(&mut shutdown));
-        let run_result = tokio::time::timeout(RUN_BUDGET, &mut run)
-            .await
-            .expect("the live loop ends on the stop signal within the budget");
-        assert_eq!(run_result, Ok(()));
+        {
+            let (stop_tx, stop_rx) = oneshot::channel();
+            let mut shutdown = std::pin::pin!(async move {
+                let _ = stop_rx.await;
+            });
+            let _ = stop_tx.send(());
+            let mut run = std::pin::pin!(role.run(&mut shutdown));
+            let run_result = tokio::time::timeout(RUN_BUDGET, &mut run)
+                .await
+                .expect("the live loop ends on the stop signal within the budget");
+            assert_eq!(run_result, Ok(()));
+        }
 
         // The guard is never released: the injected 100 ms test bound expires
         // (`attach_bound`), the typed `attached` close error is recorded, and

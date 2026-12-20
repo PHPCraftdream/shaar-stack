@@ -10,7 +10,6 @@ use shaar_p2p::SignalingTransport;
 use tokio::sync::Semaphore;
 
 use crate::identity::{Identity, PeerKey};
-use crate::network::ports;
 
 use super::{
     ALPN, AdmissionPermit, AdmissionSlots, FailureKind, NetworkError, STREAM_LIMIT,
@@ -47,22 +46,6 @@ pub(crate) mod ygg;
 // The next leaf wires these budget items into the product stream admission.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod budget;
-
-/// The addresses a bind tries, in order (leaf SET-1b). With a port of zero on an address that is
-/// not loopback, the ports of the fixed set in the order of the endpoint's own key come first, so
-/// that the port is known to anyone who knows the key; a busy one is skipped, and the address
-/// itself (an ephemeral port) is the last attempt. An explicit port, and any loopback address, are
-/// tried as they are.
-fn bind_attempts(identity: &Identity, address: SocketAddr) -> Vec<SocketAddr> {
-    if address.port() != 0 || address.ip().is_loopback() {
-        return vec![address];
-    }
-    ports::order(&identity.public_key_bytes())
-        .into_iter()
-        .map(|port| SocketAddr::new(address.ip(), port))
-        .chain(std::iter::once(address))
-        .collect()
-}
 
 /// The ONE shared peer endpoint TLS policy (PQ-S1): every peer-facing endpoint starts from
 /// the ring provider and replaces the key-exchange groups with ONLY the AWS-LC post-quantum
@@ -347,7 +330,7 @@ impl Endpoint {
         if dual_stack && address != SocketAddr::from(([0, 0, 0, 0], 0)) {
             return Err(NetworkError::InvalidAddress);
         }
-        let attempts = bind_attempts(identity, address);
+        let attempts = super::bind_attempts(identity, address);
         let last = attempts.len() - 1;
         let mut bound = None;
         for (index, attempt) in attempts.into_iter().enumerate() {
@@ -456,6 +439,30 @@ impl Endpoint {
             self.custom.as_ref(),
             peer,
             address,
+        )
+        .await
+    }
+
+    /// cancel-safe: NO — an unpublished session closes on failure or cancellation, not drain.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "tests call this finish; live path shares finish_dial (MES-1a)")
+    )]
+    async fn finish_connect(
+        &self,
+        connection: iroh::endpoint::Connection,
+        admission: AdmissionPermit,
+        peer: PublicKey,
+        source: IncomingAddr,
+    ) -> Result<Session, NetworkError> {
+        finish_dial(
+            &self.inner,
+            &self.slots,
+            self.custom.as_ref(),
+            connection,
+            admission,
+            peer,
+            source,
         )
         .await
     }
@@ -589,10 +596,8 @@ impl Endpoint {
     }
 }
 
-/// One non-queued admission against the shared pool while the socket is open:
-/// the shared core of the endpoint's outbound connect, its inbound finish and
-/// the dial handle. The test oracle counts against the bound endpoint's local
-/// address.
+/// One non-queued admission against the shared pool while the socket is open;
+/// the test oracle counts against the bound endpoint's local address.
 pub(in crate::network) fn admit_slot(
     inner: &iroh::Endpoint,
     address: SocketAddr,
@@ -605,12 +610,12 @@ pub(in crate::network) fn admit_slot(
     let permit = slots.try_admit().map_err(|_| NetworkError::Capacity)?;
     #[cfg(test)]
     count_admit_for_tests(address);
+    #[cfg(not(test))]
+    let _ = address;
     Ok(permit)
 }
 
-/// The shared outbound route of [`Endpoint::connect`] and the dial handle
-/// (MES-1a): one non-queued admission, one ALPN connect of `inner`, and the
-/// finished, authenticated session under the shared handshake timeout.
+/// One outbound route shared by [`Endpoint::connect`] and the dial handle.
 /// cancel-safe: NO — a cancelled handshake is abandoned, not replayed.
 pub(in crate::network) async fn dial_route(
     inner: &iroh::Endpoint,
@@ -640,10 +645,8 @@ pub(in crate::network) async fn dial_route(
         .map_err(|_| NetworkError::Deadline)?
 }
 
-/// Finishes one outbound handshake: the remote identity and source check, the
-/// session construction with the dialing endpoint's local provenance, and the
-/// custom-path pruning retention. Shared by the endpoint's outbound connect
-/// and the dial handle.
+/// Finishes one outbound handshake: the identity/source check, the session
+/// provenance and the custom-path pruning retention.
 async fn finish_dial(
     inner: &iroh::Endpoint,
     slots: &AdmissionSlots,

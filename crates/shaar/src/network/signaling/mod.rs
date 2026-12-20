@@ -6,7 +6,7 @@ pub mod ports;
 pub(crate) use endpoint::SignaledEndpoint;
 // The slotless probe handle and the native dial handle (MES-1a) live with the
 // endpoint family; the network module re-exports both crate-wide.
-pub(in crate::network) use endpoint::{NativeDial, ProbeHandle};
+pub(crate) use endpoint::{NativeDial, ProbeHandle};
 
 use std::{io, net::SocketAddr};
 
@@ -85,8 +85,8 @@ pub(crate) fn peer_id(key: &PublicKey) -> io::Result<PeerId> {
 pub(crate) mod punch;
 
 // The birthday trial (leaf BDAY-1): the engine, its control messages and the exchange. The Server's
-// responder and the Client's dial use it (leaf BDAY-1b); the handover of a hit is BDAY-2, so some of
-// its parts are used by the cases only.
+// responder and the Client's dial use it (leaf BDAY-1b); the handover of a hit is BDAY-2, so some
+// of its parts are used by the cases only.
 #[allow(dead_code)]
 pub(crate) mod spray;
 

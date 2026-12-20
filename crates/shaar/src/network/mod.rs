@@ -8,6 +8,8 @@ mod error;
 mod forwarding;
 mod session;
 pub(crate) mod signaling;
+use crate::identity::Identity;
+use std::net::SocketAddr;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub use admission::{Allowlist, Endpoint, Limits};
@@ -108,6 +110,22 @@ const STREAM_LIMIT: u8 = 16;
 /// after drain history (P14 finding 12); this window keeps
 /// `window - window / 8 >= STREAM_LIMIT`, so 16 concurrent opens always fit.
 const STREAM_TRANSPORT_LIMIT: u8 = STREAM_LIMIT + 2;
+
+/// The addresses a bind tries, in order (leaf SET-1b). With a port of zero on an address that is
+/// not loopback, the ports of the fixed set in the order of the endpoint's own key come first, so
+/// that the port is known to anyone who knows the key; a busy one is skipped, and the address
+/// itself (an ephemeral port) is the last attempt. An explicit port, and any loopback address, are
+/// tried as they are.
+pub(crate) fn bind_attempts(identity: &Identity, address: SocketAddr) -> Vec<SocketAddr> {
+    if address.port() != 0 || address.ip().is_loopback() {
+        return vec![address];
+    }
+    ports::order(&identity.public_key_bytes())
+        .into_iter()
+        .map(|port| SocketAddr::new(address.ip(), port))
+        .chain(std::iter::once(address))
+        .collect()
+}
 
 // Re-exported only for the cfg(test)-only startup resources regression suite
 // (chunk 2b).
