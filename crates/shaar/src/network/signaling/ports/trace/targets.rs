@@ -31,6 +31,8 @@ pub(crate) fn trace_destination(generation: u64) -> SocketAddrV4 {
 
 #[cfg(test)]
 mod tests {
+    use std::net::SocketAddrV4;
+
     use super::super::hop::{HopClass, classify};
     use super::{F_ROOT, I_ROOT, K_ROOT, TARGET_PORT, TARGETS, trace_destination};
 
