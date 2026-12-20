@@ -238,7 +238,8 @@ class ChainGatewayTests(unittest.TestCase):
                                                                              "pid": 77, "mode": mode, "protocol": protocol}
                 self.assertIs(run.start_chain_gateway(router, profile), child)
                 name, argv, environment = run.sup.spawn.call_args.args
-                self.assertEqual(name, "gateway-" + router)
+                self.assertEqual(name, "gateway-" + router.replace("_", "-"))
+                self.assertIsNotNone(processes.CHILD_NAME.fullmatch(name), name)
                 self.assertEqual(environment, {"SHAAR_NAT_ROLE": "gateway", "SHAAR_NAT_NONCE": "a" * 32})
                 self.assertEqual(argv[:4], ["/usr/sbin/ip", "netns", "exec", "snaabbcc-" + contract.CHAIN_SUFFIXES[router]])
                 self.assertNotIn("setpriv", argv)

@@ -323,7 +323,9 @@ class Run:
                               "--listen", listen, "--wan", wan, "--client", behind,
                               "--mode", contract.CHAIN_GATEWAY_MODES[profile],
                               "--protocol", contract.CHAIN_GATEWAY_PROTOCOLS[profile])
-        child = self.sup.spawn("gateway-" + router, argv, {"SHAAR_NAT_ROLE": "gateway", "SHAAR_NAT_NONCE": self.nonce})
+        # The router key has an underscore; a child log identity is lowercase letters, digits and hyphens only.
+        child = self.sup.spawn("gateway-" + router.replace("_", "-"), argv,
+                               {"SHAAR_NAT_ROLE": "gateway", "SHAAR_NAT_NONCE": self.nonce})
         ready = self.await_event(child, "SHAAR_NAT_READY", self.limit(20))
         contract.validate_ready(ready, "gateway", self.nonce, child.process.pid)
         contract.require(ready.get("protocol", "pcp") == contract.CHAIN_GATEWAY_PROTOCOLS[profile],
