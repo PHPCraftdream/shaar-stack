@@ -8,7 +8,7 @@ use super::super::options::{
     InvalidOption, NativeDiscoveryOptions, NativeOptionField, NativeOptionReason,
 };
 use super::super::tests::fixture::LoopbackPeer;
-use super::{bind, free_port, identity, loopback_v4, options, peer_v4};
+use super::{bind, identity, loopback_v4, options, peer_v4, reserved_port};
 use crate::identity::PeerKey;
 use crate::network::{Allowlist, Limits, NetworkError};
 use iroh_base::TransportAddr;
@@ -55,7 +55,7 @@ fn invalid_options_name_the_offending_field_and_the_boundary_is_exact() {
 
 #[tokio::test]
 async fn invalid_native_address_binds_neither_backend() {
-    let dht_port = free_port().await;
+    let dht_port = reserved_port().await;
     let result = NativeDiscoveredEndpoint::bind_with_discovery(
         "224.0.0.1:0".parse().expect("multicast address"),
         Allowlist::default(),
@@ -74,7 +74,7 @@ async fn invalid_native_address_binds_neither_backend() {
 
 #[tokio::test]
 async fn failed_dht_bind_closes_the_native_endpoint() {
-    let native_port = free_port().await;
+    let native_port = reserved_port().await;
     // 192.0.2.0/24 is documentation space: no local interface owns it, so the bind fails.
     let unassigned = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 0);
     let options = NativeDiscoveryOptions::new(identity(), unassigned, &[loopback_v4(6881)])
@@ -95,8 +95,8 @@ async fn failed_dht_bind_closes_the_native_endpoint() {
 #[tokio::test]
 async fn endpoint_publishes_only_the_callers_snapshot_and_closes_retryably() {
     let mut peer = LoopbackPeer::bind().await;
-    let native_port = free_port().await;
-    let dht_port = free_port().await;
+    let native_port = reserved_port().await;
+    let dht_port = reserved_port().await;
     let mut endpoint = bind(native_port, options(dht_port, peer_v4(&peer)))
         .await
         .expect("composed endpoint binds");
@@ -149,8 +149,8 @@ async fn endpoint_publishes_only_the_callers_snapshot_and_closes_retryably() {
 #[tokio::test]
 async fn a_cancelled_close_is_retried_to_completion() {
     let peer = LoopbackPeer::bind().await;
-    let native_port = free_port().await;
-    let dht_port = free_port().await;
+    let native_port = reserved_port().await;
+    let dht_port = reserved_port().await;
     let mut endpoint = bind(native_port, options(dht_port, peer_v4(&peer)))
         .await
         .expect("composed endpoint binds");
@@ -174,12 +174,7 @@ async fn an_oversized_snapshot_is_rejected_by_the_runtime_owner() {
     use crate::native_discovery::runtime::publisher::PublishError;
 
     let peer = LoopbackPeer::bind().await;
-    let mut endpoint = bind(
-        free_port().await,
-        options(free_port().await, peer_v4(&peer)),
-    )
-    .await
-    .expect("composed endpoint binds");
+    let mut endpoint = bind(0, options(0, peer_v4(&peer))).await.expect("composed endpoint binds");
     let snapshot: Vec<TransportAddr> = (9001..9006)
         .map(|port| TransportAddr::Ip(SocketAddr::from(loopback_v4(port))))
         .collect();
