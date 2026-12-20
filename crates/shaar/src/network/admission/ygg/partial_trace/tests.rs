@@ -104,8 +104,7 @@ fn row_json(id: &str, selected: bool) -> String {
             "\"path_status_available_tx\":9,\"path_status_available_rx\":10,",
             "\"path_status_backup_tx\":11,\"path_status_backup_rx\":12}}",
         ),
-        id,
-        selected,
+        id, selected,
     )
 }
 
