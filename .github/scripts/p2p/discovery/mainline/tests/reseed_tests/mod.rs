@@ -409,6 +409,11 @@ async fn parked_empty_batch_reseeds_once_to_the_holder_for_the_same_waiter() {
         "the other non-parked query is still active"
     );
     tokio::time::advance(Duration::from_secs(5)).await;
+    // The gap is virtual: re-stamp the silent request so it still counts as in flight.
+    actor.socket.set_owned_request_age(
+        other_request.as_ref().expect("other request").transaction_id,
+        Duration::ZERO,
+    );
     let (holder, holder_address) = captured_peer();
     assert!(
         actor.core.routing_table.add(Node::new(Id::from([0x40; 20]), holder_address)),

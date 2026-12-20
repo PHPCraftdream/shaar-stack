@@ -227,6 +227,7 @@ async fn silent_remote_get_expiry_wakes_the_actor_and_sends_the_next_round_in_th
         query.add_candidate(Node::new(Id::from([0x92; 20]), referral_address));
         query.set_owned_next_jitter(0);
     }
+    actor.socket.flush_owned().await;
     let mut owner = OwnedDht::from_actor(actor);
     let bootstrap_request = wait_request(&bootstrap).await;
     assert_eq!(get_target(&bootstrap_request), Some(walk_target));
@@ -274,6 +275,7 @@ async fn expiry_tick_schedules_the_jittered_round_and_wakes_again_at_its_deadlin
         query.add_candidate(Node::new(Id::from([0x92; 20]), referral_address));
         query.set_owned_next_jitter(100);
     }
+    actor.socket.flush_owned().await;
     let mut owner = OwnedDht::from_actor(actor);
     let bootstrap_request = wait_request(&bootstrap).await;
     assert_eq!(get_target(&bootstrap_request), Some(walk_target));
