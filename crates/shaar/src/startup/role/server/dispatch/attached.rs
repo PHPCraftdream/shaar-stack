@@ -428,6 +428,12 @@ mod tests {
             .attached_stack()
             .expect("the live role exposes the attach stack");
         assert_eq!(stack.gate.count(), 0);
+        assert_eq!(
+            stack.resources.ygg_phase(),
+            role.shared_resources()
+                .expect("the live role retains its composition handle")
+                .ygg_phase()
+        );
         let guard = stack.gate.attach();
         assert_eq!(stack.gate.count(), 1);
 
