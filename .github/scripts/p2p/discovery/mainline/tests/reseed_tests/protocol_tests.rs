@@ -17,6 +17,25 @@ use super::{
     traced_actor, wait_completion, wait_request,
 };
 
+/// Waits for one request in VIRTUAL time: the paused clock advances 1 ms per poll, so the
+/// actor's timers can fire (`wait_request` keeps the runtime busy and never lets time pass).
+async fn request_within(peer: &tokio::net::UdpSocket, limit_ms: u32) -> Message {
+    let mut bytes = [0_u8; 2048];
+    for _ in 0..limit_ms {
+        match peer.try_recv_from(&mut bytes) {
+            Ok((length, _)) => {
+                return Message::from_bytes(&bytes[..length]).expect("decode actual request");
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                tokio::time::advance(Duration::from_millis(1)).await;
+                tokio::task::yield_now().await;
+            }
+            Err(error) => panic!("capture peer receive failed: {error}"),
+        }
+    }
+    panic!("no request within {limit_ms} ms of virtual time");
+}
+
 fn get_request(target: Id) -> crate::core::iterative_query::GetRequestSpecific {
     crate::core::iterative_query::GetRequestSpecific::GetValue(
         crate::common::GetValueRequestArguments {
@@ -233,20 +252,16 @@ async fn silent_remote_get_expiry_wakes_the_actor_and_sends_the_next_round_in_th
     assert_eq!(get_target(&bootstrap_request), Some(walk_target));
     let departed = tokio::time::Instant::now();
     tokio::time::advance(Duration::from_millis(900)).await;
-    let referral_request = tokio::time::timeout(
-        Duration::from_millis(50),
-        wait_request(&referral),
-    )
-    .await
-    .expect("next round sent in the expiry tick");
+    let referral_request = request_within(&referral, 50).await;
     assert_eq!(get_target(&referral_request), Some(walk_target));
     assert_ne!(
         referral_request.transaction_id,
         bootstrap_request.transaction_id
     );
-    assert_eq!(
-        tokio::time::Instant::now(),
-        departed + Duration::from_millis(900)
+    let elapsed = tokio::time::Instant::now() - departed;
+    assert!(
+        elapsed >= Duration::from_millis(900) && elapsed <= Duration::from_millis(950),
+        "round 2 leaves at the expiry tick, not at a later maintenance tick: {elapsed:?}"
     );
     owner.close().await.expect("clean shutdown");
 }
@@ -283,17 +298,12 @@ async fn expiry_tick_schedules_the_jittered_round_and_wakes_again_at_its_deadlin
     tokio::time::advance(Duration::from_millis(900)).await;
     owner.handle().info().await.expect("tick barrier");
     assert!(quiet(&referral));
-    tokio::time::advance(Duration::from_millis(100)).await;
-    let referral_request = tokio::time::timeout(
-        Duration::from_millis(50),
-        wait_request(&referral),
-    )
-    .await
-    .expect("jittered round leaves at its deadline");
+    let referral_request = request_within(&referral, 150).await;
     assert_eq!(get_target(&referral_request), Some(walk_target));
-    assert_eq!(
-        tokio::time::Instant::now(),
-        departed + Duration::from_millis(1000)
+    let elapsed = tokio::time::Instant::now() - departed;
+    assert!(
+        elapsed >= Duration::from_millis(1000) && elapsed <= Duration::from_millis(1050),
+        "the jittered round leaves at its own deadline: {elapsed:?}"
     );
     owner.close().await.expect("clean shutdown");
 }
