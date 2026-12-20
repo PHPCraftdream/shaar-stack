@@ -475,10 +475,11 @@ async fn failed_first_builds_never_exhaust_the_destination_bound() {
     assert_eq!(MAX_PEERS, 16);
     assert_eq!(peer_a.destination_count(), MAX_PEERS - 1);
     let served_a = std::cell::Cell::new(0_u32);
+    let missing_a = key(MISSING_A);
     let first = timeout(WAIT, async {
         tokio::select! {
-            result = peer_a.connect(PeerTarget::by_key(key(MISSING_A))) => result,
-            _ = empty_server(&mut bootstrap, key(MISSING_A).as_bytes(), &served_a) => {
+            result = peer_a.connect(PeerTarget::by_key(missing_a)) => result,
+            _ = empty_server(&mut bootstrap, missing_a.as_bytes(), &served_a) => {
                 unreachable!("the empty responder serves until the connect resolves")
             }
         }
@@ -495,10 +496,11 @@ async fn failed_first_builds_never_exhaust_the_destination_bound() {
         "the failed first build freed its slot"
     );
     let served_b = std::cell::Cell::new(0_u32);
+    let missing_b = key(MISSING_B);
     let second = timeout(WAIT, async {
         tokio::select! {
-            result = peer_a.connect(PeerTarget::by_key(key(MISSING_B))) => result,
-            _ = empty_server(&mut bootstrap, key(MISSING_B).as_bytes(), &served_b) => {
+            result = peer_a.connect(PeerTarget::by_key(missing_b)) => result,
+            _ = empty_server(&mut bootstrap, missing_b.as_bytes(), &served_b) => {
                 unreachable!("the empty responder serves until the connect resolves")
             }
         }
