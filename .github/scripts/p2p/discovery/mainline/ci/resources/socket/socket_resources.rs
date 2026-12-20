@@ -4,8 +4,9 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddrV4;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use tokio::time::Instant;
 use tracing::debug;
 
 use crate::common::{RequestSpecific, RequestTypeSpecific};
@@ -432,6 +433,23 @@ impl SocketResources {
             .collect()
     }
 
+    pub(crate) fn next_request_expiry(
+        &self,
+        timeout: Duration,
+        record_get_timeout: Duration,
+    ) -> Option<Instant> {
+        self.rpc
+            .values()
+            .filter_map(|owner| {
+                if owner.queued {
+                    return None;
+                }
+                let timeout = if owner.record_get { record_get_timeout } else { timeout };
+                owner.sent_at.and_then(|sent_at| sent_at.checked_add(timeout))
+            })
+            .min()
+    }
+
     #[cfg(test)]
     pub(crate) fn set_sent_age(&mut self, tid: u32, age: Duration) {
         if let Some(owner) = self.rpc.get_mut(&tid) {
@@ -567,6 +585,14 @@ impl super::KrpcSocket {
             timeout,
             timeout.max(super::MIN_OWNED_GET_TIMEOUT),
         );
+    }
+
+    pub(crate) fn owned_next_request_expiry(&self) -> Option<Instant> {
+        let owned = self.owned.as_ref()?;
+        let timeout = self.inflight_requests.request_timeout();
+        owned
+            .resources
+            .next_request_expiry(timeout, timeout.max(super::MIN_OWNED_GET_TIMEOUT))
     }
 
     /// Buffers one keyed re-seed decision of the walk of `operation`.

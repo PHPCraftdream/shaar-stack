@@ -664,3 +664,34 @@ fn request_state_counts_departed_and_queued_requests_and_skips_unknown_ones() {
     assert_eq!(resources.request_state(&[1, 2, 3]), (0, 2));
     assert_eq!(resources.request_state(&[]), (0, 0));
 }
+
+#[tokio::test]
+async fn next_request_expiry_is_the_earliest_departed_request_expiry() {
+    tokio::time::pause();
+    let mut resources = super::resources::SocketResources::default();
+    let operation = resources.allocate_operation().unwrap();
+    let to = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 6881);
+    let start = tokio::time::Instant::now();
+    resources.admit_rpc_classified(1, operation, to, false).unwrap();
+    resources.admit_rpc_classified(2, operation, to, true).unwrap();
+    assert_eq!(
+        resources.next_request_expiry(Duration::from_millis(500), Duration::from_millis(900)),
+        None
+    );
+    assert!(resources.rpc_sent(1));
+    assert!(resources.rpc_sent(2));
+    assert_eq!(
+        resources.next_request_expiry(Duration::from_millis(500), Duration::from_millis(900)),
+        Some(start + Duration::from_millis(500))
+    );
+    assert!(resources.expire_rpc(1));
+    assert_eq!(
+        resources.next_request_expiry(Duration::from_millis(500), Duration::from_millis(900)),
+        Some(start + Duration::from_millis(900))
+    );
+    assert!(resources.expire_rpc(2));
+    assert_eq!(
+        resources.next_request_expiry(Duration::from_millis(500), Duration::from_millis(900)),
+        None
+    );
+}

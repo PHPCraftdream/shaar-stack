@@ -313,6 +313,8 @@ async fn joined_get_put_with_deadlines(put_first: bool) {
         )),
         read_only: false,
     };
+    // The gap is virtual: re-stamp the GET so the delayed reply still finds it in flight.
+    actor.socket.set_owned_request_age(get.transaction_id, Duration::ZERO);
     peer.send_to(&get_reply.to_bytes().expect("encode delayed GET reply"), source)
         .await
         .expect("send delayed GET reply");
