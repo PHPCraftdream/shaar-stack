@@ -104,7 +104,10 @@ fn assert_slices_bounded(requests: &[Vec<u8>]) {
     let pcp = requests.iter().filter(|request| is_pcp(request)).count();
     assert!((1..=2).contains(&pcp), "PCP stays inside its third: {pcp}");
     let maps = natpmp_maps(requests);
-    assert!((1..=2).contains(&maps), "NAT-PMP stays inside its third: {maps}");
+    assert!(
+        (1..=2).contains(&maps),
+        "NAT-PMP stays inside its third: {maps}"
+    );
 }
 
 /// A gateway on the loopback that records every datagram and answers with the
