@@ -140,6 +140,22 @@ fn session_gone(direct: bool, error: &SdkError) -> bool {
     }
 }
 
+/// The answer to the opens of an ended lane, given the joined client outcome:
+/// a Direct lane keeps its role's typed denial and otherwise reports the
+/// destination down; an attached lane reports `Closed`.
+fn gone_error(direct: bool, joined: &Result<(), SdkError>) -> SdkError {
+    match joined {
+        Err(SdkError::Network(NetworkError::AccessDenied)) if direct => {
+            SdkError::Network(NetworkError::AccessDenied)
+        }
+        Err(SdkError::Network(NetworkError::PeerMismatch)) if direct => {
+            SdkError::Network(NetworkError::PeerMismatch)
+        }
+        _ if direct => SdkError::Peer(PeerError::PeerDown),
+        _ => SdkError::Closed,
+    }
+}
+
 /// Builds and starts one Direct Client with a clone of the Peer identity.
 pub(super) async fn start_client(
     identity: &Identity,
@@ -170,6 +186,7 @@ pub(super) async fn run_lane(
     mut stopped: watch::Receiver<bool>,
     lane: Weak<Lane>,
 ) -> Result<(), SdkError> {
+    let direct = matches!(&client, LaneClient::Direct(_));
     loop {
         let command = tokio::select! {
             biased;
@@ -189,20 +206,20 @@ pub(super) async fn run_lane(
             Ok(opened) => {
                 let _ = reply.send(Ok(opened));
             }
-            Err(error) if session_gone(matches!(&client, LaneClient::Direct(_)), &error) => {
+            Err(error) if session_gone(direct, &error) => {
                 // The client role or its session ended on its own: the lane is dead.
+                // The client is joined first, so its outcome (a denial) types the
+                // answers and the next build never overlaps this wind-down.
                 if let Some(lane) = lane.upgrade() {
                     *lane.handle.lock().expect("the peer lane handle lock") = None;
                 }
-                let dead = |client: &LaneClient| match client {
-                    LaneClient::Direct(_) => SdkError::Peer(PeerError::PeerDown),
-                    LaneClient::Attached(_) => SdkError::Closed,
-                };
-                let _ = reply.send(Err(dead(&client)));
+                client.request_stop();
+                let joined = client.wait().await;
+                let _ = reply.send(Err(gone_error(direct, &joined)));
                 while let Ok(queued) = commands.try_recv() {
-                    let _ = queued.send(Err(dead(&client)));
+                    let _ = queued.send(Err(gone_error(direct, &joined)));
                 }
-                break;
+                return joined;
             }
             Err(error) => {
                 let _ = reply.send(Err(error));
@@ -215,7 +232,7 @@ pub(super) async fn run_lane(
 
 #[cfg(test)]
 mod tests {
-    use super::{peer_down, session_gone};
+    use super::{gone_error, peer_down, session_gone};
     use crate::network::{FailureKind, ForwardError, NetworkError};
     use crate::startup::facade::{PeerError, SdkError};
 
@@ -252,6 +269,31 @@ mod tests {
         for (error, expected) in &cases {
             assert_eq!(peer_down(error), *expected, "unexpected class of {error:?}");
         }
+    }
+
+    #[test]
+    fn an_ended_lane_keeps_the_typed_denial_of_its_role_and_otherwise_reports_the_peer_down() {
+        let denied = Err(SdkError::Network(NetworkError::AccessDenied));
+        let mismatch = Err(SdkError::Network(NetworkError::PeerMismatch));
+        let ended = Err(SdkError::Network(NetworkError::Deadline));
+        assert!(matches!(
+            gone_error(true, &denied),
+            SdkError::Network(NetworkError::AccessDenied)
+        ));
+        assert!(matches!(
+            gone_error(true, &mismatch),
+            SdkError::Network(NetworkError::PeerMismatch)
+        ));
+        assert!(matches!(
+            gone_error(true, &ended),
+            SdkError::Peer(PeerError::PeerDown)
+        ));
+        assert!(matches!(
+            gone_error(true, &Ok(())),
+            SdkError::Peer(PeerError::PeerDown)
+        ));
+        assert!(matches!(gone_error(false, &denied), SdkError::Closed));
+        assert!(matches!(gone_error(false, &Ok(())), SdkError::Closed));
     }
 
     #[test]

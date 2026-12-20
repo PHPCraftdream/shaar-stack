@@ -5,14 +5,14 @@
 //! negotiation and Yggdrasil standby for the dialed leg are not part of this
 //! step.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::timeout;
 
 use super::messenger::{
     Probe, WAIT, assert_reply, composed_peer_server, key, start_composed_peer, start_peer,
-    start_peer_at, stop, transit_seed,
+    start_peer_at, stop, target, transit_seed,
 };
 use crate::native_discovery::runtime::owner::LoopbackPeer;
 use crate::startup::facade::{Peer, PeerError, PeerTarget, SdkError, Server, StreamPath};
@@ -267,19 +267,15 @@ async fn a_stopped_peer_refuses_resolve_and_connect_with_closed() {
 async fn peer_away_and_back_rebuilds_the_direct_lane() {
     const A: u8 = 0x57;
     const B: u8 = 0x58;
-    let reservation =
-        std::net::UdpSocket::bind("127.0.0.1:0").expect("the direct destination port reserves");
-    let port = reservation
-        .local_addr()
-        .expect("the reserved loopback address")
-        .port();
-    drop(reservation);
-    let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
     let (a_probe, _a_signal) = Probe::new(None);
     let (b_probe, _b_signal) = Probe::new(None);
     let mut a = start_peer(A, vec![key(B)], a_probe).await;
-    let mut b = start_peer_at(B, vec![key(A)], b_probe.clone(), bind).await;
-    let destination = PeerTarget::direct(key(B), bind);
+    let mut b = start_peer(B, vec![key(A)], b_probe.clone()).await;
+    // B's own bound address: the restarted B2 binds exactly it.
+    let destination = target(&b);
+    let bind = destination
+        .address()
+        .expect("a Direct target carries its address");
 
     let first: &[u8] = b"one";
     let opened = timeout(WAIT, a.connect(destination))

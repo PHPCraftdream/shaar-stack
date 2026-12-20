@@ -256,6 +256,11 @@ impl Peer {
                 match lane.current() {
                     Some(handle) => handle,
                     None => {
+                        // A lane that ended is joined before its replacement starts.
+                        let ended = lane.join.lock().expect("the peer lane join lock").take();
+                        if let Some(ended) = ended {
+                            let _ = ended.await;
+                        }
                         let client = match target.address() {
                             Some(address) => LaneClient::Direct(
                                 start_client(&self.identity, target.key(), address)

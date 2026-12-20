@@ -165,7 +165,7 @@ pub(super) async fn start_composed_peer(
         .expect("the composed Peer starts")
 }
 
-fn target(peer: &Peer) -> PeerTarget {
+pub(super) fn target(peer: &Peer) -> PeerTarget {
     let address = peer
         .local_addr()
         .expect("a started Peer has a bound address");

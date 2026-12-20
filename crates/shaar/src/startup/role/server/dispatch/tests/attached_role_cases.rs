@@ -400,29 +400,28 @@ async fn an_attached_role_redials_a_destination_that_returns_on_the_same_address
         .attached_stack()
         .expect("the live dialer exposes the attach stack");
     let gate = stack_a.gate.clone();
-    let bind_b = reserved_udp_bind();
-    let direct_b = |hits: &Arc<AtomicUsize>| {
+    let direct_b = |hits: &Arc<AtomicUsize>, bind: SocketAddr| {
+        let replying = replying_handler(Arc::clone(hits));
         Server::builder(Identity::from_seed(attach_seed(0x63)))
             .allow(AllowList::new([key_a]).expect("B's allowlist builds"))
-            .bind(SocketAddr::V4(bind_b))
-            .handler(replying_handler(Arc::clone(hits)))
+            .bind(bind)
+            .handler(move |peer: PeerKey, stream: ServiceStream| replying(peer, stream))
             .build()
             .expect("the direct destination Server builds")
     };
     let hits_b = Arc::new(AtomicUsize::new(0));
-    let role_b = timeout(START_BUDGET, direct_b(&hits_b).start())
-        .await
-        .expect("B starts within the budget")
-        .expect("the direct destination Server starts");
+    let role_b = timeout(
+        START_BUDGET,
+        direct_b(&hits_b, SocketAddr::from(([127, 0, 0, 1], 0))).start(),
+    )
+    .await
+    .expect("B starts within the budget")
+    .expect("the direct destination Server starts");
+    // B's own bound address: the restarted B2 binds exactly it.
     let address_b = loopback_of(
         role_b
             .local_addr()
             .expect("the dialed Server has a native address"),
-    );
-    assert_eq!(
-        address_b,
-        SocketAddr::V4(bind_b),
-        "B binds the reserved loopback address"
     );
     let started = AttachedClient::start(stack_a, key_a, key_b, vec![address_b]);
     let mut attached = timeout(WAIT, started)
@@ -477,7 +476,7 @@ async fn an_attached_role_redials_a_destination_that_returns_on_the_same_address
     assert_eq!(gate.count(), 1, "the attach gate count stays one");
 
     let hits_b2 = Arc::new(AtomicUsize::new(0));
-    let role_b2 = timeout(START_BUDGET, direct_b(&hits_b2).start())
+    let role_b2 = timeout(START_BUDGET, direct_b(&hits_b2, address_b).start())
         .await
         .expect("B2 starts within the budget")
         .expect("the destination returns on the same address");
