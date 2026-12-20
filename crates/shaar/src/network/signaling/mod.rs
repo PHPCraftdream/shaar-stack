@@ -4,6 +4,9 @@ mod owner;
 pub(crate) use owner::CoordinatorFixture;
 pub mod ports;
 pub(crate) use endpoint::SignaledEndpoint;
+// The slotless probe handle and the native dial handle (MES-1a) live with the
+// endpoint family; the network module re-exports both crate-wide.
+pub(in crate::network) use endpoint::{NativeDial, ProbeHandle};
 
 use std::{io, net::SocketAddr};
 

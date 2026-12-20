@@ -259,6 +259,24 @@ impl ServerRole {
         }
     }
 
+    /// The live attach seam (MES-1a): the gate, a native dial handle sharing
+    /// the endpoint socket without taking it, and the composition handle;
+    /// `None` before admission, after close, or without a live endpoint.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "MES-1b attaches the first consumer; tests drive the seam now")
+    )]
+    pub(crate) fn attached_stack(
+        &self,
+    ) -> Option<crate::startup::role::server::dispatch::attached::AttachedStack> {
+        match &self.phase {
+            ServerPhase::Admitted(parts) | ServerPhase::Live(parts) => {
+                dispatch::attached::stack_of(parts)
+            }
+            _ => None,
+        }
+    }
+
     /// Resumable startup: preflight, composition start, live transfer and
     /// the reservation. Cancel-safe: YES — ownership is retained across
     /// cancellation (state lives in the phase); `run`'s accept arms are

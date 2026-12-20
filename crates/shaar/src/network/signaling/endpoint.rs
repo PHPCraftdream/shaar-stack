@@ -1,13 +1,17 @@
-use std::{fmt, net::SocketAddr};
+use std::{fmt, net::SocketAddr, sync::Arc};
 
+use iroh::{EndpointAddr, TransportAddr, endpoint::VarInt};
 use iroh_base::PublicKey;
-use shaar_p2p::{RelayAddr, RelayLease};
+use shaar_p2p::{RelayAddr, RelayLease, SignalingTransport};
 #[cfg(test)]
 use tokio::sync::watch;
 
 use crate::{
     identity::Identity,
-    network::{AdmissionSlots, Allowlist, Endpoint, Limits, NetworkError, Session},
+    network::{
+        ALPN, AdmissionSlots, Allowlist, Endpoint, Limits, NetworkError, Session,
+        admission::{dial_address, dial_route},
+    },
 };
 
 #[cfg(test)]
@@ -69,6 +73,166 @@ impl RelayOperations {
             .release_relay(relay.peer_id())
             .await
             .map_err(NetworkError::signaling_operation)
+    }
+}
+
+/// Slotless probe capability for NAT-hole-punch bursts (leaf L4 review
+/// Finding 3): shares the endpoint's UDP socket through a clone of the
+/// underlying iroh handle; takes no admission slot, consults no
+/// allowlist and never builds a `Session`. Burst volume is bounded by
+/// the responder's `BURST_CONCURRENCY_CAP` and the per-peer interval.
+///
+/// Cloning the handle keeps the iroh endpoint object alive, but
+/// `Endpoint::close` does not depend on remaining clones (it closes the
+/// shared socket state); the responder is aborted AND joined before the
+/// composition closes the endpoint, so no handle outlives the close.
+#[derive(Clone)]
+pub(crate) struct ProbeHandle {
+    inner: iroh::Endpoint,
+}
+
+// Compile-time auto-trait guarantees for the spawned responder closures.
+const _: () = {
+    const fn assert_probe_traits<T: Clone + Send + Sync>() {}
+    assert_probe_traits::<ProbeHandle>();
+};
+
+impl ProbeHandle {
+    /// Wraps one clone of the underlying iroh handle; the endpoint owners
+    /// build handles, every further share is a plain clone.
+    pub(in crate::network) fn new(inner: iroh::Endpoint) -> Self {
+        Self { inner }
+    }
+
+    /// One bounded punch probe of the peer-claimed `addresses` of one peer (leaf BURST-2): the
+    /// addresses that pass the dial policy are offered to ONE connect of the raw inner endpoint
+    /// under [`crate::network::signaling::punch::PROBE_SLICE`], which sends its first flight once
+    /// to each of them and keeps the path that answers first, and any completed connection is
+    /// closed at once with application code 0. Returns the address on which the handshake
+    /// completed (the NAT mapping opened), `None` when none did. One connect per address would
+    /// make every connect send its flight to the addresses of all the others, so the datagrams
+    /// would grow with the square of the number of addresses.
+    pub(crate) async fn probe_any(
+        &self,
+        peer: PublicKey,
+        addresses: Vec<SocketAddr>,
+    ) -> Option<SocketAddr> {
+        let offered: Vec<TransportAddr> = addresses
+            .into_iter()
+            .filter(|address| dial_address(*address))
+            .map(TransportAddr::Ip)
+            .collect();
+        if offered.is_empty() {
+            return None;
+        }
+        let remote = EndpointAddr::from_parts(peer, offered);
+        let connection = tokio::time::timeout(
+            super::punch::PROBE_SLICE,
+            self.inner.connect(remote, ALPN),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        let answered = answered_address(&connection);
+        connection.close(VarInt::from_u32(0), b"");
+        answered
+    }
+}
+
+/// The remote address of the path a completed probe ended on: the selected path, else the first IP
+/// path, in the canonical form of the addresses that were offered.
+fn answered_address(connection: &iroh::endpoint::Connection) -> Option<SocketAddr> {
+    let paths = connection.paths();
+    let mut first = None;
+    for path in paths.iter() {
+        if let TransportAddr::Ip(address) = path.remote_addr() {
+            let address = SocketAddr::new(address.ip().to_canonical(), address.port());
+            if path.is_selected() {
+                return Some(address);
+            }
+            first.get_or_insert(address);
+        }
+    }
+    first
+}
+
+/// The native dial handle of a live Server (MES-1a): a cheap `Clone + Send +
+/// Sync` value over the endpoint's socket clone, its local address, its ONE
+/// admission pool and its custom-transport view. It never takes the
+/// `SignaledEndpoint` and no `Arc<SignaledEndpoint>` is created: the Server
+/// keeps the endpoint by value and its close does not depend on remaining
+/// handle clones (the [`ProbeHandle`] contract). A dial after the Server's
+/// close answers the typed [`NetworkError::Closed`].
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "MES-1b dials through the attached stack; tests drive it now"
+    )
+)]
+#[derive(Clone)]
+pub(crate) struct NativeDial {
+    inner: iroh::Endpoint,
+    address: SocketAddr,
+    slots: AdmissionSlots,
+    custom: Option<Arc<SignalingTransport>>,
+}
+
+// Compile-time auto-trait guarantees for the attached dial handle.
+const _: () = {
+    const fn assert_native_dial_traits<T: Clone + Send + Sync>() {}
+    assert_native_dial_traits::<NativeDial>();
+};
+
+impl NativeDial {
+    /// Wraps the live endpoint's cloned socket, local address, admission pool
+    /// and custom-transport view; only the endpoint owner builds one.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "only the endpoint's dial_handle builds one; tests drive it now"
+        )
+    )]
+    pub(in crate::network) fn new(
+        inner: iroh::Endpoint,
+        address: SocketAddr,
+        slots: AdmissionSlots,
+        custom: Option<Arc<SignalingTransport>>,
+    ) -> Self {
+        Self {
+            inner,
+            address,
+            slots,
+            custom,
+        }
+    }
+
+    /// One outbound connect equal to the endpoint's own path (MES-1a): the
+    /// dial-address policy, one admission from the shared pool, the ALPN, the
+    /// remote identity and source check, the shared handshake timeout.
+    /// cancel-safe: NO — the endpoint's outbound contract is inherited.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "MES-1b dials through the attached role; tests drive it now")
+    )]
+    pub(crate) async fn dial(
+        &self,
+        peer: PeerKey,
+        address: SocketAddr,
+    ) -> Result<Session, NetworkError> {
+        if !dial_address(address) {
+            return Err(NetworkError::InvalidAddress);
+        }
+        dial_route(
+            &self.inner,
+            self.address,
+            &self.slots,
+            self.custom.as_ref(),
+            peer,
+            TransportAddr::Ip(address),
+        )
+        .await
     }
 }
 
@@ -428,8 +592,19 @@ impl SignaledEndpoint {
 
     /// Slotless NAT-punch probe capability over the same native socket (no
     /// admission slot, no allowlist, no `Session`).
-    pub(crate) fn probe_handle(&self) -> crate::network::admission::ProbeHandle {
+    pub(crate) fn probe_handle(&self) -> ProbeHandle {
         self.endpoint.probe_handle()
+    }
+
+    /// The native dial handle of the live endpoint (MES-1a): shares the
+    /// socket and the ONE admission pool without taking the endpoint; close
+    /// does not depend on remaining handle clones (the probe contract).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "MES-1b dials through the attached stack; tests drive it now")
+    )]
+    pub(crate) fn native_dial(&self) -> NativeDial {
+        self.endpoint.dial_handle()
     }
 
     /// Keeps signaling alive during QUIC drain, then joins carrier and pump.

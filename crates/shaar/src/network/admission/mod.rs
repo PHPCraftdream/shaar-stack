@@ -14,7 +14,7 @@ use crate::network::ports;
 
 use super::{
     ALPN, AdmissionPermit, AdmissionSlots, FailureKind, NetworkError, STREAM_LIMIT,
-    STREAM_TRANSPORT_LIMIT, Session, session::ACCESS_DENIED,
+    STREAM_TRANSPORT_LIMIT, Session, session::ACCESS_DENIED, signaling::ProbeHandle,
 };
 
 // The `AdmissionSlots`/`AdmissionPermit` newtypes are defined in the parent
@@ -28,6 +28,7 @@ impl AdmissionSlots {
 }
 mod policy;
 pub(super) use policy::native_ip;
+pub(super) use policy::dial_address;
 pub use policy::{Allowlist, Limits};
 #[cfg_attr(
     not(test),
@@ -190,80 +191,6 @@ pub struct Endpoint {
     pending: Pending,
 }
 
-/// Slotless probe capability for NAT-hole-punch bursts (leaf L4 review
-/// Finding 3): shares the endpoint's UDP socket through a clone of the
-/// underlying iroh handle; takes no admission slot, consults no
-/// allowlist and never builds a `Session`. Burst volume is bounded by
-/// the responder's `BURST_CONCURRENCY_CAP` and the per-peer interval.
-///
-/// Cloning the handle keeps the iroh endpoint object alive, but
-/// `Endpoint::close` does not depend on remaining clones (it closes the
-/// shared socket state); the responder is aborted AND joined before the
-/// composition closes the endpoint, so no handle outlives the close.
-#[derive(Clone)]
-pub(crate) struct ProbeHandle {
-    inner: iroh::Endpoint,
-}
-
-// Compile-time auto-trait guarantees for the spawned responder closures.
-const _: () = {
-    const fn assert_probe_traits<T: Clone + Send + Sync>() {}
-    assert_probe_traits::<ProbeHandle>();
-};
-
-impl ProbeHandle {
-    /// One bounded punch probe of the peer-claimed `addresses` of one peer (leaf BURST-2): the
-    /// addresses that pass the dial policy are offered to ONE connect of the raw inner endpoint
-    /// under [`crate::network::signaling::punch::PROBE_SLICE`], which sends its first flight once
-    /// to each of them and keeps the path that answers first, and any completed connection is
-    /// closed at once with application code 0. Returns the address on which the handshake
-    /// completed (the NAT mapping opened), `None` when none did. One connect per address would
-    /// make every connect send its flight to the addresses of all the others, so the datagrams
-    /// would grow with the square of the number of addresses.
-    pub(crate) async fn probe_any(
-        &self,
-        peer: PublicKey,
-        addresses: Vec<SocketAddr>,
-    ) -> Option<SocketAddr> {
-        let offered: Vec<TransportAddr> = addresses
-            .into_iter()
-            .filter(|address| policy::dial_address(*address))
-            .map(TransportAddr::Ip)
-            .collect();
-        if offered.is_empty() {
-            return None;
-        }
-        let remote = EndpointAddr::from_parts(peer, offered);
-        let connection = tokio::time::timeout(
-            crate::network::signaling::punch::PROBE_SLICE,
-            self.inner.connect(remote, ALPN),
-        )
-        .await
-        .ok()?
-        .ok()?;
-        let answered = answered_address(&connection);
-        connection.close(VarInt::from_u32(0), b"");
-        answered
-    }
-}
-
-/// The remote address of the path a completed probe ended on: the selected path, else the first IP
-/// path, in the canonical form of the addresses that were offered.
-fn answered_address(connection: &iroh::endpoint::Connection) -> Option<SocketAddr> {
-    let paths = connection.paths();
-    let mut first = None;
-    for path in paths.iter() {
-        if let TransportAddr::Ip(address) = path.remote_addr() {
-            let address = SocketAddr::new(address.ip().to_canonical(), address.port());
-            if path.is_selected() {
-                return Some(address);
-            }
-            first.get_or_insert(address);
-        }
-    }
-    first
-}
-
 /// Test oracle for the native saturation preflight (Finding 3), in
 /// `tests/preflight_oracle.rs`: armed by `tests/base.rs`, it signals the
 /// read-only probe and counts successful `admit()` calls while armed.
@@ -284,9 +211,28 @@ impl Endpoint {
     /// Slotless NAT-punch probe capability over the same native socket: no
     /// admission slot, no allowlist consult, no `Session` is built.
     pub(in crate::network) fn probe_handle(&self) -> ProbeHandle {
-        ProbeHandle {
-            inner: self.inner.clone(),
-        }
+        ProbeHandle::new(self.inner.clone())
+    }
+
+    /// The native dial handle of a live endpoint (MES-1a): the endpoint's
+    /// socket clone, local address, ONE admission pool and custom-transport
+    /// view, without taking the endpoint and without an
+    /// `Arc<SignaledEndpoint>`. The close contract is the probe handle's:
+    /// close does not depend on remaining handle clones.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "MES-1b dials through the attached stack; tests drive the seam now"
+        )
+    )]
+    pub(in crate::network) fn dial_handle(&self) -> super::signaling::NativeDial {
+        super::signaling::NativeDial::new(
+            self.inner.clone(),
+            self.address,
+            self.slots.clone(),
+            self.custom.clone(),
+        )
     }
 
     /// Binds without n0, relays, port mapping or external address lookup. With a port of zero on an
@@ -464,14 +410,7 @@ impl Endpoint {
     }
 
     fn admit(&self) -> Result<AdmissionPermit, NetworkError> {
-        if self.inner.is_closed() {
-            return Err(NetworkError::Closed);
-        }
-        // Non-queued acquisition: callers cannot create an unbounded waiter queue.
-        let permit = self.slots.try_admit().map_err(|_| NetworkError::Capacity)?;
-        #[cfg(test)]
-        count_admit_for_tests(self.address);
-        Ok(permit)
+        admit_slot(&self.inner, self.address, &self.slots)
     }
 
     /// Read-only saturation probe for preflight: it takes and drops no permit, so a
@@ -510,53 +449,8 @@ impl Endpoint {
         peer: PeerKey,
         address: TransportAddr,
     ) -> Result<Session, NetworkError> {
-        let peer = peer.to_iroh();
-        let source = match &address {
-            TransportAddr::Ip(address) => IncomingAddr::Ip(*address),
-            TransportAddr::Custom(address) => IncomingAddr::Custom(address.clone()),
-            _ => return Err(NetworkError::InvalidAddress),
-        };
-        let admission = self.admit()?;
-        let remote = EndpointAddr::from_parts(peer, [address]);
-        let connect = async {
-            let connection = self
-                .inner
-                .connect(remote, ALPN)
-                .await
-                .map_err(NetworkError::from_connect)?;
-            self.finish_connect(connection, admission, peer, source)
-                .await
-        };
-        tokio::time::timeout(HANDSHAKE_TIMEOUT, connect)
+        dial_route(&self.inner, self.address, &self.slots, self.custom.as_ref(), peer, address)
             .await
-            .map_err(|_| NetworkError::Deadline)?
-    }
-
-    /// cancel-safe: NO — an unpublished session closes on failure or cancellation, not drain.
-    async fn finish_connect(
-        &self,
-        connection: iroh::endpoint::Connection,
-        admission: AdmissionPermit,
-        peer: PublicKey,
-        source: IncomingAddr,
-    ) -> Result<Session, NetworkError> {
-        if connection.remote_id() != peer || !self.source_matches(&source, &peer) {
-            connection.close(VarInt::from_u32(2), b"");
-            return Err(NetworkError::PeerMismatch);
-        }
-        // An unpublished Session closes the new connection if path setup fails or is cancelled.
-        let session = Self::session(self.origin(), connection, admission)?;
-        if let IncomingAddr::Ip(address) = source
-            && self.custom.is_some()
-        {
-            // Reused paths need the same pruning retention as newly admitted paths.
-            session
-                .connection
-                .ensure_native_path(address)
-                .await
-                .map_err(NetworkError::native_path)?;
-        }
-        Ok(session)
     }
 
     /// Accepts one fully handshaken, allowlisted peer.
@@ -655,18 +549,7 @@ impl Endpoint {
     }
 
     fn source_matches(&self, source: &IncomingAddr, peer: &PublicKey) -> bool {
-        match source {
-            IncomingAddr::Ip(address) => policy::native_ip(address.ip()),
-            IncomingAddr::Custom(address) => self.custom.as_ref().is_some_and(|factory| {
-                let Ok(peer) = super::signaling::peer_id(peer) else {
-                    return false;
-                };
-                factory
-                    .authenticated_link(address)
-                    .is_ok_and(|link| link.peer == peer)
-            }),
-            _ => false,
-        }
+        source_matches_custom(self.custom.as_ref(), source, peer)
     }
 
     fn session(
@@ -696,5 +579,110 @@ impl Endpoint {
     pub async fn close(self) {
         self.slots.close();
         self.inner.close().await;
+    }
+}
+
+/// One non-queued admission against the shared pool while the socket is open:
+/// the shared core of the endpoint's outbound connect, its inbound finish and
+/// the dial handle. The test oracle counts against the bound endpoint's local
+/// address.
+pub(in crate::network) fn admit_slot(
+    inner: &iroh::Endpoint,
+    address: SocketAddr,
+    slots: &AdmissionSlots,
+) -> Result<AdmissionPermit, NetworkError> {
+    if inner.is_closed() {
+        return Err(NetworkError::Closed);
+    }
+    // Non-queued acquisition: callers cannot create an unbounded waiter queue.
+    let permit = slots.try_admit().map_err(|_| NetworkError::Capacity)?;
+    #[cfg(test)]
+    count_admit_for_tests(address);
+    Ok(permit)
+}
+
+/// The shared outbound route of [`Endpoint::connect`] and the dial handle
+/// (MES-1a): one non-queued admission, one ALPN connect of `inner`, and the
+/// finished, authenticated session under the shared handshake timeout.
+/// cancel-safe: NO — a cancelled handshake is abandoned, not replayed.
+pub(in crate::network) async fn dial_route(
+    inner: &iroh::Endpoint,
+    address: SocketAddr,
+    slots: &AdmissionSlots,
+    custom: Option<&Arc<SignalingTransport>>,
+    peer: PeerKey,
+    transport: TransportAddr,
+) -> Result<Session, NetworkError> {
+    let peer = peer.to_iroh();
+    let source = match &transport {
+        TransportAddr::Ip(address) => IncomingAddr::Ip(*address),
+        TransportAddr::Custom(address) => IncomingAddr::Custom(address.clone()),
+        _ => return Err(NetworkError::InvalidAddress),
+    };
+    let admission = admit_slot(inner, address, slots)?;
+    let remote = EndpointAddr::from_parts(peer, [transport]);
+    let connect = async {
+        let connection = inner
+            .connect(remote, ALPN)
+            .await
+            .map_err(NetworkError::from_connect)?;
+        finish_dial(inner, slots, custom, connection, admission, peer, source).await
+    };
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, connect)
+        .await
+        .map_err(|_| NetworkError::Deadline)?
+}
+
+/// Finishes one outbound handshake: the remote identity and source check, the
+/// session construction with the dialing endpoint's local provenance, and the
+/// custom-path pruning retention. Shared by the endpoint's outbound connect
+/// and the dial handle.
+async fn finish_dial(
+    inner: &iroh::Endpoint,
+    slots: &AdmissionSlots,
+    custom: Option<&Arc<SignalingTransport>>,
+    connection: iroh::endpoint::Connection,
+    admission: AdmissionPermit,
+    peer: PublicKey,
+    source: IncomingAddr,
+) -> Result<Session, NetworkError> {
+    if connection.remote_id() != peer || !source_matches_custom(custom, &source, &peer) {
+        connection.close(VarInt::from_u32(2), b"");
+        return Err(NetworkError::PeerMismatch);
+    }
+    // An unpublished Session closes the new connection if path setup fails or is cancelled.
+    let origin = super::session::Origin::new(PeerKey::from_iroh(inner.id()), slots);
+    let session = Endpoint::session(origin, connection, admission)?;
+    if let IncomingAddr::Ip(address) = source
+        && custom.is_some()
+    {
+        // Reused paths need the same pruning retention as newly admitted paths.
+        session
+            .connection
+            .ensure_native_path(address)
+            .await
+            .map_err(NetworkError::native_path)?;
+    }
+    Ok(session)
+}
+
+/// The source check shared by the inbound finish and the outbound finish: a
+/// native IP source, or an authenticated link of the custom transport.
+fn source_matches_custom(
+    custom: Option<&Arc<SignalingTransport>>,
+    source: &IncomingAddr,
+    peer: &PublicKey,
+) -> bool {
+    match source {
+        IncomingAddr::Ip(address) => policy::native_ip(address.ip()),
+        IncomingAddr::Custom(address) => custom.is_some_and(|factory| {
+            let Ok(peer) = super::signaling::peer_id(peer) else {
+                return false;
+            };
+            factory
+                .authenticated_link(address)
+                .is_ok_and(|link| link.peer == peer)
+        }),
+        _ => false,
     }
 }

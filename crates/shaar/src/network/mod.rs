@@ -14,8 +14,10 @@ pub use admission::{Allowlist, Endpoint, Limits};
 // Narrow crate-private re-export: the composed startup builds the custom-only
 // payload endpoint from the admitted bridge (a production consumer exists).
 pub(crate) use admission::ygg::YggEndpoint;
-// The slotless punch probe capability the server-side responders drive.
-pub(crate) use admission::ProbeHandle;
+// The slotless punch probe capability the server-side responders drive and
+// the native dial handle of a live Server (MES-1a): both live with the
+// endpoint family in the signaling subtree.
+pub(crate) use signaling::{NativeDial, ProbeHandle};
 // The encapsulated shared admission-pool handle, flowed across every
 // endpoint/accessor/hand-over/provenance boundary (ADAPTER-B4). Defined here
 // (not in `admission`) so the module stays under its line cap; the raw

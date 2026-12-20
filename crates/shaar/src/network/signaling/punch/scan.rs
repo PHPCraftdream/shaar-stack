@@ -4,7 +4,7 @@
 //! the order in which it prefers them is a function of its own public key, which this side knows. So
 //! the ports of the peer's set are probed on the peer's public address in that order, in slices of
 //! [`SCAN_PORTS_PER_ATTEMPT`], one slice per attempt; nothing else is tried. A slice is probed by
-//! ONE slotless QUIC handshake of [`crate::network::admission::ProbeHandle`] that offers all its
+//! ONE slotless QUIC handshake of [`crate::network::ProbeHandle`] that offers all its
 //! addresses to the transport, as the transport is meant to be used (leaf BURST-2): the first
 //! flight goes once to each address, not once per address per probe. The address on which the
 //! handshake completed names the peer, and the ordinary dial follows.

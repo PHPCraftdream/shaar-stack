@@ -533,7 +533,7 @@ where
 /// (they only open the NAT mapping; the accept loop owns the real session).
 /// Traces exactly once and returns whether any probe completed.
 pub(crate) async fn probe_burst(
-    probes: &crate::network::admission::ProbeHandle,
+    probes: &crate::network::ProbeHandle,
     peer: PublicKey,
     candidates: &[SocketAddr],
     burst: u32,
