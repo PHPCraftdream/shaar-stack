@@ -105,9 +105,20 @@ fn handler(
 }
 
 pub(super) async fn start_peer(tag: u8, allow: Vec<PeerKey>, probe: Probe) -> Peer {
+    start_peer_at(tag, allow, probe, loopback()).await
+}
+
+/// One Direct test Peer of this file bound on `bind` (a fixed port lets a
+/// restarted peer return on the same address).
+pub(super) async fn start_peer_at(
+    tag: u8,
+    allow: Vec<PeerKey>,
+    probe: Probe,
+    bind: SocketAddr,
+) -> Peer {
     let server = Server::builder(marked(tag))
         .allow(AllowList::new(allow).expect("the test allowlist is valid"))
-        .bind(loopback())
+        .bind(bind)
         .handler(handler(probe))
         .build()
         .expect("the test Server builds");
@@ -605,6 +616,23 @@ fn peer_target_conversion_and_peer_error_text_are_stable() {
     assert_ne!(PeerError::NotFound, PeerError::LookupFailed);
     assert_ne!(
         PeerError::LookupFailed,
+        PeerError::LimitReached { limit: MAX_PEERS }
+    );
+    let peer_down = SdkError::Peer(PeerError::PeerDown);
+    assert_eq!(
+        peer_down.to_string(),
+        "peer: the destination peer could not be reached"
+    );
+    assert!(peer_down.source().is_some(), "the typed cause is carried");
+    assert_eq!(
+        PeerError::PeerDown.to_string(),
+        "the destination peer could not be reached"
+    );
+    assert_ne!(PeerError::PeerDown, PeerError::NotComposed);
+    assert_ne!(PeerError::PeerDown, PeerError::NotFound);
+    assert_ne!(PeerError::PeerDown, PeerError::LookupFailed);
+    assert_ne!(
+        PeerError::PeerDown,
         PeerError::LimitReached { limit: MAX_PEERS }
     );
 }

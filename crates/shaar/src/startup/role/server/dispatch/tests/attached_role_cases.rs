@@ -11,7 +11,7 @@ use tokio::time::timeout;
 
 use crate::network::ForwardError;
 use crate::startup::facade::server::attached::AttachedClient;
-use crate::startup::facade::{SdkError, StreamPath};
+use crate::startup::facade::{AllowList, SdkError, Server, StreamPath};
 
 use super::*;
 
@@ -377,6 +377,161 @@ async fn an_attached_open_to_an_unreachable_destination_is_typed_and_releases_th
         .expect("A's joined close completes within the budget");
     assert!(closed_a.is_ok(), "A's joined close is clean: {closed_a:?}");
     assert_binds_released(&config_a);
+    timeout(CLOSE_BUDGET, transit_a.close())
+        .await
+        .expect("transit A closes within the budget")
+        .expect("transit A closes cleanly");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_attached_role_redials_a_destination_that_returns_on_the_same_address() {
+    let identity_a = Identity::from_seed(attach_seed(0x61));
+    let identity_b = Identity::from_seed(attach_seed(0x63));
+    let key_a = PeerKey::of(&identity_a);
+    let key_b = PeerKey::of(&identity_b);
+    let (mut role_a, config_a, transit_a, _bootstrap_a) = start_live_role(
+        0x61,
+        0x62,
+        Allowlist::new(&[key_b]).expect("A's allowlist builds"),
+        None,
+    )
+    .await;
+    let stack_a = role_a
+        .attached_stack()
+        .expect("the live dialer exposes the attach stack");
+    let gate = stack_a.gate.clone();
+    let bind_b = reserved_udp_bind();
+    let direct_b = |hits: &Arc<AtomicUsize>| {
+        Server::builder(Identity::from_seed(attach_seed(0x63)))
+            .allow(AllowList::new([key_a]).expect("B's allowlist builds"))
+            .bind(SocketAddr::V4(bind_b))
+            .handler(replying_handler(Arc::clone(hits)))
+            .build()
+            .expect("the direct destination Server builds")
+    };
+    let hits_b = Arc::new(AtomicUsize::new(0));
+    let role_b = timeout(START_BUDGET, direct_b(&hits_b).start())
+        .await
+        .expect("B starts within the budget")
+        .expect("the direct destination Server starts");
+    let address_b = loopback_of(
+        role_b
+            .local_addr()
+            .expect("the dialed Server has a native address"),
+    );
+    assert_eq!(
+        address_b,
+        SocketAddr::V4(bind_b),
+        "B binds the reserved loopback address"
+    );
+    let started = AttachedClient::start(stack_a, key_a, key_b, vec![address_b]);
+    let mut attached = timeout(WAIT, started)
+        .await
+        .expect("the attached role starts within the budget")
+        .expect("the attached role starts");
+    assert_eq!(gate.count(), 1, "the attached role holds one guard");
+
+    let payload: &[u8] = b"mes2-attached";
+    let opened = timeout(OPEN_BOUND, attached.open())
+        .await
+        .expect("the first open answers within the budget")
+        .expect("the attached role dials B");
+    assert_eq!(opened.path(), StreamPath::Native);
+    let mut stream = opened.into_stream();
+    let exchange = async {
+        stream.write_all(payload).await.expect("the request write");
+        stream.shutdown().await.expect("the request finish");
+        let mut reply = Vec::new();
+        stream.read_to_end(&mut reply).await.expect("reply read");
+        reply
+    };
+    let reply = timeout(OPEN_BOUND, exchange)
+        .await
+        .expect("the first exchange finishes within the budget");
+    let mut expected = key_a.to_string().into_bytes();
+    expected.push(b'|');
+    expected.extend_from_slice(payload);
+    assert_eq!(
+        reply, expected,
+        "the first reply carries A's key and the exact payload"
+    );
+    assert_eq!(hits_b.load(Ordering::SeqCst), 1, "B served A once");
+
+    let closed_b = timeout(CLOSE_BUDGET, role_b.shutdown())
+        .await
+        .expect("B's joined close completes within the budget");
+    assert!(closed_b.is_ok(), "B's joined close is clean: {closed_b:?}");
+    let away = timeout(OPEN_BOUND, attached.open())
+        .await
+        .expect("the open to the away destination answers within the budget")
+        .expect_err("the away destination cannot be reached");
+    assert!(
+        matches!(
+            &away,
+            SdkError::Forward(
+                ForwardError::Deadline
+                    | ForwardError::PathUnavailable
+                    | ForwardError::PeerClosed
+            )
+        ),
+        "the away destination answers a typed forwarding failure: {away:?}"
+    );
+    assert_eq!(gate.count(), 1, "the attach gate count stays one");
+
+    let hits_b2 = Arc::new(AtomicUsize::new(0));
+    let role_b2 = timeout(START_BUDGET, direct_b(&hits_b2).start())
+        .await
+        .expect("B2 starts within the budget")
+        .expect("the destination returns on the same address");
+    assert_eq!(
+        loopback_of(role_b2.local_addr().expect("B2 has a native address")),
+        address_b,
+        "B2 returns on B's bound address"
+    );
+    let payload2: &[u8] = b"mes2-return";
+    let opened = timeout(OPEN_BOUND, attached.open())
+        .await
+        .expect("the open to the returned destination answers within the budget")
+        .expect("the attached role redials the returned destination");
+    assert_eq!(opened.path(), StreamPath::Native);
+    let mut stream = opened.into_stream();
+    let exchange = async {
+        stream.write_all(payload2).await.expect("the request write");
+        stream.shutdown().await.expect("the request finish");
+        let mut reply = Vec::new();
+        stream.read_to_end(&mut reply).await.expect("reply read");
+        reply
+    };
+    let reply = timeout(OPEN_BOUND, exchange)
+        .await
+        .expect("the returning exchange finishes within the budget");
+    let mut expected = key_a.to_string().into_bytes();
+    expected.push(b'|');
+    expected.extend_from_slice(payload2);
+    assert_eq!(
+        reply, expected,
+        "B2's reply carries A's key and the exact payload"
+    );
+    assert_eq!(hits_b2.load(Ordering::SeqCst), 1, "B2 served A once");
+
+    attached.request_stop();
+    let joined = timeout(CLOSE_BUDGET, attached.wait())
+        .await
+        .expect("the attached role joins within the budget");
+    assert!(joined.is_ok(), "the attached role stops cleanly: {joined:?}");
+    assert_eq!(gate.count(), 0, "the guard returns to zero after the stop");
+    let closed_a = timeout(CLOSE_BUDGET, role_a.shutdown())
+        .await
+        .expect("A's joined close completes within the budget");
+    assert!(closed_a.is_ok(), "A's joined close is clean: {closed_a:?}");
+    assert_binds_released(&config_a);
+    let closed_b2 = timeout(CLOSE_BUDGET, role_b2.shutdown())
+        .await
+        .expect("B2's joined close completes within the budget");
+    assert!(
+        closed_b2.is_ok(),
+        "B2's joined close is clean: {closed_b2:?}"
+    );
     timeout(CLOSE_BUDGET, transit_a.close())
         .await
         .expect("transit A closes within the budget")

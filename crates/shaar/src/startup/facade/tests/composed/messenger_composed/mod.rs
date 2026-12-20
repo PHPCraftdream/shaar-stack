@@ -5,13 +5,14 @@
 //! negotiation and Yggdrasil standby for the dialed leg are not part of this
 //! step.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::timeout;
 
 use super::messenger::{
-    Probe, WAIT, assert_reply, composed_peer_server, key, start_composed_peer, stop, transit_seed,
+    Probe, WAIT, assert_reply, composed_peer_server, key, start_composed_peer, start_peer,
+    start_peer_at, stop, transit_seed,
 };
 use crate::native_discovery::runtime::owner::LoopbackPeer;
 use crate::startup::facade::{Peer, PeerError, PeerTarget, SdkError, Server, StreamPath};
@@ -260,6 +261,91 @@ async fn a_stopped_peer_refuses_resolve_and_connect_with_closed() {
         .expect("the transit closes in time")
         .expect("the transit closes");
     drop(bootstrap);
+}
+
+#[tokio::test]
+async fn peer_away_and_back_rebuilds_the_direct_lane() {
+    const A: u8 = 0x57;
+    const B: u8 = 0x58;
+    let reservation = std::net::UdpSocket::bind("127.0.0.1:0")
+        .expect("the direct destination port reserves");
+    let port = reservation
+        .local_addr()
+        .expect("the reserved loopback address")
+        .port();
+    drop(reservation);
+    let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let (a_probe, _a_signal) = Probe::new(None);
+    let (b_probe, _b_signal) = Probe::new(None);
+    let mut a = start_peer(A, vec![key(B)], a_probe).await;
+    let mut b = start_peer_at(B, vec![key(A)], b_probe.clone(), bind).await;
+    let destination = PeerTarget::direct(key(B), bind);
+
+    let first: &[u8] = b"one";
+    let opened = timeout(WAIT, a.connect(destination))
+        .await
+        .expect("the first open resolves in time")
+        .expect("the first open reaches B");
+    assert_eq!(opened.path(), StreamPath::Native);
+    let mut stream = opened.into_stream();
+    let exchange = async {
+        stream.write_all(first).await.expect("the request write");
+        stream.shutdown().await.expect("the request finish");
+        let mut reply = Vec::new();
+        stream.read_to_end(&mut reply).await.expect("the reply read");
+        reply
+    };
+    let reply = timeout(WAIT, exchange)
+        .await
+        .expect("the first exchange finishes in time");
+    assert_reply(&reply, key(A), first);
+    assert_eq!(b_probe.hits(), 1, "B served A's first stream");
+    assert_eq!(a.lane_builds(key(B)), 1, "A built one Direct lane for B");
+    assert_eq!(a.destination_count(), 1, "A registered B once");
+    stop(&mut b).await;
+
+    // Dead-peer open: the WAIT * 4 bound is only a deadlock guard, never an
+    // oracle. The Direct Client role ended with B, so the lane-death path
+    // answers PeerDown at once; a rebuild against a dead peer could spend the
+    // Direct Client dial budget of three 12 s attempts, inside this bound.
+    let away = timeout(WAIT * 4, a.connect(destination))
+        .await
+        .expect("the open to the away peer answers in time")
+        .expect_err("the away peer cannot be reached");
+    assert!(
+        matches!(&away, SdkError::Peer(PeerError::PeerDown)),
+        "the away peer answers PeerDown: {away}"
+    );
+    assert!(
+        !matches!(&away, SdkError::Closed),
+        "the away peer is not a generic Closed: {away}"
+    );
+    assert_eq!(a.destination_count(), 1, "the lane stays registered");
+
+    let (b2_probe, _b2_signal) = Probe::new(None);
+    let mut b2 = start_peer_at(B, vec![key(A)], b2_probe.clone(), bind).await;
+    let second: &[u8] = b"two";
+    let opened = timeout(WAIT, a.connect(destination))
+        .await
+        .expect("the rebuilt open resolves in time")
+        .expect("the rebuilt lane reaches B again");
+    assert_eq!(opened.path(), StreamPath::Native);
+    let mut stream = opened.into_stream();
+    let exchange = async {
+        stream.write_all(second).await.expect("the request write");
+        stream.shutdown().await.expect("the request finish");
+        let mut reply = Vec::new();
+        stream.read_to_end(&mut reply).await.expect("the reply read");
+        reply
+    };
+    let reply = timeout(WAIT, exchange)
+        .await
+        .expect("the second exchange finishes in time");
+    assert_reply(&reply, key(A), second);
+    assert_eq!(b2_probe.hits(), 1, "B2 served A's returning stream");
+    assert_eq!(a.lane_builds(key(B)), 2, "A rebuilt the Direct lane once");
+    stop(&mut a).await;
+    stop(&mut b2).await;
 }
 
 mod key_only;

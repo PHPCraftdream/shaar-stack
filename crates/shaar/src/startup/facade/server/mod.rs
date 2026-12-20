@@ -4,6 +4,7 @@
 
 pub(in crate::startup) mod attached;
 mod builder;
+mod lane;
 mod peer;
 
 pub use builder::ServerBuilder;

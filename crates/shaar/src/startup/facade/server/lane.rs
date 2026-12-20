@@ -1,0 +1,284 @@
+//! The destination lanes of a messenger peer: one lazily built lane per
+//! distinct destination key, driven by one control task with a bounded open
+//! queue and a separate stop signal.
+//!
+//! A Direct lane whose Client role ended on its own (the destination went
+//! away) clears its handle and answers [`PeerError::PeerDown`] to the open
+//! and every queued one; the next open rebuilds the lane, so a destination
+//! that returns under the same key is reachable again. A key-only (attached)
+//! lane needs no rebuild because its role re-dials lazily at every open; its
+//! errors stay forwarding errors.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex, Weak};
+
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
+
+use super::attached::AttachedClient;
+use super::peer::PeerError;
+use crate::identity::Identity;
+use crate::network::{ForwardError, NetworkError};
+use crate::startup::facade::{
+    Client, Network, OpenedStream, PeerKey, RunningClient, SdkError,
+};
+
+/// The most Open commands one lane queues before a later `connect` waits for
+/// room. The queue is bounded so pending opens of one destination cannot grow
+/// without limit; the stop signal is separate, so a full queue never delays
+/// `Peer::request_stop`.
+pub(super) const LANE_QUEUE: usize = 8;
+
+/// The registered destinations of a Peer, in registration order.
+#[derive(Default)]
+pub(super) struct Lanes {
+    pub(super) by_key: HashMap<PeerKey, Arc<Lane>>,
+    pub(super) order: Vec<Arc<Lane>>,
+}
+
+/// One destination: its built lane handle, the lock serializing builds, the
+/// join of the lane task that owns the mutable Client handle, and the
+/// test-only successful-build counter.
+pub(super) struct Lane {
+    handle: Mutex<Option<LaneHandle>>,
+    pub(super) starting: tokio::sync::Mutex<()>,
+    pub(super) join: Mutex<Option<JoinHandle<Result<(), SdkError>>>>,
+    #[cfg(test)]
+    pub(super) builds: std::sync::atomic::AtomicUsize,
+}
+
+/// The two per-lane signals of one started destination: the bounded open queue
+/// and the stop signal that never travels through that queue.
+#[derive(Clone)]
+pub(super) struct LaneHandle {
+    pub(super) opens: mpsc::Sender<OpenReply>,
+    pub(super) stop: watch::Sender<bool>,
+}
+
+/// One queued open: the caller's answer channel.
+pub(super) type OpenReply = oneshot::Sender<Result<OpenedStream, SdkError>>;
+
+/// One destination lane's running client: a Direct Client or the live
+/// Server's attached Client role for a key-only destination.
+pub(super) enum LaneClient {
+    Direct(RunningClient),
+    Attached(AttachedClient),
+}
+
+impl LaneClient {
+    async fn open(&mut self) -> Result<OpenedStream, SdkError> {
+        match self {
+            Self::Direct(client) => RunningClient::connect_with_path(client).await,
+            Self::Attached(client) => AttachedClient::open(client).await,
+        }
+    }
+
+    fn request_stop(&mut self) {
+        match self {
+            Self::Direct(client) => RunningClient::request_stop(client),
+            Self::Attached(client) => AttachedClient::request_stop(client),
+        }
+    }
+
+    async fn wait(&mut self) -> Result<(), SdkError> {
+        match self {
+            Self::Direct(client) => RunningClient::wait(client).await,
+            Self::Attached(client) => AttachedClient::wait(client).await,
+        }
+    }
+}
+
+impl Lane {
+    pub(super) fn new() -> Self {
+        Self {
+            handle: Mutex::new(None),
+            starting: tokio::sync::Mutex::new(()),
+            join: Mutex::new(None),
+            #[cfg(test)]
+            builds: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// The currently installed lane handle, cloned under the handle lock.
+    pub(super) fn current(&self) -> Option<LaneHandle> {
+        self.handle
+            .lock()
+            .expect("the peer lane handle lock")
+            .clone()
+    }
+
+    /// Installs a freshly built lane handle, replacing any old one.
+    pub(super) fn install(&self, handle: LaneHandle) {
+        *self.handle.lock().expect("the peer lane handle lock") = Some(handle);
+    }
+}
+
+/// Whether a Direct-lane failure means the destination did not answer: only
+/// the timeout, connection, handshake and native-path network failures.
+/// Denials, key mismatches, a full pool, `Closed`, forwarding failures (an
+/// attached role's errors included) and Peer or setup errors stay as they are.
+pub(super) fn peer_down(error: &SdkError) -> bool {
+    matches!(
+        error,
+        SdkError::Network(
+            NetworkError::Deadline
+                | NetworkError::Connect { .. }
+                | NetworkError::Handshake { .. }
+                | NetworkError::NativePath { .. }
+        )
+    )
+}
+
+/// Whether an open error means the lane's client can no longer serve: its role
+/// ended (`Closed`) and, for a Direct lane whose single session is gone, the
+/// peer's close or a lost path. An attached role re-dials lazily, so only its
+/// `Closed` ends the lane; a refusal or a stream failure never does.
+fn session_gone(direct: bool, error: &SdkError) -> bool {
+    match error {
+        SdkError::Closed => true,
+        SdkError::Forward(ForwardError::PeerClosed | ForwardError::PathUnavailable) => direct,
+        _ => false,
+    }
+}
+
+/// Builds and starts one Direct Client with a clone of the Peer identity.
+pub(super) async fn start_client(
+    identity: &Identity,
+    key: PeerKey,
+    address: SocketAddr,
+) -> Result<RunningClient, SdkError> {
+    Client::builder(identity.clone(), key)
+        .server_address(address)
+        .network(Network::Direct)
+        .build()?
+        .start()
+        .await
+}
+
+/// Resolves once the lane is asked to stop, or when the Peer is dropped.
+async fn stop_requested(stopped: &mut watch::Receiver<bool>) {
+    if !*stopped.borrow_and_update() {
+        let _ = stopped.changed().await;
+    }
+}
+
+/// Owns one started destination client: opens streams in arrival order, answers
+/// every queued open, stops on the lane stop signal, clears the lane handle
+/// when the client role ended on its own, and joins the client.
+pub(super) async fn run_lane(
+    mut client: LaneClient,
+    mut commands: mpsc::Receiver<OpenReply>,
+    mut stopped: watch::Receiver<bool>,
+    lane: Weak<Lane>,
+) -> Result<(), SdkError> {
+    loop {
+        let command = tokio::select! {
+            biased;
+            () = stop_requested(&mut stopped) => break,
+            command = commands.recv() => command,
+        };
+        let Some(reply) = command else { break };
+        let outcome = tokio::select! {
+            biased;
+            () = stop_requested(&mut stopped) => {
+                let _ = reply.send(Err(SdkError::Closed));
+                break;
+            }
+            outcome = client.open() => outcome,
+        };
+        match outcome {
+            Ok(opened) => {
+                let _ = reply.send(Ok(opened));
+            }
+            Err(error) if session_gone(matches!(&client, LaneClient::Direct(_)), &error) => {
+                // The client role or its session ended on its own: the lane is dead.
+                if let Some(lane) = lane.upgrade() {
+                    *lane.handle.lock().expect("the peer lane handle lock") = None;
+                }
+                let dead = |client: &LaneClient| match client {
+                    LaneClient::Direct(_) => SdkError::Peer(PeerError::PeerDown),
+                    LaneClient::Attached(_) => SdkError::Closed,
+                };
+                let _ = reply.send(Err(dead(&client)));
+                while let Ok(queued) = commands.try_recv() {
+                    let _ = queued.send(Err(dead(&client)));
+                }
+                break;
+            }
+            Err(error) => {
+                let _ = reply.send(Err(error));
+            }
+        }
+    }
+    client.request_stop();
+    client.wait().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{peer_down, session_gone};
+    use crate::network::{FailureKind, ForwardError, NetworkError};
+    use crate::startup::facade::{PeerError, SdkError};
+
+    #[test]
+    fn peer_down_classifies_only_direct_reachability_failures() {
+        let cases = [
+            (SdkError::Network(NetworkError::Deadline), true),
+            (
+                SdkError::Network(NetworkError::Connect {
+                    kind: FailureKind::Refused,
+                }),
+                true,
+            ),
+            (
+                SdkError::Network(NetworkError::Handshake {
+                    kind: FailureKind::Closed,
+                }),
+                true,
+            ),
+            (
+                SdkError::Network(NetworkError::NativePath {
+                    kind: FailureKind::Unreachable,
+                }),
+                true,
+            ),
+            (SdkError::Network(NetworkError::AccessDenied), false),
+            (SdkError::Network(NetworkError::PeerMismatch), false),
+            (SdkError::Network(NetworkError::Capacity), false),
+            (SdkError::Closed, false),
+            (SdkError::Forward(ForwardError::Deadline), false),
+            (SdkError::Forward(ForwardError::PathUnavailable), false),
+            (SdkError::Peer(PeerError::NotFound), false),
+        ];
+        for (error, expected) in &cases {
+            assert_eq!(peer_down(error), *expected, "unexpected class of {error:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_gone_session_ends_a_lane_and_only_a_direct_lane_loses_it_to_the_peer() {
+        let closed = SdkError::Closed;
+        let peer_closed = SdkError::Forward(ForwardError::PeerClosed);
+        let path = SdkError::Forward(ForwardError::PathUnavailable);
+        for (direct, error, expected) in [
+            (true, &closed, true),
+            (false, &closed, true),
+            (true, &peer_closed, true),
+            (true, &path, true),
+            (false, &peer_closed, false),
+            (false, &path, false),
+        ] {
+            assert_eq!(session_gone(direct, error), expected, "{direct} {error:?}");
+        }
+        for error in [
+            SdkError::Forward(ForwardError::Deadline),
+            SdkError::Forward(ForwardError::AccessDenied),
+            SdkError::Forward(ForwardError::LimitReached),
+            SdkError::Forward(ForwardError::StreamReset),
+            SdkError::Peer(PeerError::NotFound),
+        ] {
+            assert!(!session_gone(true, &error), "{error:?} keeps the lane");
+        }
+    }
+}
