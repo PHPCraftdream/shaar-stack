@@ -13,6 +13,8 @@ sys.path.insert(0, str(RUNTIME.parent))
 import contract  # noqa: E402
 import network  # noqa: E402
 import phase  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import workflow_tests as chainfix  # noqa: E402
 
 NONCE, SOURCE, UID = "d" * 32, "a" * 40, 1001
 # Every case x its routers x {product, fault} (the chain cases add inner router R1: 4 cases x 1 extra router x 2 purposes),
@@ -69,7 +71,7 @@ def evidence(case):
     spec = contract.CASES[case]
     net = spec["net"]
     routers = {router: {"quota_used": 1000, "quota_limit": network.QUOTAS["product"], "counters": zero_counters()}
-               for router in ("rtr_a", "rtr_b")}
+               for router in network.routers(case)}
     observations = {"target": {"accepts": spec["target_accepts"]}, "app": {"denied": False}}
     publication = {"native_addresses": [contract.ip_for(spec["server_ns"]) + ":40000"]}
     result_extra = {}
@@ -102,7 +104,8 @@ def evidence(case):
         if spec.get("relay_punch"):
             routers["rtr_a"]["counters"]["relay_tcp"]["packets"] = 40
     elif net == "mapped":
-        result_extra["nat_calibration"] = [{"router": router, "flavor": "cone", "kept": 3, "moved": 0} for router in routers]
+        result_extra["nat_calibration"] = [{"router": router, "flavor": "cone", "kept": 3, "moved": 0}
+                                           for router in ("rtr_a", "rtr_b")]
         shifted = spec["gateway"] == "shifted"
         grant = spec["gateway"] in ("grant", "shifted")
         publication = {"native_addresses": [contract.ip_for(spec["server_ns"]) + ":40000",
@@ -140,6 +143,8 @@ def evidence(case):
             observations["app"]["denied"] = False
             observations["target"] = {"accepts": 1, "request_bytes": shifted_app["request_bytes"], "reply_bytes": shifted_app["reply_bytes"]}
             observations["client_relay_config"] = False
+        if spec.get("chain"):
+            chainfix.chain_evidence(spec, routers, observations, publication, result_extra)
     elif net == "relay":
         observations = {"target": {"accepts": 0}, "relay_full":{"server_exit": 1, "seconds": 31.0,
                                                                   "message": "shaar-server: composed startup: relay reservation failed at startup"}}
@@ -181,7 +186,8 @@ def evidence(case):
     detector = {"outside_fwd": 3, "outside_out": 3, "udp53": 2, "tcp443": 2}
     return {"status": "pass", "case": case, "purpose": "product", "source_revision": SOURCE,
             "config": {"nonce": NONCE, "helper_uid": UID}, "normal_native_gate_enabled": False,
-            "case_result": {"quota_calibration": [{"passed": 8, "dropped": 16}, {"passed": 7, "dropped": 17}],
+            "case_result": {"quota_calibration": [{"passed": p, "dropped": d}
+                                                  for p, d in ((8, 16), (7, 17), (9, 15))][:len(routers)],
                             "kernel": routers, "observations": observations, "publication": publication,
                             "client_exit": contract.final_client_exit(spec), "identities": identities, **result_extra,
                             "observe": {router: {name: 0 for name in detector} for router in routers},
@@ -475,7 +481,7 @@ class EvidenceTests(unittest.TestCase):
                 names += ("no-relay-negotiation",) if spec.get("relay_punch") else ()
                 names += ("no-dht-drop-seen",) if spec.get("dht_denied") else ()
                 names += ("no-record-candidate",) if spec.get("publish") == "encrypted" else ()
-            if spec["net"] == "mapped":
+            if spec["net"] == "mapped" and not spec.get("chain"):
                 names += (MAPPED_GRANT if spec["gateway"] == "grant" else
                           MAPPED_REFUSE if spec["gateway"] == "refuse" else SHIFTED_COMMON_MUTATIONS + SHIFTED_MUTATIONS)
             names += MUTATIONS.get("flow:" + spec.get("flow", "single"), ())

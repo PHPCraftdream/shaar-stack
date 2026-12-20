@@ -264,8 +264,8 @@ def chain_rules(prefix, router, ports, purpose="product"):
 def commands(config, router, nft, ip):
     """Return argv only; the controller must own and bound each command's PID/I/O."""
     table = table_name(config.get("prefix"))
-    require(router in ("rtr_a", "rtr_b"), "only owned routers may change forwarding")
-    expected = config["prefix"] + ("-rtr-a" if router == "rtr_a" else "-rtr-b")
+    require(router in ("rtr_a", "rtr_b", "rtr_c"), "only owned routers may change forwarding")
+    expected = config["prefix"] + {"rtr_a": "-rtr-a", "rtr_b": "-rtr-b", "rtr_c": "-rtr-c"}[router]
     require(config.get("ns", {}).get(router) == expected, "foreign router namespace")
     require(all(type(path) is str and path.startswith("/") and "\0" not in path for path in (ip, nft)),
             "network tools require absolute verified Linux paths")

@@ -18,15 +18,16 @@ def packets(counters, router, name):
     return counters[router][name]["packets"]
 
 
-def no_outside_contact(result):
+def no_outside_contact(result, chain=False):
     """F1: every router counter for destinations outside the owned address set is exactly zero."""
+    expected = ("rtr_a", "rtr_b", "rtr_c") if chain else ("rtr_a", "rtr_b")
     watched = result.get("observe", {})
-    contract.require(set(watched) == {"rtr_a", "rtr_b"}
+    contract.require(set(watched) == set(expected)
                      and all(set(item) == set(OBSERVE_NAMES) and all(value == 0 for value in item.values())
                              for item in watched.values()), "observed traffic outside the owned address set, or receipt missing")
     detected = result.get("observe_calibration", [])
-    contract.require(len(detected) == 2 and all(item["detected"]["outside_fwd"] >= 2 and item["detected"]["outside_out"] >= 2
-                                                for item in detected), "outside-destination detector was not proven live")
+    contract.require(len(detected) == len(expected) and all(item["detected"]["outside_fwd"] >= 2 and item["detected"]["outside_out"] >= 2
+                                                            for item in detected), "outside-destination detector was not proven live")
 
 
 def nat_or_blocked(spec, counters, observed):
@@ -163,6 +164,8 @@ def published_ports(result):
 
 def mapped(spec, counters, result):
     """DIRECT-T: the Server's router mapping, not the harness, decides whether the Client has a direct path (Ygg is closed to the Client)."""
+    if spec.get("chain"):
+        return chain(spec, counters, result)
     nat_mapping(result, "cone")
     gateway = (result.get("observations") or {}).get("gateway")
     contract.require(type(gateway) is dict and gateway.get("mode") == spec["gateway"] and type(gateway.get("events")) is list,
@@ -272,6 +275,73 @@ def shifted_gateway(spec, counters, result, gateway, ops):
     contract.require(contract.ROUTE_LINE in lines and "path=native" in lines[contract.ROUTE_LINE], "Client log lacks the native route line")
 
 
+def chain(spec, counters, result):
+    """Leaf D: the Server-side serial NAT of depth 2. A granted chain publishes the outer tuple (address AND port
+    together as ONE record entry) and shows DNAT hits and translated UDP at BOTH Server-side routers; a refused or
+    silent outer hop releases the inner grant, leaves no chain entry in the record and fails closed."""
+    wan_ip, srv_ip = contract.ip_for("rtr_b_wan"), contract.ip_for("srv")
+    inner_wan = contract.CHAIN_GATEWAYS["rtr_c"][1]
+    observations = result.get("observations", {})
+    outer, inner = observations.get("gateway"), observations.get("chain_inner")
+    contract.require(type(outer) is dict and type(inner) is dict and outer.get("mode") == spec["gateway"]
+                     and outer.get("dropped") == 0 and inner.get("dropped") == 0,
+                     "chain gateway receipts missing, of another mode, or lost events")
+    contract.require(packets(counters, "rtr_a", "ygg_tcp") == 0, "Ygg TCP carried traffic although it was denied")
+    nat_mapping(result, "cone")
+    for receipt, expected in ((outer, contract.CHAIN_GATEWAY_PROTOCOLS[spec["chain"][1]]),
+                              (inner, contract.CHAIN_GATEWAY_PROTOCOLS[spec["chain"][0]])):
+        contract.require(receipt.get("protocol", "pcp") == expected, "a chain gateway answered the wrong protocol family")
+        contract.require(receipt.get("active") == [], "teardown left an active mapping on a chain router")
+    inner_ops = [item.get("op") for item in inner["events"]]
+    outer_ops = [item.get("op") for item in outer["events"]]
+    if spec["target_accepts"] == 0:
+        # Refused or silent outer hop: no chain entry anywhere in the record, no translated UDP past either hop,
+        # and the inner grant taken and released again.
+        contract.require(not any(type(item) is str and item.rpartition(":")[0] in (wan_ip, inner_wan)
+                                 for item in result["publication"]["native_addresses"]),
+                         "the failed chain left a chain entry in the signed record")
+        for router in ("rtr_b", "rtr_c"):
+            contract.require(packets(counters, router, "peer_recv") == 0,
+                             f"{router} received translated Native UDP although the outer chain hop is closed")
+        contract.require("map" in inner_ops and "delete" in inner_ops, "the inner grant was not taken and released")
+        if spec["gateway"] == "refuse":
+            contract.require("refused" in outer_ops and not {"map", "renew", "delete"} & set(outer_ops)
+                             and outer.get("hits", {}).get("packets") == 0,
+                             "the outer gateway neither recorded its refusal nor matched no traffic")
+        else:
+            contract.require(outer["events"] == [] and "hits" not in outer,
+                             "the silent outer hop recorded an answer datagram or a DNAT receipt")
+        return
+    ports = tuple({item["port"] for item in receipt["events"] if item.get("op") in ("map", "renew")}
+                  for receipt in (inner, outer))
+    contract.require(all("map" in ops and "refused" not in ops for ops in (inner_ops, outer_ops))
+                     and all(len(set_) == 1 for set_ in ports),
+                     "the chain gateways did not grant exactly one mapped port each")
+    outer_port = ports[1].pop()
+    ports[0].pop()
+    endpoint = f"{wan_ip}:{outer_port}"
+    contract.require(contract.names_endpoint(result["publication"], endpoint)
+                     and result["publication"]["native_addresses"].count(endpoint) == 1,
+                     "the signed record lacks the exact outer chain endpoint as ONE entry")
+    contract.require(contract.names_address(result["publication"], srv_ip),
+                     "the signed record lacks the Server's own local tuple")
+    contract.require(not contract.names_address(result["publication"], inner_wan),
+                     "the signed record names the inner hop's private external address")
+    for receipt in (inner, outer):
+        hits = receipt.get("hits", {})
+        contract.require(type(hits.get("packets")) is int and hits["packets"] > 0 and hits.get("bytes", 0) > 0,
+                         "no traffic matched a chain DNAT rule")
+        last_grant = max(index for index, item in enumerate(receipt["events"]) if item.get("op") in ("map", "renew"))
+        contract.require(any(item.get("op") == "delete" for item in receipt["events"][last_grant + 1:]),
+                         "a chain mapping was not deleted after the Server closed")
+    contract.require(packets(counters, "rtr_a", "peer_sent") > 0
+                     and all(packets(counters, router, "peer_recv") > 0 for router in ("rtr_b", "rtr_c")),
+                     "translated Native UDP did not cross both chain hops")
+    lines = (result.get("markers") or {}).get("client_lines") or {}
+    contract.require(contract.ROUTE_LINE in lines and "path=native" in lines[contract.ROUTE_LINE],
+                     "Client log lacks the native route line")
+
+
 def recover(result):
     """C7: the outage failed closed and ended the Client; a fresh Client succeeded after the blocks were lifted."""
     obs = result.get("observations", {}).get("outage", {})
@@ -316,7 +386,7 @@ def denied_key(result):
 def verify_class(spec, result, counters):
     """Class-specific conclusions after the common quota, identity, accept and exit checks."""
     net, observed = spec["net"], result.get("observations", {})
-    no_outside_contact(result)
+    no_outside_contact(result, chain=spec.get("chain") is not None)
     if net in ("nat", "blocked"):
         nat_or_blocked(spec, counters, observed)
     elif net == "lan":

@@ -113,11 +113,11 @@ def verify_product_case(ev, case, source, nonce):
                      and ev.get("source_revision") == source and ev.get("config", {}).get("nonce") == nonce,
                      "controller evidence is not a passing record of this exact case")
     contract.require(ev.get("normal_native_gate_enabled") is False, "normal product test gate must remain OFF")
-    contract.require(len(result.get("quota_calibration", [])) == 2
+    contract.require(len(result.get("quota_calibration", [])) == len(network.routers(case))
                      and all(item["passed"] >= 1 and item["dropped"] >= 1 for item in result["quota_calibration"]),
                      "kernel quota enforcement was not proven live")
     kernel_report = result.get("kernel", {})
-    contract.require(set(kernel_report) == {"rtr_a", "rtr_b"}
+    contract.require(set(kernel_report) == set(network.routers(case))
                      and all(0 <= item["quota_used"] < network.QUOTAS["product"] for item in kernel_report.values()),
                      "router quota receipts missing or exhausted")
     observed = result.get("observations", {})
