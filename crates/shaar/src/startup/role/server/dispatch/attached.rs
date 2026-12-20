@@ -200,9 +200,11 @@ mod tests {
         seed
     }
 
+    /// One allowed key that is NOT the role's own: the preflight refuses an application peer
+    /// equal to the local identity.
     fn allow_of(tag: u8) -> Allowlist {
         let identity = Identity::from_seed(attach_seed(tag));
-        Allowlist::new(&[PeerKey::of(&identity)]).expect("the self allowlist builds")
+        Allowlist::new(&[PeerKey::of(&identity)]).expect("the allowlist builds")
     }
 
     fn silent_udp_bootstrap() -> (std::net::UdpSocket, SocketAddr) {
@@ -406,7 +408,7 @@ mod tests {
     #[tokio::test]
     async fn the_joined_close_waits_for_a_live_attach_guard_then_closes_cleanly() {
         let (mut role, config, transit, _bootstrap) =
-            start_live_role(0x11, 0x12, allow_of(0x11), None).await;
+            start_live_role(0x11, 0x12, allow_of(0x1f), None).await;
         let stack = role
             .attached_stack()
             .expect("the live role exposes the attach stack");
@@ -458,7 +460,7 @@ mod tests {
     #[tokio::test]
     async fn the_close_records_the_attached_error_when_a_guard_is_never_released() {
         let (mut role, config, transit, _bootstrap) =
-            start_live_role(0x13, 0x14, allow_of(0x13), None).await;
+            start_live_role(0x13, 0x14, allow_of(0x1e), None).await;
         let stack = role
             .attached_stack()
             .expect("the live role exposes the attach stack");
