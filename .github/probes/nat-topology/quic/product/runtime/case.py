@@ -194,11 +194,11 @@ class Run:
         if expected is None:
             return
         lines = self.ev["markers"].setdefault("server_lines", {})
-        lines[expected] = self.sup.mark(self.server, expected.encode("ascii"), self.limit(15))
         for needle in contract.chain_forbidden_tokens(expected):
             captured = self.server.markers.get(needle.encode("ascii"))
             if captured is not None:
-                lines[needle] = captured
+                lines[needle] = captured  # kept in the evidence even when the expected line never comes
+        lines[expected] = self.sup.mark(self.server, expected.encode("ascii"), self.limit(15))
 
     def calibrate_and_install(self, ports):
         deadline = self.limit(45)
