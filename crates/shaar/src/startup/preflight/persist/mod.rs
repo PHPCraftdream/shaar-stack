@@ -78,10 +78,6 @@ pub(crate) enum CacheIoStatus {
     /// The bounded cold read did not finish within its fixed short limit;
     /// like every other class it is redacted and the caller proceeds from
     /// an empty cache.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the production timeout is reported by B3c")
-    )]
     Timeout,
 }
 
