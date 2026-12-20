@@ -584,7 +584,9 @@ async fn warm_restart_reads_the_persisted_node_into_the_first_round() {
         "127.0.0.1:9311".parse().expect("published address"),
     )]));
     let observed = async {
-        let warm = within("run 2 warm GET", first.capture_get(record_target)).await;
+        // Unanswered datagrams keep the warm peer out of the table, so the walk
+        // is admitted cold and also asks the bootstrap peer.
+        let warm = within("run 2 warm GET", first.capture_get_unanswered(record_target)).await;
         observed_marks.borrow_mut().push(format!(
             "warm GET captured at {} ms",
             started.elapsed().as_millis()

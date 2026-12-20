@@ -381,7 +381,7 @@ async fn delayed_put_ack_does_not_extend_signed_freshness() {
 
     let address = TransportAddr::Ip("127.0.0.1:9201".parse().expect("published address"));
     let mut put = Box::pin(owner.replace(vec![address]));
-    let (source, transaction, _) = tokio::select! {
+    let _first_attempt = tokio::select! {
         held = peer.capture_put() => held,
         result = &mut put => panic!("initial PUT ended before hold: {result:?}"),
     };
@@ -396,6 +396,14 @@ async fn delayed_put_ack_does_not_extend_signed_freshness() {
     tokio::time::pause();
     tokio::time::advance(std::time::Duration::from_secs(5)).await;
     tokio::time::resume();
+    // The 5 s virtual advance expires the first attempt; the acknowledged one is
+    // its retry, which carries the same signed packet under a new transaction id.
+    let (source, transaction, _) = tokio::select! {
+        held = tokio::time::timeout(std::time::Duration::from_secs(5), peer.capture_put()) => {
+            held.expect("retried PUT arrives within the bounded observation window")
+        }
+        result = &mut put => panic!("PUT ended before its retry was observed: {result:?}"),
+    };
     peer.acknowledge(source, &transaction).await;
     put.await.expect("delayed PUT acknowledgment succeeds");
 

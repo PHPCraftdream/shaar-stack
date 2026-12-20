@@ -329,6 +329,13 @@ async fn a_read_slower_than_the_bound_starts_the_actor_cold() {
         held = within("cold start PUT", peer.capture_put()) => held,
         result = &mut replace => panic!("replace finished before its PUT: {result:?}"),
     };
+    // The held PUT is acknowledged at once: it expires 500 ms after departure, and a
+    // datagram that reached the warm node earlier is still buffered for the check below.
+    peer.acknowledge(held.0, &held.1).await;
+    within("cold publication", &mut replace)
+        .await
+        .expect("cold publication acknowledged");
+    drop(replace);
     let mut datagram = [0; 2048];
     let quiet = tokio::time::timeout(
         std::time::Duration::from_millis(400),
@@ -336,11 +343,6 @@ async fn a_read_slower_than_the_bound_starts_the_actor_cold() {
     )
     .await;
     assert!(quiet.is_err(), "the dropped read applied no warm candidate");
-    peer.acknowledge(held.0, &held.1).await;
-    within("cold publication", &mut replace)
-        .await
-        .expect("cold publication acknowledged");
-    drop(replace);
     owner.close().await.expect("joined close with warm flush");
     // The late result was never applied anywhere: the persisted document
     // carries only the node this run actually verified.
