@@ -49,7 +49,9 @@ async fn silent(socket: &UdpSocket) -> bool {
 #[tokio::test]
 async fn invalid_records_never_start_a_dial_and_a_valid_record_does() {
     let mut peer = LoopbackPeer::bind().await;
-    let mut client = bind_controlled(0, options(0, peer_v4(&peer))).await.expect("client binds");
+    let mut client = bind_controlled(0, options(0, peer_v4(&peer)))
+        .await
+        .expect("client binds");
     // Every record advertises this socket, so any dial shows up as a datagram here.
     let capture = UdpSocket::bind("127.0.0.1:0")
         .await

@@ -98,7 +98,9 @@ async fn exchange(session: &Session, accepted: &mut Session, payload: &[u8]) {
 async fn actual_peer_closure_recovers_a_new_stream_at_the_same_key_and_address() {
     tokio::time::timeout(Duration::from_secs(60), async {
         let mut peer = LoopbackPeer::bind().await;
-        let client = bind_controlled(0, options(0, peer_v4(&peer))).await.expect("client binds");
+        let client = bind_controlled(0, options(0, peer_v4(&peer)))
+            .await
+            .expect("client binds");
         let client_address = client.local_addr();
         let client_id = client.id();
         let identity = Identity::from_seed([0x65; 32]);

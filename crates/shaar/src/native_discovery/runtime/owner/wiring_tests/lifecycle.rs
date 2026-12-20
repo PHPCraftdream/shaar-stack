@@ -174,7 +174,9 @@ async fn an_oversized_snapshot_is_rejected_by_the_runtime_owner() {
     use crate::native_discovery::runtime::publisher::PublishError;
 
     let peer = LoopbackPeer::bind().await;
-    let mut endpoint = bind(0, options(0, peer_v4(&peer))).await.expect("composed endpoint binds");
+    let mut endpoint = bind(0, options(0, peer_v4(&peer)))
+        .await
+        .expect("composed endpoint binds");
     let snapshot: Vec<TransportAddr> = (9001..9006)
         .map(|port| TransportAddr::Ip(SocketAddr::from(loopback_v4(port))))
         .collect();
