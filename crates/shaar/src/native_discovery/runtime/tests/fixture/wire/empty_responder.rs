@@ -101,8 +101,7 @@ impl super::LoopbackPeer {
         target: n0_mainline::Id,
     ) -> (std::net::SocketAddr, Vec<u8>) {
         loop {
-            let (source, transaction, method, seen) =
-                self.recv_query("unanswered warm GET").await;
+            let (source, transaction, method, seen) = self.recv_query("unanswered warm GET").await;
             if method.as_slice() == b"get" && seen == Some(target) {
                 return (source, transaction);
             }
