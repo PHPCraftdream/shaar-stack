@@ -268,11 +268,13 @@ async fn keep(
         // grant that arrived dead — ends the chain.
         // The next hop's claim was built from the previous grant of this hop, and
         // that router keeps renewing the old tuple: a changed endpoint must end
-        // the chain instead of keeping a dead outer address published.
+        // the chain instead of keeping a dead outer address published. An omitted
+        // address (a lost informational answer, an unspecified PCP address) does
+        // not: only a stated address or a changed port proves a different tuple.
         let claim_holds = match (hops.get(index + 1), &result) {
             (_, Err(_)) | (None, _) => true,
             (Some(next), Ok(mapping)) => {
-                mapping.external_ip == Some(next.client)
+                mapping.external_ip.is_none_or(|ip| ip == next.client)
                     && mapping.external_port == next.mapping.internal_port
             }
         };

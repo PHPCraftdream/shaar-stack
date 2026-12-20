@@ -506,3 +506,39 @@ async fn an_inner_renewal_that_changes_the_endpoint_loses_the_chain() {
     // The task ended by itself; the stop afterwards only joins it.
     chain.keeper.stop().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_inner_renewal_without_an_external_address_keeps_the_chain() {
+    let now = Instant::now();
+    let mut chain = chain(
+        now + Duration::from_secs(7200),
+        now + Duration::from_secs(7200),
+        Duration::from_secs(2),
+        Duration::from_secs(2),
+    )
+    .await;
+    mapped_state(&mut chain.state, OUTER_ENDPOINT).await;
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let (request, answer, _) = chain.inner.request().await;
+    assert!(!is_release(&request), "the inner request is a renewal");
+    // The renewal is granted on the same port but states no external address
+    // (an unspecified PCP address): that proves no changed tuple.
+    let mut reply = pcp_answer(&request, 0, INNER_EXTERNAL_PORT);
+    reply[4..8].copy_from_slice(&7200_u32.to_be_bytes());
+    reply[44..60].fill(0);
+    answer.send(reply).expect("the gateway answer is delivered");
+    // The chain lives on: the next request of the outer gateway is its renewal.
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let (request, answer, _) = chain.outer.request().await;
+    assert!(!is_release(&request), "the outer request is a renewal");
+    grant_answer(&request, answer, OUTER_EXTERNAL_PORT, 7200);
+    assert_eq!(
+        chain.keeper.state(),
+        ChainState::Mapped {
+            outer: OUTER_ENDPOINT
+        },
+    );
+    let stopper = tokio::spawn(chain.keeper.stop());
+    outer_release_then_inner(&mut chain.outer, &mut chain.inner).await;
+    stopper.await.expect("stop joins");
+}
