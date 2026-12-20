@@ -108,7 +108,7 @@ async fn an_attached_client_opens_one_native_stream_and_its_guard_gates_the_serv
             .native_addr()
             .expect("the dialed Server has a native address"),
     );
-    let started = AttachedClient::start(stack_a, key_a, key_b, address_b);
+    let started = AttachedClient::start(stack_a, key_a, key_b, vec![address_b]);
     let mut attached = timeout(WAIT, started)
         .await
         .expect("the attached role starts within the budget")
@@ -258,7 +258,7 @@ async fn an_attached_open_to_a_refusing_allowlist_is_typed_and_releases_the_guar
             .native_addr()
             .expect("the dialed Server has a native address"),
     );
-    let started = AttachedClient::start(stack_a, key_a, key_b, address_b);
+    let started = AttachedClient::start(stack_a, key_a, key_b, vec![address_b]);
     let mut attached = timeout(WAIT, started)
         .await
         .expect("the attached role starts within the budget")
@@ -339,7 +339,7 @@ async fn an_attached_open_to_an_unreachable_destination_is_typed_and_releases_th
     let slots_a = role_a
         .admission_slots_for_tests()
         .expect("the live Server exposes its admission pool");
-    let started = AttachedClient::start(stack_a, key_a, destination, unreachable);
+    let started = AttachedClient::start(stack_a, key_a, destination, vec![unreachable]);
     let mut attached = timeout(WAIT, started)
         .await
         .expect("the attached role starts within the budget")

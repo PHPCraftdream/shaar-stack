@@ -50,13 +50,6 @@ impl AttachGate {
     /// published. The guard is not `Clone` — a second stake calls `attach`
     /// again — and an early release (also when a spawn fails before the role
     /// ever runs) drops the count back.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "MES-1b attaches the first role; tests take guards now"
-        )
-    )]
     pub(crate) fn attach(&self) -> AttachGuard {
         self.inner.count.fetch_add(1, Ordering::AcqRel);
         self.inner
@@ -129,10 +122,7 @@ impl Drop for AttachGuard {
 /// pool without taking the endpoint, and a clone of the retained composition
 /// handle. The dial handle's close contract matches [`NativeDial`]'s
 /// documentation: the Server's close does not depend on remaining clones.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "MES-1b consumes the stack; tests drive it now")
-)]
+#[derive(Clone)]
 pub(crate) struct AttachedStack {
     pub(crate) gate: AttachGate,
     pub(crate) dial: NativeDial,
@@ -140,13 +130,6 @@ pub(crate) struct AttachedStack {
 }
 
 /// Builds the stack from the live parts; `None` without a live endpoint.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "only the role accessor hands stacks out; tests drive it now"
-    )
-)]
 pub(in crate::startup::role) fn stack_of(parts: &ServerParts) -> Option<AttachedStack> {
     parts
         .endpoint

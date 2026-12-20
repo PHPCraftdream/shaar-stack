@@ -107,7 +107,14 @@ async fn composed_peer_resolves_a_published_record_and_dials_the_found_address()
         resolved.iter().all(|target| target.key() == key(B)),
         "every returned target carries B's key"
     );
-    let addresses: Vec<SocketAddr> = resolved.iter().map(|target| target.address()).collect();
+    let addresses: Vec<SocketAddr> = resolved
+        .iter()
+        .map(|target| {
+            target
+                .address()
+                .expect("a resolved target carries a native address")
+        })
+        .collect();
     assert_eq!(
         addresses, expected,
         "resolve returns exactly the record's addresses in record order"
@@ -115,7 +122,7 @@ async fn composed_peer_resolves_a_published_record_and_dials_the_found_address()
     let found = resolved[0];
     assert_eq!(
         found.address(),
-        expected[0],
+        Some(expected[0]),
         "the found address is B's published native address"
     );
 
@@ -252,3 +259,5 @@ async fn a_stopped_peer_refuses_resolve_and_connect_with_closed() {
         .expect("the transit closes");
     drop(bootstrap);
 }
+
+mod key_only;

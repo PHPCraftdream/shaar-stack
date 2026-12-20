@@ -161,13 +161,6 @@ fn answered_address(connection: &iroh::endpoint::Connection) -> Option<SocketAdd
 /// keeps the endpoint by value and its close does not depend on remaining
 /// handle clones (the [`ProbeHandle`] contract). A dial after the Server's
 /// close answers the typed [`NetworkError::Closed`].
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "MES-1b dials through the attached stack; tests drive it now"
-    )
-)]
 #[derive(Clone)]
 pub(crate) struct NativeDial {
     inner: iroh::Endpoint,
@@ -185,13 +178,6 @@ const _: () = {
 impl NativeDial {
     /// Wraps the live endpoint's cloned socket, local address, admission pool
     /// and custom-transport view; only the endpoint owner builds one.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "only the endpoint's dial_handle builds one; tests drive it now"
-        )
-    )]
     pub(in crate::network) fn new(
         inner: iroh::Endpoint,
         address: SocketAddr,
@@ -210,13 +196,6 @@ impl NativeDial {
     /// dial-address policy, one admission from the shared pool, the ALPN, the
     /// remote identity and source check, the shared handshake timeout.
     /// cancel-safe: NO — the endpoint's outbound contract is inherited.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "MES-1b dials through the attached role; tests drive it now"
-        )
-    )]
     pub(crate) async fn dial(
         &self,
         peer: PeerKey,
@@ -600,13 +579,6 @@ impl SignaledEndpoint {
     /// The native dial handle of the live endpoint (MES-1a): shares the
     /// socket and the ONE admission pool without taking the endpoint; close
     /// does not depend on remaining handle clones (the probe contract).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "MES-1b dials through the attached stack; tests drive it now"
-        )
-    )]
     pub(crate) fn native_dial(&self) -> NativeDial {
         self.endpoint.dial_handle()
     }

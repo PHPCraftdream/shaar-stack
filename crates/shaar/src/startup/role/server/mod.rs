@@ -262,13 +262,6 @@ impl ServerRole {
     /// The live attach seam (MES-1a): the gate, a native dial handle sharing
     /// the endpoint socket without taking it, and the composition handle;
     /// `None` before admission, after close, or without a live endpoint.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "MES-1b attaches the first consumer; tests drive the seam now"
-        )
-    )]
     pub(crate) fn attached_stack(
         &self,
     ) -> Option<crate::startup::role::server::dispatch::attached::AttachedStack> {

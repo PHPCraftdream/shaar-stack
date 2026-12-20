@@ -104,7 +104,7 @@ fn handler(
     }
 }
 
-async fn start_peer(tag: u8, allow: Vec<PeerKey>, probe: Probe) -> Peer {
+pub(super) async fn start_peer(tag: u8, allow: Vec<PeerKey>, probe: Probe) -> Peer {
     let server = Server::builder(marked(tag))
         .allow(AllowList::new(allow).expect("the test allowlist is valid"))
         .bind(loopback())
@@ -568,7 +568,7 @@ fn peer_target_conversion_and_peer_error_text_are_stable() {
     let address: SocketAddr = "127.0.0.1:9".parse().unwrap();
     let target: PeerTarget = (key(200), address).into();
     assert_eq!(target.key(), key(200));
-    assert_eq!(target.address(), address);
+    assert_eq!(target.address(), Some(address));
     assert_eq!(PeerTarget::direct(key(201), address).key(), key(201));
 
     let not_composed = SdkError::Peer(PeerError::NotComposed);
