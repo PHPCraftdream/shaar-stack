@@ -132,8 +132,8 @@ async fn run(inner: Arc<Inner>) {
         // Lost-wake discipline: register BEFORE reading the dirty state.
         notified.as_mut().enable();
         let fresh = inner.selector.take_persist_dirty();
-        let retained = inner.failed_dirty.swap(false, Ordering::Relaxed);
-        if (fresh || retained) && save_complete(&inner).await {
+        let retained = inner.failed_dirty.load(Ordering::Relaxed);
+        if save_wanted(fresh, retained, drain_requested(&inner)) && save_complete(&inner).await {
             // A revision that became dirty WHILE this save ran
             // triggers exactly ONE follow-up save of the complete
             // newer export; more agreements merely re-dirty.
@@ -146,6 +146,23 @@ async fn run(inner: Arc<Inner>) {
         release_drain(&inner);
         notified.await;
     }
+}
+
+/// Whether this wake saves: a fresh dirty revision always; a revision retained from a failed save
+/// only when the drain asks for it. The wake that woke the loop after the failed save was already
+/// delivered before it (a permit stored ahead of the loop, or one that arrived during the save), so
+/// it must never retry the retained revision.
+pub(super) const fn save_wanted(fresh: bool, retained: bool, drain: bool) -> bool {
+    fresh || (retained && drain)
+}
+
+fn drain_requested(inner: &Inner) -> bool {
+    inner
+        .state
+        .lock()
+        .expect("writer drain state lock")
+        .drainer
+        .is_some()
 }
 
 /// ONE physical save of a complete export; `true` only on a classified
@@ -169,7 +186,10 @@ async fn save_complete(inner: &Arc<Inner>) -> bool {
     // The single writer task never overlaps its own saves; the write runs
     // on tokio's blocking pool, and no lock is held across this await.
     match tokio::task::spawn_blocking(move || perform_save(&path, fingerprint, &entries)).await {
-        Ok(Ok(())) => true,
+        Ok(Ok(())) => {
+            inner.failed_dirty.store(false, Ordering::Relaxed);
+            true
+        }
         _ => {
             // Best-effort: a classified failure is dropped, the revision
             // stays pending for the next agreement or the final drain.
