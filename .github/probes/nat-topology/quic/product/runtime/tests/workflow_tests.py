@@ -284,7 +284,7 @@ class ChainOracleTests(unittest.TestCase):
         self.assertEqual(refused["observations"]["gateway"]["hits"], {"packets": 0, "bytes": 0})
         # The refusal receipt answers (events, zero hits); the silent receipt has neither.
         muted = copy.deepcopy(refused)
-        muted["observations"]["gateway"] = dict(muted["observations"]["gateway"], events=[], protocol="none")
+        muted["observations"]["gateway"] = dict(muted["observations"]["gateway"], events=[], protocol="none", mode="grant")
         del muted["observations"]["gateway"]["hits"]
         checks.verify_class(contract.CASES["chain-hop2-silent-signal"], muted, copy.deepcopy(counters))
         with self.assertRaises(ValueError):
