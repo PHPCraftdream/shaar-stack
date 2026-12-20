@@ -331,7 +331,7 @@ async fn an_attached_open_to_an_unreachable_destination_is_typed_and_releases_th
     let destination = PeerKey::of(&Identity::from_seed(attach_seed(0x53)));
     let unreachable = SocketAddr::from(reserved_udp_bind());
     let (mut role_a, config_a, transit_a, _bootstrap_a) =
-        start_live_role(0x51, 0x52, allow_of(0x51), None).await;
+        start_live_role(0x51, 0x52, allow_of(0x5f), None).await;
     let stack_a = role_a
         .attached_stack()
         .expect("the live dialer exposes the attach stack");
