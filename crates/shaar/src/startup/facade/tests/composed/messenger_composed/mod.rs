@@ -267,8 +267,8 @@ async fn a_stopped_peer_refuses_resolve_and_connect_with_closed() {
 async fn peer_away_and_back_rebuilds_the_direct_lane() {
     const A: u8 = 0x57;
     const B: u8 = 0x58;
-    let reservation = std::net::UdpSocket::bind("127.0.0.1:0")
-        .expect("the direct destination port reserves");
+    let reservation =
+        std::net::UdpSocket::bind("127.0.0.1:0").expect("the direct destination port reserves");
     let port = reservation
         .local_addr()
         .expect("the reserved loopback address")
@@ -292,7 +292,10 @@ async fn peer_away_and_back_rebuilds_the_direct_lane() {
         stream.write_all(first).await.expect("the request write");
         stream.shutdown().await.expect("the request finish");
         let mut reply = Vec::new();
-        stream.read_to_end(&mut reply).await.expect("the reply read");
+        stream
+            .read_to_end(&mut reply)
+            .await
+            .expect("the reply read");
         reply
     };
     let reply = timeout(WAIT, exchange)
@@ -335,7 +338,10 @@ async fn peer_away_and_back_rebuilds_the_direct_lane() {
         stream.write_all(second).await.expect("the request write");
         stream.shutdown().await.expect("the request finish");
         let mut reply = Vec::new();
-        stream.read_to_end(&mut reply).await.expect("the reply read");
+        stream
+            .read_to_end(&mut reply)
+            .await
+            .expect("the reply read");
         reply
     };
     let reply = timeout(WAIT, exchange)

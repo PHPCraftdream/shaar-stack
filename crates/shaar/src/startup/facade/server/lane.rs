@@ -20,9 +20,7 @@ use super::attached::AttachedClient;
 use super::peer::PeerError;
 use crate::identity::Identity;
 use crate::network::{ForwardError, NetworkError};
-use crate::startup::facade::{
-    Client, Network, OpenedStream, PeerKey, RunningClient, SdkError,
-};
+use crate::startup::facade::{Client, Network, OpenedStream, PeerKey, RunningClient, SdkError};
 
 /// The most Open commands one lane queues before a later `connect` waits for
 /// room. The queue is bounded so pending opens of one destination cannot grow

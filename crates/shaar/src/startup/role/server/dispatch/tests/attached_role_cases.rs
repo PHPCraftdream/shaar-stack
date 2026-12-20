@@ -469,9 +469,7 @@ async fn an_attached_role_redials_a_destination_that_returns_on_the_same_address
         matches!(
             &away,
             SdkError::Forward(
-                ForwardError::Deadline
-                    | ForwardError::PathUnavailable
-                    | ForwardError::PeerClosed
+                ForwardError::Deadline | ForwardError::PathUnavailable | ForwardError::PeerClosed
             )
         ),
         "the away destination answers a typed forwarding failure: {away:?}"
@@ -518,7 +516,10 @@ async fn an_attached_role_redials_a_destination_that_returns_on_the_same_address
     let joined = timeout(CLOSE_BUDGET, attached.wait())
         .await
         .expect("the attached role joins within the budget");
-    assert!(joined.is_ok(), "the attached role stops cleanly: {joined:?}");
+    assert!(
+        joined.is_ok(),
+        "the attached role stops cleanly: {joined:?}"
+    );
     assert_eq!(gate.count(), 0, "the guard returns to zero after the stop");
     let closed_a = timeout(CLOSE_BUDGET, role_a.shutdown())
         .await
