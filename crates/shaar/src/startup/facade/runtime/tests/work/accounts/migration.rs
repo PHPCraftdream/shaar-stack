@@ -344,3 +344,110 @@ fn reset_then_equal_reinstall_runs_on_a_fresh_generation_cell_child() {
     drop(task);
     drop(client_task);
 }
+
+/// ORACLE (M2, keyed-Client charging), in-process like the migration
+/// regression above, hand-derived: (a) a keyed Client K staged AFTER its
+/// same-key Server K (weight 1) committed resolves the SERVER account at
+/// stage (`committed_server_owner_of_key`) and again at registration
+/// (`route_owner_of`), and its one measured Worker tick settles EXACTLY
+/// UNIT on K's account while the shared Client class stays uncreated —
+/// the charging proof. (b) a keyed Client whose key names no live Server
+/// resolves `Owner::Client`, and its one tick settles on the late-created
+/// shared class at the floor (K's UNIT) plus UNIT = 2*UNIT. (c) after K retires — its terminal task's handle dropped
+/// first, so the account unregisters and `service_of(K)` reads `None` —
+/// a NEW keyed Client with the SAME key K resolves the class, registers
+/// and settles EXACTLY UNIT there: the retired key no longer routes to a
+/// Server account. Exactly three registrations, three grants, ONE
+/// activation; the single Worker slot serializes every acquire.
+#[test]
+fn keyed_client_settles_on_the_server_account_then_the_class() {
+    let key = [0xBBu8; 32];
+    let other = [0xBCu8; 32];
+    let cell = Arc::new(ActivationCell::new(1));
+    let server = cell
+        .stage_server_keyed(Some(key), 92, weight(1))
+        .expect("the keyed Server stages");
+    cell.commit(server.owner);
+    let matched = cell.stage_client(Some(key));
+    assert_eq!(
+        matched.owner, server.owner,
+        "the post-commit keyed Client resolves K's Server account"
+    );
+    let task_k = cell
+        .register(&matched, WorkLane::Worker)
+        .expect("the keyed Client registers onto K");
+    let guard_k = match cell.acquire(&task_k, WorkLane::Worker, Waker::noop()) {
+        Poll::Ready(guard) => guard,
+        Poll::Pending => panic!("the sole Worker slot granted the keyed Client at once"),
+    };
+    settle_exactly(guard_k, 1, false);
+    assert_eq!(
+        cell.service_of(server.owner),
+        Some(UNIT),
+        "the keyed Client's tick charged K's Server account exactly"
+    );
+    assert_eq!(
+        cell.service_of(Owner::Client),
+        None,
+        "no Client class exists while the same-key Server is committed"
+    );
+    // (b) unmatched key: the shared Client class.
+    let unmatched = cell.stage_client(Some(other));
+    assert_eq!(
+        unmatched.owner,
+        Owner::Client,
+        "the key matching no Server resolves the shared class"
+    );
+    cell.commit(Owner::Client);
+    let task_c = cell
+        .register(&unmatched, WorkLane::Worker)
+        .expect("the class Client registers");
+    let guard_c = match cell.acquire(&task_c, WorkLane::Worker, Waker::noop()) {
+        Poll::Ready(guard) => guard,
+        Poll::Pending => panic!("the freed slot granted the class Client"),
+    };
+    settle_exactly(guard_c, 1, false);
+    assert_eq!(
+        cell.service_of(Owner::Client),
+        Some(2 * UNIT),
+        "a late class account enters at the floor (K's UNIT) plus its own exact UNIT"
+    );
+    assert_eq!(
+        cell.service_of(server.owner),
+        Some(UNIT),
+        "K stayed at its own single UNIT"
+    );
+    // (c) retire K; a new keyed Client with the SAME key lands on the class.
+    drop(task_k);
+    cell.retire(server.owner);
+    assert_eq!(
+        cell.service_of(server.owner),
+        None,
+        "K unregistered once its terminal task's handle dropped"
+    );
+    let after = cell.stage_client(Some(key));
+    assert_eq!(
+        after.owner,
+        Owner::Client,
+        "the retired key resolves only the shared Client class"
+    );
+    let task_r = cell
+        .register(&after, WorkLane::Worker)
+        .expect("the post-retire Client registers on the class");
+    let guard_r = match cell.acquire(&task_r, WorkLane::Worker, Waker::noop()) {
+        Poll::Ready(guard) => guard,
+        Poll::Pending => panic!("the freed slot granted the post-retire Client"),
+    };
+    settle_exactly(guard_r, 1, false);
+    assert_eq!(
+        cell.service_of(Owner::Client),
+        Some(3 * UNIT),
+        "the post-retire Client's tick charged the shared class exactly one more UNIT"
+    );
+    let counters = cell.counters();
+    assert_eq!(counters.registrations, 3, "one registration per task");
+    assert_eq!(counters.grants, 3, "one grant per settle round");
+    assert_eq!(counters.allocations, 1, "exactly one activation");
+    drop(task_c);
+    drop(task_r);
+}

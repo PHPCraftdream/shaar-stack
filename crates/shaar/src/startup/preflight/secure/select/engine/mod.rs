@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::task::Poll;
 use std::time::Duration;
 
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{Notify, Semaphore, watch};
 use tokio::time::Instant;
 
 use self::flight::Flight;
@@ -145,6 +145,8 @@ struct Shared {
     health: Health,
     flights: std::collections::HashMap<String, Weak<Flight>>,
     name_permits: std::collections::HashMap<String, Weak<NamePermit>>,
+    persist_notify: Option<Arc<Notify>>,
+    persist_dirty: bool,
 }
 
 pub(super) struct NamePermit {
@@ -279,6 +281,8 @@ impl Selector {
                 health: budget.health.clone(),
                 flights: std::collections::HashMap::new(),
                 name_permits: std::collections::HashMap::new(),
+                persist_notify: None,
+                persist_dirty: false,
             })),
             endpoints: Arc::new(endpoints),
             endpoints_valid,

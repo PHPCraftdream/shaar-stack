@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 import tempfile
 import time
+from unittest import mock
 import types
 import unittest
 
@@ -15,6 +16,11 @@ spec = importlib.util.spec_from_file_location("shaar_product_processes", Path(__
 processes = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = processes
 spec.loader.exec_module(processes)
+
+
+RUNTIME = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(RUNTIME))
+import phase  # noqa: E402
 
 
 class PrivilegeTests(unittest.TestCase):
@@ -196,3 +202,30 @@ class SupervisorTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "ended before marker"):
                 owner.mark(child, b"never", owner.deadline)
             self.assertEqual(owner.close(), [])
+
+
+@unittest.skipUnless(sys.platform == "linux", "owned run.sh lifetime uses POSIX signals")
+class ScriptTests(unittest.TestCase):
+    def script(self, text):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name) / "run.sh"
+        path.write_text("#!/bin/bash\n" + text + "\n", encoding="utf-8")
+        return path
+
+    def run_it(self, text, seconds):
+        env = {"PATH": os.environ["PATH"]}
+        return phase.run_script(self.script(text), ("--flag",), "/case", "nonce", env, seconds)
+
+    def test_exit_status_is_returned_without_escalation(self):
+        self.assertEqual(self.run_it('test "$1" = "--flag" && test "$2" = /case && test "$3" = nonce; exit $?', 10), (0, []))
+        self.assertEqual(self.run_it("exit 3", 10), (3, []))
+
+    def test_deadline_sends_term_then_kill_and_always_reaps(self):
+        with mock.patch.object(phase.contract, "CLEANUP_RESERVE", 5):
+            code, notes = self.run_it("exec sleep 30", 0.3)
+        self.assertEqual((code, notes), (-15, ["case deadline: TERM", "timed out"]))
+        with mock.patch.object(phase.contract, "CLEANUP_RESERVE", 0.5):
+            code, notes = self.run_it("trap '' TERM\nexec sleep 30", 0.3)
+        self.assertEqual(code, -9)
+        self.assertEqual(notes, ["case deadline: TERM", "cleanup deadline: KILL", "timed out"])

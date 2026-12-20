@@ -562,6 +562,9 @@ impl Drop for RoleLease {
                 }
             }
         }
+        // Last retained role finish: bounded best-effort drain of the
+        // bootstrap DNS cache writer (leaf DNS-CACHE-B3b).
+        crate::startup::preflight::resolve::drain_last_role_finish();
     }
 }
 
