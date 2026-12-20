@@ -64,6 +64,27 @@ pub(super) struct GenGuard {
     lock: Option<std::sync::MutexGuard<'static, Option<GenInner>>>,
     /// The phase computed by `note_phase` in this critical section.
     pending: Option<Pending>,
+    /// Values retired in this critical section whose drop may take the
+    /// generation lock again; they drop after the lock is released.
+    deferred: Vec<Box<dyn std::any::Any + Send>>,
+}
+
+impl GenGuard {
+    /// Retires the ingress sender of the guarded generation. Dropping the last
+    /// sender drops the role tasks still buffered in the channel, and each one
+    /// owns a lease that locks the generation: under this lock that would
+    /// deadlock, so the sender is parked until the guard is released.
+    pub(super) fn retire_factory(&mut self) {
+        let dead = self.as_mut().and_then(|inner| inner.factory.take());
+        if let Some(dead) = dead {
+            self.defer(dead);
+        }
+    }
+
+    /// Parks a value whose drop must run after the lock is released.
+    fn defer(&mut self, value: impl std::any::Any + Send) {
+        self.deferred.push(Box::new(value));
+    }
 }
 
 impl std::ops::Deref for GenGuard {
@@ -88,6 +109,7 @@ impl std::ops::DerefMut for GenGuard {
 impl Drop for GenGuard {
     fn drop(&mut self) {
         let pending = self.pending.take();
+        let deferred = std::mem::take(&mut self.deferred);
         // Release the process-wide mutex FIRST: every receiver waker
         // runs after this line and can never re-enter the generation
         // lock. No panicking call may follow the take: `send_if_modified`
@@ -104,6 +126,12 @@ impl Drop for GenGuard {
                     false
                 }
             });
+        }
+        if std::thread::panicking() {
+            // A drop that locks again would abort the unwind on the poisoned mutex.
+            std::mem::forget(deferred);
+        } else {
+            drop(deferred);
         }
     }
 }
@@ -138,6 +166,7 @@ pub(super) fn lock() -> GenGuard {
     GenGuard {
         lock: Some(guard),
         pending: None,
+        deferred: Vec::new(),
     }
 }
 
@@ -190,4 +219,42 @@ pub(super) fn note_phase(guard: &mut GenGuard) {
 #[cfg(test)]
 pub(in crate::startup::facade::runtime) fn generation_lock_is_free_for_test() -> bool {
     GENERATION.try_lock().is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// A retired value whose drop locks the generation again, like the lease of a buffered role task.
+    struct RelockOnDrop(Arc<AtomicBool>);
+
+    impl Drop for RelockOnDrop {
+        fn drop(&mut self) {
+            drop(lock());
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// A retired value drops after the generation lock is released. Dropped under the lock it would
+    /// deadlock its own thread (and hold the process-wide lock), so the guard runs on a thread and
+    /// the wait for it is bounded.
+    #[test]
+    fn a_retired_value_that_locks_again_drops_after_the_lock_is_released() {
+        let relocked = Arc::new(AtomicBool::new(false));
+        let (done_tx, done_rx) = mpsc::channel();
+        let flag = Arc::clone(&relocked);
+        std::thread::spawn(move || {
+            let mut guard = lock();
+            guard.defer(RelockOnDrop(flag));
+            drop(guard);
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the guard released the lock before it dropped the retired value");
+        assert!(relocked.load(Ordering::SeqCst));
+    }
 }

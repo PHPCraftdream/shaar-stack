@@ -16,7 +16,7 @@ use std::time::Duration;
 use super::super::super::VerifiedResolver;
 use super::super::super::engine::{AttemptClient, Selector, SystemClock};
 use super::super::super::{catalog_fingerprint, unix_now_ms};
-use super::writer::{DRAIN_BOUND, save_seam};
+use super::writer::{DRAIN_BOUND, save_seam, save_wanted};
 use crate::startup::preflight::resolve::persist;
 use crate::startup::preflight::secure::select::descriptor::{
     EndpointDesc, EndpointKind, OperatorId, ProviderId,
@@ -218,6 +218,19 @@ async fn a_failed_save_keeps_the_revision_for_the_next_agreement() {
         std::fs::remove_dir_all(dir).expect("cleanup");
     })
     .await;
+}
+
+/// (c2) The wake that follows a failed save was delivered before it (a permit stored ahead of the
+/// loop, or one that arrived during the save), so it must not retry the retained revision: only a
+/// fresh revision or the drain saves. The end-to-end form of this is test (c), whose count of one
+/// failed save used to depend on whether that stale wake had a permit waiting.
+#[test]
+fn a_retained_revision_alone_never_starts_a_save() {
+    assert!(!save_wanted(false, true, false));
+    assert!(save_wanted(false, true, true));
+    assert!(save_wanted(true, false, false));
+    assert!(save_wanted(true, true, false));
+    assert!(!save_wanted(false, false, true));
 }
 
 /// (d) A clean drain performs ZERO writes; a dirty drain performs exactly
