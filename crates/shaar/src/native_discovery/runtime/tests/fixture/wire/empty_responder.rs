@@ -92,6 +92,22 @@ impl super::LoopbackPeer {
         }
     }
 
+    /// Reads datagrams until the GET for `target` arrives and returns its source and
+    /// transaction; every other query is consumed WITHOUT a reply, so the actor's
+    /// start-up maintenance lookup cannot insert this peer into the routing table
+    /// before the walk under proof is admitted.
+    pub(crate) async fn capture_get_unanswered(
+        &mut self,
+        target: n0_mainline::Id,
+    ) -> (std::net::SocketAddr, Vec<u8>) {
+        loop {
+            let (source, transaction, method, seen) = self.recv_query("unanswered warm GET").await;
+            if method.as_slice() == b"get" && seen == Some(target) {
+                return (source, transaction);
+            }
+        }
+    }
+
     /// A bootstrap peer with STABLE node ids: every reply of this peer (find_node, ping,
     /// plain GET, the GET for `target` answered with a referral to `referral`, PUT
     /// acknowledgement) carries `responder_id` in `r.id`, and the referral's compact node
