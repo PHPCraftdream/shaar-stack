@@ -3,11 +3,14 @@
 //! [`trace_chain`] walks from TTL 2 to TTL 5 toward one destination, keeping
 //! only candidate routers. It is pure: every packet and every real wait belongs
 //! to the prober behind [`HopProber`]. The walk never sleeps, never logs and
-//! never renders an address.
+//! never renders an address. The walk's destination is a stable root-name-server
+//! address chosen by the granted episode's generation (leaf TRACE-2, module
+//! [`targets`]).
 
 mod gate;
 mod hop;
 mod system;
+mod targets;
 #[cfg(test)]
 mod tests;
 
@@ -18,6 +21,7 @@ pub(crate) use gate::process_gate;
 pub(crate) use hop::{HopClass, classify};
 #[allow(unused_imports)]
 pub(crate) use system::{SystemProber, trace_on_blocking_pool};
+pub(crate) use targets::trace_destination;
 
 use std::{
     io,
