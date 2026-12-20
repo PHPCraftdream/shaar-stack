@@ -621,4 +621,7 @@ mod tests {
             .expect("transit B closes within the budget")
             .expect("transit B closes cleanly");
     }
+
+    #[path = "../../tests/attached_role_cases.rs"]
+    mod attached_role_cases;
 }

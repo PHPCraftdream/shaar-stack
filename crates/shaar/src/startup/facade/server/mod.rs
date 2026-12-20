@@ -2,6 +2,14 @@
 //! file, serve it on the caller's runtime or through the shared generation,
 //! and hand admitted streams to an application handler or to one fixed TCP target.
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "MES-1c wires the attached role into the Peer lane; tests drive it now"
+    )
+)]
+pub(in crate::startup) mod attached;
 mod builder;
 mod peer;
 

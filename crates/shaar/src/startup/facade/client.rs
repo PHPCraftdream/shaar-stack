@@ -28,7 +28,7 @@ const MAX_ATTEMPTS: u32 = 3;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const BACKOFF: Duration = Duration::from_millis(250);
 /// Queued `connect` calls waiting for the role.
-const OPEN_QUEUE: usize = 8;
+pub(super) const OPEN_QUEUE: usize = 8;
 
 /// Collects the settings of a [`Client`]; every value is validated by
 /// [`ClientBuilder::build`] with the same rules as a configuration file.

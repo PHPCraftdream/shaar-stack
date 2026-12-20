@@ -17,6 +17,14 @@
 //! terminally by dropping it, so no service is reached.
 
 pub(in crate::startup) mod attached;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "MES-1c wires the attached role into the Peer lane; tests drive it now"
+    )
+)]
+pub(in crate::startup) mod attached_role;
 pub(in crate::startup) mod ingress;
 pub(in crate::startup) mod serve;
 
