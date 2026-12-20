@@ -7,8 +7,8 @@
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::super::super::engine::Selector;
@@ -46,7 +46,9 @@ fn network_with_mode(mode: Option<&str>, entries: &[&str]) -> NetworkSettings {
     for entry in entries {
         hosts.push_str(&format!("            {entry}\n"));
     }
-    let mode_line = mode.map_or(String::new(), |value| format!("    bootstrap_dns: {value}\n"));
+    let mode_line = mode.map_or(String::new(), |value| {
+        format!("    bootstrap_dns: {value}\n")
+    });
     let text = format!(
         concat!(
             "target: 127.0.0.1:9000\nnetwork: {{\n{mode_line}    mainline: {{\n",
@@ -235,14 +237,14 @@ async fn a_verified_preflight_emits_one_line_even_when_the_later_resolution_fail
     let lines = Arc::new(Mutex::new(Vec::new()));
     let captured = Arc::clone(&lines);
     let sink = SinkHandle::new(move |line: &str| captured.lock().unwrap().push(line.to_owned()));
-    let task = tokio::spawn(SinkContext::from_sink(sink).wrap(async move {
+    // The preflight future is not `Send`: drive it on the test task itself.
+    let task = SinkContext::from_sink(sink).wrap(async move {
         let outcome = resolve_for_role("client", Some(&settings)).await;
         assert!(outcome.is_err(), "the unregistered name fails closed");
-    }));
+    });
     tokio::time::timeout(Duration::from_secs(20), task)
         .await
-        .expect("preflight join bound")
-        .expect("preflight task");
+        .expect("preflight bound");
     let captured = lines.lock().unwrap().clone();
     let receipts: Vec<_> = captured
         .iter()
@@ -262,7 +264,11 @@ async fn the_system_and_numeric_only_paths_emit_no_receipt_line() {
     // System mode: the verified resolver is never built, never emitted.
     let lines = Arc::new(Mutex::new(Vec::new()));
     install_sink(Some(observe_line(&lines)));
-    let resolved = resolve_for_role("client", Some(&network_with_mode(Some("system"), &["localhost:6881"]))).await;
+    let resolved = resolve_for_role(
+        "client",
+        Some(&network_with_mode(Some("system"), &["localhost:6881"])),
+    )
+    .await;
     install_sink(None);
     assert!(resolved.is_ok(), "the localhost system lookup succeeds");
     assert!(
@@ -277,9 +283,11 @@ async fn the_system_and_numeric_only_paths_emit_no_receipt_line() {
     // Numeric-only verified settings: dispatch returns before any resolver.
     let lines = Arc::new(Mutex::new(Vec::new()));
     install_sink(Some(observe_line(&lines)));
-    let resolved =
-        resolve_for_role("client", Some(&network_with_mode(Some("verified"), &["192.0.2.4:6881"])))
-            .await;
+    let resolved = resolve_for_role(
+        "client",
+        Some(&network_with_mode(Some("verified"), &["192.0.2.4:6881"])),
+    )
+    .await;
     install_sink(None);
     assert_eq!(resolved.expect("numeric only"), None);
     assert!(
@@ -313,28 +321,33 @@ async fn two_concurrent_preflights_keep_their_own_receipt_lines() {
     .await;
     a3::install_witness_resolver(&[&first, &second]);
     a3_seam::register_bootstrap_name("receipt-two.probe.test".to_owned());
-    let settings = Arc::new(network_with_mode(Some("verified"), &["receipt-two.probe.test:6881"]));
+    let settings = Arc::new(network_with_mode(
+        Some("verified"),
+        &["receipt-two.probe.test:6881"],
+    ));
     let run = |lines: Arc<Mutex<Vec<String>>>| {
         let settings = Arc::clone(&settings);
         async move {
             let captured = Arc::clone(&lines);
             let sink =
                 SinkHandle::new(move |line: &str| captured.lock().unwrap().push(line.to_owned()));
-            let task = tokio::spawn(SinkContext::from_sink(sink).wrap(async move {
+            let task = SinkContext::from_sink(sink).wrap(async move {
                 resolve_for_role("client", Some(&settings))
                     .await
                     .expect("the witness pair agrees")
                     .expect("the host name resolved");
-            }));
+            });
             tokio::time::timeout(Duration::from_secs(20), task)
                 .await
-                .expect("preflight join bound")
-                .expect("preflight task");
+                .expect("preflight bound");
         }
     };
     let first_lines = Arc::new(Mutex::new(Vec::new()));
     let second_lines = Arc::new(Mutex::new(Vec::new()));
-    let ((), ()) = tokio::join!(run(Arc::clone(&first_lines)), run(Arc::clone(&second_lines)));
+    let ((), ()) = tokio::join!(
+        run(Arc::clone(&first_lines)),
+        run(Arc::clone(&second_lines))
+    );
     for (tag, lines) in [("first", &first_lines), ("second", &second_lines)] {
         let captured = lines.lock().unwrap().clone();
         let receipts: Vec<_> = captured

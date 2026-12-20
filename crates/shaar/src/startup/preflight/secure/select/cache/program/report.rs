@@ -112,7 +112,11 @@ impl CacheReceipt {
             self.dropped_expired_entries,
             self.youngest_age_secs,
             self.oldest_age_secs,
-            if self.document_rejected { "true" } else { "false" },
+            if self.document_rejected {
+                "true"
+            } else {
+                "false"
+            },
         )
     }
 }
