@@ -87,7 +87,10 @@ pub(crate) use admission::hit::handover::{
 pub use error::{FailureKind, NetworkError};
 pub(crate) use forwarding::LocalForward;
 pub(crate) use forwarding::StreamGate;
-pub use forwarding::{ForwardError, ForwardStats, ServeReport, ServiceStream, observe};
+pub use forwarding::{
+    DEFAULT_MAX_FRAME, ForwardError, ForwardStats, FrameError, Framed, ServeReport, ServiceStream,
+    observe,
+};
 pub use session::Session;
 // The local provenance of one session, read by the Server ingress.
 pub(crate) use session::Origin;

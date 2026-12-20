@@ -400,14 +400,14 @@ impl ServerRole {
                             parts.resources.hand_router_mapping_watch(watch);
                             // The chain orchestrator (leaf PORT-CHAIN C3c-3) watches the
                             // single-gateway keeper and extends a private or shared grant
-                            // through the observed next gateway; the joined close stops it
+                            // through the observed next gateway; no DHT vote is needed,
+                            // the walk targets the granted episode's root-name-server
+                            // destination. The joined close stops it
                             // BEFORE this keeper, releasing the outer grants first.
-                            let votes = parts.resources.vote_watch();
-                            parts.chain = keeper.as_ref().zip(votes).map(|(keeper, votes)| {
+                            parts.chain = keeper.as_ref().map(|keeper| {
                                 chain::ChainOrchestrator::spawn(
                                     keeper.watch(),
                                     keeper.gateway_watch(),
-                                    votes,
                                     &parts.resources,
                                 )
                             });

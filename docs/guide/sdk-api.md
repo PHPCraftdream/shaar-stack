@@ -1,6 +1,6 @@
 # Public SDK API (`shaar` crate)
 
-The crate is `publish = false` and lives in this workspace. Add it as a path dependency of a crate in the same workspace; a detached consumer workspace additionally needs the product root's patch entries and the prepared source trees (see the recipe below). The supported embedding surface is the facade described in "The facade (crate root)" plus the lower layers documented in the sections below (`shaar::identity` with `provision`, `shaar::config`, `shaar::network` and `shaar::startup`); signatures are taken from the source. The `pub` names listed in the deliberate allowlist below are exactly the public root declarations of `crates/shaar/src/lib.rs` (four public modules and 25 root re-exports); the structural checker compares the two on every CI run. `AllowAction` and `allowlist_command` are public only for the workspace products and are `#[doc(hidden)]`. The CLI commands, diagnostic formatters and NAT/port-measurement helpers remain public for the workspace products; they are not part of the supported embedding surface. Exceptions from the facade, still supported: `LogSink` is a supported facade alias, and signature companions such as `StreamHandler` and `YggStartFailure` are supported because they occur in the public signatures of the composed roles. The two binaries are the reference callers: `crates/shaar-server/src/main.rs`, `crates/shaar-client/src/main.rs`, and the public-API integration tests `crates/shaar/tests/sdk_network.rs`.
+The crate is `publish = false` and lives in this workspace. Add it as a path dependency of a crate in the same workspace; a detached consumer workspace additionally needs the product root's patch entries and the prepared source trees (see the recipe below). The supported embedding surface is the facade described in "The facade (crate root)" plus the lower layers documented in the sections below (`shaar::identity` with `provision`, `shaar::config`, `shaar::network` and `shaar::startup`); signatures are taken from the source. The `pub` names listed in the deliberate allowlist below are exactly the public root declarations of `crates/shaar/src/lib.rs` (four public modules and 28 root re-exports); the structural checker compares the two on every CI run. `AllowAction` and `allowlist_command` are public only for the workspace products and are `#[doc(hidden)]`. The CLI commands, diagnostic formatters and NAT/port-measurement helpers remain public for the workspace products; they are not part of the supported embedding surface. Exceptions from the facade, still supported: `LogSink` is a supported facade alias, and signature companions such as `StreamHandler` and `YggStartFailure` are supported because they occur in the public signatures of the composed roles. The two binaries are the reference callers: `crates/shaar-server/src/main.rs`, `crates/shaar-client/src/main.rs`, and the public-API integration tests `crates/shaar/tests/sdk_network.rs`.
 
 ```text
 shaar-root-declarations
@@ -8,6 +8,9 @@ module config
 module identity
 module network
 module startup
+export network::DEFAULT_MAX_FRAME
+export network::FrameError
+export network::Framed
 export network::ServiceStream
 export startup::facade::AllowAction hidden
 export startup::facade::AllowList
@@ -65,7 +68,7 @@ A cancelled `start()` future is not proof that its role has stopped or been join
 
 ## The facade (crate root)
 
-Start here. The facade wraps the composed roles and the direct endpoint in typed builders and `Send` handles; everything below it stays available. The supported facade items are the ones in the table below — `PeerKey` and `KeyError`, `AllowList` and `AllowListError`, `Server` and `Service`, `Client` with their builders and running handles, `Handler`, `Network` and `NetworkSpec`, `ServiceStream`, `OpenedStream` and `StreamPath`, and the messenger `Peer` with `PeerTarget`, `PeerError` and `MAX_PEERS` — plus `LogSink` (its own section below) and `SdkError`. The example [`sdk-example.rs`](sdk-example.rs) is included in the crate's test build (`#[cfg(test)]` only — it is not part of the shipped library) and run verbatim by `startup::facade::tests::guide`.
+Start here. The facade wraps the composed roles and the direct endpoint in typed builders and `Send` handles; everything below it stays available. The supported facade items are the ones in the table below — `PeerKey` and `KeyError`, `AllowList` and `AllowListError`, `Server` and `Service`, `Client` with their builders and running handles, `Handler`, `Network` and `NetworkSpec`, `ServiceStream`, `OpenedStream` and `StreamPath`, the optional message framing helper `Framed` with `FrameError` and `DEFAULT_MAX_FRAME` (see [Framing messages](#framing-messages)), and the messenger `Peer` with `PeerTarget`, `PeerError` and `MAX_PEERS` — plus `LogSink` (its own section below) and `SdkError`. The example [`sdk-example.rs`](sdk-example.rs) is included in the crate's test build (`#[cfg(test)]` only — it is not part of the shipped library) and run verbatim by `startup::facade::tests::guide`.
 
 ```rust
 let server = Server::builder(server_identity)
@@ -103,6 +106,48 @@ let mut stream = running_client.connect().await?;      // AsyncRead + AsyncWrite
 | `Network` | `Direct` (one QUIC socket, no discovery), `Public` (the defaults `init` writes) or `Custom(NetworkSpec { bootstrap, ygg_peers, relay })`. |
 | `ServiceStream` | One bidirectional byte stream. `shutdown()` finishes the sending side and keeps written bytes deliverable; dropping an unfinished stream resets it (QUIC-backed streams reset on drop — this includes what the Server's handlers receive, in both shapes; a composed Client's `connect()` returns the ordinary TCP wrapper with normal socket-drop semantics). |
 | `SdkError` | Wraps the config, identity, allowlist, startup, network, stream and local I/O errors (`From` for each); forwarding failures wrap as `SdkError::Forward(ForwardError)`, including `LimitReached` for the peer's stream-budget refusal (see the `shaar::network` wire protocol below). `SdkError::Peer(PeerError)` carries the messenger preconditions and lookup outcomes (`MAX_PEERS` reached, a Direct Peer asked to resolve, a key with no record, a lookup without an answer). Plus `Setup(&'static str)` for builder misuse and `Closed`; `RolePanicked` is returned by `wait()` when the joined role panics after publishing `Ok(())`. Display names fields and stages only; exceptions: identity I/O errors forward the OS error's text, which may include a path, and `SdkError::Io` retains its `std::io::Error` as `source()`. |
+
+### Framing messages
+
+`Framed` is an optional application-level helper that turns any
+`AsyncRead + AsyncWrite + Unpin` byte stream (a `ServiceStream`, including an
+`OpenedStream`'s stream, or any other stream) into whole messages. It is not a
+product wire protocol: `shaar/tcp/2` is unchanged and nothing in the SDK uses
+it, so both ends must opt in. Each message is a 4-byte big-endian unsigned
+length followed by that many bytes; an empty message is legal. The default
+maximum is `DEFAULT_MAX_FRAME` (1 MiB); `Framed::with_max(stream, max)` changes
+it and clamps `max` above `u32::MAX` to `u32::MAX`. `send` refuses a message
+longer than the maximum with `FrameError::TooLarge` before writing any byte;
+`recv_into` refuses an oversize length with `FrameError::TooLarge` before
+allocating or reading any body byte and leaves the stream unusable for further
+reads. `send` flushes after a whole frame; a failed or cancelled `send` may
+leave a partial frame and further sends fail with `FrameError::Io`
+(`BrokenPipe`). `recv_into` is cancel-safe (a cancelled call keeps partially
+read header and body bytes), returns `Ok(false)` at a clean end of stream on a
+frame boundary, `FrameError::Truncated` inside a header or body, and carries
+stream failures as `FrameError::Io`. The caller reuses its `Vec` across
+messages.
+
+```rust
+use shaar::identity::Identity;
+use shaar::{AllowList, Framed, PeerKey, Server, ServiceStream};
+
+let server = Server::builder(Identity::generate())
+    .allow(AllowList::new([client_key])?)
+    .bind("127.0.0.1:0".parse().unwrap())
+    .handler(|peer: PeerKey, stream: ServiceStream| async move {
+        let mut framed = Framed::new(stream);
+        let mut message = Vec::new();
+        while let Ok(true) = framed.recv_into(&mut message).await {
+            if framed.send(&message).await.is_err() {
+                break;
+            }
+        }
+    })
+    .build()?
+    .start()
+    .await?;
+```
 
 ### Messenger (`Peer`)
 

@@ -9,7 +9,7 @@ use super::super::endpoint::{NativeDiscoveredEndpoint, NativeEndpointError};
 use super::super::endpoint_key;
 use super::super::tests::fixture::LoopbackPeer;
 use super::connect::{server, signed_record};
-use super::{bind, free_port, options, peer_v4};
+use super::{bind, options, peer_v4};
 use crate::identity::{Identity, PeerKey};
 use crate::network::ForwardStats;
 use crate::network::Session;
@@ -65,12 +65,7 @@ pub(super) async fn tcp_pair() -> (TcpStream, TcpStream) {
 async fn the_owner_resolves_the_key_dials_exactly_forwards_bytes_and_shuts_down_joined() {
     tokio::time::timeout(Duration::from_secs(60), async {
         let mut peer = LoopbackPeer::bind().await;
-        let client = bind(
-            free_port().await,
-            options(free_port().await, peer_v4(&peer)),
-        )
-        .await
-        .expect("client binds");
+        let client = bind(0, options(0, peer_v4(&peer))).await.expect("client binds");
         let (client_id, client_address) = (client.id(), client.local_addr());
         let identity_b = Identity::from_seed([0x62; 32]);
         let key_b = endpoint_key(&identity_b).expect("key");

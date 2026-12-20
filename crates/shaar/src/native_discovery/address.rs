@@ -90,9 +90,10 @@ fn valid_chain_candidate(candidate: SocketAddr) -> bool {
     }
 }
 
-/// An IPv4 address the chain machinery accepts as a public one: globally routable, or
-/// documentation space (the controlled fixture's whole address plan lives there). The
-/// trace destination and the publishable chain candidate share this one rule.
+/// An IPv4 address the publication machinery accepts as a public chain candidate:
+/// globally routable, or documentation space (the controlled fixture's whole address
+/// plan lives there). Since leaf TRACE-2 the trace destination is a fixed
+/// root-name-server address, not a vote, and no longer uses this rule.
 pub(crate) fn traceable_vote(v4: Ipv4Addr) -> bool {
     classify(v4) == HopClass::Public || is_documentation_or_reserved(v4)
 }
