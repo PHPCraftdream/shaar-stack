@@ -16,7 +16,7 @@ use tokio::{
 use super::{ChainGrant, ChainKeeper, ChainState};
 use crate::network::signaling::ports::mapping::{
     Gateway, Mapping, MappingDetails, Protocol, Timing,
-    tests::{LOCAL, pcp_answer},
+    tests::{INTERNAL, LOCAL, pcp_answer},
 };
 
 /// The external address the inner gateway granted (the client the outer hop claims).
@@ -40,6 +40,7 @@ const PACED: Timing = Timing {
 fn grant(
     gateway: SocketAddr,
     client: IpAddr,
+    internal_port: u16,
     external_port: u16,
     external_ip: IpAddr,
     lifetime: Duration,
@@ -50,7 +51,7 @@ fn grant(
         client,
         mapping: Mapping {
             protocol: Protocol::Pcp,
-            internal_port: 48_896,
+            internal_port,
             external_port,
             external_ip: Some(external_ip),
             lifetime,
@@ -163,10 +164,13 @@ async fn chain(
         upnp: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9),
         local: LOCAL,
     };
+    // The outer grant's internal port is the inner grant's external port: the
+    // tuple the outer request was built from at attempt time.
     let grants = vec![
         grant(
             first.address,
             LOCAL,
+            INTERNAL,
             INNER_EXTERNAL_PORT,
             INNER_WAN,
             inner_lifetime,
@@ -175,6 +179,7 @@ async fn chain(
         grant(
             outer.address,
             INNER_WAN,
+            INNER_EXTERNAL_PORT,
             OUTER_EXTERNAL_PORT,
             OUTER_WAN,
             outer_lifetime,
@@ -401,4 +406,103 @@ async fn the_earliest_due_hop_is_renewed_first() {
     let stopper = tokio::spawn(chain.keeper.stop());
     outer_release_then_inner(&mut chain.outer, &mut chain.inner).await;
     stopper.await.expect("stop joins");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_outer_refusal_at_renewal_loses_the_chain() {
+    let now = Instant::now();
+    let mut chain = chain(
+        now + Duration::from_secs(7200),
+        now + Duration::from_secs(7200),
+        Duration::from_secs(2),
+        Duration::from_secs(2),
+    )
+    .await;
+    mapped_state(&mut chain.state, OUTER_ENDPOINT).await;
+    // Both renewals fall due at one second; at the tie the inner hop is renewed
+    // first, and its renewed endpoint still matches the outer claim.
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let (request, answer, _) = chain.inner.request().await;
+    assert!(!is_release(&request), "the inner request is a renewal");
+    grant_answer(&request, answer, INNER_EXTERNAL_PORT, 7200);
+    // The outer renewal is already due when the inner answer is processed.
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let (request, answer, _) = chain.outer.request().await;
+    assert!(!is_release(&request), "the outer request is a renewal");
+    refusal(&request, answer);
+    lost_state(&mut chain.state).await;
+    assert_eq!(chain.keeper.state(), ChainState::Lost);
+    outer_release_then_inner(&mut chain.outer, &mut chain.inner).await;
+    // The task ended by itself; the stop afterwards only joins it.
+    chain.keeper.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_silent_outer_renewal_with_a_live_lease_loses_the_chain() {
+    let now = Instant::now();
+    let mut chain = chain(
+        now + Duration::from_secs(7200),
+        now + Duration::from_secs(7200),
+        Duration::from_secs(2),
+        Duration::from_secs(2),
+    )
+    .await;
+    mapped_state(&mut chain.state, OUTER_ENDPOINT).await;
+    // At the tie the inner hop is renewed first; its renewed endpoint still
+    // matches the outer claim.
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let (request, answer, _) = chain.inner.request().await;
+    assert!(!is_release(&request), "the inner request is a renewal");
+    grant_answer(&request, answer, INNER_EXTERNAL_PORT, 7200);
+    // The outer renewal is already due when the inner answer is processed.
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let (renewal, answer, _) = chain.outer.request().await;
+    assert!(!is_release(&renewal), "the outer request is a renewal");
+    // The whole request budget passes without an answer while the outer lease
+    // is still live: the silence itself loses the chain.
+    tokio::time::advance(PACED.request_budget).await;
+    lost_state(&mut chain.state).await;
+    assert_eq!(chain.keeper.state(), ChainState::Lost);
+    // The retransmissions of the silent renewal precede the release, which is
+    // outer-first; the inner gateway receives nothing before it.
+    loop {
+        let (request, answer, _) = chain.outer.request().await;
+        if is_release(&request) {
+            chain.inner.is_idle();
+            grant_answer(&request, answer, 0, 0);
+            break;
+        }
+    }
+    let (request, answer, _) = chain.inner.request().await;
+    assert!(is_release(&request));
+    grant_answer(&request, answer, 0, 0);
+    // The task ended by itself; the stop afterwards only joins it.
+    chain.keeper.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_inner_renewal_that_changes_the_endpoint_loses_the_chain() {
+    let now = Instant::now();
+    let mut chain = chain(
+        now + Duration::from_secs(7200),
+        now + Duration::from_secs(7200),
+        Duration::from_secs(2),
+        Duration::from_secs(2),
+    )
+    .await;
+    mapped_state(&mut chain.state, OUTER_ENDPOINT).await;
+    // The inner renewal falls due first at the tie; the outer renewal is due at
+    // the same instant but is never sent.
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let (request, answer, _) = chain.inner.request().await;
+    assert!(!is_release(&request), "the inner request is a renewal");
+    // The renewed grant names a different external port: the outer hop's claim,
+    // built from the old endpoint, can no longer be honored.
+    grant_answer(&request, answer, INNER_EXTERNAL_PORT + 1, 7200);
+    lost_state(&mut chain.state).await;
+    assert_eq!(chain.keeper.state(), ChainState::Lost);
+    // The outer gateway stays idle until its release, which goes first.
+    outer_release_then_inner(&mut chain.outer, &mut chain.inner).await;
+    // The task ended by itself; the stop afterwards only joins it.
+    chain.keeper.stop().await;
 }
