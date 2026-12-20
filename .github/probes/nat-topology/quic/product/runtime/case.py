@@ -184,6 +184,22 @@ class Run:
             line = self.sup.mark(self.client, needle.encode("ascii"), self.limit(15))
             self.ev["markers"].setdefault("client_lines", {})[needle] = line
 
+    def server_needles(self):
+        """Chain cases: the Server's expected outcome line and every other outcome token it must not print."""
+        return contract.chain_server_needles(self.spec)
+
+    def collect_server_lines(self):
+        """Chain cases: the Server prints its outcome line when the episode ends, so it is read after the flow, before stop_all."""
+        expected = contract.chain_expected_line(self.spec)
+        if expected is None:
+            return
+        lines = self.ev["markers"].setdefault("server_lines", {})
+        lines[expected] = self.sup.mark(self.server, expected.encode("ascii"), self.limit(15))
+        for needle in contract.chain_forbidden_tokens(expected):
+            captured = self.server.markers.get(needle.encode("ascii"))
+            if captured is not None:
+                lines[needle] = captured
+
     def calibrate_and_install(self, ports):
         deadline = self.limit(45)
         chain = self.spec.get("chain") is not None
@@ -440,7 +456,9 @@ class Run:
                 self.gateways[router] = self.start_chain_gateway(router, profile)
         elif spec.get("gateway"):
             self.gateway = self.start_gateway(spec["gateway"])
-        self.server = self.product("server", spec["server_ns"], server_cfg, extra=(RESERVE_FAIL,) if failing else ())
+        server_markers = (RESERVE_FAIL,) if failing else ()
+        server_markers += tuple(needle.encode("ascii") for needle in self.server_needles())
+        self.server = self.product("server", spec["server_ns"], server_cfg, extra=server_markers)
         if failing:
             return  # the flow observes the Server's own typed startup failure; no record, Client or live-phase hook
         if spec.get("gateway") == "shifted":
@@ -477,6 +495,7 @@ class Run:
         self.bring_up(after_live)
         scenarios.FLOWS[spec.get("flow", "single")](self)
         self.collect_client_lines()
+        self.collect_server_lines()
         ev["active_seconds"] = time.monotonic() - self.active_start
         self.observe_nat()
         ev["client_exit"] = self.stop_all()
