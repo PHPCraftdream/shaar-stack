@@ -7,7 +7,7 @@ use super::super::tests::fixture::LoopbackPeer;
 use crate::identity::{Identity, PeerKey};
 use crate::native_discovery::runtime::owner::wiring_tests::connect::signed_record_at;
 use crate::native_discovery::runtime::owner::wiring_tests::{
-    RECORD_WALL_US, bind_controlled, free_port, options, peer_v4,
+    RECORD_WALL_US, bind_controlled, options, peer_v4,
 };
 use crate::network::{Allowlist, Endpoint, Limits};
 use n0_mainline::MutableItem;
@@ -17,12 +17,9 @@ use tokio::time::Instant;
 #[tokio::test]
 async fn cancelled_connect_until_never_dials_late_and_the_cache_stays_uncommitted() {
     let mut peer = LoopbackPeer::bind().await;
-    let mut client = bind_controlled(
-        free_port().await,
-        options(free_port().await, peer_v4(&peer)),
-    )
-    .await
-    .expect("client binds");
+    let mut client = bind_controlled(0, options(0, peer_v4(&peer)))
+        .await
+        .expect("client binds");
     let identity_b = Identity::from_seed([0x62; 32]);
     let key_b = endpoint_key(&identity_b).expect("record key");
     let target = MutableItem::target_from_key(key_b.as_bytes(), None);

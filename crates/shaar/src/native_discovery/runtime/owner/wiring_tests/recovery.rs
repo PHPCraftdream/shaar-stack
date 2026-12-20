@@ -6,7 +6,7 @@ use super::super::endpoint_key;
 use super::super::tests::fixture::LoopbackPeer;
 use super::composition::{DiscoveredDial, tcp_pair};
 use super::connect::{server, signed_record_at};
-use super::{RECORD_WALL_US, bind_controlled, free_port, options, peer_v4};
+use super::{RECORD_WALL_US, bind_controlled, options, peer_v4};
 use crate::identity::{Identity, PeerKey};
 use crate::network::{ForwardStats, Session};
 use crate::path::{DialError, Dialer, PathKind, PathOwner, PolicyConfig};
@@ -98,12 +98,9 @@ async fn exchange(session: &Session, accepted: &mut Session, payload: &[u8]) {
 async fn actual_peer_closure_recovers_a_new_stream_at_the_same_key_and_address() {
     tokio::time::timeout(Duration::from_secs(60), async {
         let mut peer = LoopbackPeer::bind().await;
-        let client = bind_controlled(
-            free_port().await,
-            options(free_port().await, peer_v4(&peer)),
-        )
-        .await
-        .expect("client binds");
+        let client = bind_controlled(0, options(0, peer_v4(&peer)))
+            .await
+            .expect("client binds");
         let client_address = client.local_addr();
         let client_id = client.id();
         let identity = Identity::from_seed([0x65; 32]);
