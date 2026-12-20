@@ -134,13 +134,13 @@ class ProductContractTests(unittest.TestCase):
             self.assertEqual((spec["net"], spec["mode"], spec["server_ns"], spec["nat"], spec["publish"]),
                              ("mapped", "signal", "srv", "cone", "plain"), name)
             self.assertTrue(spec["norelay"] and spec["ygg_client_blocked"] and "dht_observed" not in spec and "direct" not in spec, name)
-            self.assertTrue(spec["chain"][0] in ("pcp", "natpmp") and spec["chain"][1] in ("pcp", "natpmp", "none"), name)
+            self.assertTrue(spec["chain"][0] in ("pcp", "natpmp") and spec["chain"][1] in ("pcp", "natpmp", "refuse", "none"), name)
             self.assertEqual(spec.get("route_line", False), name in ("chain-full-signal", "chain-hop2-natpmp-only"), name)
         self.assertEqual([(contract.CASES[name]["chain"], contract.CASES[name]["gateway"],
                            contract.CASES[name]["target_accepts"], contract.CASES[name]["client_exit"])
                           for name in contract.CHAIN_CASES],
                          [(("natpmp", "pcp"), "grant", 1, 0), (("pcp", "natpmp"), "grant", 1, 0),
-                          (("pcp", "pcp"), "refuse", 0, 1), (("pcp", "none"), "grant", 0, 1)])
+                          (("pcp", "refuse"), "refuse", 0, 1), (("pcp", "none"), "grant", 0, 1)])
 
     def test_chain_dispatch_group_table_and_allocation_follow_the_amendment(self):
         self.assertEqual(set(phase.GROUPS), {"base", "nat", "faults", "punch", "mapped", "shifted", "chain"})

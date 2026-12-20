@@ -108,7 +108,7 @@ CASES = {
                           "target_accepts": CHAIN_GRANTED[0], "client_exit": CHAIN_GRANTED[1]},
     "chain-hop2-natpmp-only": {**CHAIN, "mode": "signal", "gateway": "grant", "chain": ("pcp", "natpmp"), "route_line": True,
                                "target_accepts": CHAIN_GRANTED[0], "client_exit": CHAIN_GRANTED[1]},
-    "chain-hop2-refused-signal": {**CHAIN, "mode": "signal", "gateway": "refuse", "chain": ("pcp", "pcp"),
+    "chain-hop2-refused-signal": {**CHAIN, "mode": "signal", "gateway": "refuse", "chain": ("pcp", "refuse"),
                                   "target_accepts": CHAIN_CLOSED[0], "client_exit": CHAIN_CLOSED[1]},
     "chain-hop2-silent-signal": {**CHAIN, "mode": "signal", "gateway": "grant", "chain": ("pcp", "none"),
                                  "target_accepts": CHAIN_CLOSED[0], "client_exit": CHAIN_CLOSED[1]},

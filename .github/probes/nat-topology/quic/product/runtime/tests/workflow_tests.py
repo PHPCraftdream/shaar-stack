@@ -76,7 +76,7 @@ def chain_evidence(spec, routers, observations, publication, result_extra):
     for receipt, profile in ((inner, spec["chain"][0]), (outer, spec["chain"][1])):
         if contract.CHAIN_GATEWAY_PROTOCOLS[profile] != "pcp":
             receipt["protocol"] = receipt["events"][0]["protocol"] = contract.CHAIN_GATEWAY_PROTOCOLS[profile]
-    grant = spec["chain"][1] != "none"
+    grant = spec["chain"][1] not in ("none", "refuse")
     if not grant:
         outer = ({"role": "gateway", "mode": "grant", "events": [], "dropped": 0, "ignored": 0, "active": [],
                   "protocol": "none"} if spec["chain"][1] == "none" else
@@ -103,7 +103,7 @@ def grant_receipt(protocol):
 def chain_vector(case):
     """Hand-derived passing receipts of one chain case: (counters, result) for verdicts.verify_class."""
     spec = contract.CASES[case]
-    granted = spec["chain"][1] != "none"
+    granted = spec["chain"][1] not in ("none", "refuse")
     inner = grant_receipt(contract.CHAIN_GATEWAY_PROTOCOLS[spec["chain"][0]])
     if granted:
         outer = grant_receipt(contract.CHAIN_GATEWAY_PROTOCOLS[spec["chain"][1]])
@@ -134,7 +134,7 @@ CHAIN_MUTATIONS = ("chain-entry", "chain-inner-entry", "chain-inner-recv", "chai
 
 def mutate_chain(case, counters, result, name):
     """One single-field breakage of the chain oracle; every name must fail every chain case."""
-    granted = contract.CASES[case]["chain"][1] != "none"
+    granted = contract.CASES[case]["chain"][1] not in ("none", "refuse")
     outer, inner = result["observations"]["gateway"], result["observations"]["chain_inner"]
     if name == "chain-entry":
         result["publication"]["native_addresses"].append("203.0.113.2:40000")
@@ -253,6 +253,7 @@ class ChainGatewayTests(unittest.TestCase):
         run.gateways = {"rtr_c": child}
         receipt = {"role": "gateway", "mode": "grant", "events": [], "active": []}
         run.await_event = lambda guarded, kind, deadline, watch=(): receipt
+        run.sup.wait.return_value = 0
         run.stop_chain_gateway("rtr_c")
         run.sup.interrupt.assert_called_once_with(child)
         self.assertEqual(run.ev["observations"]["chain_inner"], receipt)
