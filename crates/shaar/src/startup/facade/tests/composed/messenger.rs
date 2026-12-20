@@ -2,11 +2,11 @@
 //! Peer, one lazily started Client per destination, concurrent opens, a joined
 //! stop that leaves another peer's streams usable, and the typed 16 bound.
 //!
-//! Seed discipline: the Direct cases start their identities with the four seed
-//! bytes of `mess`; the composed case borrows the parent fixture's
-//! repeated-byte identities, from seed bytes reserved for it alone.
+//! Seed discipline: all cases start their identities with the four seed
+//! bytes of `mess`, and each composed transit uses a `mesT` seed of this file,
+//! so parallel tests never share an identity or a Ygg claim.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -16,43 +16,53 @@ use tokio::net::UdpSocket;
 use tokio::sync::{Barrier, mpsc};
 use tokio::time::timeout;
 
+use crate::config::{Fallback, PublishAddress};
 use crate::identity::Identity;
 use crate::network::{ForwardError, NetworkError, ServiceStream};
 use crate::startup::facade::{
-    AllowList, Client, MAX_PEERS, Peer, PeerError, PeerKey, PeerTarget, SdkError, Server,
-    StreamPath,
+    AllowList, Client, MAX_PEERS, Network, NetworkSpec, Peer, PeerError, PeerKey, PeerTarget,
+    SdkError, Server, StreamPath,
 };
 
-const WAIT: Duration = Duration::from_secs(20);
+pub(super) const WAIT: Duration = Duration::from_secs(20);
 
 fn loopback() -> SocketAddr {
     "127.0.0.1:0".parse().unwrap()
 }
 
 /// A distinct identity of this file: the `mess` prefix plus `tag`.
-fn marked(tag: u8) -> Identity {
+pub(super) fn marked(tag: u8) -> Identity {
     let mut seed = [tag; 32];
     seed[..4].copy_from_slice(b"mess");
     seed[4] = tag;
     Identity::from_seed(seed)
 }
 
-fn key(tag: u8) -> PeerKey {
+pub(super) fn key(tag: u8) -> PeerKey {
     PeerKey::of(&marked(tag))
+}
+
+/// A distinct loopback transit identity of this file: the `mesT` prefix plus
+/// `tag`.
+pub(super) fn transit_seed(tag: u8) -> [u8; 32] {
+    let mut seed = [tag; 32];
+    seed[..4].copy_from_slice(b"mesT");
+    seed[4] = tag;
+    seed
 }
 
 /// Handler evidence: the `hits` counter plus one signal per handler entry, so
 /// a "not reached" assertion needs no sleep. An optional barrier holds every
 /// handler until the expected number of streams is being served at once.
 #[derive(Clone)]
-struct Probe {
+pub(super) struct Probe {
     hits: Arc<AtomicUsize>,
     signal: mpsc::Sender<PeerKey>,
     barrier: Option<Arc<Barrier>>,
 }
 
 impl Probe {
-    fn new(barrier: Option<Arc<Barrier>>) -> (Self, mpsc::Receiver<PeerKey>) {
+    pub(super) fn new(barrier: Option<Arc<Barrier>>) -> (Self, mpsc::Receiver<PeerKey>) {
         let (signal, receiver) = mpsc::channel(4);
         let probe = Self {
             hits: Arc::new(AtomicUsize::new(0)),
@@ -62,7 +72,7 @@ impl Probe {
         (probe, receiver)
     }
 
-    fn hits(&self) -> usize {
+    pub(super) fn hits(&self) -> usize {
         self.hits.load(Ordering::SeqCst)
     }
 }
@@ -107,12 +117,53 @@ async fn start_peer(tag: u8, allow: Vec<PeerKey>, probe: Probe) -> Peer {
         .expect("the Peer starts")
 }
 
+/// One composed test Server of this file behind `handler(probe)`.
+pub(super) fn composed_peer_server(
+    tag: u8,
+    allow: Vec<PeerKey>,
+    probe: Probe,
+    bootstrap: SocketAddrV4,
+    transit_port: u16,
+) -> Server {
+    Server::builder(marked(tag))
+        .allow(AllowList::new(allow).expect("the test allowlist is valid"))
+        .handler(handler(probe))
+        .network(Network::Custom(NetworkSpec {
+            bootstrap: vec![bootstrap.to_string()],
+            ygg_peers: vec![format!("tcp://127.0.0.1:{transit_port}")],
+            relay: None,
+        }))
+        .fallback(Fallback::Signal)
+        .publish_address(PublishAddress::Off)
+        .build()
+        .expect("the composed test Server builds")
+}
+
+/// Starts one composed Peer of this file through the shared generation.
+pub(super) async fn start_composed_peer(
+    tag: u8,
+    allow: Vec<PeerKey>,
+    probe: Probe,
+    bootstrap: SocketAddrV4,
+    transit_port: u16,
+) -> Peer {
+    let server = composed_peer_server(tag, allow, probe, bootstrap, transit_port);
+    timeout(WAIT, Peer::start(server))
+        .await
+        .expect("the composed Peer starts in time")
+        .expect("the composed Peer starts")
+}
+
 fn target(peer: &Peer) -> PeerTarget {
-    PeerTarget::direct(
-        peer.address(),
-        peer.local_addr()
-            .expect("a started Peer has a bound address"),
-    )
+    let address = peer
+        .local_addr()
+        .expect("a started Peer has a bound address");
+    let address = if address.ip().is_unspecified() {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), address.port())
+    } else {
+        address
+    };
+    PeerTarget::direct(peer.address(), address)
 }
 
 /// The two typed access denials; a generic `Closed` is not a denial witness.
@@ -125,7 +176,7 @@ fn is_denial(error: &SdkError) -> bool {
 }
 
 /// The reply of [`handler`]: 64 hex key characters, one `|`, then the request.
-fn assert_reply(reply: &[u8], client: PeerKey, payload: &[u8]) {
+pub(super) fn assert_reply(reply: &[u8], client: PeerKey, payload: &[u8]) {
     let mut expected = client.to_string().into_bytes();
     expected.push(b'|');
     expected.extend_from_slice(payload);
@@ -137,7 +188,7 @@ fn assert_reply(reply: &[u8], client: PeerKey, payload: &[u8]) {
     assert_eq!(reply.len(), 64 + 1 + payload.len());
 }
 
-async fn stop(peer: &mut Peer) {
+pub(super) async fn stop(peer: &mut Peer) {
     peer.request_stop();
     timeout(WAIT, peer.wait())
         .await
@@ -155,17 +206,34 @@ async fn distinct_direct_targets_open_concurrently_and_reuse_one_client_per_targ
     let (a_probe, mut a_signal) = Probe::new(Some(Arc::clone(&barrier)));
     let (b_probe, mut b_signal) = Probe::new(Some(Arc::clone(&barrier)));
     let (c_probe, mut c_signal) = Probe::new(Some(Arc::clone(&barrier)));
-    let mut a = start_peer(A, vec![key(B), key(C)], a_probe.clone()).await;
+    let bootstrap = UdpSocket::bind(loopback()).await.expect("bootstrap binds");
+    let SocketAddr::V4(bootstrap_address) = bootstrap.local_addr().expect("bootstrap") else {
+        unreachable!("the bootstrap fixture is IPv4 loopback");
+    };
+    let (transit, transit_port) = super::local_transit_listener_seed(transit_seed(1)).await;
+    let mut a = start_composed_peer(
+        A,
+        vec![key(B), key(C)],
+        a_probe.clone(),
+        bootstrap_address,
+        transit_port,
+    )
+    .await;
     let mut b = start_peer(B, vec![key(A)], b_probe.clone()).await;
     let mut c = start_peer(C, vec![key(A)], c_probe.clone()).await;
 
     assert_eq!(a.address(), key(A));
     let bound = a.local_addr().expect("a started Server has an address");
     assert!(
-        bound.ip().is_loopback(),
-        "the fixture binds loopback: {bound}"
+        bound.ip().is_unspecified(),
+        "the composed fixture binds all interfaces: {bound}"
     );
     assert_ne!(bound.port(), 0, "the fixture binds an ephemeral port");
+    let direct = b.local_addr().expect("a started Server has an address");
+    assert!(
+        direct.ip().is_loopback(),
+        "the direct fixture binds loopback: {direct}"
+    );
 
     let at = target(&a);
     let bt = target(&b);
@@ -234,6 +302,11 @@ async fn distinct_direct_targets_open_concurrently_and_reuse_one_client_per_targ
     stop(&mut a).await;
     stop(&mut b).await;
     stop(&mut c).await;
+    timeout(WAIT, transit.close())
+        .await
+        .expect("the transit closes in time")
+        .expect("the transit closes");
+    drop(bootstrap);
 }
 
 #[tokio::test]
@@ -410,8 +483,13 @@ async fn stopping_b_leaves_an_open_a_to_c_stream_usable_and_allows_a_new_open() 
 #[tokio::test]
 async fn the_destination_limit_is_typed_and_checked_before_any_client_starts() {
     const A: u8 = 30;
+    let bootstrap = UdpSocket::bind(loopback()).await.expect("bootstrap binds");
+    let SocketAddr::V4(bootstrap_address) = bootstrap.local_addr().expect("bootstrap") else {
+        unreachable!("the bootstrap fixture is IPv4 loopback");
+    };
+    let (transit, transit_port) = super::local_transit_listener_seed(transit_seed(2)).await;
     let (a_probe, _a_signal) = Probe::new(None);
-    let mut a = start_peer(A, Vec::new(), a_probe).await;
+    let mut a = start_composed_peer(A, Vec::new(), a_probe, bootstrap_address, transit_port).await;
     assert_eq!(MAX_PEERS, 16);
     for offset in 0..MAX_PEERS {
         let destination = key(100 + u8::try_from(offset).expect("a small offset"));
@@ -453,69 +531,6 @@ async fn the_destination_limit_is_typed_and_checked_before_any_client_starts() {
     );
 
     stop(&mut a).await;
-}
-
-#[tokio::test]
-async fn a_composed_peer_refuses_a_direct_target_without_dialing_it() {
-    // A fresh cohort for this case only: 0x1D and 0x08 are unused repeated-byte
-    // identities, and 0x1E is an unused loopback transit seed, so parallel
-    // tests never share an identity or a Ygg claim with this fixture.
-    const COMPOSED_PEER_SERVER: u8 = 0x1D;
-    const COMPOSED_PEER_CLIENT: u8 = 0x08;
-    const COMPOSED_PEER_TRANSIT: u8 = 0x1E;
-
-    let bootstrap = UdpSocket::bind(loopback()).await.expect("bootstrap binds");
-    let SocketAddr::V4(bootstrap_address) = bootstrap.local_addr().expect("bootstrap") else {
-        unreachable!("the bootstrap fixture is IPv4 loopback");
-    };
-    let (transit, transit_port) = super::local_transit_listener(COMPOSED_PEER_TRANSIT).await;
-    let calls = Arc::new(AtomicUsize::new(0));
-    let server = super::composed_server(
-        COMPOSED_PEER_SERVER,
-        COMPOSED_PEER_CLIENT,
-        b"unused",
-        Arc::clone(&calls),
-        bootstrap_address,
-        transit_port,
-    );
-    let mut peer = timeout(WAIT, Peer::start(server))
-        .await
-        .expect("the composed Peer starts in time")
-        .expect("the composed Peer starts");
-    assert!(
-        peer.local_addr().is_some(),
-        "the composed Server behind the Peer is up"
-    );
-
-    // An inert listener on loopback: a datagram here could only be a dial.
-    let probe = UdpSocket::bind(loopback()).await.expect("the probe binds");
-    let probe_address = probe.local_addr().expect("the probe has an address");
-    // The destination key is the one this composed allowlist admits, so the
-    // composed guard alone, not a denial, has to be what refuses the open.
-    let target = PeerTarget::direct(super::key(COMPOSED_PEER_CLIENT), probe_address);
-    let error = timeout(WAIT, peer.connect(target))
-        .await
-        .expect("the composed refusal is pre-I/O and cannot hang")
-        .expect_err("a composed Peer must refuse a Direct target");
-    match error {
-        SdkError::Peer(PeerError::ComposedUnsupported) => {}
-        other => panic!("unexpected composed refusal: {other}"),
-    }
-    // Oracle: the exact typed composed error plus an empty UDP probe. A naive
-    // implementation that started the destination Client would emit a QUIC
-    // Initial to the bound UDP socket before returning, so `WouldBlock` here is
-    // the witness that no dial packet left the Peer.
-    let mut buffer = [0_u8; 64];
-    assert!(
-        matches!(
-            probe.try_recv_from(&mut buffer),
-            Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock
-        ),
-        "the refused composed Peer dialed the Direct endpoint"
-    );
-    assert_eq!(calls.load(Ordering::SeqCst), 0, "no handler ran");
-
-    stop(&mut peer).await;
     timeout(WAIT, transit.close())
         .await
         .expect("the transit closes in time")
@@ -523,8 +538,28 @@ async fn a_composed_peer_refuses_a_direct_target_without_dialing_it() {
     drop(bootstrap);
 }
 
-// The composed refusal is exercised end to end above, over the local loopback
-// fixture; this value-level case keeps the exact text and the source contract
+#[tokio::test]
+async fn a_direct_peer_has_no_lookup_for_resolve() {
+    const A: u8 = 40;
+    let (a_probe, _a_signal) = Probe::new(None);
+    let mut a = start_peer(A, Vec::new(), a_probe).await;
+    let error = timeout(WAIT, a.resolve(key(41)))
+        .await
+        .expect("the Direct refusal never hangs")
+        .expect_err("a Direct Peer cannot resolve");
+    assert!(
+        matches!(error, SdkError::Peer(PeerError::NotComposed)),
+        "unexpected refusal: {error}"
+    );
+    assert_eq!(
+        a.destination_count(),
+        0,
+        "resolve registered no destination"
+    );
+    stop(&mut a).await;
+}
+
+// Value-level contract for the target conversion and the exact PeerError texts,
 // pinned without starting a Peer.
 #[test]
 fn peer_target_conversion_and_peer_error_text_are_stable() {
@@ -536,20 +571,40 @@ fn peer_target_conversion_and_peer_error_text_are_stable() {
     assert_eq!(target.address(), address);
     assert_eq!(PeerTarget::direct(key(201), address).key(), key(201));
 
-    let composed = SdkError::Peer(PeerError::ComposedUnsupported);
+    let not_composed = SdkError::Peer(PeerError::NotComposed);
     assert_eq!(
-        composed.to_string(),
-        "peer: only Direct targets are supported by a composed Peer in this slice"
+        not_composed.to_string(),
+        "peer: a Direct Peer has no Mainline lookup"
     );
-    assert!(composed.source().is_some(), "the typed cause is carried");
+    assert!(
+        not_composed.source().is_some(),
+        "the typed cause is carried"
+    );
+    let not_found = SdkError::Peer(PeerError::NotFound);
+    assert_eq!(
+        not_found.to_string(),
+        "peer: no address record was found for the key"
+    );
+    assert!(not_found.source().is_some(), "the typed cause is carried");
+    let lookup_failed = SdkError::Peer(PeerError::LookupFailed);
+    assert_eq!(
+        lookup_failed.to_string(),
+        "peer: the address record lookup failed"
+    );
+    assert!(
+        lookup_failed.source().is_some(),
+        "the typed cause is carried"
+    );
     let limit = SdkError::Peer(PeerError::LimitReached { limit: MAX_PEERS });
     assert_eq!(
         limit.to_string(),
         "peer: the Peer holds at most 16 distinct destination Clients"
     );
     assert!(limit.source().is_some(), "the typed cause is carried");
+    assert_ne!(PeerError::NotComposed, PeerError::NotFound);
+    assert_ne!(PeerError::NotFound, PeerError::LookupFailed);
     assert_ne!(
-        PeerError::ComposedUnsupported,
+        PeerError::LookupFailed,
         PeerError::LimitReached { limit: MAX_PEERS }
     );
 }

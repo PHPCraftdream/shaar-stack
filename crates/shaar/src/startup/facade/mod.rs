@@ -11,7 +11,8 @@
 //!   [`ServiceStream`](crate::network::ServiceStream) is the byte stream.
 //! - [`Peer`] starts one Server and opens streams to up to [`MAX_PEERS`] distinct
 //!   Direct destinations, reusing one Client per destination and joining every
-//!   Client with the Server on one stop request.
+//!   Client with the Server on one stop request; [`Peer::resolve`] looks a key's
+//!   published address record up through the Server's own composition.
 //!
 //! Both network shapes are supported: [`Network::Direct`] (one QUIC socket, the
 //! Client needs the Server's address) and the composed shape
@@ -268,7 +269,7 @@ pub enum SdkError {
     Budget(BudgetError),
     /// Opening or serving a stream failed.
     Forward(ForwardError),
-    /// A Peer destination was refused before any I/O.
+    /// A Peer precondition failure or key-lookup outcome.
     Peer(PeerError),
     /// A local socket operation failed.
     Io(std::io::Error),
