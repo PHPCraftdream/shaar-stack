@@ -1,7 +1,8 @@
 //! The chain orchestrator of the Server role (leaf PORT-CHAIN C3c-3): it watches the
 //! single-gateway mapping keeper and, when the granted address sits behind another NAT
-//! (a private or shared IPv4 grant), walks the bounded trace toward the DHT-voted public
-//! IP and asks the observed next gateway to map the inner grant onward. On a granted
+//! (a private or shared IPv4 grant), walks the bounded trace toward the
+//! root-name-server destination of the granted episode's generation (no DHT vote
+//! involved) and asks the observed next gateway to map the inner grant onward. On a granted
 //! outer step the chain keeper is started and its state watch is handed to the
 //! publication maintenance through the shared-resources path next to the router-mapping
 //! handoff. One attempt is made per granted episode of the single-gateway keeper; every
@@ -18,14 +19,14 @@ use std::net::{IpAddr, SocketAddrV4};
 
 use tokio::{sync::watch, task::JoinHandle};
 
-use crate::native_discovery::traceable_vote;
 use crate::network::observe::{SinkContext, emit};
 use crate::network::ports::chain::{
     AttemptBudget, ChainKeeper, ChainOutcome, ChainState, next_gateway,
 };
 use crate::network::ports::mapping::{self, DEFAULT_TIMING, Gateway, Mapping, fresh_nonce};
 use crate::network::ports::trace::{
-    ChainTrace, GateRefusal, HopClass, TraceEnd, classify, process_gate, trace_on_blocking_pool,
+    ChainTrace, GateRefusal, HopClass, TraceEnd, classify, process_gate, trace_destination,
+    trace_on_blocking_pool,
 };
 use crate::startup::resources::SharedResources;
 
@@ -33,7 +34,6 @@ use crate::startup::resources::SharedResources;
 enum Wake {
     Stop,
     Mapping,
-    Vote,
 }
 
 /// The production trace of one generation toward `destination`: the process-wide gate
@@ -60,7 +60,6 @@ impl ChainOrchestrator {
     pub(in crate::startup::role) fn spawn(
         state: watch::Receiver<mapping::State>,
         gateways: watch::Receiver<Option<Gateway>>,
-        votes: watch::Receiver<Option<IpAddr>>,
         resources: &SharedResources,
     ) -> Self {
         let (stop, stopped) = watch::channel(false);
@@ -69,7 +68,6 @@ impl ChainOrchestrator {
         let task = tokio::spawn(context.wrap(run(
             state,
             gateways,
-            votes,
             move |watched| handoff_resources.hand_chain_watch(watched),
             stopped,
             production_trace,
@@ -106,7 +104,6 @@ impl Drop for ChainOrchestrator {
 async fn run<F, Fut>(
     mut state: watch::Receiver<mapping::State>,
     gateways: watch::Receiver<Option<Gateway>>,
-    mut votes: watch::Receiver<Option<IpAddr>>,
     handoff: impl Fn(Option<watch::Receiver<ChainState>>) -> bool + Send,
     mut stopped: watch::Receiver<bool>,
     trace: F,
@@ -128,25 +125,23 @@ async fn run<F, Fut>(
     }
     loop {
         // One attempt per granted episode, never while a chain keeper is held: the
-        // conditions are a private or shared IPv4 grant, a known first gateway and a
-        // public DHT vote (the trace destination). No vote means no attempt yet.
-        // Read before the chain: a watch guard must never live across an await.
+        // conditions are a private or shared IPv4 grant and a known first gateway;
+        // the walk starts as soon as the grant exists, one walk per granted episode,
+        // toward the generation's root-server destination. Read before the chain: a
+        // watch guard must never live across an await.
         let known_gateway = *gateways.borrow();
-        let voted = *votes.borrow();
         if chain.is_none()
             && armed
             && let Some(grant) = episode.clone()
             && let Some(IpAddr::V4(granted)) = grant.external_ip
             && matches!(classify(granted), HopClass::Private | HopClass::Shared)
             && let Some(first) = known_gateway
-            && let Some(IpAddr::V4(destination)) = voted
-            && traceable_vote(destination)
         {
             armed = false;
             let walked = tokio::select! {
                 biased;
                 _ = stopped.changed() => break,
-                walked = trace(SocketAddrV4::new(destination, mapping::GATEWAY_PORT), generation) => walked,
+                walked = trace(trace_destination(generation), generation) => walked,
             };
             let walked = match walked {
                 Ok(walked) => walked,
@@ -200,7 +195,6 @@ async fn run<F, Fut>(
             biased;
             _ = stopped.changed() => Wake::Stop,
             changed = state.changed() => if changed.is_err() { Wake::Stop } else { Wake::Mapping },
-            _ = votes.changed() => Wake::Vote,
         };
         match wake {
             Wake::Stop => break,
@@ -216,7 +210,6 @@ async fn run<F, Fut>(
                 }
                 mapping::State::Pending | mapping::State::Unavailable(_) => episode = None,
             },
-            Wake::Vote => {}
         }
     }
     if let Some(chain) = chain.take() {

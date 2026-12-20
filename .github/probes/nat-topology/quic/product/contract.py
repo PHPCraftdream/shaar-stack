@@ -29,7 +29,7 @@ MAPPED = {**DNAT, "net": "mapped", "nat": "cone", "norelay": True, "dht_observed
           "ygg_client_blocked": True}
 # Chain group (leaf D): the same relay-less stateful cone pair, but the Server sits one hop deeper behind inner router R1,
 # which sits behind outer router R2 (203.0.113.2) on its own 10.0.3.0/24 link; the Client side is unchanged. "gateway" is
-# the OUTER router's answer and "chain" names the (R1, R2) responder profiles ("none" = true silence). The signed record
+# the OUTER router's answer and "chain" names the (R1, R2) responder profiles ("none" = true silence: no socket, no answer). The signed record
 # carries the outer tuple only when the whole chain is mapped. No DHT vote stamping: the mapping comes from the gateways.
 CHAIN = {**DNAT, "net": "mapped", "nat": "cone", "norelay": True, "publish": "plain", "ygg_client_blocked": True,
          "server_ns": "srv"}
@@ -134,10 +134,8 @@ CASES = {
                         "target_accepts": 1, "client_exit": 1, "client2_exit": 0},
 }
 CHAIN_CASES = ("chain-full-signal", "chain-hop2-natpmp-only", "chain-hop2-refused-signal", "chain-hop2-silent-signal")
-# "srv" is the chain group's Server S behind the two serial Server-side routers (leaf D).
 IPS = {"wan": "203.0.113.10", "rtr_a_wan": "203.0.113.1", "rtr_b_wan": "203.0.113.2",
-       "rtr_off_wan": "203.0.113.3", "host_a": "10.0.1.2", "host_b": "10.0.2.2", "host_off": "10.0.3.2",
-       "srv": "10.0.4.2"}
+       "rtr_off_wan": "203.0.113.3", "host_a": "10.0.1.2", "host_b": "10.0.2.2", "host_off": "10.0.3.2"}
 SUFFIXES = {"wan": "wan", "host_a": "host-a", "host_b": "host-b", "rtr_a": "rtr-a",
             "rtr_b": "rtr-b", "host_off": "host-off", "rtr_off": "rtr-off"}
 IP_KEYS = {"rtr_a": "rtr_a_wan", "rtr_b": "rtr_b_wan"}
@@ -156,6 +154,10 @@ CHAIN_GATEWAYS = {"rtr_b": ("10.0.3.1", "203.0.113.2", "10.0.3.2"), "rtr_c": ("1
 # starts no responder at all, `pcp`/`natpmp` grant.
 CHAIN_GATEWAY_MODES = {"pcp": "grant", "natpmp": "grant", "refuse": "refuse", "none": "grant"}
 CHAIN_GATEWAY_PROTOCOLS = {"pcp": "pcp", "natpmp": "natpmp", "refuse": "pcp", "none": "none"}
+# The Server's chain walk (leaf TRACE-2) probes far third-party addresses with TTL-limited UDP datagrams to port 53; they
+# expire inside the owned world. They are the only traffic the observation oracle tolerates toward a destination outside
+# the owned set: at most 4 probes (TTL 2 to 5) per walk and 4 walks per process.
+TRACE_PROBE_CAP = 16
 # Shifted-port leaf (fixture only): the granted external port q of the shifted case (deliberately below the product's
 # fixed PCP external range that starts at 30000, so q can never equal the Server's own port choice of that range) and
 # the documentation-range address the shifted PCP response REPORTS. V (203.0.113.2, Router-B WAN) stays the DNAT match;
@@ -206,8 +208,8 @@ def require(condition, message):
 
 
 def ip_for(namespace):
-    """Address a product binds in an owned namespace; router namespaces use their WAN-segment address."""
-    return IPS[IP_KEYS.get(namespace, namespace)]
+    """Address a product binds in an owned namespace; routers use their WAN-segment address, the chain Server reads CHAIN_IPS."""
+    return (CHAIN_IPS if namespace == "srv" else IPS)[IP_KEYS.get(namespace, namespace)]
 
 
 def client_ns(spec):
@@ -361,7 +363,7 @@ def validate_publication(event, nonce, server_key, sealed=False):
         # addresses appears in its real bytes, neither as text nor as octets.
         require(event.get("sealed") is True and addresses == [], "the encrypted publication is not a sealed record without plain addresses")
         raw = bytes.fromhex(envelope)
-        for value in IPS.values():
+        for value in {**IPS, **CHAIN_IPS}.values():
             octets = bytes(int(part) for part in value.split("."))
             require(value.encode("ascii") not in raw and octets not in raw, "an owned address appears in the sealed record")
         return event

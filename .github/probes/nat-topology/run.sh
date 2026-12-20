@@ -497,98 +497,113 @@ command -v python3 >/dev/null 2>&1 || die "python3 not available"
 command -v iptables >/dev/null 2>&1 || command -v nft >/dev/null 2>&1 \
   || die "need iptables or nft"
 
-# --- topology (documentation-range IPs, fixture-only) --------------------------
-WAN_IP="203.0.113.10"; RA_WAN="203.0.113.1"; RB_WAN="203.0.113.2"
-RO_WAN="203.0.113.3"
-A_IP="10.0.1.2"; B_IP="10.0.2.2"; OFF_IP="10.0.3.2"
-
-addns "$NS_WAN"
-addns "$NS_A"
-addns "$NS_B"
-# Exact late-setup injection: ONLY immediately after exactly the three
-# namespaces wan/host-a/host-b were created, with an explicit phase/reason
-# recorded for the cleanup evidence. A generic namespace failure elsewhere
-# must NOT produce this exact injected signature.
-if [ "$FAULT_INJECT_SETUP" = "1" ]; then
-  if [ "${#NS_CREATED[@]}" -eq 3 ] \
-     && [ "${NS_CREATED[0]}" = "$NS_WAN" ] \
-     && [ "${NS_CREATED[1]}" = "$NS_A" ] \
-     && [ "${NS_CREATED[2]}" = "$NS_B" ]; then
-    SETUP_PHASE="setup-injected"
-    SETUP_REASON="injected setup failure after three namespaces"
-    echo "fault injection: $SETUP_REASON (wan/host-a/host-b exist)"
-    exit 1  # EXIT trap must remove exactly the 3 created namespaces
-  fi
-  # Wrong creation state for injection: fail with the generic signature so
-  # the setup-fault validator cannot mistake it for the injected case.
-  echo "fault injection precondition failed (created != wan/host-a/host-b)" >&2
-  exit 1
+# Chain group (leaf D): the four serial-NAT product cases build the six-namespace
+# chain plan (quic/chain_topo.sh, through the tracked addns/mkveth helpers, so
+# cleanup still removes exactly what this run created). The three cleanup
+# controls run case native-signal and keep the base topology below unchanged.
+CHAIN_MODE=0
+case "${FIXTURE_PRODUCT_CASE:-}" in
+  chain-full-signal|chain-hop2-natpmp-only|chain-hop2-refused-signal|chain-hop2-silent-signal) CHAIN_MODE=1 ;;
+esac
+if [ "$CHAIN_MODE" = "1" ]; then
+  . "$HERE/quic/chain_topo.sh"
+  chain_build
 fi
-addns "$NS_RA"
-addns "$NS_RB"
-addns "$NS_HOFF"
-addns "$NS_ROFF"
 
-mkveth "$IF_W0" "$IF_RA0" "$NS_WAN" "$NS_RA"
-mkveth "$IF_W1" "$IF_RB0" "$NS_WAN" "$NS_RB"
-mkveth "$IF_W2" "$IF_RO0" "$NS_WAN" "$NS_ROFF"
-mkveth "$IF_HA" "$IF_RA1" "$NS_A" "$NS_RA"
-mkveth "$IF_HB" "$IF_RB1" "$NS_B" "$NS_RB"
-mkveth "$IF_HO" "$IF_RO1" "$NS_HOFF" "$NS_ROFF"
+if [ "$CHAIN_MODE" != "1" ]; then
+# --- topology (documentation-range IPs, fixture-only) --------------------------
+  WAN_IP="203.0.113.10"; RA_WAN="203.0.113.1"; RB_WAN="203.0.113.2"
+  RO_WAN="203.0.113.3"
+  A_IP="10.0.1.2"; B_IP="10.0.2.2"; OFF_IP="10.0.3.2"
 
-# wan segment: one shared L2 bridge carrying all three router WAN ends so
-# that replies reach rtr-b/rtr-off without depending on wan-ns forwarding.
-ip -n "$NS_WAN" link add "$BR_WAN" type bridge
-ip -n "$NS_WAN" link set "$BR_WAN" up
-ip -n "$NS_WAN" link set "$IF_W0" master "$BR_WAN"
-ip -n "$NS_WAN" link set "$IF_W1" master "$BR_WAN"
-ip -n "$NS_WAN" link set "$IF_W2" master "$BR_WAN"
-ip -n "$NS_WAN" addr add "$WAN_IP"/24 dev "$BR_WAN"
-# ALL owned endpoints in the wan namespace are brought up exactly once.
-ip -n "$NS_WAN" link set "$IF_W0" up
-ip -n "$NS_WAN" link set "$IF_W1" up
-ip -n "$NS_WAN" link set "$IF_W2" up
-ip -n "$NS_RA" addr add "$RA_WAN"/24 dev "$IF_RA0"
-ip -n "$NS_RA" link set "$IF_RA0" up
-ip -n "$NS_RB" addr add "$RB_WAN"/24 dev "$IF_RB0"
-ip -n "$NS_RB" link set "$IF_RB0" up
-ip -n "$NS_ROFF" addr add "$RO_WAN"/24 dev "$IF_RO0"
-ip -n "$NS_ROFF" link set "$IF_RO0" up
-# lan segments
-ip -n "$NS_RA" addr add 10.0.1.1/24 dev "$IF_RA1"
-ip -n "$NS_RA" link set "$IF_RA1" up
-ip -n "$NS_RB" addr add 10.0.2.1/24 dev "$IF_RB1"
-ip -n "$NS_RB" link set "$IF_RB1" up
-ip -n "$NS_ROFF" addr add 10.0.3.1/24 dev "$IF_RO1"
-ip -n "$NS_ROFF" link set "$IF_RO1" up
-ip -n "$NS_A" addr add "$A_IP"/24 dev "$IF_HA"
-ip -n "$NS_A" link set "$IF_HA" up
-ip -n "$NS_B" addr add "$B_IP"/24 dev "$IF_HB"
-ip -n "$NS_B" link set "$IF_HB" up
-ip -n "$NS_HOFF" addr add "$OFF_IP"/24 dev "$IF_HO"
-ip -n "$NS_HOFF" link set "$IF_HO" up
-# loopbacks up + default routes toward each host's router
-for ns in "$NS_WAN" "$NS_A" "$NS_B" "$NS_RA" "$NS_RB" "$NS_HOFF" "$NS_ROFF"; do
-  ip -n "$ns" link set lo up
-done
-ip -n "$NS_A" route add default via 10.0.1.1
-ip -n "$NS_B" route add default via 10.0.2.1
-ip -n "$NS_HOFF" route add default via 10.0.3.1
-ip -n "$NS_RA" route add default via "$WAN_IP"
-ip -n "$NS_RB" route add default via "$WAN_IP"
-ip -n "$NS_ROFF" route add default via "$WAN_IP"
+  addns "$NS_WAN"
+  addns "$NS_A"
+  addns "$NS_B"
+  # Exact late-setup injection: ONLY immediately after exactly the three
+  # namespaces wan/host-a/host-b were created, with an explicit phase/reason
+  # recorded for the cleanup evidence. A generic namespace failure elsewhere
+  # must NOT produce this exact injected signature.
+  if [ "$FAULT_INJECT_SETUP" = "1" ]; then
+    if [ "${#NS_CREATED[@]}" -eq 3 ] \
+       && [ "${NS_CREATED[0]}" = "$NS_WAN" ] \
+       && [ "${NS_CREATED[1]}" = "$NS_A" ] \
+       && [ "${NS_CREATED[2]}" = "$NS_B" ]; then
+      SETUP_PHASE="setup-injected"
+      SETUP_REASON="injected setup failure after three namespaces"
+      echo "fault injection: $SETUP_REASON (wan/host-a/host-b exist)"
+      exit 1  # EXIT trap must remove exactly the 3 created namespaces
+    fi
+    # Wrong creation state for injection: fail with the generic signature so
+    # the setup-fault validator cannot mistake it for the injected case.
+    echo "fault injection precondition failed (created != wan/host-a/host-b)" >&2
+    exit 1
+  fi
+  addns "$NS_RA"
+  addns "$NS_RB"
+  addns "$NS_HOFF"
+  addns "$NS_ROFF"
 
-# Forwarding: ON only in the NAT routers; EXPLICITLY verified OFF in rtr-off.
-ip netns exec "$NS_RA" sysctl -q -w net.ipv4.ip_forward=1
-ip netns exec "$NS_RB" sysctl -q -w net.ipv4.ip_forward=1
-ip netns exec "$NS_ROFF" sysctl -q -w net.ipv4.ip_forward=0
-[ "$(ip netns exec "$NS_ROFF" sysctl -n net.ipv4.ip_forward)" = "0" ] \
-  || die "rtr-off ip_forward readback is not 0"
+  mkveth "$IF_W0" "$IF_RA0" "$NS_WAN" "$NS_RA"
+  mkveth "$IF_W1" "$IF_RB0" "$NS_WAN" "$NS_RB"
+  mkveth "$IF_W2" "$IF_RO0" "$NS_WAN" "$NS_ROFF"
+  mkveth "$IF_HA" "$IF_RA1" "$NS_A" "$NS_RA"
+  mkveth "$IF_HB" "$IF_RB1" "$NS_B" "$NS_RB"
+  mkveth "$IF_HO" "$IF_RO1" "$NS_HOFF" "$NS_ROFF"
 
-# Product cases install their own TCP/UDP NAT and path rules in the controller.
-if [ -z "${FIXTURE_PRODUCT_CASE:-}" ]; then
-  setup_nat "$NS_RA" "$IF_RA0" 10.0.1.0/24
-  setup_nat "$NS_RB" "$IF_RB0" 10.0.2.0/24
+  # wan segment: one shared L2 bridge carrying all three router WAN ends so
+  # that replies reach rtr-b/rtr-off without depending on wan-ns forwarding.
+  ip -n "$NS_WAN" link add "$BR_WAN" type bridge
+  ip -n "$NS_WAN" link set "$BR_WAN" up
+  ip -n "$NS_WAN" link set "$IF_W0" master "$BR_WAN"
+  ip -n "$NS_WAN" link set "$IF_W1" master "$BR_WAN"
+  ip -n "$NS_WAN" link set "$IF_W2" master "$BR_WAN"
+  ip -n "$NS_WAN" addr add "$WAN_IP"/24 dev "$BR_WAN"
+  # ALL owned endpoints in the wan namespace are brought up exactly once.
+  ip -n "$NS_WAN" link set "$IF_W0" up
+  ip -n "$NS_WAN" link set "$IF_W1" up
+  ip -n "$NS_WAN" link set "$IF_W2" up
+  ip -n "$NS_RA" addr add "$RA_WAN"/24 dev "$IF_RA0"
+  ip -n "$NS_RA" link set "$IF_RA0" up
+  ip -n "$NS_RB" addr add "$RB_WAN"/24 dev "$IF_RB0"
+  ip -n "$NS_RB" link set "$IF_RB0" up
+  ip -n "$NS_ROFF" addr add "$RO_WAN"/24 dev "$IF_RO0"
+  ip -n "$NS_ROFF" link set "$IF_RO0" up
+  # lan segments
+  ip -n "$NS_RA" addr add 10.0.1.1/24 dev "$IF_RA1"
+  ip -n "$NS_RA" link set "$IF_RA1" up
+  ip -n "$NS_RB" addr add 10.0.2.1/24 dev "$IF_RB1"
+  ip -n "$NS_RB" link set "$IF_RB1" up
+  ip -n "$NS_ROFF" addr add 10.0.3.1/24 dev "$IF_RO1"
+  ip -n "$NS_ROFF" link set "$IF_RO1" up
+  ip -n "$NS_A" addr add "$A_IP"/24 dev "$IF_HA"
+  ip -n "$NS_A" link set "$IF_HA" up
+  ip -n "$NS_B" addr add "$B_IP"/24 dev "$IF_HB"
+  ip -n "$NS_B" link set "$IF_HB" up
+  ip -n "$NS_HOFF" addr add "$OFF_IP"/24 dev "$IF_HO"
+  ip -n "$NS_HOFF" link set "$IF_HO" up
+  # loopbacks up + default routes toward each host's router
+  for ns in "$NS_WAN" "$NS_A" "$NS_B" "$NS_RA" "$NS_RB" "$NS_HOFF" "$NS_ROFF"; do
+    ip -n "$ns" link set lo up
+  done
+  ip -n "$NS_A" route add default via 10.0.1.1
+  ip -n "$NS_B" route add default via 10.0.2.1
+  ip -n "$NS_HOFF" route add default via 10.0.3.1
+  ip -n "$NS_RA" route add default via "$WAN_IP"
+  ip -n "$NS_RB" route add default via "$WAN_IP"
+  ip -n "$NS_ROFF" route add default via "$WAN_IP"
+
+  # Forwarding: ON only in the NAT routers; EXPLICITLY verified OFF in rtr-off.
+  ip netns exec "$NS_RA" sysctl -q -w net.ipv4.ip_forward=1
+  ip netns exec "$NS_RB" sysctl -q -w net.ipv4.ip_forward=1
+  ip netns exec "$NS_ROFF" sysctl -q -w net.ipv4.ip_forward=0
+  [ "$(ip netns exec "$NS_ROFF" sysctl -n net.ipv4.ip_forward)" = "0" ] \
+    || die "rtr-off ip_forward readback is not 0"
+
+  # Product cases install their own TCP/UDP NAT and path rules in the controller.
+  if [ -z "${FIXTURE_PRODUCT_CASE:-}" ]; then
+    setup_nat "$NS_RA" "$IF_RA0" 10.0.1.0/24
+    setup_nat "$NS_RB" "$IF_RB0" 10.0.2.0/24
+  fi
 fi
 
 # --- hand the full topology to fixture.py (no hardcoded names there) -----------
@@ -598,8 +613,9 @@ FIXTURE_CONFIG="$(RUN_DIR="$RUN_DIR" NONCE="$NONCE" PREFIX="$PREFIX" \
   TOK_A="$TOK_A" TOK_B="$TOK_B" TOK_WRONG="$TOK_WRONG" TOK_TUPLE="$TOK_TUPLE" TOK_OFF="$TOK_OFF" \
   NS_WAN="$NS_WAN" NS_A="$NS_A" NS_B="$NS_B" NS_RA="$NS_RA" NS_RB="$NS_RB" \
   NS_HOFF="$NS_HOFF" NS_ROFF="$NS_ROFF" \
-  WAN_IP="$WAN_IP" RA_WAN="$RA_WAN" RB_WAN="$RB_WAN" RO_WAN="$RO_WAN" \
-  A_IP="$A_IP" B_IP="$B_IP" OFF_IP="$OFF_IP" RUN_PID="$$" \
+  WAN_IP="$WAN_IP" RA_WAN="$RA_WAN" RB_WAN="$RB_WAN" RO_WAN="${RO_WAN:-}" \
+  A_IP="$A_IP" B_IP="${B_IP:-}" OFF_IP="${OFF_IP:-}" RUN_PID="$$" \
+  CHAIN_MODE="$CHAIN_MODE" NS_RC="${NS_RC:-}" NS_SV="${NS_SV:-}" RC_WAN="${RC_WAN:-}" SV_IP="${SV_IP:-}" \
   QUIC_BINARY="${FIXTURE_QUIC_BINARY:-}" QUIC_CASE="${FIXTURE_QUIC_CASE:-positive}" \
   python3 -I -c '
 import json, os
@@ -624,6 +640,12 @@ cfg = {
   "quic_binary": e["QUIC_BINARY"],
   "quic_case": e["QUIC_CASE"],
 }
+if e["CHAIN_MODE"] == "1":
+  # Chain group (leaf D): exactly the chain inventory (contract.CHAIN_SUFFIXES/CHAIN_IPS).
+  cfg["ns"] = {"wan": e["NS_WAN"], "rtr_a": e["NS_RA"], "host_a": e["NS_A"],
+               "rtr_b": e["NS_RB"], "rtr_c": e["NS_RC"], "srv": e["NS_SV"]}
+  cfg["ip"] = {"wan": e["WAN_IP"], "rtr_a_wan": e["RA_WAN"], "rtr_b_wan": e["RB_WAN"],
+               "host_a": e["A_IP"], "rtr_c": e["RC_WAN"], "srv": e["SV_IP"]}
 print(json.dumps(cfg))
 ')"
 export FIXTURE_CONFIG
