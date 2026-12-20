@@ -544,7 +544,7 @@ the owner must authorize one dispatch of the `shifted` group on the exact green 
 of [north star](north-star.md), 2026-12-16): further privileged dispatches on the disposable GitHub-hosted runner need no fresh
 question, each on an exact green source SHA and inside this contract's bounds.
 
-## Chain group, leaf D (owner-reviewed amendment, awaiting its exact-SHA dispatch)
+## Chain group, leaf D (owner-reviewed amendment; dispatched 2026-12-20, all cases passed in run 50650251470)
 
 Status: written as a proposal on the owner decisions of 2026-12-08 point 4 (recursive port mapping is to be built or proven impossible, with the proof delivered in the controlled fixture either way) and 2026-12-16 points 2 and 3 (PORT-CHAIN reopened; the traceroute of the product itself is the next-gateway source; privileged dispatches of the disposable runner stand under the widened permission: no fresh question per dispatch, each on an exact green source SHA, owned namespaces only, 20-minute phase, at most 7 namespaces and at most 64 MiB of forwarded traffic) (decision log of [north star](north-star.md)). This document dispatches nothing. The gate: ordinary unprivileged CI must be green on the exact source SHA first, and the leaves C1 (chain grant client field), C2 (chain keeper) and C3 (publication wiring, including the documentation-range publication exception) must be merged before any dispatch of the `chain` group; the dispatch itself is a `workflow_dispatch` of the `chain` group on that exact SHA, inside the bounds above. No privileged workflow was invoked while writing this leaf.
 
