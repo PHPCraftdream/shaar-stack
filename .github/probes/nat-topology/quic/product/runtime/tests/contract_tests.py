@@ -147,8 +147,8 @@ class ProductContractTests(unittest.TestCase):
         self.assertEqual([entry[2] for entry in phase.GROUPS["chain"] if entry[1] == "product"], list(contract.CHAIN_CASES))
         self.assertEqual((phase.GROUPS["chain"][0], phase.GROUPS["chain"][-2:]), (phase.PLAN[0], phase.PLAN[-2:]))
         allocated = phase.allocated(phase.GROUPS["chain"])
-        self.assertEqual(allocated, 4 * 2 * contract.PRODUCT_QUOTA + 2 * 2 * contract.FAULT_QUOTA)
-        self.assertLessEqual(allocated, 28 * 1024 * 1024)
+        self.assertEqual(allocated, 4 * 3 * contract.PRODUCT_QUOTA + 2 * 2 * contract.FAULT_QUOTA)
+        self.assertLessEqual(allocated, 32 * 1024 * 1024)
 
     def test_new_row_cases_declare_their_flows_exits_and_identities(self):
         cases = contract.CASES

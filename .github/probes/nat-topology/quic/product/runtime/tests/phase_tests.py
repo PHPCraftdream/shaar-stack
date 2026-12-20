@@ -190,7 +190,7 @@ def evidence(case):
                                                   for p, d in ((8, 16), (7, 17), (9, 15))][:len(routers)],
                             "kernel": routers, "observations": observations, "publication": publication,
                             "client_exit": contract.final_client_exit(spec), "identities": identities, **result_extra,
-                            "observe": {router: {name: 0 for name in detector} for router in routers},
+                            "observe": {router: {name: (2 if spec.get("chain") and router == "rtr_c" and name in ("outside_fwd", "udp53") else 0) for name in detector} for router in routers},
                             "observe_calibration": [{"router": router, "detected": dict(detector)} for router in routers],
                             "forwarded_bytes": 2000, "active_seconds": 12.5}}
 
@@ -570,7 +570,7 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(phase.allocated(phase.GROUPS["punch"]), 36 * 1024 * 1024)
         self.assertEqual(phase.allocated(phase.GROUPS["mapped"]), 20 * 1024 * 1024)
         self.assertEqual(phase.allocated(phase.GROUPS["shifted"]), 12 * 1024 * 1024)
-        self.assertEqual(phase.allocated(phase.GROUPS["chain"]), 24 * 1024 * 1024)
+        self.assertEqual(phase.allocated(phase.GROUPS["chain"]), 32 * 1024 * 1024)
         self.assertEqual([entry[2] for entry in phase.GROUPS["chain"] if entry[1] == "product"], list(phase.CHAIN_CASES))
         self.assertEqual([entry[2] for entry in phase.GROUPS["shifted"] if entry[1] == "product"], list(phase.SHIFTED_CASES))
         self.assertEqual([entry[2] for entry in phase.GROUPS["mapped"] if entry[1] == "product"], list(phase.MAPPED_CASES))

@@ -199,6 +199,11 @@ class Run:
                                           for router, host in pairs[:2]]
         if flavor == "cone" and not chain:
             self.ev["punch_control"] = natprobe.punch(self.cfg, self.tools, deadline)
+        if chain:
+            # A later pair probes THROUGH routers calibrated earlier (the rtr_c and srv probes cross rtr_b), so every
+            # observation table starts the case from a fresh zero after the last calibration traffic.
+            for router in network.routers(self.case):
+                observe.rezero(self.cfg, self.tools, router, deadline)
         self.ev["rules"] = [kernel.install_rules(self.cfg, self.tools, router, self.case, ports, self.purpose, deadline)
                             for router in network.routers(self.case)]
         return {router: kernel.snapshot(self.cfg, self.tools, router, deadline) for router in network.routers(self.case)}

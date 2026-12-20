@@ -24,7 +24,9 @@ for _path in (PRODUCT, PRODUCT / "runtime", PRODUCT / "flows"):
     sys.path.insert(0, str(_path))
 import case as runcase  # noqa: E402
 import contract  # noqa: E402
+import controller  # noqa: E402
 import network  # noqa: E402
+import observe  # noqa: E402
 import processes  # noqa: E402
 import verdicts as checks  # noqa: E402
 
@@ -117,7 +119,11 @@ def chain_vector(case):
                  "dropped": 0, "ignored": 0, "active": [], "hits": {"packets": 0, "bytes": 0}}
     counters = {router: {name: {"packets": 0, "bytes": 0} for name in network.COUNTERS}
                 for router in ("rtr_a", "rtr_b", "rtr_c")}
-    result = {"observe": {router: {name: 0 for name in checks.OBSERVE_NAMES} for router in ("rtr_a", "rtr_b", "rtr_c")},
+    # The walk ends at TTL 3 (the WAN host is silent): TTL 2 and 3 cross rtr_c, only TTL 3 passes rtr_b's forward hook.
+    observed = {router: {name: 0 for name in checks.OBSERVE_NAMES} for router in ("rtr_a", "rtr_b", "rtr_c")}
+    observed["rtr_c"].update(outside_fwd=2, udp53=2)
+    observed["rtr_b"].update(outside_fwd=1, udp53=1)
+    result = {"observe": observed,
               "observe_calibration": [{"detected": {"outside_fwd": 2, "outside_out": 2}} for _ in range(3)],
               "nat_calibration": [{"router": router, "flavor": "cone", "kept": 3, "moved": 0} for router in ("rtr_a", "rtr_b")],
               "publication": {"native_addresses": [contract.ip_for("srv") + ":40000"] + (["203.0.113.2:40000"] if granted else [])},
@@ -132,7 +138,9 @@ def chain_vector(case):
 
 CHAIN_MUTATIONS = ("chain-entry", "chain-inner-entry", "chain-inner-recv", "chain-outer-recv", "chain-active",
                    "chain-no-active", "chain-hits", "chain-inner-protocol", "chain-outer-protocol", "chain-inner-events",
-                   "chain-missing-outer", "chain-missing-inner", "chain-observe", "chain-calibration")
+                   "chain-missing-outer", "chain-missing-inner", "chain-observe", "chain-calibration",
+                   "chain-no-walk", "chain-trace-tcp", "chain-trace-other", "chain-trace-cap", "chain-client-outside",
+                   "chain-router-sent")
 
 
 def mutate_chain(case, counters, result, name):
@@ -161,6 +169,18 @@ def mutate_chain(case, counters, result, name):
         del result["observations"]["chain_inner"]
     elif name == "chain-observe":
         del result["observe"]["rtr_c"]
+    elif name == "chain-no-walk":
+        result["observe"]["rtr_c"].update(outside_fwd=0, udp53=0)
+    elif name == "chain-trace-tcp":
+        result["observe"]["rtr_b"]["tcp443"] = 1
+    elif name == "chain-trace-other":
+        result["observe"]["rtr_b"]["outside_fwd"] = 2
+    elif name == "chain-trace-cap":
+        result["observe"]["rtr_c"].update(outside_fwd=contract.TRACE_PROBE_CAP + 1, udp53=contract.TRACE_PROBE_CAP + 1)
+    elif name == "chain-client-outside":
+        result["observe"]["rtr_a"].update(outside_fwd=1, udp53=1)
+    elif name == "chain-router-sent":
+        result["observe"]["rtr_c"]["outside_out"] = 1
     else:
         result["observe_calibration"] = result["observe_calibration"][:2]
 
@@ -472,6 +492,60 @@ class RunShEmittedConfigTests(unittest.TestCase):
         self.assertNotIn("srv", contract.IPS)
         self.assertEqual(contract.ip_for("srv"), contract.CHAIN_IPS["srv"])
         self.assertEqual(contract.ip_for("host_a"), contract.IPS["host_a"])
+
+
+class ChainObservationTests(unittest.TestCase):
+    """Dispatch 2 audit: a later calibration pair probes THROUGH an earlier router, so its table must be renewed."""
+
+    def test_rezero_replaces_a_table_that_a_probe_elsewhere_counted(self):
+        state, calls = {name: 3 for name in observe.COUNTERS}, []
+
+        def checked(argv, deadline, data=None, what="x"):
+            calls.append(what)
+            if what == "observation table removal":
+                state.update({name: 0 for name in observe.COUNTERS})
+            if what == "observation snapshot":
+                return json.dumps({"nftables": [{"counter": {"family": "inet", "table": "snaabbcc_obs", "name": name,
+                                                             "packets": value, "bytes": 0}} for name, value in state.items()]}).encode()
+            return b""
+
+        cfg = {"prefix": "snaabbcc", "ns": {"rtr_b": "snaabbcc-rtr-b"}}
+        tools = {"ip": "/usr/sbin/ip", "nft": "/usr/sbin/nft"}
+        with mock.patch.object(observe.kernel, "checked", checked):
+            self.assertEqual(observe.rezero(cfg, tools, "rtr_b", 0), {name: 0 for name in observe.COUNTERS})
+        self.assertEqual(calls, ["observation table removal", "observation rules install", "observation snapshot"])
+
+    def test_chain_cases_renew_every_table_after_the_last_calibration_traffic_and_base_cases_do_not(self):
+        for case, renewed in (("chain-full-signal", ["rtr_a", "rtr_b", "rtr_c"]), ("native-signal", [])):
+            with self.subTest(case=case):
+                run, order = chain_run(), []
+                run.case, run.spec, run.purpose, run.limit = case, contract.CASES[case], "product", lambda seconds: 99
+
+                def note(label):
+                    return lambda cfg, tools, router, *rest: order.append((label, router)) or {}
+
+                with mock.patch.multiple(runcase.kernel, calibrate_quota=note("quota"), install_rules=note("rules"),
+                                         snapshot=note("snapshot")), \
+                        mock.patch.multiple(runcase.observe, calibrate=note("observe"), rezero=note("rezero")), \
+                        mock.patch.multiple(runcase.natprobe, calibrate=note("nat"), punch=note("punch")):
+                    run.calibrate_and_install({})
+                labels = [label for label, _ in order]
+                self.assertEqual([router for label, router in order if label == "rezero"], renewed)
+                if renewed:
+                    last_traffic = max(index for index, label in enumerate(labels) if label in ("quota", "observe", "nat", "punch"))
+                    self.assertTrue(all(last_traffic < index < labels.index("rules")
+                                        for index, label in enumerate(labels) if label == "rezero"))
+
+    def test_failure_diagnostics_cover_every_router_of_the_case(self):
+        cfg = {"ns": {name: "snaabbcc-" + suffix for name, suffix in contract.CHAIN_SUFFIXES.items()}}
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(controller.kernel, "snapshot", lambda cfg, tools, router, deadline: {"router": router}), \
+                mock.patch.object(controller.kernel, "checked", lambda argv, deadline, data=None, what="x": b"x"), \
+                mock.patch.object(controller.kernel, "conntrack_lines", lambda cfg, tools, router, deadline: ["line"]):
+            root = Path(directory)
+            self.assertEqual(controller.diagnostics(cfg, {"ip": "/usr/sbin/ip"}, root, network.routers("chain-full-signal")), [])
+            self.assertEqual(sorted(path.name for path in root.glob("failure-nft-*.json")),
+                             [f"failure-nft-{router}.json" for router in ("rtr_a", "rtr_b", "rtr_c")])
 
 
 if __name__ == "__main__":

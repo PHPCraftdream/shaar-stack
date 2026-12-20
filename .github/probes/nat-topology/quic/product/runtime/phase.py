@@ -67,9 +67,10 @@ PUNCH_CASES = ("dnat-cone-norelay-signal", "dnat-cone-norelay-standby", "dnat-co
 MAPPED_CASES = ("dnat-mapped-signal", "dnat-mapped-standby", "dnat-mapped-refused-signal")
 # The shifted-port leaf (one product case) is its own dispatch group: 1*2*2 MiB + 2*2*2 MiB = 12 MiB.
 SHIFTED_CASES = ("dnat-mapped-shifted-signal",)
-# The chain group (leaf D): the Server-side serial NAT of depth 2 (inner router R1 behind outer router R2); 4 product
-# cases x 2 routers x 2 MiB plus the two live controls = 24 MiB allocated, inside the amendment's 28 MiB ceiling and the
-# 64 MiB phase bound (the setup-failure control starts no traffic and takes no quota).
+# The chain group (leaf D): the Server-side serial NAT of depth 2 (inner router R1 behind outer router R2); a chain case
+# keeps a quota on THREE routers, so 4 product cases x 3 routers x 2 MiB plus the two live controls (base topology,
+# 2 routers each) = 24 + 8 = 32 MiB allocated, inside the 64 MiB phase bound (the setup-failure control starts no
+# traffic and takes no quota).
 CHAIN_CASES = ("chain-full-signal", "chain-hop2-natpmp-only", "chain-hop2-refused-signal", "chain-hop2-silent-signal")
 GROUPS = {"base": PLAN,
           "nat": (PLAN[0], *map(product, NAT_CASES), *PLAN[-2:]),
@@ -81,10 +82,10 @@ GROUPS = {"base": PLAN,
 
 
 def allocated(plan):
-    """Each product case and each live-traffic control gets its own pair of per-router kernel quotas."""
-    products = sum(1 for entry in plan if entry[1] == "product")
+    """Each product case gets one kernel quota per router of its topology, each live-traffic control one pair."""
+    products = sum(len(network.routers(entry[2])) for entry in plan if entry[1] == "product")
     live = sum(1 for entry in plan if entry[1] in ("fixture-fault", "interrupt"))
-    return products * 2 * contract.PRODUCT_QUOTA + live * 2 * contract.FAULT_QUOTA
+    return products * contract.PRODUCT_QUOTA + live * 2 * contract.FAULT_QUOTA
 
 
 PRODUCTS = sum(1 for entry in PLAN if entry[1] == "product")

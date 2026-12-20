@@ -154,6 +154,10 @@ CHAIN_GATEWAYS = {"rtr_b": ("10.0.3.1", "203.0.113.2", "10.0.3.2"), "rtr_c": ("1
 # starts no responder at all, `pcp`/`natpmp` grant.
 CHAIN_GATEWAY_MODES = {"pcp": "grant", "natpmp": "grant", "refuse": "refuse", "none": "grant"}
 CHAIN_GATEWAY_PROTOCOLS = {"pcp": "pcp", "natpmp": "natpmp", "refuse": "pcp", "none": "none"}
+# The Server's chain walk (leaf TRACE-2) probes far third-party addresses with TTL-limited UDP datagrams to port 53; they
+# expire inside the owned world. They are the only traffic the observation oracle tolerates toward a destination outside
+# the owned set: at most 4 probes (TTL 2 to 5) per walk and 4 walks per process.
+TRACE_PROBE_CAP = 16
 # Shifted-port leaf (fixture only): the granted external port q of the shifted case (deliberately below the product's
 # fixed PCP external range that starts at 30000, so q can never equal the Server's own port choice of that range) and
 # the documentation-range address the shifted PCP response REPORTS. V (203.0.113.2, Router-B WAN) stays the DNAT match;
