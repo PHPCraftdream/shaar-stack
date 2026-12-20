@@ -151,10 +151,27 @@ pub(crate) async fn next_gateway(
     }
     let seconds = u32::try_from(lifetime.as_secs()).unwrap_or(u32::MAX);
     let mut spend = Spend::default();
+    // Each UDP protocol gets a third of the window: PCP the first, NAT-PMP the
+    // second; an attempt that ends early hands its unused time on, and UPnP
+    // keeps whatever is left until the shared deadline.
+    let started = Instant::now();
+    let third = budget
+        .deadline
+        .checked_duration_since(started)
+        .unwrap_or(Duration::ZERO)
+        / 3;
+    let pcp_budget = AttemptBudget {
+        deadline: started + third,
+        ..budget
+    };
+    let natpmp_budget = AttemptBudget {
+        deadline: started + third + third,
+        ..budget
+    };
     // PCP first: the client field claims A while the datagram leaves from the
     // host's own address, which R1 translates to A on the transit link.
     let request = request::pcp(outer.client, &nonce, p1, port, seconds);
-    match attempt_udp(&socket, &request, &budget, &mut spend, |bytes| {
+    match attempt_udp(&socket, &request, &pcp_budget, &mut spend, |bytes| {
         pcp::decode(bytes, &nonce, p1)
     })
     .await
@@ -176,7 +193,7 @@ pub(crate) async fn next_gateway(
     // NAT-PMP carries no client field: its internal address is the packet
     // source after R1's translation, so only the internal port field is p1.
     let request = request::natpmp(p1, port, seconds);
-    match attempt_udp(&socket, &request, &budget, &mut spend, |bytes| {
+    match attempt_udp(&socket, &request, &natpmp_budget, &mut spend, |bytes| {
         natpmp::decode_map(bytes, p1)
     })
     .await

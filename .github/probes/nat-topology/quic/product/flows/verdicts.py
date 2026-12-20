@@ -285,6 +285,19 @@ def shifted_gateway(spec, counters, result, gateway, ops):
     contract.require(contract.ROUTE_LINE in lines and "path=native" in lines[contract.ROUTE_LINE], "Client log lacks the native route line")
 
 
+def server_chain_lines(spec, result):
+    """Leaf D: the Server's own typed outcome line names why the chain closed; every other outcome token is forbidden."""
+    expected = contract.chain_expected_line(spec)
+    contract.require(expected is not None, "chain specification lacks a declared Server outcome line")
+    lines = (result.get("markers") or {}).get("server_lines") or {}
+    contract.require(type(lines) is dict and expected in lines and type(lines[expected]) is str
+                     and expected in lines[expected],
+                     f"Server log lacks the expected chain outcome line: {expected}")
+    for token in contract.chain_forbidden_tokens(expected):
+        contract.require(token not in lines and not any(token in line for line in lines.values() if type(line) is str),
+                         f"Server log carries a forbidden chain outcome token: {token}")
+
+
 def chain(spec, counters, result):
     """Leaf D: the Server-side serial NAT of depth 2. A granted chain publishes the outer tuple (address AND port
     together as ONE record entry) and shows DNAT hits and translated UDP at BOTH Server-side routers; a refused or
@@ -298,6 +311,7 @@ def chain(spec, counters, result):
                      "chain gateway receipts missing, of another mode, or lost events")
     contract.require(packets(counters, "rtr_a", "ygg_tcp") == 0, "Ygg TCP carried traffic although it was denied")
     nat_mapping(result, "cone")
+    server_chain_lines(spec, result)
     for receipt, expected in ((outer, contract.CHAIN_GATEWAY_PROTOCOLS[spec["chain"][1]]),
                               (inner, contract.CHAIN_GATEWAY_PROTOCOLS[spec["chain"][0]])):
         contract.require(receipt.get("protocol", "pcp") == expected, "a chain gateway answered the wrong protocol family")

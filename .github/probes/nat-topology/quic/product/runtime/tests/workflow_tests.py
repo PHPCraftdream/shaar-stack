@@ -94,6 +94,8 @@ def chain_evidence(spec, routers, observations, publication, result_extra):
     else:
         routers["rtr_c"]["counters"]["peer_recv"]["packets"] = 6
     observations["gateway"], observations["chain_inner"] = outer, inner
+    expected_line = contract.chain_expected_line(spec)
+    result_extra.setdefault("markers", {})["server_lines"] = {expected_line: expected_line}
 
 
 def grant_receipt(protocol):
@@ -123,16 +125,19 @@ def chain_vector(case):
     observed = {router: {name: 0 for name in checks.OBSERVE_NAMES} for router in ("rtr_a", "rtr_b", "rtr_c")}
     observed["rtr_c"].update(outside_fwd=2, udp53=2)
     observed["rtr_b"].update(outside_fwd=1, udp53=1)
+    expected_line = contract.chain_expected_line(spec)
+    markers = {"server_lines": {expected_line: expected_line}}
     result = {"observe": observed,
               "observe_calibration": [{"detected": {"outside_fwd": 2, "outside_out": 2}} for _ in range(3)],
               "nat_calibration": [{"router": router, "flavor": "cone", "kept": 3, "moved": 0} for router in ("rtr_a", "rtr_b")],
               "publication": {"native_addresses": [contract.ip_for("srv") + ":40000"] + (["203.0.113.2:40000"] if granted else [])},
-              "observations": {"gateway": outer, "chain_inner": inner}}
+              "observations": {"gateway": outer, "chain_inner": inner},
+              "markers": markers}
     if granted:
         counters["rtr_a"]["peer_sent"]["packets"] = 5
         counters["rtr_b"]["peer_recv"]["packets"] = 6
         counters["rtr_c"]["peer_recv"]["packets"] = 6
-        result["markers"] = {"client_lines": {contract.ROUTE_LINE: contract.ROUTE_LINE + " via 203.0.113.2"}}
+        markers["client_lines"] = {contract.ROUTE_LINE: contract.ROUTE_LINE + " via 203.0.113.2"}
     return counters, result
 
 
@@ -140,11 +145,23 @@ CHAIN_MUTATIONS = ("chain-entry", "chain-inner-entry", "chain-inner-recv", "chai
                    "chain-no-active", "chain-hits", "chain-inner-protocol", "chain-outer-protocol", "chain-inner-events",
                    "chain-missing-outer", "chain-missing-inner", "chain-observe", "chain-calibration",
                    "chain-no-walk", "chain-trace-tcp", "chain-trace-other", "chain-trace-cap", "chain-client-outside",
-                   "chain-router-sent")
+                   "chain-router-sent", "chain-marker-wrong-token", "chain-marker-missing",
+                   "chain-marker-mapped-in-closed", "chain-marker-foreign-in-granted")
+
+
+# Marker mutations that exist only on one side of the granted/closed split; every other name applies to every case.
+CHAIN_SIDED_MUTATIONS = {"chain-marker-mapped-in-closed": False, "chain-marker-foreign-in-granted": True}
+
+
+def chain_mutation_applies(case, name):
+    """Whether a named mutation targets this chain case's side of the verdict split."""
+    side = CHAIN_SIDED_MUTATIONS.get(name)
+    granted = contract.CASES[case]["chain"][1] not in ("none", "refuse")
+    return True if side is None else granted == side
 
 
 def mutate_chain(case, counters, result, name):
-    """One single-field breakage of the chain oracle; every name must fail every chain case."""
+    """One single-field breakage of the chain oracle; every name must fail every chain case it applies to."""
     granted = contract.CASES[case]["chain"][1] not in ("none", "refuse")
     outer, inner = result["observations"]["gateway"], result["observations"]["chain_inner"]
     if name == "chain-entry":
@@ -181,6 +198,17 @@ def mutate_chain(case, counters, result, name):
         result["observe"]["rtr_a"].update(outside_fwd=1, udp53=1)
     elif name == "chain-router-sent":
         result["observe"]["rtr_c"]["outside_out"] = 1
+    elif name == "chain-marker-wrong-token":
+        expected = contract.chain_expected_line(contract.CASES[case])
+        wrong = contract.CHAIN_MAPPED if expected != contract.CHAIN_MAPPED else contract.CHAIN_REFUSED_PCP_2
+        del result["markers"]["server_lines"][expected]
+        result["markers"]["server_lines"][wrong] = wrong
+    elif name == "chain-marker-missing":
+        del result["markers"]["server_lines"][contract.chain_expected_line(contract.CASES[case])]
+    elif name == "chain-marker-mapped-in-closed":
+        result["markers"]["server_lines"][contract.CHAIN_MAPPED] = contract.CHAIN_MAPPED
+    elif name == "chain-marker-foreign-in-granted":
+        result["markers"]["server_lines"][contract.CHAIN_REFUSED_PCP_2] = contract.CHAIN_REFUSED_PCP_2
     else:
         result["observe_calibration"] = result["observe_calibration"][:2]
 
@@ -290,9 +318,11 @@ class ChainOracleTests(unittest.TestCase):
     def test_each_chain_case_passes_only_on_its_exact_receipts(self):
         for case in contract.CHAIN_CASES:
             counters, result = chain_vector(case)
+            names = [name for name in CHAIN_MUTATIONS if chain_mutation_applies(case, name)]
+            self.assertEqual(len(names), len(CHAIN_MUTATIONS) - 1, case)
             with self.subTest(case=case):
                 checks.verify_class(contract.CASES[case], copy.deepcopy(result), copy.deepcopy(counters))
-                for name in CHAIN_MUTATIONS:
+                for name in names:
                     broken_result, broken_counters = copy.deepcopy(result), copy.deepcopy(counters)
                     mutate_chain(case, broken_counters, broken_result, name)
                     with self.subTest(mutation=name), self.assertRaises((ValueError, KeyError, TypeError)):
@@ -310,9 +340,59 @@ class ChainOracleTests(unittest.TestCase):
         muted = copy.deepcopy(refused)
         muted["observations"]["gateway"] = dict(muted["observations"]["gateway"], events=[], protocol="none", mode="grant")
         del muted["observations"]["gateway"]["hits"]
+        muted["markers"] = copy.deepcopy(silent["markers"])
         checks.verify_class(contract.CASES["chain-hop2-silent-signal"], muted, copy.deepcopy(counters))
         with self.assertRaises(ValueError):
             checks.verify_class(contract.CASES["chain-hop2-silent-signal"], copy.deepcopy(refused), copy.deepcopy(counters))
+
+
+class ChainMarkerTests(unittest.TestCase):
+    """Leaf CHAIN-MARKER: the Server's typed outcome line is the chain verdict's own evidence."""
+
+    def test_chain_cases_declare_expected_server_lines_and_other_outcome_tokens(self):
+        self.assertEqual(contract.CHAIN_SERVER_LINES, {
+            "chain-full-signal": "shaar: chain outcome=mapped",
+            "chain-hop2-natpmp-only": "shaar: chain outcome=mapped",
+            "chain-hop2-refused-signal": "shaar: chain outcome=refused protocol=pcp code=2",
+            "chain-hop2-silent-signal": "shaar: chain outcome=silent-hop"})
+        self.assertEqual(set(contract.CHAIN_SERVER_LINES), set(contract.CHAIN_CASES))
+        for case in contract.CHAIN_CASES:
+            spec = contract.CASES[case]
+            expected = contract.CHAIN_SERVER_LINES[case]
+            needles = contract.chain_server_needles(spec)
+            self.assertEqual((contract.chain_expected_line(spec), needles[0]), (expected, expected))
+            self.assertTrue(all(token not in expected for token in needles[1:]))
+            self.assertEqual(len(set(needles)), len(needles))
+        self.assertIsNone(contract.chain_expected_line(contract.CASES["native-signal"]))
+        self.assertEqual(contract.chain_server_needles(contract.CASES["native-signal"]), ())
+
+    def collector(self, case):
+        run = object.__new__(runcase.Run)
+        run.case, run.spec, run.hard, run.ev = case, contract.CASES[case], time.monotonic() + 60, {"markers": {}}
+        run.limit = lambda seconds: run.hard
+        run.sup = mock.Mock()
+        return run
+
+    def test_collect_server_lines_waits_for_the_expected_line_then_reads_captured_forbidden_lines(self):
+        run = self.collector("chain-hop2-silent-signal")
+        forbidden_line = "shaar: chain outcome=refused protocol=pcp code=2"
+        run.server = types.SimpleNamespace(markers={contract.CHAIN_SILENT.encode("ascii"): contract.CHAIN_SILENT,
+                                                    b"outcome=refused": forbidden_line, b"outcome=mapped": None})
+        run.sup.mark.return_value = contract.CHAIN_SILENT
+        run.collect_server_lines()
+        self.assertEqual(run.ev["markers"]["server_lines"], {contract.CHAIN_SILENT: contract.CHAIN_SILENT,
+                                                             "outcome=refused": forbidden_line})
+        run.sup.mark.assert_called_once_with(run.server, contract.CHAIN_SILENT.encode("ascii"), run.hard)
+        idle = self.collector("native-signal")
+        idle.server = mock.Mock()
+        idle.collect_server_lines()
+        self.assertEqual(idle.ev["markers"], {})
+        idle.sup.mark.assert_not_called()
+        missing = self.collector("chain-hop2-silent-signal")
+        missing.server = types.SimpleNamespace(markers={})
+        missing.sup.mark.side_effect = RuntimeError("owned child ended before marker: server rc=0")
+        with self.assertRaisesRegex(RuntimeError, "ended before marker"):
+            missing.collect_server_lines()
 
 
 class MatrixWorkflowTests(unittest.TestCase):
