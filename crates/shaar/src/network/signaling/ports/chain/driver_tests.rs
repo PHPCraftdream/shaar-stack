@@ -66,6 +66,37 @@ fn natpmp_only(request: &[u8]) -> Vec<Vec<u8>> {
     }
 }
 
+/// Speaks NAT-PMP only and ignores PCP: a router that drops unknown UDP/5351.
+fn natpmp_with_silent_pcp(request: &[u8]) -> Vec<Vec<u8>> {
+    if is_pcp(request) {
+        Vec::new()
+    } else if request.len() == 2 {
+        vec![natpmp_external_answer()]
+    } else {
+        vec![natpmp_map_answer(request, 0, 50_002)]
+    }
+}
+
+/// The production budget's shape with a scaled first wait: 16 datagrams, 4096
+/// bytes, and one window of eight first waits.
+fn production_budget(contact: (SocketAddr, SocketAddr), first_wait: Duration) -> AttemptBudget {
+    AttemptBudget {
+        max_packets: 16,
+        max_out_bytes: 4096,
+        first_wait,
+        deadline: Instant::now() + first_wait * 8,
+        contact: Some(contact),
+    }
+}
+
+/// The NAT-PMP map requests among the recorded datagrams (version 0, 12 bytes).
+fn natpmp_maps(requests: &[Vec<u8>]) -> usize {
+    requests
+        .iter()
+        .filter(|request| request.first() == Some(&0) && request.len() == 12)
+        .count()
+}
+
 /// A gateway on the loopback that records every datagram and answers with the
 /// datagrams `reply_of` returns. With `spoof`, the answers leave from another
 /// socket, so the driver's connected socket never receives them.
@@ -225,6 +256,12 @@ async fn a_refused_outer_request_reports_refused_and_stops() {
 async fn a_reply_from_a_foreign_source_is_ignored() {
     // The replies leave from another socket, so the driver's connected socket drops them.
     let gateway = fake(|request| vec![pcp_answer(request, 0, 50_003)], true).await;
+    // The UPnP leg of the last third searches a silent registered endpoint.
+    let silent = igd_fake::start(Script {
+        ssdp_answers: false,
+        ..Script::standard()
+    })
+    .await;
     let outcome = next_gateway(
         first_gateway(),
         &live_inner(),
@@ -233,6 +270,7 @@ async fn a_reply_from_a_foreign_source_is_ignored() {
         LIFETIME,
         AttemptBudget {
             deadline: Instant::now() + Duration::from_millis(50),
+            contact: Some((gateway.address, silent.ssdp)),
             ..budget_at(&gateway, Duration::from_millis(2), 1, 64, 4096)
         },
         NONCE,
@@ -532,4 +570,119 @@ async fn a_silent_udp_hop_falls_through_to_upnp_which_names_the_predecessor() {
     // router sees).
     assert_eq!(grants[0].client, IpAddr::V4(Ipv4Addr::LOCALHOST));
     assert_eq!(grants[1].client, IpAddr::V4(A));
+}
+
+#[tokio::test]
+async fn a_hop_silent_to_pcp_is_mapped_through_natpmp_by_the_production_budget() {
+    let gateway = fake(natpmp_with_silent_pcp, false).await;
+    let outcome = next_gateway(
+        first_gateway(),
+        &live_inner(),
+        PORT,
+        hop(HOP),
+        LIFETIME,
+        production_budget((gateway.address, gateway.address), Duration::from_millis(100)),
+        NONCE,
+    )
+    .await;
+    let ChainOutcome::Mapped { depth, grants } = outcome else {
+        panic!("the NAT-PMP-only outer hop grants: {outcome:?}")
+    };
+    assert_eq!((depth, grants.len()), (2, 2));
+    assert_eq!(grants[1].gateway, SocketAddr::new(IpAddr::V4(HOP), 53_51));
+    let granted = &grants[1].mapping;
+    assert_eq!(granted.protocol, Protocol::NatPmp);
+    assert_eq!((granted.internal_port, granted.external_port), (P1, 50_002));
+    assert_eq!(
+        granted.external_ip,
+        Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)))
+    );
+    let requests = gateway.requests();
+    // With first wait w the PCP sends leave at 0, then w; the next would leave
+    // at 3w, past the 8w/3 slice.
+    assert_eq!(
+        requests.iter().filter(|request| is_pcp(request)).count(),
+        2,
+        "two PCP datagrams fit in the first third"
+    );
+    assert_eq!(natpmp_maps(&requests), 1, "one NAT-PMP map request");
+    assert!(requests.len() <= 16, "the packet budget still bounds it");
+}
+
+#[tokio::test]
+async fn a_hop_silent_to_pcp_and_natpmp_is_a_silent_hop_with_bounded_sends() {
+    let gateway = fake(|_| Vec::new(), false).await;
+    let silent = igd_fake::start(Script {
+        ssdp_answers: false,
+        ..Script::standard()
+    })
+    .await;
+    let outcome = next_gateway(
+        first_gateway(),
+        &live_inner(),
+        PORT,
+        hop(HOP),
+        LIFETIME,
+        production_budget((gateway.address, silent.ssdp), Duration::from_millis(100)),
+        NONCE,
+    )
+    .await;
+    assert_eq!(outcome, ChainOutcome::SilentHop);
+    let requests = gateway.requests();
+    assert_eq!(
+        requests.iter().filter(|request| is_pcp(request)).count(),
+        2,
+        "PCP sends at 0 and w inside 8w/3"
+    );
+    assert_eq!(
+        natpmp_maps(&requests),
+        2,
+        "NAT-PMP sends at 8w/3 and 11w/3 inside 16w/3"
+    );
+    assert!(requests.len() <= 16, "the packet budget still bounds it");
+    assert!(silent.searches() > 0, "UPnP is entered with the last third");
+}
+
+#[tokio::test]
+async fn a_hop_silent_to_udp_is_mapped_through_upnp_by_the_production_budget() {
+    let gateway = fake(|_| Vec::new(), false).await;
+    let igd = igd_fake::start(Script::standard()).await;
+    let outcome = next_gateway(
+        first_gateway(),
+        &live_inner(),
+        PORT,
+        hop(HOP),
+        LIFETIME,
+        production_budget((gateway.address, igd.ssdp), Duration::from_millis(100)),
+        NONCE,
+    )
+    .await;
+    let ChainOutcome::Mapped { depth, grants } = outcome else {
+        panic!("the UPnP-only outer hop grants: {outcome:?}")
+    };
+    assert_eq!((depth, grants.len()), (2, 2));
+    assert_eq!(grants[1].gateway, SocketAddr::new(IpAddr::V4(HOP), 53_51));
+    let granted = &grants[1].mapping;
+    assert_eq!(
+        (granted.protocol, granted.internal_port, granted.external_port),
+        (Protocol::Upnp, P1, PORT)
+    );
+    let requests = gateway.requests();
+    assert_eq!(
+        requests.iter().filter(|request| is_pcp(request)).count(),
+        2,
+        "PCP spends its third"
+    );
+    assert_eq!(natpmp_maps(&requests), 2, "NAT-PMP spends its third");
+    let add = igd
+        .posts()
+        .into_iter()
+        .find(|post| post.action.ends_with("#AddPortMapping"))
+        .expect("AddPortMapping");
+    assert!(
+        add.body
+            .contains("<NewInternalClient>100.64.7.9</NewInternalClient>"),
+        "{}",
+        add.body
+    );
 }
