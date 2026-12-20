@@ -11,7 +11,7 @@ pub(crate) mod runtime;
 use address::validate_addresses;
 #[cfg(test)]
 use address::{SnapshotError, validate_snapshot, validate_transport_addresses};
-pub(crate) use address::{compose_published, traceable_vote};
+pub(crate) use address::compose_published;
 #[cfg(test)]
 use codec::{DecodeError, decode_record};
 /// Widen for the held lookup's typed cache-miss classification; no behavior change.

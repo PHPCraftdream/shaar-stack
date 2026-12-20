@@ -1,4 +1,6 @@
-//! Unit tests of the chain orchestrator (oracles O1 to O6 of the C3c design report)
+//! Unit tests of the chain orchestrator (oracles O1 to O5 of the C3c design report,
+//! adapted by leaf TRACE-2: the trace needs no DHT vote; the destination of one
+//! granted episode is the generation's root-name-server target)
 //! and of the joined-close stop order (leaf C3c-4). Every case runs on the loopback
 //! against fake gateways; the trace is injected as a canned result through the same
 //! seam the production walk uses, and the outer step reaches its fake through the
@@ -22,7 +24,9 @@ use crate::network::ports::mapping::{
     self, DEFAULT_TIMING, Gateway, Keeper, Mapping, MappingDetails, Protocol,
     tests::{LOCAL, is_pcp, pcp_answer},
 };
-use crate::network::ports::trace::{ChainTrace, GateRefusal, Hop, HopClass, TraceEnd};
+use crate::network::ports::trace::{
+    ChainTrace, GateRefusal, Hop, HopClass, TraceEnd, trace_destination,
+};
 use crate::startup::resources::SharedResources;
 use crate::startup::role::server_close::{ServerParts, close_parts};
 
@@ -31,7 +35,7 @@ const PORT: u16 = 48_896;
 const P1: u16 = 40_001;
 /// The shared-class address the inner grant names: the chain trigger class.
 const INNER_GRANTED: IpAddr = IpAddr::V4(Ipv4Addr::new(100, 64, 7, 9));
-/// The DHT vote: a public address the trace walks toward.
+/// A public-class address for the grant that must never trigger a walk.
 const PUBLIC: IpAddr = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
 /// The observed next gateway the canned trace keeps.
 const HOP: Ipv4Addr = Ipv4Addr::new(192, 168, 7, 1);
@@ -137,51 +141,58 @@ async fn recorder(tag: &'static str, log: Log) -> Recorder {
 
 struct Harness {
     state: watch::Sender<mapping::State>,
-    votes: watch::Sender<Option<IpAddr>>,
     stop: watch::Sender<bool>,
     task: JoinHandle<()>,
     handed: watch::Receiver<Option<watch::Receiver<ChainState>>>,
     hand_count: Arc<AtomicUsize>,
     trace_calls: Arc<AtomicUsize>,
+    trace_log: Arc<Mutex<Vec<(SocketAddrV4, u64)>>>,
 }
 
 /// Spawns the orchestrator loop with a canned trace and a recording handoff.
 fn spawn_run(
     trace: Result<ChainTrace, GateRefusal>,
     gateway: Option<Gateway>,
-    votes: Option<IpAddr>,
     budget: Option<AttemptBudget>,
 ) -> Harness {
     let (state, state_rx) = watch::channel(mapping::State::Pending);
     let (gateways, gateway_rx) = watch::channel(gateway);
-    let (votes, votes_rx) = watch::channel(votes);
     let (stop, stop_rx) = watch::channel(false);
     let (handed_tx, handed) = watch::channel(None);
     let hand_count = Arc::new(AtomicUsize::new(0));
     let trace_calls = Arc::new(AtomicUsize::new(0));
-    let (hand_counted, trace_counted) = (Arc::clone(&hand_count), Arc::clone(&trace_calls));
+    let trace_log = Arc::new(Mutex::new(Vec::new()));
+    let (hand_counted, trace_counted, trace_recorded) = (
+        Arc::clone(&hand_count),
+        Arc::clone(&trace_calls),
+        Arc::clone(&trace_log),
+    );
     let canned = trace.clone();
+    let trace_fn = move |destination: SocketAddrV4, generation: u64| {
+        trace_counted.fetch_add(1, Ordering::Relaxed);
+        trace_recorded
+            .lock()
+            .expect("the trace log locks")
+            .push((destination, generation));
+        ready(canned.clone())
+    };
     let handoff = move |watched: Option<watch::Receiver<ChainState>>| {
         handed_tx.send_replace(watched);
         hand_counted.fetch_add(1, Ordering::Relaxed);
         true
     };
-    let trace_fn = move |_destination: SocketAddrV4, _generation: u64| {
-        trace_counted.fetch_add(1, Ordering::Relaxed);
-        ready(canned.clone())
-    };
     let task = tokio::spawn(run(
-        state_rx, gateway_rx, votes_rx, handoff, stop_rx, trace_fn, budget,
+        state_rx, gateway_rx, handoff, stop_rx, trace_fn, budget,
     ));
     drop(gateways);
     Harness {
         state,
-        votes,
         stop,
         task,
         handed,
         hand_count,
         trace_calls,
+        trace_log,
     }
 }
 
@@ -241,15 +252,15 @@ async fn assert_mapped(chain_watch: &mut watch::Receiver<ChainState>) {
     .expect("the chain keeper is alive");
 }
 
-// O1: a private or shared grant with a known gateway and a public vote traces once and
-// starts the chain keeper, whose watch carries the outer grant's endpoint.
+// O1: a private or shared grant with a known gateway traces once, toward the first
+// episode generation's root-server destination, and starts the chain keeper, whose
+// watch carries the outer grant's endpoint.
 #[tokio::test]
 async fn o1_a_private_grant_maps_the_outer_step() {
     let r2 = mapping::tests::fake(|_, request| vec![pcp_answer(request, 0, 50_002)]).await;
     let harness = spawn_run(
         ok_trace(),
         Some(first_gateway()),
-        Some(PUBLIC),
         Some(budget_at(r2.address)),
     );
     harness
@@ -257,6 +268,12 @@ async fn o1_a_private_grant_maps_the_outer_step() {
         .send_replace(mapping::State::Mapped(inner_grant(INNER_GRANTED)));
     let mut chain_watch = wait_handoff(&harness).await;
     assert_eq!(harness.trace_calls.load(Ordering::Relaxed), 1);
+    let walks = harness.trace_log.lock().expect("the trace log locks").clone();
+    assert_eq!(
+        walks,
+        vec![(trace_destination(1), 1)],
+        "one walk toward the K root on port 53"
+    );
     assert_mapped(&mut chain_watch).await;
     assert!(
         r2.requests().iter().any(|request| is_pcp(request)),
@@ -268,53 +285,14 @@ async fn o1_a_private_grant_maps_the_outer_step() {
 // O2: a public grant never traces and never starts a keeper.
 #[tokio::test]
 async fn o2_a_public_grant_never_traces() {
-    let harness = spawn_run(ok_trace(), Some(first_gateway()), Some(PUBLIC), None);
+    let harness = spawn_run(ok_trace(), Some(first_gateway()), None);
     harness
         .state
         .send_replace(mapping::State::Mapped(inner_grant(PUBLIC)));
     settle().await;
-    harness.votes.send_replace(Some(PUBLIC));
-    settle().await;
     assert_eq!(harness.trace_calls.load(Ordering::Relaxed), 0);
     assert_eq!(harness.hand_count.load(Ordering::Relaxed), 0);
     assert!(harness.handed.borrow().is_none());
-    harness.end().await;
-}
-
-// O6: the controlled fixture lives in documentation space, so a documentation-range vote
-// is a valid trace destination; a private vote never is.
-#[tokio::test]
-async fn o6_a_documentation_vote_is_a_trace_destination() {
-    let r2 = mapping::tests::fake(|_, request| vec![pcp_answer(request, 0, 50_002)]).await;
-    let harness = spawn_run(
-        ok_trace(),
-        Some(first_gateway()),
-        Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 2))),
-        Some(budget_at(r2.address)),
-    );
-    harness
-        .state
-        .send_replace(mapping::State::Mapped(inner_grant(INNER_GRANTED)));
-    let mut chain_watch = wait_handoff(&harness).await;
-    assert_eq!(harness.trace_calls.load(Ordering::Relaxed), 1);
-    assert_mapped(&mut chain_watch).await;
-    harness.end().await;
-}
-
-#[tokio::test]
-async fn o7_a_private_vote_is_never_a_trace_destination() {
-    let harness = spawn_run(
-        ok_trace(),
-        Some(first_gateway()),
-        Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9))),
-        None,
-    );
-    harness
-        .state
-        .send_replace(mapping::State::Mapped(inner_grant(INNER_GRANTED)));
-    settle().await;
-    assert_eq!(harness.trace_calls.load(Ordering::Relaxed), 0);
-    assert!(handoff_never(&harness).await);
     harness.end().await;
 }
 
@@ -326,7 +304,6 @@ async fn o3_a_refused_outer_step_consumes_the_episode() {
     let harness = spawn_run(
         ok_trace(),
         Some(first_gateway()),
-        Some(PUBLIC),
         Some(budget_at(r2.address)),
     );
     harness
@@ -358,7 +335,6 @@ async fn o4_a_new_episode_does_not_retrace_with_a_live_chain() {
     let harness = spawn_run(
         ok_trace(),
         Some(first_gateway()),
-        Some(PUBLIC),
         Some(budget_at(r2.address)),
     );
     harness
@@ -377,42 +353,70 @@ async fn o4_a_new_episode_does_not_retrace_with_a_live_chain() {
     harness.end().await;
 }
 
-// O5: without a vote there is no attempt; the first vote arms it.
+// O5: the trace needs no DHT vote; a grant with a known first gateway walks at once,
+// toward the granted episode's root-name-server destination.
 #[tokio::test]
-async fn o5_without_a_vote_the_attempt_waits_for_the_first_vote() {
+async fn a_grant_walks_without_any_vote() {
     let r2 = mapping::tests::fake(|_, request| vec![pcp_answer(request, 0, 50_002)]).await;
     let harness = spawn_run(
         ok_trace(),
         Some(first_gateway()),
-        None,
         Some(budget_at(r2.address)),
     );
     harness
         .state
         .send_replace(mapping::State::Mapped(inner_grant(INNER_GRANTED)));
-    settle().await;
-    assert_eq!(
-        harness.trace_calls.load(Ordering::Relaxed),
-        0,
-        "no vote, no attempt"
-    );
-    assert!(harness.handed.borrow().is_none());
-    harness.votes.send_replace(Some(PUBLIC));
     let mut chain_watch = wait_handoff(&harness).await;
     assert_eq!(harness.trace_calls.load(Ordering::Relaxed), 1);
+    let walks = harness.trace_log.lock().expect("the trace log locks").clone();
+    assert_eq!(
+        walks,
+        vec![(trace_destination(1), 1)],
+        "one walk toward the K root on port 53"
+    );
     assert_mapped(&mut chain_watch).await;
+    harness.end().await;
+}
+
+// The episode generation picks the target (1 K, 2 I): a second granted episode walks
+// toward the next root-server destination.
+#[tokio::test]
+async fn a_second_granted_episode_walks_toward_the_next_target() {
+    let harness = spawn_run(empty_trace(), Some(first_gateway()), None);
+    harness
+        .state
+        .send_replace(mapping::State::Mapped(inner_grant(INNER_GRANTED)));
+    settle().await;
+    let walks = harness.trace_log.lock().expect("the trace log locks").clone();
+    assert_eq!(
+        walks,
+        vec![(trace_destination(1), 1)],
+        "the first episode walks toward the K root"
+    );
+    harness.state.send_replace(mapping::State::Pending);
+    settle().await;
+    harness
+        .state
+        .send_replace(mapping::State::Mapped(inner_grant(INNER_GRANTED)));
+    settle().await;
+    let walks = harness.trace_log.lock().expect("the trace log locks").clone();
+    assert_eq!(
+        walks,
+        vec![
+            (trace_destination(1), 1),
+            (trace_destination(2), 2),
+        ],
+        "the second episode walks toward the I root on port 53"
+    );
+    assert!(handoff_never(&harness).await);
+    assert_eq!(harness.hand_count.load(Ordering::Relaxed), 0);
     harness.end().await;
 }
 
 // A refused trace walk emits and keeps the episode consumed without a keeper.
 #[tokio::test]
 async fn a_refused_trace_starts_no_keeper() {
-    let harness = spawn_run(
-        Err(GateRefusal::InFlight),
-        Some(first_gateway()),
-        Some(PUBLIC),
-        None,
-    );
+    let harness = spawn_run(Err(GateRefusal::InFlight), Some(first_gateway()), None);
     harness
         .state
         .send_replace(mapping::State::Mapped(inner_grant(INNER_GRANTED)));
@@ -426,7 +430,7 @@ async fn a_refused_trace_starts_no_keeper() {
 // A walk that kept no private or shared hop starts no keeper.
 #[tokio::test]
 async fn a_trace_without_a_kept_hop_starts_no_keeper() {
-    let harness = spawn_run(empty_trace(), Some(first_gateway()), Some(PUBLIC), None);
+    let harness = spawn_run(empty_trace(), Some(first_gateway()), None);
     harness
         .state
         .send_replace(mapping::State::Mapped(inner_grant(INNER_GRANTED)));
@@ -468,7 +472,6 @@ async fn c3c4_the_close_stops_the_chain_before_the_single_gateway_keeper() {
         upnp: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9),
         local: LOCAL,
     }));
-    let (_votes, votes_rx) = watch::channel(Some(PUBLIC));
     let (stop, stop_rx) = watch::channel(false);
     let (handed_tx, mut handed) = watch::channel(None);
     let handoff = move |watched: Option<watch::Receiver<ChainState>>| {
@@ -480,7 +483,6 @@ async fn c3c4_the_close_stops_the_chain_before_the_single_gateway_keeper() {
     let task = tokio::spawn(run(
         state_rx,
         gateway_rx,
-        votes_rx,
         handoff,
         stop_rx,
         trace_fn,
