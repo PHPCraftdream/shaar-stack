@@ -31,6 +31,11 @@ impl Actor {
             self.owned_fail(error);
             return;
         }
+        self.socket.maintain_owned_requests();
+        if let Some(error) = self.owned_failure() {
+            self.owned_fail(error);
+            return;
+        }
         // Admitted re-seed rounds detected during the visit loop; the keyed
         // `scheduled` trace runs after the mutable query-map borrow ends.
         let mut admitted: Vec<(Id, OperationId)> = Vec::new();
@@ -84,11 +89,6 @@ impl Actor {
         }
         self.retire_owned_operation_errors();
         self.expire_owned_operations_at(tokio::time::Instant::now());
-        if let Some(error) = self.owned_failure() {
-            self.owned_fail(error);
-            return;
-        }
-        self.socket.maintain_owned_requests();
         if let Some(error) = self.owned_failure() {
             self.owned_fail(error);
             return;
