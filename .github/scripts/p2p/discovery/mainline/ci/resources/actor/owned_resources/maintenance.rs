@@ -282,6 +282,7 @@ impl Actor {
                     .filter_map(|query| query.owned_retry_at()),
             )
             .chain(self.socket.owned_next_departure())
+            .chain(self.socket.owned_next_request_expiry())
             .min()
     }
 }

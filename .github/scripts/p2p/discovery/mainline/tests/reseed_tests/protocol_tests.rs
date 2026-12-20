@@ -9,12 +9,42 @@ use std::time::Duration;
 
 use crate::common::{ErrorSpecific, Id, Message, MessageType, Node};
 use crate::actor::owned_resources::reseed::paused_clock;
+use crate::OwnedDht;
 
 use super::{
     admit_plain, admit_reseed, answer, assert_reseed_trace, captured_peer, decisions_of,
     empty_get_response, get_target, pin_round_jitter, quiet, referral_get_response, target,
     traced_actor, wait_completion, wait_request,
 };
+
+/// Waits for one request in VIRTUAL time: the paused clock advances 1 ms per poll, so the
+/// actor's timers can fire (`wait_request` keeps the runtime busy and never lets time pass).
+async fn request_within(peer: &tokio::net::UdpSocket, limit_ms: u32) -> Message {
+    let mut bytes = [0_u8; 2048];
+    for _ in 0..limit_ms {
+        match peer.try_recv_from(&mut bytes) {
+            Ok((length, _)) => {
+                return Message::from_bytes(&bytes[..length]).expect("decode actual request");
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                tokio::time::advance(Duration::from_millis(1)).await;
+                tokio::task::yield_now().await;
+            }
+            Err(error) => panic!("capture peer receive failed: {error}"),
+        }
+    }
+    panic!("no request within {limit_ms} ms of virtual time");
+}
+
+fn get_request(target: Id) -> crate::core::iterative_query::GetRequestSpecific {
+    crate::core::iterative_query::GetRequestSpecific::GetValue(
+        crate::common::GetValueRequestArguments {
+            target,
+            seq: None,
+            salt: None,
+        },
+    )
+}
 
 /// An Error reply arriving via publication dispatch skips the re-seed with `protocol-error`.
 #[tokio::test]
@@ -190,4 +220,103 @@ async fn a_traced_offer_marker_is_reclaimed_when_its_walk_finishes() {
         "the finished walk leaves no offer marker"
     );
     drop((bootstrap, actor));
+}
+
+#[tokio::test]
+async fn silent_remote_get_expiry_wakes_the_actor_and_sends_the_next_round_in_that_tick() {
+    let _clock = paused_clock();
+    let (bootstrap, bootstrap_address) = captured_peer();
+    let (referral, referral_address) = captured_peer();
+    let mut actor = super::actor(bootstrap_address);
+    let walk_target = target(43);
+    assert_ne!(walk_target, *actor.core.routing_table.id());
+    actor
+        .owned_get_until(
+            get_request(walk_target),
+            None,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+        )
+        .expect("walk created");
+    {
+        let query = actor
+            .core
+            .iterative_queries
+            .get_mut(&walk_target)
+            .expect("walk installed");
+        query.add_candidate(Node::new(Id::from([0x92; 20]), referral_address));
+        query.set_owned_next_jitter(0);
+    }
+    actor.socket.flush_owned().await;
+    let mut owner = OwnedDht::from_actor(actor);
+    let bootstrap_request = wait_request(&bootstrap).await;
+    assert_eq!(get_target(&bootstrap_request), Some(walk_target));
+    let departed = tokio::time::Instant::now();
+    tokio::time::advance(Duration::from_millis(900)).await;
+    let referral_request = request_within(&referral, 50).await;
+    assert_eq!(get_target(&referral_request), Some(walk_target));
+    assert_ne!(
+        referral_request.transaction_id,
+        bootstrap_request.transaction_id
+    );
+    let elapsed = tokio::time::Instant::now() - departed;
+    assert!(
+        elapsed >= Duration::from_millis(900) && elapsed <= Duration::from_millis(950),
+        "round 2 leaves at the expiry tick, not at a later maintenance tick: {elapsed:?}"
+    );
+    owner.close().await.expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn expiry_tick_schedules_the_jittered_round_and_wakes_again_at_its_deadline() {
+    let _clock = paused_clock();
+    let (bootstrap, bootstrap_address) = captured_peer();
+    let (referral, referral_address) = captured_peer();
+    let mut actor = super::actor(bootstrap_address);
+    let walk_target = target(43);
+    assert_ne!(walk_target, *actor.core.routing_table.id());
+    actor
+        .owned_get_until(
+            get_request(walk_target),
+            None,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+        )
+        .expect("walk created");
+    {
+        let query = actor
+            .core
+            .iterative_queries
+            .get_mut(&walk_target)
+            .expect("walk installed");
+        query.add_candidate(Node::new(Id::from([0x92; 20]), referral_address));
+        query.set_owned_next_jitter(100);
+    }
+    actor.socket.flush_owned().await;
+    let mut owner = OwnedDht::from_actor(actor);
+    let bootstrap_request = wait_request(&bootstrap).await;
+    assert_eq!(get_target(&bootstrap_request), Some(walk_target));
+    let departed = tokio::time::Instant::now();
+    tokio::time::advance(Duration::from_millis(900)).await;
+    owner.handle().info().await.expect("tick barrier");
+    assert!(quiet(&referral));
+    let referral_request = request_within(&referral, 150).await;
+    assert_eq!(get_target(&referral_request), Some(walk_target));
+    let elapsed = tokio::time::Instant::now() - departed;
+    assert!(
+        elapsed >= Duration::from_millis(1000) && elapsed <= Duration::from_millis(1050),
+        "the jittered round leaves at its own deadline: {elapsed:?}"
+    );
+    owner.close().await.expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn queued_request_has_no_expiry_wake_and_an_idle_actor_sets_no_deadline() {
+    let (_bootstrap, bootstrap_address) = captured_peer();
+    let mut actor = super::actor(bootstrap_address);
+    assert_eq!(actor.owned_next_deadline(), None);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    actor
+        .owned_get_until(get_request(target(50)), None, deadline)
+        .expect("walk created");
+    assert_eq!(actor.socket.owned_next_request_expiry(), None);
+    assert_eq!(actor.owned_next_deadline(), Some(deadline));
 }
