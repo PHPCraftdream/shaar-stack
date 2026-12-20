@@ -40,10 +40,10 @@ class ProductContractTests(unittest.TestCase):
             "dnat-cone-norelay-signal", "dnat-cone-norelay-standby", "dnat-cone-relaypunch-signal", "dnat-cone-relaypunch-standby",
             "dnat-cone-dhtdrop-signal", "dnat-cone-encrypted-signal", "dnat-cone-encrypted-standby",
             "dnat-mapped-signal", "dnat-mapped-standby", "dnat-mapped-refused-signal", "dnat-mapped-shifted-signal",
+            "chain-full-signal", "chain-hop2-natpmp-only", "chain-hop2-refused-signal", "chain-hop2-silent-signal",
             "dnat-sym-signal", "dnat-sym-standby",
             "hole-signal", "hole-standby", "switch-signal", "switch-standby", "relay-full-signal", "relay-full-standby",
-            "ipv6-signal", "ipv6-standby", "denied-native-signal", "recover-standby",
-            "chain-full-signal", "chain-hop2-natpmp-only", "chain-hop2-refused-signal", "chain-hop2-silent-signal"])
+            "ipv6-signal", "ipv6-standby", "denied-native-signal", "recover-standby"])
         self.assertEqual(contract.PHASE_SECONDS, 1200)
         self.assertEqual(contract.CASE_SECONDS, 150)
         self.assertEqual(contract.MAX_CHILDREN, 16)
