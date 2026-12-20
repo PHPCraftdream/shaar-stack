@@ -4,8 +4,11 @@
 
 use super::super::{PublisherState, RuntimeError, RuntimeOwner, endpoint_key, to_mutable};
 use super::fixture::{CapturedPut, LoopbackPeer};
+use super::lifetime::{unique_warm_dir, unix_now_secs, within};
 use crate::identity::Identity;
 use crate::native_discovery::runtime::clock::ClockSample;
+use crate::native_discovery::runtime::publisher::warm_cache::policy::AddressPolicy;
+use crate::native_discovery::runtime::publisher::warm_cache::{self, LoadStatus, Stored};
 use iroh_base::TransportAddr;
 use std::future::Future;
 use std::time::Duration;
@@ -274,4 +277,76 @@ async fn request_budget_capacity_recovers_after_admission_cleanup() {
         Identity::from_seed([0xb0; 32]).public_key_bytes()
     );
     owner.close().await.expect("publisher and actor joined");
+}
+
+#[tokio::test]
+async fn a_read_slower_than_the_bound_starts_the_actor_cold() {
+    let dir = unique_warm_dir("cold");
+    let warm_socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("warm node socket");
+    let warm_address = match warm_socket.local_addr().expect("warm node address") {
+        std::net::SocketAddr::V4(address) => address,
+        std::net::SocketAddr::V6(_) => panic!("warm node must bind IPv4 loopback"),
+    };
+    // A previous run persisted exactly one warm node.
+    let path = warm_cache::default_path(&dir);
+    let written = warm_cache::write_cache(
+        &path,
+        &[Stored {
+            address: warm_address,
+            verified_at_secs: unix_now_secs().saturating_sub(60),
+        }],
+        AddressPolicy::AllowLoopback,
+    )
+    .expect("seed document");
+    assert_eq!(written, 1);
+    assert!(
+        warm_cache::program::arm_slow_read_for_test(&dir),
+        "the slow-read hook arms once"
+    );
+    let mut peer = LoopbackPeer::bind().await;
+    let bootstrap = match peer.address {
+        std::net::SocketAddr::V4(address) => address,
+        std::net::SocketAddr::V6(_) => panic!("peer must bind IPv4 loopback"),
+    };
+    let mut owner = RuntimeOwner::start_mirrored(
+        Identity::from_seed([0x79; 32]),
+        "127.0.0.1:0".parse().expect("loopback bind"),
+        &[bootstrap],
+        None,
+        &[],
+        Some(dir.clone()),
+    )
+    .await
+    .expect("cold-started owner");
+    warm_cache::program::disarm_slow_read_for_test(&dir);
+    // The cold actor contacts ONLY the bootstrap.
+    let mut replace = Box::pin(owner.replace(vec![TransportAddr::Ip(
+        "127.0.0.1:9312".parse().expect("published address"),
+    )]));
+    let held = tokio::select! {
+        held = within("cold start PUT", peer.capture_put()) => held,
+        result = &mut replace => panic!("replace finished before its PUT: {result:?}"),
+    };
+    let mut datagram = [0; 2048];
+    let quiet = tokio::time::timeout(
+        std::time::Duration::from_millis(400),
+        warm_socket.recv_from(&mut datagram),
+    )
+    .await;
+    assert!(quiet.is_err(), "the dropped read applied no warm candidate");
+    peer.acknowledge(held.0, &held.1).await;
+    within("cold publication", &mut replace)
+        .await
+        .expect("cold publication acknowledged");
+    drop(replace);
+    owner.close().await.expect("joined close with warm flush");
+    // The late result was never applied anywhere: the persisted document
+    // carries only the node this run actually verified.
+    let loaded = warm_cache::read_cache(&path, unix_now_secs(), AddressPolicy::AllowLoopback);
+    assert_eq!(loaded.status, LoadStatus::Loaded);
+    assert_eq!(loaded.entries.len(), 1, "only the re-verified bootstrap");
+    assert_eq!(loaded.entries[0].address, bootstrap);
+    assert_ne!(loaded.entries[0].address, warm_address);
 }
