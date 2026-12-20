@@ -155,7 +155,11 @@ pub(crate) async fn next_gateway(
     // second; an attempt that ends early hands its unused time on, and UPnP
     // keeps whatever is left until the shared deadline.
     let started = Instant::now();
-    let third = budget.deadline.checked_duration_since(started).unwrap_or(Duration::ZERO) / 3;
+    let third = budget
+        .deadline
+        .checked_duration_since(started)
+        .unwrap_or(Duration::ZERO)
+        / 3;
     let pcp_budget = AttemptBudget {
         deadline: started + third,
         ..budget

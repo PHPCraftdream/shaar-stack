@@ -592,7 +592,10 @@ async fn a_hop_silent_to_pcp_is_mapped_through_natpmp_by_the_production_budget()
         PORT,
         hop(HOP),
         LIFETIME,
-        production_budget((gateway.address, gateway.address), Duration::from_millis(100)),
+        production_budget(
+            (gateway.address, gateway.address),
+            Duration::from_millis(100),
+        ),
         NONCE,
     )
     .await;
@@ -648,7 +651,10 @@ async fn a_hop_silent_to_pcp_and_natpmp_is_a_silent_hop_with_bounded_sends() {
     let pcp = requests.iter().filter(|request| is_pcp(request)).count();
     assert!((1..=2).contains(&pcp), "PCP stays inside its third: {pcp}");
     let maps = natpmp_maps(&requests);
-    assert!((1..=2).contains(&maps), "NAT-PMP stays inside its third: {maps}");
+    assert!(
+        (1..=2).contains(&maps),
+        "NAT-PMP stays inside its third: {maps}"
+    );
     assert!(requests.len() <= 16, "the packet budget still bounds it");
     assert!(silent.searches() > 0, "UPnP is entered with the last third");
 }
@@ -674,14 +680,21 @@ async fn a_hop_silent_to_udp_is_mapped_through_upnp_by_the_production_budget() {
     assert_eq!(grants[1].gateway, SocketAddr::new(IpAddr::V4(HOP), 53_51));
     let granted = &grants[1].mapping;
     assert_eq!(
-        (granted.protocol, granted.internal_port, granted.external_port),
+        (
+            granted.protocol,
+            granted.internal_port,
+            granted.external_port
+        ),
         (Protocol::Upnp, P1, PORT)
     );
     let requests = gateway.requests();
     let pcp = requests.iter().filter(|request| is_pcp(request)).count();
     assert!((1..=2).contains(&pcp), "PCP stays inside its third: {pcp}");
     let maps = natpmp_maps(&requests);
-    assert!((1..=2).contains(&maps), "NAT-PMP stays inside its third: {maps}");
+    assert!(
+        (1..=2).contains(&maps),
+        "NAT-PMP stays inside its third: {maps}"
+    );
     let add = igd
         .posts()
         .into_iter()
