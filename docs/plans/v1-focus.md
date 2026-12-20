@@ -22,7 +22,7 @@ The finished sections and plan items live in [the v1 focus archive](history/v1-f
 | `items/d-items-078-105.md` | items 78 to 105 |
 | `items/e-items-106-124.md` | items 106 to 124 |
 
-Where the text of the deferred leaves lives: SINGLE-BIN-1 slices S3.3 and S3.6 in items 96, 99, 111, 112, 119 and 122; RELAY-1b builds on items 9, 27 and 28 (RELAY-0); PORT-1 step 3d in the paragraph "Leaf PORT-1 step 3d, scoped and not started" of `sections/d-nat-port-key-leaves.md`; YGG-4d and YGG-4b in items 35 and 36; PKARR-6 in item 71 (and PKARR-4 and PKARR-5 in items 37 to 39); PACE-3b in items 44 to 47; the closed network in [closed network](closed-network.md).
+Where the text of the deferred leaves lives: SINGLE-BIN-1 slices S3.3 and S3.6 in items 96, 99, 111, 112, 119 and 122; RELAY-1b builds on items 9, 27 and 28 (RELAY-0) and its research record in [plan-records/relay-1b.md](history/plan-records/relay-1b.md); PORT-1 step 3d in the paragraph "Leaf PORT-1 step 3d, scoped and not started" of `sections/d-nat-port-key-leaves.md`; YGG-4d and YGG-4b in items 35 and 36; PKARR-6 in item 71 (and PKARR-4 and PKARR-5 in items 37 to 39); PACE-3b in items 44 to 47; the closed network in [closed network](closed-network.md).
 
 **Decision history — 2026-11-04:** the user superseded the 2026-10-31 decision
 that deferred P07 beyond v1. Restore the original one-Ed25519-key architecture:
