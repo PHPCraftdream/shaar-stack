@@ -52,7 +52,10 @@ impl AttachGate {
     /// ever runs) drops the count back.
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "MES-1b attaches the first role; tests take guards now")
+        expect(
+            dead_code,
+            reason = "MES-1b attaches the first role; tests take guards now"
+        )
     )]
     pub(crate) fn attach(&self) -> AttachGuard {
         self.inner.count.fetch_add(1, Ordering::AcqRel);
@@ -104,7 +107,10 @@ impl AttachGate {
 /// the guard releases the stake, also when a spawn failed before the role ran.
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "MES-1b holds guards in the attached role; tests take them now")
+    expect(
+        dead_code,
+        reason = "MES-1b holds guards in the attached role; tests take them now"
+    )
 )]
 pub(crate) struct AttachGuard {
     gate: Arc<GateInner>,
@@ -143,7 +149,10 @@ pub(crate) struct AttachedStack {
 /// Builds the stack from the live parts; `None` without a live endpoint.
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "only the role accessor hands stacks out; tests drive it now")
+    expect(
+        dead_code,
+        reason = "only the role accessor hands stacks out; tests drive it now"
+    )
 )]
 pub(in crate::startup::role) fn stack_of(parts: &ServerParts) -> Option<AttachedStack> {
     parts
@@ -334,11 +343,16 @@ mod tests {
     /// The joined close released both retained binds: the Mainline UDP bind
     /// and the signaling TCP bind rebind as an outsider would.
     fn assert_binds_released(config: &ServerConfig) {
-        let network = config.network().expect("the role config retains network settings");
-        let mainline = network.mainline().expect("the mainline settings are present");
-        std::net::UdpSocket::bind(mainline.bind())
-            .expect("the close released the mainline bind");
-        let signaling = network.signaling().expect("the signaling settings are present");
+        let network = config
+            .network()
+            .expect("the role config retains network settings");
+        let mainline = network
+            .mainline()
+            .expect("the mainline settings are present");
+        std::net::UdpSocket::bind(mainline.bind()).expect("the close released the mainline bind");
+        let signaling = network
+            .signaling()
+            .expect("the signaling settings are present");
         std::net::TcpListener::bind(signaling.bind())
             .expect("the close released the signaling bind");
     }
@@ -513,9 +527,13 @@ mod tests {
                 let _ = tokio::time::timeout(WAIT, stream.shutdown()).await;
             })
         });
-        let (mut role_a, config_a, transit_a, _bootstrap_a) =
-            start_live_role(0x21, 0x22, Allowlist::new(&[key_b]).expect("A allows B"), None)
-                .await;
+        let (mut role_a, config_a, transit_a, _bootstrap_a) = start_live_role(
+            0x21,
+            0x22,
+            Allowlist::new(&[key_b]).expect("A allows B"),
+            None,
+        )
+        .await;
         let (mut role_b, config_b, transit_b, _bootstrap_b) = start_live_role(
             0x23,
             0x24,
@@ -527,8 +545,11 @@ mod tests {
             .attached_stack()
             .expect("the live dialer exposes the attach stack");
         assert_eq!(stack.gate.count(), 0, "no guard is taken in this case");
-        let address_b =
-            loopback_of(role_b.native_addr().expect("the dialed server has a native address"));
+        let address_b = loopback_of(
+            role_b
+                .native_addr()
+                .expect("the dialed server has a native address"),
+        );
 
         // B's live loop accepts while A dials and exchanges one stream.
         let mut shutdown_b = std::pin::pin!(std::future::pending::<()>());
@@ -548,7 +569,10 @@ mod tests {
                 .expect("the request is written");
             stream.shutdown().await.expect("the request is finished");
             let mut reply = Vec::new();
-            stream.read_to_end(&mut reply).await.expect("the reply is read");
+            stream
+                .read_to_end(&mut reply)
+                .await
+                .expect("the reply is read");
             reply
         };
         let reply = tokio::select! {

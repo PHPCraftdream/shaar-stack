@@ -10,14 +10,12 @@ mod spray;
 #[cfg(test)]
 mod spray_tests;
 
+pub(super) use crate::startup::role::server::dispatch::attached::{AttachGate, attach_bound};
 #[cfg(test)]
 pub(super) use close::spawn_session_forced_path_loss_for_tests;
 pub(super) use close::{
     ATTACHED_ATTACH_BOUND, RELAY_RESERVE_ATTEMPTS, ServerCloseContinuation, ServerParts,
     close_parts, reserve_pause, spawn_session,
-};
-pub(super) use crate::startup::role::server::dispatch::attached::{
-    AttachGate, attach_bound,
 };
 #[cfg(test)]
 pub(crate) use punch::request_production_hit_sink_capture_for_tests;

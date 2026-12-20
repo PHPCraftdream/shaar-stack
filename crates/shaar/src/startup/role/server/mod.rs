@@ -264,7 +264,10 @@ impl ServerRole {
     /// `None` before admission, after close, or without a live endpoint.
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "MES-1b attaches the first consumer; tests drive the seam now")
+        expect(
+            dead_code,
+            reason = "MES-1b attaches the first consumer; tests drive the seam now"
+        )
     )]
     pub(crate) fn attached_stack(
         &self,

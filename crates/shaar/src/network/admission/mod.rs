@@ -27,8 +27,8 @@ impl AdmissionSlots {
     }
 }
 mod policy;
-pub(super) use policy::native_ip;
 pub(super) use policy::dial_address;
+pub(super) use policy::native_ip;
 pub use policy::{Allowlist, Limits};
 #[cfg_attr(
     not(test),
@@ -449,8 +449,15 @@ impl Endpoint {
         peer: PeerKey,
         address: TransportAddr,
     ) -> Result<Session, NetworkError> {
-        dial_route(&self.inner, self.address, &self.slots, self.custom.as_ref(), peer, address)
-            .await
+        dial_route(
+            &self.inner,
+            self.address,
+            &self.slots,
+            self.custom.as_ref(),
+            peer,
+            address,
+        )
+        .await
     }
 
     /// Accepts one fully handshaken, allowlisted peer.

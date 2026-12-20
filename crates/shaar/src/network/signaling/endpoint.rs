@@ -126,13 +126,11 @@ impl ProbeHandle {
             return None;
         }
         let remote = EndpointAddr::from_parts(peer, offered);
-        let connection = tokio::time::timeout(
-            super::punch::PROBE_SLICE,
-            self.inner.connect(remote, ALPN),
-        )
-        .await
-        .ok()?
-        .ok()?;
+        let connection =
+            tokio::time::timeout(super::punch::PROBE_SLICE, self.inner.connect(remote, ALPN))
+                .await
+                .ok()?
+                .ok()?;
         let answered = answered_address(&connection);
         connection.close(VarInt::from_u32(0), b"");
         answered
@@ -214,7 +212,10 @@ impl NativeDial {
     /// cancel-safe: NO — the endpoint's outbound contract is inherited.
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "MES-1b dials through the attached role; tests drive it now")
+        expect(
+            dead_code,
+            reason = "MES-1b dials through the attached role; tests drive it now"
+        )
     )]
     pub(crate) async fn dial(
         &self,
@@ -601,7 +602,10 @@ impl SignaledEndpoint {
     /// does not depend on remaining handle clones (the probe contract).
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "MES-1b dials through the attached stack; tests drive it now")
+        expect(
+            dead_code,
+            reason = "MES-1b dials through the attached stack; tests drive it now"
+        )
     )]
     pub(crate) fn native_dial(&self) -> NativeDial {
         self.endpoint.dial_handle()
