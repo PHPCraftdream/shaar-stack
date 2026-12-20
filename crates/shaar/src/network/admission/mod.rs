@@ -197,11 +197,9 @@ impl Endpoint {
         ProbeHandle::new(self.inner.clone())
     }
 
-    /// The native dial handle of a live endpoint (MES-1a): the endpoint's
-    /// socket clone, local address, ONE admission pool and custom-transport
-    /// view, without taking the endpoint and without an
-    /// `Arc<SignaledEndpoint>`. The close contract is the probe handle's:
-    /// close does not depend on remaining handle clones.
+    /// The native dial handle of a live endpoint (MES-1a): the socket clone, local address, ONE
+    /// admission pool and custom-transport view, without taking the endpoint. As with the probe
+    /// handle, close does not depend on remaining clones.
     #[cfg_attr(
         not(test),
         expect(
