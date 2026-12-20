@@ -565,7 +565,7 @@ An honest limit of the controlled fixture: the probe leaves the owned world only
 | `chain-hop2-refused-signal` | PCP / refuse | Typed refusal surfaces; no outer candidate: the inner grant is released, the record carries no chain entry, Client fails closed (exit 1, 0 reply bytes, target accepts 0), R1's grant released, R2's DNAT matched nothing |
 | `chain-hop2-silent-signal` | PCP / none | True silence at R2, typed silent-hop outcome; same fail-closed verdict as the refused case; the distinguishing evidence is the absence of any answer datagram at R2 (recorded, not asserted) and the typed outcome in the product's log |
 
-The oracle rule is unchanged: an oracle changes only after a preserved failed run, never to force green. The publication of the outer address only under a fully mapped chain is itself part of every verdict.
+The oracle rule is unchanged: an oracle changes only after a preserved failed run, never to force green. The publication of the outer address only under a fully mapped chain is itself part of every verdict. The chain verdict now also reads the Server's own typed outcome line for the case and rejects every other chain outcome token, so the reason a chain closed is proved by the product log.
 
 A named follow-up row `chain-loss` (runtime withdrawal of the outer address after a lost mid-session hop) is recorded but is NOT part of the first dispatch; it needs a runtime hop-flush mechanism, and the engineer's recommendation is to defer it (the chain keeper's CI tests cover withdrawal logic without privileged runs). Open to the owner.
 

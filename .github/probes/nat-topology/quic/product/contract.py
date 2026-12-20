@@ -134,6 +134,15 @@ CASES = {
                         "target_accepts": 1, "client_exit": 1, "client2_exit": 0},
 }
 CHAIN_CASES = ("chain-full-signal", "chain-hop2-natpmp-only", "chain-hop2-refused-signal", "chain-hop2-silent-signal")
+# Typed, address-free Server chain outcome lines (leaf PORT-CHAIN): one line per chain episode names why it closed.
+CHAIN_MAPPED = "shaar: chain outcome=mapped"
+CHAIN_REFUSED_PCP_2 = "shaar: chain outcome=refused protocol=pcp code=2"
+CHAIN_SILENT = "shaar: chain outcome=silent-hop"
+CHAIN_SERVER_LINES = {"chain-full-signal": CHAIN_MAPPED, "chain-hop2-natpmp-only": CHAIN_MAPPED,
+                      "chain-hop2-refused-signal": CHAIN_REFUSED_PCP_2, "chain-hop2-silent-signal": CHAIN_SILENT}
+# Every other chain outcome token; a chain case's Server lines must carry none of them.
+CHAIN_OUTCOME_TOKENS = ("outcome=mapped", "outcome=refused", "silent-hop", "no-mapping-service",
+                        "no-hop", "outcome=unavailable", "chain trace outcome=refused")
 IPS = {"wan": "203.0.113.10", "rtr_a_wan": "203.0.113.1", "rtr_b_wan": "203.0.113.2",
        "rtr_off_wan": "203.0.113.3", "host_a": "10.0.1.2", "host_b": "10.0.2.2", "host_off": "10.0.3.2"}
 SUFFIXES = {"wan": "wan", "host_a": "host-a", "host_b": "host-b", "rtr_a": "rtr-a",
@@ -229,6 +238,27 @@ def server_fails(spec):
 def final_client_exit(spec):
     """Exit status of the Client that is alive at shutdown (the second Client when a case replaces it)."""
     return spec.get("client2_exit", spec["client_exit"])
+
+
+def chain_expected_line(spec):
+    """Expected Server outcome line of one chain-case specification, or None outside the chain group."""
+    if "chain" not in spec:
+        return None
+    for case in CHAIN_CASES:
+        if CASES[case] == spec:
+            return CHAIN_SERVER_LINES[case]
+    return None
+
+
+def chain_forbidden_tokens(expected):
+    """Chain outcome tokens that must be absent when `expected` is the case's Server line."""
+    return () if expected is None else tuple(token for token in CHAIN_OUTCOME_TOKENS if token not in expected)
+
+
+def chain_server_needles(spec):
+    """Server output markers of a chain case: the expected outcome line and every other outcome token."""
+    expected = chain_expected_line(spec)
+    return () if expected is None else (expected, *chain_forbidden_tokens(expected))
 
 
 def identity_roles(spec):
