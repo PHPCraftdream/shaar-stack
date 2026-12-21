@@ -1,0 +1,115 @@
+# FLEX and messenger design record (2026-12-21)
+
+Status: designs written by read-only lanes (no command was run by them, no test was executed); leaves P0 and L0 are
+delivered, the rest is design only. Every name in sections 2 to 5 is a PROPOSAL until its leaf lands. Scenario step
+advanced: 6 of the end-to-end scenario (an embedded Server hands the stream to one in-process handler), for a messenger
+that holds several addresses. Owner words: the rows of 2026-12-21 of the [decision log](../../north-star.md).
+Claims marked OBSERVED were read from the code of `main` by the lane; designs and leaf sizes are INFERRED and unproven.
+
+## 1. The case
+
+A messenger application (the reference consumer of the SDK, the only GUI allowed by the decision of 2026-12-21):
+
+1. It holds several addresses (keys), shares each as the string `shaar-{base58}` and as a QR code, imports a code from a
+   camera, an image or a string, starts a server that waits for connections, and connects to another user's server.
+2. It runs SEVERAL servers in parallel, keeps them open, and stops any one of them.
+3. After a direct session it rotates the key of an address WITH ITS CLIENTS, for CHOSEN contacts only: the chosen subset
+   moves to a new key and the other contacts keep the old one; one option gives every chosen contact its own key, one
+   option gives any set of contacts one shared new key.
+4. A client tells its own key on connect, so it can become a server too (an identity card the application accepts or
+   declines; nothing is trusted implicitly).
+
+## 2. Model (OBSERVED gaps, PROPOSED shape)
+
+OBSERVED: `Identity` had no public sign or verify; allow lists and admission are immutable once a Server starts;
+stopping a Server is terminal and couples admission, publication and live sessions; two composed Servers can run
+side by side, but the same key twice is refused only by the Yggdrasil key claim, and there is no registry.
+
+PROPOSED:
+
+- An `Address` of the application is a stable id, one identity, one live Server or Peer, its contacts and its DHT record.
+- An `AddressRegistry` in the SDK starts, pauses, resumes, stops and removes addresses independently, enforces one live
+  Server per key with a lease taken before binding (typed `KeyInUse`), and charges each address to the program budget by
+  weight. Pause closes admission and withdraws the record but keeps live sessions; stop drains and releases everything.
+- A `ServerControl` handle (state watch, events, `pause`, `resume`, start paused) is the basis of the registry.
+- The SDK owns identities and leases, server lifecycle, the admission table, live sessions, proof issue and check, the
+  control channel and the budgets. The application owns the contact list and groups, what to rotate, trust policy,
+  outbound routing, the key store, the journal and every retire or stop decision.
+
+## 3. Selective rotation
+
+Input: a source address, a non-empty chosen subset of its active contacts, a grouping (`OneNewKey`, `PerContact` or an
+explicit partition) and a target per group (a fresh key; merging into an existing address is explicit and OFF in the
+first version). A pure planner validates (every chosen contact is active on the source, groups are disjoint and cover the
+subset exactly, targets are distinct and never the source, bounds hold) and returns a plan; an executor drives it.
+
+- End state: each chosen contact maps to exactly one target key, unchosen contacts are untouched, targets are serving
+  and published BEFORE any contact is redirected, and outbound routing switches only at confirmation.
+- Per-contact state on the old address: `Active`, `Redirecting` (data refused as for an unknown key, live data sessions
+  closed, only the control channel admitted), `Moved` (data refused, only idempotent confirmation retries) and `Retired`.
+- A bounded control ALPN `shaar/control/1`, separate from the data ALPN, authenticated by the peer key, never reaching
+  the application handler or its session slots (request at most 128 bytes, answer at most 4 KiB, 5 s read bound, at most
+  4 control connections per Server).
+- The proof is issued ON DEMAND for the authenticated contact (audience-bound: a proof for contact A never verifies for
+  B), so a contact that was offline longer than the proof validity gets a fresh proof when it returns, while the old
+  address still holds its identity. The client checks the old key it knows, its own audience, the rotation id, the target
+  and the time window, then dials the target and sends a signed acceptance; the old address moves the contact to `Moved`
+  idempotently. A lost acceptance stays `Redirecting` and is retried.
+- Retire is only an explicit application call; a window that expires stops issuing proofs but retires nothing.
+
+## 4. Privacy and failure
+
+- A contact learns the old key (already known), the target key of its group, the rotation id and its own proof. Contacts
+  of one group see the same target key and may correlate; the server knows the grouping. A distinct key per contact
+  removes key-based correlation between contacts; timing correlation remains. The DHT shows the old record (still
+  present for unchosen contacts) and each target record signed by its own key; no public cryptographic link old to new
+  is published. The interface must warn about shared keys and that the old key stays valid until retired.
+- The application owns a durable journal (atomic write, schema version, public keys and key-store labels only, never a
+  seed). Per contact: `Planned`, `TargetReady`, `Redirecting`, `Redirected`, `Confirmed`, `Retired` or `Failed`; the
+  journal is written BEFORE each effect and every SDK call is idempotent, so a crash at any boundary resumes from the
+  journal. Concurrent rotations of one source are allowed only for disjoint contact sets (`ContactBusy` otherwise).
+  Stopping a source with pending redirects leaves those contacts unreachable on the old key and the interface warns.
+
+## 5. Bounds (default / hard, all validated before any I/O, errors name the field and never print key material)
+
+Live addresses 8/32; total sessions 256/1024; one weight per address in the program budget (default 1); one published
+record per live address; redirecting contacts per address 64/256; contacts per rotation 64/256; groups per rotation
+8/32; redirect window 7 days/30 days; proof validity 5 minutes/1 hour; keys per contact 8/16.
+
+## 6. Leaves (each at most 700 lines per file and 7 items per directory; the only new directory is `facade/server/flex`)
+
+- P0, DELIVERED: the share code `shaar-{base58}` (SHARE-1); `Identity::sign`, `PeerKey::verify` with domains, and the
+  192-byte audience-bound `KeyRotationProof` verified as `verify(now, trusted_old, me)` (FLEX-1).
+- L0, DELIVERED in part (FLEX-0): four no-behavior code moves; two more moves (`resources/mod.rs`,
+  `resources/maintain/mod.rs`) are done before L2 needs the room.
+- L1 `ServerControl` skeleton and start paused; L2 pause and resume of admission and publication on every path; L3 live
+  key table, per-contact gate and session registry [security review]; L4 control ALPN, on-demand proof, idempotent
+  confirmation [security review]; L5 `AddressRegistry`, lease, budgets [security review]; L6 contacts, multi-key dialing,
+  identity card; L7 pure planner; L8 executor, journal and loopback integration; L9 bounds as settings, guide and example.
+- Deferred and not on this path: the knock channel for unknown keys, address change of a live session and a global
+  control stream; each is an independent opt-in feature.
+- Every timing test uses loopback and a paused tokio clock with `advance`, no real sleep.
+
+## 7. Application stack adopted by default (research role, 2026-12-21; each open to the owner's correction)
+
+A native UI of the shared Rust core: `eframe` 0.38.0 without default fonts on Windows, and native Compose over an isolated
+JNI boundary on Android; QR with `qrcodegen` 1.8.0, `quircs` 0.10.3 and `png` 0.18.1; the Windows camera through Media
+Foundation inside the existing platform crate, the Android camera through CameraX luminance frames over JNI; the
+application lives at `crates/shaar/examples/messenger/` as a root workspace member (the root, `crates/` and `docs/guide/`
+are full at 7 items and get no new entry). The versions were read from the registry on 2026-12-21; the 7-day quarantine
+and the licences of the full closure of the UI library are UNVERIFIED and are the first application leaf (an audit in CI).
+Tauri and Dioxus stay as fallbacks. No licence exception is requested.
+
+## 8. Open owner decisions
+
+1. History at rest: an encrypted snapshot (about 32 MiB), no recovery after a lost password.
+2. Rotation defaults: a distinct key per contact preselected, no merge into an existing address in the first version, a
+   7-day absolute redirect window.
+3. A knock channel (an opt-in, single-use, 24-hour invitation for an unknown key) is an amendment to north-star step 6.
+
+## 9. What was not verified
+
+No leaf of sections 2 to 7 beyond P0 and L0 was built, compiled or run. The behavior of withdraw followed by republish on the
+publisher loop was only read, not exercised; duplicate same-key native Servers are not proven refused. Line counts of the
+lanes are the last line the file reader showed, not `wc`. Resource use and fairness of many live addresses, real DHT behavior
+and Windows scheduling were not observed.
