@@ -27,7 +27,9 @@ use super::{
 use crate::config::{PublishAddress, ServerConfig};
 use crate::identity::{AddressKey, Identity};
 use crate::network::observe::{LogSink, SinkContext, SinkHandle};
-use crate::network::{Endpoint, ForwardError, Limits, NetworkError, ServeReport, ServiceStream};
+use crate::network::{
+    Allowlist, Endpoint, ForwardError, Limits, NetworkError, ServeReport, ServiceStream,
+};
 use crate::startup::resources::SharedResources;
 use crate::startup::role::server::dispatch::attached::AttachedStack;
 use crate::startup::role::server::dispatch::{
@@ -144,6 +146,34 @@ impl Server {
         self
     }
 
+    /// The one live allowed-key table of this Server: the start list, the
+    /// Server's own key and, on a composed Server, the pinned relay's peer
+    /// identity refused by later mutations, within the shape's capacity
+    /// (`MAX_STARTUP_APP_PEERS` composed, `MAX_ENTRIES` direct).
+    fn live_allowlist(&self) -> Result<Allowlist, SdkError> {
+        let composed = self.config.network().is_some();
+        let capacity = if composed {
+            crate::startup::MAX_STARTUP_APP_PEERS
+        } else {
+            super::peers::MAX_ENTRIES
+        };
+        let reserved = self
+            .config
+            .network()
+            .and_then(|network| network.signaling())
+            .and_then(|signaling| signaling.relay_peer_id());
+        match self
+            .allow
+            .to_network(capacity, PeerKey::of(&self.identity), reserved)
+        {
+            Ok(live) => Ok(live),
+            Err(_) if composed => Err(SdkError::Startup(StartupError::TooManyAppPeers {
+                count: self.allow.len(),
+            })),
+            Err(error) => Err(SdkError::Network(error)),
+        }
+    }
+
     /// Serves on the caller's runtime when no sink is configured and no `program_threads`
     /// total is installed; with one installed, the run fails typed
     /// ([`BudgetError::SinkFreeRunThreadsInstalled`], whose Display names `program_threads`)
@@ -168,8 +198,9 @@ impl Server {
             if !ProgramBudget::claim_generation_start() {
                 return Err(SdkError::Budget(BudgetError::SinkFreeRunThreadsInstalled));
             }
+            let live = self.live_allowlist()?;
             let mut shutdown = std::pin::pin!(shutdown);
-            return self.drive(&mut shutdown, |_, _, _| {}).await;
+            return self.drive(&mut shutdown, live, |_, _, _| {}).await;
         }
         let mut running = self.start().await?;
         let role_result = tokio::select! {
@@ -197,14 +228,15 @@ impl Server {
             self.admission.clone()
         };
         let withheld = self.publication_withheld || start_paused;
+        let live = self.live_allowlist()?;
         let server = self
             .with_admission_gate(admission.clone())
             .with_publication_withheld(withheld);
         let sink = server.log_sink.clone();
         let cell = Arc::new(if start_paused {
-            ControlCell::paused(admission)
+            ControlCell::paused(admission, live.clone())
         } else {
-            ControlCell::new(admission)
+            ControlCell::new(admission, live.clone())
         });
         let role_cell = Arc::clone(&cell);
         let running = runtime::spawn_with_role(
@@ -231,7 +263,7 @@ impl Server {
                         }
                     });
                     let outcome = server
-                        .drive(&mut stop, |bound, resources, stack| {
+                        .drive(&mut stop, live, |bound, resources, stack| {
                             if let Some(resources) = resources.as_ref()
                                 && let Some(publication) = resources.publication_control()
                             {
@@ -267,12 +299,13 @@ impl Server {
     async fn drive(
         self,
         shutdown: &mut Pin<&mut impl Future<Output = ()>>,
+        live: Allowlist,
         ready: impl FnOnce(Option<SocketAddr>, Option<SharedResources>, Option<AttachedStack>),
     ) -> Result<(), SdkError> {
         let Server {
             mut config,
             identity,
-            allow,
+            allow: _,
             service,
             address_key,
             log_sink: _,
@@ -300,7 +333,7 @@ impl Server {
             composed(
                 &mut config,
                 &identity,
-                &allow,
+                live,
                 service,
                 address_key.as_ref(),
                 budget,
@@ -311,10 +344,7 @@ impl Server {
             )
             .await
         } else {
-            direct(
-                &config, &identity, &allow, service, budget, admission, shutdown, ready,
-            )
-            .await
+            direct(&config, &identity, live, service, budget, admission, shutdown, ready).await
         }
     }
 }
@@ -327,7 +357,7 @@ impl Server {
 async fn composed(
     config: &mut ServerConfig,
     identity: &Identity,
-    allow: &AllowList,
+    live: Allowlist,
     service: Service,
     address_key: Option<&AddressKey>,
     budget: Option<ServerBudget>,
@@ -342,7 +372,7 @@ async fn composed(
     let mut role = ServerRole::new_with_attached_budget(
         config.clone(),
         identity,
-        allow.to_network(),
+        live,
         limits,
         RoleOptions::default(),
         budget,
@@ -392,7 +422,7 @@ fn service_handler(handler: Arc<dyn Handler>) -> StreamHandler {
 async fn direct(
     config: &ServerConfig,
     identity: &Identity,
-    allow: &AllowList,
+    live: Allowlist,
     service: Service,
     budget: Option<ServerBudget>,
     admission: AdmissionGate,
@@ -400,8 +430,7 @@ async fn direct(
     ready: impl FnOnce(Option<SocketAddr>, Option<SharedResources>, Option<AttachedStack>),
 ) -> Result<(), SdkError> {
     let limits = Limits::new(MAX_SESSIONS).map_err(SdkError::Network)?;
-    let allow_network = allow.to_network();
-    let mut endpoint = Endpoint::bind(identity, config.bind(), allow_network.clone(), limits)
+    let mut endpoint = Endpoint::bind(identity, config.bind(), live.clone(), limits)
         .await
         .map_err(SdkError::Network)?;
     // The direct shape dispatches through the same single ingress and plan
@@ -410,7 +439,7 @@ async fn direct(
     let dispatcher = Dispatcher::new(
         identity,
         &slots,
-        &allow_network,
+        &live,
         ServicePlan::of_facade(&service),
         budget.clone(),
     )

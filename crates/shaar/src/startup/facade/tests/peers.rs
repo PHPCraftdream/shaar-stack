@@ -158,7 +158,9 @@ async fn reading_a_file_applies_the_same_rules_and_reports_a_missing_file() {
 fn the_network_list_carries_every_distinct_key() {
     let list = AllowList::new([key(2), key(1), key(2)]).unwrap();
     assert_eq!(list.len(), 2);
-    let network = list.to_network();
+    let network = list
+        .to_network(MAX_ENTRIES, key(9), None)
+        .expect("the network list builds");
     let again = AllowList::new(network.keys()).unwrap();
     assert_eq!(again, list);
 }

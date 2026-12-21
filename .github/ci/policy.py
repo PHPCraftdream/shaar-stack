@@ -62,6 +62,7 @@ SUITES = {
     # The B3 dispatch boundary: the exact new dispatch test modules only.
     "server-dispatch": ("shaar", (
         "startup::role::server::dispatch::dispatch_tests::ingress_cases::",
+        "startup::role::server::dispatch::dispatch_tests::live_key_cases::",
         "startup::role::server::dispatch::dispatch_tests::charge_cases::",
         "startup::role::server::dispatch::dispatch_tests::panic_cases::",
         "startup::role::server::dispatch::dispatch_tests::close_cases::",

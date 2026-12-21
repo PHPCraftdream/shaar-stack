@@ -1,10 +1,12 @@
 use std::{
+    fmt,
     net::{IpAddr, SocketAddr},
-    sync::Arc,
+    sync::{Arc, RwLock},
 };
 
 use iroh::endpoint::{IncomingAddr, VarInt};
 use iroh_base::PublicKey;
+use libp2p_identity::PeerId;
 
 use crate::identity::PeerKey;
 use crate::network::session::ACCESS_DENIED;
@@ -16,45 +18,270 @@ use super::{
     source_matches_custom,
 };
 
-/// Immutable allowlist. At most 256 input entries, including duplicates.
-/// Construction costs O(n log n); each authenticated lookup costs O(log n).
-/// Every clone shares this ONE immutable backing allocation, so every
-/// consumer holding a clone (the Server ingress, the hit handover, the direct
-/// SDK endpoint and its dispatcher) authenticates against the same storage
-/// instance, never a per-consumer copy.
-#[derive(Clone, Debug, Default)]
+/// The most keys one table holds.
+const MAX_KEYS: usize = 256;
+
+/// The access state of one key in a live allowlist table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeyAccess {
+    /// The key may authenticate and open a session.
+    Active,
+    /// The key is present in the table but refused like an unknown key.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "L3b refuses contacts of a running Server")
+    )]
+    Refused,
+}
+
+/// Why a live allowlist mutation was refused; names no key material.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "L3b exposes live key-table mutations on the control handle"
+    )
+)]
+pub(crate) enum AccessError {
+    /// The table already holds its construction-time limit of entries.
+    Full { limit: usize },
+    /// The Server's own identity key is never a client.
+    OwnKey,
+    /// The pinned relay's peer identity of a composed Server is reserved.
+    Reserved,
+    /// `set_access` named a key the table does not hold.
+    Absent,
+}
+
+#[derive(Clone, Copy)]
+struct Entry {
+    key: PeerKey,
+    access: KeyAccess,
+}
+
+struct Table {
+    entries: Vec<Entry>,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "L3b admits contacts in a running Server")
+    )]
+    capacity: usize,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "L3b admits contacts in a running Server")
+    )]
+    own: Option<PeerKey>,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "L3b admits contacts in a running Server")
+    )]
+    reserved: Option<PeerId>,
+}
+
+/// The allowed keys of one endpoint or Server: sorted entries `{ key, state }`
+/// in ONE live table. At most 256 input entries (duplicates included), with a
+/// construction-time capacity. Lookup is one binary search with no allocation;
+/// every clone shares this table.
+// One shared live table per allowlist: clones share this `Arc`. Checks take
+// the lock for one binary search and never hold it across `.await` (a
+// per-handshake read), writes are rare operator actions, and L3b needs a
+// removal and its session registration to be atomic under this same lock.
+#[derive(Clone)]
 pub struct Allowlist {
-    keys: Arc<[PeerKey]>,
+    table: Arc<RwLock<Table>>,
+}
+
+impl fmt::Debug for Allowlist {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Allowlist(..)")
+    }
+}
+
+impl Default for Allowlist {
+    fn default() -> Self {
+        Self {
+            table: Arc::new(RwLock::new(Table {
+                entries: Vec::new(),
+                capacity: MAX_KEYS,
+                own: None,
+                reserved: None,
+            })),
+        }
+    }
 }
 
 impl Allowlist {
+    /// Sorted distinct keys from at most 256 input entries, duplicates
+    /// included. Construction costs O(n log n); each lookup costs O(log n).
+    /// Clones share this one live table.
     pub fn new(keys: &[PeerKey]) -> Result<Self, NetworkError> {
-        if keys.len() > 256 {
+        Self::bounded(keys, MAX_KEYS, None, None)
+    }
+
+    /// The live table of one Server: at most `capacity` entries, with the
+    /// Server's `own` key and the pinned relay's peer identity `reserved`
+    /// refused by later mutations. Construction costs O(n log n).
+    pub(crate) fn live(
+        keys: &[PeerKey],
+        capacity: usize,
+        own: PeerKey,
+        reserved: Option<PeerId>,
+    ) -> Result<Self, NetworkError> {
+        Self::bounded(keys, capacity, Some(own), reserved)
+    }
+
+    fn bounded(
+        keys: &[PeerKey],
+        capacity: usize,
+        own: Option<PeerKey>,
+        reserved: Option<PeerId>,
+    ) -> Result<Self, NetworkError> {
+        if keys.len() > capacity || capacity > MAX_KEYS {
             return Err(NetworkError::AllowlistTooLarge);
         }
-        let mut keys = keys.to_vec();
-        keys.sort_unstable();
-        keys.dedup();
+        let mut sorted = keys.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let entries = sorted
+            .into_iter()
+            .map(|key| Entry {
+                key,
+                access: KeyAccess::Active,
+            })
+            .collect();
         Ok(Self {
-            keys: Arc::from(keys),
+            table: Arc::new(RwLock::new(Table {
+                entries,
+                capacity,
+                own,
+                reserved,
+            })),
         })
     }
 
+    /// Whether `key` is in state [`KeyAccess::Active`]: one binary search
+    /// under the short read lock, no allocation.
     pub(crate) fn contains(&self, key: &PeerKey) -> bool {
-        self.keys.binary_search(key).is_ok()
+        let table = self
+            .table
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        table
+            .entries
+            .binary_search_by(|entry| entry.key.cmp(key))
+            .is_ok_and(|at| table.entries[at].access == KeyAccess::Active)
     }
 
-    /// The shared immutable backing of this allowlist: clones of the
-    /// allowlist and ingress storages built from it hold this one allocation.
-    pub(crate) fn backing(&self) -> &Arc<[PeerKey]> {
-        &self.keys
+    /// Owned snapshot of the [`KeyAccess::Active`] keys in ascending order,
+    /// for the start-time carriers and channels built once from the list.
+    pub(crate) fn keys(&self) -> std::vec::IntoIter<PeerKey> {
+        let table = self
+            .table
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let active: Vec<PeerKey> = table
+            .entries
+            .iter()
+            .filter(|entry| entry.access == KeyAccess::Active)
+            .map(|entry| entry.key)
+            .collect();
+        active.into_iter()
     }
 
-    /// Crate-visible key iteration for the composed role loops; the
-    /// allowlist already ran inside `accept`, so this stays read-only.
-    pub(crate) fn keys(&self) -> impl Iterator<Item = PeerKey> + '_ {
-        self.keys.iter().copied()
+    /// Crate-private live mutation: inserts `key` as Active. A key already
+    /// present (Active or Refused) succeeds without changing its state, so a
+    /// refused key reopens only by an explicit `set_access`. The Server's own
+    /// key and the pinned relay peer are refused; a full table is
+    /// [`AccessError::Full`] with the limit.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "L3b admits contacts in a running Server")
+    )]
+    pub(crate) fn allow(&self, key: PeerKey) -> Result<(), AccessError> {
+        let mut table = self
+            .table
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard(&table, &key)?;
+        match table.entries.binary_search_by(|entry| entry.key.cmp(&key)) {
+            Ok(_) => Ok(()),
+            Err(at) => {
+                if table.entries.len() >= table.capacity {
+                    return Err(AccessError::Full {
+                        limit: table.capacity,
+                    });
+                }
+                table.entries.insert(
+                    at,
+                    Entry {
+                        key,
+                        access: KeyAccess::Active,
+                    },
+                );
+                Ok(())
+            }
+        }
     }
+
+    /// Crate-private live mutation: removes `key` (Active or Refused);
+    /// idempotent when the key is absent.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "L3b removes contacts of a running Server")
+    )]
+    pub(crate) fn remove(&self, key: PeerKey) {
+        let mut table = self
+            .table
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Ok(at) = table.entries.binary_search_by(|entry| entry.key.cmp(&key)) {
+            table.entries.remove(at);
+        }
+    }
+
+    /// Crate-private live mutation: sets the access state of a present key;
+    /// an absent key is [`AccessError::Absent`]. The own and reserved keys
+    /// are refused as in [`Self::allow`].
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "L3b refuses or reopens contacts of a running Server"
+        )
+    )]
+    pub(crate) fn set_access(&self, key: PeerKey, access: KeyAccess) -> Result<(), AccessError> {
+        let mut table = self
+            .table
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard(&table, &key)?;
+        match table.entries.binary_search_by(|entry| entry.key.cmp(&key)) {
+            Ok(at) => {
+                table.entries[at].access = access;
+                Ok(())
+            }
+            Err(_) => Err(AccessError::Absent),
+        }
+    }
+}
+
+/// Refuses the Server's own key and the pinned relay peer identity in
+/// mutations, the same identity rule as the composed start-up preflight.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "L3b admits contacts in a running Server")
+)]
+fn guard(table: &Table, key: &PeerKey) -> Result<(), AccessError> {
+    if table.own == Some(*key) {
+        return Err(AccessError::OwnKey);
+    }
+    if let Some(reserved) = table.reserved
+        && crate::network::signaling::peer_id(&key.to_iroh()).is_ok_and(|peer| peer == reserved)
+    {
+        return Err(AccessError::Reserved);
+    }
+    Ok(())
 }
 
 /// Cap shared by pending outbound handshakes, accepted handshakes and live handles.
@@ -188,5 +415,130 @@ impl Endpoint {
 
     fn source_matches(&self, source: &IncomingAddr, peer: &PublicKey) -> bool {
         source_matches_custom(self.custom.as_ref(), source, peer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::Identity;
+    use crate::network::signaling::peer_id;
+
+    fn identity(tag: u8) -> Identity {
+        let mut seed = [tag; 32];
+        seed[..4].copy_from_slice(b"l3aT");
+        seed[4] = tag;
+        Identity::from_seed(seed)
+    }
+
+    fn key(tag: u8) -> PeerKey {
+        PeerKey::of(&identity(tag))
+    }
+
+    #[test]
+    fn new_and_default_start_lists_snapshot_in_order_and_clones_share_one_table() {
+        let (a, b, c) = (key(1), key(2), key(3));
+        let list = Allowlist::new(&[c, a, b, c]).expect("in-limit list builds");
+        let mut expected = vec![c, a, b];
+        expected.sort_unstable();
+        assert_eq!(list.keys().collect::<Vec<_>>(), expected);
+        assert!(list.contains(&a) && list.contains(&b) && list.contains(&c));
+        assert!(!list.contains(&key(4)));
+        let empty = Allowlist::default();
+        assert_eq!(empty.keys().count(), 0);
+        assert!(!empty.contains(&a));
+        let clone = list.clone();
+        clone.remove(b);
+        assert!(!list.contains(&b), "a clone is the same live table");
+        assert!(list.contains(&a));
+        assert_eq!(format!("{list:?}"), "Allowlist(..)");
+        assert!(
+            !format!("{list:?}").contains(&a.to_string()),
+            "Debug reveals no key"
+        );
+    }
+
+    #[test]
+    fn allow_is_idempotent_and_never_reopens_a_refused_key() {
+        let (a, b) = (key(1), key(2));
+        let table = Allowlist::new(&[a]).expect("list builds");
+        assert_eq!(table.allow(a), Ok(()), "a present key is idempotent");
+        assert_eq!(table.allow(b), Ok(()));
+        assert!(table.contains(&b));
+        assert_eq!(
+            table.set_access(b, KeyAccess::Refused),
+            Ok(()),
+            "a present key changes access"
+        );
+        assert!(!table.contains(&b), "a refused key is not contained");
+        assert!(!table.keys().any(|listed| listed == b));
+        assert_eq!(table.allow(b), Ok(()), "allow on a present key succeeds");
+        assert!(!table.contains(&b), "allow does not reopen a refused key");
+        assert_eq!(table.set_access(b, KeyAccess::Active), Ok(()));
+        assert!(table.contains(&b), "explicit set_access reopens it");
+        assert_eq!(table.keys().filter(|listed| *listed == b).count(), 1);
+    }
+
+    #[test]
+    fn remove_is_idempotent_and_capacity_refuses_a_new_key() {
+        let (a, b, c) = (key(1), key(2), key(3));
+        let table = Allowlist::live(&[a, b], 2, key(9), None).expect("limit-2 table builds");
+        assert_eq!(table.allow(c), Err(AccessError::Full { limit: 2 }));
+        assert_eq!(
+            table.keys().count(),
+            2,
+            "the refused add keeps the list at its limit"
+        );
+        assert!(!table.contains(&c));
+        table.remove(a);
+        table.remove(a);
+        assert!(!table.contains(&a));
+        assert_eq!(table.allow(c), Ok(()), "a removed entry frees its slot");
+        assert_eq!(table.keys().count(), 2);
+        assert_eq!(
+            Allowlist::live(&[a, b, c], 2, key(9), None).unwrap_err(),
+            NetworkError::AllowlistTooLarge,
+            "a start list over capacity is refused"
+        );
+    }
+
+    #[test]
+    fn set_access_on_an_absent_key_is_typed() {
+        let table = Allowlist::new(&[key(1)]).expect("list builds");
+        assert_eq!(
+            table.set_access(key(2), KeyAccess::Active),
+            Err(AccessError::Absent)
+        );
+        assert_eq!(
+            table.set_access(key(2), KeyAccess::Refused),
+            Err(AccessError::Absent)
+        );
+    }
+
+    #[test]
+    fn own_and_reserved_keys_are_refused_mutations() {
+        let own = key(1);
+        let relay = key(2);
+        let relay_peer = peer_id(&relay.to_iroh()).expect("an ed25519 key derives a peer id");
+        let table = Allowlist::live(&[key(3)], 4, own, Some(relay_peer)).expect("live table builds");
+        assert_eq!(table.allow(own), Err(AccessError::OwnKey));
+        assert_eq!(
+            table.set_access(own, KeyAccess::Refused),
+            Err(AccessError::OwnKey)
+        );
+        assert_eq!(table.allow(relay), Err(AccessError::Reserved));
+        assert_eq!(
+            table.set_access(relay, KeyAccess::Active),
+            Err(AccessError::Reserved)
+        );
+        assert!(!table.contains(&own) && !table.contains(&relay));
+        let direct = Allowlist::live(&[], 4, own, None).expect("direct table builds");
+        assert_eq!(
+            direct.allow(relay),
+            Ok(()),
+            "a direct Server pins no relay"
+        );
+        assert!(direct.contains(&relay));
+        assert_eq!(direct.allow(own), Err(AccessError::OwnKey));
     }
 }
