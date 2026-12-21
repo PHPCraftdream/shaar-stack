@@ -347,21 +347,9 @@ pub(super) async fn chain_update(
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::{list, started};
     use super::*;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-
-    fn list(last_octet: u8) -> Vec<TransportAddr> {
-        vec![TransportAddr::Ip(SocketAddr::from((
-            Ipv4Addr::new(192, 0, 2, last_octet),
-            443,
-        )))]
-    }
-
-    fn started() -> Publication {
-        let mut publication = Publication::new(list(1));
-        assert_eq!(publication.begin(), Some(list(1)));
-        publication
-    }
 
     #[test]
     fn an_unchanged_composition_is_ignored_even_when_idle() {
@@ -495,85 +483,6 @@ mod tests {
         .await;
         assert!(closed.is_ok(), "the watch closed within the bound");
         assert_eq!(granted_port(Some(&shifted_watch), &base), None);
-    }
-
-    #[test]
-    fn a_snapshot_during_a_flight_queues_the_new_list_and_keeps_the_flight() {
-        let mut publication = started();
-        assert_eq!(
-            publication.snapshot(list(2)),
-            SnapshotAction::Queued { changed: true }
-        );
-        assert!(publication.active());
-        assert_eq!(publication.current(), Some(&list(1)));
-        assert_eq!(publication.latest(), Some(&list(2)));
-        assert_eq!(publication.retry_at(), None);
-    }
-
-    #[test]
-    fn a_snapshot_equal_to_the_flight_or_to_the_waiting_list_is_ignored() {
-        let mut publication = started();
-        assert_eq!(publication.snapshot(list(1)), SnapshotAction::Ignored);
-        assert!(publication.active());
-        assert_eq!(publication.current(), Some(&list(1)));
-        assert_eq!(publication.latest(), None);
-        assert_eq!(
-            publication.snapshot(list(2)),
-            SnapshotAction::Queued { changed: true }
-        );
-        assert_eq!(publication.snapshot(list(2)), SnapshotAction::Ignored);
-        assert_eq!(publication.latest(), Some(&list(2)));
-    }
-
-    #[test]
-    fn a_snapshot_that_returns_to_the_flight_drops_the_waiting_list() {
-        let mut publication = started();
-        assert_eq!(
-            publication.snapshot(list(2)),
-            SnapshotAction::Queued { changed: true }
-        );
-        assert_eq!(publication.snapshot(list(1)), SnapshotAction::Ignored);
-        assert_eq!(publication.latest(), None);
-        assert_eq!(publication.current(), Some(&list(1)));
-        // The flight ends and nothing stale starts after it.
-        assert_eq!(publication.succeeded(), 0);
-        assert_eq!(publication.begin(), None);
-    }
-
-    #[test]
-    fn the_newest_snapshot_replaces_the_waiting_one() {
-        let mut publication = started();
-        assert_eq!(
-            publication.snapshot(list(2)),
-            SnapshotAction::Queued { changed: true }
-        );
-        assert_eq!(
-            publication.snapshot(list(3)),
-            SnapshotAction::Queued { changed: true }
-        );
-        assert_eq!(publication.snapshot(list(3)), SnapshotAction::Ignored);
-        assert_eq!(publication.latest(), Some(&list(3)));
-        assert_eq!(publication.current(), Some(&list(1)));
-        assert!(publication.active());
-    }
-
-    #[test]
-    fn a_failed_flight_keeps_a_newer_waiting_list_and_waits_to_retry() {
-        let mut publication = started();
-        assert_eq!(
-            publication.snapshot(list(2)),
-            SnapshotAction::Queued { changed: true }
-        );
-        let now = Instant::now();
-        assert_eq!(publication.failed(now), (0, Duration::from_secs(2)));
-        assert!(!publication.active());
-        assert_eq!(publication.current(), None);
-        assert_eq!(publication.latest(), Some(&list(2)));
-        assert_eq!(publication.retry_at(), Some(now + Duration::from_secs(2)));
-        assert_eq!(publication.retry_step(), 1);
-        assert_eq!(publication.begin(), None);
-        publication.retry_elapsed();
-        assert_eq!(publication.begin(), Some(list(2)));
     }
 
     #[test]
