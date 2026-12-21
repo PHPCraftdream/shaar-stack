@@ -108,7 +108,7 @@ async fn occupied_configured_mainline_port_is_fatal_redacted_and_rolls_back_sign
 
 /// A fatal AFTER the Yggdrasil transport was synchronously transferred into
 /// the bridge must roll back the BRIDGE-OWNED transport through the SAME
-/// ordered close (close.rs phase (vi) closes the bridge, the retained-start
+/// ordered close (close/mod.rs phase (vi) closes the bridge, the retained-start
 /// shutdown joins, native/mainline owners close). This test FAILS if
 /// `finish_fatal` skipped the bridge close: the identity key claim would
 /// stay held by the unclosed bridge and `probe_claim_free` would time out.

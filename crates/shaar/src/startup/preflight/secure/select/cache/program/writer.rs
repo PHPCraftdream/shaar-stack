@@ -28,7 +28,7 @@ use super::published_resolver;
 use crate::startup::preflight::resolve::persist;
 
 /// Bound of the last-role drain wait: mirrors the fixed 5 s bound of the
-/// startup close path (`resources/close.rs` `MAINTENANCE_BOUND`); the wait
+/// startup close path (`resources/close/mod.rs` `MAINTENANCE_BOUND`); the wait
 /// is best-effort and never unbounded.
 pub(super) const DRAIN_BOUND: Duration = Duration::from_secs(5);
 
