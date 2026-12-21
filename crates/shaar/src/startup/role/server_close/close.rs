@@ -8,7 +8,9 @@ use tokio::task::JoinSet;
 
 use super::{AttachGate, attach_bound, reap_session};
 use crate::network::signaling::RelayOperations;
-use crate::network::{Activation, ForwardError, ServeReport, Session, SignaledEndpoint, YggEndpoint};
+use crate::network::{
+    Activation, ForwardError, ServeReport, Session, SignaledEndpoint, YggEndpoint,
+};
 use crate::path::{AdapterRegistry, AdapterRegistryBuilder, PathKind};
 use crate::startup::StartupError;
 use crate::startup::facade::ServerBudget;

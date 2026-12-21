@@ -347,9 +347,9 @@ pub(super) async fn chain_update(
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::{list, started};
     use super::*;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-    use super::super::tests::{list, started};
 
     #[test]
     fn an_unchanged_composition_is_ignored_even_when_idle() {
