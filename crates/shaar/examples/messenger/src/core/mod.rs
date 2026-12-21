@@ -114,7 +114,10 @@ mod tests {
             DisplayNameError::TooLong
         );
         for empty in ["", "   ", "\t\n", "\u{00A0}"] {
-            assert_eq!(DisplayName::new(empty).unwrap_err(), DisplayNameError::Empty);
+            assert_eq!(
+                DisplayName::new(empty).unwrap_err(),
+                DisplayNameError::Empty
+            );
         }
     }
 
@@ -128,7 +131,10 @@ mod tests {
             "del\u{7f}",
             "c\u{85}d",
         ] {
-            assert_eq!(DisplayName::new(candidate).unwrap_err(), DisplayNameError::Control);
+            assert_eq!(
+                DisplayName::new(candidate).unwrap_err(),
+                DisplayNameError::Control
+            );
         }
     }
 
@@ -142,7 +148,10 @@ mod tests {
             let error = DisplayName::new(&candidate).unwrap_err();
             assert_eq!(error, DisplayNameError::BidiControl);
             let text = error.to_string();
-            assert_eq!(text, "display name contains a bidirectional control character");
+            assert_eq!(
+                text,
+                "display name contains a bidirectional control character"
+            );
             assert!(!text.contains("Ada"));
             let _: &dyn std::error::Error = &error;
         }
