@@ -19,7 +19,8 @@ use tokio::{
 };
 
 use super::ChainGrant;
-use crate::network::signaling::ports::mapping::{Gateway, Mapping, Timing, release, renew};
+use crate::network::observe::SinkContext;
+use crate::network::signaling::ports::mapping::{Gateway, MapError, Mapping, Timing, release, renew};
 
 /// One hop of the chain: the gateway to ask, the client the mapping was claimed
 /// from, and the granted mapping.
@@ -75,7 +76,7 @@ impl ChainKeeper {
                 mapping: grant.mapping,
             })
             .collect();
-        let task = tokio::spawn(keep(timing, hops, sender, stopped));
+        let task = tokio::spawn(SinkContext::capture().wrap(keep(timing, hops, sender, stopped)));
         Self {
             state,
             stop: Some(stop),
@@ -186,6 +187,7 @@ async fn keep(
     state: watch::Sender<ChainState>,
     mut stopped: oneshot::Receiver<()>,
 ) {
+    let mut lost: Option<&'static str> = None;
     if hops.is_empty() {
         publish_lost(&state);
         return;
@@ -223,6 +225,7 @@ async fn keep(
         }
         // A lease that ended without a renewed grant ends the chain.
         if hops.iter().any(|hop| !is_live(&hop.mapping)) {
+            lost = Some("lease");
             break 'keeping;
         }
         // The earliest-due hop is renewed first; at a tie the inner hop wins.
@@ -248,6 +251,7 @@ async fn keep(
                     _ = &mut stopped => break 'keeping,
                     () = sleep_until(deadline) => {
                         publish_lost(&state);
+                        lost.get_or_insert("lease");
                         tokio::select! {
                             biased;
                             _ = &mut stopped => break 'keeping,
@@ -288,10 +292,23 @@ async fn keep(
         {
             due[index] = renewal_due(mapping, timing.min_renew);
             hops[index].mapping = result.expect("the renewal was granted");
+            lost = None;
         } else {
+            let reason = lost.unwrap_or_else(|| match &result {
+                Err(MapError::Refused(_)) => "refused",
+                // Any other mapping error is reported as silence: the hop gave no usable answer.
+                Err(_) => "silent",
+                Ok(mapping) if !is_live(mapping) => "lease",
+                Ok(_) if !claim_holds => "moved",
+                Ok(_) => "lease",
+            });
+            lost = Some(reason);
             break 'keeping;
         }
     }
     publish_lost(&state);
+    if let Some(reason) = lost {
+        crate::network::observe::emit(format!("shaar: chain outcome=lost reason={reason}"));
+    }
     release_chain(&hops).await;
 }

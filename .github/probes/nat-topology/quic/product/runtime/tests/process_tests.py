@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import signal
 import sys
 import tempfile
 import time
@@ -21,6 +22,8 @@ spec.loader.exec_module(processes)
 RUNTIME = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(RUNTIME))
 import phase  # noqa: E402
+import case as runcase  # noqa: E402
+import contract  # noqa: E402
 
 
 class PrivilegeTests(unittest.TestCase):
@@ -203,6 +206,32 @@ class SupervisorTests(unittest.TestCase):
                 owner.mark(child, b"never", owner.deadline)
             self.assertEqual(owner.close(), [])
 
+    def test_signal_sends_one_typed_signal_to_a_live_owned_child_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            owner = self.create(directory)
+            code = "; ".join((
+                "import signal, sys",
+                "signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})",
+                "print('SHAAR_NAT_READY {\"pid\": 42}', flush=True)",
+                "sys.stdin.readline()",
+                "signal.sigwait({signal.SIGUSR1})",
+                "print('switched', flush=True)",
+                "sys.exit(0)"))
+            child = owner.spawn("switched", [sys.executable, "-I", "-c", code], {})
+            self.assertEqual(owner.event(child, "SHAAR_NAT_READY", owner.deadline), {"pid": 42})
+            for invalid in (0, signal.NSIG, True):
+                with self.assertRaises(ValueError):
+                    owner.signal(child, invalid)
+            owner.signal(child, signal.SIGUSR1)
+            owner.send_stdin(child, b"go\n")
+            self.assertEqual(owner.wait(child, owner.deadline), 0)
+            self.assertEqual(child.signals, [])
+            with self.assertRaises(ValueError):
+                owner.signal(child, signal.SIGUSR1)
+            with self.assertRaises(ValueError):
+                owner.signal(types.SimpleNamespace(), signal.SIGUSR1)
+            self.assertEqual(owner.close(), [])
+
 
 @unittest.skipUnless(sys.platform == "linux", "owned run.sh lifetime uses POSIX signals")
 class ScriptTests(unittest.TestCase):
@@ -229,3 +258,32 @@ class ScriptTests(unittest.TestCase):
             code, notes = self.run_it("trap '' TERM\nexec sleep 30", 0.3)
         self.assertEqual(code, -9)
         self.assertEqual(notes, ["case deadline: TERM", "cleanup deadline: KILL", "timed out"])
+
+
+class CaseWaiterTests(unittest.TestCase):
+    def waiter(self, awaited):
+        run = object.__new__(runcase.Run)
+        run.wan, run.server, run.nonce, run.server_key = object(), object(), "a" * 32, "b" * 64
+        run.hard, run.waits, run.queue = time.monotonic() + 60, [], list(awaited)
+        run.await_event = lambda child, kind, deadline, watch=(): (run.waits.append((child, kind, deadline, watch)),
+                                                                    run.queue.pop(0))[1]
+        return run
+
+    def test_await_chain_withdrawal_requires_a_gone_record_with_strictly_increasing_sequences(self):
+        live = {"native_addresses": ["203.0.113.2:40000"], "sequence": 1}
+        gone = {"native_addresses": ["10.0.4.2:40000"], "sequence": 2}
+        with mock.patch.object(contract, "validate_publication", side_effect=lambda event, *args, **kwargs: event):
+            run = self.waiter([gone])
+            self.assertIs(run.await_chain_withdrawal(live, False, run.hard), gone)
+            self.assertEqual(run.waits, [(run.wan, "SHAAR_NAT_PUBLICATION", run.hard, (run.server,))])
+            repeated = self.waiter([{**gone, "sequence": 1}])
+            with self.assertRaisesRegex(ValueError, "strictly increasing"):
+                repeated.await_chain_withdrawal(live, False, repeated.hard)
+            self.assertEqual(len(repeated.waits), 1)
+            self.assertTrue(all(deadline == repeated.hard for _, _, deadline, _ in repeated.waits))
+            stale = self.waiter([{"native_addresses": ["203.0.113.2:40000"], "sequence": index}
+                                 for index in range(2, 2 + contract.MAX_PUBLICATIONS)])
+            with self.assertRaisesRegex(ValueError, "never published a withdrawal"):
+                stale.await_chain_withdrawal(live, False, stale.hard)
+            self.assertEqual(len(stale.waits), contract.MAX_PUBLICATIONS, "the wait is bounded")
+            self.assertTrue(all(deadline == stale.hard for _, _, deadline, _ in stale.waits))

@@ -68,10 +68,10 @@ MAPPED_CASES = ("dnat-mapped-signal", "dnat-mapped-standby", "dnat-mapped-refuse
 # The shifted-port leaf (one product case) is its own dispatch group: 1*2*2 MiB + 2*2*2 MiB = 12 MiB.
 SHIFTED_CASES = ("dnat-mapped-shifted-signal",)
 # The chain group (leaf D): the Server-side serial NAT of depth 2 (inner router R1 behind outer router R2); a chain case
-# keeps a quota on THREE routers, so 4 product cases x 3 routers x 2 MiB plus the two live controls (base topology,
-# 2 routers each) = 24 + 8 = 32 MiB allocated, inside the 64 MiB phase bound (the setup-failure control starts no
+# keeps a quota on THREE routers, so 5 product cases x 3 routers x 2 MiB plus the two live controls (base topology,
+# 2 routers each) = 30 + 8 = 38 MiB allocated, inside the 64 MiB phase bound (the setup-failure control starts no
 # traffic and takes no quota).
-CHAIN_CASES = ("chain-full-signal", "chain-hop2-natpmp-only", "chain-hop2-refused-signal", "chain-hop2-silent-signal")
+CHAIN_CASES = ("chain-full-signal", "chain-hop2-natpmp-only", "chain-hop2-refused-signal", "chain-hop2-silent-signal", "chain-loss-refused-signal")
 GROUPS = {"base": PLAN,
           "nat": (PLAN[0], *map(product, NAT_CASES), *PLAN[-2:]),
           "faults": (PLAN[0], *map(product, FAULT_CASES), *PLAN[-2:]),

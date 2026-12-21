@@ -33,6 +33,12 @@ def request(client=CLIENT, internal=48896, lifetime=7200, protocol=17, nonce=NON
     return bytes(data)
 
 
+def natpmp_request(internal=48896, suggested=None, lifetime=7200):
+    """A NAT-PMP MAP request: version 0, opcode 1, reserved, internal, suggested and lifetime."""
+    suggested = internal if suggested is None else suggested
+    return bytes([0, 1, 0, 0]) + internal.to_bytes(2, "big") + suggested.to_bytes(2, "big") + lifetime.to_bytes(4, "big")
+
+
 class CodecTests(unittest.TestCase):
     def test_the_request_layout_is_the_one_the_product_writes(self):
         # The byte vector of `the_request_matches_the_layout_of_the_rfc` in pcp.rs, for the client 192.168.0.20.
@@ -154,6 +160,58 @@ class StateTests(unittest.TestCase):
         self.assertEqual(len(machine.events), gateway.MAX_EVENTS)
         self.assertGreater(machine.dropped, 0)
 
+    def test_max_lifetime_caps_every_grant_and_defaults_to_max_lifetime(self):
+        self.assertEqual(gateway.parse_args(PREFIX_ARGS).max_lifetime, gateway.MAX_LIFETIME)
+        self.assertEqual(gateway.MAX_LIFETIME, 7200)
+        self.assertEqual(gateway.Gateway("grant", WAN, CLIENT, lambda _: None).max_lifetime, gateway.MAX_LIFETIME)
+        self.assertEqual(gateway.parse_args(list(PREFIX_ARGS) + ["--max-lifetime", "60"]).max_lifetime, 60)
+        for value in ("0", "-1", str(gateway.MAX_LIFETIME + 1)):
+            with self.subTest(max_lifetime=value), self.assertRaises(ValueError):
+                gateway.parse_args(list(PREFIX_ARGS) + ["--max-lifetime", value])
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            gateway.parse_args(list(PREFIX_ARGS) + ["--max-lifetime", "many"])
+        for protocol in ("pcp", "natpmp"):
+            machine = gateway.Gateway("grant", WAN, CLIENT, lambda _: None, protocol=protocol, max_lifetime=60)
+            data = natpmp_request(lifetime=10 ** 6) if protocol == "natpmp" else request(lifetime=10 ** 6)
+            reply = machine.handle(data, CLIENT)
+            self.assertEqual(int.from_bytes(reply[12:16] if protocol == "natpmp" else reply[4:8], "big"), 60)
+            expected = {"op": "map", "port": 48896, "lifetime": 60}
+            if protocol == "natpmp":
+                expected["protocol"] = "natpmp"
+            self.assertEqual(machine.events, [expected])
+
+    def test_switch_is_idempotent_and_refuses_every_non_delete_until_the_matching_delete(self):
+        machine, applied = self.machine()
+        self.assertEqual(machine.handle(request(), CLIENT)[3], gateway.OK)
+        machine.switch()
+        machine.switch()
+        self.assertEqual([item["op"] for item in machine.events], ["map", "switch"])
+        self.assertEqual(machine.events[1], {"op": "switch", "port": 0, "lifetime": 0})
+        refused = (machine.handle(request(), CLIENT), machine.handle(request(lifetime=0), CLIENT),
+                   machine.handle(request(lifetime=0, suggested=0, nonce=bytes([8] * 12)), CLIENT))
+        for reply in refused:
+            self.assertEqual((reply[3], reply[4:8]), (gateway.NOT_AUTHORIZED, b"\0\0\0\0"))
+            self.assertEqual(machine.ports, {48896})
+        self.assertEqual(applied, [{48896}])
+        deleted = machine.handle(request(lifetime=0, suggested=0), CLIENT)
+        self.assertEqual((deleted[3], deleted[4:8]), (gateway.OK, b"\0\0\0\0"))
+        self.assertEqual(applied, [{48896}, set()])
+        self.assertEqual([item["op"] for item in machine.events], ["map", "switch", "refused", "refused", "refused", "delete"])
+        self.assertEqual(machine.ports, set())
+
+    def test_natpmp_switch_refuses_renewals_and_honours_the_matching_lifetime_zero_delete(self):
+        applied = []
+        machine = gateway.Gateway("grant", WAN, CLIENT, lambda ports: applied.append(set(ports)), protocol="natpmp")
+        self.assertEqual(machine.handle(natpmp_request(), CLIENT)[2:4], b"\0\0")
+        machine.switch()
+        reply = machine.handle(natpmp_request(), CLIENT)
+        self.assertEqual(reply[2:4], gateway.NP_NOT_AUTHORIZED.to_bytes(2, "big"))
+        self.assertEqual(machine.events[-1]["op"], "refused")
+        deleted = machine.handle(natpmp_request(lifetime=0, suggested=0), CLIENT)
+        self.assertEqual((deleted[2:4], deleted[12:16]), (b"\0\0", b"\0\0\0\0"))
+        self.assertEqual([item["op"] for item in machine.events], ["map", "switch", "refused", "delete"])
+        self.assertEqual((machine.ports, applied), (set(), [{48896}, set()]))
+
 
 class NftTests(unittest.TestCase):
     def test_the_rules_replace_the_whole_chain_in_one_script_and_name_only_the_granted_ports(self):
@@ -265,6 +323,56 @@ class ServeTests(unittest.TestCase):
         self.assertEqual(calls[2][1], "flush chain inet snaabbcc_mapgw mapgw_in\n")
         self.assertEqual(calls[3][0], ["--json", "list", "counter", "inet", "snaabbcc_mapgw", "hits"])
         self.assertEqual(calls[1][1], "flush chain inet snaabbcc_mapgw mapgw_in\nadd rule inet snaabbcc_mapgw mapgw_in ip daddr 203.0.113.2 udp dport 48896 counter name hits dnat ip to 10.0.2.2:48896\n")
+        self.assertEqual(calls[-1][0], ["delete", "table", "inet", "snaabbcc_mapgw"])
+
+    def test_serve_switches_the_gateway_on_sigusr1_and_still_honours_the_matching_delete(self):
+        sockets, calls, handlers = [], [], {}
+
+        class FakeSocket:
+            def __init__(self, *args):
+                self.sent, self.bound = [], None
+                self.queue = [(request(lifetime=10 ** 6), (CLIENT, 5000)), (request(), (CLIENT, 5000)),
+                              (request(lifetime=0, suggested=0), (CLIENT, 5000))]
+                sockets.append(self)
+
+            def bind(self, address):
+                self.bound = address
+
+            def recvfrom(self, size):
+                if not self.queue:
+                    raise gateway.Stop()
+                if len(self.queue) == 2:
+                    handlers[gateway.signal.SIGUSR1](gateway.signal.SIGUSR1, None)
+                return self.queue.pop(0)
+
+            def sendto(self, data, address):
+                self.sent.append((data, address))
+
+        def fake_nft(binary, args, text=None):
+            calls.append((args, text))
+            if args[:2] == ["--json", "list"]:
+                return json.dumps({"nftables": [{"counter": {"name": "hits", "packets": 4, "bytes": 400}}]})
+            return ""
+
+        out = io.StringIO()
+        args = gateway.parse_args(list(PREFIX_ARGS) + ["--max-lifetime", "60"])
+        record = lambda signum, handler: handlers.update({signum: handler})
+        with (mock.patch.object(gateway.socket, "socket", FakeSocket), mock.patch.object(gateway, "run_nft", fake_nft),
+              mock.patch.object(gateway.signal, "signal", side_effect=record), contextlib.redirect_stdout(out)):
+            self.assertEqual(gateway.serve(args), 0)
+        self.assertIn(gateway.signal.SIGUSR1, handlers)
+        self.assertEqual(sockets[0].bound, ("10.0.2.1", gateway.PCP_PORT))
+        lines = out.getvalue().splitlines()
+        self.assertEqual([line.split(" ", 1)[0] for line in lines], ["SHAAR_NAT_READY", "SHAAR_NAT_RESULT"])
+        ready, result = (json.loads(line.split(" ", 1)[1]) for line in lines)
+        self.assertEqual((ready["mode"], result["mode"]), ("grant", "grant"))
+        replies = [data for data, _ in sockets[0].sent]
+        self.assertEqual([(reply[3], int.from_bytes(reply[4:8], "big")) for reply in replies],
+                         [(gateway.OK, 60), (gateway.NOT_AUTHORIZED, 0), (gateway.OK, 0)])
+        self.assertEqual(result["active"], [])
+        ops = [item["op"] for item in result["events"]]
+        self.assertEqual(ops, ["map", "switch", "refused", "delete"])
+        self.assertEqual(ops.count("switch"), 1)
         self.assertEqual(calls[-1][0], ["delete", "table", "inet", "snaabbcc_mapgw"])
 
 

@@ -49,6 +49,7 @@ PROFILES = {
     # (R2 outer, R1 inner) render through chain_rules below.
     "chain-full-signal": {**_MAPPED, "chain": True}, "chain-hop2-natpmp-only": {**_MAPPED, "chain": True},
     "chain-hop2-refused-signal": {**_MAPPED, "chain": True}, "chain-hop2-silent-signal": {**_MAPPED, "chain": True},
+    "chain-loss-refused-signal": {**_MAPPED, "chain": True},
     "dnat-sym-signal": {**_DNAT, "tcp_a": ("relay", "transit"), "nat": "random"},
     "dnat-sym-standby": {**_DNAT, "tcp_a": ("relay", "transit"), "nat": "random"},
     "hole-signal": {**_NATIVE, "native_new": True, "hole": True}, "hole-standby": {**_NATIVE, "native_new": True, "hole": True},

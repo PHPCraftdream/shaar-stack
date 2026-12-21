@@ -298,6 +298,79 @@ def server_chain_lines(spec, result):
                          f"Server log carries a forbidden chain outcome token: {token}")
 
 
+def chain_loss(spec, counters, result, inner, outer, inner_ops, outer_ops):
+    """Chain loss: R1 grants then releases, R2 is switched to refuse, the Server reports the typed lost outcome and
+    publishes a later signed record that no longer names the outer endpoint."""
+    observations = result.get("observations", {})
+    app = observations.get("app", {})
+    request_bytes, reply_bytes = len(contract.REQUEST_PREFIX) + 32 + 4, len(contract.REPLY_PREFIX) + 32 + 4
+    contract.require(app.get("denied") is False
+                     and (app.get("request_bytes"), app.get("reply_bytes")) == (request_bytes, reply_bytes),
+                     "APP 1 did not cross the outer endpoint with the exact payload")
+    contract.require(set(inner_ops) <= {"map", "renew", "delete"} and "map" in inner_ops and "delete" in inner_ops
+                     and inner_ops.index("map") < inner_ops.index("delete"),
+                     "inner R1 receipt is not one mapping granted and then released")
+    positions = [outer_ops.index(op) if op in outer_ops else -1 for op in ("map", "switch", "refused", "delete")]
+    contract.require(all(index >= 0 for index in positions)
+                     and all(left < right for left, right in zip(positions, positions[1:])),
+                     "outer R2 receipt does not show map, switch, refused, delete in that strict order")
+    inner_ports = {item["port"] for item in inner["events"] if item.get("op") in ("map", "renew")}
+    outer_ports = {item["port"] for item in outer["events"] if item.get("op") in ("map", "renew")}
+    contract.require(len(inner_ports) == 1 and len(outer_ports) == 1,
+                     "the chain gateways did not grant exactly one mapped port per receipt")
+    outer_port = next(iter(outer_ports))
+    wan_ip, srv_ip = contract.ip_for("rtr_b_wan"), contract.ip_for("srv")
+    inner_wan = contract.CHAIN_GATEWAYS["rtr_c"][1]
+    live = result.get("publication", {})
+    live_addresses = live.get("native_addresses")
+    endpoint = f"{wan_ip}:{outer_port}"
+    contract.require(type(live_addresses) is list and contract.names_endpoint(live, endpoint)
+                     and live_addresses.count(endpoint) == 1,
+                     "the live record lacks the exact outer chain endpoint as ONE entry")
+    contract.require(contract.names_address(live, srv_ip),
+                     "the live record lacks the local Server's own address")
+    contract.require(not contract.names_address(live, inner_wan),
+                     "the live record names the inner hop's private external address")
+    loss = observations.get("chain_loss")
+    contract.require(type(loss) is dict, "chain loss observations missing")
+    expected = contract.chain_expected_line(spec)
+    line = loss.get("loss_line")
+    contract.require(expected is not None and type(line) is str and expected in line,
+                     f"Server log lacks the expected chain loss outcome line: {expected}")
+    contract.require(all(type(item) in (int, float) and 0 <= item <= contract.CHAIN_LOSS_SECONDS
+                         for item in (loss.get("loss_seconds"), loss.get("withdrawal_seconds"))),
+                     f"chain loss/withdrawal seconds must both lie within 0..{contract.CHAIN_LOSS_SECONDS}")
+    withdrawal = loss.get("withdrawal")
+    contract.require(type(withdrawal) is dict and type(withdrawal.get("sequence")) is int
+                     and type(live.get("sequence")) is int and withdrawal["sequence"] > live["sequence"],
+                     "withdrawal publication is missing or its sequence is not strictly later")
+    addresses = withdrawal.get("native_addresses")
+    contract.require(type(addresses) is list and 1 <= len(addresses) <= 4
+                     and all(type(item) is str and 1 <= len(item) <= 100 for item in addresses),
+                     "withdrawal publication lacks a bounded Native address list")
+    contract.require(not contract.names_address(withdrawal, wan_ip)
+                     and not contract.names_address(withdrawal, inner_wan),
+                     "the withdrawal publication still names an outer chain address")
+    local = [item for item in live_addresses
+             if type(item) is str and item.rpartition(":")[0] == srv_ip]
+    contract.require(bool(local) and all(contract.names_endpoint(withdrawal, item) for item in local),
+                     "the withdrawal publication dropped a local Server tuple the live record carried")
+    for name, receipt in (("inner", inner), ("outer", outer)):
+        hits = receipt.get("hits", {})
+        contract.require(type(hits.get("packets")) is int and hits["packets"] > 0
+                         and type(hits.get("bytes")) is int and hits["bytes"] > 0,
+                         f"no traffic matched the {name} chain DNAT rule")
+        grants = [index for index, item in enumerate(receipt["events"]) if item.get("op") in ("map", "renew")]
+        contract.require(bool(grants) and any(item.get("op") == "delete" for item in receipt["events"][max(grants) + 1:]),
+                         f"the {name} chain mapping was not deleted after its last grant")
+    contract.require(packets(counters, "rtr_a", "peer_sent") > 0
+                     and all(packets(counters, router, "peer_recv") > 0 for router in ("rtr_b", "rtr_c")),
+                     "translated Native UDP did not cross both chain hops before the loss")
+    lines = (result.get("markers") or {}).get("client_lines") or {}
+    contract.require(contract.ROUTE_LINE in lines and "path=native" in lines[contract.ROUTE_LINE],
+                     "Client log lacks the native route line")
+
+
 def chain(spec, counters, result):
     """Leaf D: the Server-side serial NAT of depth 2. A granted chain publishes the outer tuple (address AND port
     together as ONE record entry) and shows DNAT hits and translated UDP at BOTH Server-side routers; a refused or
@@ -318,6 +391,8 @@ def chain(spec, counters, result):
         contract.require(receipt.get("active") == [], "teardown left an active mapping on a chain router")
     inner_ops = [item.get("op") for item in inner["events"]]
     outer_ops = [item.get("op") for item in outer["events"]]
+    if spec.get("flow") == "chain-loss":
+        return chain_loss(spec, counters, result, inner, outer, inner_ops, outer_ops)
     if spec["target_accepts"] == 0:
         # Refused or silent outer hop: no chain entry anywhere in the record, no translated UDP past either hop,
         # and the inner grant taken and released again.
