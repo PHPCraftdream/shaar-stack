@@ -8,14 +8,18 @@ mod error;
 mod forwarding;
 mod session;
 pub(crate) mod signaling;
+use crate::identity::Identity;
+use std::net::SocketAddr;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub use admission::{Allowlist, Endpoint, Limits};
 // Narrow crate-private re-export: the composed startup builds the custom-only
 // payload endpoint from the admitted bridge (a production consumer exists).
 pub(crate) use admission::ygg::YggEndpoint;
-// The slotless punch probe capability the server-side responders drive.
-pub(crate) use admission::ProbeHandle;
+// The slotless punch probe capability the server-side responders drive and
+// the native dial handle of a live Server (MES-1a): both live with the
+// endpoint family in the signaling subtree.
+pub(crate) use signaling::{NativeDial, ProbeHandle};
 // The encapsulated shared admission-pool handle, flowed across every
 // endpoint/accessor/hand-over/provenance boundary (ADAPTER-B4). Defined here
 // (not in `admission`) so the module stays under its line cap; the raw
@@ -109,6 +113,22 @@ const STREAM_LIMIT: u8 = 16;
 /// after drain history (P14 finding 12); this window keeps
 /// `window - window / 8 >= STREAM_LIMIT`, so 16 concurrent opens always fit.
 const STREAM_TRANSPORT_LIMIT: u8 = STREAM_LIMIT + 2;
+
+/// The addresses a bind tries, in order (leaf SET-1b). With a port of zero on an address that is
+/// not loopback, the ports of the fixed set in the order of the endpoint's own key come first, so
+/// that the port is known to anyone who knows the key; a busy one is skipped, and the address
+/// itself (an ephemeral port) is the last attempt. An explicit port, and any loopback address, are
+/// tried as they are.
+pub(crate) fn bind_attempts(identity: &Identity, address: SocketAddr) -> Vec<SocketAddr> {
+    if address.port() != 0 || address.ip().is_loopback() {
+        return vec![address];
+    }
+    ports::order(&identity.public_key_bytes())
+        .into_iter()
+        .map(|port| SocketAddr::new(address.ip(), port))
+        .chain(std::iter::once(address))
+        .collect()
+}
 
 // Re-exported only for the cfg(test)-only startup resources regression suite
 // (chunk 2b).

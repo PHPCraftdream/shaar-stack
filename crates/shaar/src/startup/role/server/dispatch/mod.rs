@@ -16,6 +16,8 @@
 //! event is only emitted after that check, and a refused session is rejected
 //! terminally by dropping it, so no service is reached.
 
+pub(in crate::startup) mod attached;
+pub(in crate::startup) mod attached_role;
 pub(in crate::startup) mod ingress;
 pub(in crate::startup) mod serve;
 

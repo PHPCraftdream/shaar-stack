@@ -65,6 +65,7 @@ SUITES = {
         "startup::role::server::dispatch::dispatch_tests::charge_cases::",
         "startup::role::server::dispatch::dispatch_tests::panic_cases::",
         "startup::role::server::dispatch::dispatch_tests::close_cases::",
+        "startup::role::server::dispatch::attached::tests::attached_role_cases::",
     )),
     # The B4 overlay ingress: the exact new overlay test modules only.
     "server-overlay": ("shaar", (

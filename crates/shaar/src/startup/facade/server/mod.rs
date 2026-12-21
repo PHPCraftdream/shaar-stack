@@ -2,7 +2,9 @@
 //! file, serve it on the caller's runtime or through the shared generation,
 //! and hand admitted streams to an application handler or to one fixed TCP target.
 
+pub(in crate::startup) mod attached;
 mod builder;
+mod lane;
 mod peer;
 
 pub use builder::ServerBuilder;
@@ -25,6 +27,7 @@ use crate::identity::{AddressKey, Identity};
 use crate::network::observe::{LogSink, SinkContext, SinkHandle};
 use crate::network::{Endpoint, ForwardError, Limits, NetworkError, ServeReport, ServiceStream};
 use crate::startup::resources::SharedResources;
+use crate::startup::role::server::dispatch::attached::AttachedStack;
 use crate::startup::role::server::dispatch::{
     AdmittedSession, Dispatcher, ServicePlan, admit_or_reject,
 };
@@ -139,7 +142,7 @@ impl Server {
                 return Err(SdkError::Budget(BudgetError::SinkFreeRunThreadsInstalled));
             }
             let mut shutdown = std::pin::pin!(shutdown);
-            return self.drive(&mut shutdown, |_, _| {}).await;
+            return self.drive(&mut shutdown, |_, _, _| {}).await;
         }
         let mut running = self.start().await?;
         let role_result = tokio::select! {
@@ -170,8 +173,12 @@ impl Server {
             move |stop, mut ready: Ready<ServerReady>| async move {
                 let mut stop = std::pin::pin!(stop.wait());
                 let outcome = self
-                    .drive(&mut stop, |bound, resources| {
-                        ready.announce(Ok(ServerReady { bound, resources }))
+                    .drive(&mut stop, |bound, resources, stack| {
+                        ready.announce(Ok(ServerReady {
+                            bound,
+                            resources,
+                            stack,
+                        }))
                     })
                     .await;
                 match outcome {
@@ -191,7 +198,7 @@ impl Server {
     async fn drive(
         self,
         shutdown: &mut Pin<&mut impl Future<Output = ()>>,
-        ready: impl FnOnce(Option<SocketAddr>, Option<SharedResources>),
+        ready: impl FnOnce(Option<SocketAddr>, Option<SharedResources>, Option<AttachedStack>),
     ) -> Result<(), SdkError> {
         let Server {
             mut config,
@@ -248,7 +255,7 @@ async fn composed(
     address_key: Option<&AddressKey>,
     budget: Option<ServerBudget>,
     shutdown: &mut Pin<&mut impl Future<Output = ()>>,
-    ready: impl FnOnce(Option<SocketAddr>, Option<SharedResources>),
+    ready: impl FnOnce(Option<SocketAddr>, Option<SharedResources>, Option<AttachedStack>),
 ) -> Result<(), SdkError> {
     let limits = Limits::new(MAX_SESSIONS).map_err(SdkError::Network)?;
     // The budget was attached once in `from_config` (or by the builder); hand it to the
@@ -275,7 +282,11 @@ async fn composed(
     };
     let mut primary = match started {
         Some(Ok(())) => {
-            ready(role.native_addr(), role.shared_resources());
+            ready(
+                role.native_addr(),
+                role.shared_resources(),
+                role.attached_stack(),
+            );
             role.run(shutdown).await.err()
         }
         Some(Err(error)) => Some(error),
@@ -301,7 +312,7 @@ async fn direct(
     service: Service,
     budget: Option<ServerBudget>,
     shutdown: &mut Pin<&mut impl Future<Output = ()>>,
-    ready: impl FnOnce(Option<SocketAddr>, Option<SharedResources>),
+    ready: impl FnOnce(Option<SocketAddr>, Option<SharedResources>, Option<AttachedStack>),
 ) -> Result<(), SdkError> {
     let limits = Limits::new(MAX_SESSIONS).map_err(SdkError::Network)?;
     let allow_network = allow.to_network();
@@ -323,7 +334,7 @@ async fn direct(
         .map(ServerBudget::activate)
         .transpose()
         .map_err(SdkError::Budget)?;
-    ready(Some(endpoint.local_addr()), None);
+    ready(Some(endpoint.local_addr()), None, None);
     let outcome = accept_loop(&mut endpoint, &dispatcher, shutdown).await;
     drop(activation);
     endpoint.close().await;
@@ -424,12 +435,14 @@ pub struct RunningServer {
     running: Running<ServerReady>,
 }
 
-/// What a started Server announces: its bound native address and, for a
-/// composed Server, the retained composition handle that [`Peer::resolve`]
-/// looks address records up through.
+/// What a started Server announces: its bound native address, for a
+/// composed Server the retained composition handle that [`Peer::resolve`]
+/// looks address records up through, and the attached stack of the same
+/// composed Server for key-only lanes (`None` for a Direct Server).
 struct ServerReady {
     bound: Option<SocketAddr>,
     resources: Option<SharedResources>,
+    stack: Option<AttachedStack>,
 }
 
 impl RunningServer {
@@ -447,6 +460,18 @@ impl RunningServer {
     /// facade's lookup; `None` for a Direct Server.
     pub(in crate::startup::facade) fn resources(&self) -> Option<&SharedResources> {
         self.running.ready.resources.as_ref()
+    }
+
+    /// Crate-internal handle to the attached stack of a composed Server for
+    /// the facade's key-only lanes; `None` for a Direct Server.
+    pub(in crate::startup::facade) fn attached_stack(&self) -> Option<AttachedStack> {
+        self.running.ready.stack.clone()
+    }
+
+    /// Whether the Server ended or was asked to stop; a key-only lane checks
+    /// this before registering a destination.
+    pub(in crate::startup::facade) fn ended(&self) -> bool {
+        self.running.stopping()
     }
 
     /// Stops the Server and waits for its ordered shutdown.
