@@ -96,7 +96,7 @@ RULES = (
     ("crates/shaar-p2p/src/executor.rs", ("p2p-executor",)),
     ("crates/shaar-p2p/src/packet.rs", ("p2p-packet",)),
     ("crates/shaar/src/network/mod.rs", ("sdk-network",)),
-    ("crates/shaar/src/network/session/", ("sdk-network",)),
+    ("crates/shaar/src/network/session", ("sdk-network",)),
     ("crates/shaar/src/network/error.rs", ("sdk-network",)),
     ("crates/shaar-p2p/src/carrier/driver/runtime/protocols/", ("protocols",)),
     ("crates/shaar-p2p/src/carrier/driver/runtime/infrastructure_tests/identification.rs", ("protocols",)),
