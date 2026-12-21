@@ -20,7 +20,9 @@ use tokio::{
 
 use super::ChainGrant;
 use crate::network::observe::SinkContext;
-use crate::network::signaling::ports::mapping::{Gateway, MapError, Mapping, Timing, release, renew};
+use crate::network::signaling::ports::mapping::{
+    Gateway, MapError, Mapping, Timing, release, renew,
+};
 
 /// One hop of the chain: the gateway to ask, the client the mapping was claimed
 /// from, and the granted mapping.

@@ -191,7 +191,10 @@ async fn chain(
     let lines = Arc::new(Mutex::new(Vec::new()));
     let captured = Arc::clone(&lines);
     install_sink(Some(SinkHandle::new(move |line: &str| {
-        captured.lock().expect("the line sink locks").push(line.to_owned())
+        captured
+            .lock()
+            .expect("the line sink locks")
+            .push(line.to_owned())
     })));
     let keeper = ChainKeeper::start(first, grants, PACED);
     install_sink(None);
