@@ -277,10 +277,7 @@ mod tests {
         version[0] = VERSION + 1;
         let sum = checksum(&version[..BODY_LEN]);
         version[BODY_LEN..].copy_from_slice(&sum);
-        assert_eq!(
-            rejected(&code_of(&version)),
-            ShareCodeError::UnknownVersion
-        );
+        assert_eq!(rejected(&code_of(&version)), ShareCodeError::UnknownVersion);
         let mut stale_version = valid;
         stale_version[0] = VERSION + 1;
         assert_eq!(
@@ -325,10 +322,7 @@ mod tests {
         payload[KEY_AT..BODY_LEN].copy_from_slice(&bytes);
         let sum = checksum(&payload[..BODY_LEN]);
         payload[BODY_LEN..].copy_from_slice(&sum);
-        assert_eq!(
-            rejected(&code_of(&payload)),
-            ShareCodeError::NotAPublicKey
-        );
+        assert_eq!(rejected(&code_of(&payload)), ShareCodeError::NotAPublicKey);
     }
 
     #[test]
@@ -336,10 +330,7 @@ mod tests {
         let secret = Identity::from_seed([0x88; 32])
             .export_text()
             .expect("export");
-        assert_eq!(
-            rejected(secret.as_str()),
-            ShareCodeError::MissingPrefix
-        );
+        assert_eq!(rejected(secret.as_str()), ShareCodeError::MissingPrefix);
         let mut prefixed = String::from(PREFIX);
         prefixed.push_str(secret.as_str());
         let error = rejected(&prefixed);
