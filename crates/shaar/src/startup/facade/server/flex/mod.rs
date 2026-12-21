@@ -1,16 +1,19 @@
-//! Domain-separated signing and key-rotation proofs for the SDK identity.
+//! The observable lifecycle control of a running Server, plus domain-separated
+//! signing and key-rotation proofs for the SDK identity.
 //!
 //! Every signature covers an unambiguous encoding: one length byte, the
 //! domain's fixed ASCII tag, then the message. A signature made under one
 //! domain never verifies under another. Signing happens inside `Identity`;
 //! the seed never leaves it.
 
+pub(in crate::startup::facade) mod control;
 mod rotation;
 #[cfg(test)]
 mod tests;
 
 use crate::identity::{Identity, PeerKey};
 
+pub use control::{ServerControl, ServerEvent, ServingState};
 pub use rotation::{KeyRotationProof, RotationError};
 
 /// The protocol domain a signature is bound to.

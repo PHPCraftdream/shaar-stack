@@ -1,6 +1,7 @@
 //! Rotation proof tests: creation bounds, time window, wire form, audience
-//! binding, tampering and error text.
+//! binding, tampering and error text; Server control lifecycle tests.
 
+mod control;
 mod crypto;
 
 use crate::identity::{Identity, PeerKey};

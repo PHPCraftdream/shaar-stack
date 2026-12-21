@@ -44,7 +44,7 @@ pub(super) fn key(tag: u8) -> PeerKey {
 
 /// A distinct loopback transit identity of this file: the `mesT` prefix plus
 /// `tag`.
-pub(super) fn transit_seed(tag: u8) -> [u8; 32] {
+pub(crate) fn transit_seed(tag: u8) -> [u8; 32] {
     let mut seed = [tag; 32];
     seed[..4].copy_from_slice(b"mesT");
     seed[4] = tag;
@@ -55,14 +55,14 @@ pub(super) fn transit_seed(tag: u8) -> [u8; 32] {
 /// a "not reached" assertion needs no sleep. An optional barrier holds every
 /// handler until the expected number of streams is being served at once.
 #[derive(Clone)]
-pub(super) struct Probe {
+pub(crate) struct Probe {
     hits: Arc<AtomicUsize>,
     signal: mpsc::Sender<PeerKey>,
     barrier: Option<Arc<Barrier>>,
 }
 
 impl Probe {
-    pub(super) fn new(barrier: Option<Arc<Barrier>>) -> (Self, mpsc::Receiver<PeerKey>) {
+    pub(crate) fn new(barrier: Option<Arc<Barrier>>) -> (Self, mpsc::Receiver<PeerKey>) {
         let (signal, receiver) = mpsc::channel(4);
         let probe = Self {
             hits: Arc::new(AtomicUsize::new(0)),
@@ -151,7 +151,7 @@ pub(super) fn composed_peer_server(
 }
 
 /// Starts one composed Peer of this file through the shared generation.
-pub(super) async fn start_composed_peer(
+pub(crate) async fn start_composed_peer(
     tag: u8,
     allow: Vec<PeerKey>,
     probe: Probe,

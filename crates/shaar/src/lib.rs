@@ -19,5 +19,6 @@ pub use startup::facade::{
     AllowList, AllowListError, BudgetError, Client, ClientBuilder, Domain, Handler, KeyError,
     KeyRotationProof, LogSink, Network, NetworkSpec, OpenedStream, PeerKey, ProgramBudget,
     ProgramTotals, RotationError, RunningClient, RunningServer, SdkError, Server, ServerBudget,
-    ServerBuilder, Service, ShareCodeError, Signature, StreamPath,
+    ServerBuilder, ServerControl, ServerEvent, Service, ServingState, ShareCodeError, Signature,
+    StreamPath,
 };
