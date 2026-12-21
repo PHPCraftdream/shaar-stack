@@ -196,8 +196,8 @@ fn wire_round_trip_and_decode_does_not_verify() {
     // Decoding does not verify the signature.
     let mut tampered = wire;
     tampered[SIGNATURE_OFFSET] ^= 0x01;
-    let decoded = KeyRotationProof::from_bytes(&tampered)
-        .expect("signature bytes are not checked on decode");
+    let decoded =
+        KeyRotationProof::from_bytes(&tampered).expect("signature bytes are not checked on decode");
     assert_eq!(
         decoded.verify(ISSUED_AT, &old, &me),
         Err(RotationError::BadSignature)
@@ -295,8 +295,16 @@ fn a_proof_signed_under_another_domain_does_not_verify() {
 #[test]
 fn rotation_errors_render_fixed_text_without_key_material() {
     let cases = [
-        (RotationError::Invalid, "invalid key rotation proof", "Invalid"),
-        (RotationError::Expired, "key rotation proof has expired", "Expired"),
+        (
+            RotationError::Invalid,
+            "invalid key rotation proof",
+            "Invalid",
+        ),
+        (
+            RotationError::Expired,
+            "key rotation proof has expired",
+            "Expired",
+        ),
         (
             RotationError::NotYetValid,
             "key rotation proof is not yet valid",
