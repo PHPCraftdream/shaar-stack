@@ -46,7 +46,7 @@ struct StartupSettings {
     mainline: Option<MainlineStart>,
     ygg_peers: Option<Vec<String>>,
     app_peers: Vec<PeerKey>,
-    /// The caller's exact immutable allowlist storage, when it supplies one.
+    /// The caller's own live allowlist table, when it supplies one.
     allowlist: Option<Allowlist>,
     mode: Fallback,
     publish: PublishAddress,
@@ -114,7 +114,7 @@ impl SharedResourcesStart {
         )
     }
 
-    /// Carries the caller's exact immutable allowlist storage through startup.
+    /// Carries the caller's own live allowlist table through startup.
     pub(crate) fn start_shared_with_allowlist(
         identity: &Identity,
         plan: &ComposedStartupPlan<'_>,
@@ -388,7 +388,7 @@ async fn run_startup(
     } else {
         None
     };
-    // One immutable allowlist storage for the native endpoint and the Ygg payload endpoint:
+    // One live allowlist table for the native endpoint and the Ygg payload endpoint:
     // the caller's own, or one built from the plan's peers.
     let allowlist = match allowlist {
         Some(allowlist) => allowlist,

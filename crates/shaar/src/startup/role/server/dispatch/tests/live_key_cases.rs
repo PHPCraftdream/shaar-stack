@@ -51,11 +51,7 @@ async fn a_session_removed_after_the_endpoint_check_is_refused_at_ingress_with_a
             client_key,
             "the endpoint check passed"
         );
-        allow.remove(client_key);
-        assert!(
-            !allow.contains(&client_key),
-            "the live table refuses the removed key"
-        );
+        // Built before the removal, as in a running Server: a copied list would admit it.
         let calls = Arc::new(AtomicUsize::new(0));
         let slots = server_endpoint.admission_slots();
         let dispatcher = Dispatcher::new(
@@ -64,6 +60,11 @@ async fn a_session_removed_after_the_endpoint_check_is_refused_at_ingress_with_a
             &allow,
             ServicePlan::of_handler(pong_handler(Arc::clone(&calls))),
             None,
+        );
+        allow.remove(client_key);
+        assert!(
+            !allow.contains(&client_key),
+            "the live table refuses the removed key"
         );
         let mut client_session = client_session;
         assert!(
@@ -231,6 +232,15 @@ async fn a_pending_hit_removed_at_the_armed_gate_is_refused_at_ingress_with_acce
                 result = &mut dialing, if dialed.is_none() => dialed = Some(result),
             }
         }
+        // Built before the removal, as in a running Server: a copied list would admit it.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let dispatcher = Dispatcher::new(
+            &server,
+            &server_slots,
+            &allow,
+            ServicePlan::of_handler(pong_handler(Arc::clone(&calls))),
+            None,
+        );
         allow.remove(client_key);
         assert!(
             !allow.contains(&client_key),
@@ -247,14 +257,6 @@ async fn a_pending_hit_removed_at_the_armed_gate_is_refused_at_ingress_with_acce
                 .expect("the client handshake completed"),
         };
         let mut client_session = client_session;
-        let calls = Arc::new(AtomicUsize::new(0));
-        let dispatcher = Dispatcher::new(
-            &server,
-            &server_slots,
-            &allow,
-            ServicePlan::of_handler(pong_handler(Arc::clone(&calls))),
-            None,
-        );
         assert!(
             admit_or_reject(&dispatcher, server_session).is_none(),
             "the ingress refuses the pending hit of a removed key"
