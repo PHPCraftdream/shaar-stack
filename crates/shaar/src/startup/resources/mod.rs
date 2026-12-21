@@ -34,12 +34,10 @@ mod start;
 #[cfg(test)]
 mod test_access;
 
-#[cfg(test)]
-pub(crate) use maintain::PublicationControlError;
 pub(crate) use maintain::held_lookup::HeldLookup;
 #[cfg(test)]
 pub(crate) use maintain::held_lookup::lookup_outcome;
-pub(crate) use maintain::{Maintenance, PublicationControl};
+pub(crate) use maintain::{Maintenance, PublicationControl, PublicationControlError};
 // The startup facade re-export consumes this path in non-test builds, so
 // the former unused-imports expectation is retired, not replaced.
 pub(crate) use start::SharedResourcesStart;
@@ -358,13 +356,6 @@ impl SharedResources {
 
     /// Crate-private control handle for pause and resume of this composition's
     /// own publication maintenance; `None` without a live maintenance task.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "L2b maps the public Server pause/resume onto this control"
-        )
-    )]
     pub(crate) fn publication_control(&self) -> Option<PublicationControl> {
         let slot = slot_lock(&self.shared.slot);
         slot.resources

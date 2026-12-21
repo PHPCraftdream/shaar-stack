@@ -211,6 +211,18 @@ impl SharedResources {
         self.with_endpoint(f)
     }
 
+    /// Test-only: the maintenance command route of the live composition.
+    pub(crate) fn maintenance_commands_for_tests(
+        &self,
+    ) -> Option<mpsc::Sender<super::maintain::MaintenanceCommand>> {
+        let slot = slot_lock(&self.shared.slot);
+        slot.resources
+            .as_ref()?
+            .maintenance
+            .as_ref()
+            .map(|maintenance| maintenance.commands.clone())
+    }
+
     /// Clones the retained owner's publication watch so tests await real
     /// publisher changes instead of polling readiness queries.
     #[cfg(test)]

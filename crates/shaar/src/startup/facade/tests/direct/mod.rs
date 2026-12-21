@@ -23,7 +23,7 @@ pub(crate) fn loopback() -> SocketAddr {
     "127.0.0.1:0".parse().unwrap()
 }
 
-pub(super) fn key(seed: u8) -> PeerKey {
+pub(crate) fn key(seed: u8) -> PeerKey {
     PeerKey::of(&identity(seed))
 }
 
@@ -34,7 +34,7 @@ pub(crate) fn server_builder() -> crate::startup::facade::ServerBuilder {
         .bind(loopback())
 }
 
-async fn client_of(seed: u8, server: &RunningServer) -> Result<RunningClient, SdkError> {
+pub(crate) async fn client_of(seed: u8, server: &RunningServer) -> Result<RunningClient, SdkError> {
     let address = server
         .local_addr()
         .expect("a started Server has an address");
@@ -48,7 +48,7 @@ async fn client_of(seed: u8, server: &RunningServer) -> Result<RunningClient, Sd
 
 /// One request/response on a fresh stream: write and finish while reading to the end,
 /// so a reply larger than the flow-control window cannot deadlock the exchange.
-pub(super) async fn exchange(client: &RunningClient, request: &[u8]) -> Vec<u8> {
+pub(crate) async fn exchange(client: &RunningClient, request: &[u8]) -> Vec<u8> {
     let stream = timeout(WAIT, client.connect())
         .await
         .expect("stream opens in time")
@@ -114,7 +114,7 @@ pub(super) async fn reply_target(reply: &'static [u8]) -> (SocketAddr, Arc<Atomi
 }
 
 /// A handler that answers `pong:<request>:<peer key>` and counts its calls.
-fn pong_handler(
+pub(crate) fn pong_handler(
     calls: Arc<AtomicUsize>,
 ) -> impl Fn(PeerKey, ServiceStream) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
 + Send

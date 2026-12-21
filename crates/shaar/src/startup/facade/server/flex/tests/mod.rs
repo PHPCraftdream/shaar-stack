@@ -3,6 +3,9 @@
 
 mod control;
 mod crypto;
+mod pause;
+mod pause_composed;
+mod pause_fixture;
 
 use crate::identity::{Identity, PeerKey};
 use crate::{Domain, KeyRotationProof, RotationError};

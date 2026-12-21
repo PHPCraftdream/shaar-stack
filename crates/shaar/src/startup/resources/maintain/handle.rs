@@ -212,25 +212,11 @@ pub(crate) enum PublicationControlError {
 /// publication of one composition. Each call sends one bounded command and
 /// awaits the maintenance task's owned result.
 #[derive(Clone)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "L2b maps the public Server pause/resume onto this control"
-    )
-)]
 pub(crate) struct PublicationControl {
     commands: mpsc::Sender<MaintenanceCommand>,
 }
 
 impl PublicationControl {
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "L2b maps the public pause/resume onto this control"
-        )
-    )]
     pub(crate) fn from_commands(commands: mpsc::Sender<MaintenanceCommand>) -> Self {
         Self { commands }
     }
@@ -238,13 +224,6 @@ impl PublicationControl {
     /// Pauses publication: the maintenance task marks itself withheld and
     /// cancels the in-flight publication with a bounded withdraw; it resolves
     /// only after the withdraw result. Idempotent.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "L2b maps the public pause/resume onto this control"
-        )
-    )]
     pub(crate) async fn pause(&self) -> Result<(), PublicationControlError> {
         self.request(MaintenanceCommand::Pause).await
     }
@@ -252,24 +231,10 @@ impl PublicationControl {
     /// Resumes publication: the maintenance task forces a fresh publication
     /// from its current inputs and resolves with the publish result. Idempotent:
     /// when publication is not withheld it is a no-op that resolves `Ok`.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "L2b maps the public pause/resume onto this control"
-        )
-    )]
     pub(crate) async fn resume(&self) -> Result<(), PublicationControlError> {
         self.request(MaintenanceCommand::Resume).await
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "L2b maps the public pause/resume onto this control"
-        )
-    )]
     async fn request(
         &self,
         build: impl FnOnce(oneshot::Sender<Result<(), PublicationControlError>>) -> MaintenanceCommand,

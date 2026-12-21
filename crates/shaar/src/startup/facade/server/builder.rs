@@ -39,6 +39,8 @@ pub struct ServerBuilder {
     /// weight; independent of whether the transaction resolved a stream
     /// account. Explicit weight 1 counts for the work gate.
     explicit_weight: Option<NonZeroU32>,
+    /// Whether the Server starts bound and claimed but paused.
+    start_paused: bool,
 }
 
 impl ServerBuilder {
@@ -58,6 +60,7 @@ impl ServerBuilder {
             totals: None,
             slow: None,
             explicit_weight: None,
+            start_paused: false,
         }
     }
 
@@ -150,6 +153,14 @@ impl ServerBuilder {
         self
     }
 
+    /// Starts the Server bound and claimed but paused: no admission and no
+    /// publication until the first `ServerControl::resume`; the first
+    /// observable state is `Paused`, never `Serving`. Default false.
+    pub fn start_paused(mut self) -> Self {
+        self.start_paused = true;
+        self
+    }
+
     /// Validates everything and builds the Server; nothing is bound or contacted yet.
     pub fn build(self) -> Result<Server, SdkError> {
         if self.address_key.is_some() && self.address_key_file.is_some() {
@@ -227,6 +238,7 @@ impl ServerBuilder {
             explicit_weight: self.explicit_weight,
             admission: AdmissionGate::new(),
             publication_withheld: false,
+            start_paused: self.start_paused,
         })
     }
 }
@@ -297,6 +309,7 @@ impl Server {
             explicit_weight,
             admission: AdmissionGate::new(),
             publication_withheld: false,
+            start_paused: false,
         })
     }
 }

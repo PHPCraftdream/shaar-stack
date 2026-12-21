@@ -13,7 +13,7 @@ mod tests;
 
 use crate::identity::{Identity, PeerKey};
 
-pub use control::{ServerControl, ServerEvent, ServingState};
+pub use control::{ControlError, PublicationFailure, ServerControl, ServerEvent, ServingState};
 pub use rotation::{KeyRotationProof, RotationError};
 
 /// The protocol domain a signature is bound to.

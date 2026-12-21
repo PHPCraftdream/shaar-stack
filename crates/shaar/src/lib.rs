@@ -16,9 +16,9 @@ pub use network::{DEFAULT_MAX_FRAME, FrameError, Framed, ServiceStream};
 #[doc(hidden)]
 pub use startup::facade::{AllowAction, allowlist_command};
 pub use startup::facade::{
-    AllowList, AllowListError, BudgetError, Client, ClientBuilder, Domain, Handler, KeyError,
-    KeyRotationProof, LogSink, Network, NetworkSpec, OpenedStream, PeerKey, ProgramBudget,
-    ProgramTotals, RotationError, RunningClient, RunningServer, SdkError, Server, ServerBudget,
-    ServerBuilder, ServerControl, ServerEvent, Service, ServingState, ShareCodeError, Signature,
-    StreamPath,
+    AllowList, AllowListError, BudgetError, Client, ClientBuilder, ControlError, Domain, Handler,
+    KeyError, KeyRotationProof, LogSink, Network, NetworkSpec, OpenedStream, PeerKey,
+    ProgramBudget, ProgramTotals, PublicationFailure, RotationError, RunningClient, RunningServer,
+    SdkError, Server, ServerBudget, ServerBuilder, ServerControl, ServerEvent, Service,
+    ServingState, ShareCodeError, Signature, StreamPath,
 };

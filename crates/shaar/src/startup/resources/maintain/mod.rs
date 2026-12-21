@@ -70,22 +70,8 @@ pub(crate) enum MaintenanceCommand {
     /// lookup bound.
     Resolve(EndpointId, bool, tokio::time::Instant, ResolveReply),
     /// Pause publication: mark the loop withheld and withdraw the record.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "L2b maps the public pause/resume onto this machine"
-        )
-    )]
     Pause(oneshot::Sender<Result<(), PublicationControlError>>),
     /// Resume publication: force a fresh publish from the current inputs.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "L2b maps the public pause/resume onto this machine"
-        )
-    )]
     Resume(oneshot::Sender<Result<(), PublicationControlError>>),
     #[cfg(test)]
     Submit(EndpointAddr, oneshot::Sender<Result<(), RuntimeError>>),

@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use tokio::task::JoinSet;
 
-use self::flex::control::{ControlCell, ServerControl, ServingState, StopGuard, stop_requested};
+use self::flex::control::{ControlCell, ServerControl, StopGuard, stop_requested};
 use super::runtime::{self, Ready, Running};
 use super::{
     AllowList, BudgetError, PeerKey, ProgramBudget, SdkError, ServerBudget, Service, WorkLane,
@@ -86,6 +86,9 @@ pub struct Server {
     admission: AdmissionGate,
     /// Whether a composed Server starts publication withheld; false by default.
     publication_withheld: bool,
+    /// Whether the Server starts bound and claimed but paused: no
+    /// publication and no admission until the first resume.
+    start_paused: bool,
 }
 
 impl Server {
@@ -130,26 +133,12 @@ impl Server {
     }
 
     /// Crate-private: replaces the admission gate (open by default).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "L2b maps the public Server admission pause onto this setter"
-        )
-    )]
     pub(in crate::startup) fn with_admission_gate(mut self, gate: AdmissionGate) -> Self {
         self.admission = gate;
         self
     }
 
     /// Crate-private: starts a composed Server with publication withheld.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "L2b maps the public Server publication pause onto this setter"
-        )
-    )]
     pub(in crate::startup) fn with_publication_withheld(mut self, withheld: bool) -> Self {
         self.publication_withheld = withheld;
         self
@@ -164,8 +153,14 @@ impl Server {
     /// through the same shared generation as [`Server::start`], selecting between this future
     /// and role completion, then joins shutdown on request. The shutdown future need not be
     /// `Send`; a sink callback must not call back into the same Server.
+    /// A Server built with `start_paused` is refused with [`SdkError::Setup`] before any bind.
     /// cancel-safe: NO — dropping it leaves the shutdown to a best-effort drop.
     pub async fn run(self, shutdown: impl Future<Output = ()>) -> Result<(), SdkError> {
+        if self.start_paused {
+            return Err(SdkError::Setup(
+                "a start-paused Server needs a control handle to resume it",
+            ));
+        }
         if self.log_sink.is_none() {
             // The claim is atomic with the totals read: a declared
             // `program_threads` total refuses the sink-free run before any
@@ -188,16 +183,33 @@ impl Server {
     }
 
     /// Runs the Server through the shared generation and returns once the Server is up; the
-    /// handle is `Send`. cancel-safe: NO — startup cancellation does not guarantee the role has
-    /// ended: it is asked to stop but may outlive this future.
+    /// handle is `Send`. With `start_paused`, the Server binds and claims its identity but
+    /// advertises and admits nothing until the first `resume`; the ready announcement does
+    /// not publish `Serving`. cancel-safe: NO — startup cancellation does not guarantee the
+    /// role has ended: it is asked to stop but may outlive this future.
     pub async fn start(self) -> Result<RunningServer, SdkError> {
         let address = self.address();
         let explicit_weight = self.explicit_weight;
-        let cell = Arc::new(ControlCell::new());
+        let start_paused = self.start_paused;
+        let admission = if start_paused {
+            AdmissionGate::closed()
+        } else {
+            self.admission.clone()
+        };
+        let withheld = self.publication_withheld || start_paused;
+        let server = self
+            .with_admission_gate(admission.clone())
+            .with_publication_withheld(withheld);
+        let sink = server.log_sink.clone();
+        let cell = Arc::new(if start_paused {
+            ControlCell::paused(admission)
+        } else {
+            ControlCell::new(admission)
+        });
         let role_cell = Arc::clone(&cell);
         let running = runtime::spawn_with_role(
             "shaar-server",
-            self.log_sink.clone(),
+            sink,
             // The Server's OWN key names its single work account, so a
             // same-key Client can share it instead of charging the Client class.
             WorkRole::ServerKeyed {
@@ -218,9 +230,14 @@ impl Server {
                             () = stop_requested(&mut stopped) => {}
                         }
                     });
-                    let outcome = self
+                    let outcome = server
                         .drive(&mut stop, |bound, resources, stack| {
-                            cell.advance(ServingState::Serving);
+                            if let Some(resources) = resources.as_ref()
+                                && let Some(publication) = resources.publication_control()
+                            {
+                                cell.install_publication(publication);
+                            }
+                            cell.serving();
                             ready.announce(Ok(ServerReady {
                                 bound,
                                 resources,
@@ -263,6 +280,7 @@ impl Server {
             explicit_weight: _,
             admission,
             publication_withheld,
+            start_paused: _,
         } = self;
         // Encrypted publication needs a key from the builder or from the configuration's key file;
         // a rebuilt in-memory configuration carries neither. Refuse it before any shape binds.
