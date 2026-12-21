@@ -1,0 +1,13 @@
+# Sha'ar messenger reference example application.
+[package]
+name = "shaar-messenger"
+version.workspace = true
+edition.workspace = true
+publish = false
+license.workspace = true
+
+[lib]
+name = "shaar_messenger"
+
+[dependencies]
+shaar = { path = "../.." }

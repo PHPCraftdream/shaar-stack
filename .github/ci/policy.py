@@ -9,9 +9,14 @@ PACKAGES = {
     "shaar-ygg-core": ("lib", "shaar_ygg_core"),
     # S1: the role packages are library-plus-binary; the unit-test inventory lives in the libraries.
     "shaar-server": ("lib", "shaar_server"), "shaar-client": ("lib", "shaar_client"),
+    # The messenger example application: a root workspace member with one library target.
+    "shaar-messenger": ("lib", "shaar_messenger"),
 }
 # Packages outside the root workspace: own manifest and lock, run by manifest path.
 NESTED = {"shaar-ygg-core": "crates/shaar-ygg-core/Cargo.toml"}
+# The messenger example is nested under the SDK directory but is a root workspace member.
+MESSENGER_DIR = "crates/shaar/examples/messenger/"
+NESTED_MANIFESTS = {MESSENGER_DIR + "Cargo.toml": "shaar-messenger"}
 # Manifests that link the Yggdrasil adapter into the guarded normal SDK graph; changing one runs the graph proof.
 GRAPH_INPUTS = frozenset({"crates/shaar-ygg/Cargo.toml", "crates/shaar-ygg-core/Cargo.toml"})
 # Recipes whose prepared trees the graph proof compares by digest against the control revision's own
@@ -88,10 +93,13 @@ SUITES = {
         "startup::tests::role_tests::lifecycle_cases::efficiency::"
         "known_and_cold_startup_measure_first_target_bytes_without_ready_route_bias",
     )),
+    # The messenger example application: the pure core library cases only.
+    "apps": ("shaar-messenger", ("",)),
 }
 
 # First matching owner wins. Shared wiring gets small contract suites, not SDK/dependency campaigns.
 RULES = (
+    (MESSENGER_DIR, ("apps",)),
     ("crates/shaar-p2p/src/bridge/", ("p2p-bridge",)),
     ("crates/shaar-p2p/src/executor.rs", ("p2p-executor",)),
     ("crates/shaar-p2p/src/packet.rs", ("p2p-packet",)),
@@ -303,6 +311,7 @@ def select(paths, *, full=False):
         raise ValueError("No comparison paths established; specify a valid base or explicit full trigger")
     manifest_packages = {path.split("/")[1] for path in paths
                          if re.fullmatch(r"crates/[^/]+/Cargo.toml", path)}
+    manifest_packages |= {package for manifest, package in NESTED_MANIFESTS.items() if manifest in paths}
 
     def add(spec):
         key = (spec["package"], spec["kind"], spec["name"])
@@ -366,6 +375,10 @@ def select(paths, *, full=False):
                         package, filters = SUITES[name]
                         add(target(package, filters))
                     owned = list(names)
+                    if prefix == MESSENGER_DIR:
+                        flags["apps"] = True
+                        if path.endswith("Cargo.toml"):
+                            flags["license"] = True
                     break
             if not owned:
                 for prefix, proof in PROOFS:
