@@ -10,8 +10,8 @@ pub(crate) const ACCESS_DENIED: u32 = 1;
 
 mod lease;
 
-pub(crate) use lease::SessionLease;
 pub(in crate::network) use lease::Registry;
+pub(crate) use lease::SessionLease;
 
 /// Where a Session came from: the local endpoint key and the exact admission
 /// pool (Arc allocation identity) that accepted it. Built only by the network

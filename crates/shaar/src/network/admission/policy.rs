@@ -313,7 +313,6 @@ impl Allowlist {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         table.sessions.of_key(key)
     }
-
 }
 
 /// Refuses the Server's own key and the pinned relay peer identity in
@@ -494,7 +493,9 @@ mod tests {
         assert_eq!(empty.keys().count(), 0);
         assert!(!empty.contains(&a));
         let clone = list.clone();
-        clone.remove(b, false).expect("removing a listed key succeeds");
+        clone
+            .remove(b, false)
+            .expect("removing a listed key succeeds");
         assert!(!list.contains(&b), "a clone is the same live table");
         assert!(list.contains(&a));
         assert_eq!(format!("{list:?}"), "Allowlist(..)");

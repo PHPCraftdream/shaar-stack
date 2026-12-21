@@ -69,7 +69,9 @@ async fn a_session_removed_after_the_endpoint_check_is_refused_at_ingress_with_a
             ServicePlan::of_handler(pong_handler(Arc::clone(&calls))),
             None,
         );
-        allow.remove(client_key, false).expect("removing a listed key succeeds");
+        allow
+            .remove(client_key, false)
+            .expect("removing a listed key succeeds");
         assert!(
             !allow.contains(&client_key),
             "the live table refuses the removed key"
@@ -343,7 +345,9 @@ fn a_refused_key_is_refused_at_ingress_like_a_never_listed_one() {
         Err(crate::startup::role::server::dispatch::Rejection::NotAllowlisted),
         "a refused key is refused at ingress like a never-listed one"
     );
-    allow.remove(client_key, false).expect("removing a listed key succeeds");
+    allow
+        .remove(client_key, false)
+        .expect("removing a listed key succeeds");
     assert_eq!(
         ingress.decision(origin(), client_key),
         Err(crate::startup::role::server::dispatch::Rejection::NotAllowlisted),
@@ -368,13 +372,13 @@ fn serve_admitted(
     let mut session = admitted.into_inner();
     let plan = dispatcher.plan().clone();
     let gate = dispatcher.gate();
-    serving.spawn(async move {
-        serve_streams_of(&mut session, &plan, gate, stop_watch(stop)).await
-    });
+    serving
+        .spawn(async move { serve_streams_of(&mut session, &plan, gate, stop_watch(stop)).await });
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_session_lease_registers_under_the_table_lock_unregisters_idempotently_and_closes_on_close_live() {
+async fn a_session_lease_registers_under_the_table_lock_unregisters_idempotently_and_closes_on_close_live()
+ {
     timeout(Duration::from_secs(60), async {
         let server = marked(0x51);
         let client = marked(0x52);
@@ -409,7 +413,11 @@ async fn a_session_lease_registers_under_the_table_lock_unregisters_idempotently
         assert_eq!(second.id(), 1, "ids are monotonic and never reused");
         assert_eq!(allow.live_sessions_of(&client_key), 2);
         drop(first);
-        assert_eq!(allow.live_session_count(), 1, "a lease drop unregisters its id");
+        assert_eq!(
+            allow.live_session_count(),
+            1,
+            "a lease drop unregisters its id"
+        );
         assert_eq!(allow.live_sessions_of(&client_key), 1);
         allow
             .set_access(client_key, KeyAccess::Refused)
@@ -435,7 +443,11 @@ async fn a_session_lease_registers_under_the_table_lock_unregisters_idempotently
             "the drained connection closes with the access-denied code"
         );
         drop(second);
-        assert_eq!(allow.live_session_count(), 0, "a drained id unregisters idempotently");
+        assert_eq!(
+            allow.live_session_count(),
+            0,
+            "a drained id unregisters idempotently"
+        );
         assert!(
             matches!(
                 allow.register(client_key, server_session.close_handle()),
@@ -539,7 +551,9 @@ async fn the_ingress_registers_a_session_and_close_live_closes_only_that_keys_se
             "the closed contact observes the access-denied code"
         );
         assert!(
-            session_exchange(&mut removed_client, b"after").await.is_err(),
+            session_exchange(&mut removed_client, b"after")
+                .await
+                .is_err(),
             "the removed key's session serves no further stream"
         );
         let still = session_exchange(&mut kept_client, b"still")
@@ -560,7 +574,11 @@ async fn the_ingress_registers_a_session_and_close_live_closes_only_that_keys_se
             NetworkError::AccessDenied,
             "the ingress refusal uses the access-denied close code"
         );
-        assert_eq!(allow.live_session_count(), 1, "no refused session was registered");
+        assert_eq!(
+            allow.live_session_count(),
+            1,
+            "no refused session was registered"
+        );
         let _ = stop_tx.send(true);
         let (mut clean, mut denied) = (0_usize, 0_usize);
         while clean + denied < 2 {
@@ -575,7 +593,10 @@ async fn the_ingress_registers_a_session_and_close_live_closes_only_that_keys_se
                 Err(other) => panic!("unexpected session outcome: {other:?}"),
             }
         }
-        assert_eq!(denied, 1, "the removed key's session ended by the access-denied close");
+        assert_eq!(
+            denied, 1,
+            "the removed key's session ended by the access-denied close"
+        );
         assert_eq!(clean, 1, "the kept key's session ended cleanly");
         wait_until(Duration::from_secs(5), || allow.live_session_count() == 0).await;
         assert_eq!(allow.live_sessions_of(&kept_key), 0);

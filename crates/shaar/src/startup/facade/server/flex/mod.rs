@@ -15,8 +15,8 @@ mod tests;
 
 use crate::identity::{Identity, PeerKey};
 
-pub use access::{AccessError, SessionClose};
 pub use crate::network::KeyAccess;
+pub use access::{AccessError, SessionClose};
 pub use control::{ControlError, PublicationFailure, ServerControl, ServerEvent, ServingState};
 pub use planner::{
     Contact, ContactState, Grouping, PlanError, RotationBounds, RotationGroup, RotationPlan,

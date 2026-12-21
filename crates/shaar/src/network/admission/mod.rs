@@ -26,11 +26,11 @@ impl AdmissionSlots {
     }
 }
 pub(in crate::network) mod policy;
-pub(super) use policy::dial_address;
-pub(super) use policy::native_ip;
 pub(crate) use policy::AccessError;
 #[cfg(test)]
 pub(crate) use policy::Refusal;
+pub(super) use policy::dial_address;
+pub(super) use policy::native_ip;
 pub use policy::{Allowlist, KeyAccess, Limits};
 #[cfg_attr(
     not(test),
