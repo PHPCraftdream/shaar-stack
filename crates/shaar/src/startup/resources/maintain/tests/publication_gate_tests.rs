@@ -428,3 +428,5 @@ async fn a_withdraw_against_a_closed_owner_is_typed_and_the_loop_stays_withheld(
     }
     native.close().await.expect("native endpoint closes");
 }
+
+mod overlap_tests;
