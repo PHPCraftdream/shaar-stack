@@ -22,9 +22,7 @@ use crate::network::{Allowlist, Limits, SignaledEndpoint};
 use crate::path::PathKind;
 use crate::path::{AdapterError, AdapterRegistryBuilder, BackupId, OverlayAdapter};
 use crate::startup::StartupError;
-use crate::startup::facade::{
-    BudgetError, SdkError, ServerBudget, attach_config_budget, attach_sdk_config_budget,
-};
+use crate::startup::facade::{BudgetError, ServerBudget};
 use crate::startup::preflight::{preflight_server, resolve::resolve_for_role};
 use crate::startup::resources::{SharedResources, SharedResourcesStart};
 #[cfg(test)]
@@ -39,6 +37,7 @@ pub(in crate::startup::role) mod chain;
 pub(in crate::startup) mod dispatch;
 pub(in crate::startup) mod overlay;
 mod serve;
+use serve::attach_budget;
 
 /// Bounded test-only log of the EXACT worker-completion labels: fed from each joined
 /// session task's `(kind, result)`, capped at [`super::server_close::WORKER_LABEL_LOG_CAP`].
@@ -661,27 +660,6 @@ impl ServerRole {
         self.phase = ServerPhase::Closing(Box::pin(server_close::close_parts(*parts)));
         self.shutdown().await
     }
-}
-
-/// Shared attachment contract: [`ServerRole::new`] and the public attachment
-/// hook use the same atomic transaction; configured threads are accepted through
-/// the SDK entry; failures are reduced to typed [`StartupError::Budget`].
-fn attach_budget(
-    config: &ServerConfig,
-    identity: &Identity,
-) -> Result<Option<ServerBudget>, StartupError> {
-    let result = if config.program_threads().is_some() {
-        attach_sdk_config_budget(config, identity)
-    } else {
-        attach_config_budget(config, identity)
-    };
-    result.map_err(|error| match error {
-        SdkError::Budget(budget) => StartupError::Budget(budget),
-        // The shared attachment fails only with budget errors.
-        _ => StartupError::Close {
-            stage: "stream-budget",
-        },
-    })
 }
 
 // Named `budget_identity_tests` so the spawned `--ignored --exact` child names
