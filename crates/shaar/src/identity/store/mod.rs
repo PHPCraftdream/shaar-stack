@@ -63,6 +63,7 @@ use std::path::Path;
 use super::error::IdentityError;
 
 pub(super) mod seal;
+pub(super) mod share;
 pub(super) mod text;
 
 /// Loads an existing key file, applying all open-handle checks.

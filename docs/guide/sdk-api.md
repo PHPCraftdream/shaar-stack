@@ -1,6 +1,6 @@
 # Public SDK API (`shaar` crate)
 
-The crate is `publish = false` and lives in this workspace. Add it as a path dependency of a crate in the same workspace; a detached consumer workspace additionally needs the product root's patch entries and the prepared source trees (see the recipe below). The supported embedding surface is the facade described in "The facade (crate root)" plus the lower layers documented in the sections below (`shaar::identity` with `provision`, `shaar::config`, `shaar::network` and `shaar::startup`); signatures are taken from the source. The `pub` names listed in the deliberate allowlist below are exactly the public root declarations of `crates/shaar/src/lib.rs` (four public modules and 28 root re-exports); the structural checker compares the two on every CI run. `AllowAction` and `allowlist_command` are public only for the workspace products and are `#[doc(hidden)]`. The CLI commands, diagnostic formatters and NAT/port-measurement helpers remain public for the workspace products; they are not part of the supported embedding surface. Exceptions from the facade, still supported: `LogSink` is a supported facade alias, and signature companions such as `StreamHandler` and `YggStartFailure` are supported because they occur in the public signatures of the composed roles. The two binaries are the reference callers: `crates/shaar-server/src/main.rs`, `crates/shaar-client/src/main.rs`, and the public-API integration tests `crates/shaar/tests/sdk_network.rs`.
+The crate is `publish = false` and lives in this workspace. Add it as a path dependency of a crate in the same workspace; a detached consumer workspace additionally needs the product root's patch entries and the prepared source trees (see the recipe below). The supported embedding surface is the facade described in "The facade (crate root)" plus the lower layers documented in the sections below (`shaar::identity` with `provision`, `shaar::config`, `shaar::network` and `shaar::startup`); signatures are taken from the source. The `pub` names listed in the deliberate allowlist below are exactly the public root declarations of `crates/shaar/src/lib.rs` (four public modules and 29 root re-exports); the structural checker compares the two on every CI run. `AllowAction` and `allowlist_command` are public only for the workspace products and are `#[doc(hidden)]`. The CLI commands, diagnostic formatters and NAT/port-measurement helpers remain public for the workspace products; they are not part of the supported embedding surface. Exceptions from the facade, still supported: `LogSink` is a supported facade alias, and signature companions such as `StreamHandler` and `YggStartFailure` are supported because they occur in the public signatures of the composed roles. The two binaries are the reference callers: `crates/shaar-server/src/main.rs`, `crates/shaar-client/src/main.rs`, and the public-API integration tests `crates/shaar/tests/sdk_network.rs`.
 
 ```text
 shaar-root-declarations
@@ -34,6 +34,7 @@ export startup::facade::Server
 export startup::facade::ServerBudget
 export startup::facade::ServerBuilder
 export startup::facade::Service
+export startup::facade::ShareCodeError
 export startup::facade::StreamPath
 export startup::facade::allowlist_command hidden
 ```
@@ -68,7 +69,7 @@ A cancelled `start()` future is not proof that its role has stopped or been join
 
 ## The facade (crate root)
 
-Start here. The facade wraps the composed roles and the direct endpoint in typed builders and `Send` handles; everything below it stays available. The supported facade items are the ones in the table below — `PeerKey` and `KeyError`, `AllowList` and `AllowListError`, `Server` and `Service`, `Client` with their builders and running handles, `Handler`, `Network` and `NetworkSpec`, `ServiceStream`, `OpenedStream` and `StreamPath`, the optional message framing helper `Framed` with `FrameError` and `DEFAULT_MAX_FRAME` (see [Framing messages](#framing-messages)), and the messenger `Peer` with `PeerTarget`, `PeerError` and `MAX_PEERS` — plus `LogSink` (its own section below) and `SdkError`. The example [`sdk-example.rs`](sdk-example.rs) is included in the crate's test build (`#[cfg(test)]` only — it is not part of the shipped library) and run verbatim by `startup::facade::tests::guide`.
+Start here. The facade wraps the composed roles and the direct endpoint in typed builders and `Send` handles; everything below it stays available. The supported facade items are the ones in the table below — `PeerKey`, `KeyError` and `ShareCodeError`, `AllowList` and `AllowListError`, `Server` and `Service`, `Client` with their builders and running handles, `Handler`, `Network` and `NetworkSpec`, `ServiceStream`, `OpenedStream` and `StreamPath`, the optional message framing helper `Framed` with `FrameError` and `DEFAULT_MAX_FRAME` (see [Framing messages](#framing-messages)), and the messenger `Peer` with `PeerTarget`, `PeerError` and `MAX_PEERS` — plus `LogSink` (its own section below) and `SdkError`. The example [`sdk-example.rs`](sdk-example.rs) is included in the crate's test build (`#[cfg(test)]` only — it is not part of the shipped library) and run verbatim by `startup::facade::tests::guide`.
 
 ```rust
 let server = Server::builder(server_identity)
@@ -89,7 +90,7 @@ let mut stream = running_client.connect().await?;      // AsyncRead + AsyncWrite
 
 | Item | Behaviour |
 |---|---|
-| `PeerKey` | A public Ed25519 key: the address of a Server, the name of a Client. Text form 64 hex digits (parsing accepts either case and the key type's other text forms); `of(&Identity)`, `from_bytes`, `as_bytes`, `peer_id()` (libp2p text), `ygg_ip()`, `summary_lines()`. Ordered and hashable. |
+| `PeerKey` | A public Ed25519 key: the address of a Server, the name of a Client. Text form 64 hex digits (parsing accepts either case and the key type's other text forms); `of(&Identity)`, `from_bytes`, `as_bytes`, `peer_id()` (libp2p text), `ygg_ip()`, `summary_lines()`, `to_share_code() -> String` and `from_share_code(&str) -> Result<PeerKey, ShareCodeError>` (see [Share codes](#share-codes)). Ordered and hashable. |
 | `AllowList` | Distinct client keys, sorted. `new(keys)`, `parse(text)`, `read(path).await` use the allowlist file format and its bounds (at most 256 input keys counted before deduplication, 16,896 bytes) with the messages of the binary. Facade peer lists are deduplicated before composed preflight, which accepts at most 16 distinct application-peer keys. `text_with` and `text_without` edit allowlist text keeping comments. |
 | `Server::builder(identity)` | `allow`, `forward_to(loopback target)` or `handler(..)` (one is required), `network(Network)`, `fallback`, `publish_address`, `address_key_file`, `address_key` (in-memory; see below), `bind` (direct shape only), `budget(ProgramBudget, weight)` (initial process-budget share weight) to bind this Server identity to a process-wide weighted stream budget, `slow(soft_streams, slow_bytes_per_second)` (the optional slowdown pair, equivalent to the configuration fields of the same names; it needs a process budget at build time) |
 | `Server::from_config_file(path)` / `Server::from_config_file_with_password(path, password)` (for a key file `key encrypt` made) / `Server::from_config(config, identity, allow) -> Result<Server, SdkError>` | Loads or accepts a validated configuration; file form loads identity, clients and TCP target. `from_config` returns a `Result` and attaches the process budget through its own SDK entry, which runs the ONE transaction that also serves the builder (see [Program-wide stream budget](#program-wide-stream-budget)): it accepts configured `program_threads` as the `ProgramTotals.threads` total (minimum four, equal totals share, conflicts fail, and a new total after first role start is refused), reconciles `program_streams`, registers the identity at file `weight` (default 1), and applies the slowdown pair. CLI configurations use the same declaration validation and budget transaction in legacy and unified Server commands, in direct and composed shapes. The public attachment hook and `ServerRole::new` also accept configured `program_threads`. |
@@ -148,6 +149,30 @@ let server = Server::builder(Identity::generate())
     .start()
     .await?;
 ```
+
+### Share codes
+
+A public key can be carried as text and as a QR code: `shaar-` followed by
+Bitcoin-alphabet base58 of a 38-byte payload. Byte 0 is the share format
+version `1`, byte 1 is kind `3` (a public address share), bytes 2..34 are the
+32-byte Ed25519 public key and bytes 34..38 are the first four bytes of
+`SHA-256(b"shaar-share-checksum/1" || payload[0..34])`. The prefix is
+mandatory and case-sensitive; surrounding whitespace is trimmed on import and
+the text is not otherwise normalized.
+
+```rust
+let code = key.to_share_code();
+let imported = PeerKey::from_share_code(&code)?;
+```
+
+The code carries only the public key: no private key, seed, address, name or
+token. Decoding refuses, with its own `ShareCodeError` variant, a missing or
+wrong-case prefix, invalid base58, the wrong payload length, an unknown
+version, the wrong kind, a checksum mismatch and bytes that are not a valid
+Ed25519 public key; errors never echo the input. A secret key text is refused
+without echo: without the prefix it is missing one, and with it its version
+is unsupported. For a QR code, encode the complete `shaar-...`
+string byte-for-byte in byte mode.
 
 ### Messenger (`Peer`)
 

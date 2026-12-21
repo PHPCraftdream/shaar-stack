@@ -39,7 +39,7 @@ use crate::network::{ForwardError, NetworkError, ServiceStream};
 use crate::path::PathKind;
 use crate::startup::StartupError;
 
-pub use crate::identity::{KeyError, PeerKey};
+pub use crate::identity::{KeyError, PeerKey, ShareCodeError};
 pub use crate::network::observe::LogSink;
 #[cfg(test)]
 pub(crate) use budget::budget_test_hooks;

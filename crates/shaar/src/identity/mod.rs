@@ -39,6 +39,7 @@ pub use provision::{
     write_replacing,
 };
 pub use store::seal::{Cost as KeyCost, DEFAULT_COST as DEFAULT_KEY_COST};
+pub use store::share::ShareCodeError;
 
 use std::net::Ipv6Addr;
 use std::path::PathBuf;
