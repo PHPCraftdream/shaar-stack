@@ -89,19 +89,18 @@ impl ControlCell {
     }
 
     /// Moves the state forward to `next`, publishing it exactly once; a state
-    /// at or behind the current one is ignored.
+    /// at or behind the current one is ignored. The event is sent under the
+    /// watch's write lock, so events reach receivers in state order.
     pub(in crate::startup::facade) fn advance(&self, next: ServingState) {
-        let changed = self.state.send_if_modified(|current| {
+        self.state.send_if_modified(|current| {
             if next.rank() > current.rank() {
                 *current = next;
+                let _ = self.events.send(ServerEvent::State(next));
                 true
             } else {
                 false
             }
         });
-        if changed {
-            let _ = self.events.send(ServerEvent::State(next));
-        }
     }
 
     /// Publishes `Stopping` and wakes the role's stop future.

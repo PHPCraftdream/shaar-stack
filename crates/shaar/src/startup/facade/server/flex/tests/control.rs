@@ -40,7 +40,10 @@ async fn wait_state(status: &mut watch::Receiver<ServingState>, expected: Servin
             if current == expected {
                 return;
             }
-            status.changed().await.expect("the control cell stays alive");
+            status
+                .changed()
+                .await
+                .expect("the control cell stays alive");
         }
     })
     .await
@@ -58,6 +61,13 @@ async fn next_event(events: &mut broadcast::Receiver<ServerEvent>) -> ServerEven
 fn assert_control_traits<T: Clone + Send + Sync + 'static>() {}
 
 fn assert_value_traits<T: Copy + Clone + PartialEq + Eq + std::fmt::Debug>() {}
+
+/// A read right after a stop request may already see `Stopped`: the role
+/// thread can finish an idle Server's whole teardown before the reader runs, so
+/// the exact order is proved by the events, not by this synchronous read.
+fn at_or_after_stopping(state: ServingState) -> bool {
+    matches!(state, ServingState::Stopping | ServingState::Stopped)
+}
 
 #[test]
 fn the_control_types_are_small_cloneable_values() {
@@ -127,7 +137,9 @@ fn the_event_stream_is_bounded_and_reports_lag() {
 #[tokio::test]
 async fn a_started_direct_server_reports_serving_and_keeps_its_local_addr() {
     let mut server = start_direct().await;
-    let local = server.local_addr().expect("a started Server has an address");
+    let local = server
+        .local_addr()
+        .expect("a started Server has an address");
     let control = server.control();
     assert_eq!(control.state(), ServingState::Serving);
     let status = control.status();
@@ -153,16 +165,22 @@ async fn request_stop_on_the_running_server_publishes_stopping_then_stopped() {
     // tail, so only the later transitions arrive on `events`, while the watch
     // is the authoritative record of `Serving`.
     server.request_stop();
-    assert_eq!(control.state(), ServingState::Stopping);
-    assert_eq!(*status.borrow_and_update(), ServingState::Stopping);
+    assert!(at_or_after_stopping(control.state()));
+    assert!(at_or_after_stopping(*status.borrow_and_update()));
     wait_state(&mut status, ServingState::Stopped).await;
     timeout(WAIT, server.wait())
         .await
         .expect("the Server ends in time")
         .expect("the Server ends cleanly");
     assert_eq!(control.state(), ServingState::Stopped);
-    assert_eq!(next_event(&mut events).await, ServerEvent::State(ServingState::Stopping));
-    assert_eq!(next_event(&mut events).await, ServerEvent::State(ServingState::Stopped));
+    assert_eq!(
+        next_event(&mut events).await,
+        ServerEvent::State(ServingState::Stopping)
+    );
+    assert_eq!(
+        next_event(&mut events).await,
+        ServerEvent::State(ServingState::Stopped)
+    );
     assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
 }
 
@@ -173,7 +191,7 @@ async fn request_stop_through_a_clone_stops_the_server_once() {
     let clone = control.clone();
     let mut events = control.events();
     clone.request_stop();
-    assert_eq!(control.state(), ServingState::Stopping);
+    assert!(at_or_after_stopping(control.state()));
     // Repeating the request on any clone changes nothing and publishes no
     // repeated event.
     clone.request_stop();
@@ -187,8 +205,14 @@ async fn request_stop_through_a_clone_stops_the_server_once() {
     // A request after `Stopped` changes nothing either.
     clone.request_stop();
     assert_eq!(control.state(), ServingState::Stopped);
-    assert_eq!(next_event(&mut events).await, ServerEvent::State(ServingState::Stopping));
-    assert_eq!(next_event(&mut events).await, ServerEvent::State(ServingState::Stopped));
+    assert_eq!(
+        next_event(&mut events).await,
+        ServerEvent::State(ServingState::Stopping)
+    );
+    assert_eq!(
+        next_event(&mut events).await,
+        ServerEvent::State(ServingState::Stopped)
+    );
     assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
 }
 
@@ -205,8 +229,14 @@ async fn shutdown_ends_in_stopped_for_a_retained_control_clone() {
     assert_eq!(control.state(), ServingState::Stopped);
     // A new status receiver sees the current value at once.
     assert_eq!(*control.status().borrow(), ServingState::Stopped);
-    assert_eq!(next_event(&mut events).await, ServerEvent::State(ServingState::Stopping));
-    assert_eq!(next_event(&mut events).await, ServerEvent::State(ServingState::Stopped));
+    assert_eq!(
+        next_event(&mut events).await,
+        ServerEvent::State(ServingState::Stopping)
+    );
+    assert_eq!(
+        next_event(&mut events).await,
+        ServerEvent::State(ServingState::Stopped)
+    );
     assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
 }
 
@@ -223,7 +253,10 @@ async fn a_role_that_ends_without_a_stop_request_reaches_stopped_directly() {
     drop(server);
     wait_state(&mut status, ServingState::Stopped).await;
     assert_eq!(control.state(), ServingState::Stopped);
-    assert_eq!(next_event(&mut events).await, ServerEvent::State(ServingState::Stopped));
+    assert_eq!(
+        next_event(&mut events).await,
+        ServerEvent::State(ServingState::Stopped)
+    );
     assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
 }
 
@@ -248,8 +281,14 @@ async fn a_control_clone_moved_to_another_task_reads_and_stops_the_server() {
         .expect("the Server ends in time")
         .expect("the Server ends cleanly");
     assert_eq!(control.state(), ServingState::Stopped);
-    assert_eq!(next_event(&mut events).await, ServerEvent::State(ServingState::Stopping));
-    assert_eq!(next_event(&mut events).await, ServerEvent::State(ServingState::Stopped));
+    assert_eq!(
+        next_event(&mut events).await,
+        ServerEvent::State(ServingState::Stopping)
+    );
+    assert_eq!(
+        next_event(&mut events).await,
+        ServerEvent::State(ServingState::Stopped)
+    );
     assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
 }
 
@@ -270,12 +309,18 @@ async fn a_composed_peer_control_reports_the_same_lifecycle() {
     assert_eq!(control.state(), ServingState::Serving);
     assert_eq!(*status.borrow(), ServingState::Serving);
     peer.request_stop();
-    assert_eq!(control.state(), ServingState::Stopping);
+    assert!(at_or_after_stopping(control.state()));
     wait_state(&mut status, ServingState::Stopped).await;
     assert_eq!(control.state(), ServingState::Stopped);
     assert_eq!(peer.server_control().state(), ServingState::Stopped);
-    assert_eq!(next_event(&mut events).await, ServerEvent::State(ServingState::Stopping));
-    assert_eq!(next_event(&mut events).await, ServerEvent::State(ServingState::Stopped));
+    assert_eq!(
+        next_event(&mut events).await,
+        ServerEvent::State(ServingState::Stopping)
+    );
+    assert_eq!(
+        next_event(&mut events).await,
+        ServerEvent::State(ServingState::Stopped)
+    );
     timeout(WAIT, peer.wait())
         .await
         .expect("the Peer joins in time")
