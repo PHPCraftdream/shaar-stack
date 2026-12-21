@@ -463,7 +463,7 @@ async fn one_backend_close_error_via_the_real_boundary_still_closes_every_other_
     let mut fixture = compose_with_reserved_ports(0xD8, 0xD9).await;
     // Arm the REAL-boundary bridge-close fault seam: the REAL bridge close
     // still releases the transport (claim + sockets); only the REPORTED
-    // result is replaced, so close.rs records "ygg-bridge".
+    // result is replaced, so close/mod.rs records "ygg-bridge".
     fixture.resources.arm_ygg_close_fault_for_tests();
     let error = tokio::time::timeout(BUDGET, fixture.start.shutdown())
         .await

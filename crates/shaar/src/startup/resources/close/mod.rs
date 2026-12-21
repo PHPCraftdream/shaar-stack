@@ -20,13 +20,17 @@ use shaar_ygg::YggError;
 use crate::identity::Identity;
 #[cfg(test)]
 use crate::native_discovery::runtime::owner::{LoopbackPeer, RuntimeOwner};
+use crate::network::signaling::RelayOperations;
 use crate::network::{SignaledEndpoint, YggEndpoint};
 
 #[cfg(test)]
 use crate::network::Limits;
 
 use super::maintain::{MaintenanceExit, MaintenanceJoin};
-use super::{ClosingClaims, SharedState, StartupResources, readiness_view, slot_lock};
+use super::{
+    ClosingClaims, ORPHAN_BOUND, SharedResources, SharedState, StartupResources, YggResources,
+    readiness_view, slot_lock,
+};
 use crate::native_discovery::runtime::owner::RuntimeError;
 use crate::startup::StartupError;
 
@@ -453,6 +457,130 @@ pub(crate) async fn run_ordered_close(
     complete
 }
 
+impl SharedResources {
+    /// Live-role transfer: takes the native endpoint WITHOUT stopping address
+    /// maintenance or withdrawing publication, so the retained composition
+    /// keeps publishing and resolving while the role owns and serves the
+    /// endpoint. Returns the endpoint plus the retained relay-operations
+    /// handle so relay reserve/release stay possible after the take.
+    /// Synchronous (slot lock only, no await), therefore trivially cancel-safe.
+    pub(crate) fn take_native_live(&self) -> Option<(SignaledEndpoint, RelayOperations)> {
+        let mut slot = slot_lock(&self.shared.slot);
+        let resources = slot.resources.as_mut()?;
+        let operations = resources
+            .endpoint
+            .as_ref()
+            .map(SignaledEndpoint::relay_operations);
+        let endpoint = resources.endpoint.take();
+        if endpoint.is_some() {
+            resources.native_transferred = true;
+        }
+        endpoint.map(|endpoint| (endpoint, operations.expect("operations cloned before take")))
+    }
+
+    /// Restores role-transferred owners to the retained slot so the
+    /// composition owner's ordered close closes them when a role waiter is
+    /// cancelled. Synchronous (slot lock only), therefore trivially
+    /// cancel-safe. When the slot is already closing, the owners are recorded
+    /// as orphans so the running ordered close still closes them.
+    pub(crate) fn restore_live_owners(
+        &self,
+        endpoint: Option<SignaledEndpoint>,
+        payload: Option<(YggEndpoint, YggPump)>,
+    ) {
+        let mut slot = slot_lock(&self.shared.slot);
+        let Some(resources) = slot.resources.as_mut() else {
+            // Closing slot: each owner becomes a bounded orphan independently;
+            // a bound hit never discards the unrelated pending owner.
+            let mut endpoint = endpoint;
+            let mut payload = payload;
+            match endpoint.take() {
+                Some(endpoint) if slot.orphan_native.len() < ORPHAN_BOUND => {
+                    slot.orphan_native.push(std::sync::Arc::new(endpoint));
+                }
+                Some(endpoint) => {
+                    drop(slot);
+                    // Bounded degradation: release abort-only instead of
+                    // growing without bound.
+                    self.shared.record_error(StartupError::Close {
+                        stage: "orphan-bound",
+                    });
+                    drop(endpoint);
+                    slot = slot_lock(&self.shared.slot);
+                }
+                None => {}
+            }
+            match payload.take() {
+                Some((ygg, pump)) if slot.orphan_ygg.len() < ORPHAN_BOUND => {
+                    slot.orphan_ygg.push((std::sync::Arc::new(ygg), pump));
+                }
+                Some((ygg, pump)) => {
+                    drop(slot);
+                    // Bounded degradation: release abort-only instead of
+                    // growing without bound.
+                    self.shared.record_error(StartupError::Close {
+                        stage: "orphan-bound",
+                    });
+                    drop((ygg, pump));
+                }
+                None => {}
+            }
+            return;
+        };
+        if let Some(endpoint) = endpoint {
+            resources.endpoint = Some(endpoint);
+            resources.native_transferred = false;
+        }
+        if let Some((ygg, pump)) = payload {
+            let ygg_resources = resources.ygg.get_or_insert_with(|| YggResources {
+                start: None,
+                bridge: None,
+                payload: None,
+                payload_transferred: false,
+            });
+            ygg_resources.payload = Some((ygg, pump));
+            ygg_resources.payload_transferred = false;
+        }
+    }
+
+    /// Records an Arc-shared native endpoint still held by a dialer task at
+    /// cancellation time; the ordered close unwraps and closes it once the
+    /// owner task outlives every dialer. Synchronous (slot lock only).
+    /// Bounded at ORPHAN_BOUND: excess owners are released abort-only with a
+    /// recorded error.
+    pub(crate) fn record_orphan_native(&self, endpoint: std::sync::Arc<SignaledEndpoint>) {
+        let mut slot = slot_lock(&self.shared.slot);
+        if slot.orphan_native.len() >= ORPHAN_BOUND {
+            drop(slot);
+            // Bounded degradation: release abort-only instead of growing
+            // without bound.
+            self.shared.record_error(StartupError::Close {
+                stage: "orphan-bound",
+            });
+            drop(endpoint);
+            return;
+        }
+        slot.orphan_native.push(endpoint);
+    }
+
+    /// Records an Arc-shared payload pair still held by a dialer task at
+    /// cancellation time; the ordered close unwraps and closes it. Synchronous
+    /// (slot lock only). Bounded at ORPHAN_BOUND like `record_orphan_native`.
+    pub(crate) fn record_orphan_ygg(&self, pair: (std::sync::Arc<YggEndpoint>, YggPump)) {
+        let mut slot = slot_lock(&self.shared.slot);
+        if slot.orphan_ygg.len() >= ORPHAN_BOUND {
+            drop(slot);
+            // Bounded degradation: release abort-only instead of growing
+            // without bound.
+            self.shared.record_error(StartupError::Close {
+                stage: "orphan-bound",
+            });
+            drop(pair);
+            return;
+        }
+        slot.orphan_ygg.push(pair);
+    }
+}
+
 #[cfg(test)]
-#[path = "close_tests.rs"]
 mod tests;

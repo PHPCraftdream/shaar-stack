@@ -17,7 +17,7 @@ use tokio::time::Instant;
 /// Every wait is bounded by this virtual timeout, so a regression cannot hang the case.
 const SETTLE: Duration = Duration::from_secs(10);
 
-use super::held_lookup::HeldLookup;
+use super::super::held_lookup::HeldLookup;
 use crate::native_discovery::RecordError;
 use crate::native_discovery::runtime::owner::{ResolveError, RuntimeError};
 use crate::startup::resources::Status;

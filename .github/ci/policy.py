@@ -181,9 +181,9 @@ RULES = (
     ("crates/shaar/src/startup/facade/tests/composed/weighted.rs", ("sdk-startup",)),
     ("crates/shaar/src/startup/facade/tests/composed/", ("sdk-startup",)),
     ("crates/shaar/src/startup/tests/role_tests/", ("sdk-startup",)),
-    ("crates/shaar/src/startup/resources/maintain/held_lookup_retry_tests.rs", ("sdk-startup",)),
+    ("crates/shaar/src/startup/resources/maintain/tests/held_lookup_retry_tests.rs", ("sdk-startup",)),
     (
-        "crates/shaar/src/startup/resources/maintain/held_lookup_retry_deadline_tests.rs",
+        "crates/shaar/src/startup/resources/maintain/tests/held_lookup_retry_deadline_tests.rs",
         ("sdk-startup",),
     ),
     ("crates/shaar/src/startup/", ("sdk-startup",)),

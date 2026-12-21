@@ -31,7 +31,7 @@
 //! are restored into the retained composition, and
 //! `SharedResourcesStart::shutdown` performs the canonical ordered close
 //! (watcher stop, publication withdraw, Mainline close, then native endpoint
-//! close, payload before bridge) — see startup/resources/close.rs.
+//! close, payload before bridge) — see startup/resources/close/mod.rs.
 
 use std::net::SocketAddr;
 use std::sync::Arc;

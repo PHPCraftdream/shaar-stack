@@ -1,0 +1,194 @@
+//! Maintenance handle: construction, status and resolve queries, and joined stop.
+
+use iroh::{EndpointAddr, Watcher};
+use iroh_base::EndpointId;
+use tokio::sync::{mpsc, oneshot, watch};
+
+use crate::config::PublishAddress;
+use crate::native_discovery::runtime::owner::{ResolvedAddresses, RuntimeError, RuntimeOwner};
+use crate::native_discovery::runtime::publisher::PublicationStatus;
+use crate::network::observe::SinkContext;
+
+use super::{
+    COMMANDS, Maintenance, MaintenanceCommand, MaintenanceExit, MaintenanceJoin,
+    MaintenanceJoinFailure, maintain,
+};
+
+impl Maintenance {
+    pub(crate) fn spawn(
+        owner: RuntimeOwner,
+        watcher: impl Watcher<Value = EndpointAddr> + Send + 'static,
+        publish: PublishAddress,
+    ) -> Self {
+        let (commands, rx) = mpsc::channel(COMMANDS);
+        let (stop, stopped) = oneshot::channel();
+        let (watcher_stopped_tx, watcher_stopped) = oneshot::channel();
+        let (mapping_watch, install) = watch::channel(None);
+        let (chain_watch, chain_install) = watch::channel(None);
+        let votes = owner.public_address_watch();
+        let hint = owner.punch_hint_watch();
+        // SDK child: capture the role's sink now (this constructor runs inside the
+        // wrapped startup task) and carry it into the maintenance task's polls, so
+        // its `emit` lines reach the same sink; JoinHandle ownership is unchanged.
+        let task = tokio::spawn(SinkContext::capture().wrap_worker(async move {
+            // A fault unwinds only to the poll-boundary containment below, so
+            // the owner is always handed back for the joined close.
+            let mut owner = owner;
+            let votes = (publish != PublishAddress::Off).then(|| owner.public_address_watch());
+            let outcome = {
+                let mut loop_future = std::pin::pin!(maintain(
+                    &mut owner,
+                    watcher,
+                    publish,
+                    rx,
+                    stopped,
+                    (install, chain_install),
+                    votes
+                ));
+                std::future::poll_fn(|cx| {
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        loop_future.as_mut().poll(cx)
+                    })) {
+                        Ok(poll) => poll.map(Ok),
+                        Err(payload) => std::task::Poll::Ready(Err(payload)),
+                    }
+                })
+                .await
+            };
+            // Truthful stop progress on BOTH exits: the loop future is
+            // finished here and the watcher handle is already dropped (by
+            // maintain on the normal exit, by unwinding on a fault), so the
+            // acknowledgement describes a real stop, not a fault-seam preack.
+            let _ = watcher_stopped_tx.send(());
+            MaintenanceExit {
+                owner,
+                faulted: outcome.is_err(),
+            }
+        }));
+        Self {
+            commands,
+            votes,
+            hint,
+            stop: Some(stop),
+            task: Some(task),
+            watcher_stopped: Some(watcher_stopped),
+            mapping_watch,
+            chain_watch,
+            terminal_failure: None,
+        }
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "Retained readiness query contract")
+    )]
+    pub(crate) async fn query_status(
+        commands: &mpsc::Sender<MaintenanceCommand>,
+    ) -> Option<PublicationStatus> {
+        let (reply, response) = oneshot::channel();
+        commands
+            .send(MaintenanceCommand::Status(reply))
+            .await
+            .ok()?;
+        response.await.ok().flatten()
+    }
+
+    /// Resolves with an explicit absolute deadline (leaf LOOKUP-RETRY-1): the walk stops at
+    /// the caller's cutoff, capped by the owner's own per-walk lookup bound.
+    pub(crate) async fn resolve_until(
+        commands: &mpsc::Sender<MaintenanceCommand>,
+        key: EndpointId,
+        fresh: bool,
+        deadline: tokio::time::Instant,
+    ) -> Result<ResolvedAddresses, RuntimeError> {
+        let (reply, response) = oneshot::channel();
+        commands
+            .send(MaintenanceCommand::Resolve(key, fresh, deadline, reply))
+            .await
+            .map_err(|_| RuntimeError::Closed)?;
+        response.await.map_err(|_| RuntimeError::Closed)?
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn submit_for_tests(
+        commands: &mpsc::Sender<MaintenanceCommand>,
+        address: EndpointAddr,
+    ) -> Result<(), RuntimeError> {
+        let (reply, response) = oneshot::channel();
+        commands
+            .send(MaintenanceCommand::Submit(address, reply))
+            .await
+            .map_err(|_| RuntimeError::Closed)?;
+        response.await.map_err(|_| RuntimeError::Closed)?
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn fault_for_tests(commands: &mpsc::Sender<MaintenanceCommand>) {
+        let (reply, response) = oneshot::channel();
+        commands
+            .send(MaintenanceCommand::Fault(reply))
+            .await
+            .expect("maintenance route");
+        response
+            .await
+            .expect("fault acknowledged before the loop unwinds");
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn resolve_idle_for_tests(
+        commands: &mpsc::Sender<MaintenanceCommand>,
+    ) -> bool {
+        let (reply, response) = oneshot::channel();
+        if commands
+            .send(MaintenanceCommand::ResolveIdle(reply))
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        response.await.unwrap_or(false)
+    }
+
+    pub(crate) fn signal_stop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+    }
+
+    pub(crate) async fn wait_watcher_stopped(&mut self) -> bool {
+        match self.watcher_stopped.as_mut() {
+            Some(stopped) => {
+                let acknowledged = stopped.await.is_ok();
+                self.watcher_stopped = None;
+                acknowledged
+            }
+            None => true,
+        }
+    }
+
+    /// Only a genuinely pending join is retained; a consumed handle is never
+    /// re-polled (a completed JoinHandle would panic on re-await). A terminal
+    /// failure is cached and replayed on every later observation. An Exit
+    /// always carries the owner back (faulted=true after a caught loop
+    /// fault); a JoinError remains possible only if the whole task is aborted.
+    pub(crate) async fn join_task(&mut self) -> Option<MaintenanceJoin> {
+        if let Some(failure) = self.terminal_failure {
+            return Some(MaintenanceJoin::Failed(failure));
+        }
+        let task = self.task.as_mut()?;
+        let result = task.await;
+        self.task = None;
+        match result {
+            Ok(exit) => Some(MaintenanceJoin::Exit(Box::new(exit))),
+            Err(error) => {
+                let failure = if error.is_cancelled() {
+                    MaintenanceJoinFailure::Cancelled
+                } else {
+                    MaintenanceJoinFailure::Panicked
+                };
+                self.terminal_failure = Some(failure);
+                Some(MaintenanceJoin::Failed(failure))
+            }
+        }
+    }
+}
