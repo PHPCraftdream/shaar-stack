@@ -582,7 +582,7 @@ class IsolatedLoaderTests(unittest.TestCase):
         return module
 
     def test_file_loaded_graph_audits_lock_delta_and_rejects_mutation(self):
-        # Emulate .github/ci/tests/test_workflow.py's isolated caller without path masking:
+        # Emulate .github/ci/ci_tests/test_workflow.py's isolated caller without path masking:
         # strip any pre-seeded path/module state (including the native-graph directory
         # that precise/updates.py inserts and the cached `precise.updates`), then load
         # graph.py by file path and audit while still isolated.
