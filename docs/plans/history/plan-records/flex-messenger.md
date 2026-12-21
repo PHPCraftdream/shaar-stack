@@ -82,13 +82,24 @@ record per live address; redirecting contacts per address 64/256; contacts per r
   192-byte audience-bound `KeyRotationProof` verified as `verify(now, trusted_old, me)` (FLEX-1).
 - L0, DELIVERED in part (FLEX-0): four no-behavior code moves; two more moves (`resources/mod.rs`,
   `resources/maintain/mod.rs`) are done before L2 needs the room.
-- L1 `ServerControl` skeleton and start paused; L2 pause and resume of admission and publication on every path; L3 live
-  key table, per-contact gate and session registry [security review]; L4 control ALPN, on-demand proof, idempotent
-  confirmation [security review]; L5 `AddressRegistry`, lease, budgets [security review]; L6 contacts, multi-key dialing,
-  identity card; L7 pure planner; L8 executor, journal and loopback integration; L9 bounds as settings, guide and example.
+- L1, DELIVERED: the `ServerControl` skeleton (state watch, bounded events, stop request).
+- L2, DELIVERED as L2-ROOM (no-behavior move of `resources` and `maintain`), L2a (crate-private admission gate,
+  publication control and withheld start) and L2b (public `pause`, `resume`, `start_paused` and typed control errors):
+  pause closes admission of new sessions and withdraws the local record while live sessions continue; resume reopens
+  admission and republishes a fresh record; stop stays terminal. A paused Server looks to a client like an unknown or
+  removed key (the same access-denied close code, no new wire message, ALPN or close code). Withdraw cancels in-flight
+  PUTs, stops the refresh and hides the local generation, but does not delete records already replicated in the DHT
+  (they expire by their TTL). It is complete on the Direct and the composed Server (native, Yggdrasil standby and hit
+  paths share the single gated ingress).
+- L3 live key table, per-contact gate and session registry [security review]; L4 control ALPN, on-demand proof,
+  idempotent confirmation [security review]; L5 `AddressRegistry`, lease, budgets [security review]; L6 contacts,
+  multi-key dialing, identity card; L7 pure planner; L8 executor, journal and loopback integration; L9 bounds as
+  settings, guide and example.
 - Deferred and not on this path: the knock channel for unknown keys, address change of a live session and a global
   control stream; each is an independent opt-in feature.
-- Every timing test uses loopback and a paused tokio clock with `advance`, no real sleep.
+- Timing tests use loopback and a paused tokio clock with `advance` where the fixture runs on the test runtime; the facade
+  Server runs on the shared generation runtime, whose clock the test cannot advance, so facade tests use a bounded real-time
+  quiet window of 500 ms and the long refresh window is proven at the maintenance level.
 
 ## 7. Application stack adopted by default (research role, 2026-12-21; each open to the owner's correction)
 

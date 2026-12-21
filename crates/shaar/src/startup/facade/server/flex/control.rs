@@ -1,14 +1,20 @@
 //! The observable lifecycle control handle of a running Server.
 //!
-//! One shared cell carries the monotonic state watch, the bounded event
-//! stream and the stop trigger of one Server. The role publishes `Serving`
-//! when it announces ready and `Stopped` when it ends; a stop request
-//! publishes `Stopping` and wakes the role's stop future.
+//! One shared cell carries the lifecycle state watch, the bounded event
+//! stream, the admission gate and the stop trigger of one Server. The role
+//! publishes `Serving` when it announces ready and `Stopped` when it ends;
+//! `pause` and `resume` move between `Serving` and `Paused`, flip the
+//! admission gate in the same watch update and drive the composition's
+//! publication control; a stop request publishes `Stopping` and wakes the
+//! role's stop future.
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use tokio::sync::{broadcast, watch};
+
+use crate::startup::resources::{PublicationControl, PublicationControlError};
+use crate::startup::role::server::dispatch::AdmissionGate;
 
 /// The most lifecycle events one receiver may lag behind before it reports
 /// `Lagged`; the state watch is always current regardless.
@@ -16,30 +22,35 @@ pub(in crate::startup::facade) const EVENT_CAPACITY: usize = 16;
 
 /// The lifecycle state of a running Server.
 ///
-/// The states only move forward: [`ServingState::Starting`] is the initial
-/// state, then `Serving`, `Stopping` and `Stopped`; `Stopped` is final and a
-/// later request changes nothing.
+/// [`ServingState::Starting`] is the initial state, unless the Server starts
+/// paused, when the first observable state is [`ServingState::Paused`].
+/// `Serving` and `Paused` move back and forth with `resume` and `pause`;
+/// `Stopping` follows a stop request and `Stopped` is final, so a later
+/// request changes nothing.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ServingState {
     /// The Server was asked to start and has not announced ready yet.
     Starting,
     /// The Server is up and serving.
     Serving,
+    /// Admission is closed and the record is withdrawn; live sessions continue.
+    Paused,
     /// A stop was requested and the Server is closing.
     Stopping,
     /// The Server role has ended.
     Stopped,
 }
 
-impl ServingState {
-    /// The monotonic rank; a transition only moves to a higher rank.
-    const fn rank(self) -> u8 {
-        match self {
-            Self::Starting => 0,
-            Self::Serving => 1,
-            Self::Stopping => 2,
-            Self::Stopped => 3,
-        }
+impl fmt::Display for ServingState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Starting => "starting",
+            Self::Serving => "serving",
+            Self::Paused => "paused",
+            Self::Stopping => "stopping",
+            Self::Stopped => "stopped",
+        })
     }
 }
 
@@ -53,23 +64,111 @@ pub enum ServerEvent {
     State(ServingState),
 }
 
+/// Why a pause or resume request was refused or failed.
+///
+/// More variants may be added in later versions: match with a wildcard arm.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlError {
+    /// The Server is stopping or has stopped; pause and resume are refused.
+    Closed,
+    /// A later pause overtook this resume before its publication finished.
+    Superseded,
+    /// The Server is not in a state where pause or resume can act.
+    State(ServingState),
+    /// The state changed, but the publication request failed; the typed
+    /// failure carries no internals.
+    Publication(PublicationFailure),
+}
+
+impl fmt::Display for ControlError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Closed => f.write_str("the Server is stopping or has stopped"),
+            Self::Superseded => f.write_str("a later pause overtook this resume"),
+            Self::State(state) => write!(f, "the Server cannot pause or resume while {state}"),
+            Self::Publication(failure) => write!(f, "publication control failed: {failure}"),
+        }
+    }
+}
+
+impl std::error::Error for ControlError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Publication(failure) => Some(failure),
+            Self::Closed | Self::Superseded | Self::State(_) => None,
+        }
+    }
+}
+
+/// Why the publication side of a pause or resume did not complete.
+///
+/// More variants may be added in later versions: match with a wildcard arm.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PublicationFailure {
+    /// The publication owner or the maintenance loop is closed or terminal.
+    Closed,
+    /// The request did not complete within its bound.
+    Timeout,
+    /// The publisher returned an error for the request.
+    Failed,
+}
+
+impl fmt::Display for PublicationFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Closed => "the publication owner is closed",
+            Self::Timeout => "the publication request timed out",
+            Self::Failed => "the publication request failed",
+        })
+    }
+}
+
+impl std::error::Error for PublicationFailure {}
+
+impl From<PublicationControlError> for ControlError {
+    fn from(error: PublicationControlError) -> Self {
+        match error {
+            PublicationControlError::Closed => Self::Publication(PublicationFailure::Closed),
+            PublicationControlError::Superseded => Self::Superseded,
+            PublicationControlError::Timeout => Self::Publication(PublicationFailure::Timeout),
+            PublicationControlError::Failed => Self::Publication(PublicationFailure::Failed),
+        }
+    }
+}
+
 /// The shared lifecycle cell of one Server.
 pub(in crate::startup::facade) struct ControlCell {
     state: watch::Sender<ServingState>,
     events: broadcast::Sender<ServerEvent>,
     stop: watch::Sender<bool>,
+    gate: AdmissionGate,
+    publication: OnceLock<PublicationControl>,
 }
 
 impl ControlCell {
-    /// Creates a cell in [`ServingState::Starting`].
-    pub(in crate::startup::facade) fn new() -> Self {
-        let (state, _) = watch::channel(ServingState::Starting);
+    /// Creates a cell in [`ServingState::Starting`] with `gate`.
+    pub(in crate::startup::facade) fn new(gate: AdmissionGate) -> Self {
+        Self::with_state(ServingState::Starting, gate)
+    }
+
+    /// Creates a cell already in [`ServingState::Paused`] with the closed
+    /// `gate`; no event is published at birth.
+    pub(in crate::startup::facade) fn paused(gate: AdmissionGate) -> Self {
+        Self::with_state(ServingState::Paused, gate)
+    }
+
+    fn with_state(initial: ServingState, gate: AdmissionGate) -> Self {
+        let (state, _) = watch::channel(initial);
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
         let (stop, _) = watch::channel(false);
         Self {
             state,
             events,
             stop,
+            gate,
+            publication: OnceLock::new(),
         }
     }
 
@@ -88,14 +187,27 @@ impl ControlCell {
         self.events.subscribe()
     }
 
-    /// Moves the state forward to `next`, publishing it exactly once; a state
-    /// at or behind the current one is ignored. The event is sent under the
-    /// watch's write lock, so events reach receivers in state order.
-    pub(in crate::startup::facade) fn advance(&self, next: ServingState) {
+    /// Installs the composition's publication control once; later calls are
+    /// ignored. A Direct Server never installs one.
+    pub(in crate::startup::facade) fn install_publication(&self, control: PublicationControl) {
+        let _ = self.publication.set(control);
+    }
+
+    /// The composition's publication control once the composed role started;
+    /// `None` before ready and for a Direct Server.
+    pub(in crate::startup::facade) fn publication(&self) -> Option<&PublicationControl> {
+        self.publication.get()
+    }
+
+    /// Announces ready: `Starting -> Serving` with `State(Serving)`; any other
+    /// state, including a start-paused `Paused` cell, publishes nothing. The
+    /// event is sent under the watch's write lock, so events reach receivers
+    /// in state order.
+    pub(in crate::startup::facade) fn serving(&self) {
         self.state.send_if_modified(|current| {
-            if next.rank() > current.rank() {
-                *current = next;
-                let _ = self.events.send(ServerEvent::State(next));
+            if *current == ServingState::Starting {
+                *current = ServingState::Serving;
+                let _ = self.events.send(ServerEvent::State(ServingState::Serving));
                 true
             } else {
                 false
@@ -103,9 +215,79 @@ impl ControlCell {
         });
     }
 
-    /// Publishes `Stopping` and wakes the role's stop future.
+    /// Closes admission and moves to `Paused`: `Serving -> Paused` closes the
+    /// gate and publishes `State(Paused)`; a repeated pause in `Paused`
+    /// changes nothing and publishes nothing; `Starting` is refused with
+    /// `State(Starting)`; `Stopping` and `Stopped` are refused with `Closed`.
+    /// The gate flip and the event happen under the watch's write lock.
+    pub(in crate::startup::facade) fn pause(&self) -> Result<(), ControlError> {
+        let mut result = Err(ControlError::Closed);
+        self.state.send_if_modified(|current| match *current {
+            ServingState::Starting => {
+                result = Err(ControlError::State(ServingState::Starting));
+                false
+            }
+            ServingState::Serving => {
+                self.gate.close();
+                *current = ServingState::Paused;
+                let _ = self.events.send(ServerEvent::State(ServingState::Paused));
+                result = Ok(());
+                true
+            }
+            ServingState::Paused => {
+                result = Ok(());
+                false
+            }
+            ServingState::Stopping | ServingState::Stopped => {
+                result = Err(ControlError::Closed);
+                false
+            }
+        });
+        result
+    }
+
+    /// Reopens admission and moves to `Serving`: `Paused -> Serving` opens the
+    /// gate and publishes `State(Serving)`; a repeated resume in `Serving`
+    /// changes nothing and publishes nothing; `Starting` is refused with
+    /// `State(Starting)`; `Stopping` and `Stopped` are refused with `Closed`.
+    /// The gate flip and the event happen under the watch's write lock.
+    pub(in crate::startup::facade) fn resume(&self) -> Result<(), ControlError> {
+        let mut result = Err(ControlError::Closed);
+        self.state.send_if_modified(|current| match *current {
+            ServingState::Starting => {
+                result = Err(ControlError::State(ServingState::Starting));
+                false
+            }
+            ServingState::Serving => {
+                result = Ok(());
+                false
+            }
+            ServingState::Paused => {
+                *current = ServingState::Serving;
+                self.gate.open();
+                let _ = self.events.send(ServerEvent::State(ServingState::Serving));
+                result = Ok(());
+                true
+            }
+            ServingState::Stopping | ServingState::Stopped => {
+                result = Err(ControlError::Closed);
+                false
+            }
+        });
+        result
+    }
+
+    /// Publishes `Stopping` from any non-final state and wakes the role's stop
+    /// future; `Stopping` and `Stopped` publish nothing.
     pub(in crate::startup::facade) fn request_stop(&self) {
-        self.advance(ServingState::Stopping);
+        self.state.send_if_modified(|current| match *current {
+            ServingState::Starting | ServingState::Serving | ServingState::Paused => {
+                *current = ServingState::Stopping;
+                let _ = self.events.send(ServerEvent::State(ServingState::Stopping));
+                true
+            }
+            ServingState::Stopping | ServingState::Stopped => false,
+        });
         self.stop.send_replace(true);
     }
 
@@ -114,9 +296,27 @@ impl ControlCell {
         self.stop.subscribe()
     }
 
-    /// Publishes `Stopped`, the final state.
+    /// Publishes `Stopped` from any non-final state; `Stopped` publishes
+    /// nothing. A role that ends without a stop request reaches `Stopped`
+    /// from `Starting`, `Serving` or `Paused` with only `State(Stopped)`.
     pub(in crate::startup::facade) fn stopped(&self) {
-        self.advance(ServingState::Stopped);
+        self.state.send_if_modified(|current| match *current {
+            ServingState::Stopped => false,
+            ServingState::Starting
+            | ServingState::Serving
+            | ServingState::Paused
+            | ServingState::Stopping => {
+                *current = ServingState::Stopped;
+                let _ = self.events.send(ServerEvent::State(ServingState::Stopped));
+                true
+            }
+        });
+    }
+
+    /// Test-only: whether new sessions are currently admitted by the gate.
+    #[cfg(test)]
+    pub(in crate::startup::facade) fn admission_open(&self) -> bool {
+        self.gate.is_open()
     }
 
     /// Test-only: sends one event without moving the state.
@@ -152,7 +352,8 @@ impl Drop for StopGuard {
 ///
 /// [`ServerControl::state`] is authoritative and never blocks; `status`
 /// watches it, and `events` is a bounded stream of transitions that may lag
-/// behind `state`. `request_stop` stops the Server synchronously and
+/// behind `state`. `pause` and `resume` close and reopen admission and drive
+/// publication; `request_stop` stops the Server synchronously and
 /// idempotently from any clone; stopping is terminal.
 #[derive(Clone)]
 pub struct ServerControl {
@@ -181,6 +382,45 @@ impl ServerControl {
     /// value, which is always current.
     pub fn events(&self) -> broadcast::Receiver<ServerEvent> {
         self.cell.events()
+    }
+
+    /// Pauses the Server: admission of NEW sessions closes, the published
+    /// record is withdrawn, and every live session keeps running. A paused
+    /// Server looks to a client like an unknown or removed key: the same
+    /// access-denied close code and no wire change. The withdraw cancels
+    /// in-flight PUTs, stops the refresh and hides the local generation, but
+    /// it does not delete records already replicated in the DHT (they expire
+    /// by their TTL). A Direct Server has no publication, so only its state
+    /// and admission gate change. Resolves after the withdraw result; a
+    /// failed withdraw leaves the Server `Paused` and a later `pause` retries.
+    /// cancel-safe: YES — the state change and the admission gate flip commit
+    /// before the first `.await`; once its command is queued the maintenance
+    /// task owns the withdraw, so a dropped future leaves the Server `Paused`
+    /// and a repeated `pause` repeats the withdraw request.
+    pub async fn pause(&self) -> Result<(), ControlError> {
+        self.cell.pause()?;
+        if let Some(publication) = self.cell.publication() {
+            publication.pause().await.map_err(ControlError::from)?;
+        }
+        Ok(())
+    }
+
+    /// Resumes the Server: admission reopens at once and the published
+    /// record is republished as a fresh newer record. Resolves with the
+    /// publish result; a failed publish returns the typed error while the
+    /// state is already `Serving`. A Direct Server has no publication, so
+    /// only its state and admission gate change. A stop requested after a
+    /// pause is terminal: `resume` then fails with `Closed`.
+    /// cancel-safe: YES — the state change and the admission gate flip commit
+    /// before the first `.await`; once its command is queued the maintenance
+    /// task owns the republish, so a dropped future leaves the Server
+    /// `Serving` and a repeated `resume` repeats the publish request.
+    pub async fn resume(&self) -> Result<(), ControlError> {
+        self.cell.resume()?;
+        if let Some(publication) = self.cell.publication() {
+            publication.resume().await.map_err(ControlError::from)?;
+        }
+        Ok(())
     }
 
     /// Asks the Server to stop, synchronously and idempotently. It has the

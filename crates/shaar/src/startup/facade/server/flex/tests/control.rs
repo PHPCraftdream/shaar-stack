@@ -15,7 +15,8 @@ use crate::startup::facade::tests::composed::messenger::{
     Probe, start_composed_peer, transit_seed,
 };
 use crate::startup::facade::tests::direct::{WAIT, loopback, server_builder};
-use crate::{ServerControl, ServerEvent, ServingState};
+use crate::startup::role::server::dispatch::AdmissionGate;
+use crate::{ControlError, ServerControl, ServerEvent, ServingState};
 
 /// Starts one Direct Server with a never-dialed loopback target.
 async fn start_direct() -> RunningServer {
@@ -77,43 +78,115 @@ fn the_control_types_are_small_cloneable_values() {
 }
 
 #[test]
-fn the_control_cell_moves_only_forward_and_publishes_each_state_once() {
-    let cell = ControlCell::new();
+fn the_control_cell_follows_the_pause_resume_and_stop_table() {
+    // Starting: pause and resume are refused before ready.
+    let cell = ControlCell::new(AdmissionGate::new());
     assert_eq!(cell.state(), ServingState::Starting);
     let mut events = cell.events();
+    assert_eq!(
+        cell.pause(),
+        Err(ControlError::State(ServingState::Starting))
+    );
+    assert_eq!(
+        cell.resume(),
+        Err(ControlError::State(ServingState::Starting))
+    );
     assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
-    cell.advance(ServingState::Serving);
+    // Ready: Starting -> Serving with one event and an open gate.
+    cell.serving();
     assert_eq!(cell.state(), ServingState::Serving);
-    // Repeating the current state publishes nothing.
-    cell.advance(ServingState::Serving);
-    // A stop requested before `Serving` is never followed by `Serving`:
-    // Stopping has the higher rank and the late Serving is ignored.
-    cell.request_stop();
-    cell.advance(ServingState::Serving);
-    assert_eq!(cell.state(), ServingState::Stopping);
-    cell.stopped();
-    cell.advance(ServingState::Stopping);
-    cell.request_stop();
-    cell.advance(ServingState::Starting);
-    assert_eq!(cell.state(), ServingState::Stopped);
-    assert!(matches!(
-        events.try_recv(),
-        Ok(ServerEvent::State(ServingState::Serving))
-    ));
-    assert!(matches!(
-        events.try_recv(),
-        Ok(ServerEvent::State(ServingState::Stopping))
-    ));
-    assert!(matches!(
-        events.try_recv(),
-        Ok(ServerEvent::State(ServingState::Stopped))
-    ));
+    assert!(cell.admission_open());
+    assert_eq!(
+        events.try_recv().expect("the Serving event"),
+        ServerEvent::State(ServingState::Serving)
+    );
+    // Resume while Serving changes nothing and publishes nothing.
+    assert_eq!(cell.resume(), Ok(()));
     assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
+    // Serving -> Paused closes the gate and publishes State(Paused); a
+    // repeated pause is Ok, keeps the gate closed and publishes nothing.
+    assert_eq!(cell.pause(), Ok(()));
+    assert_eq!(cell.state(), ServingState::Paused);
+    assert!(!cell.admission_open());
+    assert_eq!(
+        events.try_recv().expect("the Paused event"),
+        ServerEvent::State(ServingState::Paused)
+    );
+    assert_eq!(cell.pause(), Ok(()));
+    assert_eq!(cell.state(), ServingState::Paused);
+    assert!(!cell.admission_open());
+    assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
+    // Paused -> Serving opens the gate and publishes State(Serving).
+    assert_eq!(cell.resume(), Ok(()));
+    assert_eq!(cell.state(), ServingState::Serving);
+    assert!(cell.admission_open());
+    assert_eq!(
+        events.try_recv().expect("the Serving event"),
+        ServerEvent::State(ServingState::Serving)
+    );
+    assert_eq!(cell.resume(), Ok(()));
+    assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
+    // Stop from Serving publishes Stopping; pause and resume are Closed and
+    // emit nothing; the role end publishes Stopped once, then Closed stays.
+    cell.request_stop();
+    assert_eq!(cell.state(), ServingState::Stopping);
+    assert_eq!(
+        events.try_recv().expect("the Stopping event"),
+        ServerEvent::State(ServingState::Stopping)
+    );
+    assert_eq!(cell.pause(), Err(ControlError::Closed));
+    assert_eq!(cell.resume(), Err(ControlError::Closed));
+    assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
+    cell.stopped();
+    assert_eq!(cell.state(), ServingState::Stopped);
+    assert_eq!(
+        events.try_recv().expect("the Stopped event"),
+        ServerEvent::State(ServingState::Stopped)
+    );
+    cell.stopped();
+    cell.request_stop();
+    assert_eq!(cell.pause(), Err(ControlError::Closed));
+    assert_eq!(cell.resume(), Err(ControlError::Closed));
+    assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
+    // A start-paused cell is born in Paused with a closed gate and no event;
+    // ready does not move it, and a stop from Paused gives Stopping, Stopped.
+    let paused = ControlCell::paused(AdmissionGate::closed());
+    assert_eq!(paused.state(), ServingState::Paused);
+    assert!(!paused.admission_open());
+    let mut paused_events = paused.events();
+    assert!(matches!(paused_events.try_recv(), Err(TryRecvError::Empty)));
+    paused.serving();
+    assert_eq!(paused.state(), ServingState::Paused);
+    assert!(matches!(paused_events.try_recv(), Err(TryRecvError::Empty)));
+    paused.request_stop();
+    assert_eq!(paused.state(), ServingState::Stopping);
+    assert_eq!(
+        paused_events.try_recv().expect("the Stopping event"),
+        ServerEvent::State(ServingState::Stopping)
+    );
+    paused.stopped();
+    assert_eq!(paused.state(), ServingState::Stopped);
+    assert_eq!(
+        paused_events.try_recv().expect("the Stopped event"),
+        ServerEvent::State(ServingState::Stopped)
+    );
+    assert!(matches!(paused_events.try_recv(), Err(TryRecvError::Empty)));
+    // A role that ends by itself while paused publishes only State(Stopped).
+    let ended = ControlCell::paused(AdmissionGate::closed());
+    let mut ended_events = ended.events();
+    ended.pause().expect("a repeated pause is Ok");
+    ended.stopped();
+    assert_eq!(ended.state(), ServingState::Stopped);
+    assert_eq!(
+        ended_events.try_recv().expect("the Stopped event"),
+        ServerEvent::State(ServingState::Stopped)
+    );
+    assert!(matches!(ended_events.try_recv(), Err(TryRecvError::Empty)));
 }
 
 #[test]
 fn the_event_stream_is_bounded_and_reports_lag() {
-    let cell = ControlCell::new();
+    let cell = ControlCell::new(AdmissionGate::new());
     let mut events = cell.events();
     // One more event than the channel holds: the oldest is dropped for this
     // receiver, which reports the exact skip count and continues with the

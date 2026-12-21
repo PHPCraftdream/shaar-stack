@@ -1,6 +1,6 @@
 # Public SDK API (`shaar` crate)
 
-The crate is `publish = false` and lives in this workspace. Add it as a path dependency of a crate in the same workspace; a detached consumer workspace additionally needs the product root's patch entries and the prepared source trees (see the recipe below). The supported embedding surface is the facade described in "The facade (crate root)" plus the lower layers documented in the sections below (`shaar::identity` with `provision`, `shaar::config`, `shaar::network` and `shaar::startup`); signatures are taken from the source. The `pub` names listed in the deliberate allowlist below are exactly the public root declarations of `crates/shaar/src/lib.rs` (four public modules and 36 root re-exports); the structural checker compares the two on every CI run. `AllowAction` and `allowlist_command` are public only for the workspace products and are `#[doc(hidden)]`. The CLI commands, diagnostic formatters and NAT/port-measurement helpers remain public for the workspace products; they are not part of the supported embedding surface. Exceptions from the facade, still supported: `LogSink` is a supported facade alias, and signature companions such as `StreamHandler` and `YggStartFailure` are supported because they occur in the public signatures of the composed roles. The two binaries are the reference callers: `crates/shaar-server/src/main.rs`, `crates/shaar-client/src/main.rs`, and the public-API integration tests `crates/shaar/tests/sdk_network.rs`.
+The crate is `publish = false` and lives in this workspace. Add it as a path dependency of a crate in the same workspace; a detached consumer workspace additionally needs the product root's patch entries and the prepared source trees (see the recipe below). The supported embedding surface is the facade described in "The facade (crate root)" plus the lower layers documented in the sections below (`shaar::identity` with `provision`, `shaar::config`, `shaar::network` and `shaar::startup`); signatures are taken from the source. The `pub` names listed in the deliberate allowlist below are exactly the public root declarations of `crates/shaar/src/lib.rs` (four public modules and 38 root re-exports); the structural checker compares the two on every CI run. `AllowAction` and `allowlist_command` are public only for the workspace products and are `#[doc(hidden)]`. The CLI commands, diagnostic formatters and NAT/port-measurement helpers remain public for the workspace products; they are not part of the supported embedding surface. Exceptions from the facade, still supported: `LogSink` is a supported facade alias, and signature companions such as `StreamHandler` and `YggStartFailure` are supported because they occur in the public signatures of the composed roles. The two binaries are the reference callers: `crates/shaar-server/src/main.rs`, `crates/shaar-client/src/main.rs`, and the public-API integration tests `crates/shaar/tests/sdk_network.rs`.
 
 ```text
 shaar-root-declarations
@@ -18,6 +18,7 @@ export startup::facade::AllowListError
 export startup::facade::BudgetError
 export startup::facade::Client
 export startup::facade::ClientBuilder
+export startup::facade::ControlError
 export startup::facade::Domain
 export startup::facade::Handler
 export startup::facade::KeyError
@@ -29,6 +30,7 @@ export startup::facade::OpenedStream
 export startup::facade::PeerKey
 export startup::facade::ProgramBudget
 export startup::facade::ProgramTotals
+export startup::facade::PublicationFailure
 export startup::facade::RotationError
 export startup::facade::RunningClient
 export startup::facade::RunningServer
@@ -99,9 +101,9 @@ let mut stream = running_client.connect().await?;      // AsyncRead + AsyncWrite
 |---|---|
 | `PeerKey` | A public Ed25519 key: the address of a Server, the name of a Client. Text form 64 hex digits (parsing accepts either case and the key type's other text forms); `of(&Identity)`, `from_bytes`, `as_bytes`, `peer_id()` (libp2p text), `ygg_ip()`, `summary_lines()`, `to_share_code() -> String` and `from_share_code(&str) -> Result<PeerKey, ShareCodeError>` (see [Share codes](#share-codes)). Ordered and hashable. |
 | `AllowList` | Distinct client keys, sorted. `new(keys)`, `parse(text)`, `read(path).await` use the allowlist file format and its bounds (at most 256 input keys counted before deduplication, 16,896 bytes) with the messages of the binary. Facade peer lists are deduplicated before composed preflight, which accepts at most 16 distinct application-peer keys. `text_with` and `text_without` edit allowlist text keeping comments. |
-| `Server::builder(identity)` | `allow`, `forward_to(loopback target)` or `handler(..)` (one is required), `network(Network)`, `fallback`, `publish_address`, `address_key_file`, `address_key` (in-memory; see below), `bind` (direct shape only), `budget(ProgramBudget, weight)` (initial process-budget share weight) to bind this Server identity to a process-wide weighted stream budget, `slow(soft_streams, slow_bytes_per_second)` (the optional slowdown pair, equivalent to the configuration fields of the same names; it needs a process budget at build time) |
+| `Server::builder(identity)` | `allow`, `forward_to(loopback target)` or `handler(..)` (one is required), `network(Network)`, `fallback`, `publish_address`, `address_key_file`, `address_key` (in-memory; see below), `bind` (direct shape only), `start_paused()` (the Server binds but neither advertises nor admits until the first `resume`; see [Server control](#server-control)), `budget(ProgramBudget, weight)` (initial process-budget share weight) to bind this Server identity to a process-wide weighted stream budget, `slow(soft_streams, slow_bytes_per_second)` (the optional slowdown pair, equivalent to the configuration fields of the same names; it needs a process budget at build time) |
 | `Server::from_config_file(path)` / `Server::from_config_file_with_password(path, password)` (for a key file `key encrypt` made) / `Server::from_config(config, identity, allow) -> Result<Server, SdkError>` | Loads or accepts a validated configuration; file form loads identity, clients and TCP target. `from_config` returns a `Result` and attaches the process budget through its own SDK entry, which runs the ONE transaction that also serves the builder (see [Program-wide stream budget](#program-wide-stream-budget)): it accepts configured `program_threads` as the `ProgramTotals.threads` total (minimum four, equal totals share, conflicts fail, and a new total after first role start is refused), reconciles `program_streams`, registers the identity at file `weight` (default 1), and applies the slowdown pair. CLI configurations use the same declaration validation and budget transaction in legacy and unified Server commands, in direct and composed shapes. The public attachment hook and `ServerRole::new` also accept configured `program_threads`. |
-| `Server::run(shutdown)` | Without a sink, serves on the caller's runtime when no `ProgramTotals.threads` total is installed (no SDK runtime or thread starts; the caller's runtime is never resized). With one installed, it fails typed with `BudgetError::SinkFreeRunThreadsInstalled` — its Display names `program_threads` — BEFORE anything starts: a sink-free run and the fixed shared-generation sizing are mutually exclusive, so use `Server::start` or configure `log_sink`/`with_log_sink` instead. A sink-free run still claims the generation-start slot, so a NEW thread total afterwards fails with `BudgetError::ProgramThreadsAfterStart`. With `log_sink`/`with_log_sink`, serves through the same shared generation as `Server::start`, awaits startup before polling, then selects caller shutdown against role completion, and joins shutdown on request; dropping the run future is not clean shutdown. |
+| `Server::run(shutdown)` | A start-paused Server is refused with `SdkError::Setup` before any bind (`run` has no handle to resume it). Without a sink, serves on the caller's runtime when no `ProgramTotals.threads` total is installed (no SDK runtime or thread starts; the caller's runtime is never resized). With one installed, it fails typed with `BudgetError::SinkFreeRunThreadsInstalled` — its Display names `program_threads` — BEFORE anything starts: a sink-free run and the fixed shared-generation sizing are mutually exclusive, so use `Server::start` or configure `log_sink`/`with_log_sink` instead. A sink-free run still claims the generation-start slot, so a NEW thread total afterwards fails with `BudgetError::ProgramThreadsAfterStart`. With `log_sink`/`with_log_sink`, serves through the same shared generation as `Server::start`, awaits startup before polling, then selects caller shutdown against role completion, and joins shutdown on request; dropping the run future is not clean shutdown. |
 | `Server::start()` | Runs the Server through the shared generation (one supervisor, one host thread, one shared runtime; no dedicated per-role thread) and returns a `Send` `RunningServer` once it is up: `address()`, `local_addr()` (the native socket; a wildcard IP means all interfaces), `request_stop()`, `shutdown().await`, `wait().await`. `wait()` is cancel-safe to resume: dropping it keeps the outcome and the joined shutdown, and a later `wait()` returns the original outcome exactly once (`Closed` afterwards). `shutdown().await` consumes the handle, so a cancelled `shutdown` cannot resume; prefer `request_stop()` (synchronous, idempotent) followed by `wait()`. |
 | `Handler` | Implemented for `Fn(PeerKey, ServiceStream) -> Fut` where the closure is `Send + Sync + 'static` and `Fut: Future<Output = ()> + Send + 'static`; called once per admitted stream with the authenticated client key; at most 16 per client session; a panic ends that stream only. |
 | `Peer::start(server)` / `Peer` | Starts the supplied `Server` through the shared generation and keeps its identity privately; returns a `Peer` with `address()`, `local_addr()` (same meaning and `Option<SocketAddr>` shape as `RunningServer::local_addr`), `resolve(&self, PeerKey) -> Result<Vec<PeerTarget>, SdkError>`, `connect(&self, PeerTarget)`, synchronous idempotent `request_stop()`, and resumable `wait()`. A Direct Peer has no network object: `resolve` answers `SdkError::Peer(PeerError::NotComposed)`. A composed Peer resolves the key's published record through its Server's own Mainline lookup with one bounded deadline and returns the record's native candidate addresses as Direct targets in record order (private and loopback addresses included); a key without a record answers `PeerError::NotFound`, a lookup that ends without an answer answers `PeerError::LookupFailed`, and a stopped Peer or a closed Server answers `SdkError::Closed`. Both Direct and composed Peers accept `PeerTarget::direct`: the first `connect` for a distinct destination key builds and starts one Direct `Client` with a clone of the Peer identity, and later opens reuse it. A Direct open uses `RunningClient::connect_with_path`, so success proves remote admission and reports `StreamPath::Native`; a Direct target's address dials only the Direct lane, without key-directed punching, relay negotiation or Yggdrasil standby for the dialed leg. A `PeerTarget::by_key` is accepted only by a composed Peer (a Direct Peer answers `PeerError::NotComposed` before any destination is registered): a key-only destination's lane resolves the key's record once through the Peer's own Server composition (one absolute lookup deadline of 30 s) and walks the candidate addresses through the live Server's native stack (the attached Client role) in record order under one 20 s total dial bound, with a 10 s handshake bound per candidate, without key-directed punching, relay negotiation or Yggdrasil standby for the dialed leg; its dial and open failures stay `SdkError::Forward(..)`, and a stopped Peer or a Server that has ended answers `SdkError::Closed`. A Direct destination that went away answers `SdkError::Peer(PeerError::PeerDown)` and the next `connect` rebuilds its lane (no timer or background retry: one attempt per `connect`); an allowlist denial of a Direct destination stays the typed `SdkError::Network(NetworkError::AccessDenied)` or `PeerMismatch`. `wait()` stops and joins the Server and every destination Client, returns the Server's outcome, and survives cancellation; destination Client outcomes are joined but not surfaced (a panicked control task is `ForwardError::TaskFailure`). Destination control tasks use the caller's Tokio runtime. |
@@ -212,10 +214,12 @@ A running Server exposes an observable, cloneable lifecycle handle:
 `RunningServer::control()` and `Peer::server_control()` return a `ServerControl`
 (`Clone + Send + Sync + 'static`, `Debug`). Its state is `ServingState`:
 `Starting` (the initial state, before ready), `Serving` (the Server announced
-ready, so `Server::start` is about to return), `Stopping` (a stop was requested)
-and `Stopped` (the role ended, by a stop, by its own end or by an error).
-Transitions are monotonic and each is published once; `Stopped` is final and
-later calls change nothing.
+ready, so `Server::start` is about to return), `Paused` (admission of new
+sessions is closed and the record is withdrawn; every live session keeps
+running), `Stopping` (a stop was requested) and `Stopped` (the role ended, by a
+stop, by its own end or by an error). `Serving` and `Paused` move back and
+forth with `pause` and `resume`; each transition publishes one event; `Stopped`
+is final and later calls change nothing.
 
 - `state()` is synchronous and never blocks; it is authoritative.
 - `status()` returns a `tokio::sync::watch::Receiver<ServingState>`; a new
@@ -226,11 +230,39 @@ later calls change nothing.
   that falls further behind observes `RecvError::Lagged`; `state()` always
   carries the current value, and a receiver created after start does not
   replay the `Serving` event.
+- `pause().await` closes admission of NEW sessions and withdraws the published
+  record while every already admitted session keeps running; a repeat in
+  `Paused` still waits for the withdraw, so a failed withdraw is retried.
+  `resume().await` reopens admission at once and republishes a fresh newer
+  record. A Direct Server has no publication, so both only change the state and
+  the admission gate. Both are cancel-safe: the state and gate commit before
+  the first `.await`, and once its command is queued the maintenance task owns
+  the withdraw or republish, so dropping the future does not cancel it; if the
+  future is dropped before the command is queued (the bounded command queue is
+  full), the state and gate stay committed and a repeated `pause` or `resume`
+  repeats the publication request (a repeated `resume` on a healthy `Serving`
+  Server is a no-op). Their error is
+  `ControlError` (`Closed` after a stop, `Superseded` when a later pause
+  overtook a resume, `State(ServingState)` while still `Starting`, and
+  `Publication(PublicationFailure)` with `Closed`, `Timeout` or `Failed`) and
+  never carries internals.
 - `request_stop()` is synchronous and idempotent and has the same effect as
   `RunningServer::request_stop`, callable from any clone without `&mut`.
 
-Stopping is still terminal: there is no pause, resume or draining state yet;
-those come in a later leaf. The handle adds no new admission behavior.
+A paused Server looks to a client like an unknown or removed key: it refuses new
+sessions with the same access-denied close code and adds no wire message, ALPN
+or close code. The withdraw cancels in-flight PUTs, stops the refresh and hides
+the local generation, but it does NOT delete records already replicated in the
+DHT; they expire by their TTL. Stopping is still terminal, also from `Paused`.
+
+`ServerBuilder::start_paused()` builds a Server whose first observable state is
+`Paused`, never `Serving`: it binds its native endpoint and claims its identity
+(`local_addr()` is `Some` and `address()` is the identity key), advertises
+nothing (no PUT) and admits nothing until the first `resume`. `Server::run` has
+no handle to resume with, so it refuses a start-paused Server with
+`SdkError::Setup` before any bind. `RunningServer::control`, `request_stop`,
+`shutdown`, `wait` and `Peer::start`, `Peer::server_control`,
+`Peer::request_stop` all work from `Paused`.
 
 ### Messenger (`Peer`)
 

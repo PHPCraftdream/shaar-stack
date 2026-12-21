@@ -217,6 +217,25 @@ must stand AFTER `clippy`: the clippy driver starts its own cargo and forwards o
 the subcommand. The local toolchain may be older than CI's, so a clean local run is a strong
 pre-check, not proof; CI stays the acceptance.
 
+#### Lane pipeline (process review of 2026-12-21)
+
+Measured in the FLEX sprint of 2026-12-21 (FLEX-L1, the room move, L2a, L2b): a lane writes code it
+cannot compile, so the local clippy round is the first compiler it meets; L2a needed three rounds of
+about 35 minutes each, and two of them ran nightly clippy on code that stable had already refused.
+The Windows CI job takes about an hour per push. Rules carried forward:
+
+1. The lint round stops after a failed stable pass (nightly is skipped and the first errors are
+   printed into the round log); nightly runs only on code that stable accepts.
+2. Every lane prompt gets one shared footer of standing rules (no shell, a 660-line margin under the
+   700-line cap because rustfmt grows hand-written code, the error and test patterns that earlier
+   reviews found), and the launcher counts the shell calls of the lane.
+3. Leaves are stacked: the next leaf starts on its predecessor's branch as soon as that branch is
+   lint-clean, without waiting for its CI, and each branch is fast-forwarded into `main` in order.
+   A documentation change rides on the next code branch instead of its own push, so `main` never
+   moves under an open code branch for documentation alone.
+4. Right after the engineer commits a lane's output, the independent review lane and the lint round
+   start together; review findings and lint errors are fixed in one commit before the next round.
+
 ### 6.4. Bounded delivery commitment after the second process review
 
 The immediate outcome and the D1 sequencing of the second process review (items 1 and 2) are archived in [the development plan records](history/plan-records/development.md). Rules carried forward: a new proof mechanism is justified only by a specific unmet case, and source integration and accepted process acceptance are separate milestones.

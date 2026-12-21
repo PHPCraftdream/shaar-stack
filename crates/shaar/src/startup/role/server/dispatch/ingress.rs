@@ -59,13 +59,6 @@ impl AdmissionGate {
     }
 
     /// A gate closed at birth: refuses new sessions until it is opened.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "L2b maps the public Server admission pause onto this gate"
-        )
-    )]
     pub(in crate::startup) fn closed() -> Self {
         Self {
             open: Arc::new(AtomicBool::new(false)),
@@ -73,25 +66,11 @@ impl AdmissionGate {
     }
 
     /// Closes admission of new sessions; idempotent.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "L2b maps the public Server admission pause onto this gate"
-        )
-    )]
     pub(in crate::startup) fn close(&self) {
         self.open.store(false, Ordering::Release);
     }
 
     /// Reopens admission of new sessions; idempotent.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "L2b maps the public Server admission pause onto this gate"
-        )
-    )]
     pub(in crate::startup) fn open(&self) {
         self.open.store(true, Ordering::Release);
     }
