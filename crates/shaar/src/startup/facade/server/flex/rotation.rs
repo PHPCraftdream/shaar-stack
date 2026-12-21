@@ -41,6 +41,8 @@ pub enum RotationError {
     SameKey,
     /// The proof is addressed to another contact.
     WrongAudience,
+    /// The proof was signed by a key other than the one the caller trusts.
+    WrongOld,
 }
 
 impl fmt::Display for RotationError {
@@ -54,6 +56,7 @@ impl fmt::Display for RotationError {
             Self::BadKey => "key rotation proof carries an invalid key",
             Self::SameKey => "key rotation proof names the old key as the new key",
             Self::WrongAudience => "key rotation proof is addressed to another key",
+            Self::WrongOld => "key rotation proof was not issued by the trusted key",
         })
     }
 }
@@ -151,14 +154,24 @@ impl KeyRotationProof {
         self.signature
     }
 
-    /// Checks the signature, the audience and the validity window against the
-    /// caller's clock `now` and own key `me`; never reads the system clock.
-    pub fn verify(&self, now: u64, me: &PeerKey) -> Result<(), RotationError> {
+    /// Checks the signature, that the signer is `trusted_old` (the key the caller
+    /// already trusts for this contact: the proof's own `old` field proves nothing
+    /// by itself, any key can sign a proof), the audience `me` and the validity
+    /// window against the caller's clock `now`; never reads the system clock.
+    pub fn verify(
+        &self,
+        now: u64,
+        trusted_old: &PeerKey,
+        me: &PeerKey,
+    ) -> Result<(), RotationError> {
         if !self
             .old
             .verify(Domain::Rotation, &self.signed_bytes(), &self.signature)
         {
             return Err(RotationError::BadSignature);
+        }
+        if self.old != *trusted_old {
+            return Err(RotationError::WrongOld);
         }
         if self.audience != *me {
             return Err(RotationError::WrongAudience);
@@ -186,8 +199,8 @@ impl KeyRotationProof {
         out
     }
 
-    /// Decodes the fixed 192-byte wire form. Neither the signature nor the
-    /// audience is checked here; call [`KeyRotationProof::verify`].
+    /// Decodes the fixed 192-byte wire form. Neither the signature, the signer
+    /// nor the audience is checked here; call [`KeyRotationProof::verify`].
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, RotationError> {
         if bytes.len() != WIRE_BYTES {
             return Err(RotationError::BadLength);

@@ -164,8 +164,11 @@ verification. ``Signature::as_bytes`` and ``Signature::from_bytes`` expose the 6
 
 `Identity::rotate_to(&new, &audience, rotation_id, issued_at, not_after) -> Result<KeyRotationProof,
 RotationError>` creates a proof that the old key authorises `new` for one contact, `audience`, until
-`not_after` (Unix seconds, inclusive). `KeyRotationProof::verify(now, &me)` checks the signature,
-that the proof is addressed to `me` (`RotationError::WrongAudience` otherwise), an allowance of
+`not_after` (Unix seconds, inclusive). `KeyRotationProof::verify(now, &trusted_old, &me)` checks the
+signature, that the signer is `trusted_old`, the key the receiver already trusts for this contact
+(`RotationError::WrongOld` otherwise: the proof's own `old` field proves nothing by itself, because
+any key can sign a well-formed proof), that the proof is addressed to `me`
+(`RotationError::WrongAudience` otherwise), an allowance of
 300 seconds of future clock skew, and that `now <= not_after` (`Expired` after it). Creation refuses
 `new` or `audience` equal to the old key or to each other (`SameKey`) and a validity window that is
 empty, inverted or longer than 30 days (`Invalid`; exactly 30 days is accepted). The SDK never reads

@@ -25,6 +25,10 @@ fn old_identity() -> Identity {
     Identity::from_seed([0x11; 32])
 }
 
+fn old_key() -> PeerKey {
+    PeerKey::of(&old_identity())
+}
+
 fn new_key() -> PeerKey {
     PeerKey::of(&Identity::from_seed([0x22; 32]))
 }
@@ -67,22 +71,49 @@ fn rotate_to_fills_the_proof_and_signs_the_canonical_body() {
 #[test]
 fn verify_accepts_the_proof_inside_its_window() {
     let proof = proof();
-    let me = contact_key(AUDIENCE_SEED);
-    assert_eq!(proof.verify(ISSUED_AT, &me), Ok(()));
-    assert_eq!(proof.verify(NOT_AFTER, &me), Ok(()));
+    let (old, me) = (old_key(), contact_key(AUDIENCE_SEED));
+    assert_eq!(proof.verify(ISSUED_AT, &old, &me), Ok(()));
+    assert_eq!(proof.verify(NOT_AFTER, &old, &me), Ok(()));
     // issued_at <= now + 300; at now = issued_at - 300 the bound is equal.
-    assert_eq!(proof.verify(ISSUED_AT - 300, &me), Ok(()));
+    assert_eq!(proof.verify(ISSUED_AT - 300, &old, &me), Ok(()));
 }
 
 #[test]
 fn verify_refuses_times_outside_the_window() {
     let proof = proof();
-    let me = contact_key(AUDIENCE_SEED);
+    let (old, me) = (old_key(), contact_key(AUDIENCE_SEED));
     assert_eq!(
-        proof.verify(ISSUED_AT - 301, &me),
+        proof.verify(ISSUED_AT - 301, &old, &me),
         Err(RotationError::NotYetValid)
     );
-    assert_eq!(proof.verify(NOT_AFTER + 1, &me), Err(RotationError::Expired));
+    assert_eq!(
+        proof.verify(NOT_AFTER + 1, &old, &me),
+        Err(RotationError::Expired)
+    );
+}
+
+#[test]
+fn a_proof_signed_by_an_untrusted_key_is_refused() {
+    // Anyone can sign a well-formed proof naming the victim as the audience;
+    // only the comparison with the key the caller trusts rejects it.
+    let attacker = Identity::from_seed([0x99; 32]);
+    let me = contact_key(AUDIENCE_SEED);
+    let forged = attacker
+        .rotate_to(&new_key(), &me, ROTATION_ID, ISSUED_AT, NOT_AFTER)
+        .expect("a well-formed proof signed by another key");
+    assert_eq!(
+        forged.verify(ISSUED_AT, &old_key(), &me),
+        Err(RotationError::WrongOld)
+    );
+    assert_eq!(
+        forged.verify(ISSUED_AT, &PeerKey::of(&attacker), &me),
+        Ok(())
+    );
+    // The genuine proof does not verify against the attacker's key either.
+    assert_eq!(
+        proof().verify(ISSUED_AT, &PeerKey::of(&attacker), &me),
+        Err(RotationError::WrongOld)
+    );
 }
 
 #[test]
@@ -135,19 +166,20 @@ fn audience_binds_the_proof_to_one_contact() {
         .rotate_to(&new, &audience_a, ROTATION_ID, ISSUED_AT, NOT_AFTER)
         .expect("proof for contact A");
     assert_eq!(proof.audience(), audience_a);
-    assert_eq!(proof.verify(ISSUED_AT, &audience_a), Ok(()));
+    let old = PeerKey::of(&identity);
+    assert_eq!(proof.verify(ISSUED_AT, &old, &audience_a), Ok(()));
     // A proof made for contact A cannot be replayed to contact B, nor to the
     // old or new key.
     assert_eq!(
-        proof.verify(ISSUED_AT, &audience_b),
+        proof.verify(ISSUED_AT, &old, &audience_b),
         Err(RotationError::WrongAudience)
     );
     assert_eq!(
-        proof.verify(ISSUED_AT, &PeerKey::of(&identity)),
+        proof.verify(ISSUED_AT, &old, &old),
         Err(RotationError::WrongAudience)
     );
     assert_eq!(
-        proof.verify(ISSUED_AT, &new),
+        proof.verify(ISSUED_AT, &old, &new),
         Err(RotationError::WrongAudience)
     );
 }
@@ -159,15 +191,15 @@ fn wire_round_trip_and_decode_does_not_verify() {
     let decoded = KeyRotationProof::from_bytes(&wire).expect("canonical wire form");
     assert_eq!(decoded, proof);
     assert_eq!(decoded.to_bytes(), wire);
-    let me = contact_key(AUDIENCE_SEED);
-    assert_eq!(decoded.verify(ISSUED_AT, &me), Ok(()));
+    let (old, me) = (old_key(), contact_key(AUDIENCE_SEED));
+    assert_eq!(decoded.verify(ISSUED_AT, &old, &me), Ok(()));
     // Decoding does not verify the signature.
     let mut tampered = wire;
     tampered[SIGNATURE_OFFSET] ^= 0x01;
     let decoded = KeyRotationProof::from_bytes(&tampered)
         .expect("signature bytes are not checked on decode");
     assert_eq!(
-        decoded.verify(ISSUED_AT, &me),
+        decoded.verify(ISSUED_AT, &old, &me),
         Err(RotationError::BadSignature)
     );
 }
@@ -214,7 +246,7 @@ fn from_bytes_refuses_wrong_lengths_and_invalid_keys() {
 fn flipping_any_proof_field_breaks_verification() {
     let proof = proof();
     let wire = proof.to_bytes();
-    let me = contact_key(AUDIENCE_SEED);
+    let (old, me) = (old_key(), contact_key(AUDIENCE_SEED));
     let cases = [
         ("rotation_id", 0usize, false),
         ("old", OLD_OFFSET, true),
@@ -235,7 +267,7 @@ fn flipping_any_proof_field_breaks_verification() {
             }
             Ok(decoded) => {
                 assert_eq!(
-                    decoded.verify(ISSUED_AT, &me),
+                    decoded.verify(ISSUED_AT, &old, &me),
                     Err(RotationError::BadSignature),
                     "flipped field {field} must break the signature"
                 );
@@ -255,7 +287,7 @@ fn a_proof_signed_under_another_domain_does_not_verify() {
     wire[SIGNATURE_OFFSET..].copy_from_slice(control_signature.as_bytes());
     let forged = KeyRotationProof::from_bytes(&wire).expect("valid wire form");
     assert_eq!(
-        forged.verify(ISSUED_AT, &contact_key(AUDIENCE_SEED)),
+        forged.verify(ISSUED_AT, &old_key(), &contact_key(AUDIENCE_SEED)),
         Err(RotationError::BadSignature)
     );
 }
@@ -294,6 +326,11 @@ fn rotation_errors_render_fixed_text_without_key_material() {
             RotationError::WrongAudience,
             "key rotation proof is addressed to another key",
             "WrongAudience",
+        ),
+        (
+            RotationError::WrongOld,
+            "key rotation proof was not issued by the trusted key",
+            "WrongOld",
         ),
     ];
     for (error, display, debug) in cases {
