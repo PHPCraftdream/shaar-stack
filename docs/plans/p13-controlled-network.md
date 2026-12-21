@@ -567,7 +567,7 @@ An honest limit of the controlled fixture: the probe leaves the owned world only
 
 The oracle rule is unchanged: an oracle changes only after a preserved failed run, never to force green. The publication of the outer address only under a fully mapped chain is itself part of every verdict. The chain verdict now also reads the Server's own typed outcome line for the case and rejects every other chain outcome token, so the reason a chain closed is proved by the product log.
 
-A named follow-up row `chain-loss` (runtime withdrawal of the outer address after a lost mid-session hop) is recorded but is NOT part of the first dispatch; it needs a runtime hop-flush mechanism, and the engineer's recommendation is to defer it (the chain keeper's CI tests cover withdrawal logic without privileged runs). Open to the owner.
+A named follow-up row `chain-loss` (runtime withdrawal of the outer address after a lost mid-session hop) is recorded but is NOT part of the first dispatch; it needs a runtime hop-flush mechanism, and the engineer's recommendation is to defer it (the chain keeper's CI tests cover withdrawal logic without privileged runs). Open to the owner. Its unprivileged part is merged (2026-12-21, see item 142 of [v1 focus](v1-focus.md)); the privileged namespace case stays optional.
 
 **Non-goals.** Chain depth 3 or deeper; UPnP SSDP floods on the WAN segment (an UPnP profile on R2 must bind SSDP to its LAN side only, or the quota arithmetic changes); the phone; any public peer; a second privileged dispatch without a new exact green source SHA.
 
