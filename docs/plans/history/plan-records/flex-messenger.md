@@ -74,7 +74,7 @@ subset exactly, targets are distinct and never the source, bounds hold) and retu
 
 Live addresses 8/32; total sessions 256/1024; one weight per address in the program budget (default 1); one published
 record per live address; redirecting contacts per address 64/256; contacts per rotation 64/256; groups per rotation
-8/32; redirect window 7 days/30 days; proof validity 5 minutes/1 hour; keys per contact 8/16.
+32/32; redirect window 7 days/30 days; proof validity 5 minutes/1 hour; keys per contact 8/16.
 
 ## 6. Leaves (each at most 700 lines per file and 7 items per directory; the only new directory is `facade/server/flex`)
 
