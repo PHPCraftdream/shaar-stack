@@ -1,0 +1,157 @@
+//! The typed boundary between the page inside the web view and the Rust core.
+//!
+//! The page is untrusted input: every message is bounded JSON text, parsed
+//! totally into closed enums and refused with a stable error code that never
+//! echoes the input. No type in this module can carry a seed, an identity, a
+//! password, a file path or a full configuration.
+//!
+//! Wire shapes:
+//! - command: `{"id":"r1","cmd":"address_start","address_id":"a1"}`
+//! - answer: `{"id":"r1","type":"addresses","addresses":[]}`
+//! - unsolicited event: `{"type":"error","code":"internal"}`
+//! - refusal at decode time: the stable error code only, never the input.
+//!
+//! The request identifier is repeated in the answer; all emitted JSON is
+//! escaped for a script context.
+
+pub mod codec;
+pub mod commands;
+pub mod events;
+pub mod view;
+
+#[cfg(test)]
+mod tests;
+
+pub use codec::{
+    MAX_DEPTH, MAX_MESSAGE_BYTES, decode_command, decode_event, encode_command, encode_event,
+    escape_for_script,
+};
+pub use commands::{Action, Command, Grouping};
+pub use events::{Event, EventBody};
+pub use view::{
+    AddressId, AddressState, AddressView, AddressesView, ContactId, ContactState, ContactView,
+    ContactsView, ConversationPage, FINGERPRINT_MAX_BYTES, Fingerprint, ID_MAX_BYTES,
+    MAX_ADDRESSES, MAX_CONTACTS, MAX_PAGE_MESSAGES, MAX_ROTATION_CONTACTS, MAX_ROTATION_GROUPS,
+    MAX_ROTATION_WARNINGS, MESSAGE_TEXT_MAX_BYTES, MessageDirection, MessageId, MessageState,
+    MessageText, MessageView, RequestId, RotationGroupView, RotationPreviewView,
+    RotationTargetCode, RotationWarning, SHARE_CODE_MAX_BYTES, ShareCodeText, ShareCodeView,
+    ShareImportedView,
+};
+pub use crate::core::DisplayName;
+
+use std::fmt;
+
+use serde::ser::{Serialize, Serializer};
+
+/// Stable error code of a refused input or a failed intent.
+///
+/// The page sees only this closed code: no field value, path, key or other
+/// internal detail is ever carried by an error.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum ErrorCode {
+    /// The message text is longer than [`MAX_MESSAGE_BYTES`].
+    MessageTooLarge,
+    /// The JSON nesting is deeper than [`MAX_DEPTH`].
+    NestingTooDeep,
+    /// The text is not one complete JSON value.
+    MalformedJson,
+    /// An object repeats a key.
+    DuplicateKey,
+    /// An object carries a field outside the closed set of its command or event.
+    UnknownField,
+    /// The `cmd` value is not a known command.
+    UnknownCommand,
+    /// The `type` value is not a known event.
+    UnknownEvent,
+    /// A required field is absent.
+    MissingField,
+    /// A field has the wrong JSON type.
+    WrongType,
+    /// A field value is outside its contract.
+    InvalidField,
+    /// A collection or count exceeds its bound.
+    LimitExceeded,
+    /// The address identifier is not known to the core.
+    UnknownAddress,
+    /// The contact identifier is not known for the address.
+    UnknownContact,
+    /// The address cannot take the requested transition now.
+    AddressBusy,
+    /// A contact is busy with another rotation.
+    ContactBusy,
+    /// The share code text is not a valid share code.
+    InvalidShareCode,
+    /// The rotation planner refused the choice or the grouping.
+    RotationRefused,
+    /// The core does not support the requested operation yet.
+    Unsupported,
+    /// The core failed without a detail that may cross the bridge.
+    Internal,
+}
+
+impl ErrorCode {
+    /// The stable wire code.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::MessageTooLarge => "message_too_large",
+            Self::NestingTooDeep => "nesting_too_deep",
+            Self::MalformedJson => "malformed_json",
+            Self::DuplicateKey => "duplicate_key",
+            Self::UnknownField => "unknown_field",
+            Self::UnknownCommand => "unknown_command",
+            Self::UnknownEvent => "unknown_event",
+            Self::MissingField => "missing_field",
+            Self::WrongType => "wrong_type",
+            Self::InvalidField => "invalid_field",
+            Self::LimitExceeded => "limit_exceeded",
+            Self::UnknownAddress => "unknown_address",
+            Self::UnknownContact => "unknown_contact",
+            Self::AddressBusy => "address_busy",
+            Self::ContactBusy => "contact_busy",
+            Self::InvalidShareCode => "invalid_share_code",
+            Self::RotationRefused => "rotation_refused",
+            Self::Unsupported => "unsupported",
+            Self::Internal => "internal",
+        }
+    }
+
+    /// Parse a stable wire code.
+    pub fn from_code(code: &str) -> Option<Self> {
+        match code {
+            "message_too_large" => Some(Self::MessageTooLarge),
+            "nesting_too_deep" => Some(Self::NestingTooDeep),
+            "malformed_json" => Some(Self::MalformedJson),
+            "duplicate_key" => Some(Self::DuplicateKey),
+            "unknown_field" => Some(Self::UnknownField),
+            "unknown_command" => Some(Self::UnknownCommand),
+            "unknown_event" => Some(Self::UnknownEvent),
+            "missing_field" => Some(Self::MissingField),
+            "wrong_type" => Some(Self::WrongType),
+            "invalid_field" => Some(Self::InvalidField),
+            "limit_exceeded" => Some(Self::LimitExceeded),
+            "unknown_address" => Some(Self::UnknownAddress),
+            "unknown_contact" => Some(Self::UnknownContact),
+            "address_busy" => Some(Self::AddressBusy),
+            "contact_busy" => Some(Self::ContactBusy),
+            "invalid_share_code" => Some(Self::InvalidShareCode),
+            "rotation_refused" => Some(Self::RotationRefused),
+            "unsupported" => Some(Self::Unsupported),
+            "internal" => Some(Self::Internal),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for ErrorCode {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl std::error::Error for ErrorCode {}
+
+impl Serialize for ErrorCode {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}

@@ -1,0 +1,453 @@
+//! Type-level guard: the public bridge surface carries no SDK secret type.
+
+use crate::bridge::{
+    Action, AddressId, AddressState, AddressView, AddressesView, Command, ContactId, ContactState,
+    ContactView, ContactsView, ConversationPage, DisplayName, ErrorCode, Event, EventBody,
+    Fingerprint, Grouping, MessageDirection, MessageId, MessageState, MessageText, MessageView,
+    RequestId, RotationGroupView, RotationPreviewView, RotationTargetCode, RotationWarning,
+    ShareCodeText, ShareCodeView, ShareImportedView, encode_command, encode_event,
+};
+
+const SECRET_TYPES: &[&str] = &[
+    "shaar",
+    "Identity",
+    "AddressKey",
+    "ServerConfig",
+    "ClientConfig",
+    "ProvisionPaths",
+    "PasswordSources",
+    "Password",
+    "Zeroizing",
+    "PathBuf",
+    "std::path",
+    "std::fs",
+    "std::env",
+];
+
+const ALLOWED_FIELDS: &[&str] = &[
+    "id",
+    "cmd",
+    "type",
+    "code",
+    "address_id",
+    "contact_id",
+    "name",
+    "state",
+    "fingerprint",
+    "messages",
+    "has_more",
+    "direction",
+    "text",
+    "chosen",
+    "grouping",
+    "kind",
+    "groups",
+    "addresses",
+    "contacts",
+    "target",
+    "warnings",
+];
+
+fn check_keys(value: &serde_json::Value) {
+    match value {
+        serde_json::Value::Object(entries) => {
+            for (key, child) in entries {
+                assert!(
+                    ALLOWED_FIELDS.contains(&key.as_str()),
+                    "unexpected field {key}"
+                );
+                check_keys(child);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                check_keys(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn touch_address_state(state: AddressState) -> &'static str {
+    match state {
+        AddressState::Starting
+        | AddressState::Serving
+        | AddressState::Paused
+        | AddressState::Stopping
+        | AddressState::Stopped => state.as_str(),
+    }
+}
+
+fn touch_contact_state(state: ContactState) -> &'static str {
+    match state {
+        ContactState::Pending
+        | ContactState::Active
+        | ContactState::Blocked
+        | ContactState::Redirecting
+        | ContactState::Moved
+        | ContactState::Retired => state.as_str(),
+    }
+}
+
+fn touch_message_direction(direction: MessageDirection) -> &'static str {
+    match direction {
+        MessageDirection::Incoming | MessageDirection::Outgoing => direction.as_str(),
+    }
+}
+
+fn touch_message_state(state: MessageState) -> &'static str {
+    match state {
+        MessageState::Queued
+        | MessageState::Sent
+        | MessageState::Delivered
+        | MessageState::Read
+        | MessageState::Failed => state.as_str(),
+    }
+}
+
+fn touch_rotation_target(target: RotationTargetCode) -> &'static str {
+    match target {
+        RotationTargetCode::Fresh => target.as_str(),
+    }
+}
+
+fn touch_rotation_warning(warning: RotationWarning) -> &'static str {
+    match warning {
+        RotationWarning::SharedKey
+        | RotationWarning::OldKeyStaysValid
+        | RotationWarning::OfflineWindowSevenDays => warning.as_str(),
+    }
+}
+
+fn touch_error_code(code: ErrorCode) -> &'static str {
+    match code {
+        ErrorCode::MessageTooLarge
+        | ErrorCode::NestingTooDeep
+        | ErrorCode::MalformedJson
+        | ErrorCode::DuplicateKey
+        | ErrorCode::UnknownField
+        | ErrorCode::UnknownCommand
+        | ErrorCode::UnknownEvent
+        | ErrorCode::MissingField
+        | ErrorCode::WrongType
+        | ErrorCode::InvalidField
+        | ErrorCode::LimitExceeded
+        | ErrorCode::UnknownAddress
+        | ErrorCode::UnknownContact
+        | ErrorCode::AddressBusy
+        | ErrorCode::ContactBusy
+        | ErrorCode::InvalidShareCode
+        | ErrorCode::RotationRefused
+        | ErrorCode::Unsupported
+        | ErrorCode::Internal => code.as_str(),
+    }
+}
+
+fn touch_grouping(grouping: &Grouping) -> &'static str {
+    match grouping {
+        Grouping::OneNewKey | Grouping::PerContact | Grouping::Partition(_) => "grouping",
+    }
+}
+
+fn touch_action(action: &Action) -> &'static str {
+    match action {
+        Action::AddressStart { .. }
+        | Action::AddressPause { .. }
+        | Action::AddressResume { .. }
+        | Action::AddressStop { .. }
+        | Action::AddressRemove { .. }
+        | Action::AddressRename { .. }
+        | Action::ShareExport { .. }
+        | Action::ShareImport { .. }
+        | Action::ContactAdd { .. }
+        | Action::ContactRename { .. }
+        | Action::ContactAccept { .. }
+        | Action::ContactBlock { .. }
+        | Action::ContactRemove { .. }
+        | Action::SendText { .. }
+        | Action::RotationPreview { .. } => "action",
+    }
+}
+
+fn touch_event_body(body: &EventBody) -> &'static str {
+    match body {
+        EventBody::Addresses(_)
+        | EventBody::Contacts(_)
+        | EventBody::Conversation(_)
+        | EventBody::RotationPreview(_)
+        | EventBody::ShareCode(_)
+        | EventBody::ShareImported(_)
+        | EventBody::Error(_) => "event",
+    }
+}
+
+#[test]
+fn bridge_sources_never_name_sdk_secret_types() {
+    let sources = [
+        ("mod.rs", include_str!("../mod.rs")),
+        ("codec.rs", include_str!("../codec.rs")),
+        ("commands.rs", include_str!("../commands.rs")),
+        ("events.rs", include_str!("../events.rs")),
+        ("view.rs", include_str!("../view.rs")),
+    ];
+    for (name, source) in sources {
+        for line in source.lines() {
+            let code = match line.find("//") {
+                Some(position) => &line[..position],
+                None => line,
+            };
+            for secret in SECRET_TYPES {
+                assert!(
+                    !code.contains(secret),
+                    "{name} code names forbidden token {secret}"
+                );
+            }
+            let trimmed = code.trim_start();
+            if trimmed.starts_with("use ") {
+                let allowed = trimmed.starts_with("use std::")
+                    || trimmed.starts_with("use serde::")
+                    || trimmed.starts_with("use crate::core::DisplayName")
+                    || trimmed.starts_with("use crate::bridge::")
+                    || trimmed.starts_with("use super::");
+                assert!(allowed, "{name} has an unexpected import: {trimmed}");
+            }
+        }
+    }
+}
+
+#[test]
+fn public_types_have_no_secret_fields_by_construction() {
+    let request_id = RequestId::new("r1").unwrap();
+    let address_id = AddressId::new("a1").unwrap();
+    let contact_id = ContactId::new("c1").unwrap();
+    let message_id = MessageId::new("m1").unwrap();
+    let share_code = ShareCodeText::new("shaar-3vQB7B6MrGQZaxCuFg4oh").unwrap();
+    let message_text = MessageText::new("hello").unwrap();
+    let fingerprint = Fingerprint::new("AB CD EF").unwrap();
+    let name = DisplayName::new("Ada").unwrap();
+
+    let address_states = [
+        AddressState::Starting,
+        AddressState::Serving,
+        AddressState::Paused,
+        AddressState::Stopping,
+        AddressState::Stopped,
+    ];
+    for state in address_states {
+        assert_eq!(touch_address_state(state), state.as_str());
+    }
+    let contact_states = [
+        ContactState::Pending,
+        ContactState::Active,
+        ContactState::Blocked,
+        ContactState::Redirecting,
+        ContactState::Moved,
+        ContactState::Retired,
+    ];
+    for state in contact_states {
+        assert_eq!(touch_contact_state(state), state.as_str());
+    }
+    let directions = [MessageDirection::Incoming, MessageDirection::Outgoing];
+    for direction in directions {
+        assert_eq!(touch_message_direction(direction), direction.as_str());
+    }
+    let message_states = [
+        MessageState::Queued,
+        MessageState::Sent,
+        MessageState::Delivered,
+        MessageState::Read,
+        MessageState::Failed,
+    ];
+    for state in message_states {
+        assert_eq!(touch_message_state(state), state.as_str());
+    }
+    assert_eq!(
+        touch_rotation_target(RotationTargetCode::Fresh),
+        RotationTargetCode::Fresh.as_str()
+    );
+    let rotation_warnings = [
+        RotationWarning::SharedKey,
+        RotationWarning::OldKeyStaysValid,
+        RotationWarning::OfflineWindowSevenDays,
+    ];
+    for warning in rotation_warnings {
+        assert_eq!(touch_rotation_warning(warning), warning.as_str());
+    }
+    let codes = [
+        ErrorCode::MessageTooLarge,
+        ErrorCode::NestingTooDeep,
+        ErrorCode::MalformedJson,
+        ErrorCode::DuplicateKey,
+        ErrorCode::UnknownField,
+        ErrorCode::UnknownCommand,
+        ErrorCode::UnknownEvent,
+        ErrorCode::MissingField,
+        ErrorCode::WrongType,
+        ErrorCode::InvalidField,
+        ErrorCode::LimitExceeded,
+        ErrorCode::UnknownAddress,
+        ErrorCode::UnknownContact,
+        ErrorCode::AddressBusy,
+        ErrorCode::ContactBusy,
+        ErrorCode::InvalidShareCode,
+        ErrorCode::RotationRefused,
+        ErrorCode::Unsupported,
+        ErrorCode::Internal,
+    ];
+    for code in codes {
+        assert_eq!(touch_error_code(code), code.as_str());
+        assert_eq!(ErrorCode::from_code(code.as_str()), Some(code));
+        assert_eq!(code.to_string(), code.as_str());
+        for secret in SECRET_TYPES {
+            assert!(!code.as_str().contains(secret));
+        }
+    }
+
+    let groupings = [
+        Grouping::OneNewKey,
+        Grouping::PerContact,
+        Grouping::Partition(vec![vec![contact_id.clone()]]),
+    ];
+    for grouping in &groupings {
+        assert_eq!(touch_grouping(grouping), "grouping");
+    }
+
+    let actions = [
+        Action::AddressStart {
+            address_id: address_id.clone(),
+        },
+        Action::AddressPause {
+            address_id: address_id.clone(),
+        },
+        Action::AddressResume {
+            address_id: address_id.clone(),
+        },
+        Action::AddressStop {
+            address_id: address_id.clone(),
+        },
+        Action::AddressRemove {
+            address_id: address_id.clone(),
+        },
+        Action::AddressRename {
+            address_id: address_id.clone(),
+            name: name.clone(),
+        },
+        Action::ShareExport {
+            address_id: address_id.clone(),
+        },
+        Action::ShareImport {
+            code: share_code.clone(),
+        },
+        Action::ContactAdd {
+            address_id: address_id.clone(),
+            code: share_code.clone(),
+            name: name.clone(),
+        },
+        Action::ContactRename {
+            address_id: address_id.clone(),
+            contact_id: contact_id.clone(),
+            name: name.clone(),
+        },
+        Action::ContactAccept {
+            address_id: address_id.clone(),
+            contact_id: contact_id.clone(),
+        },
+        Action::ContactBlock {
+            address_id: address_id.clone(),
+            contact_id: contact_id.clone(),
+        },
+        Action::ContactRemove {
+            address_id: address_id.clone(),
+            contact_id: contact_id.clone(),
+        },
+        Action::SendText {
+            address_id: address_id.clone(),
+            contact_id: contact_id.clone(),
+            text: message_text.clone(),
+        },
+        Action::RotationPreview {
+            address_id: address_id.clone(),
+            chosen: vec![contact_id.clone()],
+            grouping: Grouping::PerContact,
+        },
+    ];
+    for action in &actions {
+        assert_eq!(touch_action(action), "action");
+        let command = Command {
+            request_id: request_id.clone(),
+            action: action.clone(),
+        };
+        let encoded = encode_command(&command).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        check_keys(&value);
+    }
+
+    let address = AddressView {
+        id: address_id.clone(),
+        name: name.clone(),
+        state: AddressState::Serving,
+    };
+    let addresses = AddressesView {
+        addresses: vec![address],
+    };
+    let contact = ContactView {
+        id: contact_id.clone(),
+        name: name.clone(),
+        fingerprint: fingerprint.clone(),
+        state: ContactState::Active,
+    };
+    let contacts = ContactsView {
+        address_id: address_id.clone(),
+        contacts: vec![contact],
+    };
+    let message = MessageView {
+        id: message_id.clone(),
+        direction: MessageDirection::Outgoing,
+        text: message_text,
+        state: MessageState::Sent,
+    };
+    let page = ConversationPage {
+        address_id: address_id.clone(),
+        contact_id: contact_id.clone(),
+        messages: vec![message],
+        has_more: false,
+    };
+    let group = RotationGroupView {
+        target: RotationTargetCode::Fresh,
+        contacts: vec![contact_id.clone()],
+    };
+    let preview = RotationPreviewView {
+        address_id: address_id.clone(),
+        groups: vec![group],
+        warnings: vec![
+            RotationWarning::SharedKey,
+            RotationWarning::OldKeyStaysValid,
+            RotationWarning::OfflineWindowSevenDays,
+        ],
+    };
+    let share_code_view = ShareCodeView {
+        address_id: address_id.clone(),
+        code: share_code.clone(),
+    };
+    let share_imported_view = ShareImportedView {
+        code: share_code,
+        fingerprint,
+    };
+
+    let events = [
+        Event::answer(request_id.clone(), EventBody::Addresses(addresses)),
+        Event::push(EventBody::Contacts(contacts)),
+        Event::answer(request_id.clone(), EventBody::Conversation(page)),
+        Event::push(EventBody::RotationPreview(preview)),
+        Event::answer(request_id.clone(), EventBody::ShareCode(share_code_view)),
+        Event::push(EventBody::ShareImported(share_imported_view)),
+        Event::answer_error(request_id.clone(), ErrorCode::UnknownAddress),
+        Event::push_error(ErrorCode::Internal),
+    ];
+    for event in &events {
+        assert_eq!(touch_event_body(&event.body), "event");
+        let encoded = encode_event(event).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        check_keys(&value);
+    }
+}

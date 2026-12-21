@@ -4448,6 +4448,8 @@ dependencies = [
 name = "shaar-messenger"
 version = "0.1.0"
 dependencies = [
+ "serde",
+ "serde_json",
  "shaar",
 ]
 
