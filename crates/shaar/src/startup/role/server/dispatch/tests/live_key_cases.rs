@@ -313,12 +313,12 @@ fn a_refused_key_is_refused_at_ingress_like_a_never_listed_one() {
     let server = marked(0x47);
     let client = marked(0x48);
     let stranger = marked(0x49);
-    let (server_key, client_key, stranger_key) = (key_of(&server), key_of(&client), key_of(&stranger));
+    let (server_key, client_key, stranger_key) =
+        (key_of(&server), key_of(&client), key_of(&stranger));
     let slots = AdmissionSlots::of(4);
     let allow = Allowlist::new(&[client_key]).expect("allowlist builds");
-    let ingress = crate::startup::role::server::dispatch::ingress::Ingress::new(
-        &server, &slots, &allow,
-    );
+    let ingress =
+        crate::startup::role::server::dispatch::ingress::Ingress::new(&server, &slots, &allow);
     let origin = || Some(crate::network::Origin::new(server_key, &slots));
     assert_eq!(ingress.decision(origin(), client_key), Ok(()));
     assert_eq!(

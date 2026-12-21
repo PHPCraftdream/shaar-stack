@@ -344,7 +344,10 @@ impl Server {
             )
             .await
         } else {
-            direct(&config, &identity, live, service, budget, admission, shutdown, ready).await
+            direct(
+                &config, &identity, live, service, budget, admission, shutdown, ready,
+            )
+            .await
         }
     }
 }

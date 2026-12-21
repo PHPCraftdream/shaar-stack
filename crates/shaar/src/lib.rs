@@ -20,7 +20,7 @@ pub use startup::facade::{
     ControlError, Domain, Grouping, Handler, KeyError, KeyRotationProof, LogSink, Network,
     NetworkSpec, OpenedStream, PeerKey, PlanError, ProgramBudget, ProgramTotals,
     PublicationFailure, RotationBounds, RotationError, RotationGroup, RotationPlan,
-    RotationRequest, RotationTarget, RunningClient, RunningServer, SdkError, Server,
-    ServerBudget, ServerBuilder, ServerControl, ServerEvent, Service, ServingState,
-    ShareCodeError, Signature, StreamPath, plan_rotation,
+    RotationRequest, RotationTarget, RunningClient, RunningServer, SdkError, Server, ServerBudget,
+    ServerBuilder, ServerControl, ServerEvent, Service, ServingState, ShareCodeError, Signature,
+    StreamPath, plan_rotation,
 };

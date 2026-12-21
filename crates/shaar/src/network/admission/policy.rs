@@ -520,7 +520,8 @@ mod tests {
         let own = key(1);
         let relay = key(2);
         let relay_peer = peer_id(&relay.to_iroh()).expect("an ed25519 key derives a peer id");
-        let table = Allowlist::live(&[key(3)], 4, own, Some(relay_peer)).expect("live table builds");
+        let table =
+            Allowlist::live(&[key(3)], 4, own, Some(relay_peer)).expect("live table builds");
         assert_eq!(table.allow(own), Err(AccessError::OwnKey));
         assert_eq!(
             table.set_access(own, KeyAccess::Refused),
@@ -533,11 +534,7 @@ mod tests {
         );
         assert!(!table.contains(&own) && !table.contains(&relay));
         let direct = Allowlist::live(&[], 4, own, None).expect("direct table builds");
-        assert_eq!(
-            direct.allow(relay),
-            Ok(()),
-            "a direct Server pins no relay"
-        );
+        assert_eq!(direct.allow(relay), Ok(()), "a direct Server pins no relay");
         assert!(direct.contains(&relay));
         assert_eq!(direct.allow(own), Err(AccessError::OwnKey));
     }

@@ -148,7 +148,10 @@ pub(in crate::startup::facade) struct ControlCell {
     gate: AdmissionGate,
     /// The live allowed-key table the endpoints and the ingress share; L3b
     /// reads it through the control handle.
-    #[cfg_attr(not(test), expect(dead_code, reason = "L3b exposes the live key table"))]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "L3b exposes the live key table")
+    )]
     allowlist: Allowlist,
     publication: OnceLock<PublicationControl>,
 }

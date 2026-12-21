@@ -253,13 +253,22 @@ impl fmt::Display for PlanError {
             }
             Self::EmptyChoice => f.write_str("no contacts were chosen"),
             Self::TooManyContacts { chosen, bound } => {
-                write!(f, "too many chosen contacts: {chosen} exceeds the bound of {bound}")
+                write!(
+                    f,
+                    "too many chosen contacts: {chosen} exceeds the bound of {bound}"
+                )
             }
             Self::UnknownContact(index) => {
-                write!(f, "contact at position {index} is not a contact of the source")
+                write!(
+                    f,
+                    "contact at position {index} is not a contact of the source"
+                )
             }
             Self::DuplicateContact(index) => {
-                write!(f, "contact at position {index} repeats an earlier chosen contact")
+                write!(
+                    f,
+                    "contact at position {index} repeats an earlier chosen contact"
+                )
             }
             Self::ContactBusy(index) => {
                 write!(f, "contact at position {index} is already redirecting")
@@ -272,7 +281,10 @@ impl fmt::Display for PlanError {
             }
             Self::EmptyGroup(group) => write!(f, "group at position {group} is empty"),
             Self::UnknownGroupContact(group) => {
-                write!(f, "group at position {group} names a contact outside the chosen set")
+                write!(
+                    f,
+                    "group at position {group} names a contact outside the chosen set"
+                )
             }
             Self::GroupsOverlap(group) => {
                 write!(f, "group at position {group} repeats a contact")
@@ -281,7 +293,10 @@ impl fmt::Display for PlanError {
                 write!(f, "chosen contact at position {index} is in no group")
             }
             Self::TargetCount { groups, targets } => {
-                write!(f, "target count {targets} does not match the group count {groups}")
+                write!(
+                    f,
+                    "target count {targets} does not match the group count {groups}"
+                )
             }
             Self::TargetIsSource(group) => {
                 write!(f, "group at position {group} targets the source key")
@@ -318,8 +333,7 @@ pub fn plan_rotation(request: &RotationRequest<'_>) -> Result<RotationPlan, Plan
         return Err(PlanError::GroupsBoundRange);
     }
 
-    let mut states: HashMap<PeerKey, ContactState> =
-        HashMap::with_capacity(request.contacts.len());
+    let mut states: HashMap<PeerKey, ContactState> = HashMap::with_capacity(request.contacts.len());
     for (index, contact) in request.contacts.iter().enumerate() {
         if contact.key == request.source {
             return Err(PlanError::ContactIsSource(index));
@@ -410,9 +424,9 @@ pub fn plan_rotation(request: &RotationRequest<'_>) -> Result<RotationPlan, Plan
         if *key == request.source {
             return Err(PlanError::TargetIsSource(group_index));
         }
-        let repeated = request.targets[..group_index].iter().any(|earlier| {
-            matches!(earlier, RotationTarget::Key(earlier_key) if earlier_key == key)
-        });
+        let repeated = request.targets[..group_index].iter().any(
+            |earlier| matches!(earlier, RotationTarget::Key(earlier_key) if earlier_key == key),
+        );
         if repeated {
             return Err(PlanError::DuplicateTarget(group_index));
         }
