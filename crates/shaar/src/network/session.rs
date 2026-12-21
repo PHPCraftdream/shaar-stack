@@ -115,6 +115,14 @@ impl Session {
         drop(self);
     }
 
+    /// Refuses this admitted session with the same QUIC application close code
+    /// and empty reason an unknown key gets at the endpoint, then releases it.
+    /// The transport close is idempotent, so the Drop close does not replace the
+    /// access-denied code.
+    pub(crate) fn deny(self) {
+        self.connection.close(VarInt::from_u32(ACCESS_DENIED), b"");
+    }
+
     /// Waits for an eligible Native path before a negotiated session is published as Native.
     /// cancel-safe: YES — the subscription borrows the Session and replays current state.
     pub(crate) async fn native_ready(&self) -> Result<(), NetworkError> {

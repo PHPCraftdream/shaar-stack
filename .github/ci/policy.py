@@ -186,6 +186,7 @@ RULES = (
         "crates/shaar/src/startup/resources/maintain/tests/held_lookup_retry_deadline_tests.rs",
         ("sdk-startup",),
     ),
+    ("crates/shaar/src/startup/resources/maintain/tests/publication_gate_tests.rs", ("sdk-startup",)),
     ("crates/shaar/src/startup/", ("sdk-startup",)),
     ("crates/shaar/src/identity/", ("sdk-identity",)),
     ("crates/shaar/src/config/", ("sdk-config",)),

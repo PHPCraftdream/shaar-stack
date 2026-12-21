@@ -19,6 +19,7 @@ impl Maintenance {
         owner: RuntimeOwner,
         watcher: impl Watcher<Value = EndpointAddr> + Send + 'static,
         publish: PublishAddress,
+        withheld: bool,
     ) -> Self {
         let (commands, rx) = mpsc::channel(COMMANDS);
         let (stop, stopped) = oneshot::channel();
@@ -43,7 +44,8 @@ impl Maintenance {
                     rx,
                     stopped,
                     (install, chain_install),
-                    votes
+                    votes,
+                    withheld
                 ));
                 std::future::poll_fn(|cx| {
                     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -190,5 +192,95 @@ impl Maintenance {
                 Some(MaintenanceJoin::Failed(failure))
             }
         }
+    }
+}
+
+/// Why a publication pause or resume request did not complete.
+#[derive(Clone, Debug)]
+pub(crate) enum PublicationControlError {
+    /// The maintenance loop or the publisher owner is closed or terminal.
+    Closed,
+    /// A later pause overtook this resume before its publication finished.
+    Superseded,
+    /// The request did not complete within its bound.
+    Timeout,
+    /// The publisher returned an error for the request.
+    Failed,
+}
+
+/// Crate-private cloneable control handle for pausing and resuming the
+/// publication of one composition. Each call sends one bounded command and
+/// awaits the maintenance task's owned result.
+#[derive(Clone)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "L2b maps the public Server pause/resume onto this control"
+    )
+)]
+pub(crate) struct PublicationControl {
+    commands: mpsc::Sender<MaintenanceCommand>,
+}
+
+impl PublicationControl {
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "L2b maps the public pause/resume onto this control"
+        )
+    )]
+    pub(crate) fn from_commands(commands: mpsc::Sender<MaintenanceCommand>) -> Self {
+        Self { commands }
+    }
+
+    /// Pauses publication: the maintenance task marks itself withheld and
+    /// cancels the in-flight publication with a bounded withdraw; it resolves
+    /// only after the withdraw result. Idempotent.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "L2b maps the public pause/resume onto this control"
+        )
+    )]
+    pub(crate) async fn pause(&self) -> Result<(), PublicationControlError> {
+        self.request(MaintenanceCommand::Pause).await
+    }
+
+    /// Resumes publication: the maintenance task forces a fresh publication
+    /// from its current inputs and resolves with the publish result. Idempotent:
+    /// when publication is not withheld it is a no-op that resolves `Ok`.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "L2b maps the public pause/resume onto this control"
+        )
+    )]
+    pub(crate) async fn resume(&self) -> Result<(), PublicationControlError> {
+        self.request(MaintenanceCommand::Resume).await
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "L2b maps the public pause/resume onto this control"
+        )
+    )]
+    async fn request(
+        &self,
+        build: impl FnOnce(oneshot::Sender<Result<(), PublicationControlError>>) -> MaintenanceCommand,
+    ) -> Result<(), PublicationControlError> {
+        let (reply, response) = oneshot::channel();
+        self.commands
+            .send(build(reply))
+            .await
+            .map_err(|_| PublicationControlError::Closed)?;
+        response
+            .await
+            .map_err(|_| PublicationControlError::Closed)?
     }
 }

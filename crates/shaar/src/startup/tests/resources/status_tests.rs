@@ -14,7 +14,9 @@ use iroh::{EndpointAddr, TransportAddr, Watcher as _};
 use iroh_base::EndpointId;
 use n0_future::StreamExt as _;
 use n0_mainline::MutableItem;
+use shaar_ygg::{YggConfig, YggTransport};
 
+use crate::identity::Identity;
 use crate::identity::PeerKey;
 use crate::native_discovery::runtime::owner::LoopbackPeer;
 use crate::native_discovery::runtime::publisher::PublicationStatus;
@@ -22,8 +24,8 @@ use crate::startup::SharedResourcesStart;
 use crate::startup::resources::SharedResources;
 
 use super::{
-    BUDGET, PROBE, identity, parse_server_config, probe_claim_free, server_config_text,
-    start_composition, start_listener,
+    BUDGET, PROBE, identity, parse_server_config, probe_claim_free, reserve_tcp_port,
+    server_config_text, start_composition, start_listener,
 };
 
 pub(super) type SubmitFuture<'a> = Pin<
@@ -517,4 +519,98 @@ async fn independent_compositions_resolve_the_actual_service_watcher_record() {
         .expect("shared transit closes")
         .expect("shared transit close succeeds");
     probe_claim_free(SCENARIO_THREE_TRANSIT, "shared transit claim released").await;
+}
+
+// Prefixed seeds for the withheld-at-birth scenario: the "l2Wh" tag keeps them
+// clear of every plain `[byte; 32]` seed used elsewhere in this test binary.
+fn withheld_seed(tag: u8) -> [u8; 32] {
+    let mut seed = [tag; 32];
+    seed[..4].copy_from_slice(b"l2Wh");
+    seed[4] = tag;
+    seed
+}
+
+/// A real loopback transit listener started directly on a reserved free TCP
+/// port (without the shared listener fixtures).
+async fn withheld_transit_listener() -> (YggTransport, u16) {
+    let port = reserve_tcp_port();
+    let config = YggConfig {
+        seed: withheld_seed(3),
+        listen: vec![format!("tcp://127.0.0.1:{port}")],
+        peers: Vec::new(),
+        allowed_public_keys: Vec::new(),
+        group_password: None,
+    };
+    let transit = YggTransport::start(config)
+        .await
+        .expect("the withheld scenario transit listener starts");
+    (transit, port)
+}
+
+/// Withheld-at-birth start: `start_withheld_for_tests` spawns the publication
+/// maintenance loop already withheld, so the composition is admitted and fully
+/// live yet publishes nothing until the first `PublicationControl::resume()`,
+/// which forces the real signed PUT and reaches Published after it is
+/// acknowledged.
+// Mutation caught: a withheld composition silently publishing its first PUT
+// before any resume, resume() resolving without a real network PUT, or the
+// resumed PUT never becoming Published readiness.
+#[tokio::test]
+async fn withheld_at_birth_start_publishes_only_after_the_first_resume() {
+    let mut peer = LoopbackPeer::bind().await;
+    let (transit, transit_port) = withheld_transit_listener().await;
+    let bootstrap = match peer.address {
+        SocketAddr::V4(address) => address,
+        SocketAddr::V6(_) => panic!("loopback Mainline peer must bind IPv4"),
+    };
+    let identity = Identity::from_seed(withheld_seed(1));
+    let text = server_config_text(
+        SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 0),
+        &[bootstrap],
+        "127.0.0.1:0".parse().expect("signaling bind"),
+        &[format!("tcp://127.0.0.1:{transit_port}")],
+        None,
+    );
+    let config = parse_server_config(&text);
+    let plan = super::plan_for(&config, &identity, &[]);
+    let mut start = SharedResourcesStart::start_withheld_for_tests(
+        &identity,
+        &plan,
+        crate::network::Limits::default(),
+    );
+    // Admission does not wait for publication: the withheld composition
+    // becomes fully live while its maintenance loop stays withheld.
+    let resources = super::wait_admitted(&mut start).await;
+    let withheld = resources.readiness().await.publication;
+    assert!(
+        !matches!(withheld, Some(PublicationStatus::Published { .. })),
+        "the withheld-at-birth composition has not Published before any resume: {withheld:?}"
+    );
+    // No PUT crossed the real loopback Mainline peer while withheld.
+    peer.assert_no_put_for(Duration::from_millis(200)).await;
+
+    let control = resources
+        .publication_control()
+        .expect("the live composition hands out its publication control");
+    let resumed = control.resume();
+    let capture = async {
+        let (source, transaction, _signed, _item) =
+            tokio::time::timeout(BUDGET, peer.capture_put_record())
+                .await
+                .expect("the resumed PUT arrives within the budget");
+        peer.acknowledge(source, &transaction).await;
+    };
+    let (resumed, ()) = tokio::join!(resumed, capture);
+    resumed.expect("the first resume publishes the current list");
+
+    let generation = published(&resources).await;
+    stable_published(&resources, generation).await;
+    tokio::time::timeout(BUDGET, start.shutdown())
+        .await
+        .expect("retained startup owner shuts down")
+        .expect("ordered composition shutdown succeeds");
+    tokio::time::timeout(Duration::from_secs(10), transit.close())
+        .await
+        .expect("transit closes")
+        .expect("transit close succeeds");
 }

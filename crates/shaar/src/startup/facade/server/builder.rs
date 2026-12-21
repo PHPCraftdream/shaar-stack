@@ -15,6 +15,7 @@ use crate::startup::facade::{
     AllowList, Network, PeerKey, ProgramBudget, ProgramTotals, SdkError, Service, Text,
     attach_builder_budget, attach_sdk_config_budget,
 };
+use crate::startup::role::server::dispatch::AdmissionGate;
 
 /// Collects the settings of a [`Server`]; every value is validated by
 /// [`ServerBuilder::build`] with the same rules as a configuration file.
@@ -224,6 +225,8 @@ impl ServerBuilder {
             // A zero explicit weight was refused by the attach above, so
             // the surviving `None` here can only mean no explicit call.
             explicit_weight: self.explicit_weight,
+            admission: AdmissionGate::new(),
+            publication_withheld: false,
         })
     }
 }
@@ -292,6 +295,8 @@ impl Server {
             log_sink: None,
             budget,
             explicit_weight,
+            admission: AdmissionGate::new(),
+            publication_withheld: false,
         })
     }
 }

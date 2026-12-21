@@ -11,7 +11,9 @@ use tokio::time::timeout;
 
 use crate::network::{Allowlist, Limits, NetworkError, Origin};
 use crate::startup::role::server::dispatch::ingress::Ingress;
-use crate::startup::role::server::dispatch::{Dispatcher, Rejection, ServicePlan, admit_or_reject};
+use crate::startup::role::server::dispatch::{
+    AdmissionGate, Dispatcher, Rejection, ServicePlan, admit_or_reject,
+};
 
 use super::helpers::{
     WAIT, bound, bound_shared, dialed, dialed_shared, dispatch_one, echo_target, key_of, marked,
@@ -183,4 +185,166 @@ fn ingress_rejects_the_servers_own_key_even_when_it_is_allowlisted() {
         Ok(()),
         "an allowed client with the same provenance passes"
     );
+}
+
+#[test]
+fn a_closed_gate_refuses_an_allowed_peer_after_the_allowlist_check_and_reopens() {
+    let server = marked(0x07);
+    let client = marked(0x08);
+    let stranger = marked(0x09);
+    let (server_key, client_key, stranger_key) =
+        (key_of(&server), key_of(&client), key_of(&stranger));
+    let slots = crate::network::AdmissionSlots::of(4);
+    let allowlist = Allowlist::new(&[client_key]).expect("allowlist builds");
+    let gate = AdmissionGate::closed();
+    let ingress = Ingress::new(&server, &slots, &allowlist).with_gate(gate.clone());
+    let origin = || Some(Origin::new(server_key, &slots));
+    assert_eq!(
+        ingress.decision(origin(), client_key),
+        Err(Rejection::Paused),
+        "the closed gate refuses an allowed peer after provenance and allowlist"
+    );
+    assert_eq!(
+        ingress.decision(origin(), stranger_key),
+        Err(Rejection::NotAllowlisted),
+        "the allowlist check stays ahead of the gate"
+    );
+    assert_eq!(
+        ingress.decision(None, client_key),
+        Err(Rejection::NoProvenance),
+        "the provenance check stays ahead of the gate"
+    );
+    gate.open();
+    assert_eq!(
+        ingress.decision(origin(), client_key),
+        Ok(()),
+        "reopening the gate admits the allowed peer again"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_closed_gate_refuses_new_sessions_with_access_denied_and_keeps_a_live_one() {
+    let server = marked(0x0C);
+    let client = marked(0x0D);
+    let (server_key, client_key) = (key_of(&server), key_of(&client));
+    let limits = Limits::new(4).expect("limits build");
+    let mut server_endpoint = bound(&server, &[client_key], limits).await;
+    let client_endpoint = bound(&client, &[server_key], limits).await;
+    let slots = server_endpoint.admission_slots();
+    let gate = AdmissionGate::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let plan = ServicePlan::of_handler(pong_handler(Arc::clone(&calls)));
+    let dispatcher = Dispatcher::new(
+        &server,
+        &slots,
+        &Allowlist::new(&[client_key]).expect("allowlist builds"),
+        plan,
+        None,
+    )
+    .with_gate(gate.clone());
+    let (mut live_client, live_server) =
+        dialed(&mut server_endpoint, &client_endpoint, server_key).await;
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let mut serving = JoinSet::new();
+    dispatch_one(&mut serving, &dispatcher, live_server, stop_rx.clone());
+    assert_eq!(
+        session_exchange(&mut live_client, b"live")
+            .await
+            .expect("served"),
+        b"pong:live"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    gate.close();
+    // The already admitted session keeps serving on its own task.
+    assert_eq!(
+        session_exchange(&mut live_client, b"still")
+            .await
+            .expect("served while paused"),
+        b"pong:still"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    // A fresh allowed session is refused at the ingress with the same code an
+    // unknown key gets at the endpoint.
+    let (refused_client, refused_server) =
+        dialed(&mut server_endpoint, &client_endpoint, server_key).await;
+    assert!(
+        admit_or_reject(&dispatcher, refused_server).is_none(),
+        "the closed gate refuses the new session"
+    );
+    let closed = timeout(WAIT, refused_client.closed())
+        .await
+        .expect("the refused peer observes the close in time");
+    assert_eq!(
+        closed,
+        NetworkError::AccessDenied,
+        "the paused refusal uses the access-denied application close code"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "the refused session reached no handler"
+    );
+    gate.open();
+    let (mut reopened_client, reopened_server) =
+        dialed(&mut server_endpoint, &client_endpoint, server_key).await;
+    dispatch_one(&mut serving, &dispatcher, reopened_server, stop_rx.clone());
+    assert_eq!(
+        session_exchange(&mut reopened_client, b"again")
+            .await
+            .expect("served after reopening"),
+        b"pong:again"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    let _ = stop_tx.send(true);
+    while serving.join_next().await.is_some() {}
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dispatcher_born_with_a_closed_gate_refuses_the_first_session_then_admits() {
+    let server = marked(0x0E);
+    let client = marked(0x0F);
+    let (server_key, client_key) = (key_of(&server), key_of(&client));
+    let limits = Limits::new(4).expect("limits build");
+    let mut server_endpoint = bound(&server, &[client_key], limits).await;
+    let client_endpoint = bound(&client, &[server_key], limits).await;
+    let slots = server_endpoint.admission_slots();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let gate = AdmissionGate::closed();
+    let dispatcher = Dispatcher::new(
+        &server,
+        &slots,
+        &Allowlist::new(&[client_key]).expect("allowlist builds"),
+        ServicePlan::of_handler(pong_handler(Arc::clone(&calls))),
+        None,
+    )
+    .with_gate(gate.clone());
+    let (first_client, first_server) =
+        dialed(&mut server_endpoint, &client_endpoint, server_key).await;
+    assert!(
+        admit_or_reject(&dispatcher, first_server).is_none(),
+        "a Dispatcher born closed refuses the first session"
+    );
+    assert_eq!(
+        timeout(WAIT, first_client.closed())
+            .await
+            .expect("the first peer observes its close in time"),
+        NetworkError::AccessDenied,
+        "the born-closed refusal is AccessDenied"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "no handler was reached");
+    gate.open();
+    let (mut admitted_client, admitted_server) =
+        dialed(&mut server_endpoint, &client_endpoint, server_key).await;
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let mut serving = JoinSet::new();
+    dispatch_one(&mut serving, &dispatcher, admitted_server, stop_rx);
+    assert_eq!(
+        session_exchange(&mut admitted_client, b"after-open")
+            .await
+            .expect("admitted after reopening"),
+        b"pong:after-open"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let _ = stop_tx.send(true);
+    while serving.join_next().await.is_some() {}
 }

@@ -91,4 +91,17 @@ impl PublicationHandle {
             .ok()?;
         response.await.ok()
     }
+
+    /// Revokes the current publication generation and cancels any in-flight
+    /// or queued publication; resolves with the publisher's withdraw result.
+    /// The withdraw command is owned by the publisher task: a caller that
+    /// stops awaiting it does not cancel the withdraw.
+    pub(crate) async fn withdraw(&self) -> Result<(), RuntimeError> {
+        let (reply, response) = oneshot::channel();
+        self.commands
+            .send(Command::Withdraw(reply))
+            .await
+            .map_err(|_| RuntimeError::Closed)?;
+        response.await.map_err(|_| RuntimeError::Closed)?
+    }
 }

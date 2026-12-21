@@ -164,3 +164,71 @@ async fn the_direct_client_can_also_listen_for_local_tcp_connections() {
     client.shutdown().await.unwrap();
     server.shutdown().await.unwrap();
 }
+
+/// The admission gate refuses NEW sessions while the same live session keeps
+/// serving; the refusal is the typed AccessDenied an unknown key gets.
+#[tokio::test]
+async fn a_closed_admission_gate_refuses_new_clients_while_a_live_session_continues() {
+    use crate::network::NetworkError;
+    use crate::startup::role::server::dispatch::AdmissionGate;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let gate = AdmissionGate::new();
+    let server = Server::builder(identity(1))
+        .allow(AllowList::new([key(2), key(4), key(5)]).unwrap())
+        .bind(loopback())
+        .handler(pong_handler(Arc::clone(&calls)))
+        .build()
+        .unwrap()
+        .with_admission_gate(gate.clone())
+        .start()
+        .await
+        .unwrap();
+    assert!(
+        server.resources().is_none(),
+        "a Direct Server has no publication resources"
+    );
+    let client = client_of(2, &server).await.unwrap();
+    assert_eq!(
+        exchange(&client, b"live").await,
+        format!("pong:live:{}", key(2)).into_bytes()
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    gate.close();
+    // The SAME live session keeps exchanging bytes on its admitted stream path.
+    assert_eq!(
+        exchange(&client, b"still-live").await,
+        format!("pong:still-live:{}", key(2)).into_bytes()
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    // A NEW client is refused with the same typed AccessDenied an unknown key gets.
+    let refused = match timeout(WAIT, client_of(4, &server))
+        .await
+        .expect("the refused client start resolves in time")
+    {
+        Err(error) => error,
+        Ok(mut late) => timeout(WAIT, late.wait())
+            .await
+            .expect("the refused client role ends in time")
+            .expect_err("the paused Server refuses the new client"),
+    };
+    assert!(
+        matches!(&refused, SdkError::Network(NetworkError::AccessDenied)),
+        "the paused refusal is the typed AccessDenied: {refused}"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "the handler count did not grow"
+    );
+    gate.open();
+    let reopened = client_of(5, &server).await.unwrap();
+    assert_eq!(
+        exchange(&reopened, b"reopened").await,
+        format!("pong:reopened:{}", key(5)).into_bytes()
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    timeout(WAIT, client.shutdown()).await.unwrap().unwrap();
+    timeout(WAIT, reopened.shutdown()).await.unwrap().unwrap();
+    timeout(WAIT, server.shutdown()).await.unwrap().unwrap();
+}

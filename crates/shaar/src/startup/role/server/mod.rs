@@ -68,6 +68,10 @@ pub struct ServerRole {
     address_key: Option<AddressKey>,
     /// The facade's stream-budget registration; moves into the live parts at start.
     budget: Option<ServerBudget>,
+    /// Crate-private admission gate for new sessions; open by default.
+    admission: dispatch::AdmissionGate,
+    /// Whether publication starts withheld; false by default.
+    publication_withheld: bool,
     /// Adapters registered on the role thread; built into the live parts'
     /// registry before intake starts. `None` once `start` transferred the
     /// builder into the live parts: registration is then refused with a typed
@@ -162,6 +166,8 @@ impl ServerRole {
             handler: None,
             address_key: None,
             budget,
+            admission: dispatch::AdmissionGate::new(),
+            publication_withheld: false,
             overlay: Some(AdapterRegistryBuilder::new()),
             registry_closed: false,
             overlay_returned: overlay::returned_adapters(),
@@ -195,6 +201,18 @@ impl ServerRole {
     /// Installs the facade builder's in-memory address key for encrypted publication.
     pub(crate) fn with_address_key(mut self, key: AddressKey) -> Self {
         self.address_key = Some(key);
+        self
+    }
+
+    /// Crate-private: installs the admission gate and the initial publication
+    /// withheld state before start; both default open.
+    pub(in crate::startup) fn with_gates(
+        mut self,
+        admission: dispatch::AdmissionGate,
+        publication_withheld: bool,
+    ) -> Self {
+        self.admission = admission;
+        self.publication_withheld = publication_withheld;
         self
     }
 
@@ -311,6 +329,7 @@ impl ServerRole {
                         self.limits,
                         true,
                         self.allowlist.clone(),
+                        self.publication_withheld,
                     );
                     self.phase = ServerPhase::Starting(start);
                 }
@@ -599,7 +618,8 @@ impl ServerRole {
             None => dispatch::ServicePlan::of_target(self.config.target()),
         };
         let dispatcher =
-            dispatch::Dispatcher::new(&self.identity, &slots, &self.allowlist, plan, budget);
+            dispatch::Dispatcher::new(&self.identity, &slots, &self.allowlist, plan, budget)
+                .with_gate(self.admission.clone());
         let outcome = serve::drive_loop(parts, self.limits, &dispatcher, shutdown).await;
         let parts = match std::mem::replace(&mut self.phase, ServerPhase::Done(Ok(()))) {
             ServerPhase::Live(parts) => parts,
