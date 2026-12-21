@@ -13,8 +13,7 @@ use std::sync::{Arc, OnceLock};
 
 use tokio::sync::{broadcast, watch};
 
-use crate::identity::PeerKey;
-use crate::network::{AccessError, Allowlist, KeyAccess};
+use crate::network::Allowlist;
 use crate::startup::resources::{PublicationControl, PublicationControlError};
 use crate::startup::role::server::dispatch::AdmissionGate;
 
@@ -146,12 +145,8 @@ pub(in crate::startup::facade) struct ControlCell {
     events: broadcast::Sender<ServerEvent>,
     stop: watch::Sender<bool>,
     gate: AdmissionGate,
-    /// The live allowed-key table the endpoints and the ingress share; L3b
-    /// reads it through the control handle.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "L3b exposes the live key table")
-    )]
+    /// The live allowed-key table the endpoints, the ingress and the public access
+    /// calls share.
     allowlist: Allowlist,
     publication: OnceLock<PublicationControl>,
 }
@@ -207,6 +202,12 @@ impl ControlCell {
     /// `None` before ready and for a Direct Server.
     pub(in crate::startup::facade) fn publication(&self) -> Option<&PublicationControl> {
         self.publication.get()
+    }
+
+    /// The live allowed-key table shared by the endpoints, the ingress and the
+    /// public access calls.
+    pub(in crate::startup::facade) fn allowlist(&self) -> &Allowlist {
+        &self.allowlist
     }
 
     /// Announces ready: `Starting -> Serving` with `State(Serving)`; any other
@@ -367,7 +368,7 @@ impl Drop for StopGuard {
 /// idempotently from any clone; stopping is terminal.
 #[derive(Clone)]
 pub struct ServerControl {
-    cell: Arc<ControlCell>,
+    pub(super) cell: Arc<ControlCell>,
 }
 
 impl ServerControl {
@@ -431,52 +432,6 @@ impl ServerControl {
             publication.resume().await.map_err(ControlError::from)?;
         }
         Ok(())
-    }
-
-    /// Crate-private for L3b: admits `key` as an Active client of the running
-    /// Server within the table's capacity. A key already present (Active or
-    /// Refused) succeeds without changing its state; the Server's own key and
-    /// the pinned relay's peer identity of a composed Server are the typed
-    /// refusals `OwnKey` and `Reserved`.
-    ///
-    /// On a composed Server a key added at run time is admitted on the native
-    /// QUIC path; the signaling carrier, relay-punch router, punch and spray
-    /// channels and the Yggdrasil payload bindings were built once from the
-    /// start list, so those paths serve it only after a restart. A key removed
-    /// at run time is refused on EVERY path for new sessions.
-    ///
-    /// Crate-private seam now; public documentation arrives with L3b.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "L3b exposes live key-table mutations")
-    )]
-    pub(crate) fn allow_key(&self, key: PeerKey) -> Result<(), AccessError> {
-        self.cell.allowlist.allow(key)
-    }
-
-    /// Crate-private for L3b: removes `key` from the live table (Active or
-    /// Refused), idempotently; every path then refuses it for new sessions.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "L3b exposes live key-table mutations")
-    )]
-    pub(crate) fn remove_key(&self, key: PeerKey) {
-        self.cell.allowlist.remove(key);
-    }
-
-    /// Crate-private for L3b: sets the access state of a key the live table
-    /// holds; an absent key is `AccessError::Absent`. Only an explicit
-    /// `KeyAccess::Active` reopens a Refused key.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "L3b exposes live key-table mutations")
-    )]
-    pub(crate) fn set_key_access(
-        &self,
-        key: PeerKey,
-        access: KeyAccess,
-    ) -> Result<(), AccessError> {
-        self.cell.allowlist.set_access(key, access)
     }
 
     /// Asks the Server to stop, synchronously and idempotently. It has the

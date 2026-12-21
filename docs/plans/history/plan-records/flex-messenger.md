@@ -91,10 +91,22 @@ record per live address; redirecting contacts per address 64/256; contacts per r
   PUTs, stops the refresh and hides the local generation, but does not delete records already replicated in the DHT
   (they expire by their TTL). It is complete on the Direct and the composed Server (native, Yggdrasil standby and hit
   paths share the single gated ingress).
-- L3 live key table, per-contact gate and session registry [security review]; L4 control ALPN, on-demand proof,
-  idempotent confirmation [security review]; L5 `AddressRegistry`, lease, budgets [security review]; L6 contacts,
-  multi-key dialing, identity card; L7 pure planner; L8 executor, journal and loopback integration; L9 bounds as
-  settings, guide and example.
+- L3, DELIVERED as L3-ROOM (the room of the flex tree under `facade/server`), L3a (the live allowed-key table: one
+  `RwLock` table shared by every inbound check, with crate-private mutations and typed refusals) and L3b (the
+  live-session registry under the same lock and the public `ServerControl` access API):
+  `allow_key(key)`, `remove_key(key, SessionClose::KeepLive | CloseLive)` and
+  `set_access(key, KeyAccess::Active | Refused)` with
+  `AccessError { Closed, KeyLimit { limit }, OwnKey, Reserved, UnknownKey }`. A `CloseLive` removal closes every live
+  session of that key at once with the same access-denied close code and empty reason an unknown key gets (no new wire
+  message, ALPN or close code) and refuses the key on every path for new sessions; `KeepLive` and `Refused` leave live
+  sessions running; registration happens only at the single ingress under the same lock as removal, so whoever takes
+  the lock second decides and a parked or resumed hit session of a removed key never comes back. All three calls work
+  while `Paused` and return `Closed` after `Stopping` or `Stopped`. Two limits remain: on a Server with a network, a
+  key added at run time is served over native QUIC only until a restart; a removed key keeps its start-time punch
+  worker and Yggdrasil binding until the Server stops [security review].
+- L4 control ALPN, on-demand proof, idempotent confirmation [security review]; L5 `AddressRegistry`, lease, budgets
+  [security review]; L6 contacts, multi-key dialing, identity card; L7 pure planner; L8 executor, journal and loopback
+  integration; L9 bounds as settings, guide and example.
 - Deferred and not on this path: the knock channel for unknown keys, address change of a live session and a global
   control stream; each is an independent opt-in feature.
 - Timing tests use loopback and a paused tokio clock with `advance` where the fixture runs on the test runtime; the facade
