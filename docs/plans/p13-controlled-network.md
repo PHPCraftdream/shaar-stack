@@ -544,7 +544,7 @@ the owner must authorize one dispatch of the `shifted` group on the exact green 
 of [north star](north-star.md), 2026-12-16): further privileged dispatches on the disposable GitHub-hosted runner need no fresh
 question, each on an exact green source SHA and inside this contract's bounds.
 
-## Chain group, leaf D (owner-reviewed amendment; dispatched 2026-12-20, all cases passed in run 50650251470)
+## Chain group, leaf D (owner-reviewed amendment; dispatched 2026-12-20, the four first cases passed in run 50650251470)
 
 Status: written as a proposal on the owner decisions of 2026-12-08 point 4 (recursive port mapping is to be built or proven impossible, with the proof delivered in the controlled fixture either way) and 2026-12-16 points 2 and 3 (PORT-CHAIN reopened; the traceroute of the product itself is the next-gateway source; privileged dispatches of the disposable runner stand under the widened permission: no fresh question per dispatch, each on an exact green source SHA, owned namespaces only, 20-minute phase, at most 7 namespaces and at most 64 MiB of forwarded traffic) (decision log of [north star](north-star.md)). This document dispatches nothing. The gate: ordinary unprivileged CI must be green on the exact source SHA first, and the leaves C1 (chain grant client field), C2 (chain keeper) and C3 (publication wiring, including the documentation-range publication exception) must be merged before any dispatch of the `chain` group; the dispatch itself is a `workflow_dispatch` of the `chain` group on that exact SHA, inside the bounds above. No privileged workflow was invoked while writing this leaf.
 
@@ -556,7 +556,7 @@ An honest limit of the controlled fixture: the probe leaves the owned world only
 
 **Namespace accounting.** The seven-namespace bound holds: WAN host, Router A, Client A, R2, R1, Server S are six namespaces, plus the WAN bridge role, = 7. The off-router calibration namespace of the base address table is NOT instantiated in the `chain` group; its freed slot hosts inner router R1. This is a stated reading of the bound (per-group instantiation of roles, with the calibration namespace treated as a control of the `base` group's tables, not a per-case requirement) and is open to the owner's correction; if the owner requires the calibration control in every group, the serial chain does not fit the bound without dropping another role.
 
-**Responder profiles and cases.** The fixture gateway gains per-router responder profiles: `pcp` (the existing behavior), `natpmp`, `upnp`, and `none` — true silence: a responder process runs but opens no socket and answers nothing, not a simulated refusal. The four product cases, oracles written before any run:
+**Responder profiles and cases.** The fixture gateway gains per-router responder profiles: `pcp` (the existing behavior), `natpmp`, `upnp`, and `none` — true silence: a responder process runs but opens no socket and answers nothing, not a simulated refusal. The five product cases, oracles written before any run:
 
 | Case | Profiles (R1 / R2) | Acceptance (all exact) |
 | --- | --- | --- |
