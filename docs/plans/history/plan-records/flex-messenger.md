@@ -101,15 +101,27 @@ record per live address; redirecting contacts per address 64/256; contacts per r
   Server runs on the shared generation runtime, whose clock the test cannot advance, so facade tests use a bounded real-time
   quiet window of 500 ms and the long refresh window is proven at the maintenance level.
 
-## 7. Application stack adopted by default (research role, 2026-12-21; each open to the owner's correction)
+## 7. Application stack (revised 2026-12-21 after the library research; open to the owner's correction)
 
-A native UI of the shared Rust core: `eframe` 0.38.0 without default fonts on Windows, and native Compose over an isolated
-JNI boundary on Android; QR with `qrcodegen` 1.8.0, `quircs` 0.10.3 and `png` 0.18.1; the Windows camera through Media
-Foundation inside the existing platform crate, the Android camera through CameraX luminance frames over JNI; the
-application lives at `crates/shaar/examples/messenger/` as a root workspace member (the root, `crates/` and `docs/guide/`
-are full at 7 items and get no new entry). The versions were read from the registry on 2026-12-21; the 7-day quarantine
-and the licences of the full closure of the UI library are UNVERIFIED and are the first application leaf (an audit in CI).
-Tauri and Dioxus stay as fallbacks. No licence exception is requested.
+The first choice, `eframe` 0.38.0, is withdrawn: egui has no right-to-left text layout (egui issues 1016 and 8576 are
+open) and its native clipboard needs `clipboard-win` and `error-code` (BSL-1.0, not in our allow list); `iced` 0.14.0 needs
+the same two crates unconditionally; Slint's licences are not allowed; `tauri` 2 pulls five MPL-2.0 crates (`cssparser`,
+`cssparser-macros`, `dtoa-short`, `selectors`, `option-ext`).
+
+Proposed: the system web view driven directly by `wry` 0.58.2 (2026-11-26) with `tao` 0.38.0 (2026-11-24), without a
+framework. An approximate walk of the crates.io dependency data for Windows x86_64 found 78 crates, every licence inside the
+allow list and every version older than 7 days; the exact locked graph, notices and advisories are proved by the first
+application leaf in CI. The same interface may serve Android through its system web view. NOT verified: presence of the
+WebView2 runtime on every Windows 10 machine, camera permission in the web view, Hebrew editing in practice.
+
+Rules for a web view: application assets are embedded and served through a custom protocol with a content policy that starts
+from `default-src 'none'`; no remote content and no navigation; text of a peer is shown only as text nodes; a narrow typed
+bridge; private keys and seeds never cross it. The web view renders in a separate process on the same device, so message
+text leaves the Rust process but not the device.
+
+QR and images: `qrcodegen` 1.8.0, `quircs` 0.10.3 (needs its own tests with malformed images) and `png` 0.18.1, default
+features off. The application lives at `crates/shaar/examples/messenger/` as a root workspace member (the root, `crates/`
+and `docs/guide/` are full at 7 items and get no new entry). No licence exception is requested.
 
 ## 8. Open owner decisions
 
