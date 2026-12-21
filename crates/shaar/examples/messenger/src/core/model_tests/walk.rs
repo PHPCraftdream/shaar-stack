@@ -1,0 +1,150 @@
+
+use shaar::identity::Identity;
+use shaar::{PeerKey, ServingState};
+use crate::core::DisplayName;
+use crate::core::contacts::{
+    ContactId, ConversationId, KeyLabel, TrustState,
+};
+use crate::core::state::{AddressId, Command, Model, RunState, MAX_ADDRESSES};
+
+fn key(space: u8, index: u8) -> PeerKey {
+    let mut seed = [0u8; 32];
+    seed[..5].copy_from_slice(&[b'M', b'O', b'D', space, index]);
+    PeerKey::of(&Identity::from_seed(seed))
+}
+fn addr_key(index: u8) -> PeerKey {
+    key(0x10, index)
+}
+fn contact_key(index: u8) -> PeerKey {
+    key(0x20, index)
+}
+fn name(text: &str) -> DisplayName {
+    DisplayName::new(text).unwrap()
+}
+fn label(text: &str) -> KeyLabel {
+    KeyLabel::new(text).unwrap()
+}
+fn cid(index: u16) -> ContactId {
+    ContactId::new(u64::from(index))
+}
+fn conv(index: u16) -> ConversationId {
+    ConversationId::new(u64::from(index))
+}
+
+fn pick_address(rng: &mut Rng) -> AddressId {
+    AddressId::new(rng.below(6) + 1)
+}
+fn pick_contact(rng: &mut Rng) -> ContactId {
+    cid(u16::try_from(rng.below(8) + 1).unwrap())
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn draw(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn below(&mut self, bound: u64) -> u64 {
+        self.draw() % bound
+    }
+}
+
+fn command(rng: &mut Rng) -> Command {
+    const NAMES: [&str; 4] = ["Ada", "Ирина", "דנה", "Oleg"];
+    const WANTED: [RunState; 3] = [RunState::Running, RunState::Paused, RunState::Stopped];
+    const SERVING: [ServingState; 5] = [
+        ServingState::Starting,
+        ServingState::Serving,
+        ServingState::Paused,
+        ServingState::Stopping,
+        ServingState::Stopped,
+    ];
+    const TRUST: [TrustState; 3] = [TrustState::Pending, TrustState::Accepted, TrustState::Blocked];
+    match rng.below(13) {
+        0 => Command::AddAddress {
+            id: AddressId::new(rng.below(10) + 1),
+            label: name(NAMES[rng.below(4) as usize]),
+            key: addr_key(rng.below(12) as u8),
+            key_label: label(&format!("store-{}", rng.below(12))),
+        },
+        1 => Command::RenameAddress {
+            address: pick_address(rng),
+            label: name(NAMES[rng.below(4) as usize]),
+        },
+        2 => Command::SetWanted {
+            address: pick_address(rng),
+            wanted: WANTED[rng.below(3) as usize],
+        },
+        3 => Command::ObserveServing {
+            address: pick_address(rng),
+            serving: SERVING[rng.below(5) as usize],
+        },
+        4 => Command::RemoveAddress { address: pick_address(rng) },
+        5 => Command::AddContact {
+            id: cid((rng.below(12) + 1) as u16),
+            address: pick_address(rng),
+            conversation: conv((rng.below(12) + 1) as u16),
+            name: name(NAMES[rng.below(4) as usize]),
+            key: contact_key(rng.below(20) as u8),
+        },
+        6 => Command::RenameContact {
+            contact: pick_contact(rng),
+            name: name(NAMES[rng.below(4) as usize]),
+        },
+        7 => Command::SetTrust { contact: pick_contact(rng), trust: TRUST[rng.below(3) as usize] },
+        8 => Command::AddKey { contact: pick_contact(rng), key: contact_key(rng.below(20) as u8) },
+        9 => Command::SetCurrentKey {
+            contact: pick_contact(rng),
+            key: contact_key(rng.below(20) as u8),
+        },
+        10 => Command::BeginRedirect { contact: pick_contact(rng) },
+        11 => Command::CancelRedirect { contact: pick_contact(rng) },
+        12 => Command::ConfirmRotation { contact: pick_contact(rng), target: pick_address(rng) },
+    }
+}
+
+fn run(seed: u64, steps: usize) -> (Model, usize, usize) {
+    let mut model = Model::empty();
+    let mut rng = Rng(seed);
+    let mut applied = 0;
+    let mut refused = 0;
+    for _ in 0..steps {
+        let before = model.clone();
+        let candidate = command(&mut rng);
+        match model.apply(candidate) {
+            Ok(_) => applied += 1,
+            Err(_) => {
+                assert_eq!(model, before, "a refused command leaves the model unchanged");
+                refused += 1;
+            }
+        }
+        assert_eq!(model.check(), Ok(()));
+    }
+    (model, applied, refused)
+}
+
+#[test]
+fn seeded_walk_keeps_every_invariant() {
+    let (model, applied, refused) = run(0x5EED_0D12_2026_DEC2, 800);
+    assert!(applied > 0, "the walk must apply at least one command");
+    assert!(refused > 0, "the walk must refuse at least one command");
+    assert!(model.addresses().count() <= MAX_ADDRESSES);
+    assert_eq!(model.check(), Ok(()));
+    assert_eq!(model.snapshot(), Model::from_snapshot(model.snapshot()).unwrap().snapshot());
+}
+
+#[test]
+fn the_same_seed_replays_the_same_model() {
+    let first = run(0xA11C_E5_2026, 400);
+    let second = run(0xA11C_E5_2026, 400);
+    assert_eq!(first.0, second.0);
+    assert_eq!(first.0.snapshot(), second.0.snapshot());
+    assert_eq!(first.1, second.1);
+    assert_eq!(first.2, second.2);
+}

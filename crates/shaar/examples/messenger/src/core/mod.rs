@@ -1,5 +1,11 @@
 //! Pure core limits and validated values shared by the messenger application.
 
+pub mod contacts;
+pub mod state;
+
+#[cfg(test)]
+mod model_tests;
+
 use std::fmt;
 
 /// Shortest allowed display name, counted in characters after trimming.
