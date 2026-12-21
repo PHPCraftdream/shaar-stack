@@ -52,6 +52,7 @@ pub use client::{Client, ClientBuilder, RunningClient};
 #[doc(hidden)]
 pub use peers::{AllowAction, allowlist_command};
 pub use peers::{AllowList, AllowListError};
+pub use server::flex::{Domain, KeyRotationProof, RotationError, Signature};
 pub use server::{
     Handler, MAX_PEERS, Peer, PeerError, PeerTarget, RunningServer, Server, ServerBuilder,
 };

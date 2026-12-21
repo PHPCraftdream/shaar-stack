@@ -1,6 +1,6 @@
 # Public SDK API (`shaar` crate)
 
-The crate is `publish = false` and lives in this workspace. Add it as a path dependency of a crate in the same workspace; a detached consumer workspace additionally needs the product root's patch entries and the prepared source trees (see the recipe below). The supported embedding surface is the facade described in "The facade (crate root)" plus the lower layers documented in the sections below (`shaar::identity` with `provision`, `shaar::config`, `shaar::network` and `shaar::startup`); signatures are taken from the source. The `pub` names listed in the deliberate allowlist below are exactly the public root declarations of `crates/shaar/src/lib.rs` (four public modules and 29 root re-exports); the structural checker compares the two on every CI run. `AllowAction` and `allowlist_command` are public only for the workspace products and are `#[doc(hidden)]`. The CLI commands, diagnostic formatters and NAT/port-measurement helpers remain public for the workspace products; they are not part of the supported embedding surface. Exceptions from the facade, still supported: `LogSink` is a supported facade alias, and signature companions such as `StreamHandler` and `YggStartFailure` are supported because they occur in the public signatures of the composed roles. The two binaries are the reference callers: `crates/shaar-server/src/main.rs`, `crates/shaar-client/src/main.rs`, and the public-API integration tests `crates/shaar/tests/sdk_network.rs`.
+The crate is `publish = false` and lives in this workspace. Add it as a path dependency of a crate in the same workspace; a detached consumer workspace additionally needs the product root's patch entries and the prepared source trees (see the recipe below). The supported embedding surface is the facade described in "The facade (crate root)" plus the lower layers documented in the sections below (`shaar::identity` with `provision`, `shaar::config`, `shaar::network` and `shaar::startup`); signatures are taken from the source. The `pub` names listed in the deliberate allowlist below are exactly the public root declarations of `crates/shaar/src/lib.rs` (four public modules and 33 root re-exports); the structural checker compares the two on every CI run. `AllowAction` and `allowlist_command` are public only for the workspace products and are `#[doc(hidden)]`. The CLI commands, diagnostic formatters and NAT/port-measurement helpers remain public for the workspace products; they are not part of the supported embedding surface. Exceptions from the facade, still supported: `LogSink` is a supported facade alias, and signature companions such as `StreamHandler` and `YggStartFailure` are supported because they occur in the public signatures of the composed roles. The two binaries are the reference callers: `crates/shaar-server/src/main.rs`, `crates/shaar-client/src/main.rs`, and the public-API integration tests `crates/shaar/tests/sdk_network.rs`.
 
 ```text
 shaar-root-declarations
@@ -18,8 +18,10 @@ export startup::facade::AllowListError
 export startup::facade::BudgetError
 export startup::facade::Client
 export startup::facade::ClientBuilder
+export startup::facade::Domain
 export startup::facade::Handler
 export startup::facade::KeyError
+export startup::facade::KeyRotationProof
 export startup::facade::LogSink
 export startup::facade::Network
 export startup::facade::NetworkSpec
@@ -27,6 +29,7 @@ export startup::facade::OpenedStream
 export startup::facade::PeerKey
 export startup::facade::ProgramBudget
 export startup::facade::ProgramTotals
+export startup::facade::RotationError
 export startup::facade::RunningClient
 export startup::facade::RunningServer
 export startup::facade::SdkError
@@ -35,6 +38,7 @@ export startup::facade::ServerBudget
 export startup::facade::ServerBuilder
 export startup::facade::Service
 export startup::facade::ShareCodeError
+export startup::facade::Signature
 export startup::facade::StreamPath
 export startup::facade::allowlist_command hidden
 ```
@@ -173,6 +177,31 @@ Ed25519 public key; errors never echo the input. A secret key text is refused
 without echo: without the prefix it is missing one, and with it its version
 is unsupported. For a QR code, encode the complete `shaar-...`
 string byte-for-byte in byte mode.
+
+### Signatures and key rotation
+
+`Identity::sign(domain, message) -> Signature` signs with the identity seed without exposing it;
+`PeerKey::verify(domain, message, &signature) -> bool` verifies. The domains are `Domain::Control`,
+`Domain::Rotation`, `Domain::ShareCard` and `Domain::SessionProof`. The signed bytes are one length
+byte, a fixed ASCII tag per domain (for example `shaar/sign/rotation/1`) and the message, so a
+signature made under one domain never verifies under another. Verification uses strict Ed25519
+verification. ``Signature::as_bytes`` and ``Signature::from_bytes`` expose the 64 raw bytes.
+
+`Identity::rotate_to(&new, &audience, rotation_id, issued_at, not_after) -> Result<KeyRotationProof,
+RotationError>` creates a proof that the old key authorises `new` for one contact, `audience`, until
+`not_after` (Unix seconds, inclusive). `KeyRotationProof::verify(now, &trusted_old, &me)` checks the
+signature, that the signer is `trusted_old`, the key the receiver already trusts for this contact
+(`RotationError::WrongOld` otherwise: the proof's own `old` field proves nothing by itself, because
+any key can sign a well-formed proof), that the proof is addressed to `me`
+(`RotationError::WrongAudience` otherwise), an allowance of
+300 seconds of future clock skew, and that `now <= not_after` (`Expired` after it). Creation refuses
+`new` or `audience` equal to the old key or to each other (`SameKey`) and a validity window that is
+empty, inverted or longer than 30 days (`Invalid`; exactly 30 days is accepted). The SDK never reads
+the clock: `now` is the caller's clock. The proof states only that the old key authorised the new
+key for its audience until `not_after`; checking that the new key is live is the application's
+separate job. The fixed wire form is 192 bytes (`to_bytes`, `from_bytes`); `from_bytes` validates
+the length and the three keys and does not verify the signature or the audience, so the receiver
+calls `verify`. `RotationError` carries no key material.
 
 ### Messenger (`Peer`)
 

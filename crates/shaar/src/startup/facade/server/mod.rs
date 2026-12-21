@@ -4,6 +4,7 @@
 
 pub(in crate::startup) mod attached;
 mod builder;
+pub(in crate::startup) mod flex;
 mod lane;
 mod peer;
 
