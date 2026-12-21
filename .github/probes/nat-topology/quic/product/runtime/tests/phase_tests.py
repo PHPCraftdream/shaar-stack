@@ -17,9 +17,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import workflow_tests as chainfix  # noqa: E402
 
 NONCE, SOURCE, UID = "d" * 32, "a" * 40, 1001
-# Every case x its routers x {product, fault} (the chain cases add inner router R1: 4 cases x 1 extra router x 2 purposes),
+# Every case x its routers x {product, fault} (the chain cases add inner router R1: 5 cases x 1 extra router x 2 purposes),
 # 2 calibration tables, 2 NAT probes, the observation table and 3 dynamic blocks.
-TOTAL_RULESETS = len(contract.CASES) * 2 * 2 + 8 + 2 + 2 + 1 + 3
+TOTAL_RULESETS = len(contract.CASES) * 2 * 2 + len(contract.CHAIN_CASES) * 2 + 2 + 2 + 1 + 3
 
 
 def zero_counters():
@@ -540,7 +540,7 @@ class PlanTests(unittest.TestCase):
         products = sum(1 for entry in phase.PLAN if entry[1] == "product")
         controls = len(phase.PLAN) - products
         self.assertEqual((products, controls), (12, 3))
-        self.assertEqual(len(contract.CASES), 43)
+        self.assertEqual(len(contract.CASES), 44)
         # The worst case of every case at its ceiling does not fit 20 minutes; admission control refuses a case
         # that cannot finish, and the expected total (about 8 minutes) leaves the margin recorded in the contract.
         self.assertGreater(products * contract.CASE_SECONDS, contract.PHASE_SECONDS)
@@ -570,7 +570,7 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(phase.allocated(phase.GROUPS["punch"]), 36 * 1024 * 1024)
         self.assertEqual(phase.allocated(phase.GROUPS["mapped"]), 20 * 1024 * 1024)
         self.assertEqual(phase.allocated(phase.GROUPS["shifted"]), 12 * 1024 * 1024)
-        self.assertEqual(phase.allocated(phase.GROUPS["chain"]), 32 * 1024 * 1024)
+        self.assertEqual(phase.allocated(phase.GROUPS["chain"]), 38 * 1024 * 1024)
         self.assertEqual([entry[2] for entry in phase.GROUPS["chain"] if entry[1] == "product"], list(phase.CHAIN_CASES))
         self.assertEqual([entry[2] for entry in phase.GROUPS["shifted"] if entry[1] == "product"], list(phase.SHIFTED_CASES))
         self.assertEqual([entry[2] for entry in phase.GROUPS["mapped"] if entry[1] == "product"], list(phase.MAPPED_CASES))

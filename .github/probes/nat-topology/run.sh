@@ -497,13 +497,13 @@ command -v python3 >/dev/null 2>&1 || die "python3 not available"
 command -v iptables >/dev/null 2>&1 || command -v nft >/dev/null 2>&1 \
   || die "need iptables or nft"
 
-# Chain group (leaf D): the four serial-NAT product cases build the six-namespace
+# Chain group (leaf D): the five serial-NAT product cases build the six-namespace
 # chain plan (quic/chain_topo.sh, through the tracked addns/mkveth helpers, so
 # cleanup still removes exactly what this run created). The three cleanup
 # controls run case native-signal and keep the base topology below unchanged.
 CHAIN_MODE=0
 case "${FIXTURE_PRODUCT_CASE:-}" in
-  chain-full-signal|chain-hop2-natpmp-only|chain-hop2-refused-signal|chain-hop2-silent-signal) CHAIN_MODE=1 ;;
+  chain-full-signal|chain-hop2-natpmp-only|chain-hop2-refused-signal|chain-hop2-silent-signal|chain-loss-refused-signal) CHAIN_MODE=1 ;;
 esac
 if [ "$CHAIN_MODE" = "1" ]; then
   . "$HERE/quic/chain_topo.sh"

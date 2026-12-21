@@ -212,6 +212,14 @@ class Supervisor:
             raise ValueError("cannot signal an unowned or exited child")
         signal.pidfd_send_signal(child.pidfd, signal.SIGINT)
 
+    def signal(self, child, signum):
+        """One controller-chosen signal through the exact pidfd; never a PID-number signal."""
+        if child not in self.children or child.exited:
+            raise ValueError("cannot signal an unowned or exited child")
+        if type(signum) is not int or not 1 <= signum < signal.NSIG:
+            raise ValueError("invalid owned-child signal")
+        signal.pidfd_send_signal(child.pidfd, signum)
+
     def send_stdin(self, child, data):
         """One bounded terminal control frame; stdin is closed afterwards."""
         if child not in self.children or len(data) > 128:

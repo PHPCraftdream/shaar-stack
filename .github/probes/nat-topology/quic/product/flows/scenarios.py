@@ -121,5 +121,32 @@ def denied_key(run):
     ev["observations"]["denied_app"] = denied
 
 
+def chain_loss(run):
+    """Mid-session chain loss: APP 1 crosses the outer endpoint, then R2 refuses and the Server withdraws it."""
+    spec, ev, sup = run.spec, run.ev, run.sup
+    obs = ev["observations"].setdefault("chain_loss", {})
+    budget = int(min(worker.MAX_DEADLINE, run.active_end - time.monotonic()))
+    contract.require(budget >= 10, "active budget exhausted before the APP campaign")
+    ready, first, _ = run.app_once("app", budget, alive(run), denied=False)
+    ev["observations"]["app_ready"], ev["observations"]["app"] = ready, first
+    switched_at = run.switch_chain_gateway("rtr_b")
+    sup.interrupt(run.client)
+    code = sup.wait(run.client, run.limit(30))
+    obs["client_exit"] = code
+    contract.require(code == 0, f"primary Client exit status {code} differs from the case")
+    expected = contract.chain_expected_line(spec)
+    deadline = min(switched_at + contract.CHAIN_LOSS_SECONDS, run.hard)
+    obs["loss_line"] = sup.mark(run.server, expected.encode("ascii"), deadline)
+    obs["loss_seconds"] = round(time.monotonic() - switched_at, 3)
+    contract.require(obs["loss_seconds"] <= contract.CHAIN_LOSS_SECONDS,
+                     f"chain loss took {obs['loss_seconds']} s, above the {contract.CHAIN_LOSS_SECONDS} s bound")
+    sealed = spec.get("publish") == "encrypted"
+    obs["withdrawal"] = run.await_chain_withdrawal(run.publication, sealed, deadline)
+    obs["withdrawal_seconds"] = round(time.monotonic() - switched_at, 3)
+    contract.require(obs["withdrawal_seconds"] <= contract.CHAIN_LOSS_SECONDS,
+                     f"chain withdrawal took {obs['withdrawal_seconds']} s, above the {contract.CHAIN_LOSS_SECONDS} s bound")
+
+
 FLOWS = {"single": single, "failover": failover, "denied-key": denied_key, "hole": perturb.hole, "switch": perturb.switch,
-         "ipv6": perturb.ipv6, "outage-recovery": perturb.outage_recovery, "relay-full": perturb.relay_full}
+         "ipv6": perturb.ipv6, "outage-recovery": perturb.outage_recovery, "relay-full": perturb.relay_full,
+         "chain-loss": chain_loss}

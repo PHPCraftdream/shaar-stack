@@ -154,9 +154,10 @@ def read_hits(binary, table):
 class Gateway:
     """Answers MAP requests; `apply(mapping)` installs the DNAT rules for the granted ports."""
 
-    def __init__(self, mode, wan, client, apply, reported=None, nonce=None, protocol="pcp"):
+    def __init__(self, mode, wan, client, apply, reported=None, nonce=None, protocol="pcp", max_lifetime=MAX_LIFETIME):
         self.mode, self.wan, self.client, self.apply, self.protocol = mode, wan, client, apply, protocol
         self.reported, self.nonce = reported, nonce
+        self.max_lifetime, self.refuse = max_lifetime, False
         self.ports, self.external, self.nonces, self.events, self.dropped, self.ignored = set(), {}, {}, [], 0, 0
         self.started = time.monotonic()
 
@@ -170,6 +171,12 @@ class Gateway:
             self.events.append(event)
         else:
             self.dropped += 1
+
+    def switch(self):
+        """Switch to refusing mode once; a repeated switch adds no further event."""
+        if not self.refuse:
+            self.refuse = True
+            self.note("switch", 0)
 
     def grant(self, nonce, port, lifetime, epoch):
         """One MAP grant or renewal; the shifted mode maps p to the fixed external port q and reports the decoy address."""
@@ -189,7 +196,7 @@ class Gateway:
                              "internal": port, "external": external, "wan": self.wan})
             else:
                 self.apply(self.ports)
-        granted = min(lifetime, MAX_LIFETIME)
+        granted = min(lifetime, self.max_lifetime)
         self.note("renew" if renewal else "map", port, granted, external=external if self.mode == "shifted" else None)
         if self.mode == "shifted":
             self.events[-1]["pcp_nonce"] = nonce.hex()
@@ -208,6 +215,9 @@ class Gateway:
             return answer_natpmp_address(reported, OK, epoch)
         _kind, port, suggested, lifetime = request
         if self.mode == "refuse":
+            self.note("refused", port, lifetime)
+            return answer_natpmp_map(NP_NOT_AUTHORIZED, epoch, internal=port)
+        if self.refuse and (lifetime != 0 or port not in self.ports or suggested != 0):
             self.note("refused", port, lifetime)
             return answer_natpmp_map(NP_NOT_AUTHORIZED, epoch, internal=port)
         if self.mode == "shifted":
@@ -252,7 +262,7 @@ class Gateway:
                              "wan": self.wan, "protocol": "natpmp"})
             else:
                 self.apply(self.ports)
-        granted = min(lifetime, MAX_LIFETIME)
+        granted = min(lifetime, self.max_lifetime)
         self.note("renew" if renewal else "map", port, granted, external=external if self.mode == "shifted" else None)
         return answer_natpmp_map(OK, epoch, internal=port, external=external, lifetime=granted)
 
@@ -269,6 +279,14 @@ class Gateway:
         if self.mode == "refuse":
             self.note("refused", port, lifetime)
             return answer(nonce, port, 0, NOT_AUTHORIZED, 0, self.wan, epoch)
+        if self.refuse and (
+            lifetime != 0
+            or port not in self.ports
+            or suggested != 0
+            or self.nonces.get(port) != nonce
+        ):
+            self.note("refused", port, lifetime)
+            return answer(nonce, port, 0, NOT_AUTHORIZED, 0, self.wan, epoch, self.reported)
         if self.mode == "shifted":
             if port == SHIFTED_PORT:
                 self.note("refused", port, lifetime)
@@ -317,6 +335,8 @@ def emit(label, event):
 def check_args(args):
     if args.protocol == "upnp":
         raise NotImplementedError("the upnp gateway profile is not part of leaf D1")
+    if not 1 <= args.max_lifetime <= MAX_LIFETIME:
+        raise ValueError("invalid maximum lifetime")
     if re.fullmatch("[0-9a-f]{32}", args.nonce) is None or re.fullmatch("sn[0-9a-f]{6}", args.prefix) is None:
         raise ValueError("invalid nonce or namespace prefix")
     if not args.nft.startswith("/") or "\0" in args.nft:
@@ -341,6 +361,7 @@ def parse_args(argv):
     parser.add_argument("--reported", default=None)
     parser.add_argument("--mode", required=True, choices=("grant", "refuse", "shifted"))
     parser.add_argument("--protocol", default="pcp", choices=PROTOCOLS)
+    parser.add_argument("--max-lifetime", type=int, default=MAX_LIFETIME)
     args = parser.parse_args(argv)
     check_args(args)
     return args
@@ -374,13 +395,18 @@ def serve(args):
     run_nft(args.nft, ["--file", "-"], setup_rules(table))
     gateway = Gateway(args.mode, args.wan, args.client,
                       lambda grants: run_nft(args.nft, ["--file", "-"], dnat_rules(table, args.wan, args.client, grants)),
-                      reported=args.reported, nonce=args.nonce, protocol=args.protocol)
+                      reported=args.reported, nonce=args.nonce, protocol=args.protocol,
+                      max_lifetime=args.max_lifetime)
 
     def stop(_signum, _frame):
         raise Stop()
 
+    def switched(_signum, _frame):
+        gateway.switch()
+
     signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGUSR1, switched)
     ready = {"role": "gateway", "nonce": args.nonce, "pid": os.getpid(), "mode": args.mode}
     if args.protocol != "pcp":
         ready["protocol"] = args.protocol

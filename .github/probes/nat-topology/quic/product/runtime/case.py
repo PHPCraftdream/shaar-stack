@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import signal
 import sys
 import time
 
@@ -126,6 +127,26 @@ class Run:
             contract.validate_publication(publication, self.nonce, self.server_key, sealed=sealed)
         contract.require(ready(publication), "the Server never published a record that names the outer chain endpoint")
         return publication
+
+    def await_chain_withdrawal(self, publication, sealed, deadline):
+        """Chain loss: waits, bounded, for a record that no longer names the outer chain address.
+
+        Consumes at most MAX_PUBLICATIONS further publication events; every consumed sequence must be
+        strictly greater than the previous one."""
+        outer = contract.ip_for("rtr_b_wan")
+        last = publication
+        for _ in range(contract.MAX_PUBLICATIONS):
+            if not contract.names_address(last, outer):
+                return last
+            current = self.await_event(self.wan, "SHAAR_NAT_PUBLICATION", deadline, watch=(self.server,))
+            contract.validate_publication(current, self.nonce, self.server_key, sealed=sealed)
+            contract.require(type(last.get("sequence")) is int and type(current.get("sequence")) is int
+                             and current["sequence"] > last["sequence"],
+                             "post-loss publication sequence is not strictly increasing")
+            last = current
+        contract.require(not contract.names_address(last, outer),
+                         "the Server never published a withdrawal record after the chain loss")
+        return last
 
     def helper(self, name, ns, role, verify=True, **extra):
         env = {"SHAAR_NAT_ROLE": role, "SHAAR_NAT_NONCE": self.nonce, **extra}
@@ -290,7 +311,7 @@ class Run:
         sup, spec = self.sup, self.spec
         expected, client_code = contract.final_client_exit(spec), None
         if self.client is not None:
-            if expected == 0:
+            if expected == 0 and not self.client.exited:
                 sup.interrupt(self.client)
             client_code = sup.wait(self.client, self.limit(45))
             contract.require(client_code == expected, f"Client exit status {client_code} differs from the case")
@@ -345,6 +366,9 @@ class Run:
                               "--listen", listen, "--wan", wan, "--client", behind,
                               "--mode", contract.CHAIN_GATEWAY_MODES[profile],
                               "--protocol", contract.CHAIN_GATEWAY_PROTOCOLS[profile])
+        lifetime = getattr(self, "spec", {}).get("chain_lifetime")
+        if lifetime is not None:
+            argv += ["--max-lifetime", str(lifetime)]
         # The router key has an underscore; a child log identity is lowercase letters, digits and hyphens only.
         child = self.sup.spawn("gateway-" + router.replace("_", "-"), argv,
                                {"SHAAR_NAT_ROLE": "gateway", "SHAAR_NAT_NONCE": self.nonce})
@@ -354,6 +378,11 @@ class Run:
                          "the chain gateway started the wrong protocol family")
         self.ev["observations"]["gateway_privilege"] = "root in the owned chain router namespaces, started and reaped by the controller"
         return child
+
+    def switch_chain_gateway(self, router):
+        """Sends SIGUSR1 to one chain gateway, switching it to refuse later non-delete requests."""
+        self.sup.signal(self.gateways[router], signal.SIGUSR1)
+        return time.monotonic()
 
     def install_shifted_guard(self):
         """Consume the gateway's nonce/PID-bound MAP event, install its exact guard, then refresh Router-B baseline."""
