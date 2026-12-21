@@ -6,6 +6,7 @@ import copy
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -68,6 +69,18 @@ def chain_run():
     return run
 
 
+def loss_evidence(spec, observations, publication, outer):
+    """Add the chain-loss synthetic observations: outer switch lifecycle, typed line, withdrawal, exact APP bytes."""
+    request_bytes, reply_bytes = len(contract.REQUEST_PREFIX) + 32 + 4, len(contract.REPLY_PREFIX) + 32 + 4
+    publication["sequence"] = 1
+    outer["events"] = [{"op": "map", "port": 40000, "lifetime": 7200}, {"op": "switch", "port": 0, "lifetime": 0},
+                       {"op": "refused", "port": 40000, "lifetime": 60}, {"op": "delete", "port": 40000, "lifetime": 0}]
+    observations["app"] = {"denied": False, "request_bytes": request_bytes, "reply_bytes": reply_bytes}
+    observations["chain_loss"] = {
+        "loss_line": contract.chain_expected_line(spec), "loss_seconds": 30.0, "withdrawal_seconds": 31.0,
+        "withdrawal": {"sequence": 2, "native_addresses": [contract.ip_for(spec["server_ns"]) + ":40000"]}}
+
+
 def chain_evidence(spec, routers, observations, publication, result_extra):
     """Canned chain-group receipts for phase_tests.evidence: per-router grants, the record and R1/R2 counters.
 
@@ -95,6 +108,8 @@ def chain_evidence(spec, routers, observations, publication, result_extra):
         routers["rtr_c"]["counters"]["peer_recv"]["packets"] = 6
     observations["gateway"], observations["chain_inner"] = outer, inner
     expected_line = contract.chain_expected_line(spec)
+    if spec.get("flow") == "chain-loss":
+        loss_evidence(spec, observations, publication, outer)
     result_extra.setdefault("markers", {})["server_lines"] = {expected_line: expected_line}
 
 
@@ -127,11 +142,15 @@ def chain_vector(case):
     observed["rtr_b"].update(outside_fwd=1, udp53=1)
     expected_line = contract.chain_expected_line(spec)
     markers = {"server_lines": {expected_line: expected_line}}
+    publication = {"native_addresses": [contract.ip_for("srv") + ":40000"] + (["203.0.113.2:40000"] if granted else [])}
+    observations = {"gateway": outer, "chain_inner": inner}
+    if spec.get("flow") == "chain-loss":
+        loss_evidence(spec, observations, publication, outer)
     result = {"observe": observed,
               "observe_calibration": [{"detected": {"outside_fwd": 2, "outside_out": 2}} for _ in range(3)],
               "nat_calibration": [{"router": router, "flavor": "cone", "kept": 3, "moved": 0} for router in ("rtr_a", "rtr_b")],
-              "publication": {"native_addresses": [contract.ip_for("srv") + ":40000"] + (["203.0.113.2:40000"] if granted else [])},
-              "observations": {"gateway": outer, "chain_inner": inner},
+              "publication": publication,
+              "observations": observations,
               "markers": markers}
     if granted:
         counters["rtr_a"]["peer_sent"]["packets"] = 5
@@ -141,12 +160,13 @@ def chain_vector(case):
     return counters, result
 
 
+CHAIN_LOSS_MUTATIONS = ("loss-missing", "loss-line", "loss-slow", "loss-sequence", "loss-outer", "loss-inner", "loss-local")
 CHAIN_MUTATIONS = ("chain-entry", "chain-inner-entry", "chain-inner-recv", "chain-outer-recv", "chain-active",
                    "chain-no-active", "chain-hits", "chain-inner-protocol", "chain-outer-protocol", "chain-inner-events",
                    "chain-missing-outer", "chain-missing-inner", "chain-observe", "chain-calibration",
                    "chain-no-walk", "chain-trace-tcp", "chain-trace-other", "chain-trace-cap", "chain-client-outside",
                    "chain-router-sent", "chain-marker-wrong-token", "chain-marker-missing",
-                   "chain-marker-mapped-in-closed", "chain-marker-foreign-in-granted")
+                   "chain-marker-mapped-in-closed", "chain-marker-foreign-in-granted") + CHAIN_LOSS_MUTATIONS
 
 
 # Marker mutations that exist only on one side of the granted/closed split; every other name applies to every case.
@@ -155,6 +175,8 @@ CHAIN_SIDED_MUTATIONS = {"chain-marker-mapped-in-closed": False, "chain-marker-f
 
 def chain_mutation_applies(case, name):
     """Whether a named mutation targets this chain case's side of the verdict split."""
+    if name in CHAIN_LOSS_MUTATIONS:
+        return contract.CASES[case].get("flow") == "chain-loss"
     side = CHAIN_SIDED_MUTATIONS.get(name)
     granted = contract.CASES[case]["chain"][1] not in ("none", "refuse")
     return True if side is None else granted == side
@@ -164,6 +186,7 @@ def mutate_chain(case, counters, result, name):
     """One single-field breakage of the chain oracle; every name must fail every chain case it applies to."""
     granted = contract.CASES[case]["chain"][1] not in ("none", "refuse")
     outer, inner = result["observations"]["gateway"], result["observations"]["chain_inner"]
+    loss = result["observations"].get("chain_loss")
     if name == "chain-entry":
         result["publication"]["native_addresses"].append("203.0.113.2:40000")
     elif name == "chain-inner-entry":
@@ -209,6 +232,18 @@ def mutate_chain(case, counters, result, name):
         result["markers"]["server_lines"][contract.CHAIN_MAPPED] = contract.CHAIN_MAPPED
     elif name == "chain-marker-foreign-in-granted":
         result["markers"]["server_lines"][contract.CHAIN_REFUSED_PCP_2] = contract.CHAIN_REFUSED_PCP_2
+    elif name == "loss-missing":
+        del result["observations"]["chain_loss"]
+    elif name == "loss-line":
+        loss["loss_line"] = contract.CHAIN_REFUSED_PCP_2
+    elif name == "loss-slow":
+        loss["loss_seconds"] = contract.CHAIN_LOSS_SECONDS + 0.1
+    elif name == "loss-sequence":
+        loss["withdrawal"]["sequence"] = result["publication"]["sequence"]
+    elif name in ("loss-outer", "loss-inner"):
+        loss["withdrawal"]["native_addresses"].append("203.0.113.2:40000" if name == "loss-outer" else "10.0.3.2:40000")
+    elif name == "loss-local":
+        loss["withdrawal"]["native_addresses"] = ["203.0.113.1:40000"]
     else:
         result["observe_calibration"] = result["observe_calibration"][:2]
 
@@ -291,6 +326,7 @@ class ChainGatewayTests(unittest.TestCase):
                 self.assertEqual(environment, {"SHAAR_NAT_ROLE": "gateway", "SHAAR_NAT_NONCE": "a" * 32})
                 self.assertEqual(argv[:4], ["/usr/sbin/ip", "netns", "exec", "snaabbcc-" + contract.CHAIN_SUFFIXES[router]])
                 self.assertNotIn("setpriv", argv)
+                self.assertNotIn("--max-lifetime", argv)
                 self.assertEqual(argv[-10:], ["--listen", contract.CHAIN_GATEWAYS[router][0], "--wan", contract.CHAIN_GATEWAYS[router][1],
                                               "--client", contract.CHAIN_GATEWAYS[router][2], "--mode", mode, "--protocol", protocol])
                 self.assertIn("gateway_privilege", run.ev["observations"])
@@ -298,6 +334,14 @@ class ChainGatewayTests(unittest.TestCase):
                                                                              "mode": mode, "protocol": "upnp"}
                 with self.assertRaises(ValueError):
                     run.start_chain_gateway(router, profile)
+        run, child = chain_run(), mock.Mock()
+        child.process.pid, run.spec, run.gateways, run.sup.spawn.return_value = 77, contract.CASES["chain-loss-refused-signal"], {"rtr_b": child}, child
+        run.await_event = lambda guarded, kind, deadline, watch=(): {"role": "gateway", "nonce": "a" * 32,
+                                                                     "pid": 77, "mode": "grant", "protocol": "pcp"}
+        self.assertIs(run.start_chain_gateway("rtr_b", "pcp"), child)
+        self.assertEqual(run.sup.spawn.call_args.args[1][-4:], ["--protocol", "pcp", "--max-lifetime", "60"])
+        run.switch_chain_gateway("rtr_b")
+        run.sup.signal.assert_called_once_with(child, signal.SIGUSR1)
 
     def test_stop_chain_gateway_records_the_receipt_and_requires_a_clean_exit(self):
         run = chain_run()
@@ -319,7 +363,8 @@ class ChainOracleTests(unittest.TestCase):
         for case in contract.CHAIN_CASES:
             counters, result = chain_vector(case)
             names = [name for name in CHAIN_MUTATIONS if chain_mutation_applies(case, name)]
-            self.assertEqual(len(names), len(CHAIN_MUTATIONS) - 1, case)
+            loss_case = case == "chain-loss-refused-signal"
+            self.assertEqual(len(names), len(CHAIN_MUTATIONS) - 1 - (0 if loss_case else len(CHAIN_LOSS_MUTATIONS)), case)
             with self.subTest(case=case):
                 checks.verify_class(contract.CASES[case], copy.deepcopy(result), copy.deepcopy(counters))
                 for name in names:
@@ -354,8 +399,11 @@ class ChainMarkerTests(unittest.TestCase):
             "chain-full-signal": "shaar: chain outcome=mapped",
             "chain-hop2-natpmp-only": "shaar: chain outcome=mapped",
             "chain-hop2-refused-signal": "shaar: chain outcome=refused protocol=pcp code=2",
-            "chain-hop2-silent-signal": "shaar: chain outcome=silent-hop"})
+            "chain-hop2-silent-signal": "shaar: chain outcome=silent-hop",
+            "chain-loss-refused-signal": contract.CHAIN_LOST_REFUSED})
         self.assertEqual(set(contract.CHAIN_SERVER_LINES), set(contract.CHAIN_CASES))
+        self.assertNotIn("outcome=mapped", contract.chain_forbidden_tokens(contract.CHAIN_LOST_REFUSED))
+        self.assertIn("outcome=lost", contract.CHAIN_OUTCOME_TOKENS)
         for case in contract.CHAIN_CASES:
             spec = contract.CASES[case]
             expected = contract.CHAIN_SERVER_LINES[case]

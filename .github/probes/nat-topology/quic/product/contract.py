@@ -36,6 +36,9 @@ CHAIN = {**DNAT, "net": "mapped", "nat": "cone", "norelay": True, "publish": "pl
 # Expected verdict fields of the chain group's cases: a granted chain versus a refused or silent outer hop.
 CHAIN_GRANTED = (1, 0)
 CHAIN_CLOSED = (0, 1)
+# Runtime chain-loss case: both gateways grant at most this lifetime, and the outer refusal must land within this bound.
+CHAIN_GRANT_SECONDS = 60
+CHAIN_LOSS_SECONDS = 45
 CASES = {
     "native-signal": {"mode": "signal", "server_ns": "wan", "net": "nat", "udp_blocked": False, "ygg_client_blocked": True, "target_accepts": 1, "client_exit": 0},
     "native-standby": {"mode": "standby", "server_ns": "wan", "net": "nat", "udp_blocked": False, "ygg_client_blocked": True, "target_accepts": 1, "client_exit": 0},
@@ -112,6 +115,9 @@ CASES = {
                                   "target_accepts": CHAIN_CLOSED[0], "client_exit": CHAIN_CLOSED[1]},
     "chain-hop2-silent-signal": {**CHAIN, "mode": "signal", "gateway": "grant", "chain": ("pcp", "none"),
                                  "target_accepts": CHAIN_CLOSED[0], "client_exit": CHAIN_CLOSED[1]},
+    "chain-loss-refused-signal": {**CHAIN, "mode": "signal", "gateway": "grant", "chain": ("pcp", "pcp"),
+                                  "chain_lifetime": CHAIN_GRANT_SECONDS, "flow": "chain-loss", "route_line": True,
+                                  "target_accepts": CHAIN_GRANTED[0], "client_exit": CHAIN_GRANTED[1]},
     # Deliberate A6 negative control: fully random port mappings, must NOT flip.
     "dnat-sym-signal": {**DNAT, "mode": "signal", "nat": "random", "direct": False, "ygg_client_blocked": False, "target_accepts": 0, "client_exit": 1},
     "dnat-sym-standby": {**DNAT, "mode": "standby", "nat": "random", "direct": False, "ygg_client_blocked": False, "target_accepts": 1, "client_exit": 0},
@@ -133,16 +139,18 @@ CASES = {
     "recover-standby": {"mode": "standby", "server_ns": "wan", "net": "recover", "flow": "outage-recovery", "udp_blocked": False, "ygg_client_blocked": False,
                         "target_accepts": 1, "client_exit": 1, "client2_exit": 0},
 }
-CHAIN_CASES = ("chain-full-signal", "chain-hop2-natpmp-only", "chain-hop2-refused-signal", "chain-hop2-silent-signal")
+CHAIN_CASES = ("chain-full-signal", "chain-hop2-natpmp-only", "chain-hop2-refused-signal", "chain-hop2-silent-signal", "chain-loss-refused-signal")
 # Typed, address-free Server chain outcome lines (leaf PORT-CHAIN): one line per chain episode names why it closed.
 CHAIN_MAPPED = "shaar: chain outcome=mapped"
 CHAIN_REFUSED_PCP_2 = "shaar: chain outcome=refused protocol=pcp code=2"
 CHAIN_SILENT = "shaar: chain outcome=silent-hop"
+CHAIN_LOST_REFUSED = "shaar: chain outcome=lost reason=refused"
 CHAIN_SERVER_LINES = {"chain-full-signal": CHAIN_MAPPED, "chain-hop2-natpmp-only": CHAIN_MAPPED,
-                      "chain-hop2-refused-signal": CHAIN_REFUSED_PCP_2, "chain-hop2-silent-signal": CHAIN_SILENT}
+                      "chain-hop2-refused-signal": CHAIN_REFUSED_PCP_2, "chain-hop2-silent-signal": CHAIN_SILENT,
+                      "chain-loss-refused-signal": CHAIN_LOST_REFUSED}
 # Every other chain outcome token; a chain case's Server lines must carry none of them.
 CHAIN_OUTCOME_TOKENS = ("outcome=mapped", "outcome=refused", "silent-hop", "no-mapping-service",
-                        "no-hop", "outcome=unavailable", "chain trace outcome=refused")
+                        "no-hop", "outcome=unavailable", "chain trace outcome=refused", "outcome=lost")
 IPS = {"wan": "203.0.113.10", "rtr_a_wan": "203.0.113.1", "rtr_b_wan": "203.0.113.2",
        "rtr_off_wan": "203.0.113.3", "host_a": "10.0.1.2", "host_b": "10.0.2.2", "host_off": "10.0.3.2"}
 SUFFIXES = {"wan": "wan", "host_a": "host-a", "host_b": "host-b", "rtr_a": "rtr-a",
@@ -252,7 +260,10 @@ def chain_expected_line(spec):
 
 def chain_forbidden_tokens(expected):
     """Chain outcome tokens that must be absent when `expected` is the case's Server line."""
-    return () if expected is None else tuple(token for token in CHAIN_OUTCOME_TOKENS if token not in expected)
+    # The loss line carries outcome=lost, so the earlier outcome=mapped token is not forbidden for it.
+    allowed = ("outcome=mapped",) if expected is not None and "outcome=lost" in expected else ()
+    return () if expected is None else tuple(token for token in CHAIN_OUTCOME_TOKENS
+                                             if token not in expected and token not in allowed)
 
 
 def chain_server_needles(spec):

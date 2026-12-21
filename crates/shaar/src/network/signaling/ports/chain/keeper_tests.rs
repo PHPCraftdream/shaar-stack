@@ -2,7 +2,7 @@
 
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -14,6 +14,7 @@ use tokio::{
 };
 
 use super::{ChainGrant, ChainKeeper, ChainState};
+use crate::network::observe::{SinkHandle, install_sink};
 use crate::network::signaling::ports::mapping::{
     Gateway, Mapping, MappingDetails, Protocol, Timing,
     tests::{INTERNAL, LOCAL, pcp_answer},
@@ -146,6 +147,7 @@ struct Chain {
     outer: ControlledGateway,
     keeper: ChainKeeper,
     state: watch::Receiver<ChainState>,
+    lines: Arc<Mutex<Vec<String>>>,
 }
 
 /// A two-hop chain whose inner lease ends at `inner_lease` and outer lease at
@@ -186,13 +188,23 @@ async fn chain(
             outer_lease,
         ),
     ];
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&lines);
+    install_sink(Some(SinkHandle::new(move |line: &str| {
+        captured
+            .lock()
+            .expect("the line sink locks")
+            .push(line.to_owned())
+    })));
     let keeper = ChainKeeper::start(first, grants, PACED);
+    install_sink(None);
     let state = keeper.watch();
     Chain {
         inner,
         outer,
         keeper,
         state,
+        lines,
     }
 }
 
@@ -256,6 +268,19 @@ async fn outer_release_then_inner(outer: &mut ControlledGateway, inner: &mut Con
     grant_answer(&request, answer, 0, 0);
 }
 
+/// The lines the chain keeper emitted, in order, asserted equal to `expected`.
+fn assert_emitted(lines: &Arc<Mutex<Vec<String>>>, expected: &[&str]) {
+    assert_eq!(
+        lines
+            .lock()
+            .expect("the line sink locks")
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        expected
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_two_hop_chain_is_published_with_the_outer_grants_endpoint() {
     let now = Instant::now();
@@ -317,6 +342,7 @@ async fn an_inner_refusal_loses_the_chain_and_releases_outer_first() {
     grant_answer(&request, answer, 0, 0);
     // The task ended by itself; the stop afterwards only joins it.
     chain.keeper.stop().await;
+    assert_emitted(&chain.lines, &["shaar: chain outcome=lost reason=refused"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -348,6 +374,7 @@ async fn an_outer_lease_expires_while_its_renewal_is_silent() {
     chain.keeper.stop().await;
     // The silent renewal was retransmitted while the clock ran to the deadline.
     chain.outer.has_no_release();
+    assert_emitted(&chain.lines, &["shaar: chain outcome=lost reason=lease"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -372,6 +399,7 @@ async fn a_stop_releases_outer_first_then_inner_and_ends() {
     assert!(is_release(&request));
     grant_answer(&request, answer, 0, 0);
     stopper.await.expect("the task ends after the releases");
+    assert_emitted(&chain.lines, &[]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -435,6 +463,7 @@ async fn an_outer_refusal_at_renewal_loses_the_chain() {
     outer_release_then_inner(&mut chain.outer, &mut chain.inner).await;
     // The task ended by itself; the stop afterwards only joins it.
     chain.keeper.stop().await;
+    assert_emitted(&chain.lines, &["shaar: chain outcome=lost reason=refused"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -479,6 +508,7 @@ async fn a_silent_outer_renewal_with_a_live_lease_loses_the_chain() {
     grant_answer(&request, answer, 0, 0);
     // The task ended by itself; the stop afterwards only joins it.
     chain.keeper.stop().await;
+    assert_emitted(&chain.lines, &["shaar: chain outcome=lost reason=silent"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -506,6 +536,7 @@ async fn an_inner_renewal_that_changes_the_endpoint_loses_the_chain() {
     outer_release_then_inner(&mut chain.outer, &mut chain.inner).await;
     // The task ended by itself; the stop afterwards only joins it.
     chain.keeper.stop().await;
+    assert_emitted(&chain.lines, &["shaar: chain outcome=lost reason=moved"]);
 }
 
 #[tokio::test(start_paused = true)]

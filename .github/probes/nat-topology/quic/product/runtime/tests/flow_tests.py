@@ -309,7 +309,7 @@ class ScenarioTests(unittest.TestCase):
         self.assertEqual([item[0] for item in run.apps], ["app"])
 
     def test_flow_registry_is_closed_and_every_case_flow_exists(self):
-        self.assertEqual(set(scenarios.FLOWS), {"single", "failover", "denied-key", "hole", "switch", "ipv6", "outage-recovery", "relay-full"})
+        self.assertEqual(set(scenarios.FLOWS), {"single", "failover", "denied-key", "hole", "switch", "ipv6", "outage-recovery", "relay-full", "chain-loss"})
         for spec in contract.CASES.values():
             self.assertIn(spec.get("flow", "single"), scenarios.FLOWS)
         self.assertEqual(scenarios.APP1_ATTEMPTS + scenarios.APP2_ATTEMPTS + scenarios.APP3_ATTEMPTS, 16)

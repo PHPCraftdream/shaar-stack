@@ -40,7 +40,7 @@ class ProductContractTests(unittest.TestCase):
             "dnat-cone-norelay-signal", "dnat-cone-norelay-standby", "dnat-cone-relaypunch-signal", "dnat-cone-relaypunch-standby",
             "dnat-cone-dhtdrop-signal", "dnat-cone-encrypted-signal", "dnat-cone-encrypted-standby",
             "dnat-mapped-signal", "dnat-mapped-standby", "dnat-mapped-refused-signal", "dnat-mapped-shifted-signal",
-            "chain-full-signal", "chain-hop2-natpmp-only", "chain-hop2-refused-signal", "chain-hop2-silent-signal",
+            "chain-full-signal", "chain-hop2-natpmp-only", "chain-hop2-refused-signal", "chain-hop2-silent-signal", "chain-loss-refused-signal",
             "dnat-sym-signal", "dnat-sym-standby",
             "hole-signal", "hole-standby", "switch-signal", "switch-standby", "relay-full-signal", "relay-full-standby",
             "ipv6-signal", "ipv6-standby", "denied-native-signal", "recover-standby"])
@@ -126,29 +126,30 @@ class ProductContractTests(unittest.TestCase):
         self.assertEqual(mine, twin)
 
     def test_chain_group_cases_pin_the_serial_hop_profiles_and_verdicts(self):
-        self.assertEqual(contract.CHAIN_CASES, ("chain-full-signal", "chain-hop2-natpmp-only", "chain-hop2-refused-signal", "chain-hop2-silent-signal"))
+        self.assertEqual(contract.CHAIN_CASES, ("chain-full-signal", "chain-hop2-natpmp-only", "chain-hop2-refused-signal", "chain-hop2-silent-signal", "chain-loss-refused-signal"))
         self.assertEqual([name for name, spec in contract.CASES.items() if "chain" in spec], list(contract.CHAIN_CASES))
         self.assertEqual((contract.CHAIN_GRANTED, contract.CHAIN_CLOSED, contract.ip_for("srv")), ((1, 0), (0, 1), "10.0.4.2"))
+        self.assertEqual((contract.CHAIN_GRANT_SECONDS, contract.CHAIN_LOSS_SECONDS, contract.CHAIN_LOST_REFUSED, contract.CASES["chain-loss-refused-signal"]["flow"]), (60, 45, "shaar: chain outcome=lost reason=refused", "chain-loss"))
         for name in contract.CHAIN_CASES:
             spec = contract.CASES[name]
             self.assertEqual((spec["net"], spec["mode"], spec["server_ns"], spec["nat"], spec["publish"]),
                              ("mapped", "signal", "srv", "cone", "plain"), name)
             self.assertTrue(spec["norelay"] and spec["ygg_client_blocked"] and "dht_observed" not in spec and "direct" not in spec, name)
             self.assertTrue(spec["chain"][0] in ("pcp", "natpmp") and spec["chain"][1] in ("pcp", "natpmp", "refuse", "none"), name)
-            self.assertEqual(spec.get("route_line", False), name in ("chain-full-signal", "chain-hop2-natpmp-only"), name)
+            self.assertEqual(spec.get("route_line", False), name in ("chain-full-signal", "chain-hop2-natpmp-only", "chain-loss-refused-signal"), name)
         self.assertEqual([(contract.CASES[name]["chain"], contract.CASES[name]["gateway"],
-                           contract.CASES[name]["target_accepts"], contract.CASES[name]["client_exit"])
-                          for name in contract.CHAIN_CASES],
-                         [(("natpmp", "pcp"), "grant", 1, 0), (("pcp", "natpmp"), "grant", 1, 0),
-                          (("pcp", "refuse"), "refuse", 0, 1), (("pcp", "none"), "grant", 0, 1)])
+                           contract.CASES[name]["target_accepts"], contract.CASES[name]["client_exit"],
+                           contract.CASES[name].get("chain_lifetime")) for name in contract.CHAIN_CASES],
+                         [(("natpmp", "pcp"), "grant", 1, 0, None), (("pcp", "natpmp"), "grant", 1, 0, None),
+                          (("pcp", "refuse"), "refuse", 0, 1, None), (("pcp", "none"), "grant", 0, 1, None), (("pcp", "pcp"), "grant", 1, 0, 60)])
 
     def test_chain_dispatch_group_table_and_allocation_follow_the_amendment(self):
         self.assertEqual(set(phase.GROUPS), {"base", "nat", "faults", "punch", "mapped", "shifted", "chain"})
         self.assertEqual([entry[2] for entry in phase.GROUPS["chain"] if entry[1] == "product"], list(contract.CHAIN_CASES))
         self.assertEqual((phase.GROUPS["chain"][0], phase.GROUPS["chain"][-2:]), (phase.PLAN[0], phase.PLAN[-2:]))
         allocated = phase.allocated(phase.GROUPS["chain"])
-        self.assertEqual(allocated, 4 * 3 * contract.PRODUCT_QUOTA + 2 * 2 * contract.FAULT_QUOTA)
-        self.assertLessEqual(allocated, 32 * 1024 * 1024)
+        self.assertEqual(allocated, 5 * 3 * contract.PRODUCT_QUOTA + 2 * 2 * contract.FAULT_QUOTA)
+        self.assertLessEqual(allocated, 38 * 1024 * 1024)
 
     def test_new_row_cases_declare_their_flows_exits_and_identities(self):
         cases = contract.CASES
@@ -220,7 +221,7 @@ class ProductContractTests(unittest.TestCase):
         self.assertEqual(contract.SEGMENT_NETS, ("lan", "ipv6"))
         self.assertEqual(cases["denied-native-signal"]["net"], "nat")
         for spec in cases.values():
-            self.assertIn(spec.get("flow", "single"), ("single", "failover", "denied-key", "hole", "switch", "ipv6", "outage-recovery", "relay-full"))
+            self.assertIn(spec.get("flow", "single"), ("single", "failover", "denied-key", "hole", "switch", "ipv6", "outage-recovery", "relay-full", "chain-loss"))
 
     def test_case_table_groups_and_negative_controls_are_consistent(self):
         cases = contract.CASES
