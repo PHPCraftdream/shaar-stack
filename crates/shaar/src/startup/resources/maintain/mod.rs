@@ -2,6 +2,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::time::Duration;
 
 use iroh::{EndpointAddr, TransportAddr, Watcher};
 use iroh_base::EndpointId;
@@ -20,6 +21,7 @@ use crate::network::signaling::ports::mapping::State;
 use super::MAX_SNAPSHOT_ADDRESSES;
 
 mod handle;
+pub(crate) use handle::{PublicationControl, PublicationControlError};
 pub(super) mod held_lookup;
 mod publication;
 use held_lookup::{resolve_owned, resolve_result};
@@ -31,6 +33,8 @@ use publication::{
 };
 
 pub(super) const COMMANDS: usize = 8;
+const WITHDRAW_BOUND: Duration = Duration::from_secs(5);
+const CONTROL_WAITERS: usize = COMMANDS;
 
 type ResolveReply = oneshot::Sender<Result<ResolvedAddresses, RuntimeError>>;
 type ResolveFuture<'a> = Pin<
@@ -45,6 +49,8 @@ type ResolveFuture<'a> = Pin<
     >,
 >;
 type PublishFuture = Pin<Box<dyn Future<Output = Result<(), RuntimeError>> + Send + 'static>>;
+type WithdrawFuture =
+    Pin<Box<dyn Future<Output = Result<(), PublicationControlError>> + Send + 'static>>;
 type StatusFuture = Pin<Box<dyn Future<Output = Option<PublicationStatus>> + Send + 'static>>;
 /// The keeper-state handoff channels: single-gateway mapping and chain.
 type Installs = (
@@ -63,6 +69,24 @@ pub(crate) enum MaintenanceCommand {
     /// The deadline is the absolute cutoff the caller chose; the owner caps it by its own
     /// lookup bound.
     Resolve(EndpointId, bool, tokio::time::Instant, ResolveReply),
+    /// Pause publication: mark the loop withheld and withdraw the record.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "L2b maps the public pause/resume onto this machine"
+        )
+    )]
+    Pause(oneshot::Sender<Result<(), PublicationControlError>>),
+    /// Resume publication: force a fresh publish from the current inputs.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "L2b maps the public pause/resume onto this machine"
+        )
+    )]
+    Resume(oneshot::Sender<Result<(), PublicationControlError>>),
     #[cfg(test)]
     Submit(EndpointAddr, oneshot::Sender<Result<(), RuntimeError>>),
     #[cfg(test)]
@@ -116,6 +140,10 @@ pub(crate) enum MaintenanceJoin {
 /// Automatically publishes the initial snapshot; retains one current publish,
 /// one coalesced latest snapshot, and one bounded retry timer. `pub(crate)`
 /// only so the test-only constructor in `test_access.rs` can spawn it.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the retained maintenance loop takes its startup inputs as they are"
+)]
 pub(crate) async fn maintain(
     owner: &mut RuntimeOwner,
     mut watcher: impl Watcher<Value = EndpointAddr> + Send + 'static,
@@ -124,6 +152,7 @@ pub(crate) async fn maintain(
     mut stop: oneshot::Receiver<()>,
     (mut install, mut chain_install): Installs,
     mut votes: Option<watch::Receiver<Option<std::net::IpAddr>>>,
+    mut withheld: bool,
 ) {
     let publisher: PublicationHandle = owner.publication_handle();
     // Opt-in `plain` and `encrypted` modes: the DHT-voted public IP joins the endpoint
@@ -145,8 +174,15 @@ pub(crate) async fn maintain(
         chain.as_ref(),
         publish_mode,
     ));
+    if withheld {
+        publication.withhold();
+    }
     let mut publish: Option<PublishFuture> = None;
     let mut publish_admission: Option<oneshot::Receiver<()>> = None;
+    let mut withdraw: Option<WithdrawFuture> = None;
+    let mut withdrawn = false;
+    let mut pause_waiters: Vec<oneshot::Sender<Result<(), PublicationControlError>>> = Vec::new();
+    let mut resume_waiters: Vec<oneshot::Sender<Result<(), PublicationControlError>>> = Vec::new();
     let mut status_query: Option<StatusFuture> = None;
     let mut status_reply: Option<oneshot::Sender<Option<PublicationStatus>>> = None;
     // Resolver future slot: occupied only while the lease above is moved out.
@@ -164,6 +200,8 @@ pub(crate) async fn maintain(
 
     loop {
         if publish.is_none()
+            && !withheld
+            && withdraw.is_none()
             && !publication.active()
             && publication.retry_at().is_none()
             && let Some(next) = publication.begin()
@@ -238,9 +276,12 @@ pub(crate) async fn maintain(
                 keeper_snapshot(&publication, next)
             },
             result = publish_result(&mut publish), if publish.is_some() => Event::Published(result),
+            result = withdraw_result(&mut withdraw), if withdraw.is_some() => Event::Withdrawn(result),
             _ = async { resolve_reply.as_mut().expect("guarded resolve reply").closed().await }, if resolve_reply.is_some() => Event::ResolveCanceled,
             result = status_query_result(&mut status_query), if status_query.is_some() => Event::StatusQueried(result),
-            command = commands.recv() => Event::Command(command),
+            command = commands.recv(),
+                if pause_waiters.len() < CONTROL_WAITERS
+                    && resume_waiters.len() < CONTROL_WAITERS => Event::Command(command),
             _ = retry(publication.retry_at()) => Event::Retry,
             _ = resolve_result(&mut resolve, &mut resolve_output), if resolve.is_some() => {
                 Event::Resolved
@@ -281,24 +322,73 @@ pub(crate) async fn maintain(
                     resolve_reply = Some(reply);
                 }
             }
+            Event::Command(Some(MaintenanceCommand::Pause(reply))) => {
+                withheld = true;
+                publication.withhold();
+                if withdraw.is_some() {
+                    pause_waiters.push(reply);
+                } else if withdrawn {
+                    let _ = reply.send(Ok(()));
+                } else {
+                    withdrawn = false;
+                    pause_waiters.push(reply);
+                    let publisher = publisher.clone();
+                    withdraw = Some(Box::pin(async move {
+                        match tokio::time::timeout(WITHDRAW_BOUND, publisher.withdraw()).await {
+                            Ok(Ok(())) => Ok(()),
+                            Ok(Err(error)) => Err(publication_control_error(&error)),
+                            Err(_) => Err(PublicationControlError::Timeout),
+                        }
+                    }));
+                }
+            }
+            Event::Command(Some(MaintenanceCommand::Resume(reply))) => {
+                if withheld {
+                    withheld = false;
+                    withdrawn = false;
+                    publish = None;
+                    publish_admission = None;
+                    publication.cancelled();
+                    let next = recompose(
+                        &base,
+                        &votes,
+                        mapping.as_ref(),
+                        chain.as_ref(),
+                        publish_mode,
+                    );
+                    publication.record_composition(&next);
+                    publication.force(next);
+                    resume_waiters.push(reply);
+                } else if !resume_waiters.is_empty() {
+                    resume_waiters.push(reply);
+                } else {
+                    let _ = reply.send(Ok(()));
+                }
+            }
             #[cfg(test)]
             Event::Command(Some(MaintenanceCommand::Submit(address, reply))) => {
                 base = snapshot(address);
-                publication.submit(recompose(
+                let next = recompose(
                     &base,
                     &votes,
                     mapping.as_ref(),
                     chain.as_ref(),
                     publish_mode,
-                ));
-                publish = None;
-                publish_admission = None;
-                status_query = None;
-                if let Some(old) = waiting_reply.replace(reply) {
-                    let _ = old.send(Err(RuntimeError::Closed));
-                }
-                if let Some(old) = active_reply.take() {
-                    let _ = old.send(Err(RuntimeError::Closed));
+                );
+                if withheld {
+                    publication.record_composition(&next);
+                    let _ = reply.send(Err(RuntimeError::Closed));
+                } else {
+                    publication.submit(next);
+                    publish = None;
+                    publish_admission = None;
+                    status_query = None;
+                    if let Some(old) = waiting_reply.replace(reply) {
+                        let _ = old.send(Err(RuntimeError::Closed));
+                    }
+                    if let Some(old) = active_reply.take() {
+                        let _ = old.send(Err(RuntimeError::Closed));
+                    }
                 }
             }
             #[cfg(test)]
@@ -324,22 +414,26 @@ pub(crate) async fn maintain(
             Event::Snapshot(next) => {
                 // Remember the processed composition even while idle (PORT-1-3D).
                 publication.record_composition(&next);
-                // A publication in flight keeps running and the newest list waits behind it (leaf
-                // PUT-CUT-2); with no flight the new list replaces the old one as before.
-                match publication.snapshot(next) {
-                    SnapshotAction::Ignored => {}
-                    SnapshotAction::Queued { changed } => emit(server_publication_queued(changed)),
-                    SnapshotAction::Replace => {
-                        publish = None;
-                        publish_admission = None;
-                        status_query = None;
-                        #[cfg(test)]
-                        if let Some(reply) = waiting_reply.take() {
-                            let _ = reply.send(Err(RuntimeError::Closed));
+                if !withheld {
+                    // A publication in flight keeps running and the newest list waits behind it (leaf
+                    // PUT-CUT-2); with no flight the new list replaces the old one as before.
+                    match publication.snapshot(next) {
+                        SnapshotAction::Ignored => {}
+                        SnapshotAction::Queued { changed } => {
+                            emit(server_publication_queued(changed))
                         }
-                        #[cfg(test)]
-                        if let Some(reply) = active_reply.take() {
-                            let _ = reply.send(Err(RuntimeError::Closed));
+                        SnapshotAction::Replace => {
+                            publish = None;
+                            publish_admission = None;
+                            status_query = None;
+                            #[cfg(test)]
+                            if let Some(reply) = waiting_reply.take() {
+                                let _ = reply.send(Err(RuntimeError::Closed));
+                            }
+                            #[cfg(test)]
+                            if let Some(reply) = active_reply.take() {
+                                let _ = reply.send(Err(RuntimeError::Closed));
+                            }
                         }
                     }
                 }
@@ -349,26 +443,48 @@ pub(crate) async fn maintain(
             Event::Published(result) => {
                 publish = None;
                 publish_admission = None;
-                let outcome = match &result {
-                    Ok(()) => "ok".to_owned(),
-                    Err(error) => format!("failed:{}", error.trace_token()),
-                };
-                emit(server_publication(&outcome, publication.retry_step()));
-                match result {
-                    Ok(()) => {
-                        publication.succeeded();
-                        #[cfg(test)]
-                        if let Some(reply) = active_reply.take() {
-                            let _ = reply.send(Ok(()));
+                if withheld {
+                    publication.cancelled();
+                    #[cfg(test)]
+                    if let Some(reply) = active_reply.take() {
+                        let _ = reply.send(Err(RuntimeError::Closed));
+                    }
+                    #[cfg(test)]
+                    if let Some(reply) = waiting_reply.take() {
+                        let _ = reply.send(Err(RuntimeError::Closed));
+                    }
+                    for reply in resume_waiters.drain(..) {
+                        let _ = reply.send(Err(PublicationControlError::Superseded));
+                    }
+                } else {
+                    let outcome = match &result {
+                        Ok(()) => "ok".to_owned(),
+                        Err(error) => format!("failed:{}", error.trace_token()),
+                    };
+                    emit(server_publication(&outcome, publication.retry_step()));
+                    let control = match &result {
+                        Ok(()) => Ok(()),
+                        Err(error) => Err(publication_control_error(error)),
+                    };
+                    match result {
+                        Ok(()) => {
+                            publication.succeeded();
+                            #[cfg(test)]
+                            if let Some(reply) = active_reply.take() {
+                                let _ = reply.send(Ok(()));
+                            }
+                        }
+                        Err(_error) => {
+                            #[cfg(test)]
+                            if let Some(reply) = active_reply.take() {
+                                let _ = reply.send(Err(_error.clone()));
+                            }
+                            let now = tokio::time::Instant::now();
+                            publication.failed(now);
                         }
                     }
-                    Err(_error) => {
-                        #[cfg(test)]
-                        if let Some(reply) = active_reply.take() {
-                            let _ = reply.send(Err(_error.clone()));
-                        }
-                        let now = tokio::time::Instant::now();
-                        publication.failed(now);
+                    for reply in resume_waiters.drain(..) {
+                        let _ = reply.send(control.clone());
                     }
                 }
             }
@@ -376,6 +492,32 @@ pub(crate) async fn maintain(
                 status_query = None;
                 if let Some(reply) = status_reply.take() {
                     let _ = reply.send(status);
+                }
+            }
+            Event::Withdrawn(result) => {
+                let had_publish = publish.is_some();
+                withdraw = None;
+                publish = None;
+                publish_admission = None;
+                publication.cancelled();
+                #[cfg(test)]
+                if let Some(reply) = active_reply.take() {
+                    let _ = reply.send(Err(RuntimeError::Closed));
+                }
+                #[cfg(test)]
+                if let Some(reply) = waiting_reply.take() {
+                    let _ = reply.send(Err(RuntimeError::Closed));
+                }
+                if withheld && result.is_ok() {
+                    withdrawn = true;
+                }
+                for reply in pause_waiters.drain(..) {
+                    let _ = reply.send(result.clone());
+                }
+                if withheld || had_publish {
+                    for reply in resume_waiters.drain(..) {
+                        let _ = reply.send(Err(PublicationControlError::Superseded));
+                    }
                 }
             }
             Event::ResolveCanceled => {
@@ -434,6 +576,13 @@ pub(crate) async fn maintain(
     if let Some(reply) = status_reply.take() {
         let _ = reply.send(None);
     }
+    drop(withdraw.take());
+    for reply in pause_waiters.drain(..) {
+        let _ = reply.send(Err(PublicationControlError::Closed));
+    }
+    for reply in resume_waiters.drain(..) {
+        let _ = reply.send(Err(PublicationControlError::Closed));
+    }
     // Stop drain: cancel any active resolver and fail its caller. The lease
     // reference and the resolver future (active or already completed) drop
     // here — only references ever drop; the owner object stays in the
@@ -471,6 +620,7 @@ enum Event {
     VoteIgnored,
     Retry,
     Published(Result<(), RuntimeError>),
+    Withdrawn(Result<(), PublicationControlError>),
     StatusQueried(Option<PublicationStatus>),
     ResolveCanceled,
     Resolved,
@@ -487,6 +637,23 @@ fn snapshot(address: EndpointAddr) -> Vec<TransportAddr> {
         candidates.clear();
     }
     candidates
+}
+
+async fn withdraw_result(
+    withdraw: &mut Option<WithdrawFuture>,
+) -> Result<(), PublicationControlError> {
+    match withdraw.as_mut() {
+        Some(future) => future.as_mut().await,
+        None => std::future::pending().await,
+    }
+}
+
+fn publication_control_error(error: &RuntimeError) -> PublicationControlError {
+    match error {
+        RuntimeError::Closed => PublicationControlError::Closed,
+        RuntimeError::DeadlineExceeded => PublicationControlError::Timeout,
+        _ => PublicationControlError::Failed,
+    }
 }
 
 #[cfg(test)]

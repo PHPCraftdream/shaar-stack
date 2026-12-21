@@ -31,7 +31,7 @@ use crate::network::{Endpoint, ForwardError, Limits, NetworkError, ServeReport, 
 use crate::startup::resources::SharedResources;
 use crate::startup::role::server::dispatch::attached::AttachedStack;
 use crate::startup::role::server::dispatch::{
-    AdmittedSession, Dispatcher, ServicePlan, admit_or_reject,
+    AdmissionGate, AdmittedSession, Dispatcher, ServicePlan, admit_or_reject,
 };
 use crate::startup::{RoleOptions, ServerRole, StartupError, StreamHandler};
 use std::num::NonZeroU32;
@@ -82,6 +82,10 @@ pub struct Server {
     /// budget: an explicit `.budget(handle, weight)`, INCLUDING 1, is what
     /// activates the async-poll work gate for this Server's start.
     explicit_weight: Option<NonZeroU32>,
+    /// Crate-private admission gate for the direct shape's ingress; open by default.
+    admission: AdmissionGate,
+    /// Whether a composed Server starts publication withheld; false by default.
+    publication_withheld: bool,
 }
 
 impl Server {
@@ -123,6 +127,32 @@ impl Server {
     #[cfg(test)]
     pub(crate) fn address_key(&self) -> Option<&AddressKey> {
         self.address_key.as_ref()
+    }
+
+    /// Crate-private: replaces the admission gate (open by default).
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "L2b maps the public Server admission pause onto this setter"
+        )
+    )]
+    pub(in crate::startup) fn with_admission_gate(mut self, gate: AdmissionGate) -> Self {
+        self.admission = gate;
+        self
+    }
+
+    /// Crate-private: starts a composed Server with publication withheld.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "L2b maps the public Server publication pause onto this setter"
+        )
+    )]
+    pub(in crate::startup) fn with_publication_withheld(mut self, withheld: bool) -> Self {
+        self.publication_withheld = withheld;
+        self
     }
 
     /// Serves on the caller's runtime when no sink is configured and no `program_threads`
@@ -231,6 +261,8 @@ impl Server {
             log_sink: _,
             budget,
             explicit_weight: _,
+            admission,
+            publication_withheld,
         } = self;
         // Encrypted publication needs a key from the builder or from the configuration's key file;
         // a rebuilt in-memory configuration carries neither. Refuse it before any shape binds.
@@ -254,12 +286,17 @@ impl Server {
                 service,
                 address_key.as_ref(),
                 budget,
+                admission,
+                publication_withheld,
                 shutdown,
                 ready,
             )
             .await
         } else {
-            direct(&config, &identity, &allow, service, budget, shutdown, ready).await
+            direct(
+                &config, &identity, &allow, service, budget, admission, shutdown, ready,
+            )
+            .await
         }
     }
 }
@@ -276,6 +313,8 @@ async fn composed(
     service: Service,
     address_key: Option<&AddressKey>,
     budget: Option<ServerBudget>,
+    admission: AdmissionGate,
+    publication_withheld: bool,
     shutdown: &mut Pin<&mut impl Future<Output = ()>>,
     ready: impl FnOnce(Option<SocketAddr>, Option<SharedResources>, Option<AttachedStack>),
 ) -> Result<(), SdkError> {
@@ -294,6 +333,7 @@ async fn composed(
     if let Some(key) = address_key {
         role = role.with_address_key(key.duplicate());
     }
+    role = role.with_gates(admission, publication_withheld);
     if let Service::Handler(handler) = service {
         role = role.with_handler(service_handler(handler));
     }
@@ -327,12 +367,17 @@ fn service_handler(handler: Arc<dyn Handler>) -> StreamHandler {
 }
 
 /// The direct shape: one native socket, no DHT, no fallback.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the direct shape takes the destructured parts of the Server as they are"
+)]
 async fn direct(
     config: &ServerConfig,
     identity: &Identity,
     allow: &AllowList,
     service: Service,
     budget: Option<ServerBudget>,
+    admission: AdmissionGate,
     shutdown: &mut Pin<&mut impl Future<Output = ()>>,
     ready: impl FnOnce(Option<SocketAddr>, Option<SharedResources>, Option<AttachedStack>),
 ) -> Result<(), SdkError> {
@@ -350,7 +395,8 @@ async fn direct(
         &allow_network,
         ServicePlan::of_facade(&service),
         budget.clone(),
-    );
+    )
+    .with_gate(admission);
     let activation = budget
         .as_ref()
         .map(ServerBudget::activate)

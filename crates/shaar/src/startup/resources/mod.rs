@@ -34,10 +34,12 @@ mod start;
 #[cfg(test)]
 mod test_access;
 
-pub(crate) use maintain::Maintenance;
+#[cfg(test)]
+pub(crate) use maintain::PublicationControlError;
 pub(crate) use maintain::held_lookup::HeldLookup;
 #[cfg(test)]
 pub(crate) use maintain::held_lookup::lookup_outcome;
+pub(crate) use maintain::{Maintenance, PublicationControl};
 // The startup facade re-export consumes this path in non-test builds, so
 // the former unused-imports expectation is retired, not replaced.
 pub(crate) use start::SharedResourcesStart;
@@ -352,6 +354,24 @@ impl SharedResources {
             .as_ref()
             .and_then(|resources| resources.maintenance.as_ref())
             .is_some_and(|maintenance| maintenance.hand_mapping_watch(receiver))
+    }
+
+    /// Crate-private control handle for pause and resume of this composition's
+    /// own publication maintenance; `None` without a live maintenance task.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "L2b maps the public Server pause/resume onto this control"
+        )
+    )]
+    pub(crate) fn publication_control(&self) -> Option<PublicationControl> {
+        let slot = slot_lock(&self.shared.slot);
+        slot.resources
+            .as_ref()?
+            .maintenance
+            .as_ref()
+            .map(|maintenance| PublicationControl::from_commands(maintenance.commands.clone()))
     }
 
     /// The address punch candidates are built from (leaf HINT-1): the confirmed vote, else the

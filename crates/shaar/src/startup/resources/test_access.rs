@@ -261,6 +261,7 @@ impl Maintenance {
         watcher: impl Watcher<Value = EndpointAddr> + Send + 'static,
         publish: PublishAddress,
         votes: watch::Receiver<Option<std::net::IpAddr>>,
+        withheld: bool,
     ) -> Self {
         let (commands, rx) = mpsc::channel(super::maintain::COMMANDS);
         let (stop, stopped) = oneshot::channel();
@@ -282,6 +283,7 @@ impl Maintenance {
                 stopped,
                 (install, chain_install),
                 Some(loop_votes),
+                withheld,
             )
             .await;
             let _ = watcher_stopped_tx.send(());
@@ -356,7 +358,19 @@ impl SharedResourcesStart {
         plan: &ComposedStartupPlan<'_>,
         limits: Limits,
     ) -> Self {
-        Self::start_seamed(identity, plan, limits, true, false, false, None, None)
+        Self::start_seamed(
+            identity, plan, limits, true, false, false, None, false, None,
+        )
+    }
+
+    pub(crate) fn start_withheld_for_tests(
+        identity: &Identity,
+        plan: &ComposedStartupPlan<'_>,
+        limits: Limits,
+    ) -> Self {
+        Self::start_seamed(
+            identity, plan, limits, false, false, false, None, true, None,
+        )
     }
 
     pub(crate) fn start_with_cleanup_hold_for_tests(
@@ -364,7 +378,9 @@ impl SharedResourcesStart {
         plan: &ComposedStartupPlan<'_>,
         limits: Limits,
     ) -> Self {
-        Self::start_seamed(identity, plan, limits, false, true, false, None, None)
+        Self::start_seamed(
+            identity, plan, limits, false, true, false, None, false, None,
+        )
     }
 
     pub(crate) fn start_paused_for_tests(
@@ -404,6 +420,7 @@ impl SharedResourcesStart {
                 false,
                 false,
                 None,
+                false,
                 Some(gates),
             ),
             controls,
@@ -437,6 +454,7 @@ impl SharedResourcesStart {
                 cleanup_hold,
                 shared_admission,
                 None,
+                false,
                 Some(StageGates {
                     after_bridge: after_bridge_gate,
                     after_native_close: None,

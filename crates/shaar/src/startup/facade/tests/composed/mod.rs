@@ -354,9 +354,9 @@ fn assert_target_validation(error: SdkError, kind: ValidationKind) {
     }
 }
 
+mod gate;
 mod instances;
 pub(crate) mod messenger;
 mod messenger_composed;
-mod replacement;
 mod tracked_open;
 mod weighted;

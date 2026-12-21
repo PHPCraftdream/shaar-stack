@@ -161,7 +161,7 @@ async fn faulted_maintenance_retains_owner_and_joined_close_releases_resources()
     .expect("native endpoint binds");
     let native_addr = endpoint.local_addr();
     let watcher = endpoint.native_addr_watcher();
-    let maintenance = Maintenance::spawn(owner, watcher, PublishAddress::Off);
+    let maintenance = Maintenance::spawn(owner, watcher, PublishAddress::Off, false);
     let commands = maintenance.commands.clone();
     let shared = shared_with(StartupResources {
         endpoint: Some(endpoint),

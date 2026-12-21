@@ -4,6 +4,7 @@
 //! exists.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::identity::{Identity, PeerKey};
 use crate::network::{Allowlist, Origin, Session};
@@ -23,6 +24,8 @@ pub(in crate::startup) enum Rejection {
     LocalKey,
     /// The authenticated peer key is not in the immutable allowed-key storage.
     NotAllowlisted,
+    /// The Server's admission gate is closed to new sessions.
+    Paused,
 }
 
 impl Rejection {
@@ -34,7 +37,80 @@ impl Rejection {
             Self::ForeignPool => "shaar: ingress rejected a session of another admission pool",
             Self::LocalKey => "shaar: ingress rejected a session of this Server's own key",
             Self::NotAllowlisted => "shaar: ingress rejected a session outside the allowlist",
+            Self::Paused => "shaar: ingress refused a new session while admission is closed",
         }
+    }
+}
+
+/// Crate-private admission gate of one Server: open by default. Closing it
+/// refuses NEW sessions at the ingress with the same application close code an
+/// unknown key gets, while every already admitted session keeps running.
+#[derive(Clone)]
+pub(in crate::startup) struct AdmissionGate {
+    open: Arc<AtomicBool>,
+}
+
+impl AdmissionGate {
+    /// A gate that admits new sessions.
+    pub(in crate::startup) fn new() -> Self {
+        Self {
+            open: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    /// A gate closed at birth: refuses new sessions until it is opened.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "L2b maps the public Server admission pause onto this gate"
+        )
+    )]
+    pub(in crate::startup) fn closed() -> Self {
+        Self {
+            open: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Closes admission of new sessions; idempotent.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "L2b maps the public Server admission pause onto this gate"
+        )
+    )]
+    pub(in crate::startup) fn close(&self) {
+        self.open.store(false, Ordering::Release);
+    }
+
+    /// Reopens admission of new sessions; idempotent.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "L2b maps the public Server admission pause onto this gate"
+        )
+    )]
+    pub(in crate::startup) fn open(&self) {
+        self.open.store(true, Ordering::Release);
+    }
+
+    /// Whether new sessions are currently admitted.
+    pub(in crate::startup) fn is_open(&self) -> bool {
+        self.open.load(Ordering::Acquire)
+    }
+}
+
+impl Default for AdmissionGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for AdmissionGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AdmissionGate(..)")
     }
 }
 
@@ -47,6 +123,7 @@ pub(in crate::startup) struct Ingress {
     local: PeerKey,
     pool: usize,
     allowed: Arc<[PeerKey]>,
+    gate: AdmissionGate,
 }
 
 impl Ingress {
@@ -63,13 +140,21 @@ impl Ingress {
             local: PeerKey::of(identity),
             pool: Origin::pool_token(slots),
             allowed: allowlist.backing().clone(),
+            gate: AdmissionGate::new(),
         }
+    }
+
+    /// Replaces this ingress's admission gate (the default is open).
+    pub(in crate::startup) fn with_gate(mut self, gate: AdmissionGate) -> Self {
+        self.gate = gate;
+        self
     }
 
     /// The decision for one accepted or resumed session: it must carry the provenance of
     /// this Server's own key and this Server's one admission pool, and its peer must be an
     /// allowed key other than this Server's own key. The live-session bound is the permit
-    /// the session owns from that pool, so no count is compared here.
+    /// the session owns from that pool, so no count is compared here. A closed
+    /// admission gate refuses after the allowlist check.
     pub(in crate::startup) fn decision(
         &self,
         origin: Option<Origin>,
@@ -89,6 +174,9 @@ impl Ingress {
         }
         if self.allowed.binary_search(&peer).is_err() {
             return Err(Rejection::NotAllowlisted);
+        }
+        if !self.gate.is_open() {
+            return Err(Rejection::Paused);
         }
         Ok(())
     }

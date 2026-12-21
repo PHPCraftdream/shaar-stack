@@ -54,6 +54,8 @@ struct StartupSettings {
     /// When true, native/signaling and Ygg payload endpoints share ONE
     /// bounded admission pool instead of fresh per-endpoint pools.
     shared_admission: bool,
+    /// Whether publication starts withheld (paused at birth).
+    withheld: bool,
 }
 
 /// Retained construction owner. Waiter cancellation never owns partial resources.
@@ -106,6 +108,7 @@ impl SharedResourcesStart {
             false,
             shared_admission,
             None,
+            false,
             #[cfg(test)]
             None,
         )
@@ -118,6 +121,7 @@ impl SharedResourcesStart {
         limits: Limits,
         shared_admission: bool,
         allowlist: Allowlist,
+        withheld: bool,
     ) -> Self {
         Self::start_seamed(
             identity,
@@ -127,17 +131,15 @@ impl SharedResourcesStart {
             false,
             shared_admission,
             Some(allowlist),
+            withheld,
             #[cfg(test)]
             None,
         )
     }
 
-    #[cfg_attr(
-        test,
-        expect(
-            clippy::too_many_arguments,
-            reason = "the test build adds the stage gates to the public startup shape"
-        )
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the shared startup keeps the retained seams' argument shape"
     )]
     pub(super) fn start_seamed(
         identity: &Identity,
@@ -147,6 +149,7 @@ impl SharedResourcesStart {
         #[cfg_attr(not(test), allow(unused_variables))] cleanup_hold: bool,
         shared_admission: bool,
         allowlist: Option<Allowlist>,
+        withheld: bool,
         #[cfg(test)] controls: Option<StageGates>,
     ) -> Self {
         let network = plan.network();
@@ -178,6 +181,7 @@ impl SharedResourcesStart {
                 plan.in_memory_address_key(),
             ),
             shared_admission,
+            withheld,
         };
         let (status_tx, status_rx) = watch::channel(Status::Pending);
         let (completion_tx, _) = watch::channel(None);
@@ -337,6 +341,7 @@ async fn run_startup(
         publish,
         address_key,
         shared_admission,
+        withheld,
     } = settings;
     #[cfg(test)]
     let (after_bridge, after_native_close, native_bind) =
@@ -456,7 +461,7 @@ async fn run_startup(
             .map(SignaledEndpoint::native_addr_watcher)
             .expect("native endpoint stage installed")
     };
-    let maintenance = Maintenance::spawn(owner, watcher, publish);
+    let maintenance = Maintenance::spawn(owner, watcher, publish, withheld);
     slot_lock(&shared.slot)
         .resources
         .as_mut()

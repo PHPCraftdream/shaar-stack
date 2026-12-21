@@ -136,6 +136,31 @@ impl Publication {
         self.last_composed = Some(next.to_vec());
     }
 
+    /// While withheld no new publication starts and no queued snapshot is kept:
+    /// the waiting list and the retry schedule are discarded. The in-flight
+    /// flight, if any, is cancelled by the publisher withdraw.
+    pub(super) fn withhold(&mut self) {
+        self.latest = None;
+        self.retry_at = None;
+        self.retry_step = 0;
+    }
+
+    /// Finishes a cancelled or discarded flight without scheduling a retry.
+    pub(super) fn cancelled(&mut self) {
+        self.current = None;
+        self.active = false;
+    }
+
+    /// Stages `next` as the immediate list after a resume: it is published even
+    /// if it equals the last composition, and no retry pause delays it.
+    pub(super) fn force(&mut self, next: Vec<TransportAddr>) {
+        self.current = None;
+        self.latest = Some(next);
+        self.active = false;
+        self.retry_at = None;
+        self.retry_step = 0;
+    }
+
     /// Finishes a successful flight and returns the retry count printed for it.
     pub(super) fn succeeded(&mut self) -> usize {
         let retries = self.retry_step;

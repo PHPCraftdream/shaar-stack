@@ -420,3 +420,145 @@ async fn hit_resume_rejects_foreign_server_provenance_before_service() {
     assert!(serving.is_empty(), "the rejected session task is joined");
     let _ = stop_tx.send(true);
 }
+
+/// Unique prefixed seeds for the parked-gate resume case, so they cannot
+/// collide with any single-byte seed suite elsewhere in the test binary.
+fn parked_gate_seed(tag: u8) -> crate::identity::Identity {
+    let mut seed = [tag; 32];
+    seed[..4].copy_from_slice(b"l2Pg");
+    seed[4] = tag;
+    crate::identity::Identity::from_seed(seed)
+}
+
+/// A resumed hit re-enters the SAME ingress, so a closed admission gate
+/// refuses the resume before service: the client observes the refusal, the
+/// handler never runs, and the session task still ends with its original
+/// forced path loss.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hit_resume_refused_while_the_admission_gate_is_closed() {
+    let server_a = parked_gate_seed(0x01);
+    let client = parked_gate_seed(0x02);
+    let server_a_key = PeerKey::of(&server_a);
+    let client_key = PeerKey::of(&client);
+    let limits = Limits::new(4).expect("limits build");
+    let server_slots = crate::network::AdmissionSlots::of(limits.sessions);
+    let (server_sink, mut accepted) = HitSink::channel(Handover::new(
+        &server_a,
+        &[client_key.to_iroh()],
+        limits,
+        server_slots.clone(),
+    ));
+    let client_handover = Handover::new(
+        &client,
+        &[server_a_key.to_iroh()],
+        limits,
+        crate::network::AdmissionSlots::of(limits.sessions),
+    );
+    let (client_sink, mut client_sessions) = HitSink::channel(client_handover);
+    let (server_socket, server_address) = udp_socket().await;
+    let (client_socket, client_address) = udp_socket().await;
+    let (delivered, client_delivered) = tokio::join!(
+        server_sink.deliver(
+            server_socket,
+            client_address,
+            HitDirection::AcceptExpected(client_key.to_iroh()),
+        ),
+        client_sink.deliver(
+            client_socket,
+            server_address,
+            HitDirection::Dial(server_a_key.to_iroh()),
+        ),
+    );
+    assert!(
+        delivered && client_delivered,
+        "both real HitSinks complete and deliver the handshake",
+    );
+    let client_session = client_sessions
+        .recv()
+        .await
+        .expect("the client hit arrives");
+    let client_resume = client_session
+        .hit_resume()
+        .expect("the client keeps its hit socket for resume");
+    client_session.close();
+    let server_session = accepted.recv().await.expect("the hit session is delivered");
+    let origin = server_session
+        .accepted_by()
+        .expect("hit records its origin");
+    assert_eq!(origin.local, server_a_key, "the hit belongs to Server A");
+    assert_eq!(
+        origin.pool,
+        Origin::pool_token(&server_slots),
+        "the hit uses the dispatcher's shared pool",
+    );
+
+    let entries = Arc::new(AtomicUsize::new(0));
+    let gate = crate::startup::role::server::dispatch::AdmissionGate::new();
+    let dispatcher = Dispatcher::new(
+        &server_a,
+        &server_slots,
+        &Allowlist::new(&[client_key]).expect("allowlist builds"),
+        ServicePlan::of_handler(super::helpers::pong_handler(Arc::clone(&entries))),
+        None,
+    )
+    .with_gate(gate.clone());
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let mut serving = JoinSet::new();
+    let parked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let notify = watch::channel(0).0;
+    // This test-only seam skips the first serve to trigger the real resume path.
+    spawn_session_forced_path_loss_for_tests(
+        &mut serving,
+        PathKind::Native,
+        server_session,
+        dispatcher,
+        &stop_rx,
+        limits.sessions,
+        Arc::clone(&parked),
+        notify,
+    );
+    timeout(
+        WAIT,
+        wait_until(WAIT, || parked.load(Ordering::Relaxed) == 1),
+    )
+    .await
+    .expect("the real session task parks before resume");
+    tokio::task::yield_now().await;
+    // Close the gate BEFORE the resumed hit re-enters the ingress.
+    gate.close();
+    let mut resumed_client = timeout(
+        WAIT,
+        client_resume.open(HitDirection::Dial(server_a_key.to_iroh()), WAIT),
+    )
+    .await
+    .expect("the client resume handshake completes in time")
+    .expect("the client completes the real resume handshake");
+    let attempted = timeout(
+        WAIT,
+        session_exchange(&mut resumed_client, b"must-not-serve"),
+    )
+    .await
+    .expect("the resumed OPEN reaches a terminal result");
+    assert!(
+        attempted.is_err(),
+        "the resume behind the closed gate is refused instead of served"
+    );
+    let joined = timeout(WAIT, serving.join_next())
+        .await
+        .expect("the refused session task terminates")
+        .expect("one session task was dispatched")
+        .expect("the session task does not panic");
+    assert_eq!(joined.0, PathKind::Native);
+    assert!(
+        matches!(&joined.1, Err(ForwardError::PathUnavailable)),
+        "the task ends with its original forced path loss: {:?}",
+        joined.1
+    );
+    assert_eq!(
+        entries.load(Ordering::SeqCst),
+        0,
+        "the handler never starts"
+    );
+    assert!(serving.is_empty(), "the refused session task is joined");
+    let _ = stop_tx.send(true);
+}

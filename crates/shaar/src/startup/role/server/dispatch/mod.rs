@@ -29,7 +29,7 @@ use crate::identity::Identity;
 use crate::network::{Allowlist, Session, StreamGate};
 use crate::startup::facade::ServerBudget;
 use ingress::Ingress;
-pub(in crate::startup) use ingress::{AdmittedSession, Rejection};
+pub(in crate::startup) use ingress::{AdmissionGate, AdmittedSession, Rejection};
 pub(in crate::startup) use serve::ServicePlan;
 
 /// Validates every accepted Session of one Server and dispatches the admitted
@@ -63,12 +63,20 @@ impl Dispatcher {
         }
     }
 
+    /// Replaces this dispatcher's admission gate (open by default); every
+    /// clone of the dispatcher shares the gate.
+    pub(in crate::startup) fn with_gate(mut self, gate: AdmissionGate) -> Self {
+        self.ingress = self.ingress.with_gate(gate);
+        self
+    }
+
     /// Validates one accepted Session against its recorded local provenance
     /// (this Server's key and this Server's one admission pool), the
     /// immutable allowed-key storage. Only a
     /// validated session is wrapped as an [`AdmittedSession`]; a refused
     /// session is returned owned for the terminal reject (drop closes the
-    /// connection; no service and no admitted event is reached).
+    /// connection; no service and no admitted event is reached). A paused
+    /// refusal closes with the same access-denied application code an unknown key gets.
     #[expect(
         clippy::result_large_err,
         reason = "a refused session comes back owned for its terminal reject"
@@ -107,7 +115,11 @@ pub(in crate::startup) fn admit_or_reject(
     match dispatcher.admit(session) {
         Ok(admitted) => Some(admitted),
         Err((session, rejection)) => {
-            drop(session);
+            if rejection == Rejection::Paused {
+                session.deny();
+            } else {
+                drop(session);
+            }
             crate::network::observe::emit_str(rejection.line());
             None
         }
