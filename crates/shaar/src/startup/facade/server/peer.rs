@@ -57,7 +57,7 @@ use crate::identity::Identity;
 use crate::native_discovery::RecordError;
 use crate::native_discovery::runtime::owner::{LOOKUP_BOUND, ResolveError, RuntimeError};
 use crate::network::ForwardError;
-use crate::startup::facade::{OpenedStream, PeerKey, RunningServer, SdkError};
+use crate::startup::facade::{OpenedStream, PeerKey, RunningServer, SdkError, ServerControl};
 use crate::startup::role::server::dispatch::attached::AttachedStack;
 use iroh_base::EndpointId;
 
@@ -213,6 +213,16 @@ impl Peer {
     /// The native (QUIC) socket address of the Server, when it is up.
     pub fn local_addr(&self) -> Option<SocketAddr> {
         self.server.as_ref().and_then(RunningServer::local_addr)
+    }
+
+    /// A cloneable handle to this Peer's Server lifecycle state, events and
+    /// stop request; it observes the same Server as [`Peer::request_stop`] and
+    /// [`Peer::wait`].
+    pub fn server_control(&self) -> ServerControl {
+        self.server
+            .as_ref()
+            .expect("a started Peer holds its Server")
+            .control()
     }
 
     /// Opens one stream to `target` and proves its admission.

@@ -26,7 +26,7 @@ pub(crate) use runtime::layout_for_total;
 pub(in crate::startup) mod server;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::fmt;
 use std::net::SocketAddr;
@@ -53,6 +53,7 @@ pub use client::{Client, ClientBuilder, RunningClient};
 pub use peers::{AllowAction, allowlist_command};
 pub use peers::{AllowList, AllowListError};
 pub use server::flex::{Domain, KeyRotationProof, RotationError, Signature};
+pub use server::flex::{ServerControl, ServerEvent, ServingState};
 pub use server::{
     Handler, MAX_PEERS, Peer, PeerError, PeerTarget, RunningServer, Server, ServerBuilder,
 };

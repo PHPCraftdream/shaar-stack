@@ -157,7 +157,7 @@ async fn local_transit_listener(seed: u8) -> (YggTransport, u16) {
     local_transit_listener_seed([seed; 32]).await
 }
 
-async fn local_transit_listener_seed(seed: [u8; 32]) -> (YggTransport, u16) {
+pub(crate) async fn local_transit_listener_seed(seed: [u8; 32]) -> (YggTransport, u16) {
     for _ in 0..50 {
         let reservation = TcpListener::bind(loopback()).await.unwrap();
         let port = reservation.local_addr().unwrap().port();
@@ -355,7 +355,7 @@ fn assert_target_validation(error: SdkError, kind: ValidationKind) {
 }
 
 mod instances;
-mod messenger;
+pub(crate) mod messenger;
 mod messenger_composed;
 mod replacement;
 mod tracked_open;

@@ -17,9 +17,9 @@ use crate::startup::facade::{
     AllowList, Client, PeerKey, RunningClient, RunningServer, SdkError, Server, Service, StreamPath,
 };
 
-pub(super) const WAIT: Duration = Duration::from_secs(20);
+pub(crate) const WAIT: Duration = Duration::from_secs(20);
 
-pub(super) fn loopback() -> SocketAddr {
+pub(crate) fn loopback() -> SocketAddr {
     "127.0.0.1:0".parse().unwrap()
 }
 
@@ -28,7 +28,7 @@ pub(super) fn key(seed: u8) -> PeerKey {
 }
 
 /// Server seed 1 admits client seed 2 only.
-pub(super) fn server_builder() -> crate::startup::facade::ServerBuilder {
+pub(crate) fn server_builder() -> crate::startup::facade::ServerBuilder {
     Server::builder(identity(1))
         .allow(AllowList::new([key(2)]).unwrap())
         .bind(loopback())

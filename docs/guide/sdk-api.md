@@ -1,6 +1,6 @@
 # Public SDK API (`shaar` crate)
 
-The crate is `publish = false` and lives in this workspace. Add it as a path dependency of a crate in the same workspace; a detached consumer workspace additionally needs the product root's patch entries and the prepared source trees (see the recipe below). The supported embedding surface is the facade described in "The facade (crate root)" plus the lower layers documented in the sections below (`shaar::identity` with `provision`, `shaar::config`, `shaar::network` and `shaar::startup`); signatures are taken from the source. The `pub` names listed in the deliberate allowlist below are exactly the public root declarations of `crates/shaar/src/lib.rs` (four public modules and 33 root re-exports); the structural checker compares the two on every CI run. `AllowAction` and `allowlist_command` are public only for the workspace products and are `#[doc(hidden)]`. The CLI commands, diagnostic formatters and NAT/port-measurement helpers remain public for the workspace products; they are not part of the supported embedding surface. Exceptions from the facade, still supported: `LogSink` is a supported facade alias, and signature companions such as `StreamHandler` and `YggStartFailure` are supported because they occur in the public signatures of the composed roles. The two binaries are the reference callers: `crates/shaar-server/src/main.rs`, `crates/shaar-client/src/main.rs`, and the public-API integration tests `crates/shaar/tests/sdk_network.rs`.
+The crate is `publish = false` and lives in this workspace. Add it as a path dependency of a crate in the same workspace; a detached consumer workspace additionally needs the product root's patch entries and the prepared source trees (see the recipe below). The supported embedding surface is the facade described in "The facade (crate root)" plus the lower layers documented in the sections below (`shaar::identity` with `provision`, `shaar::config`, `shaar::network` and `shaar::startup`); signatures are taken from the source. The `pub` names listed in the deliberate allowlist below are exactly the public root declarations of `crates/shaar/src/lib.rs` (four public modules and 36 root re-exports); the structural checker compares the two on every CI run. `AllowAction` and `allowlist_command` are public only for the workspace products and are `#[doc(hidden)]`. The CLI commands, diagnostic formatters and NAT/port-measurement helpers remain public for the workspace products; they are not part of the supported embedding surface. Exceptions from the facade, still supported: `LogSink` is a supported facade alias, and signature companions such as `StreamHandler` and `YggStartFailure` are supported because they occur in the public signatures of the composed roles. The two binaries are the reference callers: `crates/shaar-server/src/main.rs`, `crates/shaar-client/src/main.rs`, and the public-API integration tests `crates/shaar/tests/sdk_network.rs`.
 
 ```text
 shaar-root-declarations
@@ -36,7 +36,10 @@ export startup::facade::SdkError
 export startup::facade::Server
 export startup::facade::ServerBudget
 export startup::facade::ServerBuilder
+export startup::facade::ServerControl
+export startup::facade::ServerEvent
 export startup::facade::Service
+export startup::facade::ServingState
 export startup::facade::ShareCodeError
 export startup::facade::Signature
 export startup::facade::StreamPath
@@ -202,6 +205,32 @@ key for its audience until `not_after`; checking that the new key is live is the
 separate job. The fixed wire form is 192 bytes (`to_bytes`, `from_bytes`); `from_bytes` validates
 the length and the three keys and does not verify the signature or the audience, so the receiver
 calls `verify`. `RotationError` carries no key material.
+
+### Server control
+
+A running Server exposes an observable, cloneable lifecycle handle:
+`RunningServer::control()` and `Peer::server_control()` return a `ServerControl`
+(`Clone + Send + Sync + 'static`, `Debug`). Its state is `ServingState`:
+`Starting` (the initial state, before ready), `Serving` (the Server announced
+ready, so `Server::start` is about to return), `Stopping` (a stop was requested)
+and `Stopped` (the role ended, by a stop, by its own end or by an error).
+Transitions are monotonic and each is published once; `Stopped` is final and
+later calls change nothing.
+
+- `state()` is synchronous and never blocks; it is authoritative.
+- `status()` returns a `tokio::sync::watch::Receiver<ServingState>`; a new
+  receiver sees the current value immediately.
+- `events()` returns a bounded `tokio::sync::broadcast::Receiver<ServerEvent>`
+  (capacity 16; today the only variant is `ServerEvent::State(ServingState)`,
+  and more variants may be added, so match with a wildcard arm). A receiver
+  that falls further behind observes `RecvError::Lagged`; `state()` always
+  carries the current value, and a receiver created after start does not
+  replay the `Serving` event.
+- `request_stop()` is synchronous and idempotent and has the same effect as
+  `RunningServer::request_stop`, callable from any clone without `&mut`.
+
+Stopping is still terminal: there is no pause, resume or draining state yet;
+those come in a later leaf. The handle adds no new admission behavior.
 
 ### Messenger (`Peer`)
 

@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use tokio::task::JoinSet;
 
+use self::flex::control::{ControlCell, ServerControl, ServingState, StopGuard, stop_requested};
 use super::runtime::{self, Ready, Running};
 use super::{
     AllowList, BudgetError, PeerKey, ProgramBudget, SdkError, ServerBudget, Service, WorkLane,
@@ -162,6 +163,8 @@ impl Server {
     pub async fn start(self) -> Result<RunningServer, SdkError> {
         let address = self.address();
         let explicit_weight = self.explicit_weight;
+        let cell = Arc::new(ControlCell::new());
+        let role_cell = Arc::clone(&cell);
         let running = runtime::spawn_with_role(
             "shaar-server",
             self.log_sink.clone(),
@@ -171,29 +174,47 @@ impl Server {
                 key: address,
                 explicit_weight,
             },
-            move |stop, mut ready: Ready<ServerReady>| async move {
-                let mut stop = std::pin::pin!(stop.wait());
-                let outcome = self
-                    .drive(&mut stop, |bound, resources, stack| {
-                        ready.announce(Ok(ServerReady {
-                            bound,
-                            resources,
-                            stack,
-                        }))
-                    })
-                    .await;
-                match outcome {
-                    // A start failure goes to the waiting `start` call.
-                    Err(error) if !ready.announced() => {
-                        ready.announce(Err(error));
-                        Ok(())
+            move |stop, mut ready: Ready<ServerReady>| {
+                let cell = Arc::clone(&role_cell);
+                async move {
+                    // The guard publishes `Stopped` whenever this role future
+                    // ends: on a stop, on its own end, on an error or a panic.
+                    let _stopped = StopGuard::new(Arc::clone(&cell));
+                    let stop_cell = Arc::clone(&cell);
+                    let mut stop = std::pin::pin!(async move {
+                        let mut stopped = stop_cell.stop_receiver();
+                        tokio::select! {
+                            () = stop.wait() => {}
+                            () = stop_requested(&mut stopped) => {}
+                        }
+                    });
+                    let outcome = self
+                        .drive(&mut stop, |bound, resources, stack| {
+                            cell.advance(ServingState::Serving);
+                            ready.announce(Ok(ServerReady {
+                                bound,
+                                resources,
+                                stack,
+                            }))
+                        })
+                        .await;
+                    match outcome {
+                        // A start failure goes to the waiting `start` call.
+                        Err(error) if !ready.announced() => {
+                            ready.announce(Err(error));
+                            Ok(())
+                        }
+                        other => other,
                     }
-                    other => other,
                 }
             },
         )
         .await?;
-        Ok(RunningServer { address, running })
+        Ok(RunningServer {
+            address,
+            running,
+            control: ServerControl::from_cell(cell),
+        })
     }
     /// Start, serve and close; `ready` receives the bound native address once the Server is up.
     async fn drive(
@@ -434,6 +455,7 @@ fn spawn_admitted(
 pub struct RunningServer {
     address: PeerKey,
     running: Running<ServerReady>,
+    control: ServerControl,
 }
 
 /// What a started Server announces: its bound native address, for a
@@ -457,6 +479,13 @@ impl RunningServer {
         self.running.ready.bound
     }
 
+    /// A cloneable handle to this Server's lifecycle state, events and stop
+    /// request; it stays usable after this handle is dropped or consumed by
+    /// [`RunningServer::shutdown`].
+    pub fn control(&self) -> ServerControl {
+        self.control.clone()
+    }
+
     /// Crate-internal handle to the Server's composition resources for the
     /// facade's lookup; `None` for a Direct Server.
     pub(in crate::startup::facade) fn resources(&self) -> Option<&SharedResources> {
@@ -472,7 +501,7 @@ impl RunningServer {
     /// Whether the Server ended or was asked to stop; a key-only lane checks
     /// this before registering a destination.
     pub(in crate::startup::facade) fn ended(&self) -> bool {
-        self.running.stopping()
+        self.running.stopping() || self.control.is_stopping()
     }
 
     /// Stops the Server and waits for its ordered shutdown.
@@ -481,12 +510,14 @@ impl RunningServer {
     /// cannot resume the joined wait. Prefer [`RunningServer::request_stop`] plus
     /// [`RunningServer::wait`], which survive cancellation. cancel-safe: NO.
     pub async fn shutdown(mut self) -> Result<(), SdkError> {
+        self.control.request_stop();
         self.running.shutdown().await
     }
 
     /// Asks the Server to stop without waiting; synchronous and idempotent.
     /// Combine with [`RunningServer::wait`] to observe the outcome. cancel-safe: N/A.
     pub fn request_stop(&mut self) {
+        self.control.request_stop();
         self.running.request_stop();
     }
 
