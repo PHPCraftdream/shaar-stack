@@ -297,6 +297,8 @@ async fn a_paused_address_follows_only_once_it_is_resumed() {
     let new = Raw::start(&directory, 124, 2, own).await;
     befriend(&mut app, old.key).await;
     let mut talk = old.talk(own).await;
+    // The session is the runtime's too: a pause calls off a walk that has not ended.
+    talk.heard().await;
     app.send(Action::AddressPause {
         address_id: address(1),
     });
