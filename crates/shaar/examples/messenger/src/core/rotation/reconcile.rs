@@ -23,6 +23,11 @@ pub enum Call {
         rotation: RotationId,
         contact: PeerKey,
     },
+    /// Lift the cut of this contact: the user let it back.
+    Lift {
+        rotation: RotationId,
+        contact: PeerKey,
+    },
     /// The contact changed its own key: begin a rotation of its current key to `target`
     /// (see [`Model::reoffer_input`]), then cancel `replaces`.
     Reoffer {
@@ -53,7 +58,7 @@ pub struct Refused {
 
 /// What is left to do, in `commands` and `calls`, and what to show, in the rest. The model
 /// accepts `commands` in their order; `calls` are in the order to make them: the cancels,
-/// the cuts, the forgets, which free journal places, then the new offers.
+/// the cuts, the lifts, the forgets, which free journal places, then the new offers.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Steps {
     pub commands: Vec<Command>,
@@ -94,7 +99,8 @@ struct Seen {
 ///
 /// Cut marks and the journal agree in both directions: a cut that the view records is marked,
 /// and a marked contact that the view does not record as cut is cut again. A record with a
-/// cut key on its address is offered nothing there.
+/// cut key on its address is offered nothing there. A cut that the user let back is lifted
+/// in the journal, unless its rotation is dropped.
 pub fn reconcile(model: &Model, rotations: &[RotationFacts], starting: &[PeerKey]) -> Steps {
     let own = own_addresses(model);
     let records = Records::of(model);
@@ -321,35 +327,54 @@ pub fn reconcile(model: &Model, rotations: &[RotationFacts], starting: &[PeerKey
     // Nothing is worth remembering of a removed source, or of entries that are all cancelled
     // and that no cut keeps: the user may still let a cut contact back. One that was let
     // back holds its key as cut in the journal, which would refuse it every later change:
-    // its rotation is dropped once no other entry is worth remembering either.
-    let forgets: Vec<Call> = rotations
+    // its rotation is dropped once no other entry is worth remembering either, and until
+    // then the cut alone is lifted.
+    let (dropped, kept): (Vec<&RotationFacts>, Vec<&RotationFacts>) = rotations
         .iter()
-        .filter(|rotation| {
+        .filter(|rotation| !started(rotation))
+        .partition(|rotation| {
             let cancelled = cancels.get(&rotation.id);
             let entries = || rotation.groups.iter().flat_map(|group| &group.contacts);
             let source = own.get(&rotation.source).copied();
-            !started(rotation)
-                && source.is_none_or(|source| {
-                    let lifted =
-                        |key: PeerKey| model.cut_state(source, key) == Some(CutState::LetBack);
-                    let freed =
-                        entries().any(|&(key, progress)| progress == Progress::Cut && lifted(key));
-                    entries().all(|&(key, progress)| {
-                        !marked(source, key)
-                            && match progress {
-                                Progress::Cancelled => true,
-                                Progress::Cut => lifted(key),
-                                // Its offer ran out: nothing of it is lost with a let back.
-                                Progress::WindowClosed if freed => true,
-                                _ => cancelled.is_some_and(|keys| keys.contains(&key)),
-                            }
-                    })
+            source.is_none_or(|source| {
+                let lifted = |key: PeerKey| model.cut_state(source, key) == Some(CutState::LetBack);
+                // Also once its cut was lifted in the journal.
+                let freed = entries().any(|&(key, progress)| {
+                    matches!(progress, Progress::Cut | Progress::Cancelled) && lifted(key)
+                });
+                entries().all(|&(key, progress)| {
+                    !marked(source, key)
+                        && match progress {
+                            Progress::Cancelled => true,
+                            Progress::Cut => lifted(key),
+                            // Its offer ran out: nothing of it is lost with a let back.
+                            Progress::WindowClosed if freed => true,
+                            _ => cancelled.is_some_and(|keys| keys.contains(&key)),
+                        }
                 })
-        })
-        .map(|rotation| Call::Forget {
-            rotation: rotation.id,
-        })
-        .collect();
+            })
+        });
+    let mut lifts = Vec::new();
+    for rotation in kept {
+        let Some(&source) = own.get(&rotation.source) else {
+            continue;
+        };
+        for &(key, progress) in rotation.groups.iter().flat_map(|group| &group.contacts) {
+            // A key that this run marks again is not lifted.
+            if progress == Progress::Cut
+                && model.cut_state(source, key) == Some(CutState::LetBack)
+                && !marked(source, key)
+            {
+                lifts.push(Call::Lift {
+                    rotation: rotation.id,
+                    contact: key,
+                });
+            }
+        }
+    }
+    let forgets = dropped.iter().map(|rotation| Call::Forget {
+        rotation: rotation.id,
+    });
     let cuts = std::mem::take(&mut steps.calls);
     steps.calls = cancels
         .into_iter()
@@ -358,6 +383,7 @@ pub fn reconcile(model: &Model, rotations: &[RotationFacts], starting: &[PeerKey
             contacts: contacts.into_iter().collect(),
         })
         .chain(cuts)
+        .chain(lifts)
         .chain(forgets)
         .chain(reoffers)
         .collect();

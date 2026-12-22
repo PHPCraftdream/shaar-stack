@@ -171,6 +171,7 @@ fn apply(model: &mut Model, rotations: &mut Vec<RotationFacts>, steps: &Steps) {
                 cancel_entries(rotations, *rotation, contacts);
             }
             Call::Cut { rotation, contact } => cut_entry(rotations, *rotation, *contact),
+            Call::Lift { rotation, contact } => cancel_entries(rotations, *rotation, &[*contact]),
             Call::Reoffer {
                 contact,
                 target,

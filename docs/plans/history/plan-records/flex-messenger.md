@@ -153,8 +153,9 @@ record per live address; redirecting contacts per address 64/256; contacts per r
   person's key); only the old key's own word drops a saved offer; the earlier keys of a contact go after the first
   success by the new one; a contact that is let back gets its open offer again, since the SDK drops the offer of a
   removed key; there is no let back for a contact that has moved. Remaining: an accepted contact can still name a
-  key whose owner also admits us (a countersignature of the target is a later protocol change), and the SDK has no
-  call to lift one cut entry of a rotation or to restore the moved mark of a key that was removed and allowed again.
+  key whose owner also admits us (a countersignature of the target is a later protocol change). The SDK calls for the
+  two gaps the reviews found, `Rotator::lift_cut` and `Rotator::reapply`, are written, not yet run; a contact that was
+  cut after it had moved stays final.
 - L5 was split (2026-12-22) into L5a, DELIVERED: the process-wide key lease (one live facade Server per key in the
   process, `AddressError::KeyInUse` refused before any bind, generation claim or budget side effect, released by the role
   task tail before `wait()`/`shutdown()` return, also on failed/dropped/panicked starts) and L5b: the thin

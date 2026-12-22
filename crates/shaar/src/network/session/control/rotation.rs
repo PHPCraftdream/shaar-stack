@@ -160,6 +160,45 @@ fn admissible(
     Ok(())
 }
 
+/// Writes a recorded rotation into the slot of `contact`, whatever it held.
+fn put_back(
+    table: &mut Table,
+    contact: PeerKey,
+    mut offer: RotationOffer,
+    phase: RotationPhase,
+    now: u64,
+) {
+    let state = match phase {
+        RotationPhase::Offered => {
+            offer.window_end = offer.window_end.min(now.saturating_add(MAX_WINDOW_SECONDS));
+            State::Offered
+        }
+        RotationPhase::Moved => State::Moved(None),
+    };
+    let moves = table.rotations.is_moved(&contact) != matches!(state, State::Moved(_));
+    table.rotations.0.insert(contact, Slot { offer, state });
+    if moves {
+        table.changed();
+    }
+}
+
+/// The rule of [`Allowlist::mark_moved`], under the caller's lock.
+fn record_move(table: &mut Table, contact: &PeerKey, offer: &RotationOffer) {
+    let Some(slot) = table.rotations.0.get_mut(contact) else {
+        return;
+    };
+    if !slot.offer.same_rotation(offer) {
+        return;
+    }
+    let overtaken = match &slot.state {
+        State::Offered => None,
+        State::Confirming(flight) => Some(Arc::clone(flight)),
+        State::Moved(_) => return,
+    };
+    slot.state = State::Moved(overtaken);
+    table.changed();
+}
+
 impl Allowlist {
     fn rotation_table(&self) -> RwLockWriteGuard<'_, Table> {
         self.table.write().unwrap_or_else(PoisonError::into_inner)
@@ -213,23 +252,33 @@ impl Allowlist {
     pub(crate) fn restore_rotation(
         &self,
         contact: PeerKey,
-        mut offer: RotationOffer,
+        offer: RotationOffer,
         phase: RotationPhase,
         now: u64,
     ) -> Result<(), RotationOfferError> {
         let mut table = self.rotation_table();
         admissible(&table, &contact, &offer)?;
-        let state = match phase {
-            RotationPhase::Offered => {
-                offer.window_end = offer.window_end.min(now.saturating_add(MAX_WINDOW_SECONDS));
-                State::Offered
-            }
-            RotationPhase::Moved => State::Moved(None),
-        };
-        let moves = table.rotations.is_moved(&contact) != matches!(state, State::Moved(_));
-        table.rotations.0.insert(contact, Slot { offer, state });
-        if moves {
-            table.changed();
+        put_back(&mut table, contact, offer, phase, now);
+        Ok(())
+    }
+
+    /// Puts back what the application's record holds for `contact` on a running
+    /// Server, under one lock. A key without a rotation gets it as by
+    /// [`Self::restore_rotation`]. A held rotation changes only by a recorded move, as
+    /// by [`Self::mark_moved`], so a running confirmation is kept.
+    pub(crate) fn reapply_rotation(
+        &self,
+        contact: PeerKey,
+        offer: RotationOffer,
+        phase: RotationPhase,
+        now: u64,
+    ) -> Result<(), RotationOfferError> {
+        let mut table = self.rotation_table();
+        admissible(&table, &contact, &offer)?;
+        if !table.rotations.0.contains_key(&contact) {
+            put_back(&mut table, contact, offer, phase, now);
+        } else if phase == RotationPhase::Moved {
+            record_move(&mut table, &contact, &offer);
         }
         Ok(())
     }
@@ -303,20 +352,7 @@ impl Allowlist {
     /// `offer`, whatever the window: only an offer of the same id and target, not yet
     /// moved, changes; a repeat does nothing.
     pub(crate) fn mark_moved(&self, contact: &PeerKey, offer: &RotationOffer) {
-        let mut table = self.rotation_table();
-        let Some(slot) = table.rotations.0.get_mut(contact) else {
-            return;
-        };
-        if !slot.offer.same_rotation(offer) {
-            return;
-        }
-        let overtaken = match &slot.state {
-            State::Offered => None,
-            State::Confirming(flight) => Some(Arc::clone(flight)),
-            State::Moved(_) => return,
-        };
-        slot.state = State::Moved(overtaken);
-        table.changed();
+        record_move(&mut self.rotation_table(), contact, offer);
     }
 
     /// Ends the confirmation `flight`: the contact is moved when `confirmed` or when the

@@ -140,7 +140,90 @@ impl Effects for Arc<Answering> {
         self.answer().map_or(Ok(()), |(_, error)| Err(error))
     }
 
+    fn reapply(
+        &self,
+        _: PeerKey,
+        _: PeerKey,
+        _: RotationOffer,
+        _: RotationPhase,
+    ) -> Result<(), RotationOfferError> {
+        self.answer().map_or(Ok(()), |(error, _)| Err(error))
+    }
+
     fn moved(&self, _: PeerKey, _: PeerKey, _: RotationOffer) {}
+}
+
+#[tokio::test]
+async fn a_failed_lift_write_keeps_the_cut_and_a_repeat_succeeds() {
+    let scratch = Scratch::create();
+    let world = World::new(&scratch);
+    let disk = Arc::new(Failing::default());
+    let (handle, task) = start(&scratch, disk.clone(), &world, QUEUE).await;
+    offer_two_groups(&handle).await;
+    let close = SessionClose::KeepLive;
+    assert_eq!(handle.cut(ID, contact(0), close).await, Ok(()));
+    let effects = world.lock().effects.clone();
+    for step in [Step::Create, Step::Write, Step::Sync, Step::Rename] {
+        disk.arm(&[step]);
+        let lifted = handle.lift_cut(ID, contact(0)).await;
+        assert!(matches!(lifted, Err(RunError::File(_))), "{step:?}");
+        let journal = handle.snapshot().await.expect("snapshot");
+        assert_eq!(*journal, on_disk(&scratch.journal()));
+        assert_eq!(state_of(&journal, ID, contact(0)), Some(MemberState::Cut));
+    }
+    drop(handle);
+    task.await.expect("owner ends");
+
+    // A restart still finds the cut, and the repeat lifts it.
+    let (handle, _task) = start(&scratch, disk, &world, QUEUE).await;
+    let journal = handle.snapshot().await.expect("snapshot");
+    assert_eq!(journal.cuts(source()), [contact(0)]);
+    assert_eq!(handle.lift_cut(ID, contact(0)).await, Ok(()));
+    assert_eq!(handle.lift_cut(ID, contact(0)).await, Ok(()));
+    let journal = on_disk(&scratch.journal());
+    assert_eq!(
+        state_of(&journal, ID, contact(0)),
+        Some(MemberState::Cancelled)
+    );
+    assert_eq!(world.lock().effects, effects, "a lift has no effect");
+    assert_eq!(
+        handle.lift_cut(OTHER, contact(0)).await,
+        Err(RunError::Journal(JournalError::UnknownRotation))
+    );
+}
+
+#[tokio::test]
+async fn a_failed_reapply_is_reported_after_every_contact_and_writes_nothing() {
+    let scratch = Scratch::create();
+    let servers = Arc::new(Answering::default());
+    let disk = Arc::new(Failing::default());
+    let (handle, _task) = JournalHandle::start(
+        scratch.journal(),
+        disk.clone(),
+        Box::new(Arc::clone(&servers)),
+        Arc::new(|| NOW),
+        QUEUE,
+    )
+    .await
+    .expect("journal owner");
+    offer_two_groups(&handle).await;
+    let calls = || servers.calls.load(Ordering::SeqCst);
+    let before = calls();
+    let written = fs::read(scratch.journal()).expect("journal file");
+    disk.arm(&[Step::Create]);
+    let all = [0, 1, 2, 9].map(contact).to_vec();
+
+    servers.set(Some((RotationOfferError::Closed, AccessError::Closed)));
+    assert_eq!(handle.reapply(source(), all.clone()).await, Ok(()));
+    assert_eq!(calls(), before + 3);
+    let refusal = (RotationOfferError::NotActive, AccessError::UnknownKey);
+    servers.set(Some(refusal));
+    let failed = RunError::Effect(EffectError::Rotation(refusal.0));
+    assert_eq!(handle.reapply(source(), all.clone()).await, Err(failed));
+    assert_eq!(calls(), before + 6);
+    assert_eq!(handle.reapply(target(5), all).await, Ok(()));
+    assert_eq!(calls(), before + 6);
+    assert_eq!(fs::read(scratch.journal()).expect("journal file"), written);
 }
 
 #[tokio::test]
