@@ -24,7 +24,7 @@ use crate::core::contacts::{self, KeyLabel, TrustState};
 use crate::core::proto::{self, Conversation, ConversationEvent, DriverCommand, drive};
 use crate::core::state::{self, Model, RunState};
 use crate::runtime::Runtime;
-use crate::runtime::data::{MemoryClock, MemoryPicker, Record};
+use crate::runtime::data::{Journal, MemoryClock, MemoryPicker, Record};
 use crate::runtime::net::{Directory, SdkNet};
 use crate::runtime::owner::probe::Bench;
 
