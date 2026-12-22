@@ -170,6 +170,11 @@ export function warningPanel(text) {
   return el('p', { class: 'warning-text', role: 'note', text });
 }
 
+/* A name inside a sentence keeps its own direction and cannot reorder the sentence. */
+export function isolate(text) {
+  return '\u2068' + text + '\u2069';
+}
+
 export function announce(text) {
   const region = document.getElementById('live-region');
   if (!region) return;

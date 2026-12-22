@@ -3,6 +3,7 @@ import {
   dismissNotice,
   loadPage,
   navigate,
+  screenIdentity,
   setUiLanguage,
   subscribe,
 } from './state.js';
@@ -21,6 +22,7 @@ import { createAddContactScreen } from './screens/add_contact.js';
 import { createContactsScreen } from './screens/contacts.js';
 import { createConversationScreen } from './screens/conversation.js';
 import { createRotationScreen } from './screens/rotation.js';
+import { renderFollows } from './screens/rotation_progress.js';
 import { createShareScreen } from './screens/share.js';
 
 const SCREEN_FACTORIES = {
@@ -52,6 +54,7 @@ const topbar = document.getElementById('topbar');
 const nav = document.getElementById('navigation');
 const screenRoot = document.getElementById('screen');
 const banner = document.getElementById('banner');
+const notices = document.getElementById('notices');
 
 const navButtons = new Map();
 let currentScreen = null;
@@ -136,13 +139,6 @@ function refreshShellTexts() {
   }
 }
 
-function routeKey(state) {
-  const params = state.routeParams || {};
-  if (state.route === 'share') return 'share:' + (params.addressId || '');
-  if (state.route === 'conversation') return 'conversation:' + (params.addressId || '') + ':' + (params.contactId || '');
-  return state.route;
-}
-
 function focusTitle() {
   const title = screenRoot.querySelector('.screen-title');
   if (title) title.focus();
@@ -168,6 +164,14 @@ function renderBanner(notice) {
   if (held) dismiss.focus();
 }
 
+function renderNotices(state) {
+  const held = notices.contains(document.activeElement);
+  if (!renderFollows(notices, state) || !held) return;
+  const next = notices.querySelector('[data-focus]');
+  if (next) next.focus();
+  else focusTitle();
+}
+
 function renderShell(state) {
   const language = state.language;
   const languageChanged = language !== currentLanguage;
@@ -186,7 +190,8 @@ function renderShell(state) {
     currentNotice = state.notice;
     renderBanner(currentNotice);
   }
-  const nextKey = routeKey(state);
+  renderNotices(state);
+  const nextKey = screenIdentity(state);
   if (nextKey !== currentRouteKey) {
     const changed = currentRouteKey !== null;
     currentRouteKey = nextKey;

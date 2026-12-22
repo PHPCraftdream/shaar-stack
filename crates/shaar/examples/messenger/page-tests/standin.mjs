@@ -98,6 +98,12 @@ class Node {
 
   click() { this.dispatch('click'); }
 
+  focus() { focused = this; }
+
+  showModal() { this.open = true; }
+
+  close() { this.open = false; }
+
   /* The first node below this one, or this one, that `match` accepts. */
   find(match) {
     if (match(this)) return this;
@@ -118,6 +124,10 @@ class Node {
 
 export const body = new Node('body');
 
+/* The page's one dialog, and the control the focus was last put on. */
+export const dialog = new Node('dialog');
+export let focused = null;
+
 const timers = new Map();
 let now = 0;
 let timerCount = 0;
@@ -135,6 +145,7 @@ globalThis.window = {
     return timerCount;
   },
   clearTimeout: (handle) => { timers.delete(handle); },
+  crypto: globalThis.crypto,
   requestAnimationFrame: () => 1,
   cancelAnimationFrame() {},
   addEventListener() {},
@@ -149,7 +160,7 @@ globalThis.document = {
     node.text = text;
     return node;
   },
-  getElementById: () => null,
+  getElementById: (id) => (id === 'dialog' ? dialog : null),
   addEventListener() {},
   removeEventListener() {},
 };

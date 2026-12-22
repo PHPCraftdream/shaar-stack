@@ -50,6 +50,28 @@ export const WARNING_KEYS = {
   'offline_window_seven_days': 'rotation.warning.offline_window_seven_days',
 };
 
+export const ROTATION_PHASE_KEYS = {
+  'preparing': 'rotation.progress.preparing',
+  'offered': 'rotation.progress.offered',
+  'moved': 'rotation.progress.moved',
+  'window_closed': 'rotation.progress.window_closed',
+  'cancelled': 'rotation.progress.cancelled',
+  'retired': 'rotation.progress.retired',
+  'moved_retired': 'rotation.progress.moved_retired',
+  'unknown': 'rotation.progress.unknown',
+};
+
+export const ROTATION_ACTION_KEYS = {
+  'cancel': 'rotation.action.cancel',
+  'retire': 'rotation.action.retire',
+  'again': 'rotation.action.again',
+};
+
+export const FOLLOW_KEYS = {
+  'followed': 'rotation.followed',
+  'refused': 'rotation.follow_refused',
+};
+
 export const ERROR_KEYS = {
   'message_too_large': 'error.message_too_large',
   'nesting_too_deep': 'error.nesting_too_deep',
