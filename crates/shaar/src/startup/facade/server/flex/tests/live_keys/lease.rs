@@ -21,7 +21,7 @@ use crate::network::ForwardError;
 use crate::startup::facade::tests::composed::local_transit_listener_seed;
 use crate::startup::facade::tests::direct::{WAIT, exchange, loopback, pong_handler};
 use crate::startup::facade::{
-    AddressError, AllowList, Client, Network, NetworkSpec, ProgramBudget, RunningClient,
+    AddressError, AllowList, Client, Network, NetworkSpec, Peer, ProgramBudget, RunningClient,
     RunningServer, SdkError, Server, ServerBuilder, ServiceStream,
 };
 use crate::startup::{StartupError, YggStartFailure};
@@ -328,7 +328,7 @@ async fn second_composed_same_key_is_refused_by_the_lease_not_ygg() {
 }
 
 #[tokio::test]
-async fn lease_held_until_drain_then_released() {
+async fn lease_is_held_while_stopping_and_free_after_wait() {
     let (ready_tx, mut ready_rx) = tokio::sync::mpsc::channel(1);
     let mut server = start_direct(
         direct_builder(0x40, &[lease_key(0x41)])
@@ -545,5 +545,50 @@ async fn restart_after_wait_succeeds_twenty_times_without_sleep() {
     let server = start_pong(0x90, &[lease_key(0x91)]).await;
     shutdown_server(server).await;
     let restarted = start_pong(0x90, &[lease_key(0x91)]).await;
+    shutdown_server(restarted).await;
+}
+
+#[tokio::test]
+async fn run_and_peer_refuse_a_key_that_is_live() {
+    let server = start_pong(0xA0, &[]).await;
+    for with_sink in [false, true] {
+        let mut builder = pong_builder(0xA0, &[]);
+        if with_sink {
+            builder = builder.log_sink(|_: &str| {});
+        }
+        let run = builder
+            .build()
+            .expect("the Server builds")
+            .run(std::future::pending());
+        let outcome = timeout(WAIT, run).await.expect("the refusal is immediate");
+        assert!(
+            matches!(outcome, Err(SdkError::Address(AddressError::KeyInUse))),
+            "sink {with_sink}: {outcome:?}"
+        );
+    }
+    let peer = Peer::start(pong_builder(0xA0, &[]).build().expect("the Server builds"));
+    let outcome = timeout(WAIT, peer).await.expect("the refusal is immediate");
+    assert!(
+        matches!(outcome, Err(SdkError::Address(AddressError::KeyInUse))),
+        "{outcome:?}"
+    );
+    shutdown_server(server).await;
+}
+
+#[tokio::test]
+async fn a_sink_free_run_holds_the_key_until_it_is_dropped() {
+    let mut run = Box::pin(
+        pong_builder(0xA2, &[])
+            .build()
+            .expect("the Server builds")
+            .run(std::future::pending()),
+    );
+    let polled = run
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()));
+    assert!(polled.is_pending(), "{polled:?}");
+    assert_key_in_use(pong_builder(0xA2, &[]));
+    drop(run);
+    let restarted = start_pong(0xA2, &[]).await;
     shutdown_server(restarted).await;
 }

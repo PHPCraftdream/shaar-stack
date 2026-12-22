@@ -312,7 +312,8 @@ where
 }
 
 /// The test-only three-argument admission; all existing test callers keep
-/// this signature, and production starts call [`spawn_with_role`].
+/// this signature; production starts call [`spawn_with_role`] or
+/// [`spawn_with_role_guard`].
 #[cfg(test)]
 pub(super) async fn spawn<R, B, F>(
     name: &str,
