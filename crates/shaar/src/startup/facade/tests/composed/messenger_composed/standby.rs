@@ -39,7 +39,7 @@ async fn a_first_dial_with_an_unreachable_dht_stands_by_and_later_goes_native() 
     const B: u8 = 211;
     let (mut bootstrap, bootstrap_address) = bootstrap_loopback().await;
     let (transit, transit_port) = super::super::local_transit_listener_seed(transit_seed(60)).await;
-    let (b_probe, _b_signal) = Probe::new(None);
+    let (b_probe, mut b_signal) = Probe::new(None);
     let b_server = composed_server_in(
         Fallback::Standby,
         B,
@@ -79,6 +79,9 @@ async fn a_first_dial_with_an_unreachable_dht_stands_by_and_later_goes_native() 
     assert_eq!(opened.path(), StreamPath::YggdrasilStandby);
     let payload: &[u8] = b"no record yet";
     assert_reply(&exchange(opened, payload).await, key(A), payload);
+    // B's handler signals each stream into a bounded channel before it reads: every exchange
+    // takes its signal, or a later handler waits for room and never answers.
+    assert_eq!(b_signal.try_recv().ok(), Some(key(A)), "B served it");
 
     // The DHT answers again: a later lookup of the lane finds the record.
     let native = async {
@@ -89,6 +92,7 @@ async fn a_first_dial_with_an_unreachable_dht_stands_by_and_later_goes_native() 
                 .expect("the lane serves");
             let path = opened.path();
             assert_reply(&exchange(opened, payload).await, key(A), payload);
+            assert_eq!(b_signal.try_recv().ok(), Some(key(A)), "B served it");
             if path == StreamPath::Native {
                 break;
             }
