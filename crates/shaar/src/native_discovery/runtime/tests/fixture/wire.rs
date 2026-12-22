@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #![forbid(unsafe_code)]
 
+use super::recv_past_reset;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use tokio::net::UdpSocket;
@@ -77,9 +78,7 @@ impl LoopbackPeer {
     ) {
         loop {
             let mut packet = [0; MAX_PACKET];
-            let (length, source) = self
-                .socket
-                .recv_from(&mut packet)
+            let (length, source) = recv_past_reset(&self.socket, &mut packet)
                 .await
                 .expect("owned KRPC receive");
             assert!(
@@ -196,9 +195,7 @@ impl LoopbackPeer {
     pub(crate) async fn capture_get(&mut self, target: n0_mainline::Id) -> (SocketAddr, Vec<u8>) {
         loop {
             let mut packet = [0; MAX_PACKET];
-            let (length, source) = self
-                .socket
-                .recv_from(&mut packet)
+            let (length, source) = recv_past_reset(&self.socket, &mut packet)
                 .await
                 .expect("receive query");
             let parsed: Value = serde_bencode::from_bytes(&packet[..length]).expect("bounded KRPC");
@@ -331,7 +328,9 @@ impl LoopbackPeer {
         context: &'static str,
     ) -> (SocketAddr, Vec<u8>, Vec<u8>, Option<n0_mainline::Id>) {
         let mut packet = [0; MAX_PACKET];
-        let (length, source) = self.socket.recv_from(&mut packet).await.expect(context);
+        let (length, source) = recv_past_reset(&self.socket, &mut packet)
+            .await
+            .expect(context);
         let parsed: Value = serde_bencode::from_bytes(&packet[..length]).expect("bounded KRPC");
         assert_eq!(bytes_field(&parsed, b"y"), Some(b"q".as_slice()));
         let transaction = bytes_field(&parsed, b"t").expect("transaction id").to_vec();
@@ -463,7 +462,9 @@ impl LoopbackPeer {
         let deadline = tokio::time::Instant::now() + duration;
         loop {
             let mut packet = [0; MAX_PACKET];
-            match tokio::time::timeout_at(deadline, self.socket.recv_from(&mut packet)).await {
+            match tokio::time::timeout_at(deadline, recv_past_reset(&self.socket, &mut packet))
+                .await
+            {
                 Err(_) => return,
                 Ok(Err(error)) => panic!("loopback no-PUT observation failed: {error}"),
                 Ok(Ok((length, source))) => {
@@ -493,7 +494,7 @@ impl LoopbackPeer {
         loop {
             let mut packet = [0; MAX_PACKET];
             let Ok(Ok((length, source))) =
-                tokio::time::timeout(quiet, self.socket.recv_from(&mut packet)).await
+                tokio::time::timeout(quiet, recv_past_reset(&self.socket, &mut packet)).await
             else {
                 return;
             };
@@ -567,9 +568,7 @@ impl LoopbackPeer {
         let mut captured = Vec::with_capacity(count);
         while captured.len() < count {
             let mut packet = [0; MAX_PACKET];
-            let (length, source) = self
-                .socket
-                .recv_from(&mut packet)
+            let (length, source) = recv_past_reset(&self.socket, &mut packet)
                 .await
                 .expect("receive Mainline datagram");
             assert!(length <= MAX_PACKET);

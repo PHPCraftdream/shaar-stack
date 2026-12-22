@@ -56,5 +56,20 @@ fn rank(client_key: &[u8; 32], port: u16) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+/// Windows reports a datagram sent to a closed port on a later receive of the sending socket. Test
+/// doubles outlive the peers they answer, so they read past that report.
+#[cfg(test)]
+pub(crate) async fn recv_past_reset(
+    socket: &tokio::net::UdpSocket,
+    buffer: &mut [u8],
+) -> std::io::Result<(usize, std::net::SocketAddr)> {
+    loop {
+        match socket.recv_from(buffer).await {
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+            received => return received,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;

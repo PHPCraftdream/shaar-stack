@@ -398,9 +398,6 @@ async fn punch_exchange_establishes_the_direct_path_and_ygg_payload_stays_zero()
         probe_claim_free(PUNCH_SERVICE, "service identity claim released").await;
         probe_claim_free(PUNCH_CLIENT, "client identity claim released").await;
         probe_claim_free(PUNCH_TRANSIT, "transit identity claim released").await;
-
-        // Reset the fake-NAT seam of this server.
-        set_punch_candidates_for_tests(server_native.port(), Vec::new());
     })
     .await
     .expect("punch role acceptance completes within its budget");
@@ -590,7 +587,6 @@ async fn punch_channels_follow_the_fallback_places() {
         transit.close().await.expect("transit closes");
         probe_claim_free(PLACES_SERVICE, "service identity claim released").await;
         probe_claim_free(PLACES_TRANSIT, "transit identity claim released").await;
-        set_punch_candidates_for_tests(port, Vec::new());
     })
     .await
     .expect("fallback place punch case completes within its budget");

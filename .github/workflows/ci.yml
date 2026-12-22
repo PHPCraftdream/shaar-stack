@@ -576,7 +576,7 @@ jobs:
         run: |
           set -euo pipefail
           log="$RUNNER_TEMP/shaar-test.log"
-          if cargo test --workspace --locked --features shaar/peer-probe >"$log" 2>&1; then
+          if cargo test --workspace --locked --features shaar/peer-probe --no-fail-fast >"$log" 2>&1; then
             status=0
           else
             status=$?
