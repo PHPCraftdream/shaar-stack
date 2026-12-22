@@ -301,8 +301,7 @@ impl Allowlist {
     ) -> bool {
         let mut table = self.rotation_table();
         match table.rotations.0.get_mut(contact) {
-            Some(slot)
-                if matches!(&slot.state, State::Confirming(held) if Arc::ptr_eq(held, flight)) =>
+            Some(slot) if matches!(&slot.state, State::Confirming(held) if Arc::ptr_eq(held, flight)) =>
             {
                 slot.state = if confirmed {
                     State::Moved

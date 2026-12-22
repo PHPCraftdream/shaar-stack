@@ -14,8 +14,8 @@ use futures::FutureExt;
 
 use crate::identity::{Identity, PeerKey};
 use crate::network::{
-    Acceptance, Allowlist, Answer, AnswerFuture, Confirmation, Flight, Gone, Request, RotationAnswers,
-    RotationOffer, RotationPhase,
+    Acceptance, Allowlist, Answer, AnswerFuture, Confirmation, Flight, Gone, Request,
+    RotationAnswers, RotationOffer, RotationPhase,
 };
 use crate::startup::facade::SdkError;
 
@@ -209,13 +209,9 @@ impl Desk {
             return Answer::WindowClosed;
         }
         let not_after = now.saturating_add(self.validity).min(offer.window_end);
-        let proof = self.identity.rotate_to(
-            &offer.target,
-            &contact,
-            offer.rotation_id,
-            now,
-            not_after,
-        );
+        let proof =
+            self.identity
+                .rotate_to(&offer.target, &contact, offer.rotation_id, now, not_after);
         proof.map_or(Answer::Refused, |proof| Answer::Proof(proof.to_bytes()))
     }
 

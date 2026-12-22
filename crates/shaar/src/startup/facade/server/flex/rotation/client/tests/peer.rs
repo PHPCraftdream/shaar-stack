@@ -89,10 +89,7 @@ async fn a_target_that_is_not_reached_or_denies_us_gets_no_acceptance_sent() {
     control.offer_rotation(cl_key(ME), first).expect("offered");
     let rotation = offered(&me, at(&old)).await;
     let denied = accept(&me, &rotation, at(&old), at(&denying)).await;
-    assert!(
-        failed(&denied, RotationFailure::TargetDenied),
-        "{denied:?}"
-    );
+    assert!(failed(&denied, RotationFailure::TargetDenied), "{denied:?}");
     assert_eq!(
         control.rotation(&cl_key(ME)),
         Some((first, RotationPhase::Offered))

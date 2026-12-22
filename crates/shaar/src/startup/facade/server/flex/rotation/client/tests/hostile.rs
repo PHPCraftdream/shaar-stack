@@ -86,13 +86,7 @@ async fn an_answer_is_judged_before_the_program_sees_it() {
     const OTHER: u8 = 63;
     let now = unix_now();
     let for_another = cl_identity(OLD)
-        .rotate_to(
-            &cl_key(TARGET),
-            &cl_key(OTHER),
-            [1; 16],
-            now,
-            now + 60,
-        )
+        .rotate_to(&cl_key(TARGET), &cl_key(OTHER), [1; 16], now, now + 60)
         .expect("a genuine proof for another contact");
     let me = peer_of(ME, OLD).await;
 

@@ -86,8 +86,7 @@ impl Fixture {
     }
 
     fn with_validity(hook: impl RotationConfirm, validity: Duration) -> Self {
-        let table =
-            Allowlist::live(&[key(A), key(B)], 4, key(SERVER), None).expect("table builds");
+        let table = Allowlist::live(&[key(A), key(B)], 4, key(SERVER), None).expect("table builds");
         let clock = Arc::new(AtomicU64::new(NOW));
         let read = Arc::clone(&clock);
         let desk = Desk::new(
@@ -132,7 +131,9 @@ impl Fixture {
     }
 
     fn phase(&self, contact: u8) -> Option<RotationPhase> {
-        self.table.rotation_of(&key(contact)).map(|(_, phase)| phase)
+        self.table
+            .rotation_of(&key(contact))
+            .map(|(_, phase)| phase)
     }
 
     /// Accepts with the held hook answering `decision`.

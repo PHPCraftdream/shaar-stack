@@ -91,11 +91,7 @@ fn each_hostile_proof_is_refused_by_its_own_check() {
             RotationError::BadLength,
         ),
         ("one byte long", longer, RotationError::BadLength),
-        (
-            "target is no key",
-            no_point.to_vec(),
-            RotationError::BadKey,
-        ),
+        ("target is no key", no_point.to_vec(), RotationError::BadKey),
         (
             "issued by another key",
             foreign.to_vec(),
