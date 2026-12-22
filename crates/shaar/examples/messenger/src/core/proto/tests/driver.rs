@@ -182,10 +182,10 @@ async fn full_duplex_drivers_finish_a_full_outbox_over_a_tiny_duplex_buffer() {
         assert_eq!(b.outbox_len(), 0);
         assert_eq!(a.outbox_bytes(), 0);
         assert_eq!(b.outbox_bytes(), 0);
-        while let Ok(event) = a_evt_rx.try_recv() {
+        if let Ok(event) = a_evt_rx.try_recv() {
             panic!("unexpected late A event: {event:?}");
         }
-        while let Ok(event) = b_evt_rx.try_recv() {
+        if let Ok(event) = b_evt_rx.try_recv() {
             panic!("unexpected late B event: {event:?}");
         }
     })
@@ -298,7 +298,7 @@ async fn refused_commands_are_reported_and_the_session_keeps_delivering() {
             "driver ended with Disconnected: {result:?}"
         );
         assert_eq!(a.outbox_len(), 256, "no acknowledgement arrived");
-        while let Ok(event) = evt_rx.try_recv() {
+        if let Ok(event) = evt_rx.try_recv() {
             panic!("unexpected late event: {event:?}");
         }
     })

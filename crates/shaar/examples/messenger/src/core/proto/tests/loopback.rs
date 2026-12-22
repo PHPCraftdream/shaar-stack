@@ -290,7 +290,7 @@ async fn two_peers_exchange_hello_multilingual_text_and_resend_without_duplicate
             "no duplicate or late A event after convergence: {event:?}"
         );
     }
-    while let Ok(event) = b_evt_rx2.try_recv() {
+    if let Ok(event) = b_evt_rx2.try_recv() {
         panic!("B received a duplicate text or unexpected event: {event:?}");
     }
     drop(conversation_b);

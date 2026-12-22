@@ -408,7 +408,7 @@ fn refuses_counts_above_the_bounds() {
     assert_eq!(decode_event(&text).unwrap_err(), ErrorCode::LimitExceeded);
 
     let warning = r#""shared_key""#;
-    let warnings = vec![warning; MAX_ROTATION_WARNINGS + 1].join(",");
+    let warnings = [warning; MAX_ROTATION_WARNINGS + 1].join(",");
     let text = format!(
         r#"{{"type":"rotation_preview","address_id":"a1","groups":[{{"target":"fresh","contacts":["c0"]}}],"warnings":[{warnings}]}}"#
     );
