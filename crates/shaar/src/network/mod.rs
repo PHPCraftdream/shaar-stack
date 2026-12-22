@@ -16,8 +16,7 @@ pub use admission::{Allowlist, Endpoint, KeyAccess, Limits};
 // The live allowlist mutations and their typed refusal (L3a/L3b) stay crate-private.
 pub(crate) use admission::AccessError;
 pub(crate) use admission::Refusal;
-#[cfg(test)]
-pub(crate) use session::MAX_SESSIONS_PER_KEY;
+pub use session::MAX_SESSIONS_PER_KEY;
 // Narrow crate-private re-export: the composed startup builds the custom-only
 // payload endpoint from the admitted bridge (a production consumer exists).
 pub(crate) use admission::ygg::YggEndpoint;

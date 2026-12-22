@@ -75,8 +75,8 @@ pub(in crate::network) struct Table {
 }
 
 impl Table {
-    /// Unregisters one live session id, idempotently; an id already drained
-    /// by a removal is a no-op.
+    /// Unregisters one session id, idempotently; for an id that a removal
+    /// revoked this frees its place.
     pub(in crate::network) fn unregister_session(&mut self, id: u64) {
         self.sessions.remove(id);
     }

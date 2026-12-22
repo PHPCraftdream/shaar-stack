@@ -4,7 +4,7 @@ use shaar::identity::PeerKey;
 use shaar::{
     config::{Fallback, ServerConfig, ServerOverrides},
     identity::Identity,
-    network::{Allowlist, Endpoint, Limits, NetworkError},
+    network::{Allowlist, Endpoint, Limits, MAX_SESSIONS_PER_KEY, NetworkError},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -58,14 +58,9 @@ async fn actual_loop_shutdown_joins_inflight_stream_and_releases_udp_bind() {
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
         let mut shutdown = Box::pin(async move { stop_rx.await.map_err(std::io::Error::other) });
         let loop_task = tokio::spawn(async move {
-            let result = super::super::server_loop(
-                &mut server,
-                target_addr,
-                1,
-                &mut shutdown,
-                "shaar-server",
-            )
-            .await;
+            let result =
+                super::server_loop(&mut server, target_addr, 1, &mut shutdown, "shaar-server")
+                    .await;
             server.close().await;
             result
         });
@@ -96,14 +91,9 @@ async fn actual_loop_denial_has_no_target_connection_and_capacity_recovers() {
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
         let mut shutdown = Box::pin(async move { stop_rx.await.map_err(std::io::Error::other) });
         let loop_task = tokio::spawn(async move {
-            let result = super::super::server_loop(
-                &mut server,
-                target_addr,
-                1,
-                &mut shutdown,
-                "shaar-server",
-            )
-            .await;
+            let result =
+                super::server_loop(&mut server, target_addr, 1, &mut shutdown, "shaar-server")
+                    .await;
             server.close().await;
             result
         });
@@ -189,6 +179,63 @@ async fn actual_loop_denial_has_no_target_connection_and_capacity_recovers() {
     })
     .await
     .expect("runtime admission deadline");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn actual_loop_holds_one_key_to_its_session_cap() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        // One slot beyond the cap: a refused session that kept it would starve the other key.
+        let limit = MAX_SESSIONS_PER_KEY + 1;
+        let mut server = endpoint(160, &[key(161), key(163)], limit).await;
+        let server_addr = server.local_addr();
+        // Never accepted: the backlog completes the dial of each stream.
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let mut shutdown = Box::pin(async move { stop_rx.await.map_err(std::io::Error::other) });
+        let loop_task = tokio::spawn(async move {
+            let result = super::server_loop(
+                &mut server,
+                target_addr,
+                limit,
+                &mut shutdown,
+                "shaar-server",
+            )
+            .await;
+            server.close().await;
+            result
+        });
+        let crowding = endpoint(161, &[], limit + 2).await;
+        let other = endpoint(163, &[], 1).await;
+
+        let mut held = Vec::new();
+        for _ in 0..MAX_SESSIONS_PER_KEY {
+            let session = crowding.connect(key(160), server_addr).await.unwrap();
+            let stream = session.open_stream().await.expect("below the cap");
+            held.push((session, stream));
+        }
+        let over = crowding.connect(key(160), server_addr).await.unwrap();
+        assert_eq!(over.closed().await, NetworkError::Closed, "over the cap");
+
+        let other_session = other.connect(key(160), server_addr).await.unwrap();
+        let other_stream = other_session
+            .open_stream()
+            .await
+            .expect("another key is served while one is at its cap");
+
+        // The pool is full: the loop accepts again only after the released task ended.
+        drop(held.pop());
+        let again = crowding.connect(key(160), server_addr).await.unwrap();
+        let again_stream = again.open_stream().await.expect("a released place");
+
+        stop_tx.send(()).unwrap();
+        assert!(loop_task.await.unwrap().is_ok());
+        drop((held, over, other_stream, other_session, again_stream, again));
+        crowding.close().await;
+        other.close().await;
+    })
+    .await
+    .expect("runtime session cap deadline");
 }
 
 #[test]

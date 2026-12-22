@@ -260,18 +260,30 @@ async fn one_key_holds_at_most_its_session_cap_and_every_release_frees_one_place
             .close(VarInt::from_u32(0), b"closed");
         assert!(matches!(register(capped), Err(Refusal::Full)));
 
-        // A removal drains the places; the late drop of a drained lease frees no other.
+        // A removal revokes the sessions, but their permits stay held until the leases
+        // drop: the returning key finds its places taken, and none of them is live.
         table.remove(capped, true).expect("a removal succeeds");
         table.allow(capped).expect("the key returns");
-        let fresh: Vec<_> = (0..MAX_SESSIONS_PER_KEY)
-            .map(|_| register(capped).expect("drained places are free"))
-            .collect();
+        assert!(held.iter().all(SessionLease::is_revoked));
+        assert_eq!(table.live_sessions_of(&capped), 0);
+        assert_eq!(table.live_session_count(), others.len());
+        assert!(
+            matches!(register(capped), Err(Refusal::Full)),
+            "no doubling"
+        );
+        drop(held.pop());
+        let returned = register(capped).expect("one revoked lease freed one place");
+        assert!(!returned.is_revoked());
+        assert!(matches!(register(capped), Err(Refusal::Full)));
+        assert_eq!(table.live_sessions_of(&capped), 1);
         drop(held);
+        let fresh: Vec<_> = (1..MAX_SESSIONS_PER_KEY)
+            .map(|_| register(capped).expect("the other places are free again"))
+            .collect();
         assert_eq!(table.live_sessions_of(&capped), MAX_SESSIONS_PER_KEY);
         assert!(matches!(register(capped), Err(Refusal::Full)));
 
-        drop(fresh);
-        drop(others);
+        drop((returned, fresh, others));
         assert_eq!(table.live_session_count(), 0);
         drop((dialed, accepted));
         server.close().await;

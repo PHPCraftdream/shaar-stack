@@ -9,15 +9,21 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
-use crate::network::{Allowlist, Limits, MAX_SESSIONS_PER_KEY, NetworkError, Origin};
+use crate::identity::Identity;
+use crate::network::{
+    AdmissionSlots, Allowlist, Handover, HitDirection, HitSink, Limits, MAX_SESSIONS_PER_KEY,
+    NetworkError, Origin, Session,
+};
+use crate::path::PathKind;
 use crate::startup::role::server::dispatch::ingress::Ingress;
 use crate::startup::role::server::dispatch::{
     AdmissionGate, Dispatcher, Rejection, ServicePlan, admit_or_reject,
 };
+use crate::startup::role::server_close::spawn_session_forced_path_loss_for_tests;
 
 use super::helpers::{
     WAIT, bound, bound_shared, dialed, dialed_shared, dispatch_one, echo_target, key_of, marked,
-    pong_handler, session_exchange,
+    pong_handler, session_exchange, udp_socket, wait_until,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -364,7 +370,7 @@ async fn per_key_session_cap() {
         (key_of(&server), key_of(&crowding), key_of(&other));
     // One slot beyond the cap: a refused session that kept its permit would starve `other`.
     let pool = Limits::new(MAX_SESSIONS_PER_KEY + 1).expect("limits build");
-    let dialer_limits = Limits::new(8).expect("limits build");
+    let dialer_limits = Limits::new(MAX_SESSIONS_PER_KEY + 4).expect("limits build");
     let mut server_endpoint = bound(&server, &[crowding_key, other_key], pool).await;
     let crowding_dialer = bound(&crowding, &[server_key], dialer_limits).await;
     let other_dialer = bound(&other, &[server_key], dialer_limits).await;
@@ -450,4 +456,177 @@ async fn per_key_session_cap() {
         .await
         .expect("the sessions end after the stop");
     assert_eq!(allow.live_session_count(), 0);
+}
+
+/// One real birthday-trial handover over loopback: the Server's session, over
+/// `server_slots`, and the Client's one.
+async fn delivered_hit(
+    server: &Identity,
+    client: &Identity,
+    server_slots: &AdmissionSlots,
+) -> (Session, Session) {
+    let (server_key, client_key) = (key_of(server).to_iroh(), key_of(client).to_iroh());
+    let limits = Limits::new(4).expect("limits build");
+    let (server_sink, mut accepted) = HitSink::channel(Handover::new(
+        server,
+        &[client_key],
+        limits,
+        server_slots.clone(),
+    ));
+    let (client_sink, mut dialed) = HitSink::channel(Handover::new(
+        client,
+        &[server_key],
+        limits,
+        AdmissionSlots::of(4),
+    ));
+    let (server_socket, server_address) = udp_socket().await;
+    let (client_socket, client_address) = udp_socket().await;
+    let (server_done, client_done) = tokio::join!(
+        server_sink.deliver(
+            server_socket,
+            client_address,
+            HitDirection::AcceptExpected(client_key),
+        ),
+        client_sink.deliver(
+            client_socket,
+            server_address,
+            HitDirection::Dial(server_key),
+        ),
+    );
+    assert!(server_done && client_done, "the hit handshake completes");
+    (
+        accepted.recv().await.expect("the Server hit arrives"),
+        dialed.recv().await.expect("the Client hit arrives"),
+    )
+}
+
+/// The close of a refused hit reached its Client: without it the Client would
+/// only learn by its idle timeout.
+async fn assert_told_of_the_refusal(client: &Session) {
+    assert_eq!(
+        timeout(WAIT, client.closed())
+            .await
+            .expect("the refused Client observes the end in time"),
+        NetworkError::Closed
+    );
+    assert_eq!(client.loss_token(), "peer-closed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_native_and_hit_pair_of_one_key_shares_its_cap_and_a_refused_hit_is_told_at_once() {
+    timeout(Duration::from_secs(120), async {
+        native_and_hit_pair(MAX_SESSIONS_PER_KEY - 2, true).await;
+        native_and_hit_pair(MAX_SESSIONS_PER_KEY - 1, false).await;
+    })
+    .await
+    .expect("the pair cases finish in time");
+}
+
+/// A key that already holds `held_before` places brings a native session, then a hit.
+async fn native_and_hit_pair(held_before: usize, hit_admitted: bool) {
+    let server = marked(0x24);
+    let client = marked(0x25);
+    let (server_key, client_key) = (key_of(&server), key_of(&client));
+    let limits = Limits::new(4).expect("limits build");
+    let slots = AdmissionSlots::of(2);
+    let mut native = bound_shared(&server, &[client_key], limits, slots.clone()).await;
+    let dialer = bound(&client, &[server_key], limits).await;
+    let allow = Allowlist::new(&[client_key]).expect("allowlist builds");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let dispatcher = Dispatcher::new(
+        &server,
+        &slots,
+        &allow,
+        ServicePlan::of_handler(pong_handler(calls)),
+        None,
+    );
+    let (hit_session, hit_client) = delivered_hit(&server, &client, &slots).await;
+    let (native_client, native_session) = dialed_shared(&mut native, &dialer, server_key).await;
+    // Stand-ins for the sessions the key already holds, dead ones included.
+    let held: Vec<_> = (0..held_before)
+        .map(|_| {
+            allow
+                .register(client_key, native_session.close_handle())
+                .ok()
+                .expect("a free place")
+        })
+        .collect();
+
+    let native_admitted =
+        admit_or_reject(&dispatcher, native_session).expect("the native session fits");
+    let admitted = admit_or_reject(&dispatcher, hit_session);
+    assert_eq!(admitted.is_some(), hit_admitted);
+    if hit_admitted {
+        assert_eq!(allow.live_sessions_of(&client_key), MAX_SESSIONS_PER_KEY);
+    } else {
+        assert!(slots.try_admit().is_ok(), "the permit is free at once");
+        assert_told_of_the_refusal(&hit_client).await;
+    }
+    drop((admitted, native_admitted, held, native_client, hit_client));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hit_resumed_at_the_session_cap_is_refused_and_its_client_is_told_at_once() {
+    timeout(Duration::from_secs(90), async {
+        let server = marked(0x26);
+        let client = marked(0x27);
+        let (server_key, client_key) = (key_of(&server), key_of(&client));
+        let slots = AdmissionSlots::of(1);
+        let (server_session, client_session) = delivered_hit(&server, &client, &slots).await;
+        let client_resume = client_session
+            .hit_resume()
+            .expect("the Client keeps its hit socket for a resume");
+        client_session.close();
+        let allow = Allowlist::new(&[client_key]).expect("allowlist builds");
+        // The other sessions of the key fill its cap; the lost one holds no place.
+        let held: Vec<_> = (0..MAX_SESSIONS_PER_KEY)
+            .map(|_| {
+                allow
+                    .register(client_key, server_session.close_handle())
+                    .ok()
+                    .expect("a free place")
+            })
+            .collect();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let dispatcher = Dispatcher::new(
+            &server,
+            &slots,
+            &allow,
+            ServicePlan::of_handler(pong_handler(Arc::clone(&calls))),
+            None,
+        );
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let mut serving = JoinSet::new();
+        let parked = Arc::new(AtomicUsize::new(0));
+        // The seam skips the first serve, so the task goes straight to the resume.
+        spawn_session_forced_path_loss_for_tests(
+            &mut serving,
+            PathKind::Native,
+            server_session,
+            dispatcher,
+            &stop_rx,
+            4,
+            Arc::clone(&parked),
+            watch::channel(0).0,
+        );
+        wait_until(WAIT, || parked.load(Ordering::SeqCst) == 1).await;
+        let resumed = timeout(
+            WAIT,
+            client_resume.open(HitDirection::Dial(server_key.to_iroh()), WAIT),
+        )
+        .await
+        .expect("the resume handshake completes in time")
+        .expect("the Client completes the resume handshake");
+        assert_told_of_the_refusal(&resumed).await;
+        timeout(WAIT, serving.join_next())
+            .await
+            .expect("the refused task ends in time")
+            .expect("one session task was dispatched")
+            .expect("the session task does not panic");
+        assert!(slots.try_admit().is_ok(), "the permit was released");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "no handler was reached");
+        assert_eq!(allow.live_sessions_of(&client_key), held.len());
+    })
+    .await
+    .expect("the refused resume case finishes in time");
 }

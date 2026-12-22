@@ -417,23 +417,41 @@ no handle to resume with, so it refuses a start-paused Server with
 
 #### Per-key session limit
 
-A Server, direct or composed, holds at most 4 live data sessions of one client
-key, counted over every path (native, Yggdrasil, hit and resumed sessions). The
-limit is fixed; control connections do not count, and another key is not
-affected. A further session is refused and no older one is replaced: it passes
-the handshake and is then closed at once, without the access-denied code, so
-the Client sees a closed connection (`NetworkError::Closed`), not a denial. The
-Server prints `shaar: ingress rejected a session over the live-session limit of
-its key`.
+A Server holds at most 8 live data sessions of one client key
+(`shaar::network::MAX_SESSIONS_PER_KEY`), counted over every path (native,
+Yggdrasil, hit and resumed sessions). This applies to a direct or composed SDK
+Server and to the command-line Server, its direct-only mode included. It does
+**not** apply to the public `Endpoint::accept` with `Session::serve`: an
+application that serves sessions this way bounds them itself.
 
-Everything that runs under one key shares these places: a composed `standby`
-Client can hold two (native and Yggdrasil), a Direct Client one. So two
-`standby` Clients or four Direct Clients of one key fit; a third `standby` or a
-fifth Direct one is refused. A session that lost its network keeps its place
-until its idle timeout (5 s for native and hit sessions, about 30 s for a
-Yggdrasil session), so a Client that returns after several losses may be
-refused for that long. A composed Client tries again under its path policy; a
-Direct Client ends and must be started again.
+The limit is fixed and control connections do not count. It concerns session
+places only: what one key holds there leaves the other keys their places, while
+pending handshakes and connections that still drain have bounds of their own,
+shared by all keys. A further session is refused and no older one is replaced:
+it passes the handshake and is then closed at once, without the access-denied
+code. A key that was removed with `CloseLive` and allowed again finds the
+places of its closing sessions taken until they end. An SDK Server prints
+`shaar: ingress rejected a session over the live-session limit of its key`; the
+direct-only command-line Server prints `rejected/failed session: over the
+live-session limit of its key` after its program name.
+
+Everything that runs under one key shares these places. A composed `standby`
+Client holds two (native and Yggdrasil) and for a moment three, the third being
+a hit session that nothing has taken yet; a Direct Client holds one. So two
+`standby` Clients or eight Direct Clients of one key fit.
+
+A session that lost its network keeps its place until the Server ends it,
+normally at its idle timeout (5 s for native and hit sessions, the transport
+default of about 30 s for a Yggdrasil session). It can hold the place longer
+while a signaling path of its connection still lives, or while all 16 of its
+stream workers are busy, because the Server may then not see the end of the
+connection until one of them finishes.
+
+A refused Client sees a closed connection, not a denial. A Direct Client starts
+and then ends with `NetworkError::Closed`. A Direct lane of a `Peer` reports
+`PeerError::PeerDown` although the other side answered. A composed Client dials
+again under its path policy; in `signal` mode repeated refusals spend its
+native attempts and it ends with `StartupError::Exhausted`.
 
 ### Rotating the contacts of an address
 
