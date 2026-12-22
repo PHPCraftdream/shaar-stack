@@ -72,6 +72,22 @@ fn child_name(test: &str) -> String {
     format!("startup::facade::runtime::tests::work::poll_gate_generation::{test}_child")
 }
 
+/// Runs until the stop, polled by a periodic tick: a root registers with the
+/// gate on its first poll AFTER its boot commit, and an idle one is never
+/// polled again.
+async fn tick_until_stopped(stop: Stop) {
+    let mut tick = tokio::time::interval(Duration::from_millis(10));
+    let stopped = stop.wait();
+    tokio::pin!(stopped);
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut stopped => break,
+            _ = tick.tick() => {}
+        }
+    }
+}
+
 /// A weighted Server that announces and runs until it is stopped: the
 /// old-generation witness (its live root keeps the first cell pinned).
 async fn start_witness() -> Running<()> {
@@ -83,18 +99,7 @@ async fn start_witness() -> Running<()> {
         },
         move |stop: Stop, mut ready: Ready<()>| async move {
             ready.announce(Ok(()));
-            // A periodic tick polls the root AFTER its boot commit, so it
-            // registers with the gate (an idle root would never re-poll).
-            let mut tick = tokio::time::interval(Duration::from_millis(10));
-            let stopped = stop.wait();
-            tokio::pin!(stopped);
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = &mut stopped => break,
-                    _ = tick.tick() => {}
-                }
-            }
+            tick_until_stopped(stop).await;
             Ok(())
         },
     )
@@ -172,7 +177,9 @@ async fn gate_parked_role_stages_and_settles_on_the_reset_generation_child() {
                 let after = work::service_total();
                 set_test_clock(None);
                 let _ = delta_tx.send(after - before);
-                stop.wait().await;
+                // The run signal may be read by the poll that began before
+                // the boot commit, so the root needs a later one.
+                tick_until_stopped(stop).await;
                 Ok(())
             },
         )
