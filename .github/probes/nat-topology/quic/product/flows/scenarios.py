@@ -11,6 +11,7 @@ sys.path.insert(0, str(HERE.parent / "runtime"))
 import configs  # noqa: E402
 import contract  # noqa: E402
 import dynamic  # noqa: E402
+import peer  # noqa: E402
 import perturb  # noqa: E402
 import worker  # noqa: E402
 
@@ -149,4 +150,4 @@ def chain_loss(run):
 
 FLOWS = {"single": single, "failover": failover, "denied-key": denied_key, "hole": perturb.hole, "switch": perturb.switch,
          "ipv6": perturb.ipv6, "outage-recovery": perturb.outage_recovery, "relay-full": perturb.relay_full,
-         "chain-loss": chain_loss}
+         "chain-loss": chain_loss, "peer": peer.added}

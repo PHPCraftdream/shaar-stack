@@ -10,6 +10,7 @@ sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE.parent / "runtime"))
 import contract  # noqa: E402
 import natprobe  # noqa: E402
+import peer  # noqa: E402
 
 OBSERVE_NAMES = ("outside_fwd", "outside_out", "udp53", "tcp443")
 
@@ -504,6 +505,10 @@ def verify_class(spec, result, counters):
         relay_full(result)
     elif net == "recover":
         recover(result)
+    elif net == "peer":
+        nat_mapping(result, spec["nat"])
+        punch_control(result)
+        peer.verdict(counters, result)
     else:
         raise ValueError("unreviewed case class")
     if spec.get("flow") in ("hole", "switch"):
