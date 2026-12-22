@@ -1,4 +1,4 @@
-//! The scripted network behind gates that hold a start or a toggle back.
+//! The scripted network and the key store behind gates that hold their calls back.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
@@ -9,9 +9,10 @@ use shaar::{AccessError, AllowList, ControlError, PeerKey, SdkError, ServingStat
 use tokio::io::DuplexStream;
 use tokio::sync::watch;
 
+use crate::core::contacts::KeyLabel;
 use crate::core::proto::Dialer;
 use crate::runtime::Runtime;
-use crate::runtime::data::{MemoryClock, MemoryPicker};
+use crate::runtime::data::{KeyStore, MemoryClock, MemoryPicker, StoreError};
 use crate::runtime::net::{Host, Inbox, Net};
 use crate::runtime::tests::scripted::{Call, ScriptHost, ScriptNet};
 use crate::runtime::tests::{App, TestJournal, TestKeys, lock};
@@ -46,10 +47,15 @@ impl Gate {
 #[derive(Clone, Default)]
 pub(super) struct GatedNet {
     pub(super) inner: ScriptNet,
+    /// Holds the key store back, before `Net::start` is called.
+    pub(super) loads: Gate,
     pub(super) starts: Gate,
     pub(super) toggles: Gate,
+    pub(super) joins: Gate,
     /// While true, a toggle and a join fail.
     pub(super) broken: Arc<AtomicBool>,
+    /// While true, a start, a toggle and a join panic.
+    pub(super) panics: Arc<AtomicBool>,
     /// The status of every host started and not joined.
     hosts: Arc<Mutex<HashMap<PeerKey, watch::Receiver<ServingState>>>>,
     /// The allow list of the last start of each key.
@@ -77,9 +83,14 @@ impl GatedNet {
         self.inner.calls()
     }
 
+    fn may_panic(&self) {
+        assert!(!self.panics.load(SeqCst), "the scripted panic");
+    }
+
     /// Waits for the gate of a toggle, then fails it when the network is broken.
     async fn toggle_gate(&self) -> Result<(), ControlError> {
         self.toggles.pass().await;
+        self.may_panic();
         if self.broken.load(SeqCst) {
             return Err(ControlError::State(ServingState::Starting));
         }
@@ -105,6 +116,7 @@ impl Net for GatedNet {
         let key = PeerKey::of(&identity);
         lock(&self.admitted).insert(key, allow.keys().to_vec());
         self.starts.pass().await;
+        self.may_panic();
         let inner = self
             .inner
             .start(identity, allow, start_paused, inbox)
@@ -164,7 +176,9 @@ impl Host for GatedHost {
     }
 
     async fn join(self) -> Result<(), SdkError> {
+        self.net.joins.pass().await;
         lock(&self.net.hosts).remove(&self.key);
+        self.net.may_panic();
         self.inner.join().await?;
         if self.net.broken.load(SeqCst) {
             return Err(SdkError::Closed);
@@ -173,10 +187,35 @@ impl Host for GatedHost {
     }
 }
 
+/// The key store of a case behind the gate of loads.
+struct GatedKeys {
+    inner: Arc<TestKeys>,
+    loads: Gate,
+}
+
+impl KeyStore for GatedKeys {
+    async fn create(&self) -> Result<(KeyLabel, Identity), StoreError> {
+        self.inner.create().await
+    }
+
+    async fn load(&self, label: &KeyLabel) -> Result<Identity, StoreError> {
+        self.loads.pass().await;
+        self.inner.load(label).await
+    }
+
+    async fn delete(&self, label: &KeyLabel) -> Result<(), StoreError> {
+        self.inner.delete(label).await
+    }
+}
+
 pub(super) fn boot(net: &GatedNet, keys: Arc<TestKeys>, journal: Arc<TestJournal>) -> App {
+    let store = GatedKeys {
+        inner: Arc::clone(&keys),
+        loads: net.loads.clone(),
+    };
     let handle = Runtime::start(
         net.clone(),
-        Arc::clone(&keys),
+        store,
         Arc::clone(&journal),
         MemoryPicker::default(),
         MemoryClock::default(),
