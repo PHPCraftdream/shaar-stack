@@ -13,8 +13,8 @@ use shaar::PeerKey;
 use super::{App, TestJournal, TestKeys, lock, settle, within};
 use crate::bridge::{
     Action, AddressId, AddressState, AddressView, AddressesView, ContactId, ContactState,
-    ContactView, ContactsView, DisplayName, ErrorCode, Event, EventBody, Fingerprint, Grouping,
-    MessageId, MessageText, RequestId, ShareCodeText,
+    ContactView, ContactsView, DisplayName, ErrorCode, Event, EventBody, Fingerprint, MessageId,
+    MessageText, RequestId,
 };
 use crate::core::contacts::{self, ConversationId};
 use crate::core::share::to_picture;
@@ -323,47 +323,6 @@ fn contact_id() -> ContactId {
 
 fn message_id() -> MessageId {
     MessageId::new(&"0".repeat(32)).expect("the id is valid")
-}
-
-#[tokio::test(start_paused = true)]
-async fn contacts_and_sharing_are_not_supported_yet() {
-    let address_id = page_id("1");
-    let code = ShareCodeText::new("shaar-x").expect("the text is valid");
-    unsupported(vec![
-        Action::ShareExport {
-            address_id: address_id.clone(),
-        },
-        Action::ShareImport { code: code.clone() },
-        Action::SharePickPicture,
-        Action::ContactAdd {
-            address_id: address_id.clone(),
-            code,
-            name: named("Bob"),
-        },
-        Action::ContactRename {
-            address_id: address_id.clone(),
-            contact_id: contact_id(),
-            name: named("Bob"),
-        },
-        Action::ContactAccept {
-            address_id: address_id.clone(),
-            contact_id: contact_id(),
-        },
-        Action::ContactBlock {
-            address_id: address_id.clone(),
-            contact_id: contact_id(),
-        },
-        Action::ContactRemove {
-            address_id: address_id.clone(),
-            contact_id: contact_id(),
-        },
-        Action::RotationPreview {
-            address_id,
-            chosen: vec![contact_id()],
-            grouping: Grouping::PerContact,
-        },
-    ])
-    .await;
 }
 
 #[tokio::test(start_paused = true)]

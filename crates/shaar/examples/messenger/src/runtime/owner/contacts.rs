@@ -1,74 +1,539 @@
-//! The contacts of the addresses and the rotation preview.
+//! The contacts of the addresses, the keys their hosts admit, and the rotation preview.
+//!
+//! A host admits the keys of the accepted contacts of its address. A removal reaches the
+//! host at once, whether or not it can be saved; an admission only once it is saved.
 
-use super::output::Ticket;
+use std::collections::BTreeSet;
+
+use shaar::{AccessError, PeerKey, RotationBounds, RotationRequest, RotationTarget, plan_rotation};
+
+use super::output::{Reply, Ticket};
 use super::{Env, Owner};
-use crate::bridge::{self, ErrorCode, Grouping, ShareCodeText};
+use crate::bridge::{
+    self, ErrorCode, EventBody, Grouping, RotationGroupView, RotationPreviewView,
+    RotationTargetCode, RotationWarning, ShareCodeText,
+};
 use crate::core::DisplayName;
-use crate::core::state::Model;
+use crate::core::contacts::{ContactId, ConversationId, TrustState};
+use crate::core::state::{AddressId, Command, Model};
+use crate::runtime::data::{Record, StoreError};
+use crate::runtime::errors::preview;
+use crate::runtime::net::Host;
 
 /// What the owner keeps about contacts beside the model.
-pub(super) struct ContactsState;
+pub(super) struct ContactsState {
+    /// Most keys one host admits.
+    key_capacity: usize,
+    /// The id of the next new contact, above every id used in this run.
+    next_contact: u64,
+    /// Likewise for its conversation.
+    next_conversation: u64,
+}
 
 impl ContactsState {
+    pub(super) fn new(key_capacity: usize) -> Self {
+        Self {
+            key_capacity,
+            next_contact: 1,
+            next_conversation: 1,
+        }
+    }
+
     /// Takes what a loaded model fixes, such as the ids already used.
-    pub(super) fn load(&mut self, _model: &Model) {}
+    pub(super) fn load(&mut self, model: &Model) {
+        for address in model.addresses() {
+            for contact in model.contacts_of(address.id()) {
+                let contact_id = contact.id().get().saturating_add(1);
+                let conversation = contact.conversation().get().saturating_add(1);
+                self.next_contact = self.next_contact.max(contact_id);
+                self.next_conversation = self.next_conversation.max(conversation);
+            }
+        }
+    }
+}
+
+/// Every key a host of `address` admits.
+pub(super) fn admitted_keys(model: &Model, address: AddressId) -> impl Iterator<Item = PeerKey> {
+    model
+        .contacts_of(address)
+        .filter(|contact| contact.trust() == TrustState::Accepted)
+        .flat_map(|contact| contact.keys().keys().iter().copied())
 }
 
 impl<E: Env> Owner<E> {
     pub(super) fn add_contact(
         &mut self,
         ticket: Ticket,
-        _address: &bridge::AddressId,
-        _code: ShareCodeText,
-        _name: DisplayName,
+        address: &bridge::AddressId,
+        code: ShareCodeText,
+        name: DisplayName,
     ) {
-        self.output.fail(ticket, ErrorCode::Unsupported);
+        let added = self.added(address, &code, name);
+        self.answer_contacts(ticket, added);
     }
 
     pub(super) fn rename_contact(
         &mut self,
         ticket: Ticket,
-        _address: &bridge::AddressId,
-        _contact: &bridge::ContactId,
-        _name: DisplayName,
+        address: &bridge::AddressId,
+        contact: &bridge::ContactId,
+        name: DisplayName,
     ) {
-        self.output.fail(ticket, ErrorCode::Unsupported);
+        let renamed = self.renamed(address, contact, name);
+        self.answer_contacts(ticket, renamed);
     }
 
+    /// Also unblocks.
     pub(super) fn accept_contact(
         &mut self,
         ticket: Ticket,
-        _address: &bridge::AddressId,
-        _contact: &bridge::ContactId,
+        address: &bridge::AddressId,
+        contact: &bridge::ContactId,
     ) {
-        self.output.fail(ticket, ErrorCode::Unsupported);
+        let accepted = self.accepted(address, contact);
+        self.answer_contacts(ticket, accepted);
     }
 
     pub(super) fn block_contact(
         &mut self,
         ticket: Ticket,
-        _address: &bridge::AddressId,
-        _contact: &bridge::ContactId,
+        address: &bridge::AddressId,
+        contact: &bridge::ContactId,
     ) {
-        self.output.fail(ticket, ErrorCode::Unsupported);
+        let blocked = self.blocked(address, contact);
+        self.answer_contacts(ticket, blocked);
     }
 
     pub(super) fn remove_contact(
         &mut self,
         ticket: Ticket,
-        _address: &bridge::AddressId,
-        _contact: &bridge::ContactId,
+        address: &bridge::AddressId,
+        contact: &bridge::ContactId,
     ) {
-        self.output.fail(ticket, ErrorCode::Unsupported);
+        let removed = self.removed(address, contact);
+        self.answer_contacts(ticket, removed);
     }
 
+    /// Plans with the SDK's planner and changes nothing.
     pub(super) fn preview_rotation(
         &mut self,
         ticket: Ticket,
-        _address: &bridge::AddressId,
-        _chosen: Vec<bridge::ContactId>,
-        _grouping: Grouping,
+        address: &bridge::AddressId,
+        chosen: Vec<bridge::ContactId>,
+        grouping: Grouping,
     ) {
-        self.output.fail(ticket, ErrorCode::Unsupported);
+        match self.previewed(address, &chosen, grouping) {
+            Ok(view) => {
+                let body = EventBody::RotationPreview(view);
+                self.output.reply(ticket, Reply::Body(body));
+            }
+            Err(code) => self.output.fail(ticket, code),
+        }
+    }
+
+    /// Brings a host that has come up from the keys it was started with to the keys the
+    /// model admits now. Called once the host is in `hosts`.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the address lifecycle leaf calls it")
+    )]
+    pub(super) fn sync_host(&mut self, address: AddressId, started_with: &[PeerKey]) {
+        let now: BTreeSet<PeerKey> = admitted_keys(&self.model, address).collect();
+        let gone: Vec<PeerKey> = started_with
+            .iter()
+            .copied()
+            .filter(|key| !now.contains(key))
+            .collect();
+        self.shut_out(address, &gone);
+        let revision = self.revision;
+        self.after_durable(revision, move |owner: &mut Self, saved| {
+            if saved {
+                let keys: Vec<PeerKey> = admitted_keys(&owner.model, address).collect();
+                owner.let_in(address, &keys);
+            }
+        });
+    }
+
+    fn answer_contacts(&mut self, ticket: Ticket, done: Result<AddressId, ErrorCode>) {
+        match done {
+            Ok(address) => self.output.reply(ticket, Reply::Contacts(address)),
+            Err(code) => self.output.fail(ticket, code),
+        }
+    }
+
+    fn savable(&self) -> Result<(), ErrorCode> {
+        if self.can_save() {
+            Ok(())
+        } else {
+            Err((&StoreError::Failed).into())
+        }
+    }
+
+    /// The contact a command names, when it is on that address.
+    fn contact_on(
+        &self,
+        address: &bridge::AddressId,
+        contact: &bridge::ContactId,
+    ) -> Result<(AddressId, ContactId), ErrorCode> {
+        let address = AddressId::try_from(address)?;
+        if self.model.address(address).is_none() {
+            return Err(ErrorCode::UnknownAddress);
+        }
+        let contact = ContactId::try_from(contact)?;
+        match self.model.contact(contact) {
+            Some(found) if found.address() == address => Ok((address, contact)),
+            _ => Err(ErrorCode::UnknownContact),
+        }
+    }
+
+    /// A new contact is pending: nothing is admitted or dialed.
+    fn added(
+        &mut self,
+        address: &bridge::AddressId,
+        code: &ShareCodeText,
+        name: DisplayName,
+    ) -> Result<AddressId, ErrorCode> {
+        self.savable()?;
+        let address = AddressId::try_from(address)?;
+        let key =
+            PeerKey::from_share_code(code.as_str()).map_err(|error| ErrorCode::from(&error))?;
+        let command = Command::AddContact {
+            id: ContactId::new(self.contacts.next_contact),
+            address,
+            conversation: ConversationId::new(self.contacts.next_conversation),
+            name,
+            key,
+        };
+        // The model refuses an own key and a key another contact of the address holds.
+        self.model
+            .apply(command)
+            .map_err(|error| ErrorCode::from(&error))?;
+        self.contacts.next_contact = self.contacts.next_contact.saturating_add(1);
+        self.contacts.next_conversation = self.contacts.next_conversation.saturating_add(1);
+        self.commit();
+        Ok(address)
+    }
+
+    fn renamed(
+        &mut self,
+        address: &bridge::AddressId,
+        contact: &bridge::ContactId,
+        name: DisplayName,
+    ) -> Result<AddressId, ErrorCode> {
+        let (address, contact) = self.contact_on(address, contact)?;
+        let changes = self
+            .model
+            .apply(Command::RenameContact { contact, name })
+            .map_err(|error| ErrorCode::from(&error))?;
+        if !changes.is_empty() {
+            self.commit();
+        }
+        Ok(address)
+    }
+
+    fn accepted(
+        &mut self,
+        address: &bridge::AddressId,
+        contact: &bridge::ContactId,
+    ) -> Result<AddressId, ErrorCode> {
+        self.savable()?;
+        let (address, contact) = self.contact_on(address, contact)?;
+        // Capacity first: a host admits a bounded number of keys.
+        let more = self
+            .model
+            .contact(contact)
+            .filter(|found| found.trust() != TrustState::Accepted)
+            .map_or(0, |found| found.keys().key_count());
+        if more > 0
+            && admitted_keys(&self.model, address).count() + more > self.contacts.key_capacity
+        {
+            return Err(ErrorCode::LimitExceeded);
+        }
+        let trust = TrustState::Accepted;
+        let changes = self
+            .model
+            .apply(Command::SetTrust { contact, trust })
+            .map_err(|error| ErrorCode::from(&error))?;
+        if !changes.is_empty() {
+            self.commit();
+        }
+        let revision = self.revision;
+        self.after_durable(revision, move |owner: &mut Self, saved| {
+            // A block or a removal may have come while this waited.
+            let still = owner
+                .model
+                .contact(contact)
+                .is_some_and(|found| found.trust() == TrustState::Accepted);
+            if saved && still {
+                let keys = owner.keys_of(contact);
+                owner.let_in(address, &keys);
+                owner.wake_talk(contact);
+            }
+        });
+        Ok(address)
+    }
+
+    /// The conversation and its outbox stay.
+    fn blocked(
+        &mut self,
+        address: &bridge::AddressId,
+        contact: &bridge::ContactId,
+    ) -> Result<AddressId, ErrorCode> {
+        let (address, contact) = self.contact_on(address, contact)?;
+        let trust = TrustState::Blocked;
+        let changes = self
+            .model
+            .apply(Command::SetTrust { contact, trust })
+            .map_err(|error| ErrorCode::from(&error))?;
+        // Fail closed: the host first, also when the block cannot be saved.
+        let keys = self.keys_of(contact);
+        self.shut_out(address, &keys);
+        self.hush_talk(contact);
+        if !changes.is_empty() {
+            self.commit();
+        }
+        Ok(address)
+    }
+
+    fn removed(
+        &mut self,
+        address: &bridge::AddressId,
+        contact: &bridge::ContactId,
+    ) -> Result<AddressId, ErrorCode> {
+        let (address, contact) = self.contact_on(address, contact)?;
+        let Some(found) = self.model.contact(contact) else {
+            return Err(ErrorCode::UnknownContact);
+        };
+        let conversation = found.conversation();
+        let keys = self.keys_of(contact);
+        self.model
+            .apply(Command::RemoveContact { contact })
+            .map_err(|error| ErrorCode::from(&error))?;
+        self.shut_out(address, &keys);
+        self.forget_talk(contact);
+        self.output.forget_chat((address, contact));
+        // The contact and its history go as one revision.
+        let mut records = vec![Record::Model(self.model.snapshot())];
+        records.extend(self.history.remove(conversation));
+        self.append(records);
+        Ok(address)
+    }
+
+    fn keys_of(&self, contact: ContactId) -> Vec<PeerKey> {
+        self.model
+            .contact(contact)
+            .map_or_else(Vec::new, |found| found.keys().keys().to_vec())
+    }
+
+    /// Admits `keys` on the host of `address`, when one is up.
+    fn let_in(&mut self, address: AddressId, keys: &[PeerKey]) {
+        let Some(host) = self.lifecycle.hosts.get(&address) else {
+            return;
+        };
+        for &key in keys {
+            match host.allow(key) {
+                // A closed host admits nobody: its successor starts from the model.
+                Ok(()) | Err(AccessError::Closed) => {}
+                Err(error) => self.output.error((&error).into()),
+            }
+        }
+    }
+
+    /// Refuses `keys` on the host of `address` and closes the streams they dialed to it.
+    fn shut_out(&mut self, address: AddressId, keys: &[PeerKey]) {
+        let Some(host) = self.lifecycle.hosts.get(&address) else {
+            return;
+        };
+        for &key in keys {
+            match host.remove(key) {
+                Ok(()) | Err(AccessError::Closed | AccessError::UnknownKey) => {}
+                Err(error) => self.output.error((&error).into()),
+            }
+        }
+    }
+
+    fn previewed(
+        &self,
+        address: &bridge::AddressId,
+        chosen: &[bridge::ContactId],
+        grouping: Grouping,
+    ) -> Result<RotationPreviewView, ErrorCode> {
+        let address = AddressId::try_from(address)?;
+        let Some(source) = self.model.address(address) else {
+            return Err(ErrorCode::UnknownAddress);
+        };
+        let ids = chosen
+            .iter()
+            .map(ContactId::try_from)
+            .collect::<Result<Vec<_>, _>>()?;
+        let input = self
+            .model
+            .rotation_input(address, &ids)
+            .map_err(|error| preview(&error))?;
+        let (grouping, count) = match grouping {
+            Grouping::OneNewKey => (shaar::Grouping::OneNewKey, 1),
+            Grouping::PerContact => (shaar::Grouping::PerContact, ids.len()),
+            Grouping::Partition(groups) => {
+                let groups = groups
+                    .iter()
+                    .map(|group| self.current_keys(address, group))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let count = groups.len();
+                (shaar::Grouping::Partition(groups), count)
+            }
+        };
+        let targets = vec![RotationTarget::Fresh; count];
+        let request = RotationRequest {
+            source: source.key(),
+            contacts: input.contacts(),
+            chosen: input.chosen(),
+            grouping,
+            targets: &targets,
+            bounds: RotationBounds::DEFAULT,
+        };
+        let plan = plan_rotation(&request).map_err(|error| ErrorCode::from(&error))?;
+        let groups: Vec<RotationGroupView> = plan
+            .groups()
+            .iter()
+            .map(|group| RotationGroupView {
+                target: RotationTargetCode::Fresh,
+                contacts: group
+                    .contacts()
+                    .iter()
+                    .filter_map(|key| {
+                        let at = input.chosen().iter().position(|held| held == key)?;
+                        chosen.get(at).cloned()
+                    })
+                    .collect(),
+            })
+            .collect();
+        let mut warnings = Vec::new();
+        if groups.iter().any(|group| group.contacts.len() > 1) {
+            warnings.push(RotationWarning::SharedKey);
+        }
+        warnings.extend([
+            RotationWarning::OldKeyStaysValid,
+            RotationWarning::OfflineWindowSevenDays,
+        ]);
+        Ok(RotationPreviewView {
+            address_id: address.into(),
+            groups,
+            warnings,
+        })
+    }
+
+    /// The current keys of a group the page names.
+    fn current_keys(
+        &self,
+        address: AddressId,
+        group: &[bridge::ContactId],
+    ) -> Result<Vec<PeerKey>, ErrorCode> {
+        group
+            .iter()
+            .map(|member| {
+                let member = ContactId::try_from(member)?;
+                self.model
+                    .contact(member)
+                    .filter(|found| found.address() == address)
+                    .map(|found| found.keys().current())
+                    .ok_or(ErrorCode::UnknownContact)
+            })
+            .collect()
+    }
+}
+
+/// The owner without its loop, for the cases that need a host before the lifecycle leaf
+/// starts any.
+#[cfg(test)]
+pub(in crate::runtime) mod probe {
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+
+    use shaar::PeerKey;
+    use tokio::sync::{mpsc, watch};
+    use tokio::task::JoinSet;
+
+    use super::super::{
+        ContactsState, History, Lifecycle, MessagesState, Model, Output, Owner, QrKeys,
+        SessionsState, ShareState,
+    };
+    use crate::core::state::AddressId;
+    use crate::runtime::data::{Journal, KeyStore, MemoryClock, MemoryPicker, Revision};
+    use crate::runtime::net::Net;
+
+    type Seams<N, K, J> = (N, K, J, MemoryPicker, MemoryClock);
+
+    pub(in crate::runtime) struct Bench<N: Net, K: KeyStore, J: Journal> {
+        owner: Owner<Seams<N, K, J>>,
+        durable: watch::Receiver<Revision>,
+    }
+
+    impl<N: Net, K: KeyStore, J: Journal> Bench<N, K, J> {
+        /// An owner with what `journal` holds.
+        pub(in crate::runtime) async fn load(net: N, keys: K, journal: J) -> Self {
+            let (inbound, _) = mpsc::channel(1);
+            let (notes, _) = mpsc::channel(1);
+            let durable = journal.durable();
+            let saved = journal.load().await;
+            let contacts = ContactsState::new(net.key_capacity());
+            let mut owner: Owner<Seams<N, K, J>> = Owner {
+                model: Model::empty(),
+                history: History::default(),
+                output: Output::default(),
+                keys: Arc::new(keys),
+                qr: watch::Sender::new(QrKeys::new()),
+                journal,
+                revision: 0,
+                journal_lost: false,
+                loaded: false,
+                calls: JoinSet::new(),
+                gate: VecDeque::new(),
+                lifecycle: Lifecycle::new(net, inbound),
+                contacts,
+                share: ShareState::new(MemoryPicker::default()),
+                messages: MessagesState::new(MemoryClock::default()),
+                sessions: SessionsState::new(notes),
+            };
+            owner.load(saved);
+            Self { owner, durable }
+        }
+
+        /// Releases what is durable and takes every event that is owed.
+        pub(in crate::runtime) fn settle(&mut self) -> Vec<String> {
+            let saved = *self.durable.borrow_and_update();
+            if !self.owner.journal_lost && self.durable.has_changed().is_err() {
+                self.owner.lose_journal();
+            }
+            self.owner.release_gate(saved);
+            let owner = &mut self.owner;
+            std::iter::from_fn(|| owner.output.render(&owner.model, &owner.history)).collect()
+        }
+
+        pub(in crate::runtime) fn send(&mut self, command: &str) -> Vec<String> {
+            self.owner.command(command);
+            self.settle()
+        }
+
+        /// The keys a host of `address` would be started with now.
+        pub(in crate::runtime) fn admitted_keys(&self, address: AddressId) -> Vec<PeerKey> {
+            super::admitted_keys(&self.owner.model, address).collect()
+        }
+
+        /// Puts a host in place as if it had been up all along.
+        pub(in crate::runtime) fn host(&mut self, address: AddressId, host: N::Host) {
+            self.owner.lifecycle.hosts.insert(address, Arc::new(host));
+        }
+
+        /// A host that was started with `started_with` comes up now.
+        pub(in crate::runtime) fn arrive(
+            &mut self,
+            address: AddressId,
+            host: N::Host,
+            started_with: &[PeerKey],
+        ) -> Vec<String> {
+            self.host(address, host);
+            self.owner.sync_host(address, started_with);
+            self.settle()
+        }
     }
 }

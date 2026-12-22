@@ -34,7 +34,6 @@ pub(super) enum Reply {
     /// The addresses as they are when the answer is written.
     Addresses,
     /// The contacts of one address, likewise.
-    #[expect(dead_code, reason = "the contacts leaf answers with it")]
     Contacts(AddressId),
     /// A body made when the command was handled.
     Body(EventBody),
@@ -120,6 +119,13 @@ impl Output {
         self.states.retain(|(chat, _)| chat.0 != address);
         self.pages.retain(|chat| chat.0 != address);
         self.watched.retain(|chat| chat.0 != address);
+    }
+
+    /// Drops every mark of a conversation that is gone.
+    pub(super) fn forget_chat(&mut self, chat: Chat) {
+        self.states.retain(|(held, _)| *held != chat);
+        self.pages.remove(&chat);
+        self.watched.remove(&chat);
     }
 
     pub(super) fn has_work(&self) -> bool {

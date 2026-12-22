@@ -46,7 +46,6 @@ impl<E: Env> Owner<E> {
     pub(super) fn on_due(&mut self) {}
 
     /// A contact may have to be dialed: accepted, opened or with a new text.
-    #[expect(dead_code, reason = "the contacts and messages leaves call it")]
     pub(super) fn wake_talk(&mut self, _contact: ContactId) {}
 
     /// An address came up or resumed: its contacts may have to be dialed.
@@ -54,6 +53,10 @@ impl<E: Env> Owner<E> {
 
     /// The host of an address is about to be asked to stop: its walks and sessions end.
     pub(super) fn leave_address(&mut self, _address: AddressId) {}
+
+    /// A contact was blocked: its walk, session and dialed lane end; its conversation and
+    /// outbox stay.
+    pub(super) fn hush_talk(&mut self, _contact: ContactId) {}
 
     /// A contact was removed: what is kept for its conversation goes.
     pub(super) fn forget_talk(&mut self, _contact: ContactId) {}
