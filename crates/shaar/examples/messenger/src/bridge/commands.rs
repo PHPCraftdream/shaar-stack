@@ -83,6 +83,13 @@ pub enum Action {
         contact_id: ContactId,
         before: Option<MessageId>,
     },
+    /// The user has seen the conversation up to this message: it was the newest one, and
+    /// visible in the focused window. There is no answer on success.
+    ConversationRead {
+        address_id: AddressId,
+        contact_id: ContactId,
+        message_id: MessageId,
+    },
     /// Send a text message to a contact. The page chooses the id (16 random bytes as 32
     /// lowercase hexadecimal digits); repeating it does not send the text twice.
     SendText {
@@ -229,6 +236,16 @@ impl Serialize for Command {
                 map.serialize_entry("address_id", address_id)?;
                 map.serialize_entry("contact_id", contact_id)?;
             }
+            Action::ConversationRead {
+                address_id,
+                contact_id,
+                message_id,
+            } => {
+                map.serialize_entry("cmd", "conversation_read")?;
+                map.serialize_entry("address_id", address_id)?;
+                map.serialize_entry("contact_id", contact_id)?;
+                map.serialize_entry("message_id", message_id)?;
+            }
             Action::SendText {
                 address_id,
                 contact_id,
@@ -372,6 +389,14 @@ pub(crate) fn command_from_wire(value: WireValue) -> Result<Command, ErrorCode> 
                 contact_id: take_contact_id(&mut fields)?,
             }
         }
+        "conversation_read" => {
+            fields.deny_unknown(&["address_id", "contact_id", "message_id"])?;
+            Action::ConversationRead {
+                address_id: take_address_id(&mut fields)?,
+                contact_id: take_contact_id(&mut fields)?,
+                message_id: message_id_of(fields.take_string("message_id")?)?,
+            }
+        }
         "send_text" => {
             fields.deny_unknown(&["address_id", "contact_id", "message_id", "text"])?;
             Action::SendText {
@@ -490,6 +515,7 @@ pub(crate) fn validate_action(action: &Action) -> Result<(), ErrorCode> {
             chosen, grouping, ..
         } => (chosen, grouping),
         Action::SendText { message_id: id, .. }
+        | Action::ConversationRead { message_id: id, .. }
         | Action::ConversationPage {
             before: Some(id), ..
         } => return proto::MessageId::try_from(id).map(|_| ()),

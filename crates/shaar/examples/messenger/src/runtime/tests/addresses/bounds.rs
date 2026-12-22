@@ -1,0 +1,247 @@
+//! The queues of the runtime, what waits for the first page and the shutdown.
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering::SeqCst;
+
+use super::super::{App, TestJournal, TestKeys, lock, settle, within};
+use super::{contacts_of, create, listed, remove, rename, save, saved_addresses, stopped};
+use crate::bridge::{Action, ErrorCode, Event, EventBody, RequestId};
+use crate::core::state::{self, RunState};
+use crate::runtime::{INPUT_QUEUE, MAX_GATED_EFFECTS, MAX_QUEUED_REPLIES, OUTPUT_QUEUE};
+
+#[tokio::test(start_paused = true)]
+async fn nothing_is_written_before_the_first_page_ready() {
+    let keys = Arc::<TestKeys>::default();
+    let journal = Arc::<TestJournal>::default();
+    let model = saved_addresses(&keys, &[(1, "Home", RunState::Stopped)]).await;
+    save(&journal, &model);
+    let mut app = App::start(keys, journal);
+    app.handle
+        .submit(String::from("{"))
+        .expect("the input takes it");
+    app.send(create("Work"));
+    // Answers nobody waits for are dropped, so they never stop the input.
+    for _ in 0..2 * MAX_QUEUED_REPLIES {
+        app.send(rename("9", "Nobody"));
+        settle().await;
+    }
+    assert!(app.quiet().await.is_empty());
+
+    let (id, events) = app.ask(Action::PageReady).await;
+    assert_eq!(
+        events,
+        [
+            listed(id, vec![stopped("1", "Home"), stopped("2", "Work")]),
+            contacts_of("1", Vec::new()),
+            contacts_of("2", Vec::new()),
+            Event::push_error(ErrorCode::MalformedJson),
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_undecodable_text_is_an_error_without_an_id() {
+    let mut app = App::new();
+    app.ask(Action::PageReady).await;
+    app.handle
+        .submit(String::from("{"))
+        .expect("the input takes it");
+    assert_eq!(
+        app.quiet().await,
+        [Event::push_error(ErrorCode::MalformedJson)]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn waiting_errors_are_each_kept_once_and_at_most_eight() {
+    let mut app = App::new();
+    let texts = [
+        "x".repeat(70_000),
+        "[".repeat(10) + &"]".repeat(10),
+        String::from("{"),
+        String::from(r#"{"id":"a","id":"b"}"#),
+        String::from("[]"),
+        String::from("{}"),
+        String::from(r#"{"id":"","cmd":"page_ready"}"#),
+        String::from(r#"{"id":"a","cmd":"nope"}"#),
+        String::from(r#"{"id":"a","cmd":"page_ready","x":1}"#),
+    ];
+    for text in texts.iter().chain(&texts) {
+        app.handle.submit(text.clone()).expect("the input takes it");
+        settle().await;
+    }
+    let (_, events) = app.ask(Action::PageReady).await;
+    let kept = [
+        ErrorCode::MessageTooLarge,
+        ErrorCode::NestingTooDeep,
+        ErrorCode::MalformedJson,
+        ErrorCode::DuplicateKey,
+        ErrorCode::WrongType,
+        ErrorCode::MissingField,
+        ErrorCode::InvalidField,
+        ErrorCode::UnknownCommand,
+    ]
+    .map(Event::push_error);
+    assert_eq!(events[1..], kept);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unread_output_pauses_the_input() {
+    let mut app = App::new();
+    app.ask(Action::PageReady).await;
+    app.ask(create("Home")).await;
+    let mut accepted = Vec::new();
+    while let Some(id) = app.try_send(rename("1", &format!("n{}", accepted.len()))) {
+        accepted.push(id);
+        assert!(accepted.len() <= 200, "the input never pauses");
+        settle().await;
+    }
+    assert_eq!(
+        accepted.len(),
+        OUTPUT_QUEUE + MAX_QUEUED_REPLIES + INPUT_QUEUE
+    );
+
+    let events = app.quiet().await;
+    let answered: Vec<RequestId> = events
+        .iter()
+        .filter_map(|event| event.request_id.clone())
+        .collect();
+    assert_eq!(answered, accepted, "every command is answered, in order");
+    // A queued answer is written from the state of that moment: 48 renames were read.
+    assert_eq!(
+        events[OUTPUT_QUEUE],
+        listed(accepted[OUTPUT_QUEUE].clone(), vec![stopped("1", "n47")])
+    );
+    let (_, events) = app.ask(Action::PageReady).await;
+    assert_eq!(events.len(), 2, "the input is read again");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_page_gets_one_snapshot_and_no_backlog() {
+    let mut app = App::new();
+    app.ask(Action::PageReady).await;
+    for name in ["a", "b", "c"] {
+        app.ask(create(name)).await;
+    }
+    let mut last = None;
+    for _ in 0..200 {
+        last = Some(app.send(Action::PageReady));
+        settle().await;
+    }
+    let events = app.quiet().await;
+    assert_eq!(events.len(), OUTPUT_QUEUE + 4);
+    let all = vec![stopped("1", "a"), stopped("2", "b"), stopped("3", "c")];
+    assert_eq!(
+        events[OUTPUT_QUEUE..],
+        [
+            listed(last.expect("a page was loaded"), all),
+            contacts_of("1", Vec::new()),
+            contacts_of("2", Vec::new()),
+            contacts_of("3", Vec::new()),
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn calls_in_flight_bound_the_input_and_the_addresses_are_bounded() {
+    let mut app = App::new();
+    app.ask(Action::PageReady).await;
+    app.keys.open.send_replace(false);
+    let mut accepted = 0;
+    while app.try_send(create("Home")).is_some() {
+        accepted += 1;
+        assert!(accepted <= 200, "the input never pauses");
+        settle().await;
+    }
+    assert_eq!(accepted, MAX_QUEUED_REPLIES + INPUT_QUEUE);
+
+    app.keys.open.send_replace(true);
+    let events = app.quiet().await;
+    let answers = events.iter().filter(|event| event.request_id.is_some());
+    assert_eq!(answers.count(), accepted);
+    let refusals = events
+        .iter()
+        .filter(|event| event.body == EventBody::Error(ErrorCode::LimitExceeded));
+    assert_eq!(refusals.count(), accepted - state::MAX_ADDRESSES);
+    // No key is made for a refused address.
+    assert_eq!(app.keys.created.load(SeqCst), state::MAX_ADDRESSES);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_journal_that_falls_behind_pauses_the_input() {
+    let mut app = App::new();
+    app.ask(Action::PageReady).await;
+    app.journal.held.store(true, SeqCst);
+    for number in 1..=MAX_GATED_EFFECTS {
+        app.ask(create("Home")).await;
+        app.ask(remove(&number.to_string())).await;
+    }
+    let mut accepted = 0;
+    while app.try_send(Action::PageReady).is_some() {
+        accepted += 1;
+        assert!(accepted <= 200, "the input never pauses");
+        settle().await;
+    }
+    assert_eq!(accepted, INPUT_QUEUE);
+
+    app.journal.release();
+    assert!(!app.quiet().await.is_empty(), "the input is read again");
+    assert_eq!(lock(&app.keys.deleted).len(), MAX_GATED_EFFECTS);
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_finishes_a_call_in_flight_and_saves_its_result() {
+    let mut app = App::new();
+    app.ask(Action::PageReady).await;
+    app.keys.open.send_replace(false);
+    app.send(create("Home"));
+    settle().await;
+    assert_eq!(app.keys.created.load(SeqCst), 1, "the call is in flight");
+
+    let shutdown = tokio::spawn(app.handle.shutdown());
+    settle().await;
+    assert!(!shutdown.is_finished());
+    app.keys.open.send_replace(true);
+    within(shutdown).await.expect("the shutdown ends");
+    let saved = app.journal.saved().await.model.expect("a model is saved");
+    assert_eq!(saved.addresses.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_waits_until_everything_is_durable() {
+    let mut app = App::new();
+    app.ask(Action::PageReady).await;
+    app.journal.held.store(true, SeqCst);
+    app.ask(create("Home")).await;
+
+    let shutdown = tokio::spawn(app.handle.shutdown());
+    settle().await;
+    assert!(!shutdown.is_finished());
+    app.journal.release();
+    within(shutdown).await.expect("the shutdown ends");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dropped_handle_ends_the_owner_after_its_calls() {
+    let mut app = App::new();
+    app.ask(Action::PageReady).await;
+    app.keys.open.send_replace(false);
+    app.send(create("Home"));
+    settle().await;
+    let App {
+        handle,
+        keys,
+        journal,
+        ..
+    } = app;
+    drop(handle);
+    settle().await;
+    assert!(Arc::strong_count(&keys) > 1, "the call is waited for");
+
+    keys.open.send_replace(true);
+    settle().await;
+    assert_eq!(Arc::strong_count(&keys), 1);
+    assert_eq!(Arc::strong_count(&journal), 1);
+    let saved = journal.saved().await.model.expect("a model is saved");
+    assert_eq!(saved.addresses.len(), 1);
+}

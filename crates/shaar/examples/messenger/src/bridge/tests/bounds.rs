@@ -546,6 +546,114 @@ fn refuses_oversize_and_unbounded_output() {
 }
 
 #[test]
+fn the_read_mark_takes_exactly_its_fields_and_a_protocol_message_id() {
+    let command = |members: &str| format!(r#"{{"id":"r1","cmd":"conversation_read"{members}}}"#);
+    let address = r#","address_id":"a1""#;
+    let contact = r#","contact_id":"c1""#;
+    let message = r#","message_id":"00112233445566778899aabbccddeeff""#;
+    let whole = format!("{address}{contact}{message}");
+    assert!(decode_command(&command(&whole)).is_ok());
+
+    let extra = format!(r#"{whole},"before":"x""#);
+    assert_eq!(
+        decode_command(&command(&extra)).unwrap_err(),
+        ErrorCode::UnknownField
+    );
+    for members in [
+        format!("{contact}{message}"),
+        format!("{address}{message}"),
+        format!("{address}{contact}"),
+    ] {
+        assert_eq!(
+            decode_command(&command(&members)).unwrap_err(),
+            ErrorCode::MissingField,
+            "{members}"
+        );
+    }
+    let number = format!(r#"{address}{contact},"message_id":1"#);
+    assert_eq!(
+        decode_command(&command(&number)).unwrap_err(),
+        ErrorCode::WrongType
+    );
+    for id in [
+        "",
+        "m1",
+        "00112233445566778899aabbccddeef",
+        "00112233445566778899aabbccddeeff0",
+        "00112233445566778899AABBCCDDEEFF",
+    ] {
+        let members = format!(r#"{address}{contact},"message_id":"{id}""#);
+        assert_eq!(
+            decode_command(&command(&members)).unwrap_err(),
+            ErrorCode::InvalidField,
+            "{id}"
+        );
+    }
+    let unsendable = Command {
+        request_id: RequestId::new("r1").unwrap(),
+        action: Action::ConversationRead {
+            address_id: AddressId::new("a1").unwrap(),
+            contact_id: ContactId::new("c1").unwrap(),
+            message_id: MessageId::new("m1").unwrap(),
+        },
+    };
+    assert_eq!(
+        encode_command(&unsendable).unwrap_err(),
+        ErrorCode::InvalidField
+    );
+}
+
+#[test]
+fn the_state_update_takes_exactly_its_fields_within_their_bounds() {
+    let event = |members: &str| format!(r#"{{"type":"message_state"{members}}}"#);
+    let longest = "9".repeat(64);
+    let members = |id: &str| {
+        format!(r#","address_id":"{id}","contact_id":"{id}","message_id":"{id}","state":"read""#)
+    };
+    assert!(decode_event(&event(&members(&longest))).is_ok());
+    for id in [String::new(), "9".repeat(65), "a b".to_owned()] {
+        assert_eq!(
+            decode_event(&event(&members(&id))).unwrap_err(),
+            ErrorCode::InvalidField,
+            "{id}"
+        );
+    }
+
+    let whole = members("1");
+    let extra = format!(r#"{whole},"text":"x""#);
+    assert_eq!(
+        decode_event(&event(&extra)).unwrap_err(),
+        ErrorCode::UnknownField
+    );
+    for field in ["address_id", "contact_id", "message_id"] {
+        let missing = whole.replace(&format!(r#","{field}":"1""#), "");
+        assert_eq!(
+            decode_event(&event(&missing)).unwrap_err(),
+            ErrorCode::MissingField,
+            "{field}"
+        );
+    }
+    let stateless = whole.replace(r#","state":"read""#, "");
+    assert_eq!(
+        decode_event(&event(&stateless)).unwrap_err(),
+        ErrorCode::MissingField
+    );
+    let number = whole.replace(r#""read""#, "3");
+    assert_eq!(
+        decode_event(&event(&number)).unwrap_err(),
+        ErrorCode::WrongType
+    );
+    for state in ["sent", "seen", ""] {
+        let unknown = whole.replace("read", state);
+        assert_eq!(
+            decode_event(&event(&unknown)).unwrap_err(),
+            ErrorCode::InvalidField,
+            "{state}"
+        );
+    }
+}
+
+#[test]
 fn message_text_keeps_bidirectional_controls_and_mixed_scripts() {
     for text in ["a\u{202e}b", "\u{2067}שלום\u{2069} мир", "Привет שלום 42"] {
         assert_eq!(MessageText::new(text).unwrap().as_str(), text);

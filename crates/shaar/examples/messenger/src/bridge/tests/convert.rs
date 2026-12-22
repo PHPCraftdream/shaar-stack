@@ -13,7 +13,7 @@ fn message(number: usize, text: &str) -> MessageView {
         id: MessageId::new(&format!("{number:064}")).expect("valid id"),
         direction: MessageDirection::Outgoing,
         text: MessageText::new(text).expect("valid text"),
-        state: MessageState::Sent,
+        state: MessageState::Delivered,
     }
 }
 

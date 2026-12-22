@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::bridge::{ErrorCode, decode_command, decode_event};
+use crate::bridge::{ErrorCode, MessageState, decode_command, decode_event};
 
 macro_rules! assets {
     ($($path:literal),+ $(,)?) => {
@@ -247,7 +247,7 @@ fn the_page_sends_exactly_the_fields_of_the_bridge_commands() {
             added.extend(assigned.filter(|field| is_name(field)));
         }
     }
-    assert_eq!(sent.len(), 19, "{sent:?}");
+    assert_eq!(sent.len(), 20, "{sent:?}");
     assert_eq!(groupings.len(), 3, "{groupings:?}");
     // The one field a script adds after the literal.
     assert_eq!(added, ["before"]);
@@ -273,10 +273,12 @@ fn the_page_handles_exactly_the_events_of_the_bridge() {
         "contacts",
         "conversation",
         "error",
+        "message_state",
         "rotation_preview",
         "share_code",
         "share_imported",
     ];
+    assert_eq!(handled.len(), 8, "{handled:?}");
     assert_eq!(handled, BTreeSet::from(events));
     for name in handled {
         let refusal = decode_event(&format!(r#"{{"type":"{name}"}}"#));
@@ -300,11 +302,35 @@ fn every_error_code_has_a_text() {
             .clone()
             .all(|code| ErrorCode::from_code(code).is_some())
     );
-    assert_eq!(codes.count(), 23, "one text for each code of the bridge");
+    assert_eq!(codes.count(), 26, "one text for each code of the bridge");
+}
+
+#[test]
+fn the_page_names_exactly_the_message_states_of_the_bridge() {
+    let index = source("scripts/strings/index.js");
+    let block = between(index, "MESSAGE_STATE_KEYS = {", "};");
+    let [block] = block[..] else {
+        panic!("one table of message states");
+    };
+    let named: BTreeSet<&str> = between(block, "  '", "':").into_iter().collect();
+    assert_eq!(
+        named,
+        BTreeSet::from(["delivered", "failed", "queued", "read"])
+    );
+    assert!(
+        named
+            .iter()
+            .all(|code| MessageState::from_code(code).is_some())
+    );
+    assert_eq!(MessageState::from_code("sent"), None);
 }
 
 #[test]
 fn every_language_has_every_string_with_the_same_placeholders() {
+    let index = source("scripts/strings/index.js");
+    let languages = between(index, "{ code: '", "'");
+    assert_eq!(languages, ["en", "ru", "he"]);
+
     let english = table("scripts/strings/en.js");
     assert!(english.len() > 150, "the table is read: {}", english.len());
     for path in ["scripts/strings/ru.js", "scripts/strings/he.js"] {

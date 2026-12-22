@@ -1,4 +1,4 @@
-import { command, getState, loadConversation, setRoute } from '../state.js';
+import { command, getState, loadConversation, markRead, setRoute } from '../state.js';
 import { DIRECTION_KEYS, MESSAGE_STATE_KEYS, t } from '../strings/index.js';
 import {
   button,
@@ -15,6 +15,8 @@ import {
 } from '../dom.js';
 
 const MESSAGE_MAX_BYTES = 8192;
+/* The least height of the newest message's end that counts as visible. */
+const SEEN_MIN_PX = 16;
 
 /* 16 random bytes as hexadecimal digits: the id under which the core knows the message. */
 function newMessageId() {
@@ -43,6 +45,35 @@ export function createConversationScreen() {
   let lastMessages = null;
   let lastContactName = null;
   let shown = new Map();
+  let readCheck = 0;
+
+  /* A shown, focused window whose message list and viewport hold the newest message's end. */
+  function newestIsSeen() {
+    const node = list ? list.lastElementChild : null;
+    if (!node || !node.isConnected) return false;
+    if (document.visibilityState !== 'visible' || !document.hasFocus()) return false;
+    const view = scroller.getBoundingClientRect();
+    const end = node.getBoundingClientRect().bottom;
+    return end <= Math.min(view.bottom, window.innerHeight) + 1
+      && end - Math.max(view.top, 0) >= SEEN_MIN_PX;
+  }
+
+  function reportRead() {
+    readCheck = 0;
+    if (!currentKey || !lastMessages || lastMessages.length === 0 || !newestIsSeen()) return;
+    const params = getState().routeParams || {};
+    markRead(params.addressId, params.contactId, lastMessages[lastMessages.length - 1].id);
+  }
+
+  /* One check a frame, after the layout and the scroll positions of this turn have settled. */
+  function scheduleReadCheck() {
+    if (!readCheck) readCheck = window.requestAnimationFrame(reportRead);
+  }
+
+  // What can bring the newest message into sight: a scroll of any box (hence the capture),
+  // the window coming to the front, a new size.
+  const sightings = [[window, 'scroll'], [window, 'focus'], [window, 'resize'], [document, 'visibilitychange']];
+  for (const [target, type] of sightings) target.addEventListener(type, scheduleReadCheck, true);
 
   function utf8Bytes(text) {
     if (encoder) return encoder.encode(text).length;
@@ -342,6 +373,7 @@ export function createConversationScreen() {
       lastMessages = messages;
       updateMessages(messages);
     }
+    scheduleReadCheck();
   }
 
   return {
@@ -375,6 +407,10 @@ export function createConversationScreen() {
       refresh(state);
       // Last: the answer and the busy state come back through this very function.
       if (load) loadConversation(addressId, contactId, null);
+    },
+    dispose() {
+      for (const [target, type] of sightings) target.removeEventListener(type, scheduleReadCheck, true);
+      window.cancelAnimationFrame(readCheck);
     },
   };
 }

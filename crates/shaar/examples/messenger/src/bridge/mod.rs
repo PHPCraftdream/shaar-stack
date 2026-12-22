@@ -13,6 +13,14 @@
 //!
 //! The request identifier is repeated in the answer; all emitted JSON is
 //! escaped for a script context.
+//!
+//! `conversation_read` is the one command without an answer on success: the page
+//! waits for none, and drops a refusal that carries its identifier.
+//!
+//! A conversation page carries the state of each of its messages, and the event
+//! `message_state` changes the state of one. The states of an outgoing message are
+//! `queued`, `delivered` and `read`, or `failed`; no `sent` state exists, since
+//! nothing reports a text that is written and not yet acknowledged.
 
 pub mod codec;
 pub mod commands;
@@ -36,7 +44,7 @@ pub use view::{
     ContactsView, ConversationPage, FINGERPRINT_MAX_BYTES, Fingerprint, ID_MAX_BYTES,
     MAX_ADDRESSES, MAX_CONTACTS, MAX_PAGE_MESSAGES, MAX_ROTATION_CONTACTS, MAX_ROTATION_GROUPS,
     MAX_ROTATION_WARNINGS, MESSAGE_TEXT_MAX_BYTES, MessageDirection, MessageId, MessageState,
-    MessageText, MessageView, RequestId, RotationGroupView, RotationPreviewView,
+    MessageStateView, MessageText, MessageView, RequestId, RotationGroupView, RotationPreviewView,
     RotationTargetCode, RotationWarning, SHARE_CODE_MAX_BYTES, ShareCodeText, ShareCodeView,
     ShareImportedView,
 };
@@ -81,6 +89,12 @@ pub enum ErrorCode {
     AddressBusy,
     /// A contact is busy with another rotation.
     ContactBusy,
+    /// The address already has a contact with this key.
+    DuplicateContact,
+    /// The contact is not accepted, so nothing can be sent to it.
+    ContactNotAccepted,
+    /// The server of the address could not be started.
+    StartFailed,
     /// The share code text is not a valid share code.
     InvalidShareCode,
     /// The user closed the file dialog without a choice.
@@ -118,6 +132,9 @@ impl ErrorCode {
             Self::UnknownContact => "unknown_contact",
             Self::AddressBusy => "address_busy",
             Self::ContactBusy => "contact_busy",
+            Self::DuplicateContact => "duplicate_contact",
+            Self::ContactNotAccepted => "contact_not_accepted",
+            Self::StartFailed => "start_failed",
             Self::InvalidShareCode => "invalid_share_code",
             Self::DialogCancelled => "dialog_cancelled",
             Self::NoQrCode => "no_qr_code",
@@ -147,6 +164,9 @@ impl ErrorCode {
             "unknown_contact" => Some(Self::UnknownContact),
             "address_busy" => Some(Self::AddressBusy),
             "contact_busy" => Some(Self::ContactBusy),
+            "duplicate_contact" => Some(Self::DuplicateContact),
+            "contact_not_accepted" => Some(Self::ContactNotAccepted),
+            "start_failed" => Some(Self::StartFailed),
             "invalid_share_code" => Some(Self::InvalidShareCode),
             "dialog_cancelled" => Some(Self::DialogCancelled),
             "no_qr_code" => Some(Self::NoQrCode),

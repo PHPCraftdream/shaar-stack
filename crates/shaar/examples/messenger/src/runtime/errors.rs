@@ -1,0 +1,251 @@
+//! The one place where a failure of a layer below becomes the code the page sees.
+
+use shaar::network::NetworkError;
+use shaar::startup::StartupError;
+use shaar::{
+    AccessError, AddressError, AllowListError, ControlError, PlanError, SdkError, ShareCodeError,
+};
+
+use super::data::{HistoryError, StoreError};
+use crate::bridge::ErrorCode;
+use crate::core::share::PictureError;
+use crate::core::state::ModelError;
+
+impl From<&ModelError> for ErrorCode {
+    fn from(error: &ModelError) -> Self {
+        match error {
+            ModelError::TooManyAddresses
+            | ModelError::TooManyContacts
+            | ModelError::TooManyKeys => Self::LimitExceeded,
+            ModelError::UnknownAddress(_) => Self::UnknownAddress,
+            ModelError::UnknownContact(_) | ModelError::ContactNotOnAddress { .. } => {
+                Self::UnknownContact
+            }
+            ModelError::AddressLive => Self::AddressBusy,
+            ModelError::PhaseConflict(_) => Self::ContactBusy,
+            ModelError::OwnKey => Self::InvalidShareCode,
+            ModelError::DuplicateKey => Self::DuplicateContact,
+            ModelError::ContactNotAccepted(_) => Self::ContactNotAccepted,
+            _ => Self::Internal,
+        }
+    }
+}
+
+/// The code of a refused rotation preview.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the contacts leaf previews rotations")
+)]
+pub(super) fn preview(error: &ModelError) -> ErrorCode {
+    match error {
+        ModelError::ContactNotAccepted(_) => ErrorCode::RotationRefused,
+        other => other.into(),
+    }
+}
+
+impl From<&StoreError> for ErrorCode {
+    fn from(_: &StoreError) -> Self {
+        Self::Internal
+    }
+}
+
+impl From<&HistoryError> for ErrorCode {
+    fn from(error: &HistoryError) -> Self {
+        match error {
+            HistoryError::IdTaken => Self::InvalidField,
+            HistoryError::PendingFull => Self::LimitExceeded,
+        }
+    }
+}
+
+impl From<&ShareCodeError> for ErrorCode {
+    fn from(_: &ShareCodeError) -> Self {
+        Self::InvalidShareCode
+    }
+}
+
+impl From<&PictureError> for ErrorCode {
+    fn from(error: &PictureError) -> Self {
+        match error {
+            PictureError::TooLarge => Self::PictureTooLarge,
+            PictureError::NoCode | PictureError::NotAPicture => Self::NoQrCode,
+            PictureError::SeveralCodes => Self::SeveralAddresses,
+            PictureError::NotAnAddress(_) => Self::InvalidShareCode,
+            PictureError::NotDrawn => Self::Internal,
+        }
+    }
+}
+
+impl From<&PlanError> for ErrorCode {
+    fn from(_: &PlanError) -> Self {
+        Self::RotationRefused
+    }
+}
+
+/// A refused change of the keys a running host admits.
+impl From<&AccessError> for ErrorCode {
+    fn from(error: &AccessError) -> Self {
+        match error {
+            AccessError::KeyLimit { .. } => Self::LimitExceeded,
+            AccessError::Closed => Self::AddressBusy,
+            AccessError::OwnKey => Self::InvalidShareCode,
+            _ => Self::Internal,
+        }
+    }
+}
+
+/// A failed start of a host.
+impl From<&SdkError> for ErrorCode {
+    fn from(error: &SdkError) -> Self {
+        match error {
+            SdkError::Address(AddressError::KeyInUse) => Self::AddressBusy,
+            SdkError::Startup(StartupError::TooManyAppPeers { .. })
+            | SdkError::Network(NetworkError::AllowlistTooLarge)
+            | SdkError::AllowList(AllowListError::TooMany) => Self::LimitExceeded,
+            _ => Self::StartFailed,
+        }
+    }
+}
+
+/// A failed pause or resume. `Err` means there is nothing to report: a later pause overtook
+/// the resume.
+impl TryFrom<&ControlError> for ErrorCode {
+    type Error = ();
+
+    fn try_from(error: &ControlError) -> Result<Self, ()> {
+        match error {
+            ControlError::Superseded => Err(()),
+            ControlError::Closed | ControlError::State(_) => Ok(Self::AddressBusy),
+            _ => Ok(Self::Internal),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use shaar::ServingState;
+
+    use super::*;
+    use crate::core::contacts::ContactId;
+    use crate::core::state::AddressId;
+
+    #[test]
+    fn model_refusals_have_their_codes() {
+        let contact = ContactId::new(1);
+        let address = AddressId::new(1);
+        for (error, code) in [
+            (ModelError::TooManyAddresses, ErrorCode::LimitExceeded),
+            (ModelError::TooManyContacts, ErrorCode::LimitExceeded),
+            (ModelError::TooManyKeys, ErrorCode::LimitExceeded),
+            (
+                ModelError::UnknownAddress(address),
+                ErrorCode::UnknownAddress,
+            ),
+            (
+                ModelError::UnknownContact(contact),
+                ErrorCode::UnknownContact,
+            ),
+            (
+                ModelError::ContactNotOnAddress { contact, address },
+                ErrorCode::UnknownContact,
+            ),
+            (ModelError::AddressLive, ErrorCode::AddressBusy),
+            (ModelError::PhaseConflict(contact), ErrorCode::ContactBusy),
+            (ModelError::OwnKey, ErrorCode::InvalidShareCode),
+            (ModelError::DuplicateKey, ErrorCode::DuplicateContact),
+            (
+                ModelError::ContactNotAccepted(contact),
+                ErrorCode::ContactNotAccepted,
+            ),
+            (ModelError::DuplicateAddressKey, ErrorCode::Internal),
+        ] {
+            assert_eq!(ErrorCode::from(&error), code, "{error}");
+        }
+        assert_eq!(
+            preview(&ModelError::ContactNotAccepted(contact)),
+            ErrorCode::RotationRefused
+        );
+        assert_eq!(
+            preview(&ModelError::UnknownContact(contact)),
+            ErrorCode::UnknownContact
+        );
+    }
+
+    #[test]
+    fn store_history_share_and_plan_failures_have_their_codes() {
+        for error in [StoreError::Missing, StoreError::Failed] {
+            assert_eq!(ErrorCode::from(&error), ErrorCode::Internal);
+        }
+        assert_eq!(
+            ErrorCode::from(&HistoryError::IdTaken),
+            ErrorCode::InvalidField
+        );
+        assert_eq!(
+            ErrorCode::from(&HistoryError::PendingFull),
+            ErrorCode::LimitExceeded
+        );
+        assert_eq!(
+            ErrorCode::from(&ShareCodeError::MissingPrefix),
+            ErrorCode::InvalidShareCode
+        );
+        assert_eq!(
+            ErrorCode::from(&PlanError::EmptyChoice),
+            ErrorCode::RotationRefused
+        );
+        let not_ours = PictureError::NotAnAddress(ShareCodeError::MissingPrefix);
+        for (error, code) in [
+            (PictureError::TooLarge, ErrorCode::PictureTooLarge),
+            (PictureError::NotAPicture, ErrorCode::NoQrCode),
+            (PictureError::NoCode, ErrorCode::NoQrCode),
+            (PictureError::SeveralCodes, ErrorCode::SeveralAddresses),
+            (not_ours, ErrorCode::InvalidShareCode),
+            (PictureError::NotDrawn, ErrorCode::Internal),
+        ] {
+            assert_eq!(ErrorCode::from(&error), code, "{error}");
+        }
+    }
+
+    #[test]
+    fn network_failures_have_their_codes() {
+        for (error, code) in [
+            (
+                AccessError::KeyLimit { limit: 16 },
+                ErrorCode::LimitExceeded,
+            ),
+            (AccessError::Closed, ErrorCode::AddressBusy),
+            (AccessError::OwnKey, ErrorCode::InvalidShareCode),
+            (AccessError::Reserved, ErrorCode::Internal),
+        ] {
+            assert_eq!(ErrorCode::from(&error), code, "{error}");
+        }
+        let many = StartupError::TooManyAppPeers { count: 17 };
+        for (error, code) in [
+            (
+                SdkError::Address(AddressError::KeyInUse),
+                ErrorCode::AddressBusy,
+            ),
+            (SdkError::Startup(many), ErrorCode::LimitExceeded),
+            (
+                SdkError::Network(NetworkError::AllowlistTooLarge),
+                ErrorCode::LimitExceeded,
+            ),
+            (
+                SdkError::AllowList(AllowListError::TooMany),
+                ErrorCode::LimitExceeded,
+            ),
+            (SdkError::Closed, ErrorCode::StartFailed),
+        ] {
+            assert_eq!(ErrorCode::from(&error), code, "{error}");
+        }
+        for (error, code) in [
+            (ControlError::Superseded, Err(())),
+            (ControlError::Closed, Ok(ErrorCode::AddressBusy)),
+            (
+                ControlError::State(ServingState::Stopping),
+                Ok(ErrorCode::AddressBusy),
+            ),
+        ] {
+            assert_eq!(ErrorCode::try_from(&error), code, "{error}");
+        }
+    }
+}
