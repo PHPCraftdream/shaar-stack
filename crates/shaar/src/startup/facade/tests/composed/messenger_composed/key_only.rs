@@ -575,14 +575,20 @@ async fn a_lane_that_lost_its_peer_follows_the_new_record_without_a_forget() {
     assert_eq!(a.destination_count(), 1);
     assert_eq!(a.attach_count(), Some(1));
 
-    // The next loss asks again, with no open; the stop does not wait for that walk.
+    // The next loss asks again, with no open. This link has lasted, so the gap is short.
+    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
     stop(&mut second_b).await;
     let target = n0_mainline::MutableItem::target_from_key(key(B).as_bytes(), None);
     timeout(WAIT * 2, bootstrap.capture_get(target))
         .await
         .expect("the lost link asks for a lookup");
-    stop(&mut a).await;
+    // Nothing answers that walk, which has 10 s: the lane stops without waiting for it.
+    let forgotten = timeout(std::time::Duration::from_secs(5), a.forget(key(B)))
+        .await
+        .expect("the lane stops below the bound of its walk");
+    assert!(matches!(forgotten, Ok(true)), "{forgotten:?}");
     assert_eq!(a.attach_count(), Some(0));
+    stop(&mut a).await;
     timeout(WAIT, transit.close())
         .await
         .expect("the transit closes in time")

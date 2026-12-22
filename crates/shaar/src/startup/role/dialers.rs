@@ -647,7 +647,7 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
         let kept = link.hit_resume();
         link.native_lost().await;
         if let Some(lane) = &mut self.lane {
-            lane.lost(link);
+            lane.lost(link.is_denied());
         }
         emit(client_native_lost(
             link.established_age().map(duration_ms),

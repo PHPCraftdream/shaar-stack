@@ -1139,20 +1139,24 @@ lane keeps the session it found, watches it and dials a lost path again; once th
 or after a refusal, it dials no more until the next open.
 
 **A peer that moved** (written, not yet run). A lane looks the record up again when its native path
-is lost (not by a denial), and while its attempts reach nothing, so it follows a destination that
-published a new address, without a `forget` or a new `Peer`. The attempts after the answer dial the
-new addresses. A lane on standby keeps attempting, so it returns to `Native` by itself; a lane
-without a standby stops once its attempts are spent, and an open makes them again. Two lookups of one
-lane start at least 10 s apart. While no attempt reaches the destination the gap doubles up to 120 s
-(a lane that never connected looks up 10, 20, 40, 80, 160 and 280 s after it was built); a connection
-starts it over, so the lookup after a loss runs at once when 10 s have passed. Only attempts ask: a
-lane that no longer dials looks nothing up. A lookup runs only when no other lookup of the Peer has
-the turn (else it is asked again after the same gap), and each walk is bounded by 10 s; a `connect`
-or `resolve` that needs the turn can wait that long behind it. Worst case per lane: 6 walks a minute
-for a link that keeps coming and going, one per 120 s for a destination that stays unreachable. Per
-Peer: one walk at a time; with all 32 lanes, at most 192 a minute if every link keeps coming and
-going and 16 a minute if all stay unreachable. A failed or empty lookup keeps the addresses the lane
-has, and the resolver refuses a record older than one it has seen.
+is lost and while its attempts reach nothing, so it follows a destination that published a new
+address, without a `forget` or a new `Peer`. A link or an attempt that the destination denied asks
+for nothing. The attempts after the answer dial the new addresses. A lane on standby keeps
+attempting, so it returns to `Native` by itself; a lane without a standby stops once its attempts are
+spent, and an open makes them again.
+
+A request waits 3 s before its lookup, so that an attempt which then succeeds by a punch withdraws
+it. Two lookups of one lane start at least 10 s apart. While no attempt reaches the destination the
+gap doubles up to 120 s. The loss of a link that had lasted 5 s starts the gap over; a shorter link
+does not. Only attempts and lost links ask: a lane that no longer dials looks nothing up.
+
+These refresh lookups of one `Peer` run one at a time, only when no other lookup of the Peer has the
+turn, and none starts within 20 s after the one before ended. A lane that finds them busy or resting,
+or the resolver still busy, asks again 10 s later; there is no order among the lanes. Each walk is
+bounded by 10 s, so refresh walks hold the turn at most a third of the time and number at most 3 a
+minute per `Peer`, however many lanes ask. A `connect` or `resolve` that needs the turn can wait up to
+10 s behind one. A failed or empty lookup keeps the addresses the lane has, and the resolver refuses a
+record older than one it has seen.
 
 The 20 s bound of an open covers only the wait for a route, that is for a direct session to the
 destination. It does not cover the record lookup of the first open (30 s, counted from its turn),
@@ -1236,10 +1240,9 @@ as above. An open that no path answered before
 the lookup has answered waits for it and, with addresses, dials once more; a denial or a full pool
 is answered at once. A lookup that finds no record (`NotFound`) or ends
 without an answer (`LookupFailed`) does not fail a dial that the standby serves: while its native
-attempts go on, such a lane looks the record up again, 10 s after the last lookup ended, each walk
-bounded by 10 s and only when no other lookup of the Peer has the turn (this gap stays at 10 s
-until it has addresses). When the first dial of such
-a lane ends without a route, the lane goes: the open answers `PeerError::NotFound` or
+attempts go on, such a lane looks the record up again as one of the Peer's refresh lookups (see "A
+peer that moved"), its own gap staying at 10 s until it has addresses. When the first dial of such a
+lane ends without a route, the lane goes: the open answers `PeerError::NotFound` or
 `PeerError::LookupFailed` as the lookup did (a denial or a full pool stays what it is), the
 destination place is free again and the next open looks the record up anew. Without the standby the
 dial waits for its lookup and the two errors come from it.

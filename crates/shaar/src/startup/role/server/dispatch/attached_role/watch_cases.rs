@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use super::tests::{Next, World, open, with_lane};
 use super::*;
+use crate::native_discovery::runtime::owner::RuntimeError;
 use crate::startup::role::client::route_link::PhaseRefusals;
 
 /// Turns red if a dialed link is not told, or an owner given up for a refusal stays told.
@@ -32,22 +33,30 @@ async fn the_path_watch_reports_none_once_the_lane_gives_its_owner_up() {
     assert_eq!(*world.paths.borrow(), None, "the stop gave the owner up");
 }
 
-/// The attempts of one lane, as its native dialer tells of their ends.
-fn attempts(addresses: &LaneAddresses) -> PhaseRefusals {
+/// What the native dialer of a lane holds.
+fn dialer_of(addresses: &LaneAddresses) -> LaneDial {
     LaneDial {
         addresses: addresses.clone(),
         refusals: watch::channel(None).0,
         denied: false,
         informed: false,
     }
-    .phase()
+}
+
+/// The attempts of one lane, as its native dialer tells of their ends.
+fn attempts(addresses: &LaneAddresses) -> PhaseRefusals {
+    dialer_of(addresses).phase()
+}
+
+async fn pass(seconds: u64) {
+    tokio::time::sleep(Duration::from_secs(seconds)).await;
 }
 
 /// One attempt a second that ends without a link.
 async fn failing(attempts: &PhaseRefusals, seconds: u32) {
     for _ in 0..seconds {
         attempts.ended(false);
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        pass(1).await;
     }
 }
 
@@ -92,36 +101,157 @@ async fn attempts_that_reach_nothing_look_the_record_up_ever_less_often() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_reached_link_ends_the_lookups_and_its_loss_asks_at_once() {
+async fn the_loss_of_a_link_that_lasted_starts_the_pause_over() {
     let addresses = LaneAddresses::from(vec![at(1)]);
     let attempts = attempts(&addresses);
     let script = async {
         failing(&attempts, 50).await;
         attempts.ended(true);
-        tokio::time::sleep(Duration::from_secs(100)).await;
+        pass(100).await;
         failing(&attempts, 26).await;
     };
     let ran = looked_up(&addresses, |_| Some(vec![at(1)]), script).await;
-    assert_eq!(ran, [10, 20, 40, 150, 160]);
+    assert_eq!(ran, [10, 20, 40, 153, 163]);
+}
+
+/// Turns red if a link that ends at once starts the pause over.
+#[tokio::test(start_paused = true)]
+async fn the_loss_of_a_short_link_keeps_the_pause() {
+    let addresses = LaneAddresses::from(vec![at(1)]);
+    let attempts = attempts(&addresses);
+    let script = async {
+        failing(&attempts, 50).await;
+        attempts.ended(true);
+        pass(4).await;
+        failing(&attempts, 40).await;
+    };
+    let ran = looked_up(&addresses, |_| Some(vec![at(1)]), script).await;
+    assert_eq!(ran, [10, 20, 40, 80]);
+}
+
+/// Turns red if a lookup starts before the attempt that asked for it can end in a punch.
+#[tokio::test(start_paused = true)]
+async fn a_request_settles_so_that_a_later_success_withdraws_it() {
+    let addresses = LaneAddresses::from(vec![at(1)]);
+    let attempts = attempts(&addresses);
+    let script = async {
+        pass(20).await;
+        attempts.ended(false);
+        pass(2).await;
+        attempts.ended(true);
+        pass(8).await;
+        attempts.ended(false);
+        pass(10).await;
+    };
+    let ran = looked_up(&addresses, |_| Some(vec![at(1)]), script).await;
+    assert_eq!(ran, [33]);
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_failed_answer_drops_no_address_and_a_lookup_not_run_is_asked_again() {
+async fn an_attempt_that_the_peer_denied_asks_for_no_lookup() {
+    let addresses = LaneAddresses::from(vec![at(1)]);
+    let attempts = attempts(&addresses);
+    let script = async {
+        pass(20).await;
+        // The direct phase failed; the punch round of the same attempt is denied.
+        attempts.ended(false);
+        pass(1).await;
+        attempts.candidate(NetworkError::AccessDenied);
+        attempts.ended(false);
+        pass(30).await;
+    };
+    let ran = looked_up(&addresses, |_| Some(vec![at(1)]), script).await;
+    assert!(ran.is_empty(), "{ran:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_link_asks_for_a_lookup_and_a_denied_one_does_not() {
+    let addresses = LaneAddresses::from(vec![at(1)]);
+    let mut lane = dialer_of(&addresses);
+    let script = async {
+        lane.phase().ended(true);
+        pass(20).await;
+        lane.lost(false);
+        pass(10).await;
+        assert!(!lane.denied);
+        lane.lost(true);
+        pass(30).await;
+    };
+    let ran = looked_up(&addresses, |_| Some(vec![at(1)]), script).await;
+    assert_eq!(ran, [23]);
+    assert!(lane.denied);
+    assert_eq!(
+        *lane.refusals.borrow(),
+        Some(NetworkError::AccessDenied),
+        "the role is told"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_answer_drops_no_address() {
     let addresses = LaneAddresses::from(vec![at(1)]);
     let attempts = attempts(&addresses);
     let answer = |number| match number {
-        0 => None,
-        1 => Some(Vec::new()),
+        0 => Some(Vec::new()),
         _ => Some(vec![at(2)]),
     };
     let script = async {
-        failing(&attempts, 25).await;
+        failing(&attempts, 15).await;
         assert_eq!(listed(&addresses).await, [at(1)]);
         failing(&attempts, 10).await;
     };
     let ran = looked_up(&addresses, answer, script).await;
-    assert_eq!(ran, [10, 20, 30]);
+    assert_eq!(ran, [10, 20]);
     assert_eq!(listed(&addresses).await, [at(2)]);
+}
+
+/// Turns red if a lookup that did not run waits for another attempt to ask.
+#[tokio::test(start_paused = true)]
+async fn a_lookup_that_did_not_run_is_asked_again_without_another_attempt() {
+    let addresses = LaneAddresses::from(vec![at(1)]);
+    let attempts = attempts(&addresses);
+    let answer = |number: usize| (number > 0).then(|| vec![at(1)]);
+    let script = async {
+        attempts.ended(false);
+        pass(40).await;
+    };
+    let ran = looked_up(&addresses, answer, script).await;
+    assert_eq!(ran, [10, 20]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lookup_that_did_not_run_is_retried_after_the_pause_not_the_grown_gap() {
+    let addresses = LaneAddresses::from(vec![at(1)]);
+    let attempts = attempts(&addresses);
+    let answer = |number: usize| (number != 3).then(|| vec![at(1)]);
+    let ran = looked_up(&addresses, answer, failing(&attempts, 100)).await;
+    assert_eq!(ran, [10, 20, 40, 80, 90]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn refresh_walks_rest_and_a_busy_turn_or_resolver_runs_none() {
+    let (turn, refreshes) = (Semaphore::new(1), Refreshes::default());
+    let walk = |answer: Result<Vec<SocketAddr>, RuntimeError>| {
+        refreshes.walk(&turn, move || std::future::ready(answer))
+    };
+    assert_eq!(walk(Err(RuntimeError::ResolveBusy)).await, None);
+    let held = turn.try_acquire().expect("the turn is free");
+    assert_eq!(walk(Ok(vec![at(1)])).await, None);
+    drop(held);
+    // Neither of those ran, so neither started a rest.
+    assert_eq!(walk(Err(RuntimeError::Closed)).await, Some(Vec::new()));
+    pass(19).await;
+    assert_eq!(walk(Ok(vec![at(1)])).await, None);
+    pass(1).await;
+    assert_eq!(walk(Ok(vec![at(1)])).await, Some(vec![at(1)]));
+
+    // A walk dropped midway frees the turn and still rests.
+    pass(20).await;
+    let endless = std::future::pending::<Result<Vec<SocketAddr>, RuntimeError>>;
+    let dropped = tokio::time::timeout(Duration::from_secs(1), refreshes.walk(&turn, endless));
+    assert!(dropped.await.is_err());
+    assert_eq!(turn.available_permits(), 1);
+    assert_eq!(walk(Ok(vec![at(1)])).await, None);
 }
 
 #[tokio::test(start_paused = true)]
@@ -131,7 +261,7 @@ async fn a_lane_without_addresses_keeps_the_shortest_pause() {
     let script = async {
         for _ in 0..35 {
             assert!(listed(&addresses).await.is_empty());
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            pass(1).await;
         }
     };
     let ran = looked_up(&addresses, |_| Some(Vec::new()), script).await;

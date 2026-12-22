@@ -13,6 +13,7 @@ use tokio::sync::{Semaphore, watch};
 use crate::network::observe::SinkHandle;
 use crate::network::{NativeDial, SignaledEndpoint, YggDial};
 use crate::startup::resources::SharedResources;
+use crate::startup::role::client::route_link::Refreshes;
 use crate::startup::role::server::ServerParts;
 use crate::startup::role::server_close::{ATTACHED_ATTACH_BOUND, DeskHandle};
 
@@ -139,6 +140,8 @@ pub(crate) struct AttachedStack {
     /// The turn that the record lookups of the lanes take; set by the Server's owner to the
     /// one of its own lookups.
     pub(crate) turn: Arc<Semaphore>,
+    /// The rest between the refresh walks of the lanes that share this stack.
+    pub(crate) refreshes: Arc<Refreshes>,
 }
 
 /// Builds the stack from the live parts; `None` without a live endpoint.
@@ -158,6 +161,7 @@ pub(in crate::startup::role) fn stack_of(parts: &ServerParts) -> Option<Attached
                 .as_ref()
                 .map(|(endpoint, _)| endpoint.dial_handle()),
             turn: Arc::new(Semaphore::new(1)),
+            refreshes: Arc::default(),
         })
 }
 
