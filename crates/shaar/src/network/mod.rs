@@ -98,8 +98,8 @@ pub use forwarding::{
 pub use session::Session;
 // The FLEX-L4a control channel: admission, serve loop and shared context.
 pub(crate) use session::control::{
-    Accepted, AdmissionGate, CONTROL_CONNECTIONS, ControlConnection, ControlContext, ControlSlots,
-    classify_control, spawn_control,
+    Accepted, AdmissionGate, CONTROL_CONNECTIONS, ControlConnection, ControlContext, ControlPort,
+    ControlSlots, Offer, OfferFailure, classify_control, spawn_control,
 };
 // Wire types and the client exchange are consumed by tests until L4c wires them.
 #[cfg(test)]

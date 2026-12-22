@@ -11,13 +11,12 @@ use libp2p_identity::PeerId;
 use crate::identity::PeerKey;
 use crate::network::session::ACCESS_DENIED;
 use crate::network::session::{ControlLease, Registry, SessionLease};
-use crate::network::{ALPN, Accepted, CONTROL_ALPN, classify_control};
+use crate::network::{ALPN, Accepted, CONTROL_ALPN, ControlPort, classify_control};
 
 #[cfg(test)]
 use super::preflight_oracle::signal_preflight_probe_for_tests;
 use super::{
-    Endpoint, HandshakeFailure, HandshakeOutcome, NetworkError, Session, park_handshake,
-    source_matches_custom,
+    Endpoint, HandshakeOutcome, NetworkError, Session, park_handshake, source_matches_custom,
 };
 
 /// The most keys one table holds.
@@ -474,17 +473,17 @@ impl Endpoint {
                         // A saturated pool refuses before any handshake work, as before;
                         // the check is read-only, so it takes and drops no permit and
                         // parked handshakes still hold none.
-                        if !self.has_capacity() {
+                        let Some(offer) = self.offer() else {
                             incoming.refuse();
                             return Err(NetworkError::Capacity);
-                        }
+                        };
                         #[cfg(test)]
                         signal_preflight_probe_for_tests(self.address);
                         if self.pending.len() >= self.pending_cap {
                             incoming.refuse();
                             continue;
                         }
-                        self.pending.push(park_handshake(incoming));
+                        self.pending.push(park_handshake(incoming, offer));
                     }
                     None => return Err(NetworkError::Closed),
                 },
@@ -496,10 +495,7 @@ impl Endpoint {
     fn finish_inbound(&self, outcome: HandshakeOutcome) -> Result<Accepted, NetworkError> {
         let connection = match outcome.connection {
             Ok(connection) => connection,
-            Err(HandshakeFailure::Deadline) => return Err(NetworkError::Deadline),
-            Err(HandshakeFailure::Handshake(error)) => {
-                return Err(NetworkError::from_handshake(error));
-            }
+            Err(failure) => return Err(failure.into()),
         };
         let peer = PeerKey::from_iroh(connection.remote_id());
         if !self.allowlist.contains(&peer) {
@@ -516,7 +512,7 @@ impl Endpoint {
                 peer,
                 self.id(),
                 &self.allowlist,
-                self.control.as_ref(),
+                self.control.as_ref().map(ControlPort::context),
             )
             .map(Accepted::Control);
         }

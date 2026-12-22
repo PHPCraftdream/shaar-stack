@@ -13,8 +13,8 @@ use crate::identity::{Identity, PeerKey};
 
 use super::{
     ALPN, AdmissionPermit, AdmissionSlots, CONTROL_ALPN, CONTROL_CONNECTIONS, ControlContext,
-    FailureKind, NetworkError, STREAM_LIMIT, STREAM_TRANSPORT_LIMIT, Session,
-    signaling::ProbeHandle,
+    ControlPort, FailureKind, NetworkError, Offer, OfferFailure, STREAM_LIMIT,
+    STREAM_TRANSPORT_LIMIT, Session, signaling::ProbeHandle,
 };
 
 // The `AdmissionSlots`/`AdmissionPermit` newtypes are defined in the parent
@@ -100,7 +100,19 @@ const _: () = assert!(
 /// A failed inbound handshake parked in the pending set.
 enum HandshakeFailure {
     Deadline,
+    /// No data slot was free when the attempt arrived and the peer asked for data.
+    NoDataSlot,
     Handshake(iroh::endpoint::ConnectingError),
+}
+
+impl From<HandshakeFailure> for NetworkError {
+    fn from(failure: HandshakeFailure) -> Self {
+        match failure {
+            HandshakeFailure::Deadline => Self::Deadline,
+            HandshakeFailure::NoDataSlot => Self::Capacity,
+            HandshakeFailure::Handshake(error) => Self::from_handshake(error),
+        }
+    }
 }
 
 /// Outcome of one parked inbound handshake.
@@ -153,12 +165,15 @@ impl Pending {
 
 /// Parks one accepted transport attempt; its 10 s deadline starts at insertion.
 /// Dropping the parked future abandons only that one handshake.
-fn park_handshake(incoming: iroh::endpoint::Incoming) -> PendingHandshake {
+fn park_handshake(incoming: iroh::endpoint::Incoming, offer: Offer) -> PendingHandshake {
     let source = incoming.remote_addr();
     Box::pin(async move {
         let connection =
-            match tokio::time::timeout(HANDSHAKE_TIMEOUT, async { incoming.await }).await {
-                Ok(connection) => connection.map_err(HandshakeFailure::Handshake),
+            match tokio::time::timeout(HANDSHAKE_TIMEOUT, offer.handshake(incoming)).await {
+                Ok(connection) => connection.map_err(|failure| match failure {
+                    OfferFailure::NoDataSlot => HandshakeFailure::NoDataSlot,
+                    OfferFailure::Handshake(error) => HandshakeFailure::Handshake(error),
+                }),
                 Err(_elapsed) => Err(HandshakeFailure::Deadline),
             };
         HandshakeOutcome { source, connection }
@@ -175,7 +190,7 @@ pub struct Endpoint {
     custom: Option<Arc<SignalingTransport>>,
     /// The shared control-channel state, attached when a Server opens its
     /// control channel; `None` endpoints accept no control connection.
-    control: Option<ControlContext>,
+    control: Option<ControlPort>,
     /// Concurrent inbound handshakes allowed before authentication.
     pending_cap: usize,
     pending: Pending,
@@ -395,21 +410,19 @@ impl Endpoint {
         admit_slot(&self.inner, self.address, &self.slots)
     }
 
-    /// Read-only saturation probe for preflight: it takes and drops no permit, so a
+    /// Read-only saturation preflight: it takes and drops no permit, so a
     /// refused attempt cannot perturb the pool nor race a peer's admission.
-    fn has_capacity(&self) -> bool {
-        !self.inner.is_closed()
-            && (self.slots.available_permits() > 0
-                || self
-                    .control
-                    .as_ref()
-                    .is_some_and(ControlContext::has_capacity))
+    fn offer(&self) -> Option<Offer> {
+        if self.inner.is_closed() {
+            return None;
+        }
+        Offer::of(&self.slots, self.control.as_ref())
     }
 
     /// Attaches the shared control-channel state; once attached, the endpoint
     /// advertises the control ALPN and admits control connections.
     pub(crate) fn attach_control(&mut self, control: ControlContext) {
-        self.control = Some(control);
+        self.control = Some(ControlPort::new(&self.inner, control));
     }
 
     /// Test-only raw endpoint view for the control fixtures.

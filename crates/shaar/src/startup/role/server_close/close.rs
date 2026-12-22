@@ -357,7 +357,9 @@ pub(in crate::startup::role) async fn close_parts(
 
     // Control connection tasks (leaf L4a): the stop watch above released every
     // one; join them all here so the close waits for every control drain. A
-    // cancelled or panicked task is recorded truthfully.
+    // cancelled or panicked task is recorded truthfully. One that a hit delivered and nobody
+    // took yet closes with its channel.
+    drop(parts.hit_controls.take());
     while let Some(joined) = parts.controls.join_next().await {
         if joined.is_err() {
             first_error.get_or_insert(StartupError::Close {

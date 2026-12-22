@@ -1,6 +1,7 @@
 //! The address registry: refusals before any effect, one stop among several, reuse of ids
 //! and keys, cancellation and the bulk shutdown.
 
+use std::future::poll_fn;
 use std::num::NonZeroU32;
 use std::pin::pin;
 use std::sync::Arc;
@@ -203,10 +204,12 @@ async fn the_default_limit_is_eight() {
 #[tokio::test]
 async fn a_dropped_start_gives_the_id_and_the_place_back() {
     let registry = registry(1);
-    assert!(
-        poll_once(&registry, 1, builder(0x31)).is_none(),
-        "a start waits for its Server"
-    );
+    match poll_once(&registry, 1, builder(0x31)) {
+        None => {}
+        // The Server may be up before the first poll ends: then there is nothing to drop.
+        Some(None) => ends(&registry, 1).await,
+        Some(Some(error)) => panic!("the start fails: {error}"),
+    }
     assert!(registry.list().is_empty());
     start(&registry, 1, 0x32).await;
     ends(&registry, 1).await;
@@ -235,15 +238,85 @@ async fn an_address_that_ended_is_listed_and_its_id_is_reusable() {
     ends(&registry, 1).await;
 }
 
+/// Asks the Server of `raw` to stop and waits for `Stopped`; the entry stays.
+async fn ended(registry: &AddressRegistry, raw: u64) {
+    let control = registry
+        .control(id(raw))
+        .expect("a live address has a control");
+    let mut status = control.status();
+    control.request_stop();
+    timeout(
+        WAIT,
+        status.wait_for(|state| *state == ServingState::Stopped),
+    )
+    .await
+    .expect("the end is seen in time")
+    .expect("the control stays alive");
+}
+
+#[tokio::test]
+async fn an_ended_id_cannot_take_the_key_of_a_live_address() {
+    let registry = registry(2);
+    start(&registry, 1, 0x42).await;
+    start(&registry, 2, 0x43).await;
+    ended(&registry, 1).await;
+    assert_refused(&registry, 1, 0x43, AddressError::KeyInUse);
+    assert_eq!(
+        listed(&registry),
+        [(1, ServingState::Stopped), (2, ServingState::Serving)],
+        "a refusal keeps the entry"
+    );
+    ends(&registry, 1).await;
+    ends(&registry, 2).await;
+}
+
+#[tokio::test]
+async fn ended_entries_are_bounded() {
+    let registry = registry(1);
+    let last = u64::from(HARD_LIVE_LIMIT) + 2;
+    for (raw, tag) in (1..=last).zip(0xD0_u8..) {
+        start(&registry, raw, tag).await;
+        ended(&registry, raw).await;
+    }
+    let ids: Vec<_> = listed(&registry).into_iter().map(|(raw, _)| raw).collect();
+    // The newest start came when the ends before it were already bounded.
+    let kept: Vec<_> = (2..=last).collect();
+    assert_eq!(ids, kept);
+    assert!(registry.shutdown().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_dropped_registry_asks_its_servers_to_stop() {
+    let registry = registry(1);
+    start(&registry, 1, 0x44).await;
+    let mut status = registry
+        .control(id(1))
+        .expect("a live address has a control")
+        .status();
+    drop(registry);
+    timeout(
+        WAIT,
+        status.wait_for(|state| *state == ServingState::Stopped),
+    )
+    .await
+    .expect("the end is seen in time")
+    .expect("the status outlives the Server");
+}
+
 #[tokio::test]
 async fn a_stop_or_shutdown_during_a_start_ends_the_new_server() {
     for (tag, all) in [(0x51, false), (0x52, true)] {
         let registry = registry(1);
-        let mut starting = pin!(registry.start(id(1), builder(tag), ONE));
-        let first = starting
+        let mut starting = Box::pin(registry.start(id(1), builder(tag), ONE));
+        // The Server may be up before the first poll ends: such a round is repeated.
+        while let Poll::Ready(outcome) = starting
             .as_mut()
-            .poll(&mut Context::from_waker(Waker::noop()));
-        assert!(first.is_pending(), "a start waits for its Server");
+            .poll(&mut Context::from_waker(Waker::noop()))
+        {
+            outcome.expect("the address starts");
+            ends(&registry, 1).await;
+            starting = Box::pin(registry.start(id(1), builder(tag), ONE));
+        }
         assert_eq!(listed(&registry), [(1, ServingState::Starting)]);
         assert!(registry.control(id(1)).is_none());
         if all {
@@ -251,7 +324,15 @@ async fn a_stop_or_shutdown_during_a_start_ends_the_new_server() {
         } else {
             registry.stop(id(1)).expect("a starting address is known");
         }
-        let outcome = timeout(WAIT, starting).await.expect("the start resolves");
+        // The id keeps its place until the unwanted Server has ended.
+        let resolved = poll_fn(|context| {
+            let outcome = starting.as_mut().poll(context);
+            if outcome.is_pending() {
+                assert_eq!(listed(&registry), [(1, ServingState::Starting)]);
+            }
+            outcome
+        });
+        let outcome = timeout(WAIT, resolved).await.expect("the start resolves");
         assert!(
             matches!(outcome, Err(SdkError::Address(AddressError::Stopped))),
             "{outcome:?}"
@@ -279,7 +360,14 @@ async fn waiting_twice_and_a_cancelled_wait_both_resolve() {
     let both = async { tokio::join!(registry.stop_and_wait(id(1)), registry.stop_and_wait(id(1))) };
     let (first, second) = timeout(WAIT, both).await.expect("both waits resolve");
     first.expect("the first wait is clean");
-    second.expect("the second wait is clean");
+    // The first wait may forget the id before the second one looks it up.
+    assert!(
+        matches!(
+            second,
+            Ok(()) | Err(SdkError::Address(AddressError::UnknownId))
+        ),
+        "{second:?}"
+    );
     assert!(registry.list().is_empty());
 }
 

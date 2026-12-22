@@ -5,8 +5,8 @@
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
@@ -14,7 +14,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
 
-use crate::ServingState;
 use crate::config::{Fallback, PublishAddress};
 use crate::identity::{Identity, PeerKey};
 use crate::native_discovery::runtime::owner::LoopbackPeer;
@@ -26,6 +25,7 @@ use crate::startup::facade::{
     RunningServer, SdkError, Server, ServerBuilder, ServiceStream,
 };
 use crate::startup::{StartupError, YggStartFailure};
+use crate::{ServerControl, ServingState};
 
 fn lease_seed(tag: u8) -> [u8; 32] {
     let mut seed = [tag; 32];
@@ -94,12 +94,16 @@ fn poll_start_once(server: Server) -> Poll<Result<RunningServer, SdkError>> {
     start.as_mut().poll(&mut Context::from_waker(Waker::noop()))
 }
 
+fn key_in_use(builder: ServerBuilder) -> bool {
+    matches!(
+        poll_start_once(builder.build().expect("the Server builds")),
+        Poll::Ready(Err(SdkError::Address(AddressError::KeyInUse)))
+    )
+}
+
 fn assert_key_in_use(builder: ServerBuilder) {
     assert!(
-        matches!(
-            poll_start_once(builder.build().expect("the Server builds")),
-            Poll::Ready(Err(SdkError::Address(AddressError::KeyInUse)))
-        ),
+        key_in_use(builder),
         "the same-key start must be refused with KeyInUse on the first poll"
     );
 }
@@ -337,60 +341,67 @@ async fn second_composed_same_key_is_refused_by_the_lease_not_ygg() {
     drop(bootstrap);
 }
 
+/// Lives in a held handler: a stop aborts and joins the handlers before the role
+/// ends, so this drop runs while the Server is stopping and before its lease goes.
+struct StopProbe {
+    control: ServerControl,
+    seen: Option<tokio::sync::oneshot::Sender<(ServingState, bool)>>,
+}
+
+impl Drop for StopProbe {
+    fn drop(&mut self) {
+        let refused = key_in_use(pong_builder(0x40, &[lease_key(0x41)]));
+        if let Some(seen) = self.seen.take() {
+            let _ = seen.send((self.control.state(), refused));
+        }
+    }
+}
+
 #[tokio::test]
 async fn lease_is_held_while_stopping_and_free_after_wait() {
     let (ready_tx, mut ready_rx) = tokio::sync::mpsc::channel(1);
+    let control = Arc::new(OnceLock::<ServerControl>::new());
+    let handler_control = Arc::clone(&control);
     let mut server = start_direct(direct_builder(0x40, &[lease_key(0x41)]).handler(
-        move |_peer, mut stream: ServiceStream| {
+        move |_peer, stream: ServiceStream| {
             let ready = ready_tx.clone();
+            let control = handler_control
+                .get()
+                .expect("the control is set before the client connects")
+                .clone();
             async move {
-                let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+                let _stream = stream;
+                let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+                let _probe = StopProbe {
+                    control,
+                    seen: Some(seen_tx),
+                };
                 ready
-                    .send(release_tx)
+                    .send(seen_rx)
                     .await
                     .expect("the test awaits readiness");
-                release_rx.await.expect("the test releases the handler");
-                let mut request = Vec::new();
-                let _ = stream.read_to_end(&mut request).await;
-                let _ = stream.write_all(b"done").await;
-                let _ = stream.shutdown().await;
+                std::future::pending::<()>().await;
             }
         },
     ))
     .await;
+    assert!(control.set(server.control()).is_ok(), "the control is new");
     let client = start_client(lease_identity(0x41), &server).await;
-    let mut held = timeout(WAIT, client.connect())
+    let held = timeout(WAIT, client.connect())
         .await
         .expect("the open resolves")
         .expect("the held stream is admitted");
-    let release_tx = timeout(WAIT, ready_rx.recv())
+    let seen = timeout(WAIT, ready_rx.recv())
         .await
         .expect("readiness arrives in time")
         .expect("the handler signals readiness");
-    held.write_all(b"held")
-        .await
-        .expect("the held stream is written");
-    held.shutdown().await.expect("the held stream is shut down");
-    let control = server.control();
-    let mut status = control.status();
     server.request_stop();
-    timeout(WAIT, async {
-        loop {
-            if *status.borrow_and_update() == ServingState::Stopping {
-                break;
-            }
-            status
-                .changed()
-                .await
-                .expect("the control cell stays alive");
-        }
-    })
-    .await
-    .expect("Stopping arrives in time");
-    assert_key_in_use(pong_builder(0x40, &[lease_key(0x41)]));
-    release_tx
-        .send(())
-        .expect("the handler waits for the release");
+    let (state, refused) = timeout(WAIT, seen)
+        .await
+        .expect("the stop drops the handler in time")
+        .expect("the probe reports");
+    assert_eq!(state, ServingState::Stopping);
+    assert!(refused, "a stopping Server still holds its key");
     timeout(WAIT, server.wait())
         .await
         .expect("the wait resolves in time")

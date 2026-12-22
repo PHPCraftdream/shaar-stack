@@ -239,7 +239,7 @@ async fn saturated_inbound_is_refused_and_dropped_sessions_allow_a_new_peer() {
     .expect("SDK inbound saturation/reuse deadline");
 }
 
-/// Finding 3 regression: the native saturation preflight (`has_capacity`) refuses a connection
+/// Finding 3 regression: the native saturation preflight (`offer`) refuses a connection
 /// without charging or dropping a permit; only the first session's close returns the slot.
 #[tokio::test(flavor = "multi_thread")]
 async fn saturated_native_preflight_never_charges_or_drops_a_real_permit() {

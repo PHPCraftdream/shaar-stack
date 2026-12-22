@@ -116,6 +116,36 @@ async fn full_data_pool_still_serves_control() {
     .expect("full data pool deadline");
 }
 
+/// A full Server refuses a data client inside the handshake. A handshake that completed
+/// first would look like a session that was lost, and the client would dial again at once.
+#[tokio::test]
+async fn full_data_pool_refuses_data_before_the_client_has_a_session() {
+    timeout(WAIT, async {
+        let mut server = bind(1, &[key(2), key(3)], 1).await;
+        server.attach_control(context());
+        let (server_key, address) = (server.id(), server.local_addr());
+        let client_a = bind(2, &[server_key], 1).await;
+        let client_b = bind(3, &[server_key], 1).await;
+        let (held, accepted) =
+            tokio::join!(client_a.connect(server_key, address), server.accept_any());
+        let held = held.expect("client A connects");
+        let accepted = accepted.expect("client A is admitted");
+        for _ in 0..3 {
+            let (refused, outcome) =
+                tokio::join!(client_b.connect(server_key, address), server.accept_any());
+            assert!(
+                matches!(refused, Err(NetworkError::Connect { .. })),
+                "the client never gets a session"
+            );
+            assert!(matches!(outcome, Err(NetworkError::Capacity)));
+        }
+        drop((held, accepted));
+        tokio::join!(client_a.close(), client_b.close(), server.close());
+    })
+    .await
+    .expect("full data pool refusal deadline");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn full_control_pool_still_serves_data_and_refuses_fifth_and_duplicate() {
     timeout(WAIT, async {
@@ -180,6 +210,42 @@ async fn full_control_pool_still_serves_data_and_refuses_fifth_and_duplicate() {
     })
     .await
     .expect("full control pool deadline");
+}
+
+/// One control connection per contact while slots are free; a contact that comes back after
+/// its connection closed is admitted, though the old one is not reaped yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_contact_holds_one_control_connection_and_may_return() {
+    timeout(WAIT, async {
+        let mut server = bind(1, &[key(2), key(3)], 1).await;
+        server.attach_control(context());
+        let server_key = server.id();
+        let mut harness = Harness::start(server);
+        let address = harness.address;
+        let client = bind(2, &[server_key], 1).await;
+        let other = bind(3, &[server_key], 1).await;
+
+        let first = dial_control(&client, server_key, address).await;
+        let held = next_control(&mut harness).await;
+        let second = exchange_control(&client, server_key, address, &Request::AskProof).await;
+        let error = second.expect_err("a second connection of the contact is refused");
+        assert!(is_protocol_refusal(&error), "{error:?}");
+
+        let beside = dial_control(&other, server_key, address).await;
+        let held_beside = next_control(&mut harness).await;
+
+        first.close(VarInt::from_u32(0), b"");
+        held.connection.closed().await;
+        let again = dial_control(&client, server_key, address).await;
+        let held_again = next_control(&mut harness).await;
+
+        drop((held, held_beside, held_again));
+        drop((first, beside, again));
+        tokio::join!(client.close(), other.close());
+        harness.shutdown().await;
+    })
+    .await
+    .expect("one control per contact deadline");
 }
 
 #[tokio::test(start_paused = true)]

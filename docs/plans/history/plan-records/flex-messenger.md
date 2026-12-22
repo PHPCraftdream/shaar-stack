@@ -53,6 +53,8 @@ subset exactly, targets are distinct and never the source, bounds hold) and retu
 - A declined or ignored offer leaves the contact working on the old key. A lost acceptance stays `Offered` and is
   retried; the re-send of an acceptance is idempotent for the current rotation id and target, and stale for a
   superseded one; only the contact's TLS key can send a verifying acceptance.
+- A Server with no free data slot offers the control ALPN alone, so a data client is refused inside its handshake
+  and never takes a refusal for a lost session (found by CI on 2026-12-22; it dialed again without end).
 - A bounded control ALPN `shaar/control/1`, separate from the data ALPN, authenticated by the peer key, never reaching
   the application handler or its session slots (request at most 128 bytes, answer at most 4096 bytes, 5 s read bound,
   at most 4 control connections per Server and one per contact key). Answer statuses are only 0 NoRotation, 1 Proof,

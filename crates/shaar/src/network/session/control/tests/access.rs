@@ -146,6 +146,11 @@ async fn remove_and_refused_close_open_controls_and_active_keeps_one() {
             connection.close_reason().is_none(),
             "a KeepLive removal leaves the control open"
         );
+        assert_eq!(
+            allowlist.live_control_count(),
+            1,
+            "a KeepLive removal does not take the control out to close it"
+        );
         allowlist
             .remove(client_key, true)
             .expect("the closing removal drains the control");

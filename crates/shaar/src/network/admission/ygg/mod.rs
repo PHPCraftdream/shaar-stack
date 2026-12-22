@@ -11,8 +11,8 @@ use super::PendingHandshake;
 use super::{AdmissionPermit, Pending, park_handshake};
 use crate::network::{
     ALPN, Accepted, AdmissionSlots, Allowlist, CONTROL_ALPN, CONTROL_CONNECTIONS, ControlContext,
-    FailureKind, Limits, NetworkError, STREAM_TRANSPORT_LIMIT, Session, classify_control,
-    session::ACCESS_DENIED,
+    ControlPort, FailureKind, Limits, NetworkError, Offer, STREAM_TRANSPORT_LIMIT, Session,
+    classify_control, session::ACCESS_DENIED,
 };
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -23,7 +23,7 @@ pub(crate) struct YggEndpoint {
     carrier: Arc<YggCarrier>,
     allowlist: Allowlist,
     slots: AdmissionSlots,
-    control: Option<ControlContext>,
+    control: Option<ControlPort>,
     /// Concurrent inbound handshakes allowed before authentication.
     pending_cap: usize,
     pending: Pending,
@@ -128,7 +128,7 @@ impl YggEndpoint {
 
     /// Installs the control-pool context shared with the other endpoints.
     pub(crate) fn attach_control(&mut self, control: ControlContext) {
-        self.control = Some(control);
+        self.control = Some(ControlPort::new(&self.inner, control));
     }
 
     /// cancel-safe: NO — connection attempts may be completed remotely after cancellation.
@@ -237,20 +237,18 @@ impl YggEndpoint {
                 }
                 incoming = self.inner.accept() => match incoming {
                     Some(incoming) => {
-                        // A full data pool still admits a control handshake
-                        // (and vice versa); otherwise refuse before any
-                        // handshake work, read-only.
-                        if self.slots.available_permits() == 0
-                            && !self.control.as_ref().is_some_and(ControlContext::has_capacity)
-                        {
+                        // Read-only: a full data pool offers control alone, and
+                        // with nothing free the attempt is refused before any
+                        // handshake work.
+                        let Some(offer) = Offer::of(&self.slots, self.control.as_ref()) else {
                             incoming.refuse();
                             return Err(NetworkError::Capacity);
-                        }
+                        };
                         if self.pending.len() >= self.pending_cap {
                             incoming.refuse();
                             continue;
                         }
-                        let handshake = park_handshake(incoming);
+                        let handshake = park_handshake(incoming, offer);
                         // Test gate: the parked future awaits the release
                         // (receiver cloned per accepted handshake) before
                         // polling its completion; while gated, the handshake
@@ -283,10 +281,7 @@ impl YggEndpoint {
     fn finish_inbound(&self, outcome: super::HandshakeOutcome) -> Result<Accepted, NetworkError> {
         let connection = match outcome.connection {
             Ok(connection) => connection,
-            Err(super::HandshakeFailure::Deadline) => return Err(NetworkError::Deadline),
-            Err(super::HandshakeFailure::Handshake(error)) => {
-                return Err(NetworkError::from_handshake(error));
-            }
+            Err(failure) => return Err(failure.into()),
         };
         let peer = connection.remote_id();
         if !self.allowlist.contains(&PeerKey::from_iroh(peer)) {
@@ -304,7 +299,7 @@ impl YggEndpoint {
                 PeerKey::from_iroh(peer),
                 own,
                 &self.allowlist,
-                self.control.as_ref(),
+                self.control.as_ref().map(ControlPort::context),
             )
             .map(Accepted::Control);
         }
