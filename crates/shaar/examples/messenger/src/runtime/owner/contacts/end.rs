@@ -112,7 +112,7 @@ impl<E: Env> Owner<E> {
         self.spawn_or(
             async move { journal.cancel(id, &open).await.map(drop) },
             || Err(RotatorError::Closed),
-            move |owner: &mut Self, done| owner.ended(ticket, done),
+            move |owner: &mut Self, done| owner.change_ended(ticket, done),
         );
     }
 
@@ -168,7 +168,7 @@ impl<E: Env> Owner<E> {
                     Ok::<(), RotatorError>(())
                 },
                 || Err(RotatorError::Closed),
-                move |owner: &mut Self, done| owner.ended(ticket, done),
+                move |owner: &mut Self, done| owner.change_ended(ticket, done),
             );
         });
     }
@@ -239,7 +239,7 @@ impl<E: Env> Owner<E> {
     }
 
     /// Answers a command once the journal has recorded it.
-    fn ended(&mut self, ticket: Ticket, done: Result<(), RotatorError>) {
+    fn change_ended(&mut self, ticket: Ticket, done: Result<(), RotatorError>) {
         self.rotations_changed();
         match done {
             // Forgotten meanwhile: nothing of it is left to end.
