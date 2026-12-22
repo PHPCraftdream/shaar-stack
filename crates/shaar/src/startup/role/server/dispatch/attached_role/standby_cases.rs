@@ -111,7 +111,7 @@ pub(super) async fn transit_closed(transit: YggTransport) {
 }
 
 /// Reads the whole reply of a finished request and compares it exactly.
-async fn replied(mut stream: ServiceStream, own: PeerKey, request: &str) {
+pub(super) async fn replied(mut stream: ServiceStream, own: PeerKey, request: &str) {
     let io = async {
         stream.shutdown().await.expect("the request finish");
         let mut reply = Vec::new();
@@ -127,7 +127,7 @@ async fn replied(mut stream: ServiceStream, own: PeerKey, request: &str) {
 }
 
 /// One open with its exact exchange; answers the path that carried it.
-async fn echoed(client: &AttachedClient, own: PeerKey) -> StreamPath {
+pub(super) async fn echoed(client: &AttachedClient, own: PeerKey) -> StreamPath {
     let opened = timeout(OPEN_BOUND, client.open())
         .await
         .expect("the open answers within the bound")

@@ -7,6 +7,7 @@ use tokio::net::UdpSocket;
 use crate::startup::facade::{OpenedStream, RunningServer, SessionClose};
 use crate::startup::role::server::dispatch::attached::AttachedStack;
 
+use super::standby_cases::{closed, echoed, key_of, replied, seed, standing, transit_closed};
 use super::*;
 
 /// One Direct Server that admits `allowed`, and its loopback address.
@@ -245,4 +246,80 @@ async fn an_open_to_a_peer_that_removed_the_caller_answers_access_denied() {
         .await
         .expect("transit A closes within the budget")
         .expect("transit A closes cleanly");
+}
+
+/// Turns red if an open issued as the native path dies takes the dead link and fails with it,
+/// or if the standby does not serve it within the failover criterion of 10 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_issued_as_the_native_path_dies_is_served_by_the_standby_in_time() {
+    const FAILOVER: Duration = Duration::from_secs(10);
+    let (key_a, key_b) = (key_of(53), key_of(55));
+    let (transit, port) = transit_listener(seed(54)).await;
+    let of_a = Allowlist::new(&[key_b]).expect("A's allowlist builds");
+    let of_b = Allowlist::new(&[key_a]).expect("B's allowlist builds");
+    let mut a = standing(53, port, of_a).await;
+    let mut b = standing(55, port, of_b).await;
+    let stack_a = a.role.attached_stack().expect("A's attach stack");
+    // The Yggdrasil route is up before the block: a standby dial that fails while it settles
+    // is made again only after a pause.
+    let reached = stack_a
+        .resources
+        .ygg_bridge_probe_for_tests(*key_b.as_bytes(), WAIT);
+    timeout(WAIT, reached)
+        .await
+        .expect("the probe ends in time")
+        .expect("B answers over Yggdrasil");
+    let mut to_b = started(stack_a, key_a, key_b, vec![b.gate.address]).await;
+    let native = b
+        .role
+        .native_packet_gate_for_tests()
+        .expect("B's native gate");
+    {
+        let mut shutdown_a = std::pin::pin!(std::future::pending::<()>());
+        let mut shutdown_b = std::pin::pin!(std::future::pending::<()>());
+        let mut run_a = std::pin::pin!(a.role.run(&mut shutdown_a));
+        let mut run_b = std::pin::pin!(b.role.run(&mut shutdown_b));
+        let case = async {
+            let before = echoed(&to_b, key_a).await;
+            assert_eq!(before, StreamPath::Native, "the lane is on the direct path");
+            // The gate, and every other native route to B's socket.
+            b.gate.block();
+            native.set_blocked(true);
+            let blocked = tokio::time::Instant::now();
+            let opened = timeout(FAILOVER, to_b.open()).await.unwrap_or_else(|_| {
+                let counts = native.counts();
+                panic!(
+                    "failover open: no answer after {:?}, gate {counts:?}",
+                    blocked.elapsed()
+                )
+            });
+            let opened = opened.unwrap_or_else(|error| {
+                panic!("failover open: {error:?} after {:?}", blocked.elapsed())
+            });
+            let path = opened.path();
+            assert_eq!(
+                path,
+                StreamPath::YggdrasilStandby,
+                "failover open after {:?}",
+                blocked.elapsed()
+            );
+            let mut stream = opened.into_stream();
+            let exchange = async {
+                stream.write_all(b"failover").await.expect("request write");
+                replied(stream, key_a, "failover").await;
+            };
+            let left = FAILOVER.saturating_sub(blocked.elapsed());
+            timeout(left, exchange).await.unwrap_or_else(|_| {
+                panic!("failover echo: not whole after {:?}", blocked.elapsed())
+            });
+            assert!(native.counts()[3] > 0, "native datagrams were dropped");
+            stopped(&mut to_b).await;
+            // B closes over its own socket.
+            native.set_blocked(false);
+        };
+        driving(run_a.as_mut(), driving(run_b.as_mut(), case)).await;
+    }
+    closed(a).await;
+    closed(b).await;
+    transit_closed(transit).await;
 }

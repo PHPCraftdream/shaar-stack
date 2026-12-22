@@ -3,8 +3,9 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::Duration;
 
-use super::tests::{Next, World, open, with_lane};
+use super::tests::{Next, World, open, with_lane, with_standby_lane};
 use super::*;
 use crate::native_discovery::runtime::owner::RuntimeError;
 use crate::startup::role::client::route_link::PhaseRefusals;
@@ -382,4 +383,76 @@ async fn a_dropped_lane_drops_its_running_lookup_and_frees_the_turn() {
     assert!(started.get(), "the lookup was running");
     assert_eq!(turn.available_permits(), 1);
     assert_eq!(listed(&addresses).await, [at(1)]);
+}
+
+/// The standby carries nothing before native is judged missing, after the policy's loss grace,
+/// and answers as that ends.
+fn assert_grace(taken: Duration, case: &str) {
+    let grace = Duration::from_millis(PolicyConfig::default().loss_grace);
+    let late = grace + Duration::from_millis(100);
+    assert!(taken >= grace && taken < late, "{case}: {taken:?}");
+}
+
+/// Turns red if an open that took a silent native link stays on it, or if the standby
+/// carries it before the loss grace is over.
+#[tokio::test(start_paused = true)]
+async fn an_open_on_a_silent_native_link_moves_to_the_standby_after_the_loss_grace() {
+    let (native, standby) = (World::new(Next::Link), World::new(Next::Link));
+    let (script, side) = (Rc::clone(&native), Rc::clone(&standby));
+    with_standby_lane(&native, &standby, |opens| async move {
+        assert_eq!(open(&opens).await, Ok((1, PathKind::Native)));
+        assert_eq!(side.dials(), 0, "no standby beside a healthy path");
+        script.next.set(Next::Silent);
+        script.lose_paths();
+        let before = tokio::time::Instant::now();
+        assert_eq!(open(&opens).await, Ok((1, PathKind::Yggdrasil)));
+        assert_grace(before.elapsed(), "silent");
+        let told = *script.paths.borrow();
+        assert_eq!(told, Some(StreamPath::YggdrasilStandby));
+    })
+    .await;
+}
+
+/// Turns red if a link that ends silently under an open fails it, before or after the owner
+/// has seen the loss.
+#[tokio::test(start_paused = true)]
+async fn an_open_whose_native_link_ends_silently_is_made_again_on_the_standby() {
+    for seen in [false, true] {
+        let (native, standby) = (World::new(Next::Link), World::new(Next::Link));
+        let script = Rc::clone(&native);
+        with_standby_lane(&native, &standby, |opens| async move {
+            assert_eq!(open(&opens).await, Ok((1, PathKind::Native)));
+            script.next.set(Next::Silent);
+            let gone = ForwardError::PathUnavailable;
+            script.refuse_open.set(Some(gone));
+            if seen {
+                script.lose_paths();
+            }
+            let before = tokio::time::Instant::now();
+            let closing = async {
+                if seen {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    script.close_link(1);
+                }
+            };
+            let (answer, ()) = tokio::join!(open(&opens), closing);
+            assert_eq!(answer, Ok((1, PathKind::Yggdrasil)), "seen {seen}");
+            assert_grace(before.elapsed(), "ended");
+        })
+        .await;
+    }
+}
+
+/// Turns red if a denial of the peer is taken for a silent loss and tried over the standby.
+#[tokio::test(start_paused = true)]
+async fn a_denied_open_is_answered_and_not_tried_over_the_standby() {
+    let (native, standby) = (World::new(Next::Link), World::new(Next::Link));
+    let (script, side) = (Rc::clone(&native), Rc::clone(&standby));
+    with_standby_lane(&native, &standby, |opens| async move {
+        script.denied.set(1);
+        script.refuse_open.set(Some(ForwardError::AccessDenied));
+        assert_eq!(open(&opens).await, Err(ForwardError::AccessDenied));
+        assert_eq!(side.dials(), 0);
+    })
+    .await;
 }

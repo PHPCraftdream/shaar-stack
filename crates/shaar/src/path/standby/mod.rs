@@ -180,6 +180,11 @@ where
         self
     }
 
+    /// Whether the owner has a fallback to carry payload (`Mode::Standby`).
+    pub(crate) fn has_standby(&self) -> bool {
+        self.standby
+    }
+
     /// Whether a fallback dial may start now.
     fn fallback_wanted(&self) -> bool {
         self.standby && (!self.on_demand || (self.native.link.is_none() && self.native_missing))

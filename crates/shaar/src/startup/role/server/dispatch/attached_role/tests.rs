@@ -24,9 +24,9 @@ pub(super) enum Next {
 
 /// The scripted world of one lane under test.
 pub(super) struct World {
-    next: Cell<Next>,
+    pub(super) next: Cell<Next>,
     /// Set: opening a stream answers this error and ends the link.
-    refuse_open: Cell<Option<ForwardError>>,
+    pub(super) refuse_open: Cell<Option<ForwardError>>,
     owners: Cell<u32>,
     /// The numbers of the links that something still holds.
     live: RefCell<BTreeSet<u32>>,
@@ -35,7 +35,7 @@ pub(super) struct World {
     /// The numbers of the links whose connection has closed.
     closed: watch::Sender<BTreeSet<u32>>,
     /// Every closed link numbered up to this one was denied by the peer.
-    denied: Cell<u32>,
+    pub(super) denied: Cell<u32>,
     /// Every link numbered up to this one has no path left.
     lost: watch::Sender<u32>,
     pub(super) refusals: watch::Sender<Option<NetworkError>>,
@@ -62,7 +62,7 @@ impl World {
         })
     }
 
-    fn dials(&self) -> u32 {
+    pub(super) fn dials(&self) -> u32 {
         *self.dials.borrow()
     }
 
@@ -75,14 +75,14 @@ impl World {
     }
 
     /// The connection of one link closes.
-    fn close_link(&self, number: u32) {
+    pub(super) fn close_link(&self, number: u32) {
         self.closed.send_modify(|closed| {
             closed.insert(number);
         });
     }
 
     /// The paths of every link go; the connections stay open.
-    fn lose_paths(&self) {
+    pub(super) fn lose_paths(&self) {
         self.lost.send_replace(self.dials());
     }
 
@@ -133,6 +133,9 @@ impl LaneLink for FakeLink {
 impl LaneStream<u32> for FakeLink {
     async fn open(&self, user: watch::Receiver<()>) -> Result<u32, ForwardError> {
         self.world.users.borrow_mut().push(user);
+        if *self.world.lost.borrow() >= self.number {
+            self.ended().await;
+        }
         match self.world.refuse_open.get() {
             Some(error) => {
                 self.world.cut_links();
@@ -194,7 +197,7 @@ impl Dialer for FakeDialer {
 }
 
 type Opened = Result<(u32, PathKind), ForwardError>;
-type Opens = mpsc::Sender<Reply<u32>>;
+pub(super) type Opens = mpsc::Sender<Reply<u32>>;
 
 /// Runs `script` beside the lane loop over the fake until both end; the script stops
 /// the loop through the sender it is given, or by returning.
@@ -616,7 +619,7 @@ fn every_owner_outcome_and_dial_refusal_has_its_present_error() {
 }
 
 /// The two sides of one standby lane over fakes, served while `script` runs.
-async fn with_standby_lane<Script>(
+pub(super) async fn with_standby_lane<Script>(
     native: &Rc<World>,
     standby: &Rc<World>,
     script: impl FnOnce(Opens) -> Script,
