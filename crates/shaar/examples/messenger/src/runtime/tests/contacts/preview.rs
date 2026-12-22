@@ -8,12 +8,15 @@ use crate::bridge::{
     RotationPreviewView, RotationTargetCode, RotationWarning,
 };
 
-fn partition(groups: &[&[u64]]) -> Grouping {
+/// Contacts by group.
+type Groups<'a> = &'a [&'a [u64]];
+
+fn partition(groups: Groups<'_>) -> Grouping {
     let group = |members: &&[u64]| members.iter().copied().map(page_contact).collect();
     Grouping::Partition(groups.iter().map(group).collect())
 }
 
-fn previewed(request: RequestId, groups: &[&[u64]], shared: bool) -> Event {
+fn previewed(request: RequestId, groups: Groups<'_>, shared: bool) -> Event {
     let mut warnings = Vec::new();
     if shared {
         warnings.push(RotationWarning::SharedKey);
@@ -49,7 +52,7 @@ async fn a_preview_follows_the_grouping_and_changes_nothing() {
     let revision = app.journal.revision();
     let (_, before) = app.ask(Action::PageReady).await;
 
-    let cases: [(&[u64], Grouping, &[&[u64]], bool); 4] = [
+    let cases: [(&[u64], Grouping, Groups<'_>, bool); 4] = [
         (&[3, 1], Grouping::OneNewKey, &[&[3, 1]], true),
         (&[3, 1], Grouping::PerContact, &[&[3], &[1]], false),
         (&[2], Grouping::OneNewKey, &[&[2]], false),
