@@ -11,6 +11,7 @@ mod tests;
 pub use history::{
     DeliveryState, Entry, History, HistoryError, MAX_CONVERSATION_BYTES, MAX_CONVERSATION_MESSAGES,
     MAX_HISTORY_BYTES, MAX_HISTORY_PENDING_BYTES, MAX_PENDING_BYTES, MAX_PENDING_MESSAGES,
+    MESSAGE_OVERHEAD_BYTES,
 };
 
 use std::collections::HashMap;

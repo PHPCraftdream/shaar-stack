@@ -59,5 +59,7 @@ impl<E: Env> Owner<E> {
     pub(super) fn hush_talk(&mut self, _contact: ContactId) {}
 
     /// A contact was removed: what is kept for its conversation goes.
-    pub(super) fn forget_talk(&mut self, _contact: ContactId) {}
+    pub(super) fn forget_talk(&mut self, contact: ContactId) {
+        self.messages.forget(contact);
+    }
 }

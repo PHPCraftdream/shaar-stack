@@ -20,13 +20,16 @@ use crate::core::proto::{MAX_OUTBOX_BYTES, MAX_OUTBOX_MESSAGES, MessageId, Messa
 pub const MAX_CONVERSATION_MESSAGES: usize = 1000;
 /// Most text bytes kept for one conversation (2 MiB).
 pub const MAX_CONVERSATION_BYTES: usize = 2 * 1024 * 1024;
-/// Most text bytes kept for all conversations (16 MiB).
+/// What each message is charged beyond its text against the bounds of all conversations,
+/// for its entry, its index slots and its allocation.
+pub const MESSAGE_OVERHEAD_BYTES: usize = 256;
+/// Most bytes kept for all conversations (16 MiB): the texts and the charge of each message.
 pub const MAX_HISTORY_BYTES: usize = 16 * 1024 * 1024;
 /// Most pending messages of one conversation: what its outbox takes.
 pub const MAX_PENDING_MESSAGES: usize = MAX_OUTBOX_MESSAGES;
 /// Most pending text bytes of one conversation: what its outbox takes.
 pub const MAX_PENDING_BYTES: usize = MAX_OUTBOX_BYTES;
-/// Most pending text bytes of all conversations (4 MiB).
+/// Most pending bytes of all conversations (4 MiB), charged likewise.
 pub const MAX_HISTORY_PENDING_BYTES: usize = 4 * 1024 * 1024;
 
 /// How far a message got. It only moves up this order, so `Failed` follows `Queued` alone
@@ -186,8 +189,14 @@ impl Thread {
 
     /// The size under which the conversation competes for eviction.
     fn evictable_size(&self) -> Option<usize> {
-        (self.entries.len() > self.pending.len()).then_some(self.bytes)
+        let size = charged(self.bytes, self.entries.len());
+        (self.entries.len() > self.pending.len()).then_some(size)
     }
+}
+
+/// What `messages` with `bytes` of text count against the bounds of all conversations.
+fn charged(bytes: usize, messages: usize) -> usize {
+    bytes + messages * MESSAGE_OVERHEAD_BYTES
 }
 
 /// The histories of all conversations.
@@ -198,6 +207,8 @@ pub struct History {
     evictable: BTreeSet<(usize, Reverse<ConversationId>)>,
     bytes: usize,
     pending_bytes: usize,
+    messages: usize,
+    pending_messages: usize,
 }
 
 impl History {
@@ -209,6 +220,16 @@ impl History {
     /// Pending text bytes of all conversations.
     pub fn pending_bytes(&self) -> usize {
         self.pending_bytes
+    }
+
+    /// What counts against [`MAX_HISTORY_BYTES`].
+    pub fn charged_bytes(&self) -> usize {
+        charged(self.bytes, self.messages)
+    }
+
+    /// What counts against [`MAX_HISTORY_PENDING_BYTES`].
+    pub fn pending_charged_bytes(&self) -> usize {
+        charged(self.pending_bytes, self.pending_messages)
     }
 
     /// The message with `id` in `conversation`.
@@ -337,6 +358,8 @@ impl History {
         }
         self.bytes -= thread.bytes;
         self.pending_bytes -= thread.pending_bytes;
+        self.messages -= thread.entries.len();
+        self.pending_messages -= thread.pending.len();
         Some(Record::Dropped(conversation))
     }
 
@@ -426,7 +449,7 @@ impl History {
                 && thread.evict_oldest()
             {}
         });
-        while self.bytes + size > MAX_HISTORY_BYTES {
+        while self.charged_bytes() + charged(size, 1) > MAX_HISTORY_BYTES {
             let Some(&(_, Reverse(largest))) = self.evictable.last() else {
                 break;
             };
@@ -444,7 +467,7 @@ impl History {
         });
         count < MAX_PENDING_MESSAGES
             && bytes + size <= MAX_PENDING_BYTES
-            && self.pending_bytes + size <= MAX_HISTORY_PENDING_BYTES
+            && self.pending_charged_bytes() + charged(size, 1) <= MAX_HISTORY_PENDING_BYTES
     }
 
     /// Changes one conversation and keeps the totals and the eviction order in step; an
@@ -456,9 +479,13 @@ impl History {
         }
         self.bytes -= thread.bytes;
         self.pending_bytes -= thread.pending_bytes;
+        self.messages -= thread.entries.len();
+        self.pending_messages -= thread.pending.len();
         change(thread);
         self.bytes += thread.bytes;
         self.pending_bytes += thread.pending_bytes;
+        self.messages += thread.entries.len();
+        self.pending_messages += thread.pending.len();
         if let Some(size) = thread.evictable_size() {
             self.evictable.insert((size, Reverse(conversation)));
         }
@@ -472,6 +499,7 @@ impl fmt::Debug for History {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("History")
             .field("conversations", &self.threads.len())
+            .field("messages", &self.messages)
             .field("bytes", &self.bytes)
             .field("pending_bytes", &self.pending_bytes)
             .finish()

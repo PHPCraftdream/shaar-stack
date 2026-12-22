@@ -3,6 +3,7 @@
 
 mod addresses;
 mod contacts;
+mod messages;
 mod scripted;
 
 use std::future::Future;

@@ -10,11 +10,12 @@ use shaar::identity::Identity;
 use shaar::{AccessError, AllowList, ControlError, PeerKey, SdkError, ServingState};
 use tokio::sync::{mpsc, watch};
 
+use super::contacts::admitted_keys;
 use super::output::{Reply, Ticket};
 use super::{Env, Owner};
 use crate::bridge::{self, ErrorCode};
 use crate::core::DisplayName;
-use crate::core::contacts::{ContactId, ConversationId, KeyLabel, TrustState};
+use crate::core::contacts::{ContactId, ConversationId, KeyLabel};
 use crate::core::state::{AddressId, Command, MAX_ADDRESSES, Model, ModelError, RunState};
 use crate::runtime::data::{Journal, KeyStore, Record, StoreError};
 use crate::runtime::net::{Host, Inbound, Inbox, Net};
@@ -326,7 +327,7 @@ impl<E: Env> Owner<E> {
         if self.lifecycle.live.len() >= MAX_LIVE_ADDRESSES {
             return Err(ErrorCode::LimitExceeded);
         }
-        let admitted = AllowList::new(accepted_keys(&self.model, address))
+        let admitted = AllowList::new(admitted_keys(&self.model, address))
             .map_err(|error| ErrorCode::from(&SdkError::AllowList(error)))?;
         if admitted.len() > self.lifecycle.net.key_capacity() {
             return Err(ErrorCode::LimitExceeded);
@@ -429,11 +430,11 @@ impl<E: Env> Owner<E> {
 
     /// Brings a new host in line with contacts that changed while it started: a key that is
     /// no longer accepted goes at once, a new one is admitted once that is saved.
-    fn reconcile_admitted(&mut self, address: AddressId, admitted: &AllowList) {
+    pub(super) fn reconcile_admitted(&mut self, address: AddressId, admitted: &AllowList) {
         let Some(host) = self.lifecycle.hosts.get(&address) else {
             return;
         };
-        let accepted: HashSet<PeerKey> = accepted_keys(&self.model, address).collect();
+        let accepted: HashSet<PeerKey> = admitted_keys(&self.model, address).collect();
         for &key in admitted.keys() {
             if !accepted.contains(&key) {
                 // It fails only on a host that admits nobody any more.
@@ -457,7 +458,7 @@ impl<E: Env> Owner<E> {
         let Some(host) = self.lifecycle.hosts.get(&address) else {
             return;
         };
-        let accepted: HashSet<PeerKey> = accepted_keys(&self.model, address).collect();
+        let accepted: HashSet<PeerKey> = admitted_keys(&self.model, address).collect();
         for key in added.into_iter().filter(|key| accepted.contains(key)) {
             match host.allow(key) {
                 // The end of a host is reported by its watcher.
@@ -609,14 +610,6 @@ fn known_address(model: &Model, id: &bridge::AddressId) -> Result<AddressId, Err
         return Err((&ModelError::UnknownAddress(address)).into());
     }
     Ok(address)
-}
-
-/// Every key of the accepted contacts of one address: what its host admits.
-fn accepted_keys(model: &Model, address: AddressId) -> impl Iterator<Item = PeerKey> {
-    model
-        .contacts_of(address)
-        .filter(|contact| contact.trust() == TrustState::Accepted)
-        .flat_map(|contact| contact.keys().keys().iter().copied())
 }
 
 /// Waits until a host begins to end, or is gone.

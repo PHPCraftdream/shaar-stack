@@ -131,29 +131,6 @@ impl<E: Env> Owner<E> {
         }
     }
 
-    /// Brings a host that has come up from the keys it was started with to the keys the
-    /// model admits now. Called once the host is in `hosts`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the address lifecycle leaf calls it")
-    )]
-    pub(super) fn sync_host(&mut self, address: AddressId, started_with: &[PeerKey]) {
-        let now: BTreeSet<PeerKey> = admitted_keys(&self.model, address).collect();
-        let gone: Vec<PeerKey> = started_with
-            .iter()
-            .copied()
-            .filter(|key| !now.contains(key))
-            .collect();
-        self.shut_out(address, &gone);
-        let revision = self.revision;
-        self.after_durable(revision, move |owner: &mut Self, saved| {
-            if saved {
-                let keys: Vec<PeerKey> = admitted_keys(&owner.model, address).collect();
-                owner.let_in(address, &keys);
-            }
-        });
-    }
-
     fn answer_contacts(&mut self, ticket: Ticket, done: Result<AddressId, ErrorCode>) {
         match done {
             Ok(address) => self.output.reply(ticket, Reply::Contacts(address)),
@@ -446,17 +423,12 @@ impl<E: Env> Owner<E> {
 /// starts any.
 #[cfg(test)]
 pub(in crate::runtime) mod probe {
-    use std::collections::VecDeque;
     use std::sync::Arc;
 
-    use shaar::PeerKey;
+    use shaar::{AllowList, PeerKey};
     use tokio::sync::{mpsc, watch};
-    use tokio::task::JoinSet;
 
-    use super::super::{
-        ContactsState, History, Lifecycle, MessagesState, Model, Output, Owner, QrKeys,
-        SessionsState, ShareState,
-    };
+    use super::super::{Owner, QrKeys};
     use crate::core::state::AddressId;
     use crate::runtime::data::{Journal, KeyStore, MemoryClock, MemoryPicker, Revision};
     use crate::runtime::net::Net;
@@ -475,25 +447,14 @@ pub(in crate::runtime) mod probe {
             let (notes, _) = mpsc::channel(1);
             let durable = journal.durable();
             let saved = journal.load().await;
-            let contacts = ContactsState::new(net.key_capacity());
-            let mut owner: Owner<Seams<N, K, J>> = Owner {
-                model: Model::empty(),
-                history: History::default(),
-                output: Output::default(),
-                keys: Arc::new(keys),
-                qr: watch::Sender::new(QrKeys::new()),
+            let seams = (
+                net,
+                keys,
                 journal,
-                revision: 0,
-                journal_lost: false,
-                loaded: false,
-                calls: JoinSet::new(),
-                gate: VecDeque::new(),
-                lifecycle: Lifecycle::new(net, inbound),
-                contacts,
-                share: ShareState::new(MemoryPicker::default()),
-                messages: MessagesState::new(MemoryClock::default()),
-                sessions: SessionsState::new(notes),
-            };
+                MemoryPicker::default(),
+                MemoryClock::default(),
+            );
+            let mut owner = Owner::new(seams, inbound, notes, watch::Sender::new(QrKeys::new()));
             owner.load(saved);
             Self { owner, durable }
         }
@@ -532,7 +493,9 @@ pub(in crate::runtime) mod probe {
             started_with: &[PeerKey],
         ) -> Vec<String> {
             self.host(address, host);
-            self.owner.sync_host(address, started_with);
+            let started_with =
+                AllowList::new(started_with.iter().copied()).expect("the keys are distinct");
+            self.owner.reconcile_admitted(address, &started_with);
             self.settle()
         }
     }

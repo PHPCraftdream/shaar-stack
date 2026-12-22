@@ -13,8 +13,7 @@ use shaar::PeerKey;
 use super::{App, TestJournal, TestKeys, lock, settle, within};
 use crate::bridge::{
     Action, AddressId, AddressState, AddressView, AddressesView, ContactId, ContactState,
-    ContactView, ContactsView, DisplayName, ErrorCode, Event, EventBody, Fingerprint, MessageId,
-    MessageText, RequestId,
+    ContactView, ContactsView, DisplayName, ErrorCode, Event, EventBody, Fingerprint, RequestId,
 };
 use crate::core::contacts::{self, ConversationId};
 use crate::core::share::to_picture;
@@ -306,45 +305,4 @@ async fn an_unknown_or_live_address_is_refused() {
         assert_eq!(events, [refused(id, code)]);
     }
     assert!(lock(&app.keys.deleted).is_empty());
-}
-
-async fn unsupported(actions: Vec<Action>) {
-    let mut app = App::new();
-    app.ask(Action::PageReady).await;
-    for action in actions {
-        let (id, events) = app.ask(action).await;
-        assert_eq!(events, [refused(id, ErrorCode::Unsupported)]);
-    }
-}
-
-fn contact_id() -> ContactId {
-    ContactId::new("1").expect("the id is valid")
-}
-
-fn message_id() -> MessageId {
-    MessageId::new(&"0".repeat(32)).expect("the id is valid")
-}
-
-#[tokio::test(start_paused = true)]
-async fn messages_are_not_supported_yet() {
-    let address_id = page_id("1");
-    unsupported(vec![
-        Action::ConversationPage {
-            address_id: address_id.clone(),
-            contact_id: contact_id(),
-            before: None,
-        },
-        Action::ConversationRead {
-            address_id: address_id.clone(),
-            contact_id: contact_id(),
-            message_id: message_id(),
-        },
-        Action::SendText {
-            address_id,
-            contact_id: contact_id(),
-            message_id: message_id(),
-            text: MessageText::new("hi").expect("the text is valid"),
-        },
-    ])
-    .await;
 }

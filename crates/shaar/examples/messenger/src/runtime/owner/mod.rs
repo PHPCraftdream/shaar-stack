@@ -31,7 +31,8 @@ use self::share::ShareState;
 use super::data::{
     Clock, History, Journal, KeyStore, PicturePicker, Record, Revision, Saved, StoreError,
 };
-use super::net::Net;
+use super::link::Note;
+use super::net::{Inbound, Net};
 use super::{INBOUND_QUEUE, MAX_GATED_EFFECTS, NOTES_QUEUE, QrKeys};
 use crate::bridge::{Action, ErrorCode, decode_command};
 use crate::core::state::Model;
@@ -95,25 +96,8 @@ pub(super) async fn run<N: Net, K: KeyStore, J: Journal, P: PicturePicker, C: Cl
         () = sink.closed() => return,
         saved = journal.load() => saved,
     };
-    let contacts = ContactsState::new(net.key_capacity());
-    let mut owner = Owner::<(N, K, J, P, C)> {
-        model: Model::empty(),
-        history: History::default(),
-        output: Output::default(),
-        keys: Arc::new(keys),
-        qr,
-        journal,
-        revision: 0,
-        journal_lost: false,
-        loaded: false,
-        calls: JoinSet::new(),
-        gate: VecDeque::new(),
-        lifecycle: Lifecycle::new(net, inbound_sender),
-        contacts,
-        share: ShareState::new(picker),
-        messages: MessagesState::new(clock),
-        sessions: SessionsState::new(note_sender),
-    };
+    let seams = (net, keys, journal, picker, clock);
+    let mut owner = Owner::new(seams, inbound_sender, note_sender, qr);
     owner.load(saved);
     loop {
         let saved = *durable.borrow();
@@ -161,6 +145,36 @@ fn restored(saved: Result<Saved, StoreError>) -> Result<(Model, History), ErrorC
         None => Model::empty(),
     };
     Ok((model, saved.history))
+}
+
+impl<N: Net, K: KeyStore, J: Journal, P: PicturePicker, C: Clock> Owner<(N, K, J, P, C)> {
+    /// An owner with nothing loaded yet.
+    fn new(
+        (net, keys, journal, picker, clock): (N, K, J, P, C),
+        inbound: mpsc::Sender<Inbound<N::Stream>>,
+        notes: mpsc::Sender<Note>,
+        qr: watch::Sender<QrKeys>,
+    ) -> Self {
+        let contacts = ContactsState::new(net.key_capacity());
+        Self {
+            model: Model::empty(),
+            history: History::default(),
+            output: Output::default(),
+            keys: Arc::new(keys),
+            qr,
+            journal,
+            revision: 0,
+            journal_lost: false,
+            loaded: false,
+            calls: JoinSet::new(),
+            gate: VecDeque::new(),
+            lifecycle: Lifecycle::new(net, inbound),
+            contacts,
+            share: ShareState::new(picker),
+            messages: MessagesState::new(clock),
+            sessions: SessionsState::new(notes),
+        }
+    }
 }
 
 impl<E: Env> Owner<E> {
