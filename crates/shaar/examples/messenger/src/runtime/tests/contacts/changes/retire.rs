@@ -206,21 +206,30 @@ struct One {
 
 impl One {
     async fn offered(case: u8, seal: impl JournalSeal) -> Self {
+        Self::offered_to(case, seal, 1).await
+    }
+
+    /// [`One::offered`] with the accepted contacts 1 to `count`, all offered one move; the
+    /// peer is contact 1.
+    async fn offered_to(case: u8, seal: impl JournalSeal, count: u8) -> Self {
         let folder = Folder::new();
         let directory = Directory::default();
         let keys = Arc::<TestKeys>::default();
         let journal = Arc::<TestJournal>::default();
-        let contact = key(case, 11);
         let own = saved(&keys, &journal, 1, |model| {
-            put(model, 1, contact, TrustState::Accepted);
+            for index in 1..=count {
+                let contact = key(case, 10 + index);
+                put(model, u64::from(index), contact, TrustState::Accepted);
+            }
             running(model, 1);
         })
         .await;
         let mut app = run_with(&folder, &directory, &keys, &journal, seal);
         app.send(Action::PageReady);
         until(&mut app, |body| all_serving(body, 1)).await;
-        app.send(rotation_start(&[1], Grouping::OneNewKey));
-        let Offers { id, .. } = offered(&mut app, 1).await;
+        let chosen: Vec<u64> = (1..=u64::from(count)).collect();
+        app.send(rotation_start(&chosen, Grouping::OneNewKey));
+        let Offers { id, .. } = offered(&mut app, chosen.len()).await;
         let source = PeerKey::of(&own[0]);
         let peer = raw_peer(case, 11, source).await;
         Self {
@@ -287,18 +296,32 @@ async fn a_contact_let_back_before_the_journal_is_asked_keeps_its_offer() {
     one.end().await;
 }
 
+/// Contact 2 has moved, so the rotation is kept and the cut of contact 1 is lifted in it.
 #[tokio::test]
 async fn a_contact_let_back_is_kept_out_until_the_journal_has_freed_it() {
-    let mut one = One::offered(138, Plain).await;
+    let mut one = One::offered_to(138, Plain, 3).await;
+    let other = raw_peer(138, 12, one.source).await;
+    accept_move(&other, &one.directory, one.source).await;
+    moved(&mut one.app, 1).await;
     done(&mut one.app, retire(&one.change, 1)).await;
     // The let back is not saved yet, so the journal is not asked.
     one.journal.held.store(true, SeqCst);
     let back = one.app.send(let_back(1));
-    let kept = kept_out(&mut one.app, preview_first()).await;
-    assert_eq!(kept, page_contact(1));
+    // A later call of the journal: a lift that had been asked would be in the view by now.
+    done(&mut one.app, cancel(&one.change, &[3])).await;
+    let start = rotation_start(&[1], Grouping::PerContact);
+    for action in [preview_first(), start.clone()] {
+        assert_eq!(kept_out(&mut one.app, action).await, page_contact(1));
+    }
     one.journal.release();
     answer_to(&mut one.app, back).await;
     freed(&mut one.app, preview_first()).await;
+    // Retired again, the journal records no cut: the model's mark alone keeps it out.
+    done(&mut one.app, retire(&one.change, 1)).await;
+    for action in [preview_first(), start] {
+        assert_eq!(kept_out(&mut one.app, action).await, page_contact(1));
+    }
+    gone(other).await;
     one.end().await;
 }
 

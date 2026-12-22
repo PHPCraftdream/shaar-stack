@@ -4,6 +4,7 @@
 use std::fs::{self, OpenOptions};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 use std::time::Duration;
@@ -16,6 +17,7 @@ use shaar::{
     SdkError, Server, ServiceStream, ServingState, plan_rotation,
 };
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
 
 use super::super::{App, QUEUE, identity, key, launch, lock, start, within};
 use super::{named, page_address};
@@ -23,7 +25,9 @@ use crate::bridge::{Action, AddressState, ErrorCode, EventBody, decode_event};
 use crate::runtime::data::{
     Journal, MemoryClock, MemoryPicker, Record, Revision, Saved, StoreError,
 };
-use crate::runtime::net::{Directory, Host, KeyGroup, Net, Progress, Rotations, SdkNet};
+use crate::runtime::net::{
+    Directory, Host, KeyGroup, Net, Progress, RotationId, Rotations, SdkNet,
+};
 use crate::runtime::{Runtime, RuntimeHandle};
 use crate::store::Store;
 use crate::store::disk::RealDisk;
@@ -304,6 +308,67 @@ async fn a_stop_ends_the_wait_of_a_call_in_flight() {
     // A later call is not made.
     let later = within(rotations.begin(plan, WINDOW)).await;
     assert_eq!(later, Err(RotatorError::Closed));
+
+    drop(release);
+    within(rotations.close()).await;
+}
+
+/// Polls `future` once: `true` when it still waits after that.
+async fn waits(future: impl Future + Unpin) -> bool {
+    tokio::select! {
+        biased;
+        _ = future => false,
+        () = std::future::ready(()) => true,
+    }
+}
+
+/// Holds the owner of the journal in the write of a new rotation and fills its queue of 64
+/// commands with calls that nobody waits for; gives the call that writes.
+async fn full_queue(
+    rotations: &Rotations,
+    writing: &mut mpsc::UnboundedReceiver<()>,
+    contact: u8,
+) -> JoinHandle<Result<RotationId, RotatorError>> {
+    let plan = plan(key(140, 1), key(140, contact), key(140, contact + 10));
+    let call = tokio::spawn({
+        let rotations = rotations.clone();
+        async move { rotations.begin(plan, WINDOW).await }
+    });
+    within(writing.recv()).await.expect("the write began");
+    for _ in 0..64 {
+        assert!(waits(pin!(rotations.reapply(key(140, 1), &[]))).await);
+    }
+    call
+}
+
+#[tokio::test]
+async fn a_reapply_waits_for_room_in_the_journal_and_a_stop_ends_the_wait() {
+    let folder = Folder::new();
+    let (entered, mut writing) = mpsc::unbounded_channel();
+    let (release, released) = std_mpsc::channel::<()>();
+    let seal = Held {
+        entered,
+        release: Mutex::new(released),
+    };
+    let file = folder.0.join("rotations");
+    let net = SdkNet::direct(Directory::default()).with_rotations(file, seal);
+    let rotations = opened(&net).await;
+
+    let call = full_queue(&rotations, &mut writing, 3).await;
+    let mut retried = Box::pin(rotations.reapply(key(140, 1), &[]));
+    assert!(waits(retried.as_mut()).await, "a full queue is no answer");
+    // One write is let through.
+    release.send(()).expect("the write waits");
+    assert_eq!(within(retried).await, Ok(()));
+    within(call).await.expect("the call ran").expect("begun");
+
+    let call = full_queue(&rotations, &mut writing, 4).await;
+    let mut retried = Box::pin(rotations.reapply(key(140, 1), &[]));
+    assert!(waits(retried.as_mut()).await);
+    rotations.stop();
+    assert_eq!(within(retried).await, Err(RotatorError::Closed));
+    let ended = within(call).await.expect("the call ran");
+    assert_eq!(ended, Err(RotatorError::Closed));
 
     drop(release);
     within(rotations.close()).await;

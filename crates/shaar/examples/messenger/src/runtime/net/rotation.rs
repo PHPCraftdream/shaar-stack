@@ -19,8 +19,14 @@ use shaar::{
     TargetRequest, TargetServer,
 };
 use tokio::sync::watch;
+use tokio::time::sleep;
 
 use crate::core::rotation::{GroupFacts, Progress, RotationFacts, RotationId};
+
+/// The pause before a reapply that found the journal's queue full is repeated: the first
+/// and the longest.
+const BUSY_PAUSE_FIRST: Duration = Duration::from_millis(10);
+const BUSY_PAUSE_MAX: Duration = Duration::from_secs(1);
 
 /// `None` for a state that this build does not know: such a contact is left out.
 fn progress_of(progress: ContactProgress) -> Option<Progress> {
@@ -207,12 +213,25 @@ impl Rotations {
     }
 
     /// Gives the running Server of `source` what the record holds of `contacts` again; see
-    /// `Rotator::reapply`.
+    /// `Rotator::reapply`. A journal with too many calls waiting is asked again, after a
+    /// pause that doubles up to a second, until it takes the call or [`Rotations::stop`].
     ///
     /// cancel-safe: NO: it may still be applied; repeat the call.
     pub async fn reapply(&self, source: PeerKey, contacts: &[PeerKey]) -> Result<(), RotatorError> {
-        self.unless_stopped(self.rotator.reapply(source, contacts))
-            .await
+        let mut pause = BUSY_PAUSE_FIRST;
+        loop {
+            let call = self.rotator.reapply(source, contacts);
+            match self.unless_stopped(call).await {
+                Err(RotatorError::Busy) => {}
+                done => return done,
+            }
+            let waited = async {
+                sleep(pause).await;
+                Ok(())
+            };
+            self.unless_stopped(waited).await?;
+            pause = (pause * 2).min(BUSY_PAUSE_MAX);
+        }
     }
 
     /// Drops a finished rotation, and with it what it remembers of moved and cut contacts.
