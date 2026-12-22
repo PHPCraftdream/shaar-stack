@@ -436,8 +436,10 @@ to 1 hour) and never beyond `window_end`; other contacts get no proof. `Moved`: 
 sent a valid signed acceptance and the hook returned `true`. New data sessions of the contact
 on this key get the access-denied code, live ones may finish, the control channel stays, and a
 repeated acceptance is answered again. A hook that returns `false`, panics or gives no result
-within 3 s answers a refusal and leaves `Offered`; it runs at most once at a time per contact
-and must be idempotent. After `window_end` no proof is issued and no first acceptance is taken;
+within 3 s answers a refusal and leaves `Offered`; it runs again for the same offer and must be
+idempotent. Its future can be dropped at any await, also after it wrote its record: a record is
+the consent of the contact, and the move is done once `rotation` says `Moved` or the record is
+restored as `Moved`. After `window_end` no proof is issued and no first acceptance is taken;
 nothing else changes. A stop during the hook drops it and confirms nothing.
 
 `RotationOfferError` is `#[non_exhaustive]` and names no key: `Closed`, `NoConfirmation`,

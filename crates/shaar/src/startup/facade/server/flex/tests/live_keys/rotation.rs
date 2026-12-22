@@ -239,7 +239,7 @@ async fn a_stop_during_the_hook_confirms_nothing() {
         clean_shutdown(server).await;
         reply
     });
-    assert_ne!(answer, Ok(Answer::Accepted));
+    assert!(answer.is_err(), "a stop answers nothing: {answer:?}");
     assert!(reply.send(true).is_err(), "the stop dropped the hook");
     assert_eq!(
         control.rotation(&contact_key),

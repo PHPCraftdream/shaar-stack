@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use super::*;
 use crate::network::{
-    AnswerFuture, Confirmation, KeyAccess, RotationAnswers, RotationOffer, RotationOfferError,
+    AnswerFuture, Confirmation, Gone, KeyAccess, RotationAnswers, RotationOffer, RotationOfferError,
     RotationPhase, exchange_on,
 };
 
@@ -152,7 +152,7 @@ fn a_confirmation_blocks_changes_and_a_removal_drops_the_state() {
         table
             .offer_rotation(key(CONTACT), current, NOW)
             .expect("offered");
-        let Confirmation::Lead(flight) = table.begin_confirmation(&key(CONTACT), &current, NOW)
+        let Confirmation::Lead(flight, _) = table.begin_confirmation(&key(CONTACT), &current, NOW)
         else {
             panic!("the first acceptance leads");
         };
@@ -304,7 +304,7 @@ struct ClosingDesk {
 }
 
 impl RotationAnswers for ClosingDesk {
-    fn answer(&self, _peer: PeerKey, _request: Request) -> AnswerFuture<'_> {
+    fn answer<'a>(&'a self, _: PeerKey, _: Request, _: Gone<'a>) -> AnswerFuture<'a> {
         Box::pin(async move {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.gate.close();

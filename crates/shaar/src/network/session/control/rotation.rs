@@ -136,8 +136,8 @@ pub(crate) enum Confirmation {
     Settled(Answer),
     /// Another exchange runs the hook: wait for its answer.
     Follow(watch::Receiver<Option<Answer>>),
-    /// This exchange runs the hook and ends with `finish_confirmation`.
-    Lead(Flight),
+    /// This exchange runs the hook for this offer and ends with `finish_confirmation`.
+    Lead(Flight, RotationOffer),
 }
 
 /// The checks an offer and a restore share.
@@ -286,7 +286,7 @@ impl Allowlist {
             State::Offered => {
                 let flight: Flight = Arc::new(watch::Sender::new(None));
                 slot.state = State::Confirming(Arc::clone(&flight));
-                Confirmation::Lead(flight)
+                Confirmation::Lead(flight, slot.offer)
             }
         }
     }

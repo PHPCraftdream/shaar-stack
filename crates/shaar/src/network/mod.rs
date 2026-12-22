@@ -103,7 +103,7 @@ pub(crate) use session::control::{
 };
 // FLEX-L4b: the rotation state of the live table and what the Server's desk answers with.
 pub(crate) use session::control::{
-    Acceptance, Answer, AnswerFuture, Confirmation, Flight, Request, RotationAnswers,
+    Acceptance, Answer, AnswerFuture, Confirmation, Flight, Gone, Request, RotationAnswers,
 };
 pub use session::control::{RotationOffer, RotationOfferError, RotationPhase};
 // The client exchange is consumed by tests until L4c wires it.

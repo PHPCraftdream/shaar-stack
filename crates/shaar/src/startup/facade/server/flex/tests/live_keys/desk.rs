@@ -111,7 +111,8 @@ impl Fixture {
     }
 
     fn answer(&self, contact: u8, request: Request) -> AnswerFuture<'_> {
-        self.desk.answer(key(contact), request)
+        self.desk
+            .answer(key(contact), request, Box::pin(std::future::pending()))
     }
 
     fn accept(&self, contact: u8, offer: &RotationOffer) -> AnswerFuture<'_> {
@@ -376,4 +377,28 @@ async fn a_removed_or_refused_key_is_never_moved() {
     assert_eq!(fixture.accept(A, &current).await, Answer::Refused);
     assert!(runs.try_recv().is_err());
     assert_eq!(fixture.phase(A), Some(RotationPhase::Offered));
+}
+
+/// A repeated acceptance whose connection is gone stops waiting, and the hook goes on.
+#[tokio::test]
+async fn a_follower_ends_with_its_connection_and_the_leader_goes_on() {
+    let (hook, mut runs) = held_hook();
+    let fixture = Fixture::new(hook);
+    let current = offer(1, key(TARGET), NOW + HOUR);
+    fixture.offer(A, current);
+    let mut leading = fixture.accept(A, &current);
+    assert!(leading.as_mut().now_or_never().is_none());
+    let (_, seen, reply) = runs.recv().await.expect("the hook runs");
+    assert_eq!(seen, current);
+    let (leave, left) = oneshot::channel::<()>();
+    let request = acceptance(&identity(A), key(SERVER), &current);
+    let gone = Box::pin(async {
+        let _ = left.await;
+    });
+    let mut following = fixture.desk.answer(key(A), request, gone);
+    assert!(following.as_mut().now_or_never().is_none());
+    drop(leave);
+    assert_eq!(following.await, Answer::Refused);
+    reply.send(true).expect("the hook still waits");
+    assert_eq!(leading.await, Answer::Accepted);
 }

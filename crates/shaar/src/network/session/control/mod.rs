@@ -43,9 +43,14 @@ mod tests;
 /// The answer of one control request, ready once the desk has decided it.
 pub(crate) type AnswerFuture<'a> = Pin<Box<dyn Future<Output = Answer> + Send + 'a>>;
 
+/// Resolves when the asking connection is gone.
+pub(crate) type Gone<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+
 /// What the control requests of one Server are answered from; `peer` is TLS-authenticated.
+/// A request that only waits for another one of the same contact ends with `gone`, so a
+/// contact that reconnects holds no control slot for its closed connections.
 pub(crate) trait RotationAnswers: Send + Sync {
-    fn answer(&self, peer: PeerKey, request: Request) -> AnswerFuture<'_>;
+    fn answer<'a>(&'a self, peer: PeerKey, request: Request, gone: Gone<'a>) -> AnswerFuture<'a>;
 }
 
 /// The QUIC application close code for protocol-level refusals.
@@ -326,7 +331,12 @@ async fn serve_exchange(connection: &Connection, contact: &Contact) {
         return refuse(ACCESS_DENIED, "shaar: control refused (gate)");
     }
     let answer = match &contact.desk {
-        Some(desk) => desk.answer(contact.peer, request).await,
+        Some(desk) => {
+            let gone = Box::pin(async {
+                connection.closed().await;
+            });
+            desk.answer(contact.peer, request, gone).await
+        }
         None => answer_without_desk(&request),
     };
     // The hook takes time: check again.

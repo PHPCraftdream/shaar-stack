@@ -14,7 +14,7 @@ use futures::FutureExt;
 
 use crate::identity::{Identity, PeerKey};
 use crate::network::{
-    Acceptance, Allowlist, Answer, AnswerFuture, Confirmation, Flight, Request, RotationAnswers,
+    Acceptance, Allowlist, Answer, AnswerFuture, Confirmation, Flight, Gone, Request, RotationAnswers,
     RotationOffer, RotationPhase,
 };
 use crate::startup::facade::SdkError;
@@ -33,9 +33,13 @@ const ACCEPTANCE_KIND: u8 = 2;
 ///
 /// Implemented for every `Fn(PeerKey, RotationOffer) -> impl Future<Output = bool>`.
 /// `true` means recorded: the contact is moved and answered. `false`, a panic or no
-/// result within 3 s answers a refusal and keeps the offer. The hook runs at most once
-/// at a time per contact and may run again for the same offer after a failure, a stop
-/// or a crash, so it must be idempotent. It must not block the thread.
+/// result within 3 s answers a refusal and keeps the offer. One accepted offer has one
+/// run at a time, and the hook runs again for the same offer after a failure, a stop or
+/// a crash, so it must be idempotent. Its future can be dropped at any await, also after
+/// it wrote its record, and work it handed to a thread, or a run for a key that was
+/// removed meanwhile, can overlap with a later run. So a record is the contact's consent;
+/// the contact has moved once [`ServerControl::rotation`](crate::ServerControl::rotation)
+/// says `Moved` or the record is restored as `Moved`. It must not block the thread.
 pub trait RotationConfirm: Send + Sync + 'static {
     /// Records that `contact` accepted `offer`.
     fn confirm(
@@ -217,7 +221,7 @@ impl Desk {
 
     /// Another id or target than the current one is stale; a signature that is not the
     /// contact's over the current one is refused.
-    async fn accept(&self, contact: PeerKey, acceptance: Acceptance) -> Answer {
+    async fn accept(&self, contact: PeerKey, acceptance: Acceptance, gone: Gone<'_>) -> Answer {
         let current = self.contacts.rotation_of(&contact).filter(|(offer, _)| {
             offer.rotation_id == acceptance.rotation_id
                 && *offer.target.as_bytes() == acceptance.new
@@ -237,13 +241,19 @@ impl Desk {
             Confirmation::Settled(answer) => answer,
             Confirmation::Follow(mut leader) => {
                 // An abandoned confirmation closes the channel without an answer.
-                let answer = match leader.wait_for(Option::is_some).await {
-                    Ok(answer) => *answer,
-                    Err(_) => None,
+                let settled = async {
+                    let answer = leader.wait_for(Option::is_some).await;
+                    answer.ok().and_then(|answer| *answer)
+                };
+                let answer = tokio::select! {
+                    biased;
+                    answer = settled => answer,
+                    () = gone => None,
                 };
                 answer.unwrap_or(Answer::Refused)
             }
-            Confirmation::Lead(flight) => self.lead(contact, offer, flight).await,
+            // The offer of the table: its window end may have changed since the look above.
+            Confirmation::Lead(flight, offer) => self.lead(contact, offer, flight).await,
         }
     }
 
@@ -263,11 +273,11 @@ impl Desk {
 }
 
 impl RotationAnswers for Desk {
-    fn answer(&self, peer: PeerKey, request: Request) -> AnswerFuture<'_> {
+    fn answer<'a>(&'a self, peer: PeerKey, request: Request, gone: Gone<'a>) -> AnswerFuture<'a> {
         Box::pin(async move {
             match request {
                 Request::AskProof => self.prove(peer),
-                Request::Accept(acceptance) => self.accept(peer, acceptance).await,
+                Request::Accept(acceptance) => self.accept(peer, acceptance, gone).await,
             }
         })
     }
