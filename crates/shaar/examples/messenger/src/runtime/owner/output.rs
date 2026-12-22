@@ -17,7 +17,7 @@ use crate::bridge::{
 };
 use crate::core::contacts::{Contact, ContactId, ContactPhase, TrustState};
 use crate::core::proto::MessageId;
-use crate::core::state::{AddressId, Model};
+use crate::core::state::{AddressId, CutState, Model};
 use crate::runtime::data::History;
 use crate::runtime::net::{Progress, Rotation};
 use crate::runtime::{MAX_QUEUED_ERRORS, MAX_QUEUED_REPLIES};
@@ -366,6 +366,18 @@ fn newest_page(model: &Model, history: &History, chat: Chat) -> Option<EventBody
         .map(EventBody::Conversation)
 }
 
+/// Where a contact stands as the user decided: a mark of the model may be ahead of the
+/// journal, and a contact let back counts as never cut.
+fn shown(mark: Option<CutState>, progress: Progress) -> Progress {
+    match (mark, progress) {
+        (Some(CutState::Cut), Progress::Moved | Progress::MovedCut) => Progress::MovedCut,
+        (Some(CutState::Cut), _) => Progress::Cut,
+        (Some(CutState::LetBack), Progress::Cut) => Progress::Cancelled,
+        (Some(CutState::LetBack), Progress::MovedCut) => Progress::Moved,
+        _ => progress,
+    }
+}
+
 fn progress_view(progress: Progress) -> RotationProgress {
     match progress {
         Progress::Planned => RotationProgress::Planned,
@@ -414,7 +426,7 @@ fn rotations_body(model: &Model, view: &[Rotation]) -> EventBody {
                     Some(RotationMemberView {
                         contact_id: contact.id().into(),
                         name: contact.name().clone(),
-                        progress: progress_view(progress),
+                        progress: progress_view(shown(model.cut_state(source.id(), key), progress)),
                     })
                 })
                 .take(left)

@@ -1,314 +1,32 @@
-//! A key change of the running program, by bridge texts, on the SDK's loopback network. The
-//! contacts are raw SDK `Peer`s: they ask and accept as a program of their own would.
+//! A key change of the running program: who moves where, what goes with them, and what a
+//! shutdown in the middle leaves.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 
-use shaar::network::{ForwardError, NetworkError};
-use shaar::{JournalSeal, Peer, PeerKey, PeerTarget, RotationNotice, SdkError, ServiceStream};
+use shaar::{JournalSeal, PeerKey};
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 
-use super::super::{App, Node, TestJournal, TestKeys, identity, key, lock, start, within};
-use super::rotation::{
-    Folder, WINDOW, app_of, dialed, free, gone, net_over, opened, plan, raw_peer,
+use super::super::super::{App, Node, TestJournal, TestKeys, identity, key, lock, start, within};
+use super::super::rotation::{Folder, WINDOW, dialed, free, gone, opened, plan, raw_peer};
+use super::super::{decoded, named, page_address, page_contact, put, saved};
+use super::{
+    Plain, Scene, accept_move, all_serving, page, redirecting, rotation_start, run_over, running,
+    served_by, until,
 };
-use super::{accept, add, decoded, named, page_address, page_contact, put, saved};
 use crate::bridge::{
-    self, Action, AddressId, AddressState, Command, ContactId, ContactState, ErrorCode, EventBody,
-    Grouping, MessageState, RequestId, RotationProgress, decode_event, encode_command,
+    self, Action, Command, ErrorCode, EventBody, Grouping, MessageState, RequestId,
+    RotationProgress, encode_command,
 };
 use crate::core::DisplayName;
-use crate::core::contacts::{self, KeyLabel, TrustState};
+use crate::core::contacts::{KeyLabel, TrustState};
 use crate::core::proto::{self, Conversation, ConversationEvent, DriverCommand, drive};
-use crate::core::state::{self, Model, RunState};
+use crate::core::state::{self, Model};
 use crate::runtime::Runtime;
-use crate::runtime::data::{Journal, MemoryClock, MemoryPicker, Record};
+use crate::runtime::data::{MemoryClock, MemoryPicker, Record};
 use crate::runtime::net::{Directory, SdkNet};
 use crate::runtime::owner::probe::Bench;
-
-/// A journal seal that keeps the bytes as they are.
-pub(super) struct Plain;
-
-impl JournalSeal for Plain {
-    fn seal(&self, plain: &[u8]) -> Option<Vec<u8>> {
-        Some(plain.to_vec())
-    }
-
-    fn open(&self, sealed: &[u8]) -> Option<Vec<u8>> {
-        Some(sealed.to_vec())
-    }
-}
-
-/// The runtime over the store of `folder`, which it keeps open.
-pub(super) fn boot(folder: &Folder, new: bool, directory: &Directory) -> App {
-    let store = if new {
-        folder.made()
-    } else {
-        folder.reopened()
-    };
-    let (net, _) = net_over(&store, directory);
-    app_of(Runtime::start(
-        net,
-        store.keys(),
-        store.journal().expect("the journal opens"),
-        MemoryPicker::default(),
-        MemoryClock::default(),
-    ))
-}
-
-/// Takes events, none of them an error, until `done` has what it waits for.
-pub(super) async fn until(app: &mut App, mut done: impl FnMut(&EventBody) -> bool) {
-    within(async {
-        loop {
-            let text = app.handle.recv().await.expect("the runtime is up");
-            let body = decode_event(&text).expect("a bridge event").body;
-            assert!(!matches!(body, EventBody::Error(_)), "{body:?}");
-            if done(&body) {
-                return;
-            }
-        }
-    })
-    .await;
-}
-
-/// Whether the list holds `count` addresses, all of them serving.
-pub(super) fn all_serving(body: &EventBody, count: usize) -> bool {
-    matches!(body, EventBody::Addresses(view) if view.addresses.len() == count
-        && view.addresses.iter().all(|found| found.state == AddressState::Serving))
-}
-
-/// A data session of `peer` that the runtime serves: it sends its Hello.
-pub(super) async fn served_by(peer: &Peer, to: PeerTarget) -> ServiceStream {
-    let opened = within(peer.connect(to)).await.expect("admitted");
-    let mut stream = opened.into_stream();
-    let mut byte = [0];
-    let read = within(stream.read(&mut byte)).await.expect("read");
-    assert!(read > 0, "the runtime serves no session");
-    stream
-}
-
-pub(super) async fn refused_by(peer: &Peer, to: PeerTarget) {
-    let refused = within(peer.connect(to)).await;
-    assert!(matches!(
-        refused,
-        Err(SdkError::Network(NetworkError::AccessDenied)
-            | SdkError::Forward(ForwardError::AccessDenied))
-    ));
-}
-
-/// The contact accepts the move that `source` offers it; gives the new key.
-pub(super) async fn accept_move(peer: &Peer, directory: &Directory, source: PeerKey) -> PeerKey {
-    let old = dialed(directory, source);
-    let notice = within(peer.ask_rotation(old)).await.expect("asked");
-    let RotationNotice::Offered(offer) = notice else {
-        panic!("no move is offered");
-    };
-    let new = dialed(directory, offer.target());
-    within(peer.accept_rotation(&offer, old, new))
-        .await
-        .expect("accepted");
-    offer.target()
-}
-
-fn rotation_start(chosen: &[u64], grouping: Grouping) -> Action {
-    Action::RotationStart {
-        address_id: page_address(1),
-        chosen: chosen.iter().copied().map(page_contact).collect(),
-        grouping,
-    }
-}
-
-/// Waits until `count` contacts have an open offer; gives the new address of each.
-pub(super) async fn offered(app: &mut App, count: usize) -> HashMap<ContactId, AddressId> {
-    let mut targets = HashMap::new();
-    until(app, |body| {
-        let EventBody::Rotations(view) = body else {
-            return false;
-        };
-        for group in view.items.iter().flat_map(|item| &item.groups) {
-            let open = group.contacts.iter();
-            for member in open.filter(|member| member.progress == RotationProgress::Offered) {
-                targets.insert(member.contact_id.clone(), group.address_id.clone());
-            }
-        }
-        targets.len() == count
-    })
-    .await;
-    targets
-}
-
-/// Waits until `count` contacts have moved away from address 1; gives where each is.
-pub(super) async fn moved(app: &mut App, count: usize) -> HashMap<ContactId, AddressId> {
-    let mut moved = HashMap::new();
-    until(app, |body| {
-        if let EventBody::ContactMoved(view) = body {
-            assert_eq!(view.from_address_id, page_address(1));
-            moved.insert(view.contact_id.clone(), view.to_address_id.clone());
-        }
-        moved.len() == count
-    })
-    .await;
-    moved
-}
-
-/// A runtime over a real store with one serving address and four accepted contacts.
-struct Scene {
-    case: u8,
-    folder: Folder,
-    directory: Directory,
-    app: App,
-    source: PeerKey,
-    peers: Vec<Peer>,
-}
-
-/// Contacts "1" to "4" are the peers of the indexes 11 to 14.
-const CONTACTS: u8 = 4;
-
-impl Scene {
-    async fn new(case: u8) -> Self {
-        let folder = Folder::new();
-        let directory = Directory::default();
-        let mut app = boot(&folder, true, &directory);
-        app.send(Action::PageReady);
-        app.send(Action::AddressCreate {
-            name: named("Home"),
-        });
-        until(
-            &mut app,
-            |body| matches!(body, EventBody::Addresses(view) if view.addresses.len() == 1),
-        )
-        .await;
-        app.send(Action::ShareExport {
-            address_id: page_address(1),
-        });
-        let mut source = None;
-        until(&mut app, |body| {
-            if let EventBody::ShareCode(view) = body {
-                source = PeerKey::from_share_code(view.code.as_str()).ok();
-            }
-            source.is_some()
-        })
-        .await;
-        let source = source.expect("the code was waited for");
-        app.send(Action::AddressStart {
-            address_id: page_address(1),
-        });
-        until(&mut app, |body| all_serving(body, 1)).await;
-        for index in 1..=CONTACTS {
-            app.send(add(1, key(case, 10 + index), "Bob"));
-            app.send(accept(1, u64::from(index)));
-        }
-        until(&mut app, |body| {
-            matches!(body, EventBody::Contacts(view)
-                if view.contacts.len() == usize::from(CONTACTS)
-                    && view.contacts.iter().all(|found| found.state == ContactState::Active))
-        })
-        .await;
-        let mut peers = Vec::new();
-        for index in 1..=CONTACTS {
-            peers.push(raw_peer(case, 10 + index, source).await);
-        }
-        Self {
-            case,
-            folder,
-            directory,
-            app,
-            source,
-            peers,
-        }
-    }
-
-    fn peer(&self, contact: u64) -> &Peer {
-        &self.peers[contact as usize - 1]
-    }
-
-    /// Starts a key change of address 1 and lets every chosen contact accept it; gives the
-    /// new key and address of each.
-    async fn change(
-        &mut self,
-        chosen: &[u64],
-        grouping: Grouping,
-    ) -> HashMap<u64, (PeerKey, AddressId)> {
-        self.app.send(rotation_start(chosen, grouping));
-        let targets = offered(&mut self.app, chosen.len()).await;
-        let mut keys = Vec::new();
-        for &contact in chosen {
-            let peer = self.peer(contact);
-            keys.push(accept_move(peer, &self.directory, self.source).await);
-        }
-        let now = moved(&mut self.app, chosen.len()).await;
-        assert_eq!(now, targets, "each is where it was offered to go");
-        let found = chosen.iter().zip(keys);
-        found
-            .map(|(&contact, key)| (contact, (key, now[&page_contact(contact)].clone())))
-            .collect()
-    }
-
-    /// Who moved is served by its new key only, who stayed by the old one.
-    async fn check(&self, keys: &HashMap<u64, (PeerKey, AddressId)>, skip: &[u64]) {
-        for contact in 1..=u64::from(CONTACTS) {
-            let peer = self.peer(contact);
-            let old = dialed(&self.directory, self.source);
-            match keys.get(&contact) {
-                Some(&(key, _)) => {
-                    refused_by(peer, old).await;
-                    if !skip.contains(&contact) {
-                        drop(served_by(peer, dialed(&self.directory, key)).await);
-                    }
-                }
-                None => drop(served_by(peer, old).await),
-            }
-        }
-    }
-
-    /// Shuts everything down and starts it again over the same folder.
-    async fn restart(self) -> Self {
-        let Self {
-            case,
-            folder,
-            app,
-            source,
-            peers,
-            ..
-        } = self;
-        within(app.handle.shutdown()).await;
-        for peer in peers {
-            gone(peer).await;
-        }
-        let directory = Directory::default();
-        let mut app = boot(&folder, false, &directory);
-        app.send(Action::PageReady);
-        let mut peers = Vec::new();
-        for index in 1..=CONTACTS {
-            peers.push(raw_peer(case, 10 + index, source).await);
-        }
-        Self {
-            case,
-            folder,
-            directory,
-            app,
-            source,
-            peers,
-        }
-    }
-
-    async fn end(self) {
-        within(self.app.handle.shutdown()).await;
-        for peer in self.peers {
-            gone(peer).await;
-        }
-    }
-}
-
-fn page(address: &AddressId, contact: u64) -> Action {
-    Action::ConversationPage {
-        address_id: address.clone(),
-        contact_id: page_contact(contact),
-        before: None,
-    }
-}
 
 #[tokio::test]
 async fn two_of_four_contacts_move_to_keys_of_their_own_and_a_restart_keeps_it() {
@@ -456,21 +174,7 @@ async fn a_change_without_room_makes_no_key() {
         running(model, 1);
     })
     .await;
-    let net =
-        SdkNet::direct(Directory::default()).with_rotations(folder.0.join("rotations"), Plain);
-    let handle = Runtime::start(
-        net,
-        Arc::clone(&keys),
-        Arc::clone(&journal),
-        MemoryPicker::default(),
-        MemoryClock::default(),
-    );
-    let mut app = App {
-        handle,
-        keys: Arc::clone(&keys),
-        journal: Arc::clone(&journal),
-        sent: 0,
-    };
+    let mut app = run_over(&folder, &Directory::default(), &keys, &journal);
     app.send(Action::PageReady);
     until(&mut app, |body| all_serving(body, 1)).await;
     let revision = journal.revision();
@@ -486,26 +190,6 @@ async fn a_change_without_room_makes_no_key() {
     assert_eq!(keys.created.load(SeqCst), 0);
     assert_eq!(journal.revision(), revision, "nothing changed");
     within(app.handle.shutdown()).await;
-}
-
-/// Records that address `id` is wanted up.
-pub(super) fn running(model: &mut Model, id: u64) {
-    let command = state::Command::SetWanted {
-        address: state::AddressId::new(id),
-        wanted: RunState::Running,
-    };
-    model.apply(command).expect("the address is wanted");
-}
-
-/// Contact 1 is chosen for a change that has not moved it, and a journal is expected.
-pub(super) fn redirecting(model: &mut Model) {
-    let contact = contacts::ContactId::new(1);
-    for command in [
-        state::Command::BeginRedirect { contact },
-        state::Command::ExpectRotations,
-    ] {
-        model.apply(command).expect("the command applies");
-    }
 }
 
 #[tokio::test]

@@ -17,7 +17,7 @@ use tokio::time::Instant;
 use super::super::{Env, Owner};
 use crate::bridge::ErrorCode;
 use crate::core::contacts::{Contact, ContactId};
-use crate::core::rotation::{Admission, Call, RotationFacts, reconcile};
+use crate::core::rotation::{Admission, Call, Progress, RotationFacts, reconcile};
 use crate::core::state::{AddressId, Change, Command, Model};
 use crate::runtime::net::{Net, RotationId, Rotations, ViewChanges};
 
@@ -28,6 +28,9 @@ const RETRY_FIRST: Duration = Duration::from_secs(5);
 const RETRY_MAX: Duration = Duration::from_secs(5 * 60);
 /// The longest sleep towards the end of a window: the longest window there is.
 const WINDOW_SLEEP: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// The target key and the contacts of each group of a rotation.
+type Served = Vec<(PeerKey, Vec<PeerKey>)>;
 
 /// The advances of one rotation.
 #[derive(Default)]
@@ -110,6 +113,47 @@ impl KeyChanges {
         self.facts
             .iter()
             .any(|found| found.id == id && found.unfinished())
+    }
+}
+
+/// The contact accepted its move.
+fn has_moved(progress: Progress) -> bool {
+    matches!(progress, Progress::Moved | Progress::MovedCut)
+}
+
+/// The journal records the contact as cut from the source.
+fn was_cut(progress: Progress) -> bool {
+    matches!(progress, Progress::Cut | Progress::MovedCut)
+}
+
+/// What the journal as last read says of keys.
+impl KeyChanges {
+    /// The rotation of `id`, if the journal has it.
+    pub(super) fn find(&self, id: RotationId) -> Option<&RotationFacts> {
+        self.facts.iter().find(|found| found.id == id)
+    }
+
+    /// The source and contact key of every entry that `picked` takes.
+    fn entries(&self, picked: fn(Progress) -> bool) -> impl Iterator<Item = (PeerKey, PeerKey)> {
+        self.facts.iter().flat_map(move |found| {
+            let entries = found.groups.iter().flat_map(|group| &group.contacts);
+            let taken = entries.filter(move |entry| picked(entry.1));
+            taken.map(move |&(key, _)| (found.source, key))
+        })
+    }
+
+    /// Whether the contact of `key` accepted a move away from the key `source`.
+    pub(super) fn moved_from(&self, source: PeerKey, key: PeerKey) -> bool {
+        self.entries(has_moved).any(|entry| entry == (source, key))
+    }
+
+    /// The keys that the journal records as cut from `source`: its attach leaves them out
+    /// of a start.
+    fn recorded_cuts(&self, source: PeerKey) -> Vec<PeerKey> {
+        self.entries(was_cut)
+            .filter(|entry| entry.0 == source)
+            .map(|entry| entry.1)
+            .collect()
     }
 }
 
@@ -221,6 +265,18 @@ impl<E: Env> Owner<E> {
         steps
             .calls
             .retain(|call| !self.changes.failed.contains(call));
+        // A cut is asked of the journal only once its mark is saved.
+        if self.revision > self.saved {
+            let count = steps.calls.len();
+            steps.calls.retain(|call| !matches!(call, Call::Cut { .. }));
+            if steps.calls.len() < count {
+                self.after_durable(self.revision, |owner: &mut Self, saved| {
+                    if saved {
+                        owner.reconcile_keys();
+                    }
+                });
+            }
+        }
         if !steps.calls.is_empty() && !self.changes.calling && !self.changes.stopped {
             self.make_calls(steps.calls);
         }
@@ -243,6 +299,7 @@ impl<E: Env> Owner<E> {
                 match change {
                     Change::ContactMoved { contact, from, to } => moved.push((contact, from, to)),
                     Change::ContactPhase { contact, .. } => self.show_contact(contact),
+                    Change::CutMarked { address } => self.hush_cut(address),
                     _ => {}
                 }
             }
@@ -253,6 +310,64 @@ impl<E: Env> Owner<E> {
         for (contact, from, to) in moved {
             self.output.contacts.extend([from, to]);
             self.move_talk(contact, from, to);
+        }
+    }
+
+    /// Ends what runs towards the contacts that are cut from `address`.
+    fn hush_cut(&mut self, address: AddressId) {
+        self.output.rotations = true;
+        let cut: Vec<ContactId> = self
+            .model
+            .contacts_of(address)
+            .filter(|contact| {
+                let mut keys = contact.keys().keys().iter();
+                keys.any(|&key| self.model.is_cut(address, key))
+            })
+            .map(Contact::id)
+            .collect();
+        for contact in cut {
+            self.hush_talk(contact);
+        }
+    }
+
+    /// Before a block or a removal: the addresses that the contact moved away from are
+    /// marked as cut for it; `true` when a mark changed. The command's own record saves the
+    /// marks, and the journal is asked after that.
+    pub(super) fn cut_moved(&mut self, contact: ContactId) -> bool {
+        self.read_rotations();
+        let keys = self.model.contact(contact).map(Contact::keys);
+        let Some(keys) = keys else {
+            return false;
+        };
+        let left: Vec<(AddressId, PeerKey)> = self
+            .changes
+            .entries(has_moved)
+            .filter(|(_, key)| keys.contains(*key))
+            .filter_map(|(source, key)| {
+                let mut addresses = self.model.addresses();
+                let address = addresses.find(|address| address.key() == source)?;
+                Some((address.id(), key))
+            })
+            .collect();
+        let mut changed = false;
+        for (address, key) in left {
+            match self.model.apply(Command::CutKey { address, key }) {
+                Ok(changes) => changed |= !changes.is_empty(),
+                // The block or removal still works; the old address is not cut.
+                Err(error) => self.output.error((&error).into()),
+            }
+        }
+        self.output.rotations |= changed;
+        changed
+    }
+
+    /// The journal's attach left the keys it records as cut out of the start of the host of
+    /// `address`: they are taken as not given, so that whatever the model allows of them
+    /// again, after the user let it back, is admitted anew.
+    pub(super) fn drop_recorded_cuts(&mut self, address: AddressId) {
+        if let Some(found) = self.model.address(address) {
+            let cut = self.changes.recorded_cuts(found.key());
+            self.shut_out(address, &cut);
         }
     }
 
@@ -344,7 +459,7 @@ impl<E: Env> Owner<E> {
         }
     }
 
-    fn advance_rotation(&mut self, id: RotationId) {
+    pub(super) fn advance_rotation(&mut self, id: RotationId) {
         let Some(journal) = self.changes.journal.clone() else {
             return;
         };
@@ -361,20 +476,28 @@ impl<E: Env> Owner<E> {
             return;
         }
         advance.running = true;
+        // What it may admit where, kept from now: the rotation may be forgotten meanwhile.
+        let served: Served = self.changes.find(id).map_or_else(Vec::new, |found| {
+            let groups = found.groups.iter().filter_map(|group| {
+                let contacts = group.contacts.iter().map(|&(contact, _)| contact);
+                Some((group.target?, contacts.collect()))
+            });
+            groups.collect()
+        });
         self.spawn_or(
             async move { journal.advance(id).await },
             || Err(RotatorError::Busy),
-            move |owner: &mut Self, done| owner.advanced(id, done),
+            move |owner: &mut Self, done| owner.advanced(id, served, done),
         );
     }
 
-    fn advanced(&mut self, id: RotationId, done: Result<(), RotatorError>) {
+    fn advanced(&mut self, id: RotationId, served: Served, done: Result<(), RotatorError>) {
         let again = self.changes.advances.get_mut(&id).is_some_and(|advance| {
             advance.running = false;
             std::mem::take(&mut advance.again)
         });
         self.read_rotations();
-        self.note_admitted(id);
+        self.note_admitted(served);
         // Also takes back what the advance admitted and the model does not allow.
         self.reconcile_keys();
         let unfinished = self.changes.unfinished(id);
@@ -396,22 +519,21 @@ impl<E: Env> Owner<E> {
 
     /// The journal admits the contacts of a rotation on its targets by itself. Those the
     /// model does not allow there are noted as given, so that the next look takes them back.
-    fn note_admitted(&mut self, id: RotationId) {
-        let Some(found) = self.changes.facts.iter().find(|found| found.id == id) else {
-            return;
-        };
-        for group in &found.groups {
-            let target = group.target.and_then(|key| {
+    fn note_admitted(&mut self, served: Served) {
+        let extra: Vec<(AddressId, Vec<PeerKey>)> = {
+            let admission = self.changes.admission(&self.model);
+            let groups = served.into_iter().filter_map(|(target, mut contacts)| {
                 let mut addresses = self.model.addresses();
-                addresses.find(|address| address.key() == key)
+                let target = addresses.find(|address| address.key() == target)?.id();
+                let allowed = admission.admitted(target, |_| true);
+                contacts.retain(|key| !allowed.contains(key));
+                Some((target, contacts))
             });
-            let Some(target) = target.map(|address| address.id()) else {
-                continue;
-            };
-            let allowed = self.admitted(target);
-            if let Some(given) = self.lifecycle.given.get_mut(&target) {
-                let keys = group.contacts.iter().map(|&(contact, _)| contact);
-                given.extend(keys.filter(|key| !allowed.contains(key)));
+            groups.collect()
+        };
+        for (address, keys) in extra {
+            if let Some(given) = self.lifecycle.given.get_mut(&address) {
+                given.extend(keys);
             }
         }
     }

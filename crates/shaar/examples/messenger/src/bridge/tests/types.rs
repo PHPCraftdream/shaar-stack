@@ -57,6 +57,7 @@ const ALLOWED_FIELDS: &[&str] = &[
     "progress",
     "from_address_id",
     "to_address_id",
+    "contact_ids",
 ];
 
 fn check_keys(value: &serde_json::Value) {
@@ -156,6 +157,7 @@ fn touch_error_code(code: ErrorCode) -> &'static str {
         | ErrorCode::PictureTooLarge
         | ErrorCode::RotationRefused
         | ErrorCode::TooManyRunning
+        | ErrorCode::ContactMovedAway
         | ErrorCode::Unsupported
         | ErrorCode::Internal => code.as_str(),
     }
@@ -189,7 +191,10 @@ fn touch_action(action: &Action) -> &'static str {
         | Action::ConversationRead { .. }
         | Action::SendText { .. }
         | Action::RotationPreview { .. }
-        | Action::RotationStart { .. } => "action",
+        | Action::RotationStart { .. }
+        | Action::RotationCancel { .. }
+        | Action::RotationRetire { .. }
+        | Action::RotationLetBack { .. } => "action",
     }
 }
 
@@ -326,6 +331,7 @@ fn public_types_have_no_secret_fields_by_construction() {
         ErrorCode::PictureTooLarge,
         ErrorCode::RotationRefused,
         ErrorCode::TooManyRunning,
+        ErrorCode::ContactMovedAway,
         ErrorCode::Unsupported,
         ErrorCode::Internal,
     ];
@@ -424,6 +430,18 @@ fn public_types_have_no_secret_fields_by_construction() {
             address_id: address_id.clone(),
             chosen: vec![contact_id.clone()],
             grouping: Grouping::PerContact,
+        },
+        Action::RotationCancel {
+            rotation_id: RotationId::new("0a").unwrap(),
+            contact_ids: vec![contact_id.clone()],
+        },
+        Action::RotationRetire {
+            rotation_id: RotationId::new("0a").unwrap(),
+            contact_id: contact_id.clone(),
+        },
+        Action::RotationLetBack {
+            address_id: address_id.clone(),
+            contact_id: contact_id.clone(),
         },
     ];
     for action in &actions {

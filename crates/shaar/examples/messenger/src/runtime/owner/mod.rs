@@ -196,6 +196,7 @@ fn adds(action: &Action) -> bool {
             | Action::ContactAccept { .. }
             | Action::SendText { .. }
             | Action::RotationStart { .. }
+            | Action::RotationLetBack { .. }
     )
 }
 
@@ -299,7 +300,10 @@ impl<E: Env> Owner<E> {
                 address_id,
                 contact_id,
                 name,
-            } => self.rename_contact(ticket, &address_id, &contact_id, name),
+            } => {
+                let address_id = self.meant(address_id, &contact_id);
+                self.rename_contact(ticket, &address_id, &contact_id, name);
+            }
             Action::ContactAccept {
                 address_id,
                 contact_id,
@@ -307,27 +311,42 @@ impl<E: Env> Owner<E> {
             Action::ContactBlock {
                 address_id,
                 contact_id,
-            } => self.block_contact(ticket, &address_id, &contact_id),
+            } => {
+                let address_id = self.meant(address_id, &contact_id);
+                self.block_contact(ticket, &address_id, &contact_id);
+            }
             Action::ContactRemove {
                 address_id,
                 contact_id,
-            } => self.remove_contact(ticket, &address_id, &contact_id),
+            } => {
+                let address_id = self.meant(address_id, &contact_id);
+                self.remove_contact(ticket, &address_id, &contact_id);
+            }
             Action::ConversationPage {
                 address_id,
                 contact_id,
                 before,
-            } => self.conversation_page(ticket, &address_id, &contact_id, before),
+            } => {
+                let address_id = self.meant(address_id, &contact_id);
+                self.conversation_page(ticket, &address_id, &contact_id, before);
+            }
             Action::ConversationRead {
                 address_id,
                 contact_id,
                 message_id,
-            } => self.conversation_read(ticket, &address_id, &contact_id, &message_id),
+            } => {
+                let address_id = self.meant(address_id, &contact_id);
+                self.conversation_read(ticket, &address_id, &contact_id, &message_id);
+            }
             Action::SendText {
                 address_id,
                 contact_id,
                 message_id,
                 text,
-            } => self.send_text(ticket, &address_id, &contact_id, &message_id, text),
+            } => {
+                let address_id = self.meant(address_id, &contact_id);
+                self.send_text(ticket, &address_id, &contact_id, &message_id, text);
+            }
             Action::RotationPreview {
                 address_id,
                 chosen,
@@ -338,6 +357,18 @@ impl<E: Env> Owner<E> {
                 chosen,
                 grouping,
             } => self.start_rotation(ticket, &address_id, chosen, grouping),
+            Action::RotationCancel {
+                rotation_id,
+                contact_ids,
+            } => self.cancel_rotation(ticket, &rotation_id, &contact_ids),
+            Action::RotationRetire {
+                rotation_id,
+                contact_id,
+            } => self.retire_contact(ticket, &rotation_id, &contact_id),
+            Action::RotationLetBack {
+                address_id,
+                contact_id,
+            } => self.let_back(ticket, &address_id, &contact_id),
         }
     }
 

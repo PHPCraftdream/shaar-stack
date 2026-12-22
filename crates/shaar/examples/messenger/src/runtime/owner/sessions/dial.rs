@@ -142,15 +142,17 @@ impl<E: Env> Owner<E> {
         }
     }
 
-    /// The address of a contact that may have a session now: accepted and saved so, on a
-    /// host that is not stopping.
+    /// The address of a contact that may have a session now: accepted and saved so, not cut
+    /// from it, on a host that is not stopping.
     pub(super) fn reachable(&self, contact: ContactId) -> Option<AddressId> {
         if self.sessions.stopped {
             return None;
         }
         let found = self.model.contact(contact)?;
         let address = found.address();
+        let mut keys = found.keys().keys().iter();
         (found.trust() == TrustState::Accepted
+            && !keys.any(|&key| self.model.is_cut(address, key))
             && !self.contacts.awaits_save(contact)
             && self.lifecycle.hosts.contains_key(&address))
         .then_some(address)

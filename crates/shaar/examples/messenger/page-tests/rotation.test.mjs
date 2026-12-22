@@ -187,8 +187,8 @@ test('every state of a contact has its sentence and its actions', (context) => {
     ['moved', 'moved', ['retire']],
     ['window_closed', 'window_closed', ['again', 'retire']],
     ['cancelled', 'cancelled', []],
-    ['cut', 'retired', []],
-    ['moved_cut', 'moved_retired', []],
+    ['cut', 'retired', ['let_back']],
+    ['moved_cut', 'moved_retired', ['let_back']],
     ['a_later_state', 'unknown', []],
   ];
   for (const [progress, phase, actions] of cases) {
@@ -266,6 +266,26 @@ test('cancel names one contact, is sent once and shows a refusal', async (contex
   await answer(lastSent('rotation_cancel'), rotations(item('r19', '19', [group('199', [member('1', 'cancelled')])])));
   assert.ok(says(root, t('rotation.progress.cancelled', { name: isolate('N1') })));
   assert.ok(!says(root, t('error.contact_busy')));
+});
+
+test('letting a contact back names the old address and is sent once', async (context) => {
+  const { root } = screenOn(context, '24');
+  state.applyEvent(rotations(item('r24', '24', [group('249', [member('1', 'cut')])])));
+  const before = sentCount('rotation_let_back');
+  const click = () => byFocus(root, 'rotation:let_back:r24:1').click();
+  dialog.open = false;
+  click();
+  click();
+  assert.equal(dialog.open, false, 'nothing is asked');
+  assert.equal(sentCount('rotation_let_back'), before + 1);
+  const asked = lastSent('rotation_let_back');
+  assert.deepEqual(asked, { id: asked.id, cmd: 'rotation_let_back', address_id: '24', contact_id: '1' });
+  await answer(asked, { type: 'error', code: 'rotation_refused' });
+  assert.ok(says(row(root, 'r24', '1'), t('error.rotation_refused')));
+  click();
+  await answer(lastSent('rotation_let_back'), rotations(item('r24', '24', [group('249', [member('1', 'cancelled')])])));
+  assert.ok(says(root, t('rotation.progress.cancelled', { name: isolate('N1') })));
+  assert.ok(!byFocus(root, 'rotation:let_back:r24:1'));
 });
 
 test('removing a contact who has not moved asks first and names the contact', async (context) => {

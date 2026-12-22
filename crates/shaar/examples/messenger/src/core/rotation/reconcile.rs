@@ -115,7 +115,13 @@ pub fn reconcile(model: &Model, rotations: &[RotationFacts], starting: &[PeerKey
             continue;
         };
         for &(key, progress) in rotation.groups.iter().flat_map(|group| &group.contacts) {
-            if !matches!(progress, Progress::Cut | Progress::MovedCut)
+            // A move of a contact that is blocked or gone by now is cut from the old
+            // address: the acceptance overtook the cancel.
+            let abandoned = progress == Progress::Moved
+                && records
+                    .holding(key)
+                    .all(|record| record.trust() == TrustState::Blocked);
+            if !(matches!(progress, Progress::Cut | Progress::MovedCut) || abandoned)
                 || model.cut_state(source, key).is_some()
                 || marking.contains(&(key, source))
             {
@@ -302,18 +308,22 @@ pub fn reconcile(model: &Model, rotations: &[RotationFacts], starting: &[PeerKey
             }
         }
     }
-    // Nothing is worth remembering of a removed source, or of entries that are all cancelled.
+    // Nothing is worth remembering of a removed source, or of entries that are all cancelled
+    // and that no cut keeps: the user may still let a cut contact back.
     let forgets: Vec<Call> = rotations
         .iter()
         .filter(|rotation| {
             let cancelled = cancels.get(&rotation.id);
             let mut entries = rotation.groups.iter().flat_map(|group| &group.contacts);
+            let source = own.get(&rotation.source).copied();
             !started(rotation)
-                && (!own.contains_key(&rotation.source)
-                    || entries.all(|(key, progress)| {
-                        *progress == Progress::Cancelled
-                            || cancelled.is_some_and(|keys| keys.contains(key))
-                    }))
+                && source.is_none_or(|source| {
+                    entries.all(|(key, progress)| {
+                        !marked(source, *key)
+                            && (*progress == Progress::Cancelled
+                                || cancelled.is_some_and(|keys| keys.contains(key)))
+                    })
+                })
         })
         .map(|rotation| Call::Forget {
             rotation: rotation.id,

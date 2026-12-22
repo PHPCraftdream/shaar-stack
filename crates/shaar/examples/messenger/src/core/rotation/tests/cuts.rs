@@ -107,13 +107,11 @@ fn a_mark_that_the_journal_lacks_is_cut_there() {
     redirect(&mut model, 1);
     let mut rotations = first(Progress::Planned);
     let found = settle(&mut model, &mut rotations);
-    let calls = [
-        Call::Cancel {
-            rotation: [1; 16],
-            contacts: vec![key(1)],
-        },
-        Call::Forget { rotation: [1; 16] },
-    ];
+    // The rotation is kept: the contact may still be let back.
+    let calls = [Call::Cancel {
+        rotation: [1; 16],
+        contacts: vec![key(1)],
+    }];
     assert_eq!(
         found.commands,
         [Command::CancelRedirect { contact: cid(1) }]

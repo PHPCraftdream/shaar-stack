@@ -137,9 +137,30 @@ fn a_blocked_removed_or_unaccepted_contact_is_cancelled() {
 }
 
 #[test]
-fn a_blocked_contact_is_not_moved() {
+fn a_move_of_a_blocked_or_removed_contact_is_cut_and_not_made() {
+    let mut blocked = one_contact();
+    set_trust(&mut blocked, 1, TrustState::Blocked);
+    let removed = with_addresses(&[SOURCE, TARGET]);
+    for mut model in [blocked, removed] {
+        let mut rotations = vec![rotation(1, SOURCE, TARGET, &[(1, Progress::Moved)])];
+        let found = settle(&mut model, &mut rotations);
+        let cut = Call::Cut {
+            rotation: [1; 16],
+            contact: key(1),
+        };
+        assert_eq!(found, steps(vec![mark(1)], vec![cut]));
+    }
+    // What the user let back stays so.
     let mut model = one_contact();
     set_trust(&mut model, 1, TrustState::Blocked);
+    let address = at(SOURCE);
+    step(
+        &mut model,
+        Command::LetBack {
+            address,
+            key: key(1),
+        },
+    );
     let mut rotations = vec![rotation(1, SOURCE, TARGET, &[(1, Progress::Moved)])];
     assert_eq!(settle(&mut model, &mut rotations), Steps::default());
 }

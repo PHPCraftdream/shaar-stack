@@ -65,6 +65,7 @@ export const ROTATION_ACTION_KEYS = {
   'cancel': 'rotation.action.cancel',
   'retire': 'rotation.action.retire',
   'again': 'rotation.action.again',
+  'let_back': 'rotation.action.let_back',
 };
 
 export const FOLLOW_KEYS = {
@@ -98,6 +99,7 @@ export const ERROR_KEYS = {
   'picture_too_large': 'error.picture_too_large',
   'rotation_refused': 'error.rotation_refused',
   'too_many_running': 'error.too_many_running',
+  'contact_moved_away': 'error.contact_moved_away',
   'unsupported': 'error.unsupported',
   'internal': 'error.internal',
   'timeout': 'error.timeout',

@@ -6,7 +6,7 @@ use crate::bridge::ErrorCode;
 use crate::bridge::codec::{Fields, WireValue, string_item};
 use crate::bridge::view::{
     AddressId, ContactId, MAX_ROTATION_CONTACTS, MAX_ROTATION_GROUPS, MessageId, MessageText,
-    RequestId, ShareCodeText, parse_display_name,
+    RequestId, RotationId, ShareCodeText, parse_display_name,
 };
 use crate::core::{DisplayName, proto};
 
@@ -109,6 +109,21 @@ pub enum Action {
         address_id: AddressId,
         chosen: Vec<ContactId>,
         grouping: Grouping,
+    },
+    /// Withdraw the offers of these contacts of a key change; they stay where they are.
+    RotationCancel {
+        rotation_id: RotationId,
+        contact_ids: Vec<ContactId>,
+    },
+    /// Remove a contact of a key change from the old address.
+    RotationRetire {
+        rotation_id: RotationId,
+        contact_id: ContactId,
+    },
+    /// Let a contact back on the address it was removed from.
+    RotationLetBack {
+        address_id: AddressId,
+        contact_id: ContactId,
     },
 }
 
@@ -284,6 +299,30 @@ impl Serialize for Command {
                 map.serialize_entry("chosen", chosen)?;
                 map.serialize_entry("grouping", grouping)?;
             }
+            Action::RotationCancel {
+                rotation_id,
+                contact_ids,
+            } => {
+                map.serialize_entry("cmd", "rotation_cancel")?;
+                map.serialize_entry("rotation_id", rotation_id)?;
+                map.serialize_entry("contact_ids", contact_ids)?;
+            }
+            Action::RotationRetire {
+                rotation_id,
+                contact_id,
+            } => {
+                map.serialize_entry("cmd", "rotation_retire")?;
+                map.serialize_entry("rotation_id", rotation_id)?;
+                map.serialize_entry("contact_id", contact_id)?;
+            }
+            Action::RotationLetBack {
+                address_id,
+                contact_id,
+            } => {
+                map.serialize_entry("cmd", "rotation_let_back")?;
+                map.serialize_entry("address_id", address_id)?;
+                map.serialize_entry("contact_id", contact_id)?;
+            }
         }
         map.end()
     }
@@ -438,6 +477,27 @@ pub(crate) fn command_from_wire(value: WireValue) -> Result<Command, ErrorCode> 
                 grouping,
             }
         }
+        "rotation_cancel" => {
+            fields.deny_unknown(&["rotation_id", "contact_ids"])?;
+            Action::RotationCancel {
+                rotation_id: take_rotation_id(&mut fields)?,
+                contact_ids: take_contacts(&mut fields, "contact_ids")?,
+            }
+        }
+        "rotation_retire" => {
+            fields.deny_unknown(&["rotation_id", "contact_id"])?;
+            Action::RotationRetire {
+                rotation_id: take_rotation_id(&mut fields)?,
+                contact_id: take_contact_id(&mut fields)?,
+            }
+        }
+        "rotation_let_back" => {
+            fields.deny_unknown(&["address_id", "contact_id"])?;
+            Action::RotationLetBack {
+                address_id: take_address_id(&mut fields)?,
+                contact_id: take_contact_id(&mut fields)?,
+            }
+        }
         _ => return Err(ErrorCode::UnknownCommand),
     };
     Ok(Command { request_id, action })
@@ -447,7 +507,7 @@ pub(crate) fn command_from_wire(value: WireValue) -> Result<Command, ErrorCode> 
 fn take_choice(fields: &mut Fields) -> Result<(AddressId, Vec<ContactId>, Grouping), ErrorCode> {
     fields.deny_unknown(&["address_id", "chosen", "grouping"])?;
     let address_id = take_address_id(fields)?;
-    let chosen = take_chosen(fields)?;
+    let chosen = take_contacts(fields, "chosen")?;
     let grouping = grouping_from_fields(fields.take_object("grouping")?)?;
     Ok((address_id, chosen, grouping))
 }
@@ -475,8 +535,13 @@ fn take_share_code(fields: &mut Fields) -> Result<ShareCodeText, ErrorCode> {
     ShareCodeText::from_string(fields.take_string("code")?)
 }
 
-fn take_chosen(fields: &mut Fields) -> Result<Vec<ContactId>, ErrorCode> {
-    let items = fields.take_array("chosen")?;
+fn take_rotation_id(fields: &mut Fields) -> Result<RotationId, ErrorCode> {
+    RotationId::from_string(fields.take_string("rotation_id")?)
+}
+
+/// The contacts a command names: at least one, no more than one change takes.
+fn take_contacts(fields: &mut Fields, name: &str) -> Result<Vec<ContactId>, ErrorCode> {
+    let items = fields.take_array(name)?;
     if items.is_empty() {
         return Err(ErrorCode::InvalidField);
     }
@@ -541,6 +606,7 @@ fn grouping_from_fields(mut fields: Fields) -> Result<Grouping, ErrorCode> {
 
 pub(crate) fn validate_action(action: &Action) -> Result<(), ErrorCode> {
     let (chosen, grouping) = match action {
+        Action::RotationCancel { contact_ids, .. } => return validate_contacts(contact_ids),
         Action::RotationPreview {
             chosen, grouping, ..
         }
@@ -554,12 +620,7 @@ pub(crate) fn validate_action(action: &Action) -> Result<(), ErrorCode> {
         } => return proto::MessageId::try_from(id).map(|_| ()),
         _ => return Ok(()),
     };
-    if chosen.is_empty() {
-        return Err(ErrorCode::InvalidField);
-    }
-    if chosen.len() > MAX_ROTATION_CONTACTS {
-        return Err(ErrorCode::LimitExceeded);
-    }
+    validate_contacts(chosen)?;
     let Grouping::Partition(groups) = grouping else {
         return Ok(());
     };
@@ -581,6 +642,16 @@ pub(crate) fn validate_action(action: &Action) -> Result<(), ErrorCode> {
         if total > MAX_ROTATION_CONTACTS {
             return Err(ErrorCode::LimitExceeded);
         }
+    }
+    Ok(())
+}
+
+fn validate_contacts(contacts: &[ContactId]) -> Result<(), ErrorCode> {
+    if contacts.is_empty() {
+        return Err(ErrorCode::InvalidField);
+    }
+    if contacts.len() > MAX_ROTATION_CONTACTS {
+        return Err(ErrorCode::LimitExceeded);
     }
     Ok(())
 }

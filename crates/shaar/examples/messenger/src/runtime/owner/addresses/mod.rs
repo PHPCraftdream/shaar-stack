@@ -47,6 +47,8 @@ pub(super) struct Lifecycle<N: Net> {
     pub(super) next_id: u64,
     /// Keys being made for addresses that are not yet in the model.
     pub(super) creating: usize,
+    /// Places among the running addresses that a start of a key change keeps.
+    pub(super) reserved: usize,
     pub(super) net: Arc<N>,
     /// The host of every address that is up.
     pub(super) hosts: HashMap<AddressId, Arc<N::Host>>,
@@ -66,6 +68,7 @@ impl<N: Net> Lifecycle<N> {
         Self {
             next_id: 1,
             creating: 0,
+            reserved: 0,
             net: Arc::new(net),
             hosts: HashMap::new(),
             given: HashMap::new(),

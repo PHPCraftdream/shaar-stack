@@ -5,78 +5,23 @@
 use std::fs;
 use std::sync::Arc;
 
+use shaar::PeerKey;
 use shaar::identity::Identity;
-use shaar::{AllowList, PeerKey};
-use tokio::sync::mpsc;
 
-use super::super::{App, TestJournal, TestKeys, key, within};
-use super::moves::{
-    Plain, accept_move, all_serving, boot, moved, offered, redirecting, refused_by, running,
-    served_by, until,
-};
-use super::rotation::{
+use super::super::super::{App, TestJournal, TestKeys, key, within};
+use super::super::rotation::{
     Folder, WINDOW, dialed, errors, gone, net_over, opened, plan, raw_peer, serving, upto,
 };
-use super::{named, page_address, page_contact, put, saved};
+use super::super::{named, page_address, page_contact, put, saved};
+use super::{
+    accept_move, again, all_serving, host, left, moved, offered, redirecting, refused_by, run_over,
+    running, served_by, until,
+};
 use crate::bridge::{Action, ContactState, ErrorCode, EventBody, Grouping};
 use crate::core::contacts::TrustState;
-use crate::core::state::{self, Model};
-use crate::runtime::Runtime;
-use crate::runtime::data::{Journal, KeyStore, MemoryClock, MemoryPicker, Record};
-use crate::runtime::net::{Directory, Host, Inbox, Net, SdkHost, SdkNet};
-
-/// Makes a store with `addresses` wanted up, contact 1 of the first one accepted, and what
-/// `shape` adds; gives the identities of the addresses.
-async fn left(
-    folder: &Folder,
-    addresses: u64,
-    contact: PeerKey,
-    shape: impl FnOnce(&mut Model),
-) -> Vec<Identity> {
-    let store = folder.made();
-    let keys = store.keys();
-    let mut model = Model::empty();
-    let mut identities = Vec::new();
-    for id in 1..=addresses {
-        let (key_label, identity) = keys.create().await.expect("the key is made");
-        let command = state::Command::AddAddress {
-            id: state::AddressId::new(id),
-            label: named("Home"),
-            key: PeerKey::of(&identity),
-            key_label,
-        };
-        model.apply(command).expect("the address is added");
-        running(&mut model, id);
-        identities.push(identity);
-    }
-    put(&mut model, 1, contact, TrustState::Accepted);
-    shape(&mut model);
-    let journal = store.journal().expect("the journal opens");
-    let revision = journal.append(vec![Record::Model(model.snapshot())]);
-    let mut durable = journal.durable();
-    within(durable.wait_for(|saved| *saved >= revision))
-        .await
-        .expect("the model is saved");
-    within(journal.finish()).await;
-    identities
-}
-
-/// A running host of an address, as the broken run had it.
-async fn host(net: &SdkNet, identity: &Identity, contact: PeerKey) -> SdkHost {
-    let (sender, _) = mpsc::channel(1);
-    let inbox = Inbox::new(state::AddressId::new(1), sender);
-    let allow = AllowList::new([contact]).expect("the list is valid");
-    within(net.start(identity.clone(), allow, false, inbox))
-        .await
-        .expect("the host starts")
-}
-
-/// The run that found the folder, its page loaded.
-fn again(folder: &Folder, directory: &Directory) -> App {
-    let mut app = boot(folder, false, directory);
-    app.send(Action::PageReady);
-    app
-}
+use crate::core::state;
+use crate::runtime::data::{Journal, KeyStore};
+use crate::runtime::net::{Directory, Host};
 
 /// Waits for both addresses to serve; contact 1 then moves to the second one.
 async fn completes(app: &mut App, directory: &Directory, contact: u8, case: u8, own: &[Identity]) {
@@ -115,16 +60,13 @@ async fn keys_that_no_step_used_are_not_seen() {
     within(app.handle.shutdown()).await;
 }
 
+/// The break between the record of a change and the save of its addresses: the model says
+/// nothing of a journal yet.
 #[tokio::test]
 async fn a_rotation_whose_addresses_were_never_saved_is_cancelled_and_forgotten() {
     let folder = Folder::new();
     let contact = key(111, 11);
-    let own = left(&folder, 1, contact, |model| {
-        model
-            .apply(state::Command::ExpectRotations)
-            .expect("the command applies");
-    })
-    .await;
+    let own = left(&folder, 1, contact, |_| {}).await;
     let source = PeerKey::of(&own[0]);
     let store = folder.reopened();
     let (net, _) = net_over(&store, &Directory::default());
@@ -148,6 +90,11 @@ async fn a_rotation_whose_addresses_were_never_saved_is_cancelled_and_forgotten(
     offered(&mut app, 1).await;
     within(app.handle.shutdown()).await;
     let store = folder.reopened();
+    let journal = store.journal().expect("the journal opens");
+    let saved = within(journal.load()).await.expect("the model is read");
+    let flagged = saved.model.is_some_and(|model| model.rotations_expected);
+    assert!(flagged, "saved with the new address");
+    within(journal.finish()).await;
     let (net, _) = net_over(&store, &directory);
     let rotations = opened(&net).await;
     let view = rotations.view();
@@ -283,20 +230,7 @@ async fn without_a_journal(case: u8, damaged: Option<&[u8]>) {
     .await;
     let source = PeerKey::of(&own[0]);
     let directory = Directory::default();
-    let net = SdkNet::direct(directory.clone()).with_rotations(file.clone(), Plain);
-    let handle = Runtime::start(
-        net,
-        Arc::clone(&keys),
-        Arc::clone(&journal),
-        MemoryPicker::default(),
-        MemoryClock::default(),
-    );
-    let mut app = App {
-        handle,
-        keys: Arc::clone(&keys),
-        journal: Arc::clone(&journal),
-        sent: 0,
-    };
+    let mut app = run_over(&folder, &directory, &keys, &journal);
     app.send(Action::PageReady);
     let mut seen = upto(&mut app, serving).await;
     seen.extend(app.quiet().await.into_iter().map(|event| event.body));

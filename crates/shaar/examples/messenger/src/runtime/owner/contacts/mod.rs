@@ -1,11 +1,13 @@
 //! The contacts of the addresses and the keys their hosts admit. `rotation` keeps the key
-//! changes in line with the model, `start` previews and starts one.
+//! changes in line with the model, `start` previews and starts one, `end` withdraws offers,
+//! cuts contacts from the old address and lets them back.
 //!
 //! Whom a host admits is said by [`Admission`](crate::core::rotation::Admission): the accepted
 //! contacts of its address and those a key change brings to it or keeps on it. What a host
 //! must not admit any more goes at once, so a block or a removal is answered when it is
 //! saved; an admission waits until the accept that is in force is saved.
 
+mod end;
 mod rotation;
 mod start;
 
@@ -156,6 +158,25 @@ impl<E: Env> Owner<E> {
         }
     }
 
+    /// The address a page command means: the one it names, or, when the contact has since
+    /// moved away from that one, the one the contact is on now.
+    pub(super) fn meant(
+        &self,
+        address: bridge::AddressId,
+        contact: &bridge::ContactId,
+    ) -> bridge::AddressId {
+        let now = || {
+            let named = AddressId::try_from(&address).ok()?;
+            let source = self.model.address(named)?.key();
+            let found = self.model.contact(ContactId::try_from(contact).ok()?)?;
+            let mut keys = found.keys().keys().iter();
+            let moved =
+                found.address() != named && keys.any(|&key| self.changes.moved_from(source, key));
+            moved.then(|| bridge::AddressId::from(found.address()))
+        };
+        now().unwrap_or(address)
+    }
+
     /// The contact a command names, when it is on that address.
     fn contact_on(
         &self,
@@ -184,6 +205,12 @@ impl<E: Env> Owner<E> {
         let address = AddressId::try_from(address)?;
         let key =
             PeerKey::from_share_code(code.as_str()).map_err(|error| ErrorCode::from(&error))?;
+        // A contact that moved away from here would be taken along again, and the journal
+        // gives it no data here: the user adds it where it is now.
+        let source = self.model.address(address).map(|found| found.key());
+        if source.is_some_and(|source| self.changes.moved_from(source, key)) {
+            return Err(ErrorCode::ContactMovedAway);
+        }
         let command = Command::AddContact {
             id: ContactId::new(self.contacts.next_contact),
             address,
@@ -252,6 +279,8 @@ impl<E: Env> Owner<E> {
                     owner.admit_contact(contact);
                 }
             });
+            // A move that waited for the contact to be accepted is made now.
+            self.rotations_changed();
         }
         Ok(address)
     }
@@ -289,6 +318,7 @@ impl<E: Env> Owner<E> {
     pub(super) fn reconcile_admitted(&mut self, address: AddressId, started_with: &AllowList) {
         let keys = started_with.keys().iter().copied().collect();
         self.lifecycle.given.insert(address, keys);
+        self.drop_recorded_cuts(address);
         self.sync(vec![address]);
     }
 
@@ -355,6 +385,7 @@ impl<E: Env> Owner<E> {
     ) -> Result<AddressId, ErrorCode> {
         let (address, contact) = self.contact_on(address, contact)?;
         self.cancel_redirect(contact);
+        let marked = self.cut_moved(contact);
         let trust = TrustState::Blocked;
         let changes = self
             .model
@@ -365,7 +396,7 @@ impl<E: Env> Owner<E> {
         let keys = self.keys_of(contact);
         self.shut_out(address, &keys);
         self.hush_talk(contact);
-        if !changes.is_empty() {
+        if !changes.is_empty() || marked {
             self.commit();
         }
         self.rotations_changed();
@@ -384,6 +415,8 @@ impl<E: Env> Owner<E> {
         };
         let conversation = found.conversation();
         let keys = self.keys_of(contact);
+        // Its marks are saved with the removal below.
+        self.cut_moved(contact);
         self.model
             .apply(Command::RemoveContact { contact })
             .map_err(|error| ErrorCode::from(&error))?;
@@ -459,7 +492,7 @@ pub(in crate::runtime) mod probe {
     use super::super::{Owner, QrKeys};
     use crate::core::state::AddressId;
     use crate::runtime::data::{Journal, KeyStore, MemoryClock, MemoryPicker, Revision};
-    use crate::runtime::net::{Inbound, Net, Rotations};
+    use crate::runtime::net::{Inbound, Net, RotationId, Rotations};
 
     type Seams<N, K, J> = (N, K, J, MemoryPicker, MemoryClock);
 
@@ -517,6 +550,20 @@ pub(in crate::runtime) mod probe {
         /// Gives the owner an open journal whose view it has not read yet.
         pub(in crate::runtime) fn rotations(&mut self, rotations: Rotations) {
             self.owner.changes.journal = Some(rotations);
+        }
+
+        /// Advances one rotation; its call runs, its result waits for [`Bench::finish`].
+        pub(in crate::runtime) fn advance(&mut self, id: RotationId) {
+            self.owner.read_rotations();
+            self.owner.advance_rotation(id);
+        }
+
+        /// Applies the result of every call, and of the calls that those start.
+        pub(in crate::runtime) async fn finish(&mut self) {
+            while let Some(done) = self.owner.calls.join_next().await {
+                self.owner.finish(done);
+                self.settle();
+            }
         }
 
         /// The identity of an address whose host the case puts in place.

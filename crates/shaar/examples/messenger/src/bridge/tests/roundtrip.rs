@@ -276,6 +276,36 @@ fn round_trips_every_command_byte_exact() {
             },
             r#"{"id":"r1","cmd":"rotation_start","address_id":"a1","chosen":["c1"],"grouping":{"kind":"per_contact"}}"#,
         ),
+        (
+            Command {
+                request_id: request_id(),
+                action: Action::RotationCancel {
+                    rotation_id: RotationId::new("0a").unwrap(),
+                    contact_ids: vec![contact_id(), second_contact_id()],
+                },
+            },
+            r#"{"id":"r1","cmd":"rotation_cancel","rotation_id":"0a","contact_ids":["c1","c2"]}"#,
+        ),
+        (
+            Command {
+                request_id: request_id(),
+                action: Action::RotationRetire {
+                    rotation_id: RotationId::new("0a").unwrap(),
+                    contact_id: contact_id(),
+                },
+            },
+            r#"{"id":"r1","cmd":"rotation_retire","rotation_id":"0a","contact_id":"c1"}"#,
+        ),
+        (
+            Command {
+                request_id: request_id(),
+                action: Action::RotationLetBack {
+                    address_id: address_id(),
+                    contact_id: contact_id(),
+                },
+            },
+            r#"{"id":"r1","cmd":"rotation_let_back","address_id":"a1","contact_id":"c1"}"#,
+        ),
     ];
     for (command, expected) in cases {
         let encoded = encode_command(&command).unwrap();
@@ -404,6 +434,28 @@ fn round_trips_every_event_byte_exact() {
 }
 
 #[test]
+fn a_cancel_names_one_contact_at_least_and_no_more_than_a_change_takes() {
+    let cancel = |contacts: &str| {
+        let text = format!(
+            r#"{{"id":"r1","cmd":"rotation_cancel","rotation_id":"0a","contact_ids":[{contacts}]}}"#
+        );
+        decode_command(&text).map(drop)
+    };
+    assert_eq!(cancel(""), Err(ErrorCode::InvalidField));
+    let many = vec![r#""c1""#; 65].join(",");
+    assert_eq!(cancel(&many), Err(ErrorCode::LimitExceeded));
+    assert_eq!(cancel(&vec![r#""c1""#; 64].join(",")), Ok(()));
+    let empty = Command {
+        request_id: request_id(),
+        action: Action::RotationCancel {
+            rotation_id: RotationId::new("0a").unwrap(),
+            contact_ids: Vec::new(),
+        },
+    };
+    assert_eq!(encode_command(&empty), Err(ErrorCode::InvalidField));
+}
+
+#[test]
 fn round_trips_the_events_of_a_key_change() {
     let member = |progress| RotationMemberView {
         contact_id: contact_id(),
@@ -487,6 +539,7 @@ fn round_trips_the_codes_of_the_runtime() {
         (ErrorCode::ContactNotAccepted, "contact_not_accepted"),
         (ErrorCode::StartFailed, "start_failed"),
         (ErrorCode::TooManyRunning, "too_many_running"),
+        (ErrorCode::ContactMovedAway, "contact_moved_away"),
     ];
     for (code, text) in codes {
         let answered = format!(r#"{{"id":"r1","type":"error","code":"{text}"}}"#);

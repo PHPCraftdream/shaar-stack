@@ -149,7 +149,7 @@ impl<E: Env> Owner<E> {
 
     /// Whether one more host of `address` may be started.
     fn start_admission(&self, address: AddressId) -> Result<(), ErrorCode> {
-        if self.lifecycle.live.len() >= MAX_LIVE_ADDRESSES {
+        if self.lifecycle.live.len() + self.lifecycle.reserved >= MAX_LIVE_ADDRESSES {
             return Err(ErrorCode::LimitExceeded);
         }
         self.admitted_list(address).map(drop)

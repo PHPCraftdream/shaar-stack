@@ -102,8 +102,10 @@ impl<E: Env> Owner<E> {
         };
         let groups = choice.groups;
         self.changes.start = Some(Vec::new());
-        // They count against the addresses there may be until they are addresses.
+        // They count against the addresses there may be until they are addresses, and
+        // their places among the running ones are kept for them.
         self.lifecycle.creating += groups;
+        self.lifecycle.reserved += groups;
         let keys = Arc::clone(&self.keys);
         self.spawn_or(
             async move { create_keys(keys.as_ref(), groups).await },
@@ -304,15 +306,7 @@ impl<E: Env> Owner<E> {
             Err(code) => return self.abandon(ticket, choice.groups, made, code),
         };
         self.changes.start = Some(targets);
-        // Saved before the first rotation: a journal that is gone later is then missed.
-        if self
-            .model
-            .apply(Command::ExpectRotations)
-            .is_ok_and(|changes| !changes.is_empty())
-        {
-            self.commit();
-        }
-        // That record, and every accept of the chosen, come first.
+        // Every accept of the chosen is saved first.
         self.after_durable(self.revision, move |owner: &mut Self, saved| {
             if !saved {
                 return owner.abandon(ticket, choice.groups, made, ErrorCode::Internal);
@@ -359,6 +353,11 @@ impl<E: Env> Owner<E> {
         };
         let label = source.label().clone();
         let mut model: Model = self.model.clone();
+        // Saved with the new addresses, before anything can be offered: a journal that is
+        // gone later is then missed, and one without this flag holds only an orphan.
+        model
+            .apply(Command::ExpectRotations)
+            .map_err(|error| ErrorCode::from(&error))?;
         let mut new = Vec::with_capacity(made.len());
         for (at, (key_label, identity)) in (0..).zip(made) {
             let id = AddressId::new(self.lifecycle.next_id.saturating_add(at));
@@ -409,6 +408,7 @@ impl<E: Env> Owner<E> {
     fn end_start(&mut self, groups: usize) {
         self.changes.start = None;
         self.lifecycle.creating = self.lifecycle.creating.saturating_sub(groups);
+        self.lifecycle.reserved = self.lifecycle.reserved.saturating_sub(groups);
     }
 
     /// A start that goes no further: its keys are deleted, and a rotation recorded for them

@@ -110,6 +110,8 @@ pub enum ErrorCode {
     RotationRefused,
     /// A key change needs more running addresses than there may be.
     TooManyRunning,
+    /// The contact has moved away from this address to another own one.
+    ContactMovedAway,
     /// The core does not support the requested operation yet.
     Unsupported,
     /// The core failed without a detail that may cross the bridge.
@@ -145,6 +147,7 @@ impl ErrorCode {
             Self::PictureTooLarge => "picture_too_large",
             Self::RotationRefused => "rotation_refused",
             Self::TooManyRunning => "too_many_running",
+            Self::ContactMovedAway => "contact_moved_away",
             Self::Unsupported => "unsupported",
             Self::Internal => "internal",
         }
@@ -178,6 +181,7 @@ impl ErrorCode {
             "picture_too_large" => Some(Self::PictureTooLarge),
             "rotation_refused" => Some(Self::RotationRefused),
             "too_many_running" => Some(Self::TooManyRunning),
+            "contact_moved_away" => Some(Self::ContactMovedAway),
             "unsupported" => Some(Self::Unsupported),
             "internal" => Some(Self::Internal),
             _ => None,

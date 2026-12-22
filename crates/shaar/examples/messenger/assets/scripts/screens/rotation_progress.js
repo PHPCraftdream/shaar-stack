@@ -18,7 +18,8 @@ const ACTIONS = {
   offered: ['cancel', 'retire'],
   window_closed: ['again', 'retire'],
   moved: ['retire'],
-  // A let-back action for a removed contact goes to `retired` and `moved_retired`.
+  retired: ['let_back'],
+  moved_retired: ['let_back'],
 };
 
 function formatDate(seconds) {
@@ -45,16 +46,21 @@ function findContact(state, rotationId, contactId) {
 export function createProgress(redraw, startAgain) {
   const pending = new Map();
 
+  function intentOf(rotationId, contactId, action) {
+    if (action === 'cancel') return rotationIntent.cancel(rotationId, [contactId]);
+    if (action === 'retire') return rotationIntent.retire(rotationId, contactId);
+    // The cut is lifted on the address it was made on: the one the change left.
+    const rotation = getState().rotations.find((item) => item.id === rotationId);
+    return rotationIntent.letBack(rotation.addressId, contactId);
+  }
+
   function run(rotationId, contactId, action) {
     const key = rotationId + ':' + contactId;
     const current = pending.get(key);
     if (current && current.busy) return;
     pending.set(key, { busy: true, code: null });
     redraw();
-    const intent = action === 'cancel'
-      ? rotationIntent.cancel(rotationId, [contactId])
-      : rotationIntent.retire(rotationId, contactId);
-    command(intent).then(() => {
+    command(intentOf(rotationId, contactId, action)).then(() => {
       pending.delete(key);
       redraw();
     }).catch((error) => {

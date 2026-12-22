@@ -6,6 +6,7 @@ export const rotationIntent = {
   start: (addressId, chosen, grouping) => ({ cmd: 'rotation_start', address_id: addressId, chosen, grouping }),
   cancel: (rotationId, contactIds) => ({ cmd: 'rotation_cancel', rotation_id: rotationId, contact_ids: contactIds }),
   retire: (rotationId, contactId) => ({ cmd: 'rotation_retire', rotation_id: rotationId, contact_id: contactId }),
+  letBack: (addressId, contactId) => ({ cmd: 'rotation_let_back', address_id: addressId, contact_id: contactId }),
 };
 export const NO_ROOM_CODE = 'too_many_running';
 const PHASES = {
