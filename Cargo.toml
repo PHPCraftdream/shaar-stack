@@ -9,6 +9,7 @@ members = [
     "crates/shaar-server",
     "crates/shaar-client",
     "crates/shaar-platform",
+    "crates/shaar/examples/messenger",
 ]
 
 [workspace.package]

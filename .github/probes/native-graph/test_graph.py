@@ -426,7 +426,7 @@ class GraphTests(unittest.TestCase):
         graph.audit_product_workspace(manifest)
         self.assertEqual(manifest["workspace"]["members"], [
             "crates/shaar", "crates/shaar-ygg", "crates/shaar-p2p",
-            "crates/shaar-server", "crates/shaar-client", "crates/shaar-platform"])
+            "crates/shaar-server", "crates/shaar-client", "crates/shaar-platform", "crates/shaar/examples/messenger"])
         self.assertIn("n0-mainline", manifest["patch"]["crates-io"])
         self.assertIn("iroh-dns", manifest["patch"]["crates-io"])
 

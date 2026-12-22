@@ -114,7 +114,7 @@ jobs:
       - name: cargo fmt
         shell: bash
         run: |
-          cargo fmt -p shaar -p shaar-ygg -p shaar-p2p -p shaar-server -p shaar-client -p shaar-platform -- --check
+          cargo fmt -p shaar -p shaar-ygg -p shaar-p2p -p shaar-server -p shaar-client -p shaar-platform -p shaar-messenger -- --check
           cargo fmt --manifest-path crates/shaar-ygg-core/Cargo.toml -- --check
       - name: Scoped all-target clippy
         run: cargo clippy -p shaar -p shaar-server -p shaar-client --all-targets --locked -- -D warnings
