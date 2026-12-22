@@ -17,7 +17,7 @@
 
 use std::future::Future;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use iroh_base::EndpointId;
@@ -536,25 +536,35 @@ where
         // What was noted on the way to this route is spent with it.
         refusals.mark_unchanged();
         let users = held.users(&route);
-        let (opened, kind) = match &route {
-            Route::Native(link) => {
-                let user = users.subscribe();
-                let opened = match owner.as_mut().filter(|live| live.has_standby()) {
-                    Some(live) => open_backed(&**link, user, live, paths).await,
-                    None => Some(link.open(user).await),
-                };
-                if opened.is_none() {
-                    left = Some(Arc::clone(link));
-                }
-                (opened, PathKind::Native)
-            }
-            Route::Yggdrasil(link) => {
-                let opened = link.open(users.subscribe()).await;
-                (Some(opened), PathKind::Yggdrasil)
-            }
+        let opening = open_on(&route, users.subscribe(), owner, paths);
+        // An open made again is cut at the dial deadline; the first has its own setup bound.
+        let opened = match left {
+            Some(_) => tokio::time::timeout_at(deadline, opening)
+                .await
+                .unwrap_or(Some(Err(ForwardError::Deadline))),
+            None => opening.await,
         };
         let Some(opened) = opened else {
+            // Neither the session given up nor its slot is held over the wait for a route.
+            if let Route::Native(link) = &route {
+                left = Some(Arc::downgrade(link));
+            }
+            drop(route);
+            let denied = held.release_ended();
+            // A refusal noted while the open was pending answers it.
+            let noted =
+                refusals.has_changed().unwrap_or(false) && ends_owner(*refusals.borrow(), owner);
+            if noted || denied {
+                discard(owner, paths).await;
+            }
+            if noted {
+                return (*refusals.borrow_and_update()).map(forward_error).map(Err);
+            }
             continue;
+        };
+        let kind = match &route {
+            Route::Native(_) => PathKind::Native,
+            Route::Yggdrasil(_) => PathKind::Yggdrasil,
         };
         if state_of(&route).0 {
             held.keep(route, users);
@@ -568,28 +578,36 @@ where
     }
 }
 
-/// The open on a native link that a standby backs, beside the owner: `None` once it cannot be
-/// answered there, since the owner moved to another route or the link fell silent. The standby
-/// carries nothing before the owner routes to it. An open given up may have reached the peer,
-/// which then sees a stream without a payload.
+/// The open on the link of `route`; a native one that a standby backs is opened beside the
+/// owner, and answers `None` once it cannot be answered there, since the owner moved to another
+/// route or the link fell silent. The standby carries nothing before the owner routes to it.
+/// Trade-offs: an open given up may have reached the peer, which then sees a stream without a
+/// payload; with neither path, the call may wait to its dial deadline.
 /// cancel-safe: NO — the open is abandoned on drop; the owner keeps its progress.
-async fn open_backed<S, D, F>(
-    link: &D::Link,
+async fn open_on<S, D, F>(
+    route: &Route<D::Link, F::Link>,
     user: watch::Receiver<()>,
-    owner: &mut StandbyOwner<D, F>,
+    owner: &mut Option<StandbyOwner<D, F>>,
     paths: &watch::Sender<Option<StreamPath>>,
 ) -> Option<Result<S, ForwardError>>
 where
     D: Dialer + 'static,
     D::Link: LaneStream<S> + 'static,
     F: Dialer + 'static,
-    F::Link: 'static,
+    F::Link: LaneStream<S> + 'static,
 {
+    let link = match route {
+        Route::Native(link) => link,
+        Route::Yggdrasil(link) => return Some(link.open(user).await),
+    };
+    let Some(live) = owner.as_mut().filter(|live| live.has_standby()) else {
+        return Some(link.open(user).await);
+    };
     let mut open = std::pin::pin!(link.open(user));
     tokio::select! {
         biased;
         opened = &mut open => Some(opened).filter(|it| it.is_ok() || !link.fell_silent()),
-        moved = owner.follow_observing_route(|path| report(paths, path)) => match moved {
+        moved = live.follow_observing_route(|path| report(paths, path)) => match moved {
             Ok(_) => None,
             // A spent owner has nothing else: the open keeps its own answer.
             Err(_) => Some(open.await),
@@ -608,7 +626,7 @@ async fn route_of<D, F>(
     build: &mut impl FnMut() -> StandbyOwner<D, F>,
     refusals: &mut watch::Receiver<Option<NetworkError>>,
     paths: &watch::Sender<Option<StreamPath>>,
-    left: Option<&Arc<D::Link>>,
+    left: Option<&Weak<D::Link>>,
 ) -> Result<Route<D::Link, F::Link>, Option<ForwardError>>
 where
     D: Dialer + 'static,
@@ -620,7 +638,7 @@ where
         let fresh = owner.is_none();
         let live = owner.get_or_insert_with(&mut *build);
         if let Some(route) = live.route()
-            && !matches!((&route, left), (Route::Native(a), Some(b)) if Arc::ptr_eq(a, b))
+            && !matches!(&route, Route::Native(a) if left.map(Weak::as_ptr) == Some(Arc::as_ptr(a)))
         {
             return Ok(route);
         }

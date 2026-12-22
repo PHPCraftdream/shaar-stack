@@ -1196,7 +1196,9 @@ yet run). The lane asks for the payload binding of the destination for as long a
 without a [fallback place](#fallback-places), and dials the destination over it only while the native
 path is missing: after a native attempt has failed (so a first open waits for that attempt, at most
 3 s) or the native link is lost. It never dials the standby beside a first native attempt. An open
-then reports `StreamPath::YggdrasilStandby`. Once native carries payload again (up for 5 s), new
+then reports `StreamPath::YggdrasilStandby`. An open whose native link dies under it is made again
+over the standby (written, not yet run): the destination may then see one stream without data, and
+with neither path the open waits up to its 20 s bound. Once native carries payload again (up for 5 s), new
 opens report `Native`, the lane stops standing by and no open stream moves; the standby session, with
 its session slot, stays until its last stream is gone. A stream that was shut down and dropped still
 counts until the destination has all of it, at most 30 s; one dropped without a shutdown is reset. A

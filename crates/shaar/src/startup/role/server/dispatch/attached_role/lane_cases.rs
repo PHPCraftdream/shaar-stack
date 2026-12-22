@@ -7,7 +7,9 @@ use tokio::net::UdpSocket;
 use crate::startup::facade::{OpenedStream, RunningServer, SessionClose};
 use crate::startup::role::server::dispatch::attached::AttachedStack;
 
-use super::standby_cases::{closed, echoed, key_of, replied, seed, standing, transit_closed};
+use super::standby_cases::{
+    closed, connected, echoed, key_of, replied, seed, served, standing, transit_closed,
+};
 use super::*;
 
 /// One Direct Server that admits `allowed`, and its loopback address.
@@ -269,6 +271,7 @@ async fn an_open_issued_as_the_native_path_dies_is_served_by_the_standby_in_time
         .await
         .expect("the probe ends in time")
         .expect("B answers over Yggdrasil");
+    let dial = stack_a.standby.clone().expect("a payload endpoint");
     let mut to_b = started(stack_a, key_a, key_b, vec![b.gate.address]).await;
     let native = b
         .role
@@ -282,6 +285,12 @@ async fn an_open_issued_as_the_native_path_dies_is_served_by_the_standby_in_time
         let case = async {
             let before = echoed(&to_b, key_a).await;
             assert_eq!(before, StreamPath::Native, "the lane is on the direct path");
+            // The standby's own route carries a stream before the block: no settling dial is
+            // left to spend the criterion on.
+            let claim = dial.claim(key_b.to_iroh());
+            let proved = connected(&dial, key_b).await;
+            served(&proved, key_a).await;
+            drop((proved, claim));
             // The gate, and every other native route to B's socket.
             b.gate.block();
             native.set_blocked(true);
@@ -319,6 +328,7 @@ async fn an_open_issued_as_the_native_path_dies_is_served_by_the_standby_in_time
         };
         driving(run_a.as_mut(), driving(run_b.as_mut(), case)).await;
     }
+    drop(dial);
     closed(a).await;
     closed(b).await;
     transit_closed(transit).await;

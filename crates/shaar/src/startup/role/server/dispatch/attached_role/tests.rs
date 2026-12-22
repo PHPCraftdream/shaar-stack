@@ -41,7 +41,9 @@ pub(super) struct World {
     pub(super) refusals: watch::Sender<Option<NetworkError>>,
     pub(super) paths: watch::Sender<Option<StreamPath>>,
     /// What the streams opened on the links hold; clearing it drops them.
-    users: RefCell<Vec<watch::Receiver<()>>>,
+    pub(super) users: RefCell<Vec<watch::Receiver<()>>>,
+    /// Set: opening a stream is never answered.
+    pub(super) mute: Cell<bool>,
 }
 
 impl World {
@@ -59,6 +61,7 @@ impl World {
             refusals: watch::channel(None).0,
             paths: watch::channel(None).0,
             users: RefCell::default(),
+            mute: Cell::new(false),
         })
     }
 
@@ -66,11 +69,11 @@ impl World {
         *self.dials.borrow()
     }
 
-    fn closes(&self) -> u32 {
+    pub(super) fn closes(&self) -> u32 {
         *self.closes.borrow()
     }
 
-    fn live_links(&self) -> usize {
+    pub(super) fn live_links(&self) -> usize {
         self.live.borrow().len()
     }
 
@@ -133,7 +136,7 @@ impl LaneLink for FakeLink {
 impl LaneStream<u32> for FakeLink {
     async fn open(&self, user: watch::Receiver<()>) -> Result<u32, ForwardError> {
         self.world.users.borrow_mut().push(user);
-        if *self.world.lost.borrow() >= self.number {
+        if self.world.mute.get() || *self.world.lost.borrow() >= self.number {
             self.ended().await;
         }
         match self.world.refuse_open.get() {
@@ -653,48 +656,4 @@ pub(super) async fn with_standby_lane<Script>(
         drop(stop);
     };
     tokio::join!(serve, driven);
-}
-
-/// Turns red if the standby that native replaced is cut while a stream holds it, dialed
-/// beside native, or kept once its streams are gone.
-#[tokio::test(start_paused = true)]
-async fn a_replaced_standby_is_kept_for_its_streams_and_then_let_go() {
-    let (native, standby) = (World::new(Next::Fail), World::new(Next::Link));
-    let (script_native, script_standby) = (Rc::clone(&native), Rc::clone(&standby));
-    with_standby_lane(&native, &standby, |opens| async move {
-        let (native, standby) = (script_native, script_standby);
-        // The first native attempt has failed: the standby serves.
-        assert_eq!(open(&opens).await, Ok((1, PathKind::Yggdrasil)));
-        native.next.set(Next::Link);
-        // Virtual time, long past the backoff and the hold.
-        tokio::time::sleep(Duration::from_secs(60)).await;
-        assert_eq!(standby.live_links(), 1, "its stream is open");
-        assert_eq!(open(&opens).await, Ok((2, PathKind::Native)));
-        assert_eq!((native.live_links(), standby.live_links()), (1, 1));
-        assert_eq!(standby.dials(), 1, "no standby beside native");
-        standby.users.borrow_mut().clear();
-        tokio::time::sleep(Duration::from_millis(1)).await;
-        assert_eq!((native.live_links(), standby.live_links()), (1, 0));
-    })
-    .await;
-}
-
-/// Turns red if a full pool drops an owner whose standby holds a link, or fails an open that
-/// the standby serves.
-#[tokio::test(start_paused = true)]
-async fn a_full_pool_beside_a_standby_link_drops_nothing_and_fails_no_open() {
-    let (native, standby) = (World::new(Next::Fail), World::new(Next::Link));
-    let script_native = Rc::clone(&native);
-    let script_standby = Rc::clone(&standby);
-    with_standby_lane(&native, &standby, |opens| async move {
-        let (native, standby) = (script_native, script_standby);
-        assert_eq!(open(&opens).await, Ok((1, PathKind::Yggdrasil)));
-        // The standby has the last slot: every further native attempt finds none.
-        native.next.set(Next::Refuse(NetworkError::Capacity));
-        tokio::time::sleep(Duration::from_secs(60)).await;
-        assert!(native.dials() > 1, "native attempts went on");
-        assert_eq!(open(&opens).await, Ok((1, PathKind::Yggdrasil)));
-        assert_eq!((native.closes(), standby.dials()), (0, 1), "one owner");
-    })
-    .await;
 }

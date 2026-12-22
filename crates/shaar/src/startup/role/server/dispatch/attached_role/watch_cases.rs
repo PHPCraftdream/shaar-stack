@@ -1,11 +1,12 @@
-//! What the lane loop tells the path watch of a key-only lane, over the scripted dialer, and
-//! when the attempts of a lane make it look its record up again, under paused time.
+//! What the lane loop tells the path watch of a key-only lane, over the scripted dialer, when
+//! the attempts of a lane make it look its record up again, and how a lane moves to its
+//! standby, under paused time.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
-use super::tests::{Next, World, open, with_lane, with_standby_lane};
+use super::tests::{Next, Opens, World, open, with_lane, with_standby_lane};
 use super::*;
 use crate::native_discovery::runtime::owner::RuntimeError;
 use crate::startup::role::client::route_link::PhaseRefusals;
@@ -385,12 +386,68 @@ async fn a_dropped_lane_drops_its_running_lookup_and_frees_the_turn() {
     assert_eq!(listed(&addresses).await, [at(1)]);
 }
 
+/// Turns red if the standby that native replaced is cut while a stream holds it, dialed
+/// beside native, or kept once its streams are gone.
+#[tokio::test(start_paused = true)]
+async fn a_replaced_standby_is_kept_for_its_streams_and_then_let_go() {
+    let (native, standby) = (World::new(Next::Fail), World::new(Next::Link));
+    let (script_native, script_standby) = (Rc::clone(&native), Rc::clone(&standby));
+    with_standby_lane(&native, &standby, |opens| async move {
+        let (native, standby) = (script_native, script_standby);
+        // The first native attempt has failed: the standby serves.
+        assert_eq!(open(&opens).await, Ok((1, PathKind::Yggdrasil)));
+        native.next.set(Next::Link);
+        // Virtual time, long past the backoff and the hold.
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(standby.live_links(), 1, "its stream is open");
+        assert_eq!(open(&opens).await, Ok((2, PathKind::Native)));
+        assert_eq!((native.live_links(), standby.live_links()), (1, 1));
+        assert_eq!(standby.dials(), 1, "no standby beside native");
+        standby.users.borrow_mut().clear();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!((native.live_links(), standby.live_links()), (1, 0));
+    })
+    .await;
+}
+
+/// Turns red if a full pool drops an owner whose standby holds a link, or fails an open that
+/// the standby serves.
+#[tokio::test(start_paused = true)]
+async fn a_full_pool_beside_a_standby_link_drops_nothing_and_fails_no_open() {
+    let (native, standby) = (World::new(Next::Fail), World::new(Next::Link));
+    let script_native = Rc::clone(&native);
+    let script_standby = Rc::clone(&standby);
+    with_standby_lane(&native, &standby, |opens| async move {
+        let (native, standby) = (script_native, script_standby);
+        assert_eq!(open(&opens).await, Ok((1, PathKind::Yggdrasil)));
+        // The standby has the last slot: every further native attempt finds none.
+        native.next.set(Next::Refuse(NetworkError::Capacity));
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert!(native.dials() > 1, "native attempts went on");
+        assert_eq!(open(&opens).await, Ok((1, PathKind::Yggdrasil)));
+        assert_eq!((native.closes(), standby.dials()), (0, 1), "one owner");
+    })
+    .await;
+}
+
+/// Turns red if `taken` is before `due`, or well after it.
+fn assert_at(taken: Duration, due: Duration, case: &str) {
+    let late = due + Duration::from_millis(100);
+    assert!(taken >= due && taken < late, "{case}: {taken:?}");
+}
+
 /// The standby carries nothing before native is judged missing, after the policy's loss grace,
 /// and answers as that ends.
 fn assert_grace(taken: Duration, case: &str) {
     let grace = Duration::from_millis(PolicyConfig::default().loss_grace);
-    let late = grace + Duration::from_millis(100);
-    assert!(taken >= grace && taken < late, "{case}: {taken:?}");
+    assert_at(taken, grace, case);
+}
+
+/// One open that fails its case, and does not hang it, when nothing answers.
+async fn answered(opens: &Opens) -> Result<(u32, PathKind), ForwardError> {
+    tokio::time::timeout(DIAL_BUDGET * 2, open(opens))
+        .await
+        .expect("the lane answers the open")
 }
 
 /// Turns red if an open that took a silent native link stays on it, or if the standby
@@ -400,12 +457,12 @@ async fn an_open_on_a_silent_native_link_moves_to_the_standby_after_the_loss_gra
     let (native, standby) = (World::new(Next::Link), World::new(Next::Link));
     let (script, side) = (Rc::clone(&native), Rc::clone(&standby));
     with_standby_lane(&native, &standby, |opens| async move {
-        assert_eq!(open(&opens).await, Ok((1, PathKind::Native)));
+        assert_eq!(answered(&opens).await, Ok((1, PathKind::Native)));
         assert_eq!(side.dials(), 0, "no standby beside a healthy path");
         script.next.set(Next::Silent);
         script.lose_paths();
         let before = tokio::time::Instant::now();
-        assert_eq!(open(&opens).await, Ok((1, PathKind::Yggdrasil)));
+        assert_eq!(answered(&opens).await, Ok((1, PathKind::Yggdrasil)));
         assert_grace(before.elapsed(), "silent");
         let told = *script.paths.borrow();
         assert_eq!(told, Some(StreamPath::YggdrasilStandby));
@@ -421,7 +478,7 @@ async fn an_open_whose_native_link_ends_silently_is_made_again_on_the_standby() 
         let (native, standby) = (World::new(Next::Link), World::new(Next::Link));
         let script = Rc::clone(&native);
         with_standby_lane(&native, &standby, |opens| async move {
-            assert_eq!(open(&opens).await, Ok((1, PathKind::Native)));
+            assert_eq!(answered(&opens).await, Ok((1, PathKind::Native)));
             script.next.set(Next::Silent);
             let gone = ForwardError::PathUnavailable;
             script.refuse_open.set(Some(gone));
@@ -435,7 +492,7 @@ async fn an_open_whose_native_link_ends_silently_is_made_again_on_the_standby() 
                     script.close_link(1);
                 }
             };
-            let (answer, ()) = tokio::join!(open(&opens), closing);
+            let (answer, ()) = tokio::join!(answered(&opens), closing);
             assert_eq!(answer, Ok((1, PathKind::Yggdrasil)), "seen {seen}");
             assert_grace(before.elapsed(), "ended");
         })
@@ -451,8 +508,62 @@ async fn a_denied_open_is_answered_and_not_tried_over_the_standby() {
     with_standby_lane(&native, &standby, |opens| async move {
         script.denied.set(1);
         script.refuse_open.set(Some(ForwardError::AccessDenied));
-        assert_eq!(open(&opens).await, Err(ForwardError::AccessDenied));
+        assert_eq!(answered(&opens).await, Err(ForwardError::AccessDenied));
         assert_eq!(side.dials(), 0);
+    })
+    .await;
+}
+
+/// Turns red if an open made again is not cut at the dial deadline of its call.
+#[tokio::test(start_paused = true)]
+async fn an_open_made_again_ends_at_the_dial_deadline_of_its_call() {
+    let (native, standby) = (World::new(Next::Link), World::new(Next::Link));
+    let (script, side) = (Rc::clone(&native), Rc::clone(&standby));
+    with_standby_lane(&native, &standby, |opens| async move {
+        assert_eq!(answered(&opens).await, Ok((1, PathKind::Native)));
+        script.next.set(Next::Silent);
+        script.lose_paths();
+        side.mute.set(true);
+        let before = tokio::time::Instant::now();
+        assert_eq!(answered(&opens).await, Err(ForwardError::Deadline));
+        assert_at(before.elapsed(), DIAL_BUDGET, "made again");
+    })
+    .await;
+}
+
+/// Turns red if a link given up, and so its slot, is held while the next route is awaited.
+#[tokio::test(start_paused = true)]
+async fn a_link_given_up_is_let_go_before_the_next_route_is_awaited() {
+    let (native, standby) = (World::new(Next::Link), World::new(Next::Link));
+    let script = Rc::clone(&native);
+    with_standby_lane(&native, &standby, |opens| async move {
+        assert_eq!(answered(&opens).await, Ok((1, PathKind::Native)));
+        script.next.set(Next::Silent);
+        script.refuse_open.set(Some(ForwardError::PathUnavailable));
+        let waiting = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(script.live_links(), 0, "held over the wait");
+        };
+        let (answer, ()) = tokio::join!(answered(&opens), waiting);
+        assert_eq!(answer, Ok((1, PathKind::Yggdrasil)));
+    })
+    .await;
+}
+
+/// Turns red if a refusal that an attempt notes while an open is pending is spent with the
+/// next route.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_noted_while_an_open_is_pending_answers_it() {
+    let (native, standby) = (World::new(Next::Link), World::new(Next::Link));
+    let script = Rc::clone(&native);
+    with_standby_lane(&native, &standby, |opens| async move {
+        assert_eq!(answered(&opens).await, Ok((1, PathKind::Native)));
+        script.next.set(Next::Refuse(NetworkError::AccessDenied));
+        script.lose_paths();
+        let before = tokio::time::Instant::now();
+        assert_eq!(answered(&opens).await, Err(ForwardError::AccessDenied));
+        // Noted by the attempt at the first backoff, answered as the open is given up.
+        assert_grace(before.elapsed(), "refused");
     })
     .await;
 }
