@@ -7,3 +7,4 @@
 pub mod bridge;
 pub mod core;
 pub mod runtime;
+pub mod store;
