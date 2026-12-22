@@ -3,5 +3,4 @@
 //! never awaits one.
 
 /// What a session tells the owner.
-#[expect(dead_code, reason = "the sessions leaf sends these")]
 pub(super) struct Note;
