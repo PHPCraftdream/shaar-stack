@@ -11,13 +11,20 @@ use tokio::sync::watch;
 use super::*;
 use crate::network::{AdmissionGate, Answer, ControlSlots, Request, exchange, serve_control};
 
-fn fixture_identity(seed: u8) -> Identity {
-    Identity::from_seed([seed; 32])
+/// A key of this file only: one process may run a Yggdrasil key once at a time.
+fn fixture_seed(tag: u8) -> [u8; 32] {
+    let mut seed = [tag; 32];
+    seed[..4].copy_from_slice(b"yctl");
+    seed
+}
+
+fn fixture_identity(tag: u8) -> Identity {
+    Identity::from_seed(fixture_seed(tag))
 }
 
 fn fixture_config(seed: u8, listen: Vec<String>, peers: Vec<String>) -> YggConfig {
     YggConfig {
-        seed: [seed; 32],
+        seed: fixture_seed(seed),
         listen,
         peers,
         allowed_public_keys: Vec::new(),

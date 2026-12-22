@@ -279,6 +279,12 @@ def spaces(text):
 
 
 def connection(text):
+    # A two-datagram ClientHello can fail before its path is validated; tell the peer at once.
+    # The anti-amplification limit of the send path still applies.
+    text = replace(text, "                .map(|p| p.data.validated && p.data.network_path == network_path)", """                .map(|p| {
+                    (p.data.validated || self.highest_space == SpaceKind::Initial)
+                        && p.data.network_path == network_path
+                })""")
     text = replace(text, "        // CONNECTION_CLOSE is allowed", """        // Prefer application-eligible paths without changing control preference.
         let may_send_application_data = match self.config.application_data_filter {
             None => may_send_data,
