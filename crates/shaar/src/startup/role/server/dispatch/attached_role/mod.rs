@@ -24,8 +24,8 @@ use crate::startup::role::dialers::{LaneDial, MissingYggDialer, NativeDialer};
 /// The total bound of one open while it waits for a route.
 const DIAL_BUDGET: Duration = Duration::from_secs(20);
 
-/// The most sessions a lane keeps for the streams on them: the one that serves and the one it
-/// superseded, which has lost its paths and may still carry streams.
+/// The most sessions of an idle lane: the newest one and the one it superseded, which has lost
+/// its paths and may still carry streams.
 const HELD_SESSIONS: usize = 2;
 
 /// The live attached role: its ONE attach guard, what the live Server lends it, the
@@ -173,20 +173,30 @@ async fn end_of<N: LaneLink, Y: LaneLink>(route: &Route<N, Y>) {
 struct Held<N, Y>(Vec<Route<N, Y>>);
 
 impl<N: LaneLink, Y: LaneLink> Held<N, Y> {
-    /// Keeps the session that has just served a stream.
-    fn keep(&mut self, route: Route<N, Y>) {
-        let known = self.0.iter().any(|held| match (held, &route) {
+    fn holds(&self, route: &Route<N, Y>) -> bool {
+        self.0.iter().any(|held| match (held, route) {
             (Route::Native(held), Route::Native(link)) => Arc::ptr_eq(held, link),
             (Route::Yggdrasil(held), Route::Yggdrasil(link)) => Arc::ptr_eq(held, link),
             _ => false,
-        });
-        if known {
+        })
+    }
+
+    /// Frees a place for `route` in a full list that lacks it: an ended session goes first,
+    /// else the oldest, whose streams are cut.
+    fn make_room(&mut self, route: &Route<N, Y>) {
+        if self.0.len() < HELD_SESSIONS || self.holds(route) {
             return;
         }
-        if self.0.len() == HELD_SESSIONS {
-            self.0.remove(0);
+        let ended = self.0.iter().position(|held| !state_of(held).0);
+        self.0.remove(ended.unwrap_or(0));
+    }
+
+    /// Keeps the session that has just served a stream.
+    fn keep(&mut self, route: Route<N, Y>) {
+        if !self.holds(&route) {
+            self.make_room(&route);
+            self.0.push(route);
         }
-        self.0.push(route);
     }
 
     /// Drops the sessions that have ended, which frees their admission slots; `true` when the
@@ -242,14 +252,18 @@ async fn serve_opens<S, D, F>(
             request = requests.recv() => request,
             () = idle(&mut owner, &mut held, &mut refusals) => continue,
         };
-        let Some(reply) = request else { break };
+        let Some(mut reply) = request else { break };
+        // A caller that gave up while its open waited costs nothing.
+        if reply.is_closed() {
+            continue;
+        }
         let answer = tokio::select! {
             biased;
             () = stop.as_mut() => break,
+            // The open is given up with its caller; the owner keeps its progress.
+            () = reply.closed() => continue,
             answer = open_one(&mut owner, &mut held, &mut build, &mut refusals) => answer,
         };
-        // What was noted under this open is spent with its answer.
-        refusals.mark_unchanged();
         // No answer drops the reply: the caller reads a closed lane.
         if let Some(answer) = answer {
             let _ = reply.send(answer);
@@ -300,6 +314,14 @@ async fn idle<D, F>(
     F: Dialer + 'static,
     F::Link: LaneLink + 'static,
 {
+    // Ended sessions leave first. A session the owner dialed since the last stream takes a
+    // place too, before it has served anything.
+    if held.release_ended() {
+        return discard(owner).await;
+    }
+    if let Some(route) = owner.as_ref().and_then(StandbyOwner::route) {
+        held.make_room(&route);
+    }
     let spent = tokio::select! {
         biased;
         Ok(()) = refusals.changed() => true,
@@ -340,9 +362,12 @@ where
     let route = match tokio::time::timeout(DIAL_BUDGET, route_of(owner, build, refusals)).await {
         Ok(Ok(route)) => route,
         Ok(Err(error)) => return error.map(Err),
-        // The owner stays: its schedule goes on for the next open.
+        // The owner stays: its schedule goes on for the next open. A refusal noted in this
+        // very poll stays unread for the idle wait.
         Err(_) => return Some(Err(ForwardError::Deadline)),
     };
+    // What was noted on the way to this route is spent with it.
+    refusals.mark_unchanged();
     let (opened, kind) = match &route {
         Route::Native(link) => (link.open().await, PathKind::Native),
         Route::Yggdrasil(link) => (link.open().await, PathKind::Yggdrasil),

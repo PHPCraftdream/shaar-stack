@@ -16,19 +16,29 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::task::Poll;
+use std::time::Duration;
 
-use tokio::sync::{mpsc, oneshot, watch};
+use iroh_base::EndpointId;
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::{JoinError, JoinHandle};
+use tokio::time::Instant;
 
 use super::attached::AttachedClient;
 use crate::identity::Identity;
+use crate::native_discovery::runtime::owner::{LOOKUP_BOUND, ResolvedAddresses, RuntimeError};
 use crate::network::{ForwardError, NetworkError};
 use crate::startup::facade::{Client, Network, OpenedStream, PeerKey, RunningClient, SdkError};
+use crate::startup::resources::SharedResources;
+
+/// The first and the longest pause before a held resolver is asked again.
+const BUSY_PAUSE: Duration = Duration::from_millis(20);
+const BUSY_PAUSE_CAP: Duration = Duration::from_millis(500);
 
 /// The most Open commands one lane queues before a later `connect` waits for
 /// room. The queue is bounded so pending opens of one destination cannot grow
@@ -313,16 +323,65 @@ pub(super) async fn start_client(
     identity: &Identity,
     key: PeerKey,
     address: SocketAddr,
-    mut server_stopped: watch::Receiver<bool>,
+    server_stopped: watch::Receiver<bool>,
 ) -> Result<RunningClient, SdkError> {
     let client = Client::builder(identity.clone(), key)
         .server_address(address)
         .network(Network::Direct)
         .build()?;
-    tokio::select! {
+    unless_stopped(server_stopped, client.start()).await?
+}
+
+/// What `work` gave, or [`SdkError::Closed`] once a stop of the Server is requested, also
+/// one that arrived as `work` ended. A stop drops `work`.
+pub(super) async fn unless_stopped<T>(
+    mut server_stopped: watch::Receiver<bool>,
+    work: impl Future<Output = T>,
+) -> Result<T, SdkError> {
+    let done = tokio::select! {
         biased;
-        () = stop_requested(&mut server_stopped) => Err(SdkError::Closed),
-        started = client.start() => started,
+        () = stop_requested(&mut server_stopped) => return Err(SdkError::Closed),
+        done = work => done,
+    };
+    if *server_stopped.borrow() {
+        return Err(SdkError::Closed);
+    }
+    Ok(done)
+}
+
+/// One record lookup of a Peer within the lookup bound. The lookups of one Peer take turns
+/// in the order they asked, since its Server's composition resolves one key at a time. A
+/// resolver that is still held (a dropped lookup winding down) is asked again until the
+/// bound ends. cancel-safe: NO — a dropped lookup is abandoned; its turn is freed.
+pub(super) async fn lookup(
+    turn: &Semaphore,
+    resources: &SharedResources,
+    key: EndpointId,
+    fresh: bool,
+) -> Result<ResolvedAddresses, RuntimeError> {
+    // The turn is never closed.
+    let _turn = turn.acquire().await.map_err(|_| RuntimeError::Closed)?;
+    let deadline = Instant::now() + LOOKUP_BOUND;
+    while_busy(deadline, || resources.resolve_until(key, fresh, deadline)).await
+}
+
+/// Asks `resolve` again while it answers that the resolver is busy, until `deadline`.
+async fn while_busy<T, Fut>(
+    deadline: Instant,
+    mut resolve: impl FnMut() -> Fut,
+) -> Result<T, RuntimeError>
+where
+    Fut: Future<Output = Result<T, RuntimeError>>,
+{
+    let mut pause = BUSY_PAUSE;
+    loop {
+        match resolve().await {
+            Err(RuntimeError::ResolveBusy) if Instant::now() + pause < deadline => {
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(BUSY_PAUSE_CAP);
+            }
+            answer => return answer,
+        }
     }
 }
 
@@ -338,6 +397,15 @@ async fn either_stop(lane: &mut watch::Receiver<bool>, server: &mut watch::Recei
     tokio::select! {
         () = stop_requested(lane) => {}
         () = stop_requested(server) => {}
+    }
+}
+
+/// What `open` gave, or `None` once its caller has given up, which drops `open`.
+async fn wanted<T, R>(reply: &mut oneshot::Sender<T>, open: impl Future<Output = R>) -> Option<R> {
+    tokio::select! {
+        biased;
+        () = reply.closed() => None,
+        outcome = open => Some(outcome),
     }
 }
 
@@ -359,15 +427,20 @@ pub(super) async fn run_lane(
             () = either_stop(&mut stopped, &mut server_stopped) => break,
             command = commands.recv() => command,
         };
-        let Some(reply) = command else { break };
+        let Some(mut reply) = command else { break };
+        // A caller that gave up while its open waited costs nothing.
+        if reply.is_closed() {
+            continue;
+        }
         let outcome = tokio::select! {
             biased;
             () = either_stop(&mut stopped, &mut server_stopped) => {
                 let _ = reply.send(Err(SdkError::Closed));
                 break;
             }
-            outcome = client.open() => outcome,
+            outcome = wanted(&mut reply, client.open()) => outcome,
         };
+        let Some(outcome) = outcome else { continue };
         match outcome {
             Ok(opened) => {
                 let _ = reply.send(Ok(opened));
@@ -398,9 +471,55 @@ pub(super) async fn run_lane(
 
 #[cfg(test)]
 mod tests {
-    use super::{gone_error, peer_down, session_gone};
+    use std::cell::Cell;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use tokio::sync::oneshot;
+    use tokio::time::Instant;
+
+    use super::{gone_error, peer_down, session_gone, wanted, while_busy};
+    use crate::native_discovery::runtime::owner::RuntimeError;
     use crate::network::{FailureKind, ForwardError, NetworkError};
     use crate::startup::facade::{PeerError, SdkError};
+
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_resolver_is_asked_again_until_the_bound() {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let asked = Cell::new(0);
+        let answer = while_busy(deadline, || {
+            asked.set(asked.get() + 1);
+            std::future::ready(if asked.get() < 3 {
+                Err(RuntimeError::ResolveBusy)
+            } else {
+                Ok(asked.get())
+            })
+        })
+        .await;
+        assert!(matches!(answer, Ok(3)), "{answer:?}");
+        let held: Result<(), _> = while_busy(deadline, || {
+            std::future::ready(Err(RuntimeError::ResolveBusy))
+        })
+        .await;
+        assert!(matches!(held, Err(RuntimeError::ResolveBusy)), "{held:?}");
+        assert!(Instant::now() <= deadline, "no pause outlives the bound");
+        assert!(Instant::now() + Duration::from_secs(1) > deadline);
+    }
+
+    #[tokio::test]
+    async fn an_open_is_dropped_once_its_caller_gave_up() {
+        let (mut reply, answer) = oneshot::channel::<()>();
+        let alive = Arc::new(());
+        let held = Arc::clone(&alive);
+        let mut waiting = Box::pin(wanted(&mut reply, async move {
+            let _held = held;
+            std::future::pending::<()>().await;
+        }));
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        drop(answer);
+        assert_eq!(waiting.await, None);
+        assert_eq!(Arc::strong_count(&alive), 1, "the open was dropped");
+    }
 
     #[test]
     fn peer_down_classifies_only_direct_reachability_failures() {

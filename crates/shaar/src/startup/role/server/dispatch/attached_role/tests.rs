@@ -1,6 +1,7 @@
 //! The attached lane loop over a scripted dialer, under paused time.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use tokio::time::Instant;
@@ -16,6 +17,8 @@ enum Next {
     Fail,
     Silent,
     Refuse(NetworkError),
+    /// A denial noted at this instant, by a dial that is still running then.
+    RefuseAt(Instant),
 }
 
 /// The scripted world of one lane under test.
@@ -24,11 +27,12 @@ struct World {
     /// Set: opening a stream answers this error and ends the link.
     refuse_open: Cell<Option<ForwardError>>,
     owners: Cell<u32>,
-    live_links: Cell<u32>,
+    /// The numbers of the links that something still holds.
+    live: RefCell<BTreeSet<u32>>,
     dials: watch::Sender<u32>,
     closes: watch::Sender<u32>,
-    /// Every link numbered up to this one has closed.
-    cut: watch::Sender<u32>,
+    /// The numbers of the links whose connection has closed.
+    closed: watch::Sender<BTreeSet<u32>>,
     /// Every closed link numbered up to this one was denied by the peer.
     denied: Cell<u32>,
     /// Every link numbered up to this one has no path left.
@@ -42,10 +46,10 @@ impl World {
             next: Cell::new(next),
             refuse_open: Cell::new(None),
             owners: Cell::new(0),
-            live_links: Cell::new(0),
+            live: RefCell::default(),
             dials: watch::channel(0).0,
             closes: watch::channel(0).0,
-            cut: watch::channel(0).0,
+            closed: watch::channel(BTreeSet::new()).0,
             denied: Cell::new(0),
             lost: watch::channel(0).0,
             refusals: watch::channel(None).0,
@@ -60,6 +64,17 @@ impl World {
         *self.closes.borrow()
     }
 
+    fn live_links(&self) -> usize {
+        self.live.borrow().len()
+    }
+
+    /// The connection of one link closes.
+    fn close_link(&self, number: u32) {
+        self.closed.send_modify(|closed| {
+            closed.insert(number);
+        });
+    }
+
     /// The paths of every link go; the connections stay open.
     fn lose_paths(&self) {
         self.lost.send_replace(self.dials());
@@ -67,7 +82,9 @@ impl World {
 
     /// Every connection closes.
     fn cut_links(&self) {
-        self.cut.send_replace(self.dials());
+        for number in 1..=self.dials() {
+            self.close_link(number);
+        }
         self.lose_paths();
     }
 
@@ -86,13 +103,13 @@ struct FakeLink {
 
 impl Drop for FakeLink {
     fn drop(&mut self) {
-        self.world.live_links.set(self.world.live_links.get() - 1);
+        self.world.live.borrow_mut().remove(&self.number);
     }
 }
 
 impl LaneLink for FakeLink {
     fn is_open(&self) -> bool {
-        self.number > *self.world.cut.borrow()
+        !self.world.closed.borrow().contains(&self.number)
     }
 
     fn is_denied(&self) -> bool {
@@ -100,8 +117,10 @@ impl LaneLink for FakeLink {
     }
 
     async fn ended(&self) {
-        let mut cut = self.world.cut.subscribe();
-        let _ = cut.wait_for(|cut| *cut >= self.number).await;
+        let mut closed = self.world.closed.subscribe();
+        let _ = closed
+            .wait_for(|closed| closed.contains(&self.number))
+            .await;
     }
 }
 
@@ -127,16 +146,24 @@ impl Dialer for FakeDialer {
         world.dials.send_modify(|dials| *dials += 1);
         match world.next.get() {
             Next::Link => {
-                world.live_links.set(world.live_links.get() + 1);
+                let number = world.dials();
+                world.live.borrow_mut().insert(number);
                 Ok(FakeLink {
                     world: Rc::clone(world),
-                    number: world.dials(),
+                    number,
                 })
             }
             Next::Fail => Err(DialError),
             Next::Silent => std::future::pending().await,
             Next::Refuse(error) => {
                 world.refusals.send_replace(Some(error));
+                Err(DialError)
+            }
+            Next::RefuseAt(at) => {
+                tokio::time::sleep_until(at).await;
+                world
+                    .refusals
+                    .send_replace(Some(NetworkError::AccessDenied));
                 Err(DialError)
             }
         }
@@ -224,11 +251,11 @@ async fn opens_share_one_link_and_a_lost_link_is_dialed_again_by_the_next_open()
         let before = Instant::now();
         assert_eq!(open(&opens).await, Ok((2, PathKind::Native)));
         assert_eq!(before.elapsed(), Duration::ZERO, "dialed at once");
-        assert_eq!(script.live_links.get(), 1, "the lost link was released");
+        assert_eq!(script.live_links(), 1, "the lost link was released");
         Some(stop)
     })
     .await;
-    assert_eq!(world.live_links.get(), 0, "the stop released the link");
+    assert_eq!(world.live_links(), 0, "the stop released the link");
 }
 
 /// Waits until the fake has dialed `count` times.
@@ -248,22 +275,18 @@ async fn a_session_without_paths_is_kept_for_its_streams_until_it_ends() {
         assert_eq!(open(&opens).await, Ok((1, PathKind::Native)));
         script.lose_paths();
         dialed(&script, 2).await;
-        assert_eq!(script.live_links.get(), 2, "the stream's session stays");
+        assert_eq!(script.live_links(), 2, "the stream's session stays");
         assert_eq!(open(&opens).await, Ok((2, PathKind::Native)));
-        assert_eq!(
-            script.live_links.get(),
-            2,
-            "a newer stream cuts no older one"
-        );
+        assert_eq!(script.live_links(), 2, "a newer stream cuts no older one");
         // The older connection ends; the idle lane releases its session. Under paused time the
         // sleep ends only once the lane has nothing left to do.
-        script.cut.send_replace(1);
+        script.close_link(1);
         tokio::time::sleep(Duration::from_millis(1)).await;
-        assert_eq!(script.live_links.get(), 1);
+        assert_eq!(script.live_links(), 1);
         Some(stop)
     })
     .await;
-    assert_eq!(world.live_links.get(), 0);
+    assert_eq!(world.live_links(), 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -274,7 +297,7 @@ async fn an_idle_lane_holds_one_session_after_a_loss_and_a_redial() {
         assert_eq!(open(&opens).await, Ok((1, PathKind::Native)));
         script.cut_links();
         dialed(&script, 2).await;
-        assert_eq!(script.live_links.get(), 1, "the ended session was released");
+        assert_eq!(script.live_links(), 1, "the ended session was released");
         Some(stop)
     })
     .await;
@@ -289,8 +312,9 @@ async fn a_lane_keeps_no_more_than_two_sessions() {
         for number in 2..=3 {
             script.lose_paths();
             dialed(&script, number).await;
+            assert_eq!(script.live_links(), 2, "an idle lane, before the open");
             assert_eq!(open(&opens).await, Ok((number, PathKind::Native)));
-            assert_eq!(script.live_links.get(), 2);
+            assert_eq!(script.live_links(), 2);
         }
         Some(stop)
     })
@@ -307,7 +331,7 @@ async fn a_denial_of_a_served_session_drops_the_owner_and_nothing_redials() {
         // Virtual time, long past every backoff: a kept owner would have dialed.
         tokio::time::sleep(Duration::from_secs(60)).await;
         assert_eq!((script.dials(), script.closes()), (1, 1));
-        assert_eq!(script.live_links.get(), 0);
+        assert_eq!(script.live_links(), 0);
         assert_eq!(open(&opens).await, Ok((2, PathKind::Native)));
         Some(stop)
     })
@@ -452,7 +476,7 @@ async fn a_refused_stream_that_ends_the_link_releases_it_before_the_answer() {
     with_lane(&world, |opens, stop| async move {
         script.refuse_open.set(Some(ForwardError::AccessDenied));
         assert_eq!(open(&opens).await, Err(ForwardError::AccessDenied));
-        assert_eq!((script.live_links.get(), script.closes()), (0, 1));
+        assert_eq!((script.live_links(), script.closes()), (0, 1));
         script.refuse_open.set(None);
         assert_eq!(open(&opens).await, Ok((2, PathKind::Native)));
         Some(stop)
@@ -479,6 +503,79 @@ async fn a_stop_during_a_dial_ends_the_loop_at_once_and_drops_the_answer() {
     .await;
     assert_eq!(before.elapsed(), Duration::ZERO);
     assert_eq!(world.closes(), 1, "the owner was closed");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_full_list_gives_up_an_ended_session_before_one_that_is_open() {
+    let world = World::new(Next::Link);
+    let script = Rc::clone(&world);
+    with_lane(&world, |opens, stop| async move {
+        assert_eq!(open(&opens).await, Ok((1, PathKind::Native)));
+        script.lose_paths();
+        dialed(&script, 2).await;
+        assert_eq!(open(&opens).await, Ok((2, PathKind::Native)));
+        script.lose_paths();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let answer = request(&opens).await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        // The second session ends while the open waits for the third.
+        script.close_link(2);
+        assert_eq!(answer.await, Ok(Ok((3, PathKind::Native))));
+        assert_eq!(*script.live.borrow(), BTreeSet::from([1, 3]));
+        Some(stop)
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_queued_open_whose_caller_gave_up_never_dials() {
+    let world = World::new(Next::Link);
+    let script = Rc::clone(&world);
+    with_lane(&world, |opens, stop| async move {
+        drop(request(&opens).await);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!((script.owners.get(), script.dials()), (0, 0));
+        assert_eq!(open(&opens).await, Ok((1, PathKind::Native)));
+        Some(stop)
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_running_open_is_given_up_with_its_caller_and_the_owner_stays() {
+    let world = World::new(Next::Silent);
+    let script = Rc::clone(&world);
+    with_lane(&world, |opens, stop| async move {
+        let answer = request(&opens).await;
+        dialed(&script, 1).await;
+        drop(answer);
+        let before = Instant::now();
+        assert_eq!(open(&opens).await, Err(ForwardError::Deadline));
+        assert!(
+            before.elapsed() < DIAL_BUDGET + Duration::from_secs(1),
+            "the next open did not wait out the abandoned one"
+        );
+        assert_eq!((script.owners.get(), script.closes()), (1, 0));
+        Some(stop)
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refusal_noted_as_the_open_bound_ends_still_drops_the_owner() {
+    let world = World::new(Next::Silent);
+    let script = Rc::clone(&world);
+    with_lane(&world, |opens, stop| async move {
+        // The fifth attempt runs from 19.5 s: its note and the bound fall in one poll.
+        script
+            .next
+            .set(Next::RefuseAt(Instant::now() + DIAL_BUDGET));
+        assert_eq!(open(&opens).await, Err(ForwardError::Deadline));
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(script.closes(), 1, "the refused owner was dropped");
+        Some(stop)
+    })
+    .await;
 }
 
 #[test]

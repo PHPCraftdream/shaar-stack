@@ -92,6 +92,10 @@ async fn a_control_stop_ends_an_idle_key_only_lane_and_the_close_is_clean() {
 
     stop_through_control(&a).await;
     assert_eq!(a.attach_count(), Some(0), "the lane released its guard");
+    let forgotten = timeout(WAIT, a.forget(key(B)))
+        .await
+        .expect("forget answers in time");
+    assert!(matches!(&forgotten, Err(SdkError::Closed)), "{forgotten:?}");
     assert_refused(&a, PeerTarget::by_key(key(B))).await;
     assert_refused(
         &a,

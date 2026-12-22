@@ -557,15 +557,21 @@ lane never looks the record up again. It keeps the session it found, watches it 
 path again; once the attempts are spent, or after a refusal, it dials no more until the next open.
 
 The 20 s bound of an open covers only the wait for a route, that is for a direct session to the
-destination. It does not cover the record lookup of the first open (30 s), the wait behind earlier
-opens in the lane's queue, or the setup of the stream on the session found (which has its own
-bound). A caller that needs one total bound sets its own timeout around `connect`.
+destination. It does not cover the record lookup of the first open (30 s, counted from its turn),
+the wait for that turn, the wait behind earlier opens in the lane's queue, or the setup of the
+stream on the session found (which has its own bound). A caller that needs one total bound sets
+its own timeout around `connect`; a dropped `connect` gives its open up, queued or running.
+
+The record lookups of one Peer (`connect` by key, `resolve`, rotation calls by key) take turns in
+the order they asked, since the Server resolves one key at a time; a stop ends the running lookup
+and the waiting ones with `SdkError::Closed`.
 
 One dial of a lane holds one session slot of the Server's pool of 32, however many addresses it
 tries, so 16 lanes dialing for the first time take half of the pool and leave the rest to inbound
-sessions. A stream keeps its session: a lane holds the session of its last stream and one
-superseded session (whose paths were lost) while they are open, and releases each as soon as it
-ends. Those held sessions come on top of the slot of a dial.
+sessions. A stream keeps its session: a lane holds up to two sessions while they are open (the
+newest one and one superseded, whose paths were lost) and releases each as soon as it ends; a
+third one gives up an ended session first, else the oldest, whose streams are cut. Those held
+sessions come on top of the slot of a dial.
 
 That leg has no key-directed punching, relay negotiation or Yggdrasil standby; its dial and open
 failures stay `SdkError::Forward(..)`: a denial is `ForwardError::AccessDenied` and a full pool
@@ -591,7 +597,7 @@ open, and its failures stay `SdkError::Forward(..)`.
 
 **Forgetting a destination.** `peer.forget(key).await` stops and joins the lane of `key` and frees
 its slot: `Ok(true)` when a lane was registered, `Ok(false)` when there was none,
-`SdkError::Closed` once the Peer was asked to stop (a panicked lane task answers
+`SdkError::Closed` once the Peer or its Server was asked to stop (a panicked lane task answers
 `ForwardError::TaskFailure` after the slot is freed). The next `connect` builds a new lane; a
 key-only lane build always looks the record up on the network, not in the lookup cache, so a
 changed record is seen. **Forgetting cuts the streams already opened through the lane**, Direct and
