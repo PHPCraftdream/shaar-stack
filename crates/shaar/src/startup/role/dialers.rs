@@ -28,8 +28,10 @@ use crate::network::signaling::{RelayOperations, punch, spray};
 use crate::network::{NativeDial, Session, SignaledEndpoint};
 use crate::path::{DialError, Dialer};
 use crate::startup::resources::{HeldLookup, SharedResources};
+use crate::startup::role::server_close::DeskLink;
 
 use super::client::candidates::{candidate_is_local, dial_candidate_list, without_failed};
+use super::client::route_link::{DialLink, punch_round};
 pub(crate) use super::client::route_link::{
     ErasedClientOwner, LaneDial, MissingYggDialer, NativePort, RouteLink, YggDialer,
 };
@@ -71,11 +73,10 @@ fn resolve_budget(now: Instant, deadline: Instant, punch_present: bool) -> Insta
 }
 
 /// Direct-then-relay native dialer over a [`NativePort`]. The relay phase exists only when a relay
-/// is configured (L0); punch scan epochs are owned by this NativeDialer instance. The Client role
+/// is configured (L0); the Client owns its punch scan epochs here, a lane its desk. The Client role
 /// keeps its endpoint behind an [`Arc`] because dialing uses `&self` methods, and never accepts
 /// native sessions; the attached role dials over the handle its Server lends. The punch phase
-/// exists only when the channel is present, which the Client creates only for the relay-less
-/// composition.
+/// exists only when a punch link is present, which only the relay-less composition has.
 pub(crate) struct NativeDialer<P: NativePort = Arc<SignaledEndpoint>> {
     endpoint: P,
     peer: PublicKey,
@@ -95,16 +96,17 @@ pub(crate) struct NativeDialer<P: NativePort = Arc<SignaledEndpoint>> {
     /// only when the signaling settings carry `relay`/`relay_address` (L0).
     /// The reserved lease is owned here and released in [`Dialer::close`].
     relay: Option<(RelayAddr, RelayOperations)>,
-    /// NAT hole-punch channel (leaf L4); present only for the relay-less
+    /// NAT hole-punch link (leaf L4); present only for the relay-less
     /// composition over a retained Yggdrasil bridge.
-    punch: Option<punch::PunchChannel>,
+    punch: Option<DialLink>,
     /// Punch over the carrier link's side channel (leaf L4b); present only when a relay is pinned.
     carrier_punch: Option<punch::CarrierPunch>,
     /// Wrapping epoch distinguishing successive punch attempts.
     punch_epoch: u32,
     scan_epoch: ScanEpoch,
-    /// The birthday trial offered after the honest punch rounds failed (leaf BDAY-1b).
-    spray: super::client::spray::SprayDial<super::client::spray::Real>,
+    /// The birthday trial offered after the honest punch rounds failed (leaf BDAY-1b);
+    /// the attached role has none.
+    spray: Option<super::client::spray::SprayDial<super::client::spray::Real>>,
     lease: Option<RelayLease>,
     /// Shared OBS-1 resolve observation written after every route decision.
     note: tokio::sync::watch::Sender<Option<ResolveObservation>>,
@@ -135,38 +137,45 @@ impl NativeDialer {
             peer,
             resources,
             note,
-            nodes,
+            Some(nodes),
             #[cfg(test)]
             events,
         );
         dialer.hint_count = candidates.len();
         dialer.candidates = candidates;
         dialer.relay = relay;
-        dialer.punch = punch;
+        dialer.punch = punch.map(DialLink::Own);
         dialer
     }
 }
 
 impl NativeDialer<NativeDial> {
-    /// The attached role's dialer over the handle its Server lends: the lane's addresses only,
-    /// with no relay, punch channel or hit handover.
-    pub(crate) fn attached(
+    /// The attached role's dialer over the handle its Server lends: the lane's addresses and
+    /// its punch link only, with no relay, birthday trial or hit handover.
+    pub(in crate::startup::role) fn attached(
         dial: NativeDial,
         peer: PublicKey,
         resources: SharedResources,
         lane: LaneDial,
+        punch: Option<DeskLink>,
     ) -> Self {
         let mut dialer = Self::over(
             dial,
             peer,
             resources,
             tokio::sync::watch::channel(None).0,
-            spray::remember_nodes(&[]),
+            None,
             #[cfg(test)]
             None,
         );
         dialer.lane = Some(lane);
+        dialer.punch = punch.map(DialLink::Desk);
         dialer
+    }
+
+    #[cfg(test)]
+    pub(in crate::startup::role) fn has_trial(&self) -> bool {
+        self.spray.is_some()
     }
 }
 
@@ -177,13 +186,15 @@ impl<P: NativePort> NativeDialer<P> {
         peer: PublicKey,
         resources: SharedResources,
         note: tokio::sync::watch::Sender<Option<ResolveObservation>>,
-        nodes: spray::KnownNodes,
+        nodes: Option<spray::KnownNodes>,
         #[cfg(test)] events: Option<super::RoleEventLog>,
     ) -> Self {
-        let spray = super::client::spray::SprayDial::new(super::client::spray::Real {
-            nodes,
-            resources: resources.clone(),
-            sink: None,
+        let spray = nodes.map(|nodes| {
+            super::client::spray::SprayDial::new(super::client::spray::Real {
+                nodes,
+                resources: resources.clone(),
+                sink: None,
+            })
         });
         Self {
             endpoint,
@@ -213,7 +224,9 @@ impl<P: NativePort> NativeDialer<P> {
     /// (leaf BDAY-2c-3): the dial keeps the Server's key to dial over the hit socket.
     pub(crate) fn with_hit_handover(mut self, handover: crate::network::Handover) -> Self {
         let peer = self.peer;
-        self.spray.set_handover(handover, peer);
+        if let Some(spray) = &mut self.spray {
+            spray.set_handover(handover, peer);
+        }
         self
     }
 
@@ -343,7 +356,7 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
         }
         // A session that a birthday-trial hit made (leaf BDAY-2c-3) is the answer of this attempt:
         // a direct path that exists is taken before any new search for one.
-        if let Some(session) = self.spray.take_session() {
+        if let Some(session) = self.spray.as_mut().and_then(|spray| spray.take_session()) {
             #[cfg(test)]
             if let Some(events) = &self.events {
                 events.capture_native(&session);
@@ -515,45 +528,25 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
             return Ok(session);
         }
         // Punch coordination (leaf L4, design R5): only the relay-less
-        // composition carries a punch channel. The phase is bounded by the
+        // composition carries a punch link. The phase is bounded by the
         // remaining attempt deadline; every failure falls through to the
         // unchanged typed end of the attempt, so the fallback budget is intact.
-        if let Some(channel) = self.punch.as_mut() {
+        if let Some(link) = self.punch.as_mut() {
             #[cfg(test)]
             if let Some(events) = &self.events {
                 events.record(super::RoleEvent::BirthdayPunch);
             }
-            self.punch_epoch = self.punch_epoch.wrapping_add(1);
-            let reflexive = self.resources.punch_address();
-            let candidates = punch::local_candidates(self.endpoint.bound(), reflexive);
-            let endpoint = self.endpoint.clone();
-            let shared = slot.clone();
-            let epoch = self.punch_epoch;
-            let scanner = self.scan_epoch.clone();
-            let (punched, reason) = punch::client_attempt_reasoned(
-                channel,
-                move |address| {
-                    let endpoint = endpoint.clone();
-                    let slot = shared.clone();
-                    let scanner = scanner.clone();
-                    async move {
-                        punch::scan_then_connect(
-                            address,
-                            peer.as_bytes(),
-                            scanner.ring(epoch),
-                            |probe_addresses| {
-                                let probes = endpoint.probes();
-                                async move { probes.probe_any(peer, probe_addresses).await }
-                            },
-                            |dial_address| endpoint.dial_native(&slot, peer, dial_address),
-                        )
-                        .await
-                    }
-                },
-                candidates,
-                epoch,
+            let round = link.next_round(&mut self.punch_epoch, &self.scan_epoch);
+            let epoch = round.0;
+            let (punched, reason) = punch_round(
+                link,
+                self.endpoint.clone(),
+                slot.clone(),
+                peer,
+                round,
+                self.resources.punch_address(),
                 deadline,
-                "client",
+                refusals.as_ref(),
             )
             .await;
             if let Some(session) = punched {
@@ -571,10 +564,13 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
             }
             // The honest rounds opened no path: offer the birthday trial (leaf BDAY-1b) when the
             // round got an Answer back (leaf BDAY-1c). Only the exchange runs here, bounded by the
-            // deadline of the dial; the trial is a detached task.
-            self.spray
-                .attempt(channel, *peer.as_bytes(), epoch, deadline, reason)
-                .await;
+            // deadline of the dial; the trial is a detached task. Only the Client's own link
+            // carries it.
+            if let (Some(spray), DialLink::Own(channel)) = (self.spray.as_mut(), link) {
+                spray
+                    .attempt(channel, *peer.as_bytes(), epoch, deadline, reason)
+                    .await;
+            }
         }
         // Relay negotiation only when a relay is configured and time remains:
         // exhausting the list exactly at the deadline still ends the attempt
@@ -631,7 +627,10 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
     /// once instead of at the end of its backoff, and the dial takes that session first.
     /// cancel-safe: yes — the session is kept in the dial.
     async fn ready(&mut self) {
-        self.spray.ready().await;
+        match &mut self.spray {
+            Some(spray) => spray.ready().await,
+            None => std::future::pending().await,
+        }
     }
 
     /// Observes payload-path loss even while signaling keeps the connection alive.

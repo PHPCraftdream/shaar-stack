@@ -16,11 +16,13 @@ use crate::path::Dialer;
 use crate::startup::preflight::preflight_client;
 use crate::startup::resources::SharedResourcesStart;
 use crate::startup::role::dialers::NativeDialer;
+
+use super::DialLink;
 use crate::startup::role::{RoleEvent, RoleEventLog};
 
 impl NativeDialer {
     fn with_test_punch_channel(mut self, channel: PunchChannel) -> Self {
-        self.punch = Some(channel);
+        self.punch = Some(DialLink::Own(channel));
         self
     }
 }
@@ -160,7 +162,7 @@ async fn dialer(
     .with_hit_handover(handover)
     .with_test_punch_channel(punch);
     if let Some(mailbox) = mailbox {
-        dialer.spray = dialer.spray.with_mailbox(mailbox);
+        dialer.spray = dialer.spray.map(|spray| spray.with_mailbox(mailbox));
     }
     (start, dialer, endpoint_for_close, ygg_listener)
 }

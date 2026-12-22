@@ -26,7 +26,7 @@ async fn direct_server(tag: u8, allowed: PeerKey) -> (RunningServer, SocketAddr)
     (running, address)
 }
 
-async fn started(
+pub(super) async fn started(
     stack: AttachedStack,
     own: PeerKey,
     peer: PeerKey,
@@ -38,7 +38,7 @@ async fn started(
         .expect("the attached role starts")
 }
 
-async fn stopped(client: &mut AttachedClient) {
+pub(super) async fn stopped(client: &mut AttachedClient) {
     client.request_stop();
     let joined = timeout(CLOSE_BUDGET, client.wait())
         .await

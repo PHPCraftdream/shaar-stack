@@ -1,8 +1,10 @@
 //! The attached Client role state and loop (MES-1b, PDN-1): the product Client's dial
 //! machinery, a `NativeDialer` under a `StandbyOwner` in signal mode, over the live
 //! Server's `NativeDial` from the attach stack, holding ONE attach guard for its whole
-//! life. The role builds no composition, endpoint, Mainline node, mapping keeper, punch
-//! channel, relay reservation or Yggdrasil standby.
+//! life. Where the Server runs a punch desk, the role claims the link of its peer on it
+//! and punches over that (PDN-2). The role builds no composition, endpoint, Mainline
+//! node, mapping keeper, registration of its own, relay reservation or Yggdrasil standby,
+//! and runs no birthday trial.
 
 #![forbid(unsafe_code)]
 
@@ -20,6 +22,7 @@ use crate::path::{Dialer, Mode, PathKind, PolicyConfig, Route, StandbyError, Sta
 use crate::startup::resources::SharedResources;
 use crate::startup::role::OpenReply;
 use crate::startup::role::dialers::{LaneDial, MissingYggDialer, NativeDialer};
+use crate::startup::role::server_close::DeskClaim;
 
 /// The total bound of one open while it waits for a route.
 const DIAL_BUDGET: Duration = Duration::from_secs(20);
@@ -37,16 +40,20 @@ pub(crate) struct AttachedRole {
     resources: SharedResources,
     peer: PeerKey,
     addresses: Arc<[SocketAddr]>,
+    /// The hold on the peer's punch link, released with the role.
+    claim: Option<DeskClaim>,
 }
 
 impl AttachedRole {
-    /// Takes the ONE attach guard and keeps the pre-built dial and the composition handle.
+    /// Takes the ONE attach guard, keeps the pre-built dial and the composition handle and
+    /// claims the peer's punch link.
     pub(crate) fn new(stack: AttachedStack, peer: PeerKey, addresses: Vec<SocketAddr>) -> Self {
         let AttachedStack {
             gate,
             dial,
             resources,
             sink: _,
+            desk,
         } = stack;
         let guard = gate.attach();
         Self {
@@ -55,6 +62,7 @@ impl AttachedRole {
             resources,
             peer,
             addresses: addresses.into(),
+            claim: desk.map(|desk| desk.claim(peer)),
         }
     }
 
@@ -74,6 +82,7 @@ impl AttachedRole {
             resources,
             peer,
             addresses,
+            claim,
         } = self;
         let peer = peer.to_iroh();
         let (report, refusals) = watch::channel(None);
@@ -83,7 +92,9 @@ impl AttachedRole {
                 refusals: report.clone(),
                 denied: false,
             };
-            let native = NativeDialer::attached(dial.clone(), peer, resources.clone(), lane);
+            // A link per owner; the claim goes with the builder, when the role ends.
+            let punch = claim.as_ref().map(DeskClaim::link);
+            let native = NativeDialer::attached(dial.clone(), peer, resources.clone(), lane, punch);
             StandbyOwner::new(
                 native,
                 MissingYggDialer,
