@@ -9,7 +9,7 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
-use crate::network::{Allowlist, Limits, NetworkError, Origin};
+use crate::network::{Allowlist, Limits, MAX_SESSIONS_PER_KEY, NetworkError, Origin};
 use crate::startup::role::server::dispatch::ingress::Ingress;
 use crate::startup::role::server::dispatch::{
     AdmissionGate, Dispatcher, Rejection, ServicePlan, admit_or_reject,
@@ -347,4 +347,107 @@ async fn a_dispatcher_born_with_a_closed_gate_refuses_the_first_session_then_adm
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     let _ = stop_tx.send(true);
     while serving.join_next().await.is_some() {}
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_at_its_session_cap_is_refused_while_another_key_and_a_released_place_are_served() {
+    timeout(Duration::from_secs(90), per_key_session_cap())
+        .await
+        .expect("the per-key cap case finishes in time");
+}
+
+async fn per_key_session_cap() {
+    let server = marked(0x21);
+    let crowding = marked(0x22);
+    let other = marked(0x23);
+    let (server_key, crowding_key, other_key) =
+        (key_of(&server), key_of(&crowding), key_of(&other));
+    // One slot beyond the cap: a refused session that kept its permit would starve `other`.
+    let pool = Limits::new(MAX_SESSIONS_PER_KEY + 1).expect("limits build");
+    let dialer_limits = Limits::new(8).expect("limits build");
+    let mut server_endpoint = bound(&server, &[crowding_key, other_key], pool).await;
+    let crowding_dialer = bound(&crowding, &[server_key], dialer_limits).await;
+    let other_dialer = bound(&other, &[server_key], dialer_limits).await;
+    let allow = Allowlist::new(&[crowding_key, other_key]).expect("allowlist builds");
+    let dispatcher = Dispatcher::new(
+        &server,
+        &server_endpoint.admission_slots(),
+        &allow,
+        ServicePlan::of_handler(pong_handler(Arc::new(AtomicUsize::new(0)))),
+        None,
+    );
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let mut serving = JoinSet::new();
+    let mut held = Vec::new();
+    for _ in 0..MAX_SESSIONS_PER_KEY {
+        let (client, session) = dialed(&mut server_endpoint, &crowding_dialer, server_key).await;
+        dispatch_one(&mut serving, &dispatcher, session, stop_rx.clone());
+        held.push(client);
+    }
+    assert_eq!(allow.live_sessions_of(&crowding_key), MAX_SESSIONS_PER_KEY);
+
+    let (over_client, over_server) =
+        dialed(&mut server_endpoint, &crowding_dialer, server_key).await;
+    assert!(admit_or_reject(&dispatcher, over_server).is_none());
+    assert_eq!(
+        timeout(WAIT, over_client.closed())
+            .await
+            .expect("the refused peer observes the close in time"),
+        NetworkError::Closed,
+        "the cap is not a denial: a Client tries again"
+    );
+    let (_typed_client, typed_server) =
+        dialed(&mut server_endpoint, &crowding_dialer, server_key).await;
+    assert!(matches!(
+        dispatcher.admit(typed_server),
+        Err((_, Rejection::SessionLimit))
+    ));
+    assert_eq!(allow.live_sessions_of(&crowding_key), MAX_SESSIONS_PER_KEY);
+    for client in &mut held {
+        assert_eq!(
+            session_exchange(client, b"held")
+                .await
+                .expect("an admitted session stays served"),
+            b"pong:held"
+        );
+    }
+
+    let (mut other_client, other_session) =
+        dialed(&mut server_endpoint, &other_dialer, server_key).await;
+    dispatch_one(&mut serving, &dispatcher, other_session, stop_rx.clone());
+    assert_eq!(
+        session_exchange(&mut other_client, b"other")
+            .await
+            .expect("another key is served while one is at its cap"),
+        b"pong:other"
+    );
+
+    // Only the closed session's task can end; its end released the place and the permit.
+    drop(held.pop());
+    timeout(WAIT, serving.join_next())
+        .await
+        .expect("the closed session ends in time")
+        .expect("a session task is present")
+        .expect("the session task does not panic")
+        .ok();
+    assert_eq!(
+        allow.live_sessions_of(&crowding_key),
+        MAX_SESSIONS_PER_KEY - 1
+    );
+    let (mut again_client, again_server) =
+        dialed(&mut server_endpoint, &crowding_dialer, server_key).await;
+    dispatch_one(&mut serving, &dispatcher, again_server, stop_rx);
+    assert_eq!(
+        session_exchange(&mut again_client, b"again")
+            .await
+            .expect("a released place is taken again"),
+        b"pong:again"
+    );
+    assert_eq!(allow.live_sessions_of(&crowding_key), MAX_SESSIONS_PER_KEY);
+
+    let _ = stop_tx.send(true);
+    timeout(WAIT, async { while serving.join_next().await.is_some() {} })
+        .await
+        .expect("the sessions end after the stop");
+    assert_eq!(allow.live_session_count(), 0);
 }

@@ -20,6 +20,10 @@ use crate::network::admission::policy::Table;
 /// (`Limits` accepts 1..=32), so a registered session never lacks a permit.
 const MAX_LIVE_SESSIONS: usize = 32;
 
+/// The most live data sessions of one Server that one client key holds, so that one
+/// contact cannot take the whole admission pool from the others.
+pub(crate) const MAX_SESSIONS_PER_KEY: usize = 4;
+
 /// One registered live session: its monotonic id, its peer key and a clone of
 /// the connection handle used to close it on a `CloseLive` removal.
 struct LiveSession {
@@ -50,6 +54,21 @@ impl Registry {
         self.sessions.push(LiveSession { id, key, handle });
         self.by_key.entry(key).or_default().push(id);
         Some(id)
+    }
+
+    /// [`Self::insert`] for a data session: `None` also while `key` holds
+    /// [`MAX_SESSIONS_PER_KEY`] entries. A closed connection counts until its lease
+    /// drops, because its admission permit is held until then.
+    pub(in crate::network) fn insert_session(
+        &mut self,
+        key: PeerKey,
+        handle: Connection,
+    ) -> Option<u64> {
+        let held = self.by_key.get(&key).map_or(0, Vec::len);
+        if held >= MAX_SESSIONS_PER_KEY {
+            return None;
+        }
+        self.insert(key, handle)
     }
 
     /// Unregisters `id`, idempotently: an id already drained by a removal is

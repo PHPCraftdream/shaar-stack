@@ -15,6 +15,8 @@ mod lease;
 pub(crate) mod control;
 
 pub(crate) use lease::ControlLease;
+#[cfg(test)]
+pub(crate) use lease::MAX_SESSIONS_PER_KEY;
 pub(in crate::network) use lease::Registry;
 pub(crate) use lease::SessionLease;
 

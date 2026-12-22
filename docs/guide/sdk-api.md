@@ -415,6 +415,26 @@ no handle to resume with, so it refuses a start-paused Server with
 `shutdown`, `wait` and `Peer::start`, `Peer::server_control`,
 `Peer::request_stop` all work from `Paused`.
 
+#### Per-key session limit
+
+A Server, direct or composed, holds at most 4 live data sessions of one client
+key, counted over every path (native, Yggdrasil, hit and resumed sessions). The
+limit is fixed; control connections do not count, and another key is not
+affected. A further session is refused and no older one is replaced: it passes
+the handshake and is then closed at once, without the access-denied code, so
+the Client sees a closed connection (`NetworkError::Closed`), not a denial. The
+Server prints `shaar: ingress rejected a session over the live-session limit of
+its key`.
+
+Everything that runs under one key shares these places: a composed `standby`
+Client can hold two (native and Yggdrasil), a Direct Client one. So two
+`standby` Clients or four Direct Clients of one key fit; a third `standby` or a
+fifth Direct one is refused. A session that lost its network keeps its place
+until its idle timeout (5 s for native and hit sessions, about 30 s for a
+Yggdrasil session), so a Client that returns after several losses may be
+refused for that long. A composed Client tries again under its path policy; a
+Direct Client ends and must be started again.
+
 ### Rotating the contacts of an address
 
 A Server moves chosen contacts to another of the application's keys one by one. The Server
