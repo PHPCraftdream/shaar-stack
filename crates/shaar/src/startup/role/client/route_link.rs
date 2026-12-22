@@ -1,10 +1,11 @@
 //! The type-erased route handle and standby owner seam of the retained client role, the
-//! native socket and attached-lane seams and the fallback dialers (moved out of `dialers.rs`,
-//! which holds the native dial sequence).
+//! native socket and attached-lane seams, the punch phase and the fallback dialers (moved out
+//! of `dialers.rs`, which holds the native dial sequence).
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use iroh_base::PublicKey;
 use tokio::time::{Instant, timeout_at};
@@ -12,11 +13,15 @@ use tokio::time::{Instant, timeout_at};
 use crate::identity::PeerKey;
 use crate::native_discovery::runtime::owner::RuntimeError;
 use crate::network::observe::{ResolveObservation, RoutePath, client_route, elapsed_ms, emit};
+use crate::network::signaling::punch::{
+    self, EndReason, PunchChannel, PunchLink, PunchMessage, ScanEpoch, SendError,
+};
 use crate::network::{
     DialSlot, ForwardError, ForwardStats, LocalForward, NativeDial, NetworkError, ProbeHandle,
     Session, SignaledEndpoint, YggEndpoint,
 };
 use crate::path::{DialError, Dialer, PathKind, Route, StandbyError, StandbyOwner};
+use crate::startup::role::server_close::DeskLink;
 
 /// The native socket a `NativeDialer` works over: the Client's own endpoint, or the dial
 /// handle that a live Server lends to its attached role, which has no signaling carrier.
@@ -159,6 +164,107 @@ impl PhaseRefusals {
             self.refusals.send_replace(Some(NetworkError::Capacity));
         }
     }
+}
+
+/// The punch link of a dialer: the Client's own registration, or a lane's claim on the
+/// punch desk of its Server.
+pub(in crate::startup::role) enum DialLink {
+    Own(PunchChannel),
+    Desk(DeskLink),
+}
+
+impl DialLink {
+    /// The epoch and scan state of the next attempt: the desk keeps them for a lane's peer,
+    /// the Client counts its own.
+    pub(in crate::startup::role) fn next_round(
+        &self,
+        own_epoch: &mut u32,
+        own_scan: &ScanEpoch,
+    ) -> (u32, ScanEpoch) {
+        match self {
+            Self::Own(_) => {
+                *own_epoch = own_epoch.wrapping_add(1);
+                (*own_epoch, own_scan.clone())
+            }
+            Self::Desk(link) => (link.next_epoch(), link.scan_epoch()),
+        }
+    }
+}
+
+impl PunchLink for DialLink {
+    async fn send(&self, message: &PunchMessage, budget: Duration) -> Result<(), SendError> {
+        match self {
+            Self::Own(link) => link.send(message, budget).await,
+            Self::Desk(link) => link.send(message, budget).await,
+        }
+    }
+
+    async fn send_raw(&self, bytes: &[u8], budget: Duration) -> Result<(), SendError> {
+        match self {
+            Self::Own(link) => link.send_raw(bytes, budget).await,
+            Self::Desk(link) => link.send_raw(bytes, budget).await,
+        }
+    }
+
+    async fn recv_raw(&mut self) -> Option<Vec<u8>> {
+        match self {
+            Self::Own(link) => link.recv_raw().await,
+            Self::Desk(link) => link.recv_raw().await,
+        }
+    }
+}
+
+/// One punch attempt over `link` (leaf L4): the exchange, then the probes and the dial of
+/// what answered. A lane's refused dial is told like that of a direct candidate.
+/// cancel-safe: NO — handshakes may complete after cancellation.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::startup::role) async fn punch_round<P: NativePort>(
+    link: &mut DialLink,
+    endpoint: P,
+    slot: P::Slot,
+    peer: PublicKey,
+    (epoch, scan): (u32, ScanEpoch),
+    reflexive: Option<IpAddr>,
+    deadline: Instant,
+    refusals: Option<&PhaseRefusals>,
+) -> (Option<Session>, EndReason) {
+    let candidates = punch::local_candidates(endpoint.bound(), reflexive);
+    let told = refusals.cloned();
+    let (session, reason) = punch::client_attempt_reasoned(
+        link,
+        move |address| {
+            let endpoint = endpoint.clone();
+            let slot = slot.clone();
+            let scan = scan.clone();
+            let told = told.clone();
+            async move {
+                let connected = punch::scan_then_connect(
+                    address,
+                    peer.as_bytes(),
+                    scan.ring(epoch),
+                    |probe_addresses| {
+                        let probes = endpoint.probes();
+                        async move { probes.probe_any(peer, probe_addresses).await }
+                    },
+                    |dial_address| endpoint.dial_native(&slot, peer, dial_address),
+                )
+                .await;
+                if let (Some(told), Err(error)) = (&told, &connected) {
+                    told.candidate(*error);
+                }
+                connected
+            }
+        },
+        candidates,
+        epoch,
+        deadline,
+        "client",
+    )
+    .await;
+    if let Some(refusals) = refusals {
+        refusals.ended(session.is_some());
+    }
+    (session, reason)
 }
 
 /// `RuntimeError` redaction: any failure maps to the bare dial failure; no

@@ -543,3 +543,7 @@ async fn an_attached_role_redials_a_destination_that_returns_on_the_same_address
 mod lane_cases {
     include!("../attached_role/lane_cases.rs");
 }
+
+mod punch_cases {
+    include!("../attached_role/punch_cases.rs");
+}

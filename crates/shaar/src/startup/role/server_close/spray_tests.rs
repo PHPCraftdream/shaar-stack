@@ -12,7 +12,7 @@ use tokio::sync::{Notify, mpsc};
 use tokio::time::timeout;
 
 use super::punch::{Gated, drive_workers, serve_peer_with};
-use super::spray::{Ground, Spray};
+use super::spray::{Ground, Memory, Spray};
 use crate::identity::{Identity, PeerKey};
 use crate::network::signaling::punch::{Kind as PunchKind, encode};
 use crate::network::signaling::punch::{PunchLink, PunchMessage, SendError};
@@ -612,4 +612,56 @@ async fn the_workers_gate_the_queued_burst_and_the_trial() {
                 .expect("no panic");
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_responder_built_again_keeps_the_cooldown_of_its_peer() {
+    let memory = Memory::default();
+    let (tx, _started) = mpsc::unbounded_channel();
+    let mut link = Link::new();
+    let ground = easy(tx.clone(), Arc::default());
+    let mut first = Spray::recalling(ground, memory.clone());
+    assert!(first.handle(&hard_offer(7), PEER, &mut link).await);
+    assert_eq!(link.sent().len(), 1);
+    drop(first);
+    let mut again = Spray::recalling(easy(tx, Arc::default()), memory);
+    assert!(again.handle(&hard_offer(8), PEER, &mut link).await);
+    assert_eq!(link.sent().len(), 1, "inside the cooldown");
+    tokio::time::advance(MIN_INTERVAL).await;
+    assert!(again.handle(&hard_offer(9), PEER, &mut link).await);
+    assert_eq!(link.sent().len(), 2);
+}
+
+#[tokio::test]
+async fn a_responder_built_again_keeps_the_burst_pace_of_its_peer() {
+    let memory = Memory::default();
+    let (batches, mut queued) = mpsc::channel(4);
+    for epoch in [1, 2] {
+        let offer = encode(&PunchMessage {
+            kind: PunchKind::Offer,
+            epoch,
+            candidates: vec!["10.0.0.1:4433".parse().unwrap()],
+        })
+        .unwrap();
+        let (offers, inbound) = mpsc::channel(1);
+        let link = Feed {
+            inbound,
+            sent: Arc::default(),
+            removes: None,
+        };
+        let (tx, _started) = mpsc::unbounded_channel();
+        let spray = Spray::recalling(easy(tx, Arc::default()), memory.clone());
+        offers.try_send(offer).unwrap();
+        drop(offers);
+        let provider = || vec!["198.51.100.9:4433".parse().unwrap()];
+        let worker = serve_peer_with(PEER, provider, batches.clone(), link, Some(spray));
+        timeout(Duration::from_secs(1), worker)
+            .await
+            .expect("the worker ends with its link");
+    }
+    assert!(queued.try_recv().is_ok(), "the first epoch starts a burst");
+    assert!(
+        queued.try_recv().is_err(),
+        "the next is inside the interval"
+    );
 }

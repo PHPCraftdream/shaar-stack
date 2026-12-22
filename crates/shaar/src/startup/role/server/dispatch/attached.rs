@@ -14,7 +14,7 @@ use crate::network::observe::SinkHandle;
 use crate::network::{NativeDial, SignaledEndpoint};
 use crate::startup::resources::SharedResources;
 use crate::startup::role::server::ServerParts;
-use crate::startup::role::server_close::ATTACHED_ATTACH_BOUND;
+use crate::startup::role::server_close::{ATTACHED_ATTACH_BOUND, DeskHandle};
 
 /// The immutable shared state of one attach gate: an atomic live count and
 /// the watch that publishes every change, so the close waiter wakes on each
@@ -130,6 +130,9 @@ pub(crate) struct AttachedStack {
     pub(crate) resources: SharedResources,
     /// Where the operator lines of the attached roles go; set by the Server's owner.
     pub(crate) sink: Option<SinkHandle>,
+    /// The punch desk the lanes claim their links on; `None` for a relay-pinned or
+    /// bridgeless composition, whose lanes dial natively only.
+    pub(in crate::startup) desk: Option<DeskHandle>,
 }
 
 /// Builds the stack from the live parts; `None` without a live endpoint.
@@ -143,6 +146,7 @@ pub(in crate::startup::role) fn stack_of(parts: &ServerParts) -> Option<Attached
             dial,
             resources: parts.resources.clone(),
             sink: None,
+            desk: parts.desk.clone(),
         })
 }
 

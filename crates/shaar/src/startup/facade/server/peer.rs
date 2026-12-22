@@ -19,9 +19,10 @@
 //! the Server's own live composition, returning the record's native candidate
 //! addresses as Direct targets. A key-only target resolves the record once
 //! through that composition and dials its candidate addresses natively through
-//! the live Server's native stack: native only, with no key-directed punching,
-//! relay negotiation or Yggdrasil standby on the dialed leg. A Direct Peer has
-//! no network object, so [`Peer::resolve`] and a key-only target answer
+//! the live Server's native stack, punching over the Server's punch desk where
+//! it runs one (relay-less, with Yggdrasil): a native path only, with no
+//! birthday trial, relay negotiation or Yggdrasil standby on the dialed leg. A
+//! Direct Peer has no network object, so [`Peer::resolve`] and a key-only target answer
 //! [`PeerError::NotComposed`]; a Direct target is unchanged.
 //!
 //! The lane machinery lives in the sibling `lane` module: one control task
@@ -251,7 +252,7 @@ impl Peer {
     /// ([`PeerError::NotComposed`] for a Direct Peer, before any destination is
     /// registered), requires the live attach stack ([`SdkError::Closed`] when
     /// the Server has ended), and dials the key's record candidates natively
-    /// through the live Server's native stack, native only; its record lookup
+    /// through the live Server's native stack, native paths only; its record lookup
     /// is a network one, never served from the lookup cache. A Direct
     /// destination that went away answers [`PeerError::PeerDown`], and the
     /// next open rebuilds its lane (the peer may have come back); a key-only
@@ -404,10 +405,9 @@ impl Peer {
     /// answer answers [`PeerError::LookupFailed`]; a stopped Peer or a closed
     /// Server answers [`SdkError::Closed`]. The lookup registers no destination
     /// lane, holds no lock across an await and never publishes or withdraws a
-    /// record. The returned targets are Direct targets; a key-only target for
-    /// the same key dials only the native stack: key-directed punching, relay
-    /// negotiation and Yggdrasil standby for the dialed leg are not part of
-    /// this step. cancel-safe: NO — cancellation abandons the caller's result.
+    /// record. The returned targets are Direct targets, which never punch; a
+    /// key-only target for the same key may. cancel-safe: NO — cancellation
+    /// abandons the caller's result.
     pub async fn resolve(&self, key: PeerKey) -> Result<Vec<PeerTarget>, SdkError> {
         let addresses = self.resolve_addresses(key, false).await?;
         Ok(addresses

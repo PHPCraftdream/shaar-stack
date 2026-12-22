@@ -1,8 +1,9 @@
 //! The attached Client role handle (MES-1b): a sibling role under the shared
 //! generation that dials ONE key-only destination through the live Server's own
 //! `NativeDial` and opens handler streams through a bounded tracked-open
-//! channel. Native direct paths only: no second composition, endpoint, mapping
-//! keeper, Mainline node, punch, relay or Yggdrasil standby.
+//! channel. Native paths only, punched over the Server's punch desk where it
+//! runs one: no second composition, endpoint, mapping keeper, Mainline node,
+//! registration of its own, birthday trial, relay or Yggdrasil standby.
 
 #![forbid(unsafe_code)]
 

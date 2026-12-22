@@ -1,10 +1,11 @@
 //! The fallback places of a live table: the keys that get punch, Yggdrasil and
 //! carrier resources. Native QUIC and the control channel check the whole table
-//! and need no place. Those resources are built at the start and stay until the
-//! Server stops; a removed or refused key gets no handshake or answer through
-//! them, though its carrier link still comes up. A key that got none (also one
-//! added at run time) stays native only, while a start key that held a place
-//! keeps them when removed and allowed again.
+//! and need no place. The punch links of a relay-less Server follow the places
+//! as they change. The Yggdrasil payload bindings and, with a pinned relay, the
+//! carrier resources are built at the start and stay until the Server stops: a
+//! removed or refused key gets no handshake or answer through them, though its
+//! carrier link still comes up, a key added at run time gets none of them, and
+//! a start key that held a place keeps them when removed and allowed again.
 
 use std::sync::PoisonError;
 
@@ -20,9 +21,9 @@ pub(crate) const FALLBACK_PLACES: usize = shaar_ygg::MAX_DATAGRAM_PEERS;
 const _: () = assert!(FALLBACK_PLACES <= crate::network::signaling::MAX_SIGNALING_PEERS);
 
 impl Allowlist {
-    /// The Active keys that would hold a place if a Server started from the table
-    /// now, in place order; NOT what a running Server has built, which follows no
-    /// later change. Keys that have not moved come first, each group by rank: the
+    /// The Active keys that hold a place in the table as it is now, in place
+    /// order. The punch desk follows it; what else a running Server has built at
+    /// its start follows no later change. Keys that have not moved come first, each group by rank: the
     /// named start keys as given, the other start keys in ascending key order,
     /// then each run-time addition. A contact that accepts a rotation offered to
     /// it moves and so ranks itself last; no remote message ranks a key higher or
@@ -69,7 +70,6 @@ impl Allowlist {
     /// access or their moves. Subscribe BEFORE the first [`Self::places`] read,
     /// so that no change is missed; keep no borrow of the value across a call
     /// into the table.
-    #[cfg_attr(not(test), expect(dead_code, reason = "L3c-2 follows the table"))]
     pub(crate) fn changes(&self) -> watch::Receiver<u64> {
         let table = self.table.read().unwrap_or_else(PoisonError::into_inner);
         table.generation.subscribe()

@@ -300,9 +300,28 @@ pub(crate) trait PunchLink {
     }
 }
 
+/// The send half of a punch channel; clones send over the same registration.
+#[derive(Clone)]
+pub(crate) struct ChannelSender(shaar_ygg::DatagramSender);
+
+impl ChannelSender {
+    /// Sends already encoded control bytes.
+    pub(crate) async fn send(&self, bytes: &[u8], budget: Duration) -> Result<(), SendError> {
+        self.0
+            .send(bytes, budget)
+            .await
+            .map_err(|error| match error {
+                DatagramError::Busy | DatagramError::TimedOut | DatagramError::Transport(_) => {
+                    SendError::Refused
+                }
+                _ => SendError::Closed,
+            })
+    }
+}
+
 /// Punch channel over the Yggdrasil bridge control datagrams.
 pub(crate) struct PunchChannel {
-    sender: shaar_ygg::DatagramSender,
+    sender: ChannelSender,
     receiver: shaar_ygg::PeerDatagrams,
 }
 
@@ -314,9 +333,15 @@ impl PunchChannel {
     ) -> Result<Self, shaar_ygg::DatagramError> {
         let datagrams = bridge.open_control_datagrams(peer, OPEN_BUDGET).await?;
         Ok(Self {
-            sender: datagrams.sender(),
+            sender: ChannelSender(datagrams.sender()),
             receiver: datagrams,
         })
+    }
+
+    /// The two halves, for an owner that reads in one place and writes from several.
+    /// Dropping the receive half releases the registration.
+    pub(crate) fn split(self) -> (ChannelSender, shaar_ygg::PeerDatagrams) {
+        (self.sender, self.receiver)
     }
 }
 
@@ -327,15 +352,7 @@ impl PunchLink for PunchChannel {
     }
 
     async fn send_raw(&self, bytes: &[u8], budget: Duration) -> Result<(), SendError> {
-        self.sender
-            .send(bytes, budget)
-            .await
-            .map_err(|error| match error {
-                DatagramError::Busy | DatagramError::TimedOut | DatagramError::Transport(_) => {
-                    SendError::Refused
-                }
-                _ => SendError::Closed,
-            })
+        self.sender.send(bytes, budget).await
     }
 
     async fn recv_raw(&mut self) -> Option<Vec<u8>> {

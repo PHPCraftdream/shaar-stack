@@ -6,6 +6,7 @@ use shaar_ygg::YggPump;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
+use super::punch::DeskHandle;
 use super::{AttachGate, attach_bound, reap_session};
 use crate::network::signaling::RelayOperations;
 use crate::network::{
@@ -75,6 +76,9 @@ pub(in crate::startup::role) struct ServerParts {
     /// close (abort + join) and abort-only on degraded drop. Present only for
     /// relay-less compositions that retained a Yggdrasil bridge.
     pub(in crate::startup::role) punch_task: Option<tokio::task::JoinHandle<()>>,
+    /// The punch desk, only for a relay-less composition that retained a
+    /// Yggdrasil bridge; its owner is the responder task.
+    pub(in crate::startup::role) desk: Option<DeskHandle>,
     /// Birthday-trial hit sessions (leaf BDAY-2c-2); the responder holds the sender side.
     pub(in crate::startup::role) hits: Option<tokio::sync::mpsc::Receiver<Session>>,
     /// Hit session tasks parked on a resume wait after their session dropped (leaf RESUME-1).
@@ -184,6 +188,8 @@ impl ServerParts {
         nodes: crate::network::signaling::spray::KnownNodes,
         #[cfg(test)] events: Option<RoleEventLog>,
     ) -> Self {
+        let desk =
+            (relay_addr.is_none() && resources.ygg_bridge().is_some()).then(DeskHandle::default);
         Self {
             budget: None,
             activation: None,
@@ -205,6 +211,7 @@ impl ServerParts {
             reserve_not_before: None,
             reserve_op: None,
             punch_task: None,
+            desk,
             hits: None,
             hits_down: false,
             control: None,
@@ -282,6 +289,10 @@ impl Drop for ServerParts {
         if let Some(task) = self.punch_task.take() {
             task.abort();
         }
+        // Also when no task ran.
+        if let Some(desk) = &self.desk {
+            desk.stop();
+        }
         // Control connection tasks (leaf L4a): abort-only, like the acceptor
         // tasks; every connection closes on drop.
         self.controls.abort_all();
@@ -341,6 +352,9 @@ pub(in crate::startup::role) async fn close_parts(
     if let Some(task) = parts.punch_task.take() {
         task.abort();
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), task).await;
+    }
+    if let Some(desk) = &parts.desk {
+        desk.stop();
     }
     // Watch-driven stop, best-effort: the session arms and, separately, the
     // tracked overlay acceptor tasks (each then closes its own adapter).
