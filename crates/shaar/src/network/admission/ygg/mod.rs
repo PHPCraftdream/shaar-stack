@@ -10,8 +10,9 @@ use shaar_ygg::{YggBridge, YggCarrier, YggPump};
 use super::PendingHandshake;
 use super::{AdmissionPermit, Pending, park_handshake};
 use crate::network::{
-    ALPN, Accepted, AdmissionSlots, Allowlist, CONTROL_ALPN, ControlContext, FailureKind, Limits,
-    NetworkError, STREAM_TRANSPORT_LIMIT, Session, classify_control, session::ACCESS_DENIED,
+    ALPN, Accepted, AdmissionSlots, Allowlist, CONTROL_ALPN, CONTROL_CONNECTIONS, ControlContext,
+    FailureKind, Limits, NetworkError, STREAM_TRANSPORT_LIMIT, Session, classify_control,
+    session::ACCESS_DENIED,
 };
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -388,7 +389,7 @@ pub(super) fn custom_only_builder(
         .portmapper_config(PortmapperConfig::Disabled)
         .net_report_config(NetReportConfig::minimal())
         .incoming_limits(limits.sessions, 16 * 1024, 512 * 1024)
-        .connection_limit(limits.sessions * 2)
+        .connection_limit(limits.sessions * 2 + CONTROL_CONNECTIONS)
         .transport_config(transport)
 }
 

@@ -279,3 +279,38 @@ async fn finished_tasks_leave_the_set_when_the_next_one_starts() {
     .await
     .expect("task set deadline");
 }
+
+/// One data session is allowed, so sessions alone would leave two transport connections.
+/// Four held control connections and one session fit at the same time.
+#[tokio::test(flavor = "multi_thread")]
+async fn held_controls_leave_the_connections_of_a_small_server_to_data() {
+    timeout(WAIT, async {
+        let mut server = bind(1, &[key(2), key(3), key(4), key(5), key(6)], 1).await;
+        server.attach_control(context());
+        let server_key = server.id();
+        let mut harness = Harness::start(server);
+        let address = harness.address;
+        let mut held = Vec::new();
+        for seed in 2..6_u8 {
+            let client = bind(seed, &[server_key], 1).await;
+            let connection = dial_control(&client, server_key, address).await;
+            held.push((next_control(&mut harness).await, connection, client));
+        }
+        let client = bind(6, &[server_key], 1).await;
+        let (session, accepted) = tokio::join!(
+            client.connect(server_key, address),
+            next_accepted(&mut harness),
+        );
+        let session = session.expect("the session connects beside four controls");
+        assert!(matches!(accepted, Accepted::Data(_)));
+        drop((session, accepted));
+        client.close().await;
+        for (control, connection, client) in held {
+            drop((control, connection));
+            client.close().await;
+        }
+        harness.shutdown().await;
+    })
+    .await
+    .expect("small server deadline");
+}

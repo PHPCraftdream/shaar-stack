@@ -43,6 +43,11 @@ const CLOSE_WAIT: Duration = Duration::from_secs(1);
 /// How many control connections one endpoint serves concurrently.
 const CONTROL_SLOTS: usize = 4;
 
+/// Transport connections of one endpoint beside those of its data sessions: every control
+/// slot and as many closed control connections that still drain. Without it the short
+/// control exchanges would use up the connections of the sessions, and the reverse.
+pub(crate) const CONTROL_CONNECTIONS: usize = 2 * CONTROL_SLOTS;
+
 /// Crate-private admission gate of one Server: open by default. Closing it
 /// refuses NEW sessions and control connections with the same application
 /// close code an unknown key gets, while every already admitted session keeps
