@@ -3,7 +3,72 @@
 
 pub mod disk;
 pub mod journal;
+pub mod keys;
 mod seal;
 #[cfg(test)]
 mod tests;
 pub mod vault;
+
+use std::fmt;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use shaar::identity::KeyCost;
+
+use self::disk::Disk;
+use self::keys::FileKeys;
+use self::vault::{OpenError, Unlocked};
+
+/// An opened store. Every part it hands out shares it, so the lock of the state folder is held
+/// until the `Store`, every part and every call of a part still running are gone.
+pub struct Store<D: Disk> {
+    opened: Arc<Opened<D>>,
+}
+
+/// What the parts share.
+struct Opened<D: Disk> {
+    disk: D,
+    unlocked: Unlocked<D::Lock>,
+    /// One password change at a time: two would write one `vault.new`. Only such a change
+    /// takes it.
+    changing: Mutex<()>,
+}
+
+impl<D: Disk> Store<D> {
+    /// The store of `disk`, with what [`vault::create`] or [`vault::unlock`] of that same disk
+    /// returned.
+    pub fn new(disk: D, unlocked: Unlocked<D::Lock>) -> Self {
+        Self {
+            opened: Arc::new(Opened {
+                disk,
+                unlocked,
+                changing: Mutex::new(()),
+            }),
+        }
+    }
+
+    /// The key files.
+    pub fn keys(&self) -> FileKeys<D> {
+        FileKeys::new(Arc::clone(&self.opened))
+    }
+
+    /// [`vault::change_password`] while the store is open, under its lock. Blocks.
+    pub fn change_password(
+        &self,
+        old: Option<&str>,
+        new: Option<&str>,
+        cost: KeyCost,
+    ) -> Result<(), OpenError> {
+        let opened = &*self.opened;
+        let _one = opened
+            .changing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        vault::change_password_held(&opened.disk, &opened.unlocked, old, new, cost)
+    }
+}
+
+impl<D: Disk> fmt::Debug for Store<D> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Store { .. }")
+    }
+}

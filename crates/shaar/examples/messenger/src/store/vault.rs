@@ -8,7 +8,9 @@
 //! checksum: it finds damage and protects nothing.
 //!
 //! A change writes `vault.new`, reads it back and renames it over `vault`, so a stop leaves the
-//! old vault or the new one. Every call blocks.
+//! old vault or the new one. A creation makes `vault.new` durable before any journal file and
+//! renames it last: journal files without a vault are those of an unfinished creation only
+//! while `vault.new` is there. Every call blocks.
 
 use std::fmt;
 use std::io;
@@ -17,7 +19,7 @@ use sha2::{Digest, Sha256};
 use shaar::identity::KeyCost;
 use zeroize::Zeroizing;
 
-use super::disk::{Dir, Disk, LockError, Name};
+use super::disk::{Dir, Disk, LockError, Name, Slot, is_insecure};
 use super::seal::{self, KEY_LEN, Key, NONCE_LEN, NoRandom, Random, TAG_LEN};
 
 const MAGIC: &[u8; 8] = b"SHAARMVT";
@@ -48,7 +50,7 @@ type VaultBytes = Zeroizing<[u8; VAULT_LEN]>;
 /// What a state folder holds.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum State {
-    /// No store yet.
+    /// No store yet, or what an unfinished creation left.
     Absent,
     /// A store behind a password.
     NeedsPassword,
@@ -67,14 +69,25 @@ pub enum OpenError {
     Absent,
     /// An empty password; a store without one is asked for as such.
     EmptyPassword,
+    /// The store has a password and none was given.
+    PasswordNeeded,
+    /// A password was given for a store that has none.
+    NoPassword,
     /// The password does not open the vault: it is wrong or the vault is damaged.
     WrongPassword,
-    /// The saved data is damaged; nothing was touched.
+    /// The saved data is damaged or a part of it is lost; nothing was touched.
     Damaged,
     /// A newer version of the program wrote the data; nothing was touched.
     Newer,
+    /// The folder or a file is owned by another user or open to others (Unix).
+    Insecure,
+    /// The folder or a file cannot be read.
+    Unreadable,
     /// The folder or a file cannot be written.
     Unwritable,
+    /// The store was made or its password changed, but the disk did not confirm it: a power
+    /// loss may still undo it.
+    Unconfirmed,
     /// The cost asked for is outside the bounds.
     BadCost,
     /// The random source of the system failed; nothing was written with a substitute.
@@ -90,10 +103,18 @@ impl fmt::Display for OpenError {
             Self::Exists => "a store already exists",
             Self::Absent => "there is no store",
             Self::EmptyPassword => "the password is empty",
+            Self::PasswordNeeded => "the store needs its password",
+            Self::NoPassword => "the store has no password",
             Self::WrongPassword => "wrong password or damaged data",
-            Self::Damaged => "the saved data is damaged",
+            Self::Damaged => "the saved data is damaged or incomplete",
             Self::Newer => "the saved data is from a newer version",
+            Self::Insecure => {
+                "the state folder is open to other users: restrict it to its owner \
+                 (folders 0700, files 0600)"
+            }
+            Self::Unreadable => "the state folder cannot be read",
             Self::Unwritable => "the state folder cannot be written",
+            Self::Unconfirmed => "the change is made, but the disk did not confirm it",
             Self::BadCost => "the password cost is out of bounds",
             Self::NoRandom => "the system gives no random bytes",
             Self::Io => "the file system failed",
@@ -114,7 +135,11 @@ impl From<io::ErrorKind> for OpenError {
 
 impl From<io::Error> for OpenError {
     fn from(error: io::Error) -> Self {
-        error.kind().into()
+        if is_insecure(&error) {
+            Self::Insecure
+        } else {
+            error.kind().into()
+        }
     }
 }
 
@@ -122,6 +147,7 @@ impl From<LockError> for OpenError {
     fn from(error: LockError) -> Self {
         match error {
             LockError::InUse => Self::InUse,
+            LockError::Insecure => Self::Insecure,
             LockError::Io(kind) => kind.into(),
         }
     }
@@ -133,15 +159,21 @@ impl From<NoRandom> for OpenError {
     }
 }
 
+/// The error of a call that only reads.
+fn on_read(error: io::Error) -> OpenError {
+    match OpenError::from(error) {
+        OpenError::Unwritable => OpenError::Unreadable,
+        other => other,
+    }
+}
+
 /// An opened store: the held lock and the keys that the other stores use.
-#[allow(
-    dead_code,
-    reason = "read by the key and journal stores, leaves S3 and S6"
-)]
 pub struct Unlocked<L> {
+    #[allow(dead_code, reason = "held for its drop")]
     pub(in crate::store) lock: L,
     pub(in crate::store) vault_id: [u8; ID_LEN],
     pub(in crate::store) keys_key: Key,
+    #[allow(dead_code, reason = "read by the journal store, leaf S6")]
     pub(in crate::store) journal_key: Key,
 }
 
@@ -162,20 +194,29 @@ impl<L> fmt::Debug for Unlocked<L> {
     }
 }
 
-/// What the folder holds, without a password and without the lock.
+/// What the folder holds, without a password and without the lock. `Damaged` also for keys or
+/// journal files that lost their vault: a new store must not take their place.
 pub fn inspect<D: Disk>(disk: &D) -> Result<State, OpenError> {
-    match read(disk)? {
-        Some(bytes) if bytes[MODE_AT] == PASSWORD_MODE => Ok(State::NeedsPassword),
-        Some(_) => Ok(State::Open),
-        // Keys without a vault are what is left of a lost one.
-        None if !disk.keys_empty()? => Err(OpenError::Damaged),
-        None => Ok(State::Absent),
+    if let Some(bytes) = read(disk)? {
+        return Ok(if bytes[MODE_AT] == PASSWORD_MODE {
+            State::NeedsPassword
+        } else {
+            State::Open
+        });
+    }
+    let exists = |name| disk.exists(name).map_err(on_read);
+    let journals = exists(Name::Slot(Slot::A))? || exists(Name::Slot(Slot::B))?;
+    let lost = !disk.keys_empty().map_err(on_read)? || (journals && !exists(Name::VaultNew)?);
+    if lost {
+        Err(OpenError::Damaged)
+    } else {
+        Ok(State::Absent)
     }
 }
 
 /// Makes a store: with `password`, or without any when it is `None`. `initialize` writes the
-/// other files of the new store, durably, before the vault is published; a stop or an error
-/// until then leaves no store.
+/// journal files of the new store, durably, before the vault is published; a stop or an error
+/// until then leaves no store. After `Unconfirmed` the store is there: unlock it.
 pub fn create<D: Disk>(
     disk: &D,
     password: Option<&str>,
@@ -194,20 +235,22 @@ pub(in crate::store) fn create_with<D: Disk>(
 ) -> Result<Unlocked<D::Lock>, OpenError> {
     check_new(password, cost)?;
     let lock = disk.lock()?;
-    if read(disk)?.is_some() {
+    if inspect(disk)? != State::Absent {
         return Err(OpenError::Exists);
     }
-    if !disk.keys_empty()? {
-        return Err(OpenError::Damaged);
-    }
-    disk.remove_if_present(Name::VaultNew)?;
     let mut vault_id = [0_u8; ID_LEN];
     let mut master = Key::default();
     random(&mut vault_id)?;
     random(&mut master[..])?;
     let bytes = encode(&vault_id, &master, password, cost, random)?;
     let unlocked = Unlocked::new(lock, vault_id, &master);
-    publish(disk, &bytes, password, &master, || initialize(&unlocked))?;
+    discard_unfinished(disk)?;
+    if let Err(error) = publish(disk, &bytes, password, &master, || initialize(&unlocked)) {
+        // The first error is the one to report; what stays, the next creation removes.
+        let _ = discard_unfinished(disk);
+        return Err(error);
+    }
+    confirm(disk)?;
     Ok(unlocked)
 }
 
@@ -220,12 +263,14 @@ pub fn unlock<D: Disk>(disk: &D, password: Option<&str>) -> Result<Unlocked<D::L
     // Found now rather than at the first save: a folder that takes no new file.
     drop(disk.create_new(Name::VaultNew)?);
     disk.remove(Name::VaultNew)?;
+    // What an earlier run renamed is durable before anything is built on it.
+    disk.sync_dir(Dir::Root)?;
     Ok(Unlocked::new(lock, vault_id_of(&bytes), &master))
 }
 
 /// Seals the same master key under another password, or none (`new` is `None`), at `cost`.
 /// The keys of the other files stay, so an old copy of the vault still opens with the old
-/// password. Takes the lock itself.
+/// password. Takes the lock itself; an open store changes its password itself.
 pub fn change_password<D: Disk>(
     disk: &D,
     old: Option<&str>,
@@ -244,15 +289,47 @@ pub(in crate::store) fn change_password_with<D: Disk>(
 ) -> Result<(), OpenError> {
     check_new(new, cost)?;
     let (_lock, bytes) = locked(disk)?;
-    let master = master_of(&bytes, old)?;
+    rewrap(disk, &bytes, old, new, cost, random)
+}
+
+/// [`change_password`] under the lock that `opened` holds. The caller runs one at a time.
+pub(in crate::store) fn change_password_held<D: Disk>(
+    disk: &D,
+    opened: &Unlocked<D::Lock>,
+    old: Option<&str>,
+    new: Option<&str>,
+    cost: KeyCost,
+) -> Result<(), OpenError> {
+    check_new(new, cost)?;
+    let bytes = read(disk)?.ok_or(OpenError::Absent)?;
+    if vault_id_of(&bytes) != opened.vault_id {
+        return Err(OpenError::Damaged);
+    }
+    rewrap(disk, &bytes, old, new, cost, seal::os_random)
+}
+
+fn rewrap<D: Disk>(
+    disk: &D,
+    bytes: &VaultBytes,
+    old: Option<&str>,
+    new: Option<&str>,
+    cost: KeyCost,
+    random: Random,
+) -> Result<(), OpenError> {
+    let master = master_of(bytes, old)?;
+    let next = encode(&vault_id_of(bytes), &master, new, cost, random)?;
     disk.remove_if_present(Name::VaultNew)?;
-    let next = encode(&vault_id_of(&bytes), &master, new, cost, random)?;
-    publish(disk, &next, new, &master, || Ok(()))
+    if let Err(error) = publish(disk, &next, new, &master, || Ok(())) {
+        // The first error is the one to report; a leftover is removed at the next unlock.
+        let _ = disk.remove_if_present(Name::VaultNew);
+        return Err(error);
+    }
+    confirm(disk)
 }
 
 /// The lock and the vault of an existing store; an absent one gets no folder.
 fn locked<D: Disk>(disk: &D) -> Result<(D::Lock, VaultBytes), OpenError> {
-    if read(disk)?.is_none() {
+    if inspect(disk)? == State::Absent {
         return Err(OpenError::Absent);
     }
     let lock = disk.lock()?;
@@ -272,7 +349,8 @@ fn check_new(password: Option<&str>, cost: KeyCost) -> Result<(), OpenError> {
 /// The vault, checked for everything that no password is needed to see.
 fn read<D: Disk>(disk: &D) -> Result<Option<VaultBytes>, OpenError> {
     let mut buf = Zeroizing::new([0_u8; VAULT_LEN + 1]);
-    let Some(length) = disk.read_into(Name::Vault, &mut buf[..])? else {
+    let found = disk.read_into(Name::Vault, &mut buf[..]).map_err(on_read)?;
+    let Some(length) = found else {
         return Ok(None);
     };
     if length <= VERSION_AT || !buf.starts_with(MAGIC) {
@@ -366,12 +444,12 @@ fn master_of(bytes: &VaultBytes, password: Option<&str>) -> Result<Key, OpenErro
     if bytes[MODE_AT] == OPEN_MODE {
         // A given password never opens an unprotected store: it was not the one expected.
         return match password {
-            Some(_) => Err(OpenError::WrongPassword),
+            Some(_) => Err(OpenError::NoPassword),
             None if checksum(&bytes[..TAG_AT]) == tag => Ok(master),
             None => Err(OpenError::Damaged),
         };
     }
-    let password = password.ok_or(OpenError::WrongPassword)?;
+    let password = password.ok_or(OpenError::PasswordNeeded)?;
     let kek = seal::password_key(password, &bytes[SALT_AT..NONCE_AT], cost_of(bytes))
         .ok_or(OpenError::Damaged)?;
     let mut nonce = [0; NONCE_LEN];
@@ -383,9 +461,17 @@ fn master_of(bytes: &VaultBytes, password: Option<&str>) -> Result<Key, OpenErro
     }
 }
 
-/// Writes `vault.new`, reads it back, runs `before`, and renames it over `vault`. An error
-/// before the rename removes `vault.new` and leaves the old vault; one after it (the folder
-/// sync) leaves the new vault in place.
+/// Removes what an unfinished creation left: the journal files first, durably, and only then
+/// the `vault.new` that marks them as such.
+fn discard_unfinished<D: Disk>(disk: &D) -> io::Result<()> {
+    disk.remove_if_present(Name::Slot(Slot::A))?;
+    disk.remove_if_present(Name::Slot(Slot::B))?;
+    disk.sync_dir(Dir::Root)?;
+    disk.remove_if_present(Name::VaultNew)
+}
+
+/// Writes `vault.new`, reads it back, runs `before`, and renames it over `vault`. After an
+/// error the old state stands; [`confirm`] makes the rename durable.
 fn publish<D: Disk>(
     disk: &D,
     bytes: &VaultBytes,
@@ -393,27 +479,25 @@ fn publish<D: Disk>(
     master: &Key,
     before: impl FnOnce() -> Result<(), OpenError>,
 ) -> Result<(), OpenError> {
-    let staged = || -> Result<(), OpenError> {
-        disk.write_new(Name::VaultNew, &bytes[..])?;
-        let mut read = Zeroizing::new([0_u8; VAULT_LEN + 1]);
-        let length = disk.read_into(Name::VaultNew, &mut read[..])?;
-        if length != Some(VAULT_LEN) || read[..VAULT_LEN] != bytes[..] {
-            return Err(OpenError::Io);
-        }
-        if *master_of(bytes, password)? != **master {
-            return Err(OpenError::Io);
-        }
-        before()?;
-        // What `before` made is durable before the vault that vouches for it.
-        disk.sync_dir(Dir::Root)?;
-        disk.rename(Name::VaultNew, Name::Vault)?;
-        Ok(())
-    };
-    if let Err(error) = staged() {
-        // The first error is the one to report; a leftover is removed at the next unlock.
-        let _ = disk.remove_if_present(Name::VaultNew);
-        return Err(error);
+    disk.write_new(Name::VaultNew, &bytes[..])?;
+    let mut read = Zeroizing::new([0_u8; VAULT_LEN + 1]);
+    let length = disk.read_into(Name::VaultNew, &mut read[..])?;
+    if length != Some(VAULT_LEN) || read[..VAULT_LEN] != bytes[..] {
+        return Err(OpenError::Io);
     }
+    if *master_of(bytes, password)? != **master {
+        return Err(OpenError::Io);
+    }
+    // `vault.new` is durable before any file that `before` makes.
     disk.sync_dir(Dir::Root)?;
+    before()?;
+    // And what it made, before the vault that vouches for it.
+    disk.sync_dir(Dir::Root)?;
+    disk.rename(Name::VaultNew, Name::Vault)?;
     Ok(())
+}
+
+/// The rename took effect; only its durability can still fail.
+fn confirm<D: Disk>(disk: &D) -> Result<(), OpenError> {
+    disk.sync_dir(Dir::Root).map_err(|_| OpenError::Unconfirmed)
 }

@@ -1,15 +1,19 @@
 //! A disk in memory with a crash model, for tests.
 //!
 //! Every file keeps its synced content and the changes made since; every folder its synced
-//! entries and its current ones. [`MemoryDisk::crash`] is the disk a restart would find.
-//! The changing calls (create, write, set length, sync, remove, rename, folder sync) are
-//! counted, so that a test can stop or fail any one of them.
+//! entries and the changes of them made since. [`MemoryDisk::crash`] is the disk a restart
+//! would find. A failed sync drops what was pending, as Linux may: it stays readable but a
+//! later sync does not make it durable. The changing calls (create, write, set length, sync,
+//! remove, rename, folder sync) are counted, so that a test can stop or fail any one of them.
 
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::{Dir, Disk, DiskFile, LockError, Name};
+
+/// Most unsynced entry changes that [`MemoryDisk::entry_choices`] enumerates.
+const MAX_CHOSEN_CHANGES: usize = 12;
 
 /// What a stop leaves of the data that was not synced.
 #[derive(Clone, Copy, Debug)]
@@ -20,22 +24,57 @@ pub enum Unsynced {
     Prefix(usize),
     /// The new lengths, with zeros where new data was to extend the file.
     Zeroed,
+    /// The new lengths; this many of the first written bytes are absent, zeros where they
+    /// extend the file, and the later ones are written.
+    ZeroHead(usize),
     /// Everything.
     Applied,
 }
 
-/// What a stop leaves of the folder entries that were not synced.
+/// What a stop leaves of the folder entries.
 #[derive(Clone, Copy, Debug)]
 pub enum Entries {
     /// The synced entries: new files vanish, removed and renamed ones come back.
     Lost,
-    /// The current entries.
+    /// The synced entries and, of the unsynced changes in their order, those whose bit is set.
+    Only(u64),
+    /// The entries as they are now.
     Kept,
 }
 
 enum Change {
     Write { at: usize, data: Vec<u8> },
     Resize(usize),
+}
+
+/// One change of a folder; a rename is one change.
+enum EntryChange {
+    Create(Name, usize),
+    Remove(Name),
+    Rename(Name, Name, usize),
+}
+
+impl EntryChange {
+    fn dir(&self) -> Dir {
+        match self {
+            Self::Create(name, _) | Self::Remove(name) | Self::Rename(_, name, _) => name.dir(),
+        }
+    }
+
+    fn apply(&self, entries: &mut BTreeMap<Name, usize>) {
+        match *self {
+            Self::Create(name, inode) => {
+                entries.insert(name, inode);
+            }
+            Self::Remove(name) => {
+                entries.remove(&name);
+            }
+            Self::Rename(from, to, inode) => {
+                entries.remove(&from);
+                entries.insert(to, inode);
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -47,29 +86,35 @@ struct Inode {
 
 impl Inode {
     fn after(&self, unsynced: Unsynced) -> Vec<u8> {
-        let mut budget = match unsynced {
-            Unsynced::Lost => return self.synced.clone(),
-            Unsynced::Applied => return self.now.clone(),
-            Unsynced::Prefix(bytes) => Some(bytes),
-            Unsynced::Zeroed => None,
-        };
+        match unsynced {
+            Unsynced::Lost => self.synced.clone(),
+            Unsynced::Prefix(bytes) => self.replay(0, bytes),
+            Unsynced::Zeroed => self.replay(usize::MAX, usize::MAX),
+            Unsynced::ZeroHead(bytes) => self.replay(bytes, usize::MAX),
+            Unsynced::Applied => self.now.clone(),
+        }
+    }
+
+    /// The synced content with the pending changes: the first `hole` written bytes only
+    /// extend the file, and the replay ends after `keep` written bytes.
+    fn replay(&self, mut hole: usize, mut keep: usize) -> Vec<u8> {
         let mut content = self.synced.clone();
         for change in &self.pending {
             match change {
                 Change::Resize(len) => content.resize(*len, 0),
-                Change::Write { at, data } => match &mut budget {
-                    None => content.resize(content.len().max(at + data.len()), 0),
-                    Some(left) => {
-                        let take = data.len().min(*left);
-                        if take > 0 {
-                            write(&mut content, *at, &data[..take]);
-                        }
-                        *left -= take;
-                        if take < data.len() {
-                            break;
-                        }
+                Change::Write { at, data } => {
+                    let take = data.len().min(keep);
+                    if take > 0 {
+                        let skip = hole.min(take);
+                        content.resize(content.len().max(at + take), 0);
+                        write(&mut content, at + skip, &data[skip..take]);
+                        hole -= skip;
                     }
-                },
+                    keep -= take;
+                    if take < data.len() {
+                        break;
+                    }
+                }
             }
         }
         content
@@ -86,6 +131,7 @@ struct State {
     files: Vec<Inode>,
     entries: BTreeMap<Name, usize>,
     synced: BTreeMap<Name, usize>,
+    unsynced: Vec<EntryChange>,
     locked: bool,
     operations: u64,
     stop_at: Option<u64>,
@@ -93,10 +139,11 @@ struct State {
     read_only: bool,
 }
 
-/// Why a changing call does not happen; `torn` leaves a part of a write behind.
+/// Why a changing call does not happen; `failed` is an injected failure, which leaves a part
+/// of a write and drops what a sync was to make durable.
 struct Fault {
     kind: io::ErrorKind,
-    torn: bool,
+    failed: bool,
 }
 
 impl From<Fault> for io::Error {
@@ -110,18 +157,18 @@ impl State {
         if self.read_only {
             return Err(Fault {
                 kind: io::ErrorKind::PermissionDenied,
-                torn: false,
+                failed: false,
             });
         }
         self.operations += 1;
         if self.stop_at.is_some_and(|last| self.operations > last) {
             return Err(Fault {
                 kind: io::ErrorKind::Other,
-                torn: false,
+                failed: false,
             });
         }
         match self.failure {
-            Some((at, kind)) if at == self.operations => Err(Fault { kind, torn: true }),
+            Some((at, kind)) if at == self.operations => Err(Fault { kind, failed: true }),
             _ => Ok(()),
         }
     }
@@ -131,6 +178,11 @@ impl State {
             .get(&name)
             .copied()
             .ok_or_else(|| io::ErrorKind::NotFound.into())
+    }
+
+    fn change(&mut self, change: EntryChange) {
+        change.apply(&mut self.entries);
+        self.unsynced.push(change);
     }
 }
 
@@ -161,7 +213,8 @@ impl MemoryDisk {
         state.stop_at = Some(state.operations + more);
     }
 
-    /// Fails the `nth` changing call from now, 1 being the next; a failed write is torn.
+    /// Fails the `nth` changing call from now, 1 being the next; a failed write is torn and a
+    /// failed sync drops what was pending.
     pub fn fail_nth(&self, nth: u64, kind: io::ErrorKind) {
         let mut state = state(&self.shared);
         state.failure = Some((state.operations + nth, kind));
@@ -186,6 +239,21 @@ impl MemoryDisk {
         state.files.iter().map(written).max().unwrap_or(0)
     }
 
+    /// The unsynced changes of the folder entries.
+    pub fn unsynced_entries(&self) -> usize {
+        state(&self.shared).unsynced.len()
+    }
+
+    /// Every way a stop can leave the folder entries: each subset of the unsynced changes,
+    /// and the entries as they are.
+    pub fn entry_choices(&self) -> impl Iterator<Item = Entries> + use<> {
+        let changes = self.unsynced_entries();
+        assert!(changes <= MAX_CHOSEN_CHANGES, "too many changes to choose");
+        (0..1_u64 << changes)
+            .map(Entries::Only)
+            .chain([Entries::Kept])
+    }
+
     /// The disk a restart finds: a new one, unlocked, with everything on it durable.
     pub fn crash(&self, unsynced: Unsynced, entries: Entries) -> Self {
         let state = state(&self.shared);
@@ -197,15 +265,23 @@ impl MemoryDisk {
                 pending: Vec::new(),
             }
         });
-        let kept = match entries {
-            Entries::Lost => &state.synced,
-            Entries::Kept => &state.entries,
-        };
+        let mut kept = state.synced.clone();
+        match entries {
+            Entries::Lost => {}
+            Entries::Kept => kept.clone_from(&state.entries),
+            Entries::Only(mask) => {
+                for (bit, change) in state.unsynced.iter().take(64).enumerate() {
+                    if (mask >> bit) & 1 == 1 {
+                        change.apply(&mut kept);
+                    }
+                }
+            }
+        }
         Self {
             shared: Arc::new(Mutex::new(State {
                 files: files.collect(),
                 entries: kept.clone(),
-                synced: kept.clone(),
+                synced: kept,
                 ..State::default()
             })),
         }
@@ -273,7 +349,7 @@ impl DiskFile for MemoryFile {
         let step = state.step();
         let done = match &step {
             Ok(()) => data,
-            Err(fault) if fault.torn => &data[..data.len() / 2],
+            Err(fault) if fault.failed => &data[..data.len() / 2],
             Err(_) => &[],
         };
         if !done.is_empty() {
@@ -299,12 +375,21 @@ impl DiskFile for MemoryFile {
     }
 
     fn sync(&mut self) -> io::Result<()> {
+        // As Windows, which flushes no read handle.
+        self.writable()?;
         let mut state = state(&self.shared);
-        state.step()?;
+        let step = state.step();
         let inode = &mut state.files[self.inode];
-        inode.synced.clone_from(&inode.now);
-        inode.pending.clear();
-        Ok(())
+        match &step {
+            Ok(()) => {
+                inode.synced = inode.replay(0, usize::MAX);
+                inode.pending.clear();
+            }
+            // Readable still, and never to be made durable by a later sync.
+            Err(fault) if fault.failed => inode.pending.clear(),
+            Err(_) => {}
+        }
+        step.map_err(io::Error::from)
     }
 }
 
@@ -331,7 +416,7 @@ impl Disk for MemoryDisk {
         state.step()?;
         let inode = state.files.len();
         state.files.push(Inode::default());
-        state.entries.insert(name, inode);
+        state.change(EntryChange::Create(name, inode));
         Ok(self.file(inode, true))
     }
 
@@ -349,7 +434,7 @@ impl Disk for MemoryDisk {
         let mut state = state(&self.shared);
         state.inode(name)?;
         state.step()?;
-        state.entries.remove(&name);
+        state.change(EntryChange::Remove(name));
         Ok(())
     }
 
@@ -357,21 +442,28 @@ impl Disk for MemoryDisk {
         let mut state = state(&self.shared);
         let inode = state.inode(from)?;
         state.step()?;
-        state.entries.remove(&from);
-        state.entries.insert(to, inode);
+        state.change(EntryChange::Rename(from, to, inode));
         Ok(())
     }
 
     fn sync_dir(&self, dir: Dir) -> io::Result<()> {
         let mut state = state(&self.shared);
-        state.step()?;
-        let State {
-            entries, synced, ..
-        } = &mut *state;
-        synced.retain(|name, _| name.dir() != dir);
-        let current = entries.iter().filter(|(name, _)| name.dir() == dir);
-        synced.extend(current.map(|(name, inode)| (*name, *inode)));
-        Ok(())
+        let step = state.step();
+        // A failed sync drops the changes that it was to make durable.
+        let dropped = matches!(step, Ok(()) | Err(Fault { failed: true, .. }));
+        if dropped {
+            let State {
+                synced, unsynced, ..
+            } = &mut *state;
+            unsynced.retain(|change| {
+                let here = change.dir() == dir;
+                if here && step.is_ok() {
+                    change.apply(synced);
+                }
+                !here
+            });
+        }
+        step.map_err(io::Error::from)
     }
 
     fn keys_empty(&self) -> io::Result<bool> {

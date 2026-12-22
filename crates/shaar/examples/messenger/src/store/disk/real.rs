@@ -1,14 +1,17 @@
 //! The state folder on the file system.
 //!
-//! Files are made owner-only (Unix 0600 in folders of 0700; on Windows by the descriptor of
-//! `shaar_platform::winfile`). The parent of the state folder is trusted, as in the SDK.
+//! Files are made owner-only: on Unix 0600 in folders of 0700, and an existing file or folder
+//! that another user owns or that others can reach is refused, as the SDK refuses such a key
+//! file. On Windows each file is made with the owner-only descriptor of
+//! `shaar_platform::winfile`; folders inherit their parent's, and nothing that exists is
+//! checked. The parent of the state folder is trusted, as in the SDK.
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use super::{Dir, Disk, DiskFile, LockError, Name, Slot};
+use super::{Dir, Disk, DiskFile, LockError, Name, Slot, is_insecure};
 
 const LOCK_FILE: &str = "lock";
 const KEYS_DIR: &str = "keys";
@@ -16,12 +19,19 @@ const KEYS_DIR: &str = "keys";
 /// The state folder at a path the caller chose. The path is never shown.
 pub struct RealDisk {
     root: PathBuf,
+    /// The user of this process, learned under the lock.
+    #[cfg(unix)]
+    user: std::sync::OnceLock<u32>,
 }
 
 impl RealDisk {
     /// The state folder `root`; nothing is touched until a call needs it.
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            #[cfg(unix)]
+            user: std::sync::OnceLock::new(),
+        }
     }
 
     fn folder(&self, dir: Dir) -> PathBuf {
@@ -42,8 +52,16 @@ impl RealDisk {
     }
 
     fn lock_file(&self) -> io::Result<File> {
+        // The levels of the state path that are absent now.
+        let made = self
+            .root
+            .ancestors()
+            .take_while(|level| !level.as_os_str().is_empty() && !level.exists())
+            .count();
         create_folder(&self.root)?;
         create_folder(&self.folder(Dir::Keys))?;
+        sync_folder(&self.root)?;
+        sync_above(&self.root, made)?;
         let path = self.root.join(LOCK_FILE);
         match open_existing(&path, true) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -55,6 +73,50 @@ impl RealDisk {
             Err(error) => return Err(error),
         }
         open_existing(&path, true)
+    }
+
+    /// Refuses folders and a lock file of another user or open to others. Under the lock.
+    #[cfg(unix)]
+    fn check_folders(&self) -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        // The standard library names no user id: a file made now has it.
+        let probe = self.root.join("owner");
+        if let Err(error) = fs::remove_file(&probe)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            return Err(error);
+        }
+        let made = create_private(&probe)?.metadata()?.uid();
+        fs::remove_file(&probe)?;
+        let user = Some(*self.user.get_or_init(|| made));
+        check_private(&fs::metadata(&self.root)?, user)?;
+        check_private(&fs::metadata(self.folder(Dir::Keys))?, user)?;
+        check_private(&fs::metadata(self.root.join(LOCK_FILE))?, user)
+    }
+
+    #[cfg(not(unix))]
+    fn check_folders(&self) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Refuses an open file, or a folder above it, of another user or open to others.
+    #[cfg(unix)]
+    fn check_file(&self, file: &File, dir: Dir) -> io::Result<()> {
+        let user = self.user.get().copied();
+        check_private(&file.metadata()?, user)?;
+        check_private(&fs::metadata(&self.root)?, user)?;
+        check_private(&fs::metadata(self.folder(dir))?, user)
+    }
+
+    #[cfg(not(unix))]
+    fn check_file(&self, _file: &File, _dir: Dir) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn open_name(&self, name: Name, writable: bool) -> io::Result<RealFile> {
+        let file = open_existing(&self.path(name), writable)?;
+        self.check_file(&file, name.dir())?;
+        Ok(RealFile { file, writable })
     }
 }
 
@@ -79,6 +141,7 @@ impl Drop for RealLock {
 /// An open file of the state folder.
 pub struct RealFile {
     file: File,
+    writable: bool,
 }
 
 impl DiskFile for RealFile {
@@ -101,6 +164,10 @@ impl DiskFile for RealFile {
     }
 
     fn sync(&mut self) -> io::Result<()> {
+        // Windows flushes no read handle; the same is refused everywhere.
+        if !self.writable {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         self.file.sync_data()
     }
 }
@@ -110,19 +177,15 @@ impl Disk for RealDisk {
     type Lock = RealLock;
 
     fn lock(&self) -> Result<RealLock, LockError> {
-        let file = self.lock_file().map_err(|error| {
-            // ERROR_SHARING_VIOLATION: another process is making the lock file right now.
-            if cfg!(windows) && error.raw_os_error() == Some(32) {
-                LockError::InUse
-            } else {
-                LockError::Io(error.kind())
-            }
-        })?;
+        let file = self.lock_file().map_err(|error| lock_error(&error))?;
         match file.try_lock() {
-            Ok(()) => Ok(RealLock { file }),
-            Err(TryLockError::WouldBlock) => Err(LockError::InUse),
-            Err(TryLockError::Error(error)) => Err(LockError::Io(error.kind())),
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Err(LockError::InUse),
+            Err(TryLockError::Error(error)) => return Err(LockError::Io(error.kind())),
         }
+        let lock = RealLock { file };
+        self.check_folders().map_err(|error| lock_error(&error))?;
+        Ok(lock)
     }
 
     fn create_new(&self, name: Name) -> io::Result<RealFile> {
@@ -136,15 +199,18 @@ impl Disk for RealDisk {
                 let _ = fs::remove_file(&path);
             })?
         };
-        Ok(RealFile { file })
+        Ok(RealFile {
+            file,
+            writable: true,
+        })
     }
 
     fn open(&self, name: Name) -> io::Result<RealFile> {
-        open_existing(&self.path(name), false).map(|file| RealFile { file })
+        self.open_name(name, false)
     }
 
     fn open_write(&self, name: Name) -> io::Result<RealFile> {
-        open_existing(&self.path(name), true).map(|file| RealFile { file })
+        self.open_name(name, true)
     }
 
     fn remove(&self, name: Name) -> io::Result<()> {
@@ -168,18 +234,119 @@ impl Disk for RealDisk {
     }
 }
 
-fn open_existing(path: &Path, write: bool) -> io::Result<File> {
-    let file = OpenOptions::new().read(true).write(write).open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::from(io::ErrorKind::InvalidData));
+fn lock_error(error: &io::Error) -> LockError {
+    if is_insecure(error) {
+        LockError::Insecure
+    } else if cfg!(windows) && error.raw_os_error() == Some(32) {
+        // ERROR_SHARING_VIOLATION: another process is making the lock file right now.
+        LockError::InUse
+    } else {
+        LockError::Io(error.kind())
     }
-    Ok(file)
+}
+
+#[cfg(unix)]
+fn check_private(metadata: &fs::Metadata, user: Option<u32>) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    if metadata.mode() & 0o077 == 0 && user.is_none_or(|user| metadata.uid() == user) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            super::Insecure,
+        ))
+    }
+}
+
+/// Opens an existing regular file. A link, a pipe or anything else is refused, neither
+/// followed nor waited for.
+fn open_existing(path: &Path, write: bool) -> io::Result<File> {
+    let refused = || io::Error::from(io::ErrorKind::InvalidData);
+    // Looked at first: nothing but a regular file is opened, least of all for writing.
+    let named = fs::symlink_metadata(path)?;
+    if !named.is_file() {
+        return Err(refused());
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).write(write);
+    without_following(&mut options);
+    let file = options.open(path)?;
+    // And at what was opened: the name may have been given to something else meanwhile.
+    let opened = file.metadata()?;
+    if opened.is_file() && same_file(&named, &opened) {
+        Ok(file)
+    } else {
+        Err(refused())
+    }
+}
+
+/// `O_NOFOLLOW | O_NONBLOCK`, which the standard library does not name: the values of the
+/// kernel headers, as the `libc` crate has them. 0 on a target not listed; there a pipe put
+/// in place between the two looks can still block the open.
+#[cfg(unix)]
+const OPEN_FLAGS: i32 = {
+    let linux = cfg!(any(target_os = "linux", target_os = "android"));
+    if linux
+        && cfg!(any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "riscv64"
+        ))
+    {
+        0o400_000 | 0o4_000
+    } else if linux && cfg!(any(target_arch = "arm", target_arch = "aarch64")) {
+        0o100_000 | 0o4_000
+    } else if cfg!(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    )) {
+        0x100 | 0x4
+    } else {
+        0
+    }
+};
+
+#[cfg(unix)]
+fn without_following(options: &mut OpenOptions) {
+    std::os::unix::fs::OpenOptionsExt::custom_flags(options, OPEN_FLAGS);
+}
+
+#[cfg(windows)]
+fn without_following(options: &mut OpenOptions) {
+    // FILE_FLAG_OPEN_REPARSE_POINT (winbase.h): a link is opened itself, not its target.
+    std::os::windows::fs::OpenOptionsExt::custom_flags(options, 0x0020_0000);
+}
+
+#[cfg(not(any(unix, windows)))]
+fn without_following(_options: &mut OpenOptions) {}
+
+/// Whether the opened file is the one that was looked at.
+#[cfg(unix)]
+fn same_file(named: &fs::Metadata, opened: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    (named.dev(), named.ino()) == (opened.dev(), opened.ino())
+}
+
+/// Windows gives no stable file identity; a link swapped in is opened itself and refused.
+#[cfg(not(unix))]
+fn same_file(_named: &fs::Metadata, _opened: &fs::Metadata) -> bool {
+    true
 }
 
 /// A new owner-only file, private before its first byte.
 #[cfg(windows)]
 fn create_private(path: &Path) -> io::Result<File> {
-    shaar_platform::winfile::create_private_new(path)
+    let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    // The helper passes the path on as it is. The canonical folder has the verbatim prefix
+    // that a long path needs.
+    let folder = fs::canonicalize(here_if_empty(folder))?;
+    shaar_platform::winfile::create_private_new(&folder.join(name))
 }
 
 /// A new owner-only file, private before its first byte.
@@ -192,21 +359,36 @@ fn create_private(path: &Path) -> io::Result<File> {
     options.open(path)
 }
 
-/// Makes an absent folder, owner-only on Unix, and makes its entry durable.
+/// Makes a folder and every absent one above it, owner-only on Unix.
 fn create_folder(path: &Path) -> io::Result<()> {
-    if path.is_dir() {
-        return Ok(());
-    }
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(path)?;
-    match path.parent() {
-        Some(parent) if parent.as_os_str().is_empty() => sync_folder(Path::new(".")),
-        Some(parent) => sync_folder(parent),
-        None => Ok(()),
+    builder.create(path)
+}
+
+/// The parent of a relative path of one part.
+fn here_if_empty(path: &Path) -> &Path {
+    if path.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        path
     }
+}
+
+/// Makes the entry of `root` and of the levels above it durable. The `made` lowest entries are
+/// new and must be. Above them a stopped earlier run may have left an entry unsynced; a folder
+/// that may not be opened was not made by it.
+fn sync_above(root: &Path, made: usize) -> io::Result<()> {
+    for (level, parent) in root.ancestors().skip(1).enumerate() {
+        if let Err(error) = sync_folder(here_if_empty(parent))
+            && (level < made || (level == 0 && error.kind() != io::ErrorKind::PermissionDenied))
+        {
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
