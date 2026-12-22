@@ -15,7 +15,7 @@ use crate::bridge::{
     Action, AddressState, ContactFollowedView, ContactState, EventBody, FollowResult, ShareCodeText,
 };
 use crate::core::DisplayName;
-use crate::core::contacts::{self, Offered, TrustState};
+use crate::core::contacts::{self, ConversationId, Offered, TrustState};
 use crate::core::proto::{
     Conversation, ConversationEvent, DriverCommand, MessageId, MessageText, TimestampHint, drive,
 };
@@ -341,10 +341,16 @@ async fn a_target_that_denies_us_leaves_nothing_admitted() {
     old.offer(own, denying.key);
     talk.signal().await;
     assert_eq!(followed(&mut app).await, failed());
+    // The target's side says nothing of an acceptance sent before: the offer stays.
+    assert_eq!(home.offered_to(1).await, Some(denying.key));
     denying.refused(&directory, own).await;
+
+    let control = denying.peer.server_control();
+    control.allow_key(own).expect("admitted now");
+    talk.signal().await;
+    assert_eq!(followed(&mut app).await, followed_first());
     within(app.handle.shutdown()).await;
-    let keys = (vec![old.key], old.key);
-    assert_eq!(home.keys_of_contact().await, keys);
+    assert_eq!(home.keys_of_contact().await.1, denying.key);
     assert_eq!(home.offered_to(1).await, None);
     old.gone().await;
     denying.gone().await;
@@ -487,23 +493,160 @@ async fn left_waiting(home: &Home, old: PeerKey, target: PeerKey) {
 }
 
 #[tokio::test]
-async fn a_saved_offer_is_taken_when_the_old_key_is_not_reached() {
+async fn a_saved_offer_is_taken_once_the_offered_key_greets() {
     let directory = Directory::default();
     let (home, app, own) = asked(&directory).await;
     within(app.handle.shutdown()).await;
-    // Served by nobody.
+    // Served by nobody: the old key cannot be asked, so the walk alone finds the move.
     let old = key(130, 1);
     let mut new = Raw::start(&directory, 130, 2, own).await;
     left_waiting(&home, old, new.key).await;
 
     let mut app = home.boot();
     app.send(Action::PageReady);
+    let _greeted = new.talk(own).await;
     assert_eq!(followed(&mut app).await, followed_first());
     let mut talk = new.talk(own).await;
     talk.heard().await;
     within(app.handle.shutdown()).await;
     let keys = (vec![new.key], new.key);
     assert_eq!(home.keys_of_contact().await, keys);
+    new.gone().await;
+}
+
+/// The offered key admits us as soon as the move is offered, so that it opens says nothing.
+#[tokio::test]
+async fn an_offered_key_that_opens_and_does_not_greet_is_not_taken() {
+    let directory = Directory::default();
+    let (home, app, own) = asked(&directory).await;
+    within(app.handle.shutdown()).await;
+    let old = key(132, 1);
+    let mut new = Raw::start(&directory, 132, 2, own).await;
+    left_waiting(&home, old, new.key).await;
+
+    let mut app = home.boot();
+    app.send(Action::PageReady);
+    drop(within(new.streams.recv()).await.expect("dialed"));
+    no_word(&mut app).await;
+    within(app.handle.shutdown()).await;
+    assert_eq!(home.keys_of_contact().await, (vec![old], old));
+    assert_eq!(home.offered_to(1).await, Some(new.key));
+    new.gone().await;
+}
+
+/// The old key admits us and drops the stream, as an address does for a contact that has
+/// moved away from it.
+#[tokio::test]
+async fn an_offered_key_is_tried_when_the_current_one_opens_and_never_greets() {
+    let directory = Directory::default();
+    let (home, app, own) = asked(&directory).await;
+    within(app.handle.shutdown()).await;
+    let mut old = Raw::start(&directory, 133, 1, own).await;
+    let mut new = Raw::start(&directory, 133, 2, own).await;
+    // Asked by an address that is gone: the old key's "nothing offered" is not of it.
+    left_waiting(&home, old.key, new.key).await;
+    home.edit([state::Command::SetOffered {
+        contact: contacts::ContactId::new(1),
+        offered: Some(Offered {
+            target: new.key,
+            asker: state::AddressId::new(9),
+        }),
+    }])
+    .await;
+
+    let mut app = home.boot();
+    app.send(Action::PageReady);
+    drop(within(old.streams.recv()).await.expect("dialed"));
+    let _greeted = new.talk(own).await;
+    assert_eq!(followed(&mut app).await, followed_first());
+    within(app.handle.shutdown()).await;
+    assert_eq!(home.keys_of_contact().await.1, new.key);
+    old.gone().await;
+    new.gone().await;
+}
+
+/// The offered key became another contact's since it was saved.
+#[tokio::test]
+async fn an_offered_key_that_is_another_contacts_by_now_is_not_dialed() {
+    let directory = Directory::default();
+    let (home, app, own) = asked(&directory).await;
+    within(app.handle.shutdown()).await;
+    let old = key(134, 1);
+    let mut other = Raw::start(&directory, 134, 2, own).await;
+    left_waiting(&home, old, other.key).await;
+    // Pending, so that nothing dials it for itself.
+    home.edit([state::Command::AddContact {
+        id: contacts::ContactId::new(2),
+        address: state::AddressId::new(1),
+        conversation: ConversationId::new(2),
+        name: DisplayName::new("Other").expect("the name is valid"),
+        key: other.key,
+    }])
+    .await;
+
+    let mut app = home.boot();
+    app.send(Action::PageReady);
+    no_word(&mut app).await;
+    assert!(other.streams.try_recv().is_err(), "it was dialed");
+    within(app.handle.shutdown()).await;
+    other.gone().await;
+}
+
+/// The address dials only so many quiet contacts when it opens: this one it does not, and
+/// its saved offer is asked about all the same.
+#[tokio::test]
+async fn a_saved_offer_is_asked_about_when_the_address_opens() {
+    const QUIET: u8 = 16;
+    let directory = Directory::default();
+    let (home, app, own) = asked(&directory).await;
+    within(app.handle.shutdown()).await;
+    let old = Raw::start(&directory, 135, 1, own).await;
+    let new = Raw::start(&directory, 135, 2, own).await;
+    let home_address = state::AddressId::new(1);
+    let mut commands = Vec::new();
+    for number in 1..=QUIET + 1 {
+        let id = contacts::ContactId::new(u64::from(number));
+        let served = number > QUIET;
+        commands.push(state::Command::AddContact {
+            id,
+            address: home_address,
+            conversation: ConversationId::new(u64::from(number)),
+            name: DisplayName::new("Peer").expect("the name is valid"),
+            key: if served {
+                old.key
+            } else {
+                key(135, 10 + number)
+            },
+        });
+        commands.push(state::Command::SetTrust {
+            contact: id,
+            trust: TrustState::Accepted,
+        });
+    }
+    let last = contacts::ContactId::new(u64::from(QUIET + 1));
+    commands.push(state::Command::SetOffered {
+        contact: last,
+        offered: Some(Offered {
+            target: new.key,
+            asker: home_address,
+        }),
+    });
+    home.edit(commands).await;
+    old.offer(own, new.key);
+
+    let mut app = home.boot();
+    app.send(Action::PageReady);
+    let notice = ContactFollowedView {
+        address_id: address(1),
+        contact_id: contact(u64::from(QUIET + 1)),
+        result: FollowResult::Followed,
+    };
+    assert_eq!(followed(&mut app).await, notice);
+    within(app.handle.shutdown()).await;
+    let model = home.model().await;
+    let moved = model.contact(last).expect("saved");
+    assert_eq!(moved.keys().current(), new.key);
+    old.gone().await;
     new.gone().await;
 }
 

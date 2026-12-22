@@ -2,10 +2,11 @@
 //! moved. Its current key is asked; an offered key is checked and saved beside the contact's
 //! keys, the move is accepted, and only then the key becomes one of them (see `switch`).
 //!
-//! Until then the offered key is no key of the contact: no host admits it and no inbound
-//! stream is taken for the contact's by it. Saved, it is what a lost answer or a crash is
-//! recovered from: the current key is asked again, by the identity that asked before, and a
-//! walk that the current key does not answer tries the offered one.
+//! Until then the offered key is no key of the contact: no host admits it, no inbound
+//! stream is taken for the contact's by it and nothing is sent to it. Saved, it is what a
+//! lost answer or a crash is recovered from: the current key is asked again, by the identity
+//! that asked before, and the offered one is dialed where the current one does not answer or
+//! never greets. Only what the old key itself says drops it, a newer offer of it included.
 //!
 //! One follow runs per contact. A failed attempt is repeated with the pauses of dialing, a
 //! bounded number of times; a new signal starts the count again. While the own address is
@@ -29,7 +30,8 @@ use crate::runtime::net::Host;
 const MAX_ATTEMPTS: u32 = 10;
 /// Most refusals remembered, so that each is told once in a run.
 const MAX_REFUSED: usize = 256;
-/// Most distinct keys one contact can have tried in a run.
+/// Most distinct keys one contact can have tried in a run. A contact that starts its change
+/// anew with fresh keys more often than this is refused until the program restarts.
 const MAX_TARGETS: usize = 8;
 
 /// The follow of one contact.
@@ -313,7 +315,7 @@ impl<E: Env> Owner<E> {
                 }
                 return self.follow_over(contact);
             }
-            Err(_) => return self.follow_failed(contact, false),
+            Err(_) => return self.follow_failed(contact),
         };
         match self.turn(contact, old, Some(from)) {
             Turn::Now(_) => {}
@@ -341,9 +343,10 @@ impl<E: Env> Owner<E> {
         from: AddressId,
         target: PeerKey,
     ) -> bool {
+        // A refused key replaces the saved offer all the same: the old key offers it now.
         if check_target(&self.model, old, target).is_err() {
             self.drop_offer(contact, false);
-            self.refuse_target(contact, target, FollowResult::RefusedOtherContact);
+            self.tell_once(contact, target, FollowResult::RefusedOtherContact);
             return false;
         }
         let Some(address) = self.model.contact(contact).map(Contact::address) else {
@@ -352,7 +355,8 @@ impl<E: Env> Owner<E> {
         let tried = self.follows.targets.entry(contact).or_default();
         let known = tried.contains(&target);
         if self.model.is_cut(address, target) || (!known && tried.len() >= MAX_TARGETS) {
-            self.refuse_target(contact, target, FollowResult::Failed);
+            self.drop_offer(contact, false);
+            self.tell_once(contact, target, FollowResult::Failed);
             return false;
         }
         if !known {
@@ -396,7 +400,7 @@ impl<E: Env> Owner<E> {
             return self.follow_over(contact);
         }
         let Some(host) = self.lifecycle.hosts.get(&from).cloned() else {
-            return self.follow_failed(contact, false);
+            return self.follow_failed(contact);
         };
         let status = host.status();
         self.spawn_or(
@@ -428,26 +432,25 @@ impl<E: Env> Owner<E> {
                 self.promote(contact, target);
                 self.follow_over(contact);
             }
-            // Final: the target does not admit us, or there is nothing to accept any more.
+            // The old key says there is nothing to accept: the offer is over.
             Err(SdkError::Rotation(
-                RotationFailure::TargetDenied
-                | RotationFailure::NoRotation
-                | RotationFailure::WindowClosed
-                | RotationFailure::OtherKeys,
+                RotationFailure::NoRotation | RotationFailure::WindowClosed,
             )) => {
                 self.drop_offer(contact, true);
                 self.follow_over(contact);
             }
-            // Final once the retries are spent.
-            Err(SdkError::Rotation(
-                RotationFailure::TargetUnreachable | RotationFailure::Refused,
-            )) => self.follow_failed(contact, true),
-            // The answer may be lost, or the old key not reached: the offer is kept.
-            Err(_) => self.follow_failed(contact, false),
+            // The target's side, which says nothing of an acceptance sent before: the offer
+            // stays.
+            Err(SdkError::Rotation(RotationFailure::TargetDenied)) => {
+                self.tell_once(contact, target, FollowResult::Failed);
+                self.follow_failed(contact);
+            }
+            Err(_) => self.follow_failed(contact),
         }
     }
 
-    /// Drops the saved offer of `contact`, and says so when `told`.
+    /// Drops the saved offer of `contact`, and says so when `told`. For what the old key
+    /// itself says, or a newer offer of it: no error on the way ends an offer.
     pub(super) fn drop_offer(&mut self, contact: ContactId, told: bool) {
         let found = self.model.contact(contact);
         let Some(address) = found
@@ -468,13 +471,8 @@ impl<E: Env> Owner<E> {
         }
     }
 
-    /// The offered key is not taken: nothing changes, and the user is told once.
-    pub(super) fn refuse_target(
-        &mut self,
-        contact: ContactId,
-        target: PeerKey,
-        result: FollowResult,
-    ) {
+    /// Tells the user of an offered key that is not taken, once a run.
+    pub(super) fn tell_once(&mut self, contact: ContactId, target: PeerKey, result: FollowResult) {
         if self.follows.refused.contains(&(contact, target)) {
             return;
         }
@@ -487,8 +485,8 @@ impl<E: Env> Owner<E> {
     }
 
     /// An attempt failed: repeated at once if signalled meanwhile, else after a pause. With
-    /// `last`, spending the retries drops the offer.
-    fn follow_failed(&mut self, contact: ContactId, last: bool) {
+    /// the retries spent the user is told, and a saved offer stays for a later dial to take up.
+    fn follow_failed(&mut self, contact: ContactId) {
         let Some(follow) = self.follows.under_way.get_mut(&contact) else {
             return;
         };
@@ -498,8 +496,9 @@ impl<E: Env> Owner<E> {
             return self.try_follow(contact);
         }
         if follow.attempts >= MAX_ATTEMPTS {
-            if last {
-                self.drop_offer(contact, true);
+            let saved = self.model.contact(contact).and_then(Contact::offered);
+            if let Some(offered) = saved {
+                self.tell_once(contact, offered.target, FollowResult::Failed);
             }
             return self.drop_follow(contact);
         }

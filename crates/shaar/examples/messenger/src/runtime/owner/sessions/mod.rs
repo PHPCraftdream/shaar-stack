@@ -512,6 +512,9 @@ impl<E: Env> Owner<E> {
             self.lost(contact);
         } else {
             self.failed(contact, Verdict::Retry);
+            if session.dialed {
+                self.ungreeted(contact, session.peer);
+            }
         }
         // A stopping host waits for the last goodbye.
         self.stop_host(address);
@@ -533,8 +536,15 @@ impl<E: Env> Owner<E> {
             self.sessions.unqueue(contact);
             self.sessions.free_lane(contact);
             self.sessions.talks.remove(&contact);
-        } else if std::mem::take(&mut talk.again) {
-            self.rouse(contact);
+        } else {
+            let untried = std::mem::take(&mut talk.untried);
+            let again = std::mem::take(&mut talk.again);
+            if untried {
+                self.probe_offered(contact);
+            }
+            if again {
+                self.rouse(contact);
+            }
         }
     }
 }

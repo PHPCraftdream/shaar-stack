@@ -108,6 +108,8 @@ pub(super) struct Talk<S> {
     pub(super) again: bool,
     /// The contact was removed: the entry goes once nothing runs for it.
     pub(super) gone: bool,
+    /// The current key opened and never greeted: the offered one is tried once idle.
+    pub(super) untried: bool,
 }
 
 impl<S> Talk<S> {
@@ -129,6 +131,7 @@ impl<S> Talk<S> {
             confirms: VecDeque::new(),
             again: false,
             gone: false,
+            untried: false,
         }
     }
 
@@ -148,6 +151,7 @@ impl<S> Talk<S> {
 
     /// The next trigger dials at once.
     pub(super) fn forget_attempts(&mut self) {
+        self.untried = false;
         self.again = false;
         self.asked = false;
         self.wanted = false;

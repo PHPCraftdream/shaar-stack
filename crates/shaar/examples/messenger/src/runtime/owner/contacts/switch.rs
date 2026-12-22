@@ -3,7 +3,9 @@
 //! with a session.
 //!
 //! A move stands when the old key confirms the acceptance, or, where that word was lost,
-//! when the current key refuses or is not reached and the offered one answers a dial.
+//! when a session under the offered key is greeted: the other side greets from it only once
+//! it has moved us there. That a stream to the offered key opens proves nothing, since its
+//! host admits us as soon as the move is offered.
 //!
 //! A former key that a rotation of ours knows the contact by stays on the record, spent:
 //! neither admitted nor dialed. No cut mark changes here.
@@ -15,66 +17,61 @@ use shaar::PeerKey;
 use super::super::{Env, Owner};
 use crate::bridge::{ErrorCode, FollowResult};
 use crate::core::contacts::{Contact, ContactId, TrustState};
-use crate::core::proto::FailedDial;
 use crate::core::rotation::{Progress, check_target, key_to_evict};
 use crate::core::state::{Command, RunState};
 
 impl<E: Env> Owner<E> {
-    /// What a walk of `contact` dials, in order: its keys that are not spent, then the one
-    /// it offers, which is so tried only where every other fails.
+    /// The offered key of `contact` when it may be dialed now: not cut, and still nobody
+    /// else's.
+    pub(in crate::runtime::owner) fn offered_to_try(&self, contact: ContactId) -> Option<PeerKey> {
+        let found = self.model.contact(contact)?;
+        let target = found.offered()?.target;
+        let free = check_target(&self.model, found.keys().current(), target).is_ok();
+        (free && !self.retired(found)).then_some(target)
+    }
+
+    /// What a walk of `contact` dials, in order: its keys that are not spent, the current one
+    /// first, then the one it offers, which is so tried only where every other fails.
     pub(in crate::runtime::owner) fn walk_order(&self, contact: ContactId) -> Vec<PeerKey> {
         let Some(found) = self.model.contact(contact) else {
             return Vec::new();
         };
         let mut order = found.keys().dial_order();
-        if let Some(offered) = found.offered()
-            && !order.contains(&offered.target)
-            && !self.retired(found)
+        if let Some(target) = self.offered_to_try(contact)
+            && !order.contains(&target)
         {
-            order.push(offered.target);
+            order.push(target);
         }
         order
     }
 
-    /// A walk was answered by `answered` after `failed`. When that is the offered key and
-    /// the current one is among the failed, the move stands.
-    pub(in crate::runtime::owner) fn take_offered(
-        &mut self,
-        contact: ContactId,
-        answered: PeerKey,
-        failed: &[FailedDial],
-    ) -> bool {
-        let Some(found) = self.model.contact(contact) else {
-            return false;
-        };
-        let current = found.keys().current();
-        let offered = found.offered().map(|offered| offered.target);
-        offered == Some(answered)
-            && failed.iter().any(|dial| dial.key == current)
-            && self.promote(contact, answered)
+    /// A session under `greeted` was greeted. When that is the offered key, the move stands.
+    pub(in crate::runtime::owner) fn take_offered(&mut self, contact: ContactId, greeted: PeerKey) {
+        let saved = self.model.contact(contact).and_then(Contact::offered);
+        if saved.is_some_and(|offered| offered.target == greeted) {
+            self.promote(contact, greeted);
+        }
     }
 
     /// The move to `target` stands: it becomes a key of the contact and the current one. The
-    /// contact and the address are looked at as they are now; `false` when nothing changed.
-    pub(super) fn promote(&mut self, contact: ContactId, target: PeerKey) -> bool {
+    /// contact and the address are looked at as they are now.
+    pub(super) fn promote(&mut self, contact: ContactId, target: PeerKey) {
         let Some(found) = self.model.contact(contact) else {
-            return false;
+            return;
         };
         let (address, current) = (found.address(), found.keys().current());
         if !self.can_save() || found.trust() != TrustState::Accepted || self.retired(found) {
-            return false;
+            return;
         }
         if current == target {
-            self.drop_offer(contact, false);
-            return false;
+            return self.drop_offer(contact, false);
         }
+        // Someone else's by now: the offer stays, should that change.
         if check_target(&self.model, current, target).is_err() {
-            self.drop_offer(contact, false);
-            self.refuse_target(contact, target, FollowResult::RefusedOtherContact);
-            return false;
+            return self.tell_once(contact, target, FollowResult::RefusedOtherContact);
         }
         if !self.hold_key(contact, target) {
-            return false;
+            return;
         }
         for command in [
             Command::SetCurrentKey {
@@ -101,7 +98,6 @@ impl<E: Env> Owner<E> {
                 owner.switched(contact, target);
             }
         });
-        true
     }
 
     /// Makes `key` one of the contact's keys, at the cost of one it does not need when the

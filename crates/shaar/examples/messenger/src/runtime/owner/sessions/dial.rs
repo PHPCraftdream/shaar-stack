@@ -161,7 +161,7 @@ impl<E: Env> Owner<E> {
 
     /// Whether an address is open for dialing. A start in flight shows as `Starting` until
     /// its host opens or stays paused; any pause after that leaves the address open.
-    fn is_open(&self, address: AddressId) -> bool {
+    pub(super) fn is_open(&self, address: AddressId) -> bool {
         self.model.address(address).is_some_and(|found| {
             matches!(
                 found.serving(),
@@ -326,26 +326,28 @@ impl<E: Env> Owner<E> {
                 stream,
                 failed,
             })) => {
-                // The offered key answers where the current one does not: the move stands.
-                let taken = self.take_offered(contact, key, &failed);
-                let refused = self.refused_current(contact, key, &failed);
-                let wired = Wired {
-                    stream,
-                    peer: key,
-                    dialed: true,
-                };
                 let found = self.model.contact(contact);
-                if found.is_some_and(|found| found.keys().is_live(key)) {
-                    self.offer(contact, address, wired);
+                let live = found.is_some_and(|found| found.keys().is_live(key));
+                if !live && self.offered_to_try(contact) == Some(key) {
+                    // Only a greeting under the offered key says that the move stands.
+                    self.probe(contact, address, key, Some(stream));
                 } else {
-                    // A key that is not the contact's brings no session of it.
-                    self.discard(contact, address, wired);
-                }
-                // It may have moved, and the word of that was lost.
-                if let Some(old) = refused.filter(|_| !taken) {
-                    self.follow(contact, old);
-                }
-                if !taken {
+                    let refused = self.refused_current(contact, key, &failed);
+                    let wired = Wired {
+                        stream,
+                        peer: key,
+                        dialed: true,
+                    };
+                    if live {
+                        self.offer(contact, address, wired);
+                    } else {
+                        // A key that is not the contact's brings no session of it.
+                        self.discard(contact, address, wired);
+                    }
+                    // It may have moved, and the word of that was lost.
+                    if let Some(old) = refused {
+                        self.follow(contact, old);
+                    }
                     self.recover(contact);
                 }
             }
