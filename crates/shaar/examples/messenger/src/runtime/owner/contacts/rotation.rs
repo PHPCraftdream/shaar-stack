@@ -72,6 +72,11 @@ impl KeyChanges {
         self.journal.is_some()
     }
 
+    /// The journal as it was last read.
+    pub(super) fn facts(&self) -> &[RotationFacts] {
+        &self.facts
+    }
+
     /// Why a command on a key change is refused when there is no journal.
     pub(super) fn refusal(&self) -> ErrorCode {
         if self.lost {
@@ -500,6 +505,8 @@ impl<E: Env> Owner<E> {
         self.note_admitted(served);
         // Also takes back what the advance admitted and the model does not allow.
         self.reconcile_keys();
+        // The offers are made now: the contacts that are here are told.
+        self.signal_offers();
         let unfinished = self.changes.unfinished(id);
         if let Some(advance) = self.changes.advances.get_mut(&id) {
             match done {

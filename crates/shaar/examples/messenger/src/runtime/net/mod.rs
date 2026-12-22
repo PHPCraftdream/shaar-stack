@@ -14,7 +14,10 @@ pub use sdk::{Directory, SdkHost, SdkNet};
 use std::future::Future;
 
 use shaar::identity::Identity;
-use shaar::{AccessError, AllowList, ControlError, PeerKey, RotatorError, SdkError, ServingState};
+use shaar::{
+    AccessError, AllowList, ControlError, PeerKey, RotatorError, SdkError, ServingState,
+    VerifiedRotation,
+};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, watch};
 
@@ -118,6 +121,26 @@ pub trait Host: Dialer + Send + Sync + 'static {
 
     /// Reopens admission.
     fn resume(&self) -> impl Future<Output = Result<(), ControlError>> + Send;
+
+    /// Asks the Server at `old`, under the key of this host, whether it moved. `Some` is an
+    /// offer whose proof passed every check. A network without key changes has none.
+    ///
+    /// cancel-safe: YES.
+    fn ask(
+        &self,
+        old: PeerKey,
+    ) -> impl Future<Output = Result<Option<VerifiedRotation>, SdkError>> + Send {
+        let _ = old;
+        std::future::ready(Ok(None))
+    }
+
+    /// Accepts an offer that [`Host::ask`] gave to a host of this key.
+    ///
+    /// cancel-safe: NO: the acceptance may be recorded; repeat the call.
+    fn accept(&self, offer: VerifiedRotation) -> impl Future<Output = Result<(), SdkError>> + Send {
+        let _ = offer;
+        std::future::ready(Err(SdkError::Closed))
+    }
 
     /// Stops and waits for everything the host started; all of its streams end.
     ///

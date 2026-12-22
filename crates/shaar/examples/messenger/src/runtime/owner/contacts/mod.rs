@@ -5,12 +5,15 @@
 //! Whom a host admits is said by [`Admission`](crate::core::rotation::Admission): the accepted
 //! contacts of its address and those a key change brings to it or keeps on it. What a host
 //! must not admit any more goes at once, so a block or a removal is answered when it is
-//! saved; an admission waits until the accept that is in force is saved.
+//! saved; an admission waits until the accept that is in force is saved. `follow` goes over
+//! to the key a contact offers.
 
 mod end;
+mod follow;
 mod rotation;
 mod start;
 
+pub(super) use follow::Follows;
 pub(super) use rotation::KeyChanges;
 
 use std::collections::{BTreeSet, HashMap};

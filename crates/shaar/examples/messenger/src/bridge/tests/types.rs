@@ -1,13 +1,13 @@
 //! Type-level guard: the public bridge surface carries no SDK secret type.
 
 use crate::bridge::{
-    Action, AddressId, AddressState, AddressView, AddressesView, Command, ContactId,
-    ContactMovedView, ContactState, ContactView, ContactsView, ConversationPage, DisplayName,
-    ErrorCode, Event, EventBody, Fingerprint, Grouping, MessageDirection, MessageId, MessageState,
-    MessageStateView, MessageText, MessageView, RequestId, RotationGroupStateView,
-    RotationGroupView, RotationId, RotationMemberView, RotationPreviewView, RotationProgress,
-    RotationStateView, RotationTargetCode, RotationWarning, RotationsView, ShareCodeText,
-    ShareCodeView, ShareImportedView, encode_command, encode_event,
+    Action, AddressId, AddressState, AddressView, AddressesView, Command, ContactFollowedView,
+    ContactId, ContactMovedView, ContactState, ContactView, ContactsView, ConversationPage,
+    DisplayName, ErrorCode, Event, EventBody, Fingerprint, FollowResult, Grouping,
+    MessageDirection, MessageId, MessageState, MessageStateView, MessageText, MessageView,
+    RequestId, RotationGroupStateView, RotationGroupView, RotationId, RotationMemberView,
+    RotationPreviewView, RotationProgress, RotationStateView, RotationTargetCode, RotationWarning,
+    RotationsView, ShareCodeText, ShareCodeView, ShareImportedView, encode_command, encode_event,
 };
 
 const SECRET_TYPES: &[&str] = &[
@@ -207,6 +207,7 @@ fn touch_event_body(body: &EventBody) -> &'static str {
         | EventBody::RotationPreview(_)
         | EventBody::Rotations(_)
         | EventBody::ContactMoved(_)
+        | EventBody::ContactFollowed(_)
         | EventBody::ShareCode(_)
         | EventBody::ShareImported(_)
         | EventBody::Error(_) => "event",
@@ -527,6 +528,11 @@ fn public_types_have_no_secret_fields_by_construction() {
         to_address_id: address_id.clone(),
         contact_id: contact_id.clone(),
     };
+    let contact_followed = ContactFollowedView {
+        address_id: address_id.clone(),
+        contact_id: contact_id.clone(),
+        result: FollowResult::Followed,
+    };
     let share_code_view = ShareCodeView {
         address_id: address_id.clone(),
         code: share_code.clone(),
@@ -544,6 +550,7 @@ fn public_types_have_no_secret_fields_by_construction() {
         Event::push(EventBody::RotationPreview(preview)),
         Event::push(EventBody::Rotations(rotations)),
         Event::push(EventBody::ContactMoved(contact_moved)),
+        Event::push(EventBody::ContactFollowed(contact_followed)),
         Event::answer(request_id.clone(), EventBody::ShareCode(share_code_view)),
         Event::push(EventBody::ShareImported(share_imported_view)),
         Event::answer_error(request_id.clone(), ErrorCode::UnknownAddress),

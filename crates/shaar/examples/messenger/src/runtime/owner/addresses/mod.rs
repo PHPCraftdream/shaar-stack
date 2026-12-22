@@ -5,7 +5,7 @@
 
 mod hosts;
 
-pub(super) use hosts::MAX_LIVE_ADDRESSES;
+pub(super) use hosts::{MAX_LIVE_ADDRESSES, ending};
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;

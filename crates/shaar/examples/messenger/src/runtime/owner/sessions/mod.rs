@@ -12,6 +12,7 @@
 mod confirm;
 mod dial;
 mod limits;
+mod rotate;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -418,7 +419,11 @@ impl<E: Env> Owner<E> {
             // Not offered again at once, which would spin: at a later event.
             ConversationEvent::NotQueued { id, error } => return self.refused(contact, id, error),
             // Nothing shows the peer's name yet.
-            ConversationEvent::PeerHello(_) => self.sessions.greeted(contact),
+            ConversationEvent::PeerHello(_) => {
+                self.sessions.greeted(contact);
+                self.signal_offer(contact);
+            }
+            ConversationEvent::KeyChange => self.offer_heard(contact),
             // The end of the session follows.
             ConversationEvent::PeerBye => self.sessions.parted(contact),
         }
@@ -444,6 +449,7 @@ impl<E: Env> Owner<E> {
         if !std::mem::take(&mut session.backlog) {
             return;
         }
+        self.signal_offer(contact);
         self.receipts_ready(contact);
         self.confirms_ready(contact);
         let talk = self.sessions.talks.get(&contact);

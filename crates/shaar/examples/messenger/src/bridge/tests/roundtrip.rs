@@ -1,14 +1,14 @@
 //! Byte-exact round trips of every command and event, and script escaping.
 
 use crate::bridge::{
-    Action, AddressId, AddressState, AddressView, AddressesView, Command, ContactId,
-    ContactMovedView, ContactState, ContactView, ContactsView, ConversationPage, DisplayName,
-    ErrorCode, Event, EventBody, Fingerprint, Grouping, MessageDirection, MessageId, MessageState,
-    MessageStateView, MessageText, MessageView, RequestId, RotationGroupStateView,
-    RotationGroupView, RotationId, RotationMemberView, RotationPreviewView, RotationProgress,
-    RotationStateView, RotationTargetCode, RotationWarning, RotationsView, ShareCodeText,
-    ShareCodeView, ShareImportedView, decode_command, decode_event, encode_command, encode_event,
-    escape_for_script,
+    Action, AddressId, AddressState, AddressView, AddressesView, Command, ContactFollowedView,
+    ContactId, ContactMovedView, ContactState, ContactView, ContactsView, ConversationPage,
+    DisplayName, ErrorCode, Event, EventBody, Fingerprint, FollowResult, Grouping,
+    MessageDirection, MessageId, MessageState, MessageStateView, MessageText, MessageView,
+    RequestId, RotationGroupStateView, RotationGroupView, RotationId, RotationMemberView,
+    RotationPreviewView, RotationProgress, RotationStateView, RotationTargetCode, RotationWarning,
+    RotationsView, ShareCodeText, ShareCodeView, ShareImportedView, decode_command, decode_event,
+    encode_command, encode_event, escape_for_script,
 };
 
 fn request_id() -> RequestId {
@@ -497,6 +497,14 @@ fn round_trips_the_events_of_a_key_change() {
                 contact_id: contact_id(),
             })),
             r#"{"type":"contact_moved","from_address_id":"a1","to_address_id":"a2","contact_id":"c1"}"#,
+        ),
+        (
+            Event::push(EventBody::ContactFollowed(ContactFollowedView {
+                address_id: address_id(),
+                contact_id: contact_id(),
+                result: FollowResult::RefusedOtherContact,
+            })),
+            r#"{"type":"contact_followed","address_id":"a1","contact_id":"c1","result":"refused_other_contact"}"#,
         ),
     ];
     for (event, expected) in cases {

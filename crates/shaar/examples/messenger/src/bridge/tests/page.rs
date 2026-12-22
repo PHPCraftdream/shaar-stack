@@ -273,6 +273,7 @@ fn the_page_handles_exactly_the_events_of_the_bridge() {
         .collect();
     let events = [
         "addresses",
+        "contact_followed",
         "contact_moved",
         "contacts",
         "conversation",
@@ -283,12 +284,7 @@ fn the_page_handles_exactly_the_events_of_the_bridge() {
         "share_code",
         "share_imported",
     ];
-    // Handled by the page already and sent by leaf 4.4, which adds it to the bridge: its
-    // merge moves this name into the list above.
-    let pending = "contact_followed";
-    let mut known = BTreeSet::from(events);
-    known.insert(pending);
-    assert_eq!(handled, known);
+    assert_eq!(handled, BTreeSet::from(events));
     for name in events {
         let refusal = decode_event(&format!(r#"{{"type":"{name}"}}"#));
         assert_eq!(refusal, Err(ErrorCode::MissingField), "{name}");

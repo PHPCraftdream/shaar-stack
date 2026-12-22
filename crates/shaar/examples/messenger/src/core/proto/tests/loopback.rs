@@ -253,6 +253,7 @@ async fn two_peers_exchange_hello_multilingual_text_and_resend_without_duplicate
             }
             ConversationEvent::Text(_) => panic!("A received an unexpected text"),
             ConversationEvent::PeerBye => panic!("A received an unexpected Bye"),
+            ConversationEvent::KeyChange => panic!("A received an unexpected KeyChange"),
             ConversationEvent::NotQueued { .. } => panic!("A command was refused unexpectedly"),
         }
     }

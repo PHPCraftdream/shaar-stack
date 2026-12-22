@@ -10,10 +10,10 @@ use std::fmt::Write;
 use shaar::{PeerKey, ServingState};
 
 use crate::bridge::{
-    self, AddressState, AddressView, AddressesView, ContactMovedView, ContactState, ContactView,
-    ContactsView, ErrorCode, Event, EventBody, Fingerprint, MAX_CONTACTS, MessageStateView,
-    RequestId, RotationGroupStateView, RotationMemberView, RotationProgress, RotationStateView,
-    RotationsView, encode_event,
+    self, AddressState, AddressView, AddressesView, ContactFollowedView, ContactMovedView,
+    ContactState, ContactView, ContactsView, ErrorCode, Event, EventBody, Fingerprint,
+    FollowResult, MAX_CONTACTS, MessageStateView, RequestId, RotationGroupStateView,
+    RotationMemberView, RotationProgress, RotationStateView, RotationsView, encode_event,
 };
 use crate::core::contacts::{Contact, ContactId, ContactPhase, TrustState};
 use crate::core::proto::MessageId;
@@ -21,6 +21,9 @@ use crate::core::state::{AddressId, CutState, Model};
 use crate::runtime::data::History;
 use crate::runtime::net::{Progress, Rotation};
 use crate::runtime::{MAX_QUEUED_ERRORS, MAX_QUEUED_REPLIES};
+
+/// Most notices of followed or refused key changes that wait for the page.
+const MAX_FOLLOW_NOTICES: usize = 16;
 
 /// One conversation as the page names it.
 pub(super) type Chat = (AddressId, ContactId);
@@ -74,6 +77,8 @@ pub(super) struct Output {
     pub(super) watched: BTreeSet<Chat>,
     /// Contacts that moved, each once, with the address the page knows it on.
     moved: VecDeque<(ContactId, AddressId, AddressId)>,
+    /// What came of the key changes of contacts. They outlive a reload of the page.
+    followed: VecDeque<ContactFollowedView>,
     /// The key changes changed.
     pub(super) rotations: bool,
     /// The key changes as last read.
@@ -168,6 +173,13 @@ impl Output {
                 *chat = new;
             }
         }
+        let (left, moved_to) = (bridge::AddressId::from(from), bridge::AddressId::from(to));
+        let id = bridge::ContactId::from(contact);
+        for notice in &mut self.followed {
+            if notice.address_id == left && notice.contact_id == id {
+                notice.address_id.clone_from(&moved_to);
+            }
+        }
         if !self.ready {
             return;
         }
@@ -175,6 +187,23 @@ impl Output {
             Some(held) => held.2 = to,
             None => self.moved.push_back((contact, from, to)),
         }
+    }
+
+    /// A contact was followed to its new key, or refused: the page is told.
+    pub(super) fn followed(
+        &mut self,
+        address: AddressId,
+        contact: ContactId,
+        result: FollowResult,
+    ) {
+        if self.followed.len() >= MAX_FOLLOW_NOTICES {
+            self.followed.pop_front();
+        }
+        self.followed.push_back(ContactFollowedView {
+            address_id: address.into(),
+            contact_id: contact.into(),
+            result,
+        });
     }
 
     /// Drops every mark of an address that is gone.
@@ -200,6 +229,7 @@ impl Output {
                 || !self.states.is_empty()
                 || !self.pages.is_empty()
                 || !self.moved.is_empty()
+                || !self.followed.is_empty()
                 || self.rotations
                 || !self.errors.is_empty())
     }
@@ -260,6 +290,10 @@ impl Output {
             return model
                 .address(address)
                 .map(|_| Event::push(contacts_body(model, address)));
+        }
+        // After the lists, which name the contact.
+        if let Some(notice) = self.followed.pop_front() {
+            return Some(Event::push(EventBody::ContactFollowed(notice)));
         }
         if std::mem::take(&mut self.rotations) {
             return Some(Event::push(rotations_body(model, &self.view)));

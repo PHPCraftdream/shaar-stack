@@ -5,14 +5,14 @@ use serde::ser::{Serialize, SerializeMap, Serializer};
 use crate::bridge::ErrorCode;
 use crate::bridge::codec::{Fields, WireValue, string_item};
 use crate::bridge::view::{
-    AddressId, AddressState, AddressView, AddressesView, ContactId, ContactMovedView, ContactState,
-    ContactView, ContactsView, ConversationPage, Fingerprint, MAX_ADDRESSES, MAX_CONTACTS,
-    MAX_PAGE_MESSAGES, MAX_ROTATION_CONTACTS, MAX_ROTATION_GROUPS, MAX_ROTATION_WARNINGS,
-    MAX_ROTATIONS, MessageDirection, MessageId, MessageState, MessageStateView, MessageText,
-    MessageView, RequestId, RotationGroupStateView, RotationGroupView, RotationId,
-    RotationMemberView, RotationPreviewView, RotationProgress, RotationStateView,
-    RotationTargetCode, RotationWarning, RotationsView, ShareCodeText, ShareCodeView,
-    ShareImportedView, parse_display_name,
+    AddressId, AddressState, AddressView, AddressesView, ContactFollowedView, ContactId,
+    ContactMovedView, ContactState, ContactView, ContactsView, ConversationPage, Fingerprint,
+    FollowResult, MAX_ADDRESSES, MAX_CONTACTS, MAX_PAGE_MESSAGES, MAX_ROTATION_CONTACTS,
+    MAX_ROTATION_GROUPS, MAX_ROTATION_WARNINGS, MAX_ROTATIONS, MessageDirection, MessageId,
+    MessageState, MessageStateView, MessageText, MessageView, RequestId, RotationGroupStateView,
+    RotationGroupView, RotationId, RotationMemberView, RotationPreviewView, RotationProgress,
+    RotationStateView, RotationTargetCode, RotationWarning, RotationsView, ShareCodeText,
+    ShareCodeView, ShareImportedView, parse_display_name,
 };
 
 /// One message from the core to the page.
@@ -44,6 +44,8 @@ pub enum EventBody {
     Rotations(RotationsView),
     /// A contact moved to another address.
     ContactMoved(ContactMovedView),
+    /// A contact changed its key, and it was followed or refused.
+    ContactFollowed(ContactFollowedView),
     /// The share code of one address.
     ShareCode(ShareCodeView),
     /// The validated result of a share code import.
@@ -125,6 +127,12 @@ impl Serialize for Event {
                 map.serialize_entry("from_address_id", &view.from_address_id)?;
                 map.serialize_entry("to_address_id", &view.to_address_id)?;
                 map.serialize_entry("contact_id", &view.contact_id)?;
+            }
+            EventBody::ContactFollowed(view) => {
+                map.serialize_entry("type", "contact_followed")?;
+                map.serialize_entry("address_id", &view.address_id)?;
+                map.serialize_entry("contact_id", &view.contact_id)?;
+                map.serialize_entry("result", &view.result)?;
             }
             EventBody::ShareCode(view) => {
                 map.serialize_entry("type", "share_code")?;
@@ -224,6 +232,18 @@ pub(crate) fn event_from_wire(value: WireValue) -> Result<Event, ErrorCode> {
                 from_address_id: AddressId::from_string(fields.take_string("from_address_id")?)?,
                 to_address_id: AddressId::from_string(fields.take_string("to_address_id")?)?,
                 contact_id: ContactId::from_string(fields.take_string("contact_id")?)?,
+            })
+        }
+        "contact_followed" => {
+            fields.deny_unknown(&["address_id", "contact_id", "result"])?;
+            let address_id = AddressId::from_string(fields.take_string("address_id")?)?;
+            let contact_id = ContactId::from_string(fields.take_string("contact_id")?)?;
+            let result = FollowResult::from_code(&fields.take_string("result")?)
+                .ok_or(ErrorCode::InvalidField)?;
+            EventBody::ContactFollowed(ContactFollowedView {
+                address_id,
+                contact_id,
+                result,
             })
         }
         "share_code" => {
@@ -472,6 +492,7 @@ pub(crate) fn validate_event(event: &Event) -> Result<(), ErrorCode> {
             }
         }
         EventBody::ContactMoved(_)
+        | EventBody::ContactFollowed(_)
         | EventBody::MessageState(_)
         | EventBody::ShareCode(_)
         | EventBody::ShareImported(_)
