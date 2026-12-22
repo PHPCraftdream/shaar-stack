@@ -1,47 +1,42 @@
-//! The live sessions of the contacts: the walks that dial them, the streams their hosts
-//! admit, the one task of each live stream and when to dial again.
+//! The live sessions of the contacts: the streams their hosts admit or their walks bring,
+//! and the one task of each live stream. See `dial` for when a contact is dialed.
 //!
 //! A contact has at most one session task, and one walk or release, at a time. Its
 //! conversation (outbox and window of seen ids) moves into the task and back. Of two streams
-//! of one contact the newer wins when one side dialed both; else the one the smaller key
-//! dialed, so both ends keep the same stream.
+//! of one contact one is kept by a fixed order (see `replaces`), whatever the order they
+//! come in.
 //!
 //! A peer's text is acknowledged only once its record is durable (see `confirm`): a crash
 //! before that leaves it with its sender, which sends it again.
 
 mod confirm;
+mod dial;
+mod limits;
 mod state;
 #[cfg(test)]
 mod tests;
 
 use std::collections::HashSet;
-use std::time::Duration;
 
-use shaar::{PeerKey, ServingState};
+use shaar::PeerKey;
 use tokio::sync::{mpsc, oneshot};
-use tokio::time::Instant;
 
+pub(super) use self::limits::GOODBYE_BOUND;
+use self::limits::SESSION_COMMANDS;
 pub(super) use self::state::SessionsState;
 use self::state::{Dial, Session, Wired};
 use super::{Env, Owner};
 use crate::bridge::ErrorCode;
 use crate::core::DisplayName;
-use crate::core::contacts::{Contact, ContactId, TrustState};
+use crate::core::contacts::{Contact, ContactId, ContactKeys, TrustState};
 use crate::core::proto::{
-    Connected, Conversation, ConversationError, ConversationEvent, DEDUP_WINDOW, Dialer,
-    DriverCommand, MAX_OUTBOX_MESSAGES, MessageId, RETRY_FIRST, TimestampHint, WalkError,
-    connect_contact,
+    Conversation, ConversationError, ConversationEvent, DriverCommand, MessageId, TimestampHint,
 };
 use crate::core::state::AddressId;
 use crate::runtime::data::Entry;
 use crate::runtime::link::{self, Note, SessionId};
 use crate::runtime::net::{Inbound, Net};
 
-/// Longest wait at shutdown for the goodbyes of all sessions before they are cut.
-pub(super) const GOODBYE_BOUND: Duration = Duration::from_secs(4);
-/// One hand-over never finds the channel of a new session full: 256 outbox texts, 512 read
-/// marks, 512 confirmations and the goodbye are 1281 commands, and 1288 fit.
-const SESSION_COMMANDS: usize = MAX_OUTBOX_MESSAGES + 2 * DEDUP_WINDOW + 8;
 /// The name sent to every contact; never the label of an address, which is the user's note.
 const OWN_NAME: &str = "Shaar";
 
@@ -75,61 +70,6 @@ impl<E: Env> Owner<E> {
         match note {
             Note::Event(id, event) => self.on_event(id, event),
             Note::Ended(id, conversation) => self.session_ended(id, Some(conversation)),
-        }
-    }
-
-    /// The time of [`SessionsState::next_due`] has come. Only waiting texts are retried.
-    pub(super) fn on_due(&mut self) {
-        let now = Instant::now();
-        while self.sessions.next_due().is_some_and(|due| due <= now) {
-            let Some((_, contact)) = self.sessions.dues.pop_first() else {
-                break;
-            };
-            if let Some(talk) = self.sessions.talks.get_mut(&contact) {
-                talk.due = None;
-            }
-            if self.pending_texts(contact).next().is_some() {
-                self.wake_talk(contact);
-            }
-        }
-    }
-
-    /// A contact may have to be dialed: accepted, opened, with a new text or with a retry
-    /// due. A live session needs nothing from this.
-    pub(super) fn wake_talk(&mut self, contact: ContactId) {
-        let Some(address) = self.reachable(contact) else {
-            return;
-        };
-        if !self.is_open(address) {
-            return;
-        }
-        if let Some(talk) = self.sessions.talks.get_mut(&contact) {
-            if talk.session.as_ref().is_some_and(|session| !session.ending) {
-                return;
-            }
-            if talk.session.is_some() || !matches!(talk.dial, Dial::Idle) {
-                talk.again = true;
-                return;
-            }
-            // A retry is pending: a trigger does not hasten it.
-            if talk.due.is_some_and(|due| due > Instant::now()) {
-                return;
-            }
-        }
-        self.walk(contact, address);
-    }
-
-    /// An address may be open now: its accepted contacts may have to be dialed.
-    pub(super) fn wake_address(&mut self, address: AddressId) {
-        // The policy leaf bounds the walks and the lanes of one address.
-        let accepted: Vec<ContactId> = self
-            .model
-            .contacts_of(address)
-            .filter(|found| found.trust() == TrustState::Accepted)
-            .map(Contact::id)
-            .collect();
-        for contact in accepted {
-            self.wake_talk(contact);
         }
     }
 
@@ -179,11 +119,15 @@ impl<E: Env> Owner<E> {
         }
     }
 
-    /// The host of an address is about to be asked to stop: walks are cancelled and
-    /// sessions say goodbye.
+    /// The host of an address is about to be asked to stop: walks are cancelled, sessions
+    /// say goodbye and nobody waits for a place any more.
     pub(super) fn leave_address(&mut self, address: AddressId) {
         let sessions = &mut self.sessions;
         sessions.identities.remove(&address);
+        let mut line = sessions.lines.get_mut(&address);
+        if let Some(line) = &mut line {
+            line.waiting.clear();
+        }
         let here = sessions
             .talks
             .iter_mut()
@@ -193,24 +137,31 @@ impl<E: Env> Owner<E> {
                 sessions.dues.remove(&(due, contact));
             }
             talk.cancel_walk();
-            talk.again = false;
+            talk.forget_attempts();
+            talk.queued = false;
             // A dialed one ends at the join of the host.
-            talk.offered = None;
+            if talk.offered.take().is_some_and(|wired| wired.dialed)
+                && std::mem::take(&mut talk.lane)
+                && let Some(line) = &mut line
+            {
+                line.lanes = line.lanes.saturating_sub(1);
+            }
             if let Some(session) = &mut talk.session {
                 session.say_bye();
             }
         }
     }
 
-    /// A contact was blocked: its walk, session and dialed lane end; its conversation and
-    /// outbox stay.
+    /// A contact was blocked: its walk, session, dialed lane and place in line end; its
+    /// conversation and outbox stay.
     pub(super) fn hush_talk(&mut self, contact: ContactId) {
         self.sessions.set_due(contact, None);
+        self.sessions.unqueue(contact);
         let Some(talk) = self.sessions.talks.get_mut(&contact) else {
             return;
         };
         talk.cancel_walk();
-        talk.again = false;
+        talk.forget_attempts();
         // The lane of a dialed session is freed when the session has ended.
         if let Some(session) = &mut talk.session {
             session.cut();
@@ -232,101 +183,33 @@ impl<E: Env> Owner<E> {
         self.settle_talk(contact);
     }
 
-    /// The address of a contact that may have a session now: accepted and saved so, on a
-    /// host that is not stopping.
-    fn reachable(&self, contact: ContactId) -> Option<AddressId> {
-        if self.sessions.stopped {
-            return None;
-        }
-        let found = self.model.contact(contact)?;
-        let address = found.address();
-        (found.trust() == TrustState::Accepted
-            && !self.contacts.awaits_save(contact)
-            && self.lifecycle.hosts.contains_key(&address))
-        .then_some(address)
-    }
-
-    /// Whether an address is open for dialing. A start in flight shows as `Starting` until
-    /// its host is resumed or stays paused; any pause after that leaves the address open.
-    fn is_open(&self, address: AddressId) -> bool {
-        self.model.address(address).is_some_and(|found| {
-            matches!(
-                found.serving(),
-                ServingState::Serving | ServingState::Paused
-            )
-        })
-    }
-
-    /// Dials the keys of a contact on a spawned call.
-    fn walk(&mut self, contact: ContactId, address: AddressId) {
-        let Some(host) = self.lifecycle.hosts.get(&address).cloned() else {
-            return;
-        };
-        let Some(found) = self.model.contact(contact) else {
-            return;
-        };
-        let order = found.keys().dial_order();
-        let (stop, stopped) = oneshot::channel();
-        self.sessions.talk(contact, address).dial = Dial::Walking(Some(stop));
-        self.sessions.set_due(contact, None);
-        self.spawn_or(
-            async move {
-                let outcome = connect_contact(host.as_ref(), &order, stopped).await;
-                drop(host);
-                Some(outcome)
-            },
-            || None,
-            move |owner: &mut Self, outcome| owner.walked(contact, address, outcome),
-        );
-    }
-
-    fn walked(
-        &mut self,
-        contact: ContactId,
-        address: AddressId,
-        outcome: Option<Result<Connected<StreamOf<E>>, WalkError>>,
-    ) {
-        if let Some(talk) = self.sessions.talks.get_mut(&contact) {
-            talk.dial = Dial::Idle;
-        }
-        match outcome {
-            Some(Ok(Connected { key, stream, .. })) => {
-                let wired = Wired {
-                    stream,
-                    peer: key,
-                    dialed: true,
-                };
-                self.offer(contact, address, wired);
-            }
-            Some(Err(WalkError::Cancelled { .. })) => {}
-            // The policy leaf tells the failures apart and lets the delay grow.
-            Some(Err(_)) => self.schedule(contact),
-            // The walk panicked.
-            None => {
-                self.output.error(ErrorCode::Internal);
-                self.schedule(contact);
-            }
-        }
-        self.join_if_idle(address);
-        self.settle_talk(contact);
-    }
-
     /// Takes a new stream of a contact: runs it, keeps it until the session it replaces has
     /// ended, or drops it.
     fn offer(&mut self, contact: ContactId, address: AddressId, wired: Wired<StreamOf<E>>) {
+        let reachable = self.reachable(contact) == Some(address);
         let own = self.model.address(address).map(|found| found.key());
-        let (Some(own), true) = (own, self.reachable(contact) == Some(address)) else {
+        let keys = self.model.contact(contact).map(Contact::keys);
+        let (Some(own), Some(keys), true) = (own, keys, reachable) else {
             return self.discard(contact, address, wired);
+        };
+        let shape = |peer, dialed| Shape {
+            peer,
+            rank: rank(keys, peer),
+            dialed,
         };
         let talk = self.sessions.talk(contact, address);
         let current = match (&talk.offered, &talk.session) {
-            (Some(offered), _) => Some((offered.peer, offered.dialed)),
-            (None, Some(session)) if !session.ending => Some((session.peer, session.dialed)),
+            (Some(offered), _) => Some(shape(offered.peer, offered.dialed)),
+            (None, Some(session)) if !session.ending => Some(shape(session.peer, session.dialed)),
             _ => None,
         };
-        let new = (wired.peer, wired.dialed);
+        let new = shape(wired.peer, wired.dialed);
         if current.is_some_and(|current| !replaces(own, new, current)) {
             return self.discard(contact, address, wired);
+        }
+        // A walk could only bring a stream that loses to this one: it is called off.
+        if !new.dialed && new.rank == 0 && own > new.peer {
+            talk.cancel_walk();
         }
         let replaced = talk.offered.replace(wired);
         let running = talk.session.is_some();
@@ -350,36 +233,8 @@ impl<E: Env> Owner<E> {
         } = wired;
         drop(stream);
         if dialed {
-            self.release(contact, address, peer);
+            self.release(contact, address, vec![peer]);
         }
-    }
-
-    /// Frees the lane of a dialed key on a spawned call.
-    fn release(&mut self, contact: ContactId, address: AddressId, key: PeerKey) {
-        // A host that is down ends its dialed streams at its join.
-        let Some(host) = self.lifecycle.hosts.get(&address).cloned() else {
-            return;
-        };
-        self.sessions.talk(contact, address).dial = Dial::Releasing;
-        self.spawn_or(
-            async move {
-                // It fails only on a host that is ending, which frees its lanes itself.
-                let _ = host.release(key).await;
-                drop(host);
-                true
-            },
-            || false,
-            move |owner: &mut Self, returned| {
-                if !returned {
-                    owner.output.error(ErrorCode::Internal);
-                }
-                if let Some(talk) = owner.sessions.talks.get_mut(&contact) {
-                    talk.dial = Dial::Idle;
-                }
-                owner.join_if_idle(address);
-                owner.settle_talk(contact);
-            },
-        );
     }
 
     /// Starts the task of the offered stream on the contact's conversation, which first
@@ -433,10 +288,12 @@ impl<E: Env> Owner<E> {
         self.sessions.started += 1;
         let epoch = self.sessions.started;
         self.sessions.set_due(contact, None);
+        self.sessions.unqueue(contact);
         let Some(talk) = self.sessions.talks.get_mut(&contact) else {
             return;
         };
         talk.again = false;
+        talk.wanted = false;
         talk.session = Some(Session {
             epoch,
             commands,
@@ -444,6 +301,7 @@ impl<E: Env> Owner<E> {
             peer: wired.peer,
             dialed: wired.dialed,
             ending: false,
+            greeted: false,
             handed,
             backlog,
         });
@@ -484,8 +342,10 @@ impl<E: Env> Owner<E> {
             ConversationEvent::Read(message) => self.peer_read(contact, message),
             // Not offered again at once, which would spin: at a later event.
             ConversationEvent::NotQueued { id, error } => return self.refused(contact, id, error),
-            // Nothing shows the peer's name yet; the end of a session follows a Bye.
-            ConversationEvent::PeerHello(_) | ConversationEvent::PeerBye => {}
+            // Nothing shows the peer's name yet.
+            ConversationEvent::PeerHello(_) => self.sessions.greeted(contact),
+            // The end of the session follows.
+            ConversationEvent::PeerBye => {}
         }
         self.top_up(contact);
     }
@@ -549,31 +409,21 @@ impl<E: Env> Owner<E> {
             *count = count.saturating_sub(1);
         }
         if session.dialed {
-            self.release(contact, address, session.peer);
+            self.release(contact, address, vec![session.peer]);
         }
         // What waited while the session was ending.
         self.confirms_ready(contact);
         if replaced {
             self.start_session(contact);
+        } else if !session.ending && session.greeted {
+            self.lost(contact);
         } else if !session.ending {
-            self.schedule(contact);
+            self.failed(contact, false);
         }
         // A stopping host waits for the last goodbye.
         self.stop_host(address);
         self.settle_talk(contact);
-    }
-
-    /// The next automatic dial, which happens only if texts still wait then.
-    fn schedule(&mut self, contact: ContactId) {
-        if self.reachable(contact).is_none() {
-            return;
-        }
-        let talk = self.sessions.talks.get(&contact);
-        if talk.is_some_and(|talk| talk.session.is_none()) {
-            // The policy leaf lets the delay grow with the failures.
-            let due = Instant::now() + RETRY_FIRST;
-            self.sessions.set_due(contact, Some(due));
-        }
+        self.fill_places(address);
     }
 
     /// Once nothing runs for a contact: forgets a removed one, or wakes one that was woken
@@ -587,6 +437,8 @@ impl<E: Env> Owner<E> {
         }
         if talk.gone {
             self.sessions.set_due(contact, None);
+            self.sessions.unqueue(contact);
+            self.sessions.free_lane(contact);
             self.sessions.talks.remove(&contact);
         } else if std::mem::take(&mut talk.again) {
             self.wake_talk(contact);
@@ -602,9 +454,35 @@ fn text_command(entry: &Entry) -> DriverCommand {
     }
 }
 
-/// Whether a new stream takes the place of the current one; each is the contact's key at
-/// the far end and whether we dialed it.
-fn replaces(own: PeerKey, new: (PeerKey, bool), current: (PeerKey, bool)) -> bool {
-    // The keys differ only while the contact changes its key: then the newer is taken.
-    new.1 == current.1 || new.0 != current.0 || new.1 == (own < new.0)
+/// A stream as the order between two streams of one contact sees it.
+#[derive(Clone, Copy)]
+struct Shape {
+    /// The contact's key at its far end.
+    peer: PeerKey,
+    /// The place of that key in the order of dialing: the current one first.
+    rank: usize,
+    dialed: bool,
+}
+
+/// The place of `peer` in [`ContactKeys::dial_order`].
+fn rank(keys: &ContactKeys, peer: PeerKey) -> usize {
+    if peer == keys.current() {
+        return 0;
+    }
+    let newest_first = keys.keys().iter().rev();
+    let others = newest_first.filter(|&&key| key != keys.current());
+    1 + others.take_while(|&&key| key != peer).count()
+}
+
+/// Whether a new stream takes the place of the current one.
+///
+/// Under two keys of a contact are two addresses of the peer, each of which sees only its
+/// own stream: we alone choose, by the rank of the key, so that the loser's next dial does
+/// not take the place back. Under one key both ends see both streams and must choose alike:
+/// the newer when one side dialed both, else the one the smaller key dialed.
+fn replaces(own: PeerKey, new: Shape, current: Shape) -> bool {
+    if new.peer != current.peer {
+        return new.rank < current.rank;
+    }
+    new.dialed == current.dialed || new.dialed == (own < new.peer)
 }

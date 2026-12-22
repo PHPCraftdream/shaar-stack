@@ -31,8 +31,9 @@ struct Live<H> {
 enum Stage<H> {
     /// The key is being loaded or the host started; `stop` once that is no longer wanted.
     Starting { stop: bool },
-    /// The host is in `hosts`; `toggling` while a pause or resume runs.
-    Up { toggling: bool },
+    /// The host is in `hosts`. The pause or resume numbered `toggle` is the latest one, and
+    /// while `busy` another is refused; a start's resume is busy only until the host opens.
+    Up { toggle: u64, busy: bool },
     /// The host was asked to stop and is joined once nothing else holds it; `ended` when it
     /// began to end on its own.
     Stopping { host: Option<Arc<H>>, ended: bool },
@@ -51,6 +52,8 @@ pub(super) struct Lifecycle<N: Net> {
     live: HashMap<AddressId, Live<N::Host>>,
     /// Starts made so far.
     starts: u64,
+    /// Likewise for pauses and resumes.
+    toggles: u64,
     inbound: mpsc::Sender<Inbound<N::Stream>>,
 }
 
@@ -63,6 +66,7 @@ impl<N: Net> Lifecycle<N> {
             hosts: HashMap::new(),
             live: HashMap::new(),
             starts: 0,
+            toggles: 0,
             inbound,
         }
     }

@@ -2,6 +2,7 @@
 
 use super::super::confirm::Unconfirmed;
 use super::*;
+use crate::core::proto::DEDUP_WINDOW;
 
 fn release(owner: &mut Owner<Seams>) {
     let durable = owner.journal.durable();
@@ -61,6 +62,82 @@ async fn an_ending_session_keeps_the_confirmation_for_its_conversation() {
     }
     assert!(matches!(held.next_outbound(), Some(Frame::Hello(_))));
     assert_eq!(held.next_outbound(), Some(Frame::Received(mid(1))));
+}
+
+#[tokio::test]
+async fn a_text_dropped_by_a_block_arrives_again_after_the_accept() {
+    let mut owner = owner_with(Vec::new()).await;
+    let _inbox = session(&mut owner, 8);
+    let block = Action::ContactBlock {
+        address_id: HOME.into(),
+        contact_id: BOB.into(),
+    };
+    command(&mut owner, block);
+    // It arrived before the session ended.
+    report(&mut owner, ConversationEvent::Text(message(1)));
+    assert!(owner.history.entry(TALK, mid(1)).is_none());
+    let id = SessionId {
+        contact: BOB,
+        epoch: 1,
+    };
+    owner.on_note(Note::Ended(id, received(1)));
+    let accept = Action::ContactAccept {
+        address_id: HOME.into(),
+        contact_id: BOB.into(),
+    };
+    command(&mut owner, accept);
+
+    // The sender, never told, sends it again on the next stream.
+    let talk = owner.sessions.talks.get_mut(&BOB).expect("the talk stays");
+    let held = talk.conversation.as_mut().expect("it is kept");
+    held.connect().expect("it is offline");
+    held.receive(hello()).expect("the frame is allowed");
+    let Ok(Some(again)) = held.receive(arrived(1)) else {
+        panic!("the text is delivered again");
+    };
+    held.disconnect();
+    let mut inbox = session(&mut owner, 8);
+    report(&mut owner, again);
+    release(&mut owner);
+    assert_eq!(owner.history.entries(TALK).count(), 1);
+    assert_eq!(taken(&mut inbox), [stored(1)]);
+}
+
+#[tokio::test]
+async fn a_text_read_before_its_sender_came_back_is_marked_again() {
+    let mut history = History::default();
+    let records = history
+        .insert_incoming(TALK, mid(1), 0, body())
+        .into_iter()
+        .collect();
+    let mut owner = owner_with(records).await;
+    let read = Action::ConversationRead {
+        address_id: HOME.into(),
+        contact_id: BOB.into(),
+        message_id: mid(1).into(),
+    };
+    command(&mut owner, read);
+    // A new conversation, which does not know the text, takes the mark and drops it.
+    assert_eq!(owner.next_receipt(BOB), Some(mid(1)));
+
+    let mut inbox = session(&mut owner, 8);
+    report(&mut owner, ConversationEvent::Text(message(1)));
+    release(&mut owner);
+    assert_eq!(
+        taken(&mut inbox),
+        [DriverCommand::MarkRead(mid(1)), stored(1)]
+    );
+}
+
+#[tokio::test]
+async fn an_id_of_one_of_ours_is_not_confirmed() {
+    let mut owner = owner_with(Vec::new()).await;
+    let mut inbox = session(&mut owner, 8);
+    send(&mut owner, 1);
+    assert_eq!(taken(&mut inbox), [text(1)]);
+    report(&mut owner, ConversationEvent::Text(message(1)));
+    release(&mut owner);
+    assert!(taken(&mut inbox).is_empty());
 }
 
 #[test]

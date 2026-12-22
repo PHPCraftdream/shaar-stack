@@ -8,6 +8,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 use super::confirm::Unconfirmed;
+use super::limits::{MAX_LANES, MAX_WALKS};
 use crate::core::contacts::ContactId;
 use crate::core::proto::{Conversation, DEDUP_WINDOW, DriverCommand, MessageId};
 use crate::core::state::AddressId;
@@ -33,6 +34,8 @@ pub(super) struct Session {
     pub(super) dialed: bool,
     /// The owner is ending it: it gets nothing more and its end starts no retry.
     pub(super) ending: bool,
+    /// The peer's Hello has arrived.
+    pub(super) greeted: bool,
     /// The pending texts its conversation holds.
     pub(super) handed: HashSet<MessageId>,
     /// Something did not fit: hand over again at a later event.
@@ -71,7 +74,18 @@ pub(super) struct Talk<S> {
     /// A stream that waits for the conversation of the session it replaces.
     pub(super) offered: Option<Wired<S>>,
     pub(super) dial: Dial,
+    /// When to dial by itself, if texts wait or it is `wanted`.
     pub(super) due: Option<Instant>,
+    /// Dial at `due` also with nothing to send: a session was lost or asked for.
+    pub(super) wanted: bool,
+    /// Attempts in a row that brought no Hello.
+    pub(super) failures: u32,
+    /// No trigger dials sooner.
+    pub(super) not_before: Option<Instant>,
+    /// A dialed key of this contact is not yet freed.
+    pub(super) lane: bool,
+    /// It waits in line for a place to dial.
+    pub(super) queued: bool,
     /// Stored texts whose sender no session has been told of, oldest first.
     pub(super) confirms: VecDeque<MessageId>,
     /// Woken while something was in the way: wake it again once that ends.
@@ -89,6 +103,11 @@ impl<S> Talk<S> {
             offered: None,
             dial: Dial::Idle,
             due: None,
+            wanted: false,
+            failures: 0,
+            not_before: None,
+            lane: false,
+            queued: false,
             confirms: VecDeque::new(),
             again: false,
             gone: false,
@@ -108,6 +127,25 @@ impl<S> Talk<S> {
             stop.take();
         }
     }
+
+    /// The next trigger dials at once.
+    pub(super) fn forget_attempts(&mut self) {
+        self.again = false;
+        self.wanted = false;
+        self.failures = 0;
+        self.not_before = None;
+    }
+}
+
+/// The places of one address.
+#[derive(Default)]
+pub(super) struct Line {
+    /// Walks in flight.
+    pub(super) walks: usize,
+    /// Contacts that hold a lane.
+    pub(super) lanes: usize,
+    /// Contacts waiting for a place, first come first; each is `queued`.
+    pub(super) waiting: VecDeque<ContactId>,
 }
 
 /// What the owner keeps about sessions.
@@ -116,6 +154,7 @@ pub(in crate::runtime::owner) struct SessionsState<S: Wire> {
     /// The identity of every address whose host is up, for the cards of its conversations.
     pub(super) identities: HashMap<AddressId, Identity>,
     pub(super) talks: HashMap<ContactId, Talk<S>>,
+    pub(super) lines: HashMap<AddressId, Line>,
     /// Session tasks of each address that have not ended.
     pub(super) running: HashMap<AddressId, usize>,
     /// The retry times, earliest first; each is also in its talk.
@@ -134,6 +173,7 @@ impl<S: Wire> SessionsState<S> {
             notes,
             identities: HashMap::new(),
             talks: HashMap::new(),
+            lines: HashMap::new(),
             running: HashMap::new(),
             dues: BTreeSet::new(),
             unconfirmed: Unconfirmed::default(),
@@ -188,6 +228,78 @@ impl<S: Wire> SessionsState<S> {
         self.talks
             .entry(contact)
             .or_insert_with(|| Talk::new(address))
+    }
+
+    /// The peer of the contact's session has said Hello.
+    pub(super) fn greeted(&mut self, contact: ContactId) {
+        if let Some(talk) = self.talks.get_mut(&contact)
+            && let Some(session) = &mut talk.session
+        {
+            session.greeted = true;
+            talk.failures = 0;
+            talk.not_before = None;
+        }
+    }
+
+    /// Whether the address may start one more walk.
+    pub(super) fn has_place(&self, address: AddressId) -> bool {
+        self.lines
+            .get(&address)
+            .is_none_or(|line| line.walks < MAX_WALKS && line.lanes < MAX_LANES)
+    }
+
+    /// A walk takes a place among the walks and, for its contact, a lane.
+    pub(super) fn walk_began(&mut self, contact: ContactId, address: AddressId) {
+        let line = self.lines.entry(address).or_default();
+        line.walks += 1;
+        if let Some(talk) = self.talks.get_mut(&contact)
+            && !std::mem::replace(&mut talk.lane, true)
+        {
+            line.lanes += 1;
+        }
+    }
+
+    pub(super) fn walk_over(&mut self, address: AddressId) {
+        if let Some(line) = self.lines.get_mut(&address) {
+            line.walks = line.walks.saturating_sub(1);
+        }
+    }
+
+    /// The contact holds no dialed key any more.
+    pub(super) fn free_lane(&mut self, contact: ContactId) {
+        if let Some(talk) = self.talks.get_mut(&contact)
+            && std::mem::take(&mut talk.lane)
+            && let Some(line) = self.lines.get_mut(&talk.address)
+        {
+            line.lanes = line.lanes.saturating_sub(1);
+        }
+    }
+
+    pub(super) fn queue(&mut self, contact: ContactId) {
+        if let Some(talk) = self.talks.get_mut(&contact)
+            && !std::mem::replace(&mut talk.queued, true)
+        {
+            let line = self.lines.entry(talk.address).or_default();
+            line.waiting.push_back(contact);
+        }
+    }
+
+    pub(super) fn unqueue(&mut self, contact: ContactId) {
+        if let Some(talk) = self.talks.get_mut(&contact)
+            && std::mem::take(&mut talk.queued)
+            && let Some(line) = self.lines.get_mut(&talk.address)
+        {
+            line.waiting.retain(|&waiting| waiting != contact);
+        }
+    }
+
+    /// Takes the contact that has waited longest for a place of the address.
+    pub(super) fn next_waiting(&mut self, address: AddressId) -> Option<ContactId> {
+        let contact = self.lines.get_mut(&address)?.waiting.pop_front()?;
+        if let Some(talk) = self.talks.get_mut(&contact) {
+            talk.queued = false;
+        }
+        Some(contact)
     }
 
     /// The session of a contact that still takes commands.

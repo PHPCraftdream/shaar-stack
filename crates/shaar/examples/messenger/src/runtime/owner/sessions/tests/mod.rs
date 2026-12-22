@@ -7,10 +7,13 @@ mod panics;
 
 use std::sync::Arc;
 
-use shaar::AllowList;
 use shaar::identity::Identity;
+use shaar::network::{ForwardError, NetworkError};
+use shaar::startup::facade::PeerError;
+use shaar::{AllowList, SdkError, ServingState};
 use tokio::sync::watch;
 
+use super::dial::hopeless;
 use super::*;
 use crate::bridge::{self, Action, Command as PageCommand, RequestId, encode_command};
 use crate::core::contacts::{ConversationId, KeyLabel};
@@ -28,6 +31,11 @@ const HOME: AddressId = AddressId::new(1);
 /// Accepted; its conversation has the same number.
 const BOB: ContactId = ContactId::new(1);
 const TALK: ConversationId = ConversationId::new(1);
+
+async fn bounded<T>(step: impl Future<Output = T>) -> T {
+    let step = tokio::time::timeout(std::time::Duration::from_secs(20), step);
+    step.await.expect("the step ends in time")
+}
 
 fn identity(seed: u8) -> Identity {
     Identity::from_seed([seed; 32])
@@ -112,6 +120,7 @@ fn session(owner: &mut Owner<Seams>, room: usize) -> mpsc::Receiver<DriverComman
         peer: PeerKey::of(&identity(0x72)),
         dialed: false,
         ending: false,
+        greeted: false,
         handed: HashSet::new(),
         backlog: false,
     });
@@ -289,9 +298,9 @@ async fn what_the_driver_never_took_goes_to_the_next_stream() {
     }
     assert!(!task.is_finished(), "a reserved place is waited for");
     drop(place.send(DriverCommand::MarkRead(mid(1))));
-    task.await.expect("the session ends");
+    bounded(task).await.expect("the session ends");
 
-    let Some(Note::Ended(ended, mut back)) = reported.recv().await else {
+    let Some(Note::Ended(ended, mut back)) = bounded(reported.recv()).await else {
         panic!("the session reports its end");
     };
     assert_eq!(ended, id);
@@ -318,11 +327,8 @@ async fn a_start_in_flight_is_not_dialed_from_and_a_pause_left_behind_is() {
     apply(&mut owner, serving(ServingState::Starting));
     let (sender, _inbound) = mpsc::channel(1);
     let inbox = Inbox::new(HOME, sender);
-    let started = owner
-        .lifecycle
-        .net
-        .start(identity(0x75), AllowList::empty(), true, inbox)
-        .await;
+    let net = Arc::clone(&owner.lifecycle.net);
+    let started = bounded(net.start(identity(0x75), AllowList::empty(), true, inbox)).await;
     let host = Arc::new(started.expect("the host starts"));
     owner.lifecycle.hosts.insert(HOME, host);
 
@@ -334,6 +340,10 @@ async fn a_start_in_flight_is_not_dialed_from_and_a_pause_left_behind_is() {
     assert_eq!(owner.calls.len(), 1, "one walk");
 }
 
+fn shape(peer: PeerKey, rank: usize, dialed: bool) -> Shape {
+    Shape { peer, rank, dialed }
+}
+
 #[test]
 fn both_ends_keep_the_same_stream_in_either_order() {
     let key = |seed| PeerKey::of(&identity(seed));
@@ -342,14 +352,87 @@ fn both_ends_keep_the_same_stream_in_either_order() {
     let [small, large] = keys;
     // Each end sees the stream the smaller key dialed and the one the larger key dialed.
     for (own, of_small, of_large) in [
-        (small, (large, true), (large, false)),
-        (large, (small, false), (small, true)),
+        (small, shape(large, 0, true), shape(large, 0, false)),
+        (large, shape(small, 0, false), shape(small, 0, true)),
     ] {
         assert!(replaces(own, of_small, of_large));
         assert!(!replaces(own, of_large, of_small));
     }
-    // One side dialing twice: the newer. Another key of the contact: the newer too.
-    assert!(replaces(small, (large, false), (large, false)));
-    assert!(replaces(small, (large, true), (large, true)));
-    assert!(replaces(small, (key(0x78), false), (large, true)));
+    // One side dialing twice: the newer.
+    for dialed in [false, true] {
+        let stream = shape(large, 0, dialed);
+        assert!(replaces(small, stream, stream));
+    }
+}
+
+#[test]
+fn under_several_keys_every_arrival_order_keeps_the_same_stream() {
+    let key = |seed| PeerKey::of(&identity(seed));
+    let (own, current, other) = (key(0x76), key(0x77), key(0x78));
+    let streams = [
+        shape(current, 0, true),
+        shape(current, 0, false),
+        shape(other, 1, own < other),
+    ];
+    let kept = (current, own < current);
+    for order in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
+        let [first, second, third] = order.map(|index: usize| streams[index]);
+        let mut held = first;
+        for next in [second, third] {
+            if replaces(own, next, held) {
+                held = next;
+            }
+        }
+        assert_eq!((held.peer, held.dialed), kept, "{order:?}");
+    }
+}
+
+#[test]
+fn a_key_ranks_by_its_place_in_the_order_of_dialing() {
+    let key = |seed| PeerKey::of(&identity(seed));
+    let mut model = model();
+    for seed in [0x78, 0x79] {
+        let added = Command::AddKey {
+            contact: BOB,
+            key: key(seed),
+        };
+        model.apply(added).expect("the key is added");
+    }
+    let keys = model.contact(BOB).expect("Bob is there").keys();
+    for (place, key) in keys.dial_order().into_iter().enumerate() {
+        assert_eq!(rank(keys, key), place);
+    }
+}
+
+#[test]
+fn only_what_a_retry_cannot_help_is_hopeless() {
+    for error in [
+        SdkError::Network(NetworkError::AccessDenied),
+        SdkError::Forward(ForwardError::AccessDenied),
+        SdkError::Forward(ForwardError::InvalidTarget),
+        SdkError::Network(NetworkError::InvalidAddress),
+        SdkError::Peer(PeerError::NotComposed),
+        SdkError::Setup("missing"),
+    ] {
+        assert!(hopeless(&error), "{error}");
+    }
+    for error in [
+        SdkError::Peer(PeerError::NotFound),
+        SdkError::Peer(PeerError::PeerDown),
+        SdkError::Peer(PeerError::LookupFailed),
+        SdkError::Network(NetworkError::PeerMismatch),
+        SdkError::Network(NetworkError::Deadline),
+        SdkError::Forward(ForwardError::Capacity),
+        SdkError::Forward(ForwardError::LimitReached),
+        SdkError::Closed,
+    ] {
+        assert!(!hopeless(&error), "{error}");
+    }
 }

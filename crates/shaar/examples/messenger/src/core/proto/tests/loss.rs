@@ -305,6 +305,11 @@ fn a_confirmation_without_a_stream_answers_the_text_sent_again() {
     // Only the read of the stored text is replayed.
     assert_eq!(reconnect(&mut a, &hello), [Frame::Read(id(1))]);
     assert_eq!(a.receive(incoming(1)), Ok(None));
+    // The one not stored is delivered again, once a stream.
+    assert!(matches!(
+        a.receive(incoming(2)),
+        Ok(Some(ConversationEvent::Text(_)))
+    ));
     assert_eq!(a.receive(incoming(2)), Ok(None));
     assert_eq!(sent(&mut a), [Frame::Received(id(1)), Frame::Read(id(1))]);
 }
