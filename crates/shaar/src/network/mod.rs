@@ -12,9 +12,11 @@ use crate::identity::Identity;
 use std::net::SocketAddr;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-pub use admission::{Allowlist, Endpoint, Limits};
+pub use admission::{Allowlist, Endpoint, KeyAccess, Limits};
 // The live allowlist mutations and their typed refusal (L3a/L3b) stay crate-private.
-pub(crate) use admission::{AccessError, KeyAccess};
+pub(crate) use admission::AccessError;
+#[cfg(test)]
+pub(crate) use admission::Refusal;
 // Narrow crate-private re-export: the composed startup builds the custom-only
 // payload endpoint from the admitted bridge (a production consumer exists).
 pub(crate) use admission::ygg::YggEndpoint;
@@ -90,8 +92,8 @@ pub use error::{FailureKind, NetworkError};
 pub(crate) use forwarding::LocalForward;
 pub(crate) use forwarding::StreamGate;
 pub use forwarding::{
-    DEFAULT_MAX_FRAME, ForwardError, ForwardStats, FrameError, Framed, ServeReport, ServiceStream,
-    observe,
+    DEFAULT_MAX_FRAME, ForwardError, ForwardStats, FrameError, FrameReader, FrameWriter, Framed,
+    SendStart, ServeReport, ServiceStream, observe,
 };
 pub use session::Session;
 // The local provenance of one session, read by the Server ingress.

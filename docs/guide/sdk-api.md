@@ -1,6 +1,6 @@
 # Public SDK API (`shaar` crate)
 
-The crate is `publish = false` and lives in this workspace. Add it as a path dependency of a crate in the same workspace; a detached consumer workspace additionally needs the product root's patch entries and the prepared source trees (see the recipe below). The supported embedding surface is the facade described in "The facade (crate root)" plus the lower layers documented in the sections below (`shaar::identity` with `provision`, `shaar::config`, `shaar::network` and `shaar::startup`); signatures are taken from the source. The `pub` names listed in the deliberate allowlist below are exactly the public root declarations of `crates/shaar/src/lib.rs` (four public modules and 48 root re-exports); the structural checker compares the two on every CI run. `AllowAction` and `allowlist_command` are public only for the workspace products and are `#[doc(hidden)]`. The CLI commands, diagnostic formatters and NAT/port-measurement helpers remain public for the workspace products; they are not part of the supported embedding surface. Exceptions from the facade, still supported: `LogSink` is a supported facade alias, and signature companions such as `StreamHandler` and `YggStartFailure` are supported because they occur in the public signatures of the composed roles. The two binaries are the reference callers: `crates/shaar-server/src/main.rs`, `crates/shaar-client/src/main.rs`, and the public-API integration tests `crates/shaar/tests/sdk_network.rs`.
+The crate is `publish = false` and lives in this workspace. Add it as a path dependency of a crate in the same workspace; a detached consumer workspace additionally needs the product root's patch entries and the prepared source trees (see the recipe below). The supported embedding surface is the facade described in "The facade (crate root)" plus the lower layers documented in the sections below (`shaar::identity` with `provision`, `shaar::config`, `shaar::network` and `shaar::startup`); signatures are taken from the source. The `pub` names listed in the deliberate allowlist below are exactly the public root declarations of `crates/shaar/src/lib.rs` (four public modules and 54 root re-exports); the structural checker compares the two on every CI run. `AllowAction` and `allowlist_command` are public only for the workspace products and are `#[doc(hidden)]`. The CLI commands, diagnostic formatters and NAT/port-measurement helpers remain public for the workspace products; they are not part of the supported embedding surface. Exceptions from the facade, still supported: `LogSink` is a supported facade alias, and signature companions such as `StreamHandler` and `YggStartFailure` are supported because they occur in the public signatures of the composed roles. The two binaries are the reference callers: `crates/shaar-server/src/main.rs`, `crates/shaar-client/src/main.rs`, and the public-API integration tests `crates/shaar/tests/sdk_network.rs`.
 
 ```text
 shaar-root-declarations
@@ -10,8 +10,12 @@ module network
 module startup
 export network::DEFAULT_MAX_FRAME
 export network::FrameError
+export network::FrameReader
+export network::FrameWriter
 export network::Framed
+export network::SendStart
 export network::ServiceStream
+export startup::facade::AccessError
 export startup::facade::AllowAction hidden
 export startup::facade::AllowList
 export startup::facade::AllowListError
@@ -24,6 +28,7 @@ export startup::facade::ControlError
 export startup::facade::Domain
 export startup::facade::Grouping
 export startup::facade::Handler
+export startup::facade::KeyAccess
 export startup::facade::KeyError
 export startup::facade::KeyRotationProof
 export startup::facade::LogSink
@@ -51,6 +56,7 @@ export startup::facade::ServerControl
 export startup::facade::ServerEvent
 export startup::facade::Service
 export startup::facade::ServingState
+export startup::facade::SessionClose
 export startup::facade::ShareCodeError
 export startup::facade::Signature
 export startup::facade::StreamPath
@@ -88,7 +94,7 @@ A cancelled `start()` future is not proof that its role has stopped or been join
 
 ## The facade (crate root)
 
-Start here. The facade wraps the composed roles and the direct endpoint in typed builders and `Send` handles; everything below it stays available. The supported facade items are the ones in the table below — `PeerKey`, `KeyError` and `ShareCodeError`, `AllowList` and `AllowListError`, `Server` and `Service`, `Client` with their builders and running handles, `Handler`, `Network` and `NetworkSpec`, `ServiceStream`, `OpenedStream` and `StreamPath`, the optional message framing helper `Framed` with `FrameError` and `DEFAULT_MAX_FRAME` (see [Framing messages](#framing-messages)), and the messenger `Peer` with `PeerTarget`, `PeerError` and `MAX_PEERS` — plus `LogSink` (its own section below) and `SdkError`. The example [`sdk-example.rs`](sdk-example.rs) is included in the crate's test build (`#[cfg(test)]` only — it is not part of the shipped library) and run verbatim by `startup::facade::tests::guide`.
+Start here. The facade wraps the composed roles and the direct endpoint in typed builders and `Send` handles; everything below it stays available. The supported facade items are the ones in the table below — `PeerKey`, `KeyError` and `ShareCodeError`, `AllowList` and `AllowListError`, `Server` and `Service`, `Client` with their builders and running handles, `Handler`, `Network` and `NetworkSpec`, `ServiceStream`, `OpenedStream` and `StreamPath`, the optional message framing helper `Framed` with `FrameError`, `DEFAULT_MAX_FRAME` and its split halves `FrameReader`, `FrameWriter` with `SendStart` (see [Framing messages](#framing-messages)), and the messenger `Peer` with `PeerTarget`, `PeerError` and `MAX_PEERS` — plus `LogSink` (its own section below) and `SdkError`. The example [`sdk-example.rs`](sdk-example.rs) is included in the crate's test build (`#[cfg(test)]` only — it is not part of the shipped library) and run verbatim by `startup::facade::tests::guide`.
 
 ```rust
 let server = Server::builder(server_identity)
@@ -147,6 +153,23 @@ read header and body bytes), returns `Ok(false)` at a clean end of stream on a
 frame boundary, `FrameError::Truncated` inside a header or body, and carries
 stream failures as `FrameError::Io`. The caller reuses its `Vec` across
 messages.
+
+A session whose traffic flows both ways must read while it writes: a peer
+that keeps sending frames after the other side stopped reading fills the
+stream window, and then both sides wait for each other forever. Split the
+directions with `Framed::split` into a `FrameReader` (needs only
+`AsyncRead + Unpin`) and a `FrameWriter` (needs only `AsyncWrite + Unpin`);
+a partially received frame, a remembered oversize refusal and a broken send
+direction move with their half, and two streams that are already split can
+be wrapped directly with `FrameReader::new` and `FrameWriter::new`. Run one
+task per half, or one `select!` loop: `recv_into` is cancel-safe;
+`FrameWriter::start_send` accepts the next message without waiting and
+reports `SendStart::Accepted` or `SendStart::Busy` (a busy message was not
+taken and is still the caller's), and `FrameWriter::finish_send` is
+cancel-safe, resuming the accepted message at the exact byte after any
+cancellation, so the loop keeps reading while a write waits. With nothing
+pending `finish_send` returns at once: guard its `select!` branch with
+`if writer.is_sending()`, otherwise the loop spins.
 
 ```rust
 use shaar::identity::Identity;
@@ -279,6 +302,58 @@ is final and later calls change nothing.
   never carries internals.
 - `request_stop()` is synchronous and idempotent and has the same effect as
   `RunningServer::request_stop`, callable from any clone without `&mut`.
+
+A running Server also exposes its live allowed-key table: the same table every
+inbound check reads (the native endpoint, the Yggdrasil endpoint, the hit
+endpoint and the Server ingress share one handle). Three synchronous calls
+change it (`cancel-safe: N/A` — each change commits before the call returns),
+and all three work while the Server is `Paused`:
+
+- `allow_key(key) -> Result<(), AccessError>` admits a key within the live
+  table's capacity. A key already present (Active or Refused) returns `Ok` and
+  does **not** reopen a refused key: only `set_access(key, KeyAccess::Active)`
+  does.
+- `remove_key(key, SessionClose) -> Result<(), AccessError>` removes the key,
+  idempotently (removing an absent key is `Ok`). `SessionClose::CloseLive`
+  closes every live session of that key at once with the same access-denied
+  close code and empty reason an unknown key gets; `SessionClose::KeepLive`
+  leaves the live sessions running and only refuses new ones; a later call with
+  `CloseLive` for the same key still closes them.
+- `set_access(key, KeyAccess::Active | KeyAccess::Refused) -> Result<(), AccessError>`
+  flips the state of a key the table holds (`UnknownKey` when absent).
+  `KeyAccess::Refused` keeps the live sessions of the key running: the hard cut
+  is `remove_key(key, SessionClose::CloseLive)`.
+
+`AccessError` is `#[non_exhaustive]` (`Copy`, `Display`, `Error`, no key
+material): `Closed` after `Stopping` or `Stopped` (a stopped Server refuses all
+three changes), `KeyLimit { limit }` when the table is full, `OwnKey` for the
+Server's own key, `Reserved` for the pinned relay's peer identity of a composed
+Server, and `UnknownKey` from `set_access` on an absent key. `KeyAccess` and
+`SessionClose` are `#[non_exhaustive]` too; match them with a wildcard arm.
+`AccessError`, `KeyAccess` and `SessionClose` are root re-exports of the crate.
+
+A removed or refused contact sees exactly what an unknown key sees on every
+path: the same access-denied close code (`1`) with an empty reason and no new
+wire message, ALPN or close code. Its Client gets a typed access-denied error:
+`NetworkError::AccessDenied` for a refused dial, `ForwardError::AccessDenied`
+for a session that a removal closed. `CloseLive` ends the transport: a handler
+that is still running sees its streams fail, but application code that touches
+no stream is not interrupted. The
+session registry sits under the same lock as the live table: a session
+registers only while its key is `Active` at that moment, so whoever takes the
+lock second between a registration and a removal decides, and a session parked
+in a hit resume is re-admitted through the same registration.
+
+A restart starts from the builder's list (`Server::builder(..).allow(..)` or
+the configuration file), so the application stores its own contact list and
+re-applies its changes after every start.
+
+Two limits are deliberate: (a) on a Server with a network, a key added at run
+time is served over native QUIC only until a restart — the signaling carrier,
+relay-punch router, punch and spray channels and the Yggdrasil payload bindings
+were built once from the builder's start list; (b) a removed key loses its
+sessions at once with `CloseLive` and gets no new one, but what was built for it
+at the start (the parts listed in (a)) lives until the Server stops.
 
 A paused Server looks to a client like an unknown or removed key: it refuses new
 sessions with the same access-denied close code and adds no wire message, ALPN

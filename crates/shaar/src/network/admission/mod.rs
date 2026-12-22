@@ -25,11 +25,13 @@ impl AdmissionSlots {
         self.0.close();
     }
 }
-mod policy;
+pub(in crate::network) mod policy;
+pub(crate) use policy::AccessError;
+#[cfg(test)]
+pub(crate) use policy::Refusal;
 pub(super) use policy::dial_address;
 pub(super) use policy::native_ip;
-pub(crate) use policy::{AccessError, KeyAccess};
-pub use policy::{Allowlist, Limits};
+pub use policy::{Allowlist, KeyAccess, Limits};
 #[cfg_attr(
     not(test),
     expect(
@@ -478,6 +480,7 @@ impl Endpoint {
             return Err(NetworkError::Protocol);
         }
         Ok(Session {
+            lease: None,
             connection,
             streams: Semaphore::new(usize::from(STREAM_LIMIT)),
             _admission: admission,
