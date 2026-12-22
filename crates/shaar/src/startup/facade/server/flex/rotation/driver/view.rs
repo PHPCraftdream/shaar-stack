@@ -118,7 +118,7 @@ pub enum GroupFailure {
     /// The Server holds a contact as refused.
     Refused,
     /// The publish gate failed: the Server could not be resumed or its record was
-    /// not published.
+    /// not published. `State(Paused)`: a call of `pause` holds the Server.
     Gate(ControlError),
     /// The program or the publish gate did not answer within its bound.
     Timeout,

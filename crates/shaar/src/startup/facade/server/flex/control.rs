@@ -9,6 +9,7 @@
 //! role's stop future.
 
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use tokio::sync::{broadcast, watch};
@@ -76,6 +77,8 @@ pub enum ControlError {
     /// A later pause overtook this resume before its publication finished.
     Superseded,
     /// The Server is not in a state where pause or resume can act.
+    /// `State(Paused)` comes only from the publish gate of a
+    /// [`Rotator`](crate::Rotator): a call of `pause` holds the Server.
     State(ServingState),
     /// The state changed, but the publication request failed; the typed
     /// failure carries no internals.
@@ -87,6 +90,7 @@ impl fmt::Display for ControlError {
         match self {
             Self::Closed => f.write_str("the Server is stopping or has stopped"),
             Self::Superseded => f.write_str("a later pause overtook this resume"),
+            Self::State(ServingState::Paused) => f.write_str("a pause holds the Server"),
             Self::State(state) => write!(f, "the Server cannot pause or resume while {state}"),
             Self::Publication(failure) => write!(f, "publication control failed: {failure}"),
         }
@@ -149,6 +153,9 @@ pub(in crate::startup::facade) struct ControlCell {
     events: broadcast::Sender<ServerEvent>,
     stop: watch::Sender<bool>,
     gate: AdmissionGate,
+    /// Paused by a call of `pause` and not resumed since; written under the
+    /// state watch's write lock.
+    held: AtomicBool,
     /// The live allowed-key table the endpoints, the ingress and the public access
     /// calls share.
     allowlist: Allowlist,
@@ -178,6 +185,7 @@ impl ControlCell {
             events,
             stop,
             gate,
+            held: AtomicBool::new(false),
             allowlist,
             confirms: false,
             publication: OnceLock::new(),
@@ -246,9 +254,10 @@ impl ControlCell {
 
     /// Closes admission and moves to `Paused`: `Serving -> Paused` closes the
     /// gate and publishes `State(Paused)`; a repeated pause in `Paused`
-    /// changes nothing and publishes nothing; `Starting` is refused with
+    /// changes no state and publishes nothing; `Starting` is refused with
     /// `State(Starting)`; `Stopping` and `Stopped` are refused with `Closed`.
-    /// The gate flip and the event happen under the watch's write lock.
+    /// Both accepted cases hold the Server. The hold, the gate flip and the
+    /// event happen under the watch's write lock.
     pub(in crate::startup::facade) fn pause(&self) -> Result<(), ControlError> {
         let mut result = Err(ControlError::Closed);
         self.state.send_if_modified(|current| match *current {
@@ -257,6 +266,7 @@ impl ControlCell {
                 false
             }
             ServingState::Serving => {
+                self.held.store(true, Ordering::SeqCst);
                 self.gate.close();
                 *current = ServingState::Paused;
                 let _ = self.events.send(ServerEvent::State(ServingState::Paused));
@@ -264,6 +274,7 @@ impl ControlCell {
                 true
             }
             ServingState::Paused => {
+                self.held.store(true, Ordering::SeqCst);
                 result = Ok(());
                 false
             }
@@ -275,12 +286,27 @@ impl ControlCell {
         result
     }
 
-    /// Reopens admission and moves to `Serving`: `Paused -> Serving` opens the
-    /// gate and publishes `State(Serving)`; a repeated resume in `Serving`
-    /// changes nothing and publishes nothing; `Starting` is refused with
-    /// `State(Starting)`; `Stopping` and `Stopped` are refused with `Closed`.
-    /// The gate flip and the event happen under the watch's write lock.
+    /// Reopens admission and moves to `Serving`: `Paused -> Serving` lifts a
+    /// hold, opens the gate and publishes `State(Serving)`; a repeated resume
+    /// in `Serving` changes nothing and publishes nothing; `Starting` is refused
+    /// with `State(Starting)`; `Stopping` and `Stopped` are refused with
+    /// `Closed`. The gate flip and the event happen under the watch's write lock.
     pub(in crate::startup::facade) fn resume(&self) -> Result<(), ControlError> {
+        self.reopen(true)
+    }
+
+    /// [`ControlCell::resume`] that lifts no hold: a held Server is refused
+    /// with `State(Paused)` and stays as it is.
+    pub(in crate::startup::facade) fn resume_unheld(&self) -> Result<(), ControlError> {
+        self.reopen(false)
+    }
+
+    /// Whether a call of `pause` holds the Server.
+    pub(in crate::startup::facade) fn held(&self) -> bool {
+        self.held.load(Ordering::SeqCst)
+    }
+
+    fn reopen(&self, lift: bool) -> Result<(), ControlError> {
         let mut result = Err(ControlError::Closed);
         self.state.send_if_modified(|current| match *current {
             ServingState::Starting => {
@@ -291,7 +317,12 @@ impl ControlCell {
                 result = Ok(());
                 false
             }
+            ServingState::Paused if !lift && self.held() => {
+                result = Err(ControlError::State(ServingState::Paused));
+                false
+            }
             ServingState::Paused => {
+                self.held.store(false, Ordering::SeqCst);
                 *current = ServingState::Serving;
                 self.gate.open();
                 let _ = self.events.send(ServerEvent::State(ServingState::Serving));
@@ -422,6 +453,9 @@ impl ServerControl {
     /// by their TTL). A Direct Server has no publication, so only its state
     /// and admission gate change. Resolves after the withdraw result; a
     /// failed withdraw leaves the Server `Paused` and a later `pause` retries.
+    /// The pause holds the Server, also one that was `Paused` already (a
+    /// start-paused one): the publish gate of a
+    /// [`Rotator`](crate::Rotator) does not open it until `resume` is called.
     /// cancel-safe: YES — the state change and the admission gate flip commit
     /// before the first `.await`; once its command is queued the maintenance
     /// task owns the withdraw, so a dropped future leaves the Server `Paused`
@@ -441,7 +475,8 @@ impl ServerControl {
     /// (`NoAddress`). A later refresh of a published record that fails is not
     /// reported by `resume`. A Direct Server has no publication, so
     /// only its state and admission gate change. A stop requested after a
-    /// pause is terminal: `resume` then fails with `Closed`.
+    /// pause is terminal: `resume` then fails with `Closed`. It lifts the hold
+    /// of an earlier `pause`.
     /// cancel-safe: YES — the state change and the admission gate flip commit
     /// before the first `.await`; once its command is queued the maintenance
     /// task owns the republish, so a dropped future leaves the Server
@@ -452,6 +487,23 @@ impl ServerControl {
             publication.resume().await.map_err(ControlError::from)?;
         }
         Ok(())
+    }
+
+    /// The resume of a `Rotator`'s publish gate: a `resume` that does not undo a
+    /// pause. A held Server is refused with `State(Paused)`, also when the pause
+    /// came while the record was being published.
+    pub(in crate::startup::facade) async fn resume_unheld(&self) -> Result<(), ControlError> {
+        self.cell.resume_unheld()?;
+        let Some(publication) = self.cell.publication() else {
+            return Ok(());
+        };
+        let published = publication.resume().await;
+        if self.cell.held() {
+            // The withdraw of that pause may have been queued before the publish.
+            publication.pause().await.map_err(ControlError::from)?;
+            return Err(ControlError::State(ServingState::Paused));
+        }
+        published.map_err(ControlError::from)
     }
 
     /// Asks the Server to stop, synchronously and idempotently. It has the

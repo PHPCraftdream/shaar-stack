@@ -1,9 +1,9 @@
 //! The rotation seam on the SDK's loopback network, over the sealed journal of a real state
 //! folder.
 
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 use std::time::Duration;
@@ -15,16 +15,19 @@ use shaar::{
     RotationBounds, RotationNotice, RotationPlan, RotationRequest, RotationTarget, RotatorError,
     SdkError, Server, ServiceStream, ServingState, plan_rotation,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use super::super::{App, QUEUE, identity, key, launch, lock, start, within};
 use super::{named, page_address};
 use crate::bridge::{Action, AddressState, ErrorCode, EventBody, decode_event};
-use crate::runtime::data::{MemoryClock, MemoryPicker};
+use crate::runtime::data::{
+    Journal, MemoryClock, MemoryPicker, Record, Revision, Saved, StoreError,
+};
 use crate::runtime::net::{Directory, Host, KeyGroup, Net, Progress, Rotations, SdkNet};
 use crate::runtime::{Runtime, RuntimeHandle};
 use crate::store::Store;
 use crate::store::disk::RealDisk;
+use crate::store::journal::FileJournal;
 
 const WINDOW: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const COST: KeyCost = KeyCost {
@@ -338,20 +341,19 @@ fn serving(body: &EventBody) -> bool {
         && view.addresses.iter().all(|found| found.state == AddressState::Serving))
 }
 
-/// Every event until the one address serves, and for a quiet second after it.
-async fn served(app: &mut App, create: bool) -> Vec<EventBody> {
+/// Makes and starts one address, and gives every event until it serves and for a quiet
+/// second after.
+async fn served(app: &mut App) -> Vec<EventBody> {
     app.send(Action::PageReady);
-    let mut seen = Vec::new();
-    if create {
-        app.send(Action::AddressCreate {
-            name: named("Home"),
-        });
-        let listed = |body: &EventBody| matches!(body, EventBody::Addresses(view) if !view.addresses.is_empty());
-        seen = upto(app, listed).await;
-        app.send(Action::AddressStart {
-            address_id: page_address(1),
-        });
-    }
+    app.send(Action::AddressCreate {
+        name: named("Home"),
+    });
+    let listed =
+        |body: &EventBody| matches!(body, EventBody::Addresses(view) if !view.addresses.is_empty());
+    let mut seen = upto(app, listed).await;
+    app.send(Action::AddressStart {
+        address_id: page_address(1),
+    });
     seen.extend(upto(app, serving).await);
     seen.extend(app.quiet().await.into_iter().map(|event| event.body));
     seen
@@ -383,7 +385,7 @@ async fn a_damaged_rotation_file_is_reported_once_and_addresses_start_as_before(
     );
     let mut app = app_of(handle);
 
-    let seen = served(&mut app, true).await;
+    let seen = served(&mut app).await;
     assert_eq!(errors(&seen), [ErrorCode::Internal]);
     within(app.handle.shutdown()).await;
     assert_eq!(fs::read(&file).expect("the file stays"), damaged);
@@ -392,29 +394,98 @@ async fn a_damaged_rotation_file_is_reported_once_and_addresses_start_as_before(
     assert!(plain.open_rotations().await.is_none());
 }
 
-#[tokio::test]
-async fn a_shutdown_releases_the_state_folder_and_the_rotation_journal() {
-    let folder = Folder::new();
-    for first in [true, false] {
-        // The second run fails here while the first still holds the folder.
-        let store = if first {
-            folder.made()
-        } else {
-            folder.reopened()
-        };
-        let (net, _) = net_over(&store, &Directory::default());
-        let handle = Runtime::start(
-            net,
-            store.keys(),
-            store.journal().expect("the journal opens"),
-            MemoryPicker::default(),
-            MemoryClock::default(),
-        );
-        drop(store);
-        let mut app = app_of(handle);
-        // A rotation journal still held would be reported.
-        let seen = served(&mut app, first).await;
-        assert!(errors(&seen).is_empty(), "{seen:?}");
-        within(app.handle.shutdown()).await;
+/// The store's seal, with a marker that lives as long as the seal is held.
+struct Marked<S> {
+    seal: S,
+    _marker: Arc<()>,
+}
+
+impl<S: JournalSeal> JournalSeal for Marked<S> {
+    fn seal(&self, plain: &[u8]) -> Option<Vec<u8>> {
+        self.seal.seal(plain)
     }
+
+    fn open(&self, sealed: &[u8]) -> Option<Vec<u8>> {
+        self.seal.open(sealed)
+    }
+}
+
+/// Whether the lock file of a rotation journal can be taken.
+fn free(lock_file: &Path) -> bool {
+    OpenOptions::new()
+        .write(true)
+        .open(lock_file)
+        .is_ok_and(|file| file.try_lock().is_ok())
+}
+
+/// The store's journal, which notes at its end what the rotation journal still holds.
+struct Ordered {
+    journal: FileJournal,
+    lock_file: PathBuf,
+    /// Shared with the seal only.
+    marker: Arc<()>,
+    /// Whether the lock was free and the seal gone.
+    found: Arc<Mutex<Option<(bool, bool)>>>,
+}
+
+impl Journal for Ordered {
+    async fn load(&self) -> Result<Saved, StoreError> {
+        self.journal.load().await
+    }
+
+    fn append(&self, records: Vec<Record>) -> Revision {
+        self.journal.append(records)
+    }
+
+    fn durable(&self) -> watch::Receiver<Revision> {
+        self.journal.durable()
+    }
+
+    async fn finish(self) {
+        // Before any wait: the rotation journal has ended by now, not in its own time.
+        let gone = Arc::strong_count(&self.marker) == 1;
+        *lock(&self.found) = Some((free(&self.lock_file), gone));
+        self.journal.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn a_shutdown_ends_the_rotation_journal_before_the_stores_journal() {
+    let folder = Folder::new();
+    let store = folder.made();
+    let (file, seal) = store.rotation_journal().expect("the state folder is there");
+    let lock_file = file.with_file_name("rotations.lock");
+    let marker = Arc::new(());
+    let counted = Arc::downgrade(&marker);
+    let seal = Marked {
+        seal,
+        _marker: Arc::clone(&marker),
+    };
+    let net = SdkNet::direct(Directory::default()).with_rotations(file, seal);
+    let found = Arc::new(Mutex::new(None));
+    let journal = Ordered {
+        journal: store.journal().expect("the journal opens"),
+        lock_file: lock_file.clone(),
+        marker,
+        found: Arc::clone(&found),
+    };
+    let handle = Runtime::start(
+        net,
+        store.keys(),
+        journal,
+        MemoryPicker::default(),
+        MemoryClock::default(),
+    );
+    drop(store);
+    let mut app = app_of(handle);
+
+    let seen = served(&mut app).await;
+    assert!(errors(&seen).is_empty(), "{seen:?}");
+    // While it runs, the lock is taken and the seal is held: the look can tell.
+    assert!(!free(&lock_file));
+    assert_eq!(counted.strong_count(), 2);
+    within(app.handle.shutdown()).await;
+    assert_eq!(*lock(&found), Some((true, true)));
+    // The state folder is free too.
+    drop(folder.reopened());
 }

@@ -608,6 +608,10 @@ is final and later calls change nothing.
   overtook a resume, `State(ServingState)` while still `Starting`, and
   `Publication(PublicationFailure)` with `Closed`, `Timeout`, `Failed` or
   `NoAddress`) and never carries internals.
+- Written, not yet run: `pause` also holds the Server, one that was `Paused` already (a
+  start-paused one) included, and `resume` lifts the hold. The publish gate of a
+  [`Rotator`](#the-rotation-driver-rotator) opens a Server that was only started paused and
+  never a held one.
 - `request_stop()` is synchronous and idempotent and has the same effect as
   `RunningServer::request_stop`, callable from any clone without `&mut`.
 
@@ -924,8 +928,11 @@ The calls:
 - `begin(plan_rotation(..)?, window).await -> [u8; 16]` records the plan; nothing is offered.
 - `advance(id).await` asks for the target of every group, admits the group's contacts on it and
   passes the publish gate: `resume` of the target, at most 60 s (longer than the publisher's
-  own bound of 45 s), `Ok` only when its record is published (it also reopens a paused
-  target; a refresh that fails later is not seen). Only when every group passed, all offers are
+  own bound of 45 s), `Ok` only when its record is published (a refresh that fails later is not
+  seen). Written, not yet run: the gate opens a target that was only started paused. One that a
+  call of `ServerControl::pause` holds stays paused, also when the call came after the host's
+  answer, and its group fails with `GroupFailure::Gate(ControlError::State(ServingState::Paused))`
+  until the program resumes it. Only when every group passed, all offers are
   recorded in one write and given to the source. Otherwise nobody is offered, the call is
   `RotatorError::Targets` and the view names each failed group (`GroupFailure`): repeat the
   call, or cancel the group's contacts and the rest go on. A window that closed while the

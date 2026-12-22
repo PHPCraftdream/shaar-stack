@@ -40,6 +40,12 @@ pub trait RotationHost: Send + Sync + 'static {
     /// at most 16. A Server with a network gives hole punching, Yggdrasil standby
     /// and the relay carrier only to start keys with a place: a contact admitted
     /// to a running Server, and one beyond the 16, reaches it over native QUIC only.
+    ///
+    /// The publish gate opens a Server started with
+    /// [`ServerBuilder::start_paused`](crate::ServerBuilder::start_paused). One
+    /// that the program paused with
+    /// [`ServerControl::pause`](crate::ServerControl::pause) stays paused, and its
+    /// group fails with [`GroupFailure::Gate`](crate::GroupFailure::Gate).
     fn target(
         &self,
         request: TargetRequest,
