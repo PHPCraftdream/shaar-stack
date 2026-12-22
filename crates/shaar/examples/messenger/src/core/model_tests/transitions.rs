@@ -50,7 +50,7 @@ fn refuse(model: &mut Model, command: Command) -> ModelError {
         .apply(command)
         .expect_err("the command must be refused");
     assert_eq!(
-        model, before,
+        *model, before,
         "a refused command leaves the model unchanged"
     );
     assert_eq!(model.check(), Ok(()));
@@ -68,7 +68,13 @@ fn add_address(model: &mut Model, id: AddressId, key_index: u8) {
         },
     );
 }
-fn add_address_named(model: &mut Model, id: AddressId, key_index: u8, text: &str, store: &str) {
+fn add_address_named(
+    model: &mut Model,
+    id: AddressId,
+    key_index: u8,
+    text: &str,
+    store: &str,
+) -> Vec<Change> {
     step(
         model,
         Command::AddAddress {
@@ -77,7 +83,7 @@ fn add_address_named(model: &mut Model, id: AddressId, key_index: u8, text: &str
             key: addr_key(key_index),
             key_label: label(store),
         },
-    );
+    )
 }
 fn add_contact(model: &mut Model, address: AddressId, index: u16, key_index: u16) {
     let text = format!("Contact {}", index);
@@ -90,7 +96,7 @@ fn named_contact(
     conversation: u16,
     text: &str,
     key_index: u16,
-) {
+) -> Vec<Change> {
     step(
         model,
         Command::AddContact {
@@ -100,7 +106,7 @@ fn named_contact(
             name: name(text),
             key: contact_key(key_index),
         },
-    );
+    )
 }
 fn accept(model: &mut Model, contact: ContactId) -> Vec<Change> {
     step(
@@ -346,7 +352,7 @@ fn trust_moves_pending_accepted_blocked() {
         contact: cid(1),
         trust: TrustState::Blocked,
     };
-    assert_eq!(accept(&mut model, cid(1)), vec![accepted]);
+    assert_eq!(accept(&mut model, cid(1)), vec![accepted.clone()]);
     assert!(accept(&mut model, cid(1)).is_empty());
     let trust = |model: &mut Model, t| {
         step(

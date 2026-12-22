@@ -2,7 +2,7 @@ use crate::core::DisplayName;
 use crate::core::contacts::{
     ContactId, ConversationId, KeyLabel, MAX_CONTACTS_PER_ADDRESS, MAX_KEYS_PER_CONTACT, TrustState,
 };
-use crate::core::state::{AddressId, Command, MAX_ADDRESSES, Model, ModelError, RunState};
+use crate::core::state::{AddressId, Change, Command, MAX_ADDRESSES, Model, ModelError, RunState};
 use shaar::identity::Identity;
 use shaar::{PeerKey, ServingState};
 
@@ -44,7 +44,7 @@ fn refuse(model: &mut Model, command: Command) -> ModelError {
         .apply(command)
         .expect_err("the command must be refused");
     assert_eq!(
-        model, before,
+        *model, before,
         "a refused command leaves the model unchanged"
     );
     assert_eq!(model.check(), Ok(()));
@@ -89,7 +89,11 @@ pub(super) fn want(model: &mut Model, address: AddressId, wanted: RunState) {
 fn observe(model: &mut Model, address: AddressId, serving: ServingState) {
     step(model, Command::ObserveServing { address, serving });
 }
-fn set_trust(model: &mut Model, contact: ContactId, trust: TrustState) -> Result<(), ModelError> {
+fn set_trust(
+    model: &mut Model,
+    contact: ContactId,
+    trust: TrustState,
+) -> Result<Vec<Change>, ModelError> {
     model.apply(Command::SetTrust { contact, trust })
 }
 fn fresh_request<'a>(

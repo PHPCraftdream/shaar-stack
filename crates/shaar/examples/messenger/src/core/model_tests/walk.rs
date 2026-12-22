@@ -118,7 +118,7 @@ fn command(rng: &mut Rng) -> Command {
         11 => Command::CancelRedirect {
             contact: pick_contact(rng),
         },
-        12 => Command::ConfirmRotation {
+        _ => Command::ConfirmRotation {
             contact: pick_contact(rng),
             target: pick_address(rng),
         },
@@ -163,8 +163,8 @@ fn seeded_walk_keeps_every_invariant() {
 
 #[test]
 fn the_same_seed_replays_the_same_model() {
-    let first = run(0xA11C_E5_2026, 400);
-    let second = run(0xA11C_E5_2026, 400);
+    let first = run(0x00A1_1CE5_2026, 400);
+    let second = run(0x00A1_1CE5_2026, 400);
     assert_eq!(first.0, second.0);
     assert_eq!(first.0.snapshot(), second.0.snapshot());
     assert_eq!(first.1, second.1);
