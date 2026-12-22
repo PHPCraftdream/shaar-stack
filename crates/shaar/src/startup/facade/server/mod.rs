@@ -490,13 +490,9 @@ async fn accept_loop(
                 }
             }
             accepted = endpoint.accept_any() => match accepted {
+                // The data slots bound the live sessions, so a full set never waits here:
+                // control must be served and a stop must be seen.
                 Ok(Accepted::Data(session)) => {
-                    if sessions.len() >= MAX_SESSIONS
-                        && let Some(joined) = sessions.join_next().await
-                        && let Err(error) = reaped(joined)
-                    {
-                        break 'serve Err(error);
-                    }
                     // The shared ingress of both Server shapes drops a refusal itself.
                     if let Some(admitted) =
                         admit_or_reject(dispatcher, session)

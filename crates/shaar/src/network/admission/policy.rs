@@ -335,7 +335,7 @@ impl Allowlist {
         if !active {
             return Err(Refusal::Inactive);
         }
-        if table.controls.contains_key(&key) {
+        if table.controls.has_open(&key) {
             return Err(Refusal::Full);
         }
         let id = table.controls.insert(key, handle).ok_or(Refusal::Full)?;

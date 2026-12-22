@@ -93,9 +93,13 @@ impl Registry {
             .is_ok()
     }
 
-    /// Whether `key` has any registered live entry (session or control).
-    pub(in crate::network) fn contains_key(&self, key: &PeerKey) -> bool {
-        self.by_key.contains_key(key)
+    /// Whether `key` has an entry whose connection is still open. An entry of a closed
+    /// connection only waits for its lease to drop: a peer that has its answer may come
+    /// back before that.
+    pub(in crate::network) fn has_open(&self, key: &PeerKey) -> bool {
+        self.sessions
+            .iter()
+            .any(|live| live.key == *key && live.handle.close_reason().is_none())
     }
 
     /// The number of registered live sessions.
