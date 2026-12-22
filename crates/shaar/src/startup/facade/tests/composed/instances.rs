@@ -172,13 +172,8 @@ async fn two_composed_servers_keep_keys_allowlists_and_lifetimes_independent() {
     .await
     .expect("same-key start failure resolves");
     assert!(
-        matches!(
-            duplicate_error,
-            Err(SdkError::Startup(StartupError::Ygg(
-                YggStartFailure::KeyInUse
-            )))
-        ),
-        "expected a clean Ygg KeyInUse failure, got {duplicate_error:?}"
+        matches!(duplicate_error, Err(SdkError::Address(AddressError::KeyInUse))),
+        "expected the process-wide key lease refusal, got {duplicate_error:?}"
     );
     assert_eq!(
         exchange(&client_b, b"B after duplicate start").await,

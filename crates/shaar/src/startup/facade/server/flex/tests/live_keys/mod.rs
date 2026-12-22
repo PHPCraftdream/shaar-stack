@@ -4,6 +4,8 @@
 //! never-listed keys.
 #![forbid(unsafe_code)]
 
+mod lease;
+
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::broadcast;
 use tokio::time::timeout;
 
-use crate::identity::{Identity, PeerKey};
+use crate::identity::PeerKey;
 use crate::startup::facade::Peer;
 use crate::startup::facade::tests::direct::{
     WAIT, client_of, exchange, key as direct_key, loopback, pong_handler,
@@ -18,14 +18,14 @@ use crate::{
 };
 
 use super::pause_fixture::{
-    assert_direct_refused, at_or_after_stopping, clean_shutdown, next_event, start_direct_with,
-    wait_state,
+    assert_direct_refused, at_or_after_stopping, clean_shutdown, next_event,
+    pause_direct_identity, start_direct_with, wait_state,
 };
 
 #[tokio::test]
 async fn direct_pause_keeps_live_sessions_and_refuses_new_clients_until_resume() {
     let calls = Arc::new(AtomicUsize::new(0));
-    let server = start_direct_with(Arc::clone(&calls), &[2, 3, 4], false).await;
+    let server = start_direct_with(0x01, Arc::clone(&calls), &[2, 3, 4], false).await;
     let control = server.control();
     let mut status = control.status();
     let mut events = control.events();
@@ -77,14 +77,14 @@ async fn direct_pause_keeps_live_sessions_and_refuses_new_clients_until_resume()
 #[tokio::test]
 async fn start_paused_direct_server_is_paused_from_birth_and_resume_serves() {
     let calls = Arc::new(AtomicUsize::new(0));
-    let server = start_direct_with(Arc::clone(&calls), &[2, 3], true).await;
+    let server = start_direct_with(0x02, Arc::clone(&calls), &[2, 3], true).await;
     let control = server.control();
     let mut status = control.status();
     let mut events = control.events();
     assert_eq!(control.state(), ServingState::Paused);
     assert_eq!(*status.borrow_and_update(), ServingState::Paused);
     assert!(server.local_addr().is_some(), "start-paused still binds");
-    assert_eq!(server.address(), PeerKey::of(&Identity::from_seed([1; 32])));
+    assert_eq!(server.address(), PeerKey::of(&pause_direct_identity(0x02)));
     assert!(matches!(
         events.try_recv(),
         Err(broadcast::error::TryRecvError::Empty)
@@ -117,7 +117,7 @@ async fn start_paused_direct_server_is_paused_from_birth_and_resume_serves() {
 #[tokio::test]
 async fn start_paused_direct_server_stops_without_serving() {
     let calls = Arc::new(AtomicUsize::new(0));
-    let mut server = start_direct_with(calls, &[2], true).await;
+    let mut server = start_direct_with(0x03, calls, &[2], true).await;
     let control = server.control();
     let mut status = control.status();
     let mut events = control.events();
@@ -151,7 +151,7 @@ async fn start_paused_direct_server_stops_without_serving() {
 #[tokio::test]
 async fn stop_from_paused_publishes_stopping_then_stopped_and_resume_is_closed() {
     let calls = Arc::new(AtomicUsize::new(0));
-    let server = start_direct_with(calls, &[2], false).await;
+    let server = start_direct_with(0x04, calls, &[2], false).await;
     let control = server.control();
     let mut events = control.events();
     control.pause().await.expect("pause resolves");
@@ -184,7 +184,7 @@ async fn stop_from_paused_publishes_stopping_then_stopped_and_resume_is_closed()
 #[tokio::test]
 async fn a_role_that_ends_while_paused_publishes_only_stopped() {
     let calls = Arc::new(AtomicUsize::new(0));
-    let server = start_direct_with(calls, &[2], false).await;
+    let server = start_direct_with(0x05, calls, &[2], false).await;
     let control = server.control();
     control.pause().await.expect("pause resolves");
     let mut status = control.status();
@@ -207,7 +207,7 @@ async fn a_role_that_ends_while_paused_publishes_only_stopped() {
 #[tokio::test]
 async fn peer_request_stop_works_from_paused() {
     let calls = Arc::new(AtomicUsize::new(0));
-    let server = Server::builder(Identity::from_seed([1; 32]))
+    let server = Server::builder(pause_direct_identity(0xA1))
         .allow(AllowList::new([direct_key(2)]).expect("the test allowlist is valid"))
         .bind(loopback())
         .handler(pong_handler(calls))
@@ -248,7 +248,7 @@ async fn peer_request_stop_works_from_paused() {
 #[tokio::test]
 async fn concurrent_clones_pause_and_resume_publish_one_event_each() {
     let calls = Arc::new(AtomicUsize::new(0));
-    let server = start_direct_with(calls, &[2], false).await;
+    let server = start_direct_with(0x06, calls, &[2], false).await;
     let control = server.control();
     let first = control.clone();
     let second = control.clone();
@@ -281,7 +281,7 @@ async fn concurrent_clones_pause_and_resume_publish_one_event_each() {
 #[tokio::test]
 async fn a_pause_racing_a_stop_never_publishes_paused_after_stopping() {
     let calls = Arc::new(AtomicUsize::new(0));
-    let mut server = start_direct_with(calls, &[2], false).await;
+    let mut server = start_direct_with(0x07, calls, &[2], false).await;
     let control = server.control();
     let mut status = control.status();
     let mut events = control.events();
@@ -358,7 +358,7 @@ fn control_error_and_state_traits_and_text() {
     assert_error::<ControlError>();
     assert_error::<PublicationFailure>();
     assert_state::<ServingState>();
-    let _builder: ServerBuilder = Server::builder(Identity::from_seed([1; 32])).start_paused();
+    let _builder: ServerBuilder = Server::builder(pause_direct_identity(0xA2)).start_paused();
     assert_eq!(
         ControlError::Closed.to_string(),
         "the Server is stopping or has stopped"
@@ -403,7 +403,7 @@ async fn run_refuses_a_start_paused_server_before_any_bind() {
         .await
         .expect("the held socket binds");
     let taken = held.local_addr().expect("the held socket has an address");
-    let server = Server::builder(Identity::from_seed([1; 32]))
+    let server = Server::builder(pause_direct_identity(0xA3))
         .allow(AllowList::new([direct_key(2)]).expect("the test allowlist is valid"))
         .bind(taken)
         .forward_to("127.0.0.1:9".parse().expect("a loopback target"))

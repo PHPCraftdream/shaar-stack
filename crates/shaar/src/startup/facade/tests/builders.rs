@@ -392,14 +392,15 @@ fn encrypted_publication_accepts_an_in_memory_key_without_a_file() {
 
 #[tokio::test]
 async fn a_server_rebuilt_from_a_cloned_encrypted_config_fails_closed_before_it_binds() {
-    let built = Server::builder(identity(1))
+    let server_identity = super::direct::fresh_identity();
+    let built = Server::builder(server_identity.clone())
         .forward_to(target())
         .publish_address(PublishAddress::Encrypted)
         .address_key(AddressKey::from_bytes([0x41; 32]))
         .build()
         .unwrap();
     let rebuilt =
-        Server::from_config(built.config().clone(), identity(1), AllowList::default()).unwrap();
+        Server::from_config(built.config().clone(), server_identity, AllowList::default()).unwrap();
     let error = rebuilt.run(std::future::ready(())).await.unwrap_err();
     assert!(
         matches!(&error, SdkError::Startup(StartupError::AddressKey)),

@@ -3,7 +3,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -12,9 +12,11 @@ use tokio::time::timeout;
 
 use super::identity;
 use crate::config::{ConfigError, ValidationKind};
+use crate::identity::Identity;
 use crate::network::ServiceStream;
 use crate::startup::facade::{
-    AllowList, Client, PeerKey, RunningClient, RunningServer, SdkError, Server, Service, StreamPath,
+    AllowList, Client, PeerKey, RunningClient, RunningServer, SdkError, Server, ServerBuilder,
+    Service, StreamPath,
 };
 
 pub(crate) const WAIT: Duration = Duration::from_secs(20);
@@ -27,11 +29,24 @@ pub(crate) fn key(seed: u8) -> PeerKey {
     PeerKey::of(&identity(seed))
 }
 
-/// Server seed 1 admits client seed 2 only.
-pub(crate) fn server_builder() -> crate::startup::facade::ServerBuilder {
-    Server::builder(identity(1))
+/// A fresh Server identity per call, so parallel direct tests never share a key.
+pub(crate) fn fresh_identity() -> Identity {
+    static INDEX: AtomicU32 = AtomicU32::new(0);
+    let index = INDEX.fetch_add(1, Ordering::SeqCst);
+    let mut seed = [0u8; 32];
+    seed[..4].copy_from_slice(b"l5Dr");
+    seed[4..8].copy_from_slice(&index.to_be_bytes());
+    Identity::from_seed(seed)
+}
+
+pub(crate) fn server_builder_for(identity: Identity) -> ServerBuilder {
+    Server::builder(identity)
         .allow(AllowList::new([key(2)]).unwrap())
         .bind(loopback())
+}
+
+pub(crate) fn server_builder() -> ServerBuilder {
+    server_builder_for(fresh_identity())
 }
 
 pub(crate) async fn client_of(seed: u8, server: &RunningServer) -> Result<RunningClient, SdkError> {

@@ -14,7 +14,8 @@ pub mod startup;
 
 pub use network::{DEFAULT_MAX_FRAME, FrameError, Framed, ServiceStream};
 pub use startup::facade::{
-    AccessError, AllowList, AllowListError, BudgetError, Client, ClientBuilder, Contact,
+    AccessError, AddressError, AllowList, AllowListError, BudgetError, Client, ClientBuilder,
+    Contact,
     ContactState, ControlError, Domain, Grouping, Handler, KeyAccess, KeyError, KeyRotationProof,
     LogSink, Network, NetworkSpec, OpenedStream, PeerKey, PlanError, ProgramBudget, ProgramTotals,
     PublicationFailure, RotationBounds, RotationError, RotationGroup, RotationPlan,
