@@ -34,6 +34,14 @@ pub(super) enum Change {
 }
 
 impl Change {
+    /// Whether it removes an address, a contact or a conversation.
+    pub(super) fn removes(&self) -> bool {
+        matches!(
+            self,
+            Self::AddressRemove(_) | Self::ContactRemove(_) | Self::History(Record::Dropped(_))
+        )
+    }
+
     /// Whether a part of a snapshot may carry the change: it only adds.
     pub(super) fn builds(&self) -> bool {
         matches!(
@@ -52,12 +60,18 @@ impl Change {
 pub struct Changes {
     text: Wiped,
     count: usize,
+    removes: bool,
 }
 
 impl Changes {
     /// Whether the append changed nothing.
     pub fn is_empty(&self) -> bool {
         self.count == 0
+    }
+
+    /// Whether it removed an address, a contact or a conversation.
+    pub fn removes(&self) -> bool {
+        self.removes
     }
 
     pub(super) fn text(&self) -> &[u8] {
@@ -74,6 +88,7 @@ impl Changes {
         }
         codec::encode(&Op::from(change), &mut self.text)?;
         self.count += 1;
+        self.removes |= change.removes();
         if self.count > MAX_FRAME_CHANGES
             || self.text.bytes().len() > FRAME_BYTES - Block::BATCH_OVERHEAD
         {

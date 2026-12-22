@@ -10,6 +10,7 @@ mod tests;
 pub mod vault;
 
 use std::fmt;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use shaar::identity::KeyCost;
@@ -31,6 +32,8 @@ struct Opened<D: Disk> {
     /// One password change at a time: two would write one `vault.new`. Only such a change
     /// takes it.
     changing: Mutex<()>,
+    /// A journal writer lives: there is never a second one.
+    writing: AtomicBool,
 }
 
 impl<D: Disk> Store<D> {
@@ -42,6 +45,7 @@ impl<D: Disk> Store<D> {
                 disk,
                 unlocked,
                 changing: Mutex::new(()),
+                writing: AtomicBool::new(false),
             }),
         }
     }

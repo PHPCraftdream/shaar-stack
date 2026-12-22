@@ -145,10 +145,12 @@ impl<F: DiskFile> SlotLog<F> {
         })
     }
 
+    #[cfg(test)]
     pub(in crate::store) fn slot(&self) -> Slot {
         self.slot
     }
 
+    #[cfg(test)]
     pub(in crate::store) fn generation(&self) -> u64 {
         self.generation
     }
@@ -261,6 +263,10 @@ pub(in crate::store) struct Recovered<F> {
     pub(in crate::store) log: SlotLog<F>,
     /// A torn last batch was cut off.
     pub(in crate::store) torn: bool,
+    /// Bytes of the slot up to the end of its snapshot.
+    pub(in crate::store) snapshot: u64,
+    /// A batch after the snapshot removed something.
+    pub(in crate::store) removed: bool,
 }
 
 /// How the frames of a slot end.
@@ -283,6 +289,10 @@ struct Scan {
     last: u64,
     end: u64,
     tail: Tail,
+    /// Where the `end` of the snapshot ends.
+    snapshot: u64,
+    /// A batch removed something.
+    removed: bool,
 }
 
 /// A slot with a header of this store.
@@ -291,6 +301,13 @@ struct Candidate<F> {
     file: F,
     size: u64,
     header: Header,
+}
+
+/// What the headers of the two slot files give.
+struct Candidates<F> {
+    /// The slots of this store, the highest generation first.
+    found: Vec<Candidate<F>>,
+    both_filled: bool,
 }
 
 /// Fills `buf` from `offset`.
@@ -329,13 +346,9 @@ fn rewrite<F: DiskFile>(file: &mut F, from: u64, to: u64, buf: &mut Vec<u8>) -> 
     Ok(())
 }
 
-/// Reads the headers of both slots and returns those of this store, the highest generation
-/// first, and whether both files have content. A newer version, a file above the bound or
-/// frames of another vault end it.
-fn candidates<D: Disk>(
-    disk: &D,
-    sealer: &Sealer,
-) -> Result<(Vec<Candidate<D::File>>, bool), OpenError> {
+/// Reads the headers of both slots. A newer version, a file above the bound or frames of
+/// another vault end it.
+fn candidates<D: Disk>(disk: &D, sealer: &Sealer) -> Result<Candidates<D::File>, OpenError> {
     let mut found = Vec::with_capacity(2);
     let mut longest = 0;
     let mut filled = 0;
@@ -370,7 +383,10 @@ fn candidates<D: Disk>(
         return Err(OpenError::Damaged);
     }
     found.sort_by_key(|candidate| std::cmp::Reverse(candidate.header.generation));
-    Ok((found, filled == 2))
+    Ok(Candidates {
+        found,
+        both_filled: filled == 2,
+    })
 }
 
 /// Opens the frames of a slot up to the first that does not open and says what that one is.
@@ -385,6 +401,7 @@ fn scan<F: DiskFile>(
     let mut replay = Replay::default();
     let mut last = HEADER_LEN as u64;
     let mut end = last;
+    let mut snapshot = 0;
     let tail = loop {
         let rest = size - end;
         if rest == 0 {
@@ -425,8 +442,14 @@ fn scan<F: DiskFile>(
         replay.read(plain).map_err(|_| OpenError::Damaged)?;
         last = end;
         end += whole;
+        if snapshot == 0 && replay.is_complete() {
+            snapshot = end;
+        }
     };
+    let removed = replay.removed();
     Ok(Scan {
+        snapshot,
+        removed,
         mirror: replay.finish(),
         chain,
         last,
@@ -443,7 +466,7 @@ pub(in crate::store) fn recover<D: Disk>(
 ) -> Result<Recovered<D::File>, OpenError> {
     // It holds opened texts: wiped at the end, and reserved whole so that it never moves.
     let mut body = Zeroizing::new(Vec::with_capacity(MAX_FRAME));
-    let (found, both_filled) = candidates(disk, sealer)?;
+    let Candidates { found, both_filled } = candidates(disk, sealer)?;
     let mut chosen: Option<(Candidate<D::File>, Scan)> = None;
     for mut candidate in found {
         let generation = candidate.header.generation;
@@ -468,6 +491,8 @@ pub(in crate::store) fn recover<D: Disk>(
             last,
             end,
             tail,
+            snapshot,
+            removed,
         },
     )) = chosen
     else {
@@ -499,5 +524,7 @@ pub(in crate::store) fn recover<D: Disk>(
         mirror,
         log,
         torn: tail == Tail::Torn,
+        snapshot,
+        removed,
     })
 }

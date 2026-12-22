@@ -5,16 +5,17 @@
 //! append go into one [`Batch`] and are never split. A compaction cuts the copy into `part`
 //! texts closed by one `end` with the counts. A [`Replay`] reads the texts back in order.
 //!
-//! On disk each text is one sealed frame of one of two slot files.
+//! On disk each text is one sealed frame of one of two slot files. [`FileJournal`] writes
+//! them.
 
 mod codec;
 mod delta;
-#[allow(dead_code, reason = "used by the writer, leaf S6")]
 pub(in crate::store) mod frame;
-#[allow(dead_code, reason = "used by the writer, leaf S6")]
 pub(in crate::store) mod slots;
+mod writer;
 
 pub use delta::{Changes, Mirror};
+pub use writer::{FileJournal, initialize};
 
 use std::fmt;
 
@@ -99,6 +100,8 @@ pub struct Replay {
     mirror: Mirror,
     parts: usize,
     complete: bool,
+    /// A batch removed something.
+    removed: bool,
 }
 
 impl Replay {
@@ -135,11 +138,18 @@ impl Replay {
                     return Err(CodecError::Order);
                 }
                 for op in batch.ops.0 {
-                    self.mirror.apply(op.change()?)?;
+                    let change = op.change()?;
+                    self.removed |= change.removes();
+                    self.mirror.apply(change)?;
                 }
             }
         }
         Ok(())
+    }
+
+    /// Whether a batch removed an address, a contact or a conversation.
+    fn removed(&self) -> bool {
+        self.removed
     }
 
     /// Whether the end of the snapshot was read.

@@ -30,13 +30,16 @@ const VERSION_AT: usize = 8;
 /// More changing calls than a compaction or a recovery of a small store makes.
 const MOST_STEPS: u64 = 32;
 /// What a stop may leave of unsynced data.
-const UNSYNCED: [Unsynced; 7] = [
+const UNSYNCED: [Unsynced; 10] = [
     Unsynced::Lost,
     Unsynced::Prefix(1),
     Unsynced::Prefix(HEADER_LEN),
     Unsynced::Prefix(100),
     Unsynced::Prefix(700),
     Unsynced::Zeroed,
+    Unsynced::ZeroHead(WORDS),
+    Unsynced::ZeroHead(HEADER_LEN),
+    Unsynced::ZeroHead(100),
     Unsynced::Applied,
 ];
 
@@ -203,20 +206,35 @@ fn an_unfilled_tail_of_zeros_is_torn_up_to_one_frame() {
 #[test]
 fn a_last_frame_with_one_side_of_a_page_boundary_missing_is_torn() {
     let sealer = sealer();
-    let full = bytes(&written(&sealer, 2), A).unwrap();
+    // The first side missing, as a stop can leave an append that was not synced.
+    let disk = written(&sealer, 1);
+    let mut open = recover(&disk, &sealer).unwrap();
+    let changes = open.mirror.append(vec![message(2, "hello")]).unwrap();
+    let mut batch = Batch::default();
+    assert!(batch.push(&changes));
+    open.log.append(&sealer, &batch.finish()).unwrap();
+    let full = bytes(&disk, A).unwrap();
+    for split in 1..=SMALL {
+        let after = disk.crash(Unsynced::ZeroHead(split), Entries::Lost);
+        let expected = if bytes(&after, A).as_ref() == Some(&full) {
+            (vec![1, 2], false)
+        } else {
+            (vec![1], true)
+        };
+        assert_eq!(read(&after, &sealer), Ok(expected), "{split}");
+    }
+    // The second side missing.
     let last = full.len() - SMALL;
     for split in 1..SMALL {
-        for zeros in [last..last + split, last + split..full.len()] {
-            let mut left = full.clone();
-            left[zeros.clone()].fill(0);
-            let expected = if left == full {
-                (vec![1, 2], false)
-            } else {
-                (vec![1], true)
-            };
-            let disk = disk_of(Some(&left), Some(&[]));
-            assert_eq!(read(&disk, &sealer), Ok(expected), "{zeros:?}");
-        }
+        let mut left = full.clone();
+        left[last + split..].fill(0);
+        let expected = if left == full {
+            (vec![1, 2], false)
+        } else {
+            (vec![1], true)
+        };
+        let disk = disk_of(Some(&left), Some(&[]));
+        assert_eq!(read(&disk, &sealer), Ok(expected), "{split}");
     }
 }
 
@@ -298,31 +316,30 @@ fn a_frame_reads_only_where_it_was_written() {
     // The same texts in another slot file under the same key.
     let twin = bytes(&written(&sealer, 3), A).unwrap();
     let (header, frames) = full.split_at(HEADER_LEN);
-    let ours: Vec<&[u8]> = frames.chunks_exact(SMALL).collect();
-    let theirs: Vec<&[u8]> = twin[HEADER_LEN..].chunks_exact(SMALL).collect();
-    let [end, one, two, three] = ours[..] else {
+    let [end, one, two, three] = frames.as_chunks::<SMALL>().0 else {
         panic!("an end and three batches");
     };
+    let [end, one, two, three] = [end, one, two, three].map(<[u8; SMALL]>::as_slice);
+    let theirs = twin[HEADER_LEN..].as_chunks::<SMALL>().0;
     let slot = |frames: &[&[u8]]| [header, &frames.concat()].concat();
     let damaged: [&[&[u8]]; 6] = [
         &[end, two, one, three],
         &[end, one, one, two, three],
         &[end, two, three],
         &[one, end, two, three],
-        &[theirs[0], one, two, three],
-        &[end, theirs[1], two, three],
+        &[&theirs[0], one, two, three],
+        &[end, &theirs[1], two, three],
     ];
     for frames in damaged {
         refused(&slot(frames), &[], &sealer, OpenError::Damaged);
     }
     // A frame that fails and ends the file is a torn tail, however it came there.
-    let torn: [(&[&[u8]], Vec<u64>); 3] = [
-        (&[end, one, two, three, one], vec![1, 2, 3]),
-        (&[end, one, three], vec![1]),
-        (&[end, one, two, theirs[3]], vec![1, 2]),
-    ];
-    for (frames, expected) in torn {
-        let disk = disk_of(Some(&slot(frames)), Some(&[]));
+    let repeated = slot(&[end, one, two, three, one]);
+    let dropped = slot(&[end, one, three]);
+    let spliced = slot(&[end, one, two, &theirs[3]]);
+    for (bytes, whole) in [(repeated, 3), (dropped, 1), (spliced, 2)] {
+        let disk = disk_of(Some(&bytes), Some(&[]));
+        let expected: Vec<u64> = (1..=whole).collect();
         assert_eq!(read(&disk, &sealer), Ok((expected, true)));
     }
     // A slot is its header, not its file name.
@@ -375,30 +392,35 @@ fn every_state_of_both_slots_gives_the_newest_whole_snapshot() {
     assert_eq!(bytes(&disk, B), Some(Vec::new()));
     let newer = bytes(&disk, A).unwrap();
 
-    // Each state of a slot, and the generation and messages of a whole one.
-    let states: [(Option<&[u8]>, Option<(u64, Vec<u64>)>); 7] = [
-        (None, None),
-        (Some(&[]), None),
+    let whole = |generation, numbers| {
+        Some(Whole {
+            generation,
+            numbers,
+        })
+    };
+    let state = |content, whole| SlotState { content, whole };
+    let states: [SlotState<'_>; 7] = [
+        state(None, None),
+        state(Some(&[]), None),
         // Cut within its end, and before it.
-        (Some(&older[..older.len() - 1]), None),
-        (Some(&older), Some((2, vec![1]))),
-        (Some(&newer[..newer.len() - SMALL]), None),
-        (Some(&newer[..newer.len() - 1]), None),
-        (Some(&newer), Some((3, vec![1, 2]))),
+        state(Some(&older[..older.len() - 1]), None),
+        state(Some(&older), whole(2, &[1])),
+        state(Some(&newer[..newer.len() - SMALL]), None),
+        state(Some(&newer[..newer.len() - 1]), None),
+        state(Some(&newer), whole(3, &[1, 2])),
     ];
-    for (a, whole_a) in &states {
-        for (b, whole_b) in &states {
-            let disk = disk_of(*a, *b);
+    for a in &states {
+        for b in &states {
+            let disk = disk_of(a.content, b.content);
             let before = disk.operations();
-            let expected = match (whole_a, whole_b) {
-                (Some(one), Some(two)) if one.0 == two.0 => None,
-                (Some(one), Some(two)) => Some(&one.max(two).1),
-                (Some(one), None) | (None, Some(one)) => Some(&one.1),
-                (None, None) => None,
+            let expected = match (a.whole, b.whole) {
+                (Some(one), Some(two)) if one.generation == two.generation => None,
+                (Some(one), Some(two)) if one.generation > two.generation => Some(one),
+                (one, two) => two.or(one),
             };
             let found = read(&disk, &sealer).map(|(numbers, _)| numbers);
             match expected {
-                Some(numbers) => assert_eq!(found.as_ref(), Ok(numbers)),
+                Some(whole) => assert_eq!(found.as_deref(), Ok(whole.numbers)),
                 None => {
                     assert_eq!(found, Err(OpenError::Damaged));
                     assert_eq!(disk.operations(), before);
@@ -406,6 +428,19 @@ fn every_state_of_both_slots_gives_the_newest_whole_snapshot() {
             }
         }
     }
+}
+
+/// The generation and the messages of a whole snapshot.
+#[derive(Clone, Copy)]
+struct Whole {
+    generation: u64,
+    numbers: &'static [u64],
+}
+
+/// What a slot file may be.
+struct SlotState<'a> {
+    content: Option<&'a [u8]>,
+    whole: Option<Whole>,
 }
 
 #[test]
