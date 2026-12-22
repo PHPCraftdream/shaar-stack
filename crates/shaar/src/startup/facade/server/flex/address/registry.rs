@@ -34,6 +34,7 @@ impl AddressId {
 
 /// One address as [`AddressRegistry::list`] shows it.
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct AddressInfo {
     /// The application's id.
     pub id: AddressId,
@@ -73,6 +74,20 @@ struct Table {
     slots: BTreeMap<AddressId, Slot>,
     closed: bool,
     next_start: u64,
+}
+
+impl Table {
+    /// Bounds the ended entries that nobody has taken away: the lowest ids go first.
+    fn forget_old_ends(&mut self) {
+        let ended = |(id, slot): (&AddressId, &Slot)| {
+            (slot.state() == ServingState::Stopped).then_some(*id)
+        };
+        let ended: Vec<_> = self.slots.iter().filter_map(ended).collect();
+        let surplus = ended.len().saturating_sub(HARD_LIVE_LIMIT as usize);
+        for id in &ended[..surplus] {
+            self.slots.remove(id);
+        }
+    }
 }
 
 struct Slot {
@@ -149,7 +164,8 @@ impl AddressRegistry {
     }
 
     /// Builds and starts a Server under `id` with this share of the registry's budget (a
-    /// budget set on the builder is replaced). An id whose Server has ended may be reused.
+    /// budget set on the builder is replaced). An id whose Server has ended may be reused:
+    /// its entry is gone from then on, with a failure that nobody has waited for.
     ///
     /// Before anything is built or bound it refuses, in this order, with
     /// [`AddressError::RegistryClosed`], `IdInUse`, `LiveLimit` and `KeyInUse`; every other
@@ -169,6 +185,9 @@ impl AddressRegistry {
         if let Some(ended) = ended {
             // Its key is free only after the join; the outcome was offered while listed.
             let _ = ended.join().await;
+            if !place.wanted() {
+                return Err(AddressError::Stopped.into());
+            }
         }
         let running = builder
             .budget(self.budget.clone(), weight.get())
@@ -180,6 +199,8 @@ impl AddressRegistry {
             None => Ok(control),
             Some(unwanted) => {
                 let _ = unwanted.shutdown().await;
+                // The id and the place are free only after the end.
+                drop(place);
                 Err(AddressError::Stopped.into())
             }
         }
@@ -203,19 +224,25 @@ impl AddressRegistry {
         if table.slots.values().filter(|slot| live(slot)).count() >= self.limit as usize {
             return Err(AddressError::LiveLimit { limit: self.limit });
         }
-        let ended = match table.slots.get(&id).map(|slot| &slot.phase) {
-            Some(Phase::Live(ended)) => Some(ended.clone()),
-            _ => None,
+        let (ended, same_key) = match table.slots.get(&id) {
+            Some(Slot {
+                key: old,
+                phase: Phase::Live(ended),
+                ..
+            }) => (Some(ended.clone()), *old == key),
+            _ => (None, false),
         };
-        // Only an early answer; `Server::start` decides. The ended Server of this id may
-        // still be giving the same key back.
-        if ended.is_none() && lease::is_held(&key) {
+        // Only an early answer; `Server::start` decides. A starting address may not hold its
+        // lease yet, and the ended Server of this id may still be giving the same key back.
+        let taken = |slot: &Slot| live(slot) && slot.key == key;
+        if table.slots.values().any(taken) || (!same_key && lease::is_held(&key)) {
             return Err(AddressError::KeyInUse);
         }
         let start = table.next_start;
         table.next_start += 1;
         let phase = Phase::Starting { start, stop: false };
         table.slots.insert(id, Slot { key, weight, phase });
+        table.forget_old_ends();
         let place = Place {
             registry: self,
             id,
@@ -272,7 +299,8 @@ impl AddressRegistry {
 
     /// Stops the Server of `id`, waits for its ordered end and forgets the id; its key and
     /// its budget share are free then. A failure of the Server goes to the first caller.
-    /// An address that is still starting is only marked: its `start` call ends it.
+    /// An address that is still starting is only marked, and this returns at once: its
+    /// `start` call ends it, so await that call to know that it is gone.
     ///
     /// cancel-safe: YES: the stop goes on and the id stays listed for a later call.
     pub async fn stop_and_wait(&self, id: AddressId) -> Result<(), SdkError> {
@@ -284,11 +312,13 @@ impl AddressRegistry {
         outcome
     }
 
-    /// Stops every Server at once and waits for all; returns the failures with their ids.
-    /// From its first moment the registry starts nothing; a `start` in progress ends its
-    /// Server itself and returns [`AddressError::Stopped`].
+    /// Stops every started Server at once and waits for them; returns the failures with their
+    /// ids. The registry accepts no start anymore. A `start` in progress is NOT waited for:
+    /// it ends its Server itself and returns [`AddressError::Stopped`], so await those calls
+    /// too before the program ends.
     ///
-    /// cancel-safe: YES: every stop goes on, and a later call waits for the rest.
+    /// cancel-safe: YES: every stop goes on, and a later call waits for the rest; failures
+    /// that the dropped call had collected are lost.
     pub async fn shutdown(&self) -> Vec<(AddressId, SdkError)> {
         let live: Vec<_> = {
             let mut table = self.table();
@@ -345,8 +375,18 @@ struct Place<'a> {
 }
 
 impl Place<'_> {
+    /// Whether neither a stop of this id nor a shutdown came meanwhile.
+    fn wanted(&self) -> bool {
+        let table = self.registry.table();
+        !table.closed
+            && matches!(
+                table.slots.get(&self.id).map(|slot| &slot.phase),
+                Some(Phase::Starting { start, stop: false }) if *start == self.start
+            )
+    }
+
     /// Puts the started Server in, or returns it when it is not wanted anymore.
-    fn fill(self, running: RunningServer) -> Option<RunningServer> {
+    fn fill(&self, running: RunningServer) -> Option<RunningServer> {
         let mut table = self.registry.table();
         let closed = table.closed;
         let slot = match table.slots.get_mut(&self.id) {

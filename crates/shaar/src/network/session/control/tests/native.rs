@@ -212,6 +212,42 @@ async fn full_control_pool_still_serves_data_and_refuses_fifth_and_duplicate() {
     .expect("full control pool deadline");
 }
 
+/// One control connection per contact while slots are free; a contact that comes back after
+/// its connection closed is admitted, though the old one is not reaped yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_contact_holds_one_control_connection_and_may_return() {
+    timeout(WAIT, async {
+        let mut server = bind(1, &[key(2), key(3)], 1).await;
+        server.attach_control(context());
+        let server_key = server.id();
+        let mut harness = Harness::start(server);
+        let address = harness.address;
+        let client = bind(2, &[server_key], 1).await;
+        let other = bind(3, &[server_key], 1).await;
+
+        let first = dial_control(&client, server_key, address).await;
+        let held = next_control(&mut harness).await;
+        let second = exchange_control(&client, server_key, address, &Request::AskProof).await;
+        let error = second.expect_err("a second connection of the contact is refused");
+        assert!(is_protocol_refusal(&error), "{error:?}");
+
+        let beside = dial_control(&other, server_key, address).await;
+        let held_beside = next_control(&mut harness).await;
+
+        first.close(VarInt::from_u32(0), b"");
+        held.connection.closed().await;
+        let again = dial_control(&client, server_key, address).await;
+        let held_again = next_control(&mut harness).await;
+
+        drop((held, held_beside, held_again));
+        drop((first, beside, again));
+        tokio::join!(client.close(), other.close());
+        harness.shutdown().await;
+    })
+    .await
+    .expect("one control per contact deadline");
+}
+
 #[tokio::test(start_paused = true)]
 async fn slow_reader_is_cut_at_the_read_bound() {
     let mut stalled = Stalled {

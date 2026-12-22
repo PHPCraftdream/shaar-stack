@@ -33,15 +33,20 @@ async fn exchange_to_data_only_endpoint_is_typed_and_bounded() {
         let server_key = PeerKey::from_iroh(raw_server.id());
         let client = bind(2, &[], 1).await;
 
-        let result = timeout(
-            Duration::from_secs(12),
-            super::super::exchange(
-                client.raw_endpoint(),
-                server_key,
-                TransportAddr::Ip(address),
-                &Request::AskProof,
-            ),
-        )
+        // The peer really runs its handshake, so it is its ALPN list that refuses.
+        let accept = async {
+            let incoming = raw_server.accept().await.expect("the raw endpoint is open");
+            assert!(incoming.await.is_err(), "no common ALPN, no connection");
+        };
+        let dial = super::super::exchange(
+            client.raw_endpoint(),
+            server_key,
+            TransportAddr::Ip(address),
+            &Request::AskProof,
+        );
+        let result = timeout(Duration::from_secs(12), async {
+            tokio::join!(dial, accept).0
+        })
         .await;
         assert!(
             result.is_ok(),
@@ -55,11 +60,7 @@ async fn exchange_to_data_only_endpoint_is_typed_and_bounded() {
         assert!(
             matches!(
                 outcome,
-                Err(NetworkError::Protocol
-                    | NetworkError::Connect { .. }
-                    | NetworkError::Closed
-                    | NetworkError::Deadline
-                    | NetworkError::Handshake { .. })
+                Err(NetworkError::Connect { .. } | NetworkError::Handshake { .. })
             ),
             "the failure is typed transport/alpn: {outcome:?}"
         );
