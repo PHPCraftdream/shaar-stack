@@ -190,9 +190,8 @@ impl<E: Env> Owner<E> {
 
     /// Walks now, or puts the contact in line for a place.
     fn dial(&mut self, contact: ContactId, address: AddressId) {
-        let found = self.model.contact(contact);
-        let keys = found.map_or(&[][..], |found| found.keys().keys());
-        if self.sessions.held_back(contact, address, keys) {
+        let keys = self.walk_order(contact);
+        if self.sessions.held_back(contact, address, &keys) {
             return;
         }
         if self.sessions.has_place(address) {
@@ -288,10 +287,10 @@ impl<E: Env> Owner<E> {
         let Some(host) = self.lifecycle.hosts.get(&address).cloned() else {
             return;
         };
-        let Some(found) = self.model.contact(contact) else {
+        let order = self.walk_order(contact);
+        if order.is_empty() {
             return;
-        };
-        let order = found.keys().dial_order();
+        }
         let (stop, stopped) = oneshot::channel();
         let talk = self.sessions.talk(contact, address);
         talk.dial = Dial::Walking(Some(stop));
@@ -327,21 +326,35 @@ impl<E: Env> Owner<E> {
                 stream,
                 failed,
             })) => {
+                // The offered key answers where the current one does not: the move stands.
+                let taken = self.take_offered(contact, key, &failed);
                 let refused = self.refused_current(contact, key, &failed);
                 let wired = Wired {
                     stream,
                     peer: key,
                     dialed: true,
                 };
-                self.offer(contact, address, wired);
+                let found = self.model.contact(contact);
+                if found.is_some_and(|found| found.keys().is_live(key)) {
+                    self.offer(contact, address, wired);
+                } else {
+                    // A key that is not the contact's brings no session of it.
+                    self.discard(contact, address, wired);
+                }
                 // It may have moved, and the word of that was lost.
-                if let Some(old) = refused {
+                if let Some(old) = refused.filter(|_| !taken) {
                     self.follow(contact, old);
+                }
+                if !taken {
+                    self.recover(contact);
                 }
             }
             Some(Err(WalkError::Cancelled { .. })) => self.sessions.free_lane(contact),
             Some(Err(error)) => {
                 self.failed(contact, walk_verdict(&error));
+                if matches!(error, WalkError::AllFailed(_)) {
+                    self.recover(contact);
+                }
                 match error {
                     // The walk kept the lane of the key it halted at: nobody needs it.
                     WalkError::Halted {
@@ -356,8 +369,7 @@ impl<E: Env> Owner<E> {
             None => {
                 self.output.error(ErrorCode::Internal);
                 self.failed(contact, Verdict::Retry);
-                let found = self.model.contact(contact);
-                let keys = found.map_or_else(Vec::new, |found| found.keys().keys().to_vec());
+                let keys = self.walk_order(contact);
                 self.release(contact, address, keys);
             }
         }

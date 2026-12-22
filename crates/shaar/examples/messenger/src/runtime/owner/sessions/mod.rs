@@ -74,7 +74,7 @@ impl<E: Env> Owner<E> {
     fn sender_on(&self, address: AddressId, peer: PeerKey) -> Option<ContactId> {
         let mut contacts = self.model.contacts_of(address);
         contacts
-            .find(|found| found.trust() == TrustState::Accepted && found.keys().contains(peer))
+            .find(|found| found.trust() == TrustState::Accepted && found.keys().is_live(peer))
             .map(Contact::id)
     }
 
@@ -419,10 +419,7 @@ impl<E: Env> Owner<E> {
             // Not offered again at once, which would spin: at a later event.
             ConversationEvent::NotQueued { id, error } => return self.refused(contact, id, error),
             // Nothing shows the peer's name yet.
-            ConversationEvent::PeerHello(_) => {
-                self.sessions.greeted(contact);
-                self.signal_offer(contact);
-            }
+            ConversationEvent::PeerHello(_) => self.session_greeted(contact),
             ConversationEvent::KeyChange => self.offer_heard(contact),
             // The end of the session follows.
             ConversationEvent::PeerBye => self.sessions.parted(contact),

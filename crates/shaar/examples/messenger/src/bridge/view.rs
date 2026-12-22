@@ -616,6 +616,9 @@ closed_code_enum! {
         Followed => "followed",
         /// The offered key is another contact's, or an own one: nothing changed.
         RefusedOtherContact => "refused_other_contact",
+        /// The move did not happen: the new key did not admit us, was not reached or is
+        /// not offered any more.
+        Failed => "failed",
     }
 }
 

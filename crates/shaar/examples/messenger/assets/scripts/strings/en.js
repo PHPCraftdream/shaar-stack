@@ -180,6 +180,7 @@ export const en = {
   'rotation.retire.body': '{name} has not moved yet. Without the old address, {name} has no way to reach you.',
   'rotation.followed': '{name} changed their address. You now use the new one.',
   'rotation.follow_refused': '{name} asked you to switch to another contact’s address. Nothing changed.',
+  'rotation.follow_failed': '{name} began to change their address, but the change did not happen.',
   'error.message_too_large': 'The message is too large.',
   'error.nesting_too_deep': 'The message is nested too deeply.',
   'error.malformed_json': 'The message is not valid.',

@@ -11,7 +11,7 @@ use shaar::identity::Identity;
 use crate::bridge::MessageDirection;
 use crate::core::DisplayName;
 use crate::core::contacts::{
-    ContactId, ContactPhase, ContactSnapshot, ConversationId, KeyLabel, TrustState,
+    ContactId, ContactPhase, ContactSnapshot, ConversationId, KeyLabel, Offered, TrustState,
 };
 use crate::core::proto::{MessageId, MessageText, TEXT_MAX_BYTES};
 use crate::core::state::{
@@ -395,6 +395,8 @@ fn the_largest_ids_and_times_survive() {
             current: key(2),
             trust: TrustState::Blocked,
             phase: ContactPhase::Active,
+            spent: Vec::new(),
+            offered: None,
         }],
     );
     let largest = MessageId::from_bytes([0xFF; 16]);
@@ -424,6 +426,24 @@ fn the_largest_ids_and_times_survive() {
     }
 }
 
+#[test]
+fn an_offered_key_and_spent_keys_survive() {
+    let mut held = contact(1, vec![key(2), key(3)]);
+    held.spent = vec![key(3)];
+    held.offered = Some(Offered {
+        target: key(4),
+        asker: AddressId::new(0),
+    });
+    let one = model(vec![address(0, "addr-0")], vec![held]);
+    let mut log = Log::new();
+    log.append(vec![Record::Model(one.clone())]);
+    for _ in 0..2 {
+        assert!(log.replay().saved().model == Some(one.clone()));
+        // The second time from a snapshot.
+        log.compact();
+    }
+}
+
 fn contact(number: u16, keys: Vec<PeerKey>) -> ContactSnapshot {
     ContactSnapshot {
         id: ContactId::new(u64::from(number)),
@@ -434,6 +454,8 @@ fn contact(number: u16, keys: Vec<PeerKey>) -> ContactSnapshot {
         keys,
         trust: TrustState::Accepted,
         phase: ContactPhase::Redirecting,
+        spent: Vec::new(),
+        offered: None,
     }
 }
 

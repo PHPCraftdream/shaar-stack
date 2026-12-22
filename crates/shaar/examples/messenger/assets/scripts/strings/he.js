@@ -180,6 +180,7 @@ export const he = {
   'rotation.retire.body': '{name}: המעבר לכתובת החדשה עוד לא קרה. בלי הכתובת הישנה לא תהיה דרך להגיע אליך.',
   'rotation.followed': 'הכתובת של {name} הוחלפה. מעכשיו בשימוש הכתובת החדשה.',
   'rotation.follow_refused': 'התקבלה מ־{name} בקשה לעבור לכתובת של איש קשר אחר. שום דבר לא השתנה.',
+  'rotation.follow_failed': 'התחילה החלפת כתובת של {name}, אך ההחלפה לא הושלמה.',
   'error.message_too_large': 'ההודעה גדולה מדי.',
   'error.nesting_too_deep': 'ההודעה מקוננת עמוק מדי.',
   'error.malformed_json': 'ההודעה אינה תקינה.',

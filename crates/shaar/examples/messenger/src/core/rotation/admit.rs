@@ -68,7 +68,7 @@ impl<'a> Admission<'a> {
     /// accepted, `saved` says so and none of its keys is cut from the address; an unknown
     /// address admits nobody.
     ///
-    /// Admitted are the keys of the records of the address, of the records that a rotation
+    /// Admitted are the keys that are not spent of the records of the address, of the records that a rotation
     /// brings to it, and of the records that moved away from it, on any later address. Keys
     /// cut from this address, by a mark of the model or by the view unless the user let them
     /// back, and the other keys of their record, are admitted by no rule. So are the keys of
@@ -91,7 +91,7 @@ impl<'a> Admission<'a> {
         let mut shut = BTreeSet::new();
         for record in self.by_address.get(&address).into_iter().flatten() {
             if counts(record) {
-                admitted.extend(record.keys().keys());
+                admitted.extend(record.keys().live());
             } else {
                 shut.extend(record.keys().keys());
             }
@@ -108,7 +108,7 @@ impl<'a> Admission<'a> {
                         && let Some(record) = source.and_then(|from| self.records.get(from, key))
                         && counts(record)
                     {
-                        admitted.extend(record.keys().keys());
+                        admitted.extend(record.keys().live());
                     }
                     let Some(target) = group.target.filter(|_| outgoing) else {
                         continue;
@@ -127,7 +127,7 @@ impl<'a> Admission<'a> {
                             let found: Vec<&Contact> = self.moved_on(target, key).collect();
                             if found.iter().all(|record| counts(record)) {
                                 for record in found {
-                                    admitted.extend(record.keys().keys());
+                                    admitted.extend(record.keys().live());
                                 }
                             }
                         }

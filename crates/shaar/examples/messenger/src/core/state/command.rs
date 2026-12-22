@@ -2,7 +2,7 @@
 
 use shaar::{PeerKey, ServingState};
 
-use super::{AddressId, RunState};
+use super::{AddressId, Offered, RunState};
 use crate::core::DisplayName;
 use crate::core::contacts::{ContactId, ContactPhase, ConversationId, KeyLabel, TrustState};
 
@@ -64,6 +64,16 @@ pub enum Command {
     /// Removes a non-current public key from a contact, in any phase: a full key set
     /// must make room for a new key.
     RemoveKey { contact: ContactId, key: PeerKey },
+    /// The current key of a contact has proven itself: its other keys are spent, neither
+    /// admitted nor dialed until one is current again. No cut mark changes.
+    SpendKeys { contact: ContactId },
+    /// Saves, or drops, the key a contact offers and that is not accepted yet. No host
+    /// admits it and it is no key of the contact, so no rule of keys or cut marks applies
+    /// to it but that it is no own address key.
+    SetOffered {
+        contact: ContactId,
+        offered: Option<Offered>,
+    },
     /// Cuts `key`, and every key of the records holding it, from an address. Made durable
     /// before the `Rotator` is asked to cut. A contact need not be on the address.
     CutKey { address: AddressId, key: PeerKey },
@@ -124,6 +134,10 @@ pub enum Change {
     ContactCurrentKey { contact: ContactId, key: PeerKey },
     /// A non-current key was removed from a contact.
     ContactKeyRemoved { contact: ContactId, key: PeerKey },
+    /// The keys a contact had before its current one are spent.
+    ContactKeysSpent { contact: ContactId },
+    /// The offered key of a contact was saved or dropped.
+    ContactOffered { contact: ContactId },
     /// Keys were cut from an address.
     CutMarked { address: AddressId },
     /// Cut keys were let back on an address.

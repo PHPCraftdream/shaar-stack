@@ -1,12 +1,15 @@
 //! The asked side of a key change: a contact said, or its refusal showed, that it may have
-//! moved. Its current key is asked; an offered key is checked, added and saved, the move is
-//! accepted, and only then the key becomes the current one.
+//! moved. Its current key is asked; an offered key is checked and saved beside the contact's
+//! keys, the move is accepted, and only then the key becomes one of them (see `switch`).
 //!
-//! Every step that fails leaves the contact reachable: the old key stays current until the
-//! acceptance is answered, and the added key is dialed after it. One follow runs per
-//! contact. A failed attempt is repeated with the pauses of dialing, a bounded number of
-//! times; a new signal starts the count again. While the own address is paused or not yet
-//! serving a follow waits for it to open.
+//! Until then the offered key is no key of the contact: no host admits it and no inbound
+//! stream is taken for the contact's by it. Saved, it is what a lost answer or a crash is
+//! recovered from: the current key is asked again, by the identity that asked before, and a
+//! walk that the current key does not answer tries the offered one.
+//!
+//! One follow runs per contact. A failed attempt is repeated with the pauses of dialing, a
+//! bounded number of times; a new signal starts the count again. While the own address is
+//! paused or not yet serving a follow waits for it to open.
 
 use std::collections::{HashMap, HashSet};
 
@@ -15,10 +18,10 @@ use tokio::time::Instant;
 
 use super::super::addresses::ending;
 use super::super::{Env, Owner};
-use crate::bridge::{ErrorCode, FollowResult};
-use crate::core::contacts::{Contact, ContactId, TrustState};
+use crate::bridge::FollowResult;
+use crate::core::contacts::{Contact, ContactId, Offered, TrustState};
 use crate::core::proto::retry_delay;
-use crate::core::rotation::{Progress, check_target, key_to_evict};
+use crate::core::rotation::{Progress, RotationId, check_target};
 use crate::core::state::{AddressId, Command, RunState};
 use crate::runtime::net::Host;
 
@@ -26,11 +29,16 @@ use crate::runtime::net::Host;
 const MAX_ATTEMPTS: u32 = 10;
 /// Most refusals remembered, so that each is told once in a run.
 const MAX_REFUSED: usize = 256;
+/// Most distinct keys one contact can have tried in a run.
+const MAX_TARGETS: usize = 8;
 
 /// The follow of one contact.
 struct Follow {
     /// The key to ask: the contact's current one when it was signalled.
     old: PeerKey,
+    /// The own address to ask from, when not the contact's: the one that asked for the
+    /// saved offer.
+    via: Option<AddressId>,
     /// Attempts since the latest signal.
     attempts: u32,
     /// A call, or the save before one, is under way.
@@ -41,12 +49,27 @@ struct Follow {
     due: Option<Instant>,
 }
 
+impl Follow {
+    fn new(old: PeerKey, via: Option<AddressId>) -> Self {
+        Self {
+            old,
+            via,
+            attempts: 0,
+            running: false,
+            again: false,
+            due: None,
+        }
+    }
+}
+
 /// What the owner keeps about the keys it follows.
 #[derive(Default)]
 pub(in crate::runtime::owner) struct Follows {
     under_way: HashMap<ContactId, Follow>,
     /// The offered keys that were refused.
     refused: HashSet<(ContactId, PeerKey)>,
+    /// The distinct keys each contact has had tried.
+    targets: HashMap<ContactId, Vec<PeerKey>>,
 }
 
 impl Follows {
@@ -57,10 +80,18 @@ impl Follows {
             .filter_map(|follow| follow.due)
             .min()
     }
+
+    /// Drops what is kept of a removed contact.
+    pub(super) fn forget(&mut self, contact: ContactId) {
+        self.under_way.remove(&contact);
+        self.targets.remove(&contact);
+        self.refused.retain(|&(held, _)| held != contact);
+    }
 }
 
 /// Whether an attempt may go on now.
 enum Turn {
+    /// Asked from this own address.
     Now(AddressId),
     /// Once the own address opens.
     Later,
@@ -68,22 +99,26 @@ enum Turn {
 }
 
 impl<E: Env> Owner<E> {
-    /// The address of `contact`, when it has an open offer for the contact's current key.
-    pub(in crate::runtime::owner) fn offering(&self, contact: ContactId) -> Option<AddressId> {
+    /// The address of `contact` and the rotation, when it has an open offer for the
+    /// contact's current key.
+    pub(in crate::runtime::owner) fn offering(
+        &self,
+        contact: ContactId,
+    ) -> Option<(AddressId, RotationId)> {
         let found = self.model.contact(contact)?;
         let address = found.address();
         let source = self.model.address(address)?.key();
         let offer = (found.keys().current(), Progress::Offered);
         let mut facts = self.changes.facts().iter();
-        let open = facts.any(|rotation| {
+        let open = facts.find(|rotation| {
             rotation.source == source
                 && !rotation.lapsed
                 && rotation
                     .groups
                     .iter()
                     .any(|group| group.contacts.contains(&offer))
-        });
-        open.then_some(address)
+        })?;
+        Some((address, open.id))
     }
 
     /// `asked`, a key of `contact`, may offer a move. Only the current key is heard: an old
@@ -93,20 +128,45 @@ impl<E: Env> Owner<E> {
         if found.is_none_or(|found| found.keys().current() != asked) {
             return;
         }
-        let follow = self.follows.under_way.entry(contact).or_insert(Follow {
-            old: asked,
-            attempts: 0,
-            running: false,
-            again: false,
-            due: None,
-        });
+        let follow = self
+            .follows
+            .under_way
+            .entry(contact)
+            .or_insert_with(|| Follow::new(asked, None));
         follow.old = asked;
+        follow.via = None;
         if follow.running {
             follow.again = true;
             return;
         }
         follow.attempts = 0;
         self.try_follow(contact);
+    }
+
+    /// Goes on with the saved offer of `contact`, unless a follow of it is under way.
+    pub(in crate::runtime::owner) fn recover(&mut self, contact: ContactId) {
+        let Some(found) = self.model.contact(contact) else {
+            return;
+        };
+        let Some(Offered { asker, .. }) = found.offered() else {
+            return;
+        };
+        let old = found.keys().current();
+        if self.follows.under_way.contains_key(&contact) {
+            return;
+        }
+        let follow = Follow::new(old, Some(asker));
+        self.follows.under_way.insert(contact, follow);
+        self.try_follow(contact);
+    }
+
+    /// What kept a follow of `contact` waiting may be gone: it goes on.
+    pub(super) fn follow_resume(&mut self, contact: ContactId) {
+        if self.follows.under_way.contains_key(&contact) {
+            self.try_follow(contact);
+        } else {
+            self.recover(contact);
+        }
     }
 
     /// The time of `Follows::next_due` has come.
@@ -124,24 +184,49 @@ impl<E: Env> Owner<E> {
         }
     }
 
-    /// An address opened or resumed: what waited for it goes on.
+    /// An address opened or resumed: what waited for it goes on, and so do the offers that
+    /// were saved.
     pub(in crate::runtime::owner) fn follow_wake(&mut self, address: AddressId) {
-        let here: Vec<ContactId> = self
+        // An offer that could not be asked about may be asked about now.
+        self.forget_signals();
+        let mut here: Vec<ContactId> = self
             .follows
             .under_way
-            .keys()
-            .copied()
-            .filter(|&contact| {
+            .iter()
+            .filter(|&(&contact, follow)| {
                 let found = self.model.contact(contact);
-                found.is_some_and(|found| found.address() == address)
+                follow.via == Some(address) || found.is_some_and(|found| found.address() == address)
             })
+            .map(|(&contact, _)| contact)
             .collect();
+        let saved = self.model.raw_contacts().filter(|found| {
+            found
+                .offered()
+                .is_some_and(|offered| offered.asker == address || found.address() == address)
+        });
+        here.extend(saved.map(Contact::id));
+        here.sort_unstable();
+        here.dedup();
         for contact in here {
-            self.try_follow(contact);
+            self.follow_resume(contact);
         }
     }
 
-    fn turn(&self, contact: ContactId, old: PeerKey) -> Turn {
+    /// Whether the user removed `contact`, or the key it offers, from its address.
+    pub(super) fn retired(&self, contact: &Contact) -> bool {
+        let offered = contact.offered().map(|offered| offered.target);
+        let mut keys = contact.keys().keys().iter().copied().chain(offered);
+        keys.any(|key| self.model.is_cut(contact.address(), key))
+    }
+
+    /// Whether `address` is up and may be used by itself.
+    fn serves(&self, address: AddressId) -> bool {
+        self.model.address(address).is_some_and(|own| {
+            own.wanted() == RunState::Running && own.serving() == ServingState::Serving
+        }) && self.lifecycle.hosts.contains_key(&address)
+    }
+
+    fn turn(&self, contact: ContactId, old: PeerKey, via: Option<AddressId>) -> Turn {
         let Some(found) = self.model.contact(contact) else {
             return Turn::Never;
         };
@@ -149,21 +234,22 @@ impl<E: Env> Owner<E> {
             || !self.can_save()
             || found.trust() != TrustState::Accepted
             || found.keys().current() != old
+            || self.retired(found)
         {
             return Turn::Never;
         }
-        let address = found.address();
-        let Some(own) = self.model.address(address) else {
+        let from = via
+            .filter(|&asker| self.serves(asker))
+            .unwrap_or_else(|| found.address());
+        let Some(own) = self.model.address(from) else {
             return Turn::Never;
         };
-        let open = own.wanted() == RunState::Running
-            && own.serving() == ServingState::Serving
-            && self.lifecycle.hosts.contains_key(&address)
-            && !self.contacts.awaits_save(contact);
-        match own.wanted() {
-            RunState::Stopped => Turn::Never,
-            _ if open => Turn::Now(address),
-            _ => Turn::Later,
+        if own.wanted() == RunState::Stopped {
+            Turn::Never
+        } else if self.serves(from) && !self.contacts.awaits_save(contact) {
+            Turn::Now(from)
+        } else {
+            Turn::Later
         }
     }
 
@@ -177,13 +263,13 @@ impl<E: Env> Owner<E> {
         }
         follow.due = None;
         follow.again = false;
-        let old = follow.old;
-        let address = match self.turn(contact, old) {
-            Turn::Now(address) => address,
+        let (old, via) = (follow.old, follow.via);
+        let from = match self.turn(contact, old, via) {
+            Turn::Now(from) => from,
             Turn::Later => return,
             Turn::Never => return self.drop_follow(contact),
         };
-        let Some(host) = self.lifecycle.hosts.get(&address).cloned() else {
+        let Some(host) = self.lifecycle.hosts.get(&from).cloned() else {
             return;
         };
         if let Some(follow) = self.follows.under_way.get_mut(&contact) {
@@ -203,81 +289,84 @@ impl<E: Env> Owner<E> {
             },
             || Err(SdkError::Closed),
             move |owner: &mut Self, asked| {
-                owner.asked(contact, old, address, asked);
-                owner.join_if_idle(address);
+                owner.asked(contact, old, from, asked);
+                owner.join_if_idle(from);
             },
         );
     }
 
-    /// The old key answered. What it offers is added to the contact and saved first.
+    /// The old key answered. What it offers is saved first.
     fn asked(
         &mut self,
         contact: ContactId,
         old: PeerKey,
-        address: AddressId,
+        from: AddressId,
         asked: Result<Option<VerifiedRotation>, SdkError>,
     ) {
         let offer = match asked {
             Ok(Some(offer)) => offer,
-            Ok(None) => return self.follow_over(contact),
-            Err(_) => return self.follow_failed(contact),
+            Ok(None) => {
+                // The one that offered has nothing for who asked before: it is over.
+                let saved = self.model.contact(contact).and_then(Contact::offered);
+                if saved.is_some_and(|offered| offered.asker == from) {
+                    self.drop_offer(contact, true);
+                }
+                return self.follow_over(contact);
+            }
+            Err(_) => return self.follow_failed(contact, false),
         };
-        match self.turn(contact, old) {
+        match self.turn(contact, old, Some(from)) {
             Turn::Now(_) => {}
             Turn::Later => return self.follow_waits(contact),
             Turn::Never => return self.follow_over(contact),
         }
-        if !self.add_target(contact, old, offer.target()) {
+        if !self.keep_offer(contact, old, from, offer.target()) {
             return self.follow_over(contact);
         }
         self.after_durable(self.revision, move |owner: &mut Self, saved| {
             if saved {
-                owner.target_saved(contact, old, address, offer);
+                owner.accept_offer(contact, old, from, offer);
             } else {
                 owner.follow_over(contact);
             }
         });
     }
 
-    /// Checks the offered key against the model as it is now and adds it to the contact;
-    /// `false` when it is not to be followed.
-    fn add_target(&mut self, contact: ContactId, old: PeerKey, target: PeerKey) -> bool {
+    /// Checks the offered key and saves it beside the contact's keys; `false` when it is not
+    /// to be followed.
+    fn keep_offer(
+        &mut self,
+        contact: ContactId,
+        old: PeerKey,
+        from: AddressId,
+        target: PeerKey,
+    ) -> bool {
         if check_target(&self.model, old, target).is_err() {
-            self.refuse_target(contact, target);
+            self.drop_offer(contact, false);
+            self.refuse_target(contact, target, FollowResult::RefusedOtherContact);
             return false;
         }
-        let Some(record) = self.model.contact(contact) else {
-            return false;
-        };
-        if record.keys().contains(target) {
-            return true;
-        }
-        let address = record.address();
-        let facts = self.changes.facts();
-        let Ok(evicted) = key_to_evict(&self.model, facts, record, old, target) else {
-            self.output.error(ErrorCode::LimitExceeded);
+        let Some(address) = self.model.contact(contact).map(Contact::address) else {
             return false;
         };
-        let mut changed = false;
-        if let Some(key) = evicted
-            && self
-                .model
-                .apply(Command::RemoveKey { contact, key })
-                .is_ok()
-        {
-            changed = true;
-            self.shut_out(address, &[key]);
+        let tried = self.follows.targets.entry(contact).or_default();
+        let known = tried.contains(&target);
+        if self.model.is_cut(address, target) || (!known && tried.len() >= MAX_TARGETS) {
+            self.refuse_target(contact, target, FollowResult::Failed);
+            return false;
         }
-        let added = self.model.apply(Command::AddKey {
-            contact,
-            key: target,
+        if !known {
+            tried.push(target);
+        }
+        let offered = Some(Offered {
+            target,
+            asker: from,
         });
-        if changed || added.is_ok() {
-            self.commit();
-        }
-        match added {
-            Ok(_) => {
-                self.rotations_changed();
+        match self.model.apply(Command::SetOffered { contact, offered }) {
+            Ok(changes) => {
+                if !changes.is_empty() {
+                    self.commit();
+                }
                 true
             }
             Err(error) => {
@@ -287,30 +376,27 @@ impl<E: Env> Owner<E> {
         }
     }
 
-    /// The added key is saved: the host admits it, and the move is accepted by the identity
-    /// that asked, which the offer names, also when the contact has moved since.
-    fn target_saved(
+    /// The offer is saved: the move is accepted by the identity that asked, which the offer
+    /// names, also when the contact has moved since.
+    fn accept_offer(
         &mut self,
         contact: ContactId,
         old: PeerKey,
-        address: AddressId,
+        from: AddressId,
         offer: VerifiedRotation,
     ) {
-        match self.turn(contact, old) {
+        match self.turn(contact, old, Some(from)) {
             Turn::Now(_) => {}
             Turn::Later => return self.follow_waits(contact),
             Turn::Never => return self.follow_over(contact),
         }
         let target = offer.target();
-        let Some(here) = self.model.contact(contact).map(Contact::address) else {
+        let saved = self.model.contact(contact).and_then(Contact::offered);
+        if saved.is_none_or(|offered| offered.target != target) {
             return self.follow_over(contact);
-        };
-        if self.saved_keys(here).contains(&target) {
-            self.let_in(here, &[target]);
         }
-        self.sync_hosts();
-        let Some(host) = self.lifecycle.hosts.get(&address).cloned() else {
-            return self.follow_failed(contact);
+        let Some(host) = self.lifecycle.hosts.get(&from).cloned() else {
+            return self.follow_failed(contact, false);
         };
         let status = host.status();
         self.spawn_or(
@@ -325,8 +411,8 @@ impl<E: Env> Owner<E> {
             },
             || Err(SdkError::Closed),
             move |owner: &mut Self, accepted| {
-                owner.move_answered(contact, old, target, accepted);
-                owner.join_if_idle(address);
+                owner.move_answered(contact, target, accepted);
+                owner.join_if_idle(from);
             },
         );
     }
@@ -334,60 +420,61 @@ impl<E: Env> Owner<E> {
     fn move_answered(
         &mut self,
         contact: ContactId,
-        old: PeerKey,
         target: PeerKey,
         accepted: Result<(), SdkError>,
     ) {
         match accepted {
-            Ok(()) => self.switch_key(contact, old, target),
-            // There is nothing to accept any more.
+            Ok(()) => {
+                self.promote(contact, target);
+                self.follow_over(contact);
+            }
+            // Final: the target does not admit us, or there is nothing to accept any more.
             Err(SdkError::Rotation(
-                RotationFailure::NoRotation
+                RotationFailure::TargetDenied
+                | RotationFailure::NoRotation
                 | RotationFailure::WindowClosed
                 | RotationFailure::OtherKeys,
-            )) => self.follow_over(contact),
-            Err(_) => self.follow_failed(contact),
+            )) => {
+                self.drop_offer(contact, true);
+                self.follow_over(contact);
+            }
+            // Final once the retries are spent.
+            Err(SdkError::Rotation(
+                RotationFailure::TargetUnreachable | RotationFailure::Refused,
+            )) => self.follow_failed(contact, true),
+            // The answer may be lost, or the old key not reached: the offer is kept.
+            Err(_) => self.follow_failed(contact, false),
         }
     }
 
-    /// The move is accepted: the target becomes the current key.
-    fn switch_key(&mut self, contact: ContactId, old: PeerKey, target: PeerKey) {
-        let found = self
-            .model
-            .contact(contact)
-            .filter(|found| found.keys().current() == old && found.keys().contains(target));
-        let Some(address) = found.map(Contact::address) else {
-            return self.follow_over(contact);
+    /// Drops the saved offer of `contact`, and says so when `told`.
+    pub(super) fn drop_offer(&mut self, contact: ContactId, told: bool) {
+        let found = self.model.contact(contact);
+        let Some(address) = found
+            .filter(|found| found.offered().is_some())
+            .map(Contact::address)
+        else {
+            return;
         };
-        let command = Command::SetCurrentKey {
+        let command = Command::SetOffered {
             contact,
-            key: target,
+            offered: None,
         };
-        if let Err(error) = self.model.apply(command) {
-            self.output.error((&error).into());
-            return self.follow_over(contact);
+        if self.model.apply(command).is_ok() {
+            self.commit();
         }
-        self.commit();
-        self.output.contacts.insert(address);
-        self.output
-            .followed(address, contact, FollowResult::Followed);
-        let own = self.model.address(address);
-        let dial = own.is_some_and(|own| own.wanted() == RunState::Running);
-        // A session by the new key is not greeted again, so a further move that it has
-        // already told of is asked about now.
-        if self.switch_talk(contact, target, dial)
-            && let Some(follow) = self.follows.under_way.get_mut(&contact)
-        {
-            follow.old = target;
-            follow.again = true;
+        if told {
+            self.output.followed(address, contact, FollowResult::Failed);
         }
-        // A move offered to this contact is offered anew, to its new key.
-        self.rotations_changed();
-        self.follow_over(contact);
     }
 
-    /// The offered key is someone else's: nothing changes, and the user is told once.
-    fn refuse_target(&mut self, contact: ContactId, target: PeerKey) {
+    /// The offered key is not taken: nothing changes, and the user is told once.
+    pub(super) fn refuse_target(
+        &mut self,
+        contact: ContactId,
+        target: PeerKey,
+        result: FollowResult,
+    ) {
         if self.follows.refused.contains(&(contact, target)) {
             return;
         }
@@ -395,13 +482,13 @@ impl<E: Env> Owner<E> {
             self.follows.refused.insert((contact, target));
         }
         if let Some(address) = self.model.contact(contact).map(Contact::address) {
-            self.output
-                .followed(address, contact, FollowResult::RefusedOtherContact);
+            self.output.followed(address, contact, result);
         }
     }
 
-    /// An attempt failed: repeated at once if signalled meanwhile, else after a pause.
-    fn follow_failed(&mut self, contact: ContactId) {
+    /// An attempt failed: repeated at once if signalled meanwhile, else after a pause. With
+    /// `last`, spending the retries drops the offer.
+    fn follow_failed(&mut self, contact: ContactId, last: bool) {
         let Some(follow) = self.follows.under_way.get_mut(&contact) else {
             return;
         };
@@ -411,6 +498,9 @@ impl<E: Env> Owner<E> {
             return self.try_follow(contact);
         }
         if follow.attempts >= MAX_ATTEMPTS {
+            if last {
+                self.drop_offer(contact, true);
+            }
             return self.drop_follow(contact);
         }
         follow.due = Some(Instant::now() + retry_delay(follow.attempts.saturating_sub(1)));

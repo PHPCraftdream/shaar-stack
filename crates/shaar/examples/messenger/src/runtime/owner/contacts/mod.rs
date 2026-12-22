@@ -5,13 +5,14 @@
 //! Whom a host admits is said by [`Admission`](crate::core::rotation::Admission): the accepted
 //! contacts of its address and those a key change brings to it or keeps on it. What a host
 //! must not admit any more goes at once, so a block or a removal is answered when it is
-//! saved; an admission waits until the accept that is in force is saved. `follow` goes over
-//! to the key a contact offers.
+//! saved; an admission waits until the accept that is in force is saved. `follow` asks a
+//! contact about the key it offers, `switch` changes its keys.
 
 mod end;
 mod follow;
 mod rotation;
 mod start;
+mod switch;
 
 pub(super) use follow::Follows;
 pub(super) use rotation::KeyChanges;
@@ -301,6 +302,8 @@ impl<E: Env> Owner<E> {
             self.let_in(address, &keys);
             self.wake_talk(contact);
         }
+        // A follow of it may have waited for this.
+        self.follow_resume(contact);
         // A key change may name it on other addresses too.
         self.sync_hosts();
     }
@@ -424,6 +427,7 @@ impl<E: Env> Owner<E> {
             .apply(Command::RemoveContact { contact })
             .map_err(|error| ErrorCode::from(&error))?;
         self.contacts.unsaved.remove(&contact);
+        self.follows.forget(contact);
         self.shut_out(address, &keys);
         self.forget_talk(contact);
         self.output.forget_chat((address, contact));

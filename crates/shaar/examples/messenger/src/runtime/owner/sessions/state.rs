@@ -11,6 +11,7 @@ use super::confirm::Unconfirmed;
 use super::limits::{MAX_LANES, MAX_WALKS};
 use crate::core::contacts::ContactId;
 use crate::core::proto::{Conversation, DEDUP_WINDOW, DriverCommand, MessageId};
+use crate::core::rotation::RotationId;
 use crate::core::state::AddressId;
 use crate::runtime::data::Revision;
 use crate::runtime::link::Note;
@@ -185,6 +186,8 @@ pub(in crate::runtime::owner) struct SessionsState<S: Wire> {
     pub(super) dues: BTreeSet<(Instant, ContactId)>,
     /// Received texts whose records are not yet durable.
     pub(super) unconfirmed: Unconfirmed,
+    /// The session and rotation each contact was last told an offer of.
+    pub(super) signalled: HashMap<ContactId, (u64, RotationId)>,
     /// `true` while the sessions are to pass no event on.
     hold: watch::Sender<bool>,
     /// Sessions started so far.
@@ -203,6 +206,7 @@ impl<S: Wire> SessionsState<S> {
             running: HashMap::new(),
             dues: BTreeSet::new(),
             unconfirmed: Unconfirmed::default(),
+            signalled: HashMap::new(),
             hold: watch::Sender::new(false),
             started: 0,
             stopped: false,
