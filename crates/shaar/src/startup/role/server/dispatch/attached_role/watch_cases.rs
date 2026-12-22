@@ -228,30 +228,126 @@ async fn a_lookup_that_did_not_run_is_retried_after_the_pause_not_the_grown_gap(
     assert_eq!(ran, [10, 20, 40, 80, 90]);
 }
 
+/// Turns red if the request of a lookup that did not run shortens the gap of a later one.
 #[tokio::test(start_paused = true)]
-async fn refresh_walks_rest_and_a_busy_turn_or_resolver_runs_none() {
+async fn a_skipped_lookup_does_not_shorten_the_gap_of_a_later_request() {
+    let addresses = LaneAddresses::from(vec![at(1)]);
+    let attempts = attempts(&addresses);
+    let answer = |number: usize| (number != 3).then(|| vec![at(1)]);
+    let script = async {
+        failing(&attempts, 81).await;
+        pass(1).await;
+        attempts.ended(true);
+        pass(3).await;
+        attempts.ended(false);
+        pass(40).await;
+    };
+    let ran = looked_up(&addresses, answer, script).await;
+    assert_eq!(ran, [10, 20, 40, 80, 120]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn refresh_walks_wait_out_the_rest_and_a_busy_turn_or_resolver_runs_none() {
     let (turn, refreshes) = (Semaphore::new(1), Refreshes::default());
     let walk = |answer: Result<Vec<SocketAddr>, RuntimeError>| {
-        refreshes.walk(&turn, move || std::future::ready(answer))
+        let wanted = std::future::pending();
+        refreshes.walk(&turn, wanted, move |_| std::future::ready(answer))
     };
+    let start = Instant::now();
     assert_eq!(walk(Err(RuntimeError::ResolveBusy)).await, None);
     let held = turn.try_acquire().expect("the turn is free");
     assert_eq!(walk(Ok(vec![at(1)])).await, None);
     drop(held);
     // Neither of those ran, so neither started a rest.
     assert_eq!(walk(Err(RuntimeError::Closed)).await, Some(Vec::new()));
-    pass(19).await;
-    assert_eq!(walk(Ok(vec![at(1)])).await, None);
-    pass(1).await;
+    assert_eq!(start.elapsed().as_secs(), 0);
     assert_eq!(walk(Ok(vec![at(1)])).await, Some(vec![at(1)]));
+    assert_eq!(start.elapsed().as_secs(), 20);
 
-    // A walk dropped midway frees the turn and still rests.
-    pass(20).await;
-    let endless = std::future::pending::<Result<Vec<SocketAddr>, RuntimeError>>;
-    let dropped = tokio::time::timeout(Duration::from_secs(1), refreshes.walk(&turn, endless));
+    // A withdrawn request leaves the queue at once.
+    let found = |_: Instant| std::future::ready(Ok(vec![at(1)]));
+    let gone = refreshes.walk(&turn, std::future::ready(()), found);
+    assert_eq!(gone.await, None);
+    assert_eq!(start.elapsed().as_secs(), 20);
+
+    // A walk dropped midway frees the turn and the queue, and still rests.
+    let endless = |_: Instant| std::future::pending::<Result<Vec<SocketAddr>, RuntimeError>>();
+    let dropped = refreshes.walk(&turn, std::future::pending(), endless);
+    let dropped = tokio::time::timeout(Duration::from_secs(25), dropped);
     assert!(dropped.await.is_err());
     assert_eq!(turn.available_permits(), 1);
-    assert_eq!(walk(Ok(vec![at(1)])).await, None);
+    assert_eq!(walk(Ok(vec![at(1)])).await, Some(vec![at(1)]));
+    assert_eq!(start.elapsed().as_secs(), 60);
+
+    // One dropped while it waits, as by a forget or a stop, holds nobody up.
+    let waiting = walk(Ok(vec![at(2)]));
+    let waiting = tokio::time::timeout(Duration::from_secs(1), waiting);
+    assert!(waiting.await.is_err());
+    assert_eq!(walk(Ok(vec![at(1)])).await, Some(vec![at(1)]));
+    assert_eq!(start.elapsed().as_secs(), 80);
+
+    // A walk that never answers is cut after 10 s, so it keeps nobody waiting for ever.
+    let cut = refreshes.walk(&turn, std::future::pending(), endless);
+    assert_eq!(cut.await, Some(Vec::new()));
+    assert_eq!(start.elapsed().as_secs(), 110);
+}
+
+/// One lane's refresh lookups as its role runs them; each walk is noted with its second.
+async fn refreshing(
+    lane: &LaneAddresses,
+    name: char,
+    (turn, refreshes): (&Semaphore, &Refreshes),
+    (start, ran): (Instant, &RefCell<Vec<(char, u64)>>),
+) {
+    let walk = || {
+        refreshes.walk(turn, lane.withdrawn(), move |_| {
+            ran.borrow_mut().push((name, start.elapsed().as_secs()));
+            std::future::ready(Ok(Vec::new()))
+        })
+    };
+    lane.find(RELOOKUP_PAUSE, RELOOKUP_CAP, walk).await;
+}
+
+/// The walks of two lanes of one Peer in a minute: `a` has no record and asks every second,
+/// `b` asks once at 12 and may reach its peer at `reached`.
+async fn two_lanes(reached: Option<u32>) -> Vec<(char, u64)> {
+    let a = LaneAddresses::looking();
+    a.found(Vec::new());
+    let b = LaneAddresses::from(vec![at(1)]);
+    let (turn, refreshes) = (Semaphore::new(1), Refreshes::default());
+    let (start, ran) = (Instant::now(), RefCell::new(Vec::new()));
+    let script = async {
+        let attempts = attempts(&b);
+        for second in 0..60 {
+            assert!(listed(&a).await.is_empty());
+            if second == 12 {
+                attempts.ended(false);
+            }
+            if reached == Some(second) {
+                attempts.ended(true);
+            }
+            pass(1).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = script => {}
+        () = refreshing(&a, 'a', (&turn, &refreshes), (start, &ran)) => {}
+        () = refreshing(&b, 'b', (&turn, &refreshes), (start, &ran)) => {}
+    }
+    ran.into_inner()
+}
+
+/// Turns red if a lane that keeps asking can shut another out of the refresh walks.
+#[tokio::test(start_paused = true)]
+async fn a_lane_that_asks_once_is_served_beside_one_that_keeps_asking() {
+    assert_eq!(two_lanes(None).await, [('a', 10), ('b', 30), ('a', 50)]);
+}
+
+/// Turns red if a lane walks although it reached its peer while it waited in the queue.
+#[tokio::test(start_paused = true)]
+async fn a_lane_that_reaches_its_peer_while_queued_gives_its_place_up() {
+    assert_eq!(two_lanes(Some(18)).await, [('a', 10), ('a', 30), ('a', 50)]);
 }
 
 #[tokio::test(start_paused = true)]

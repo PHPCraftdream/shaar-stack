@@ -1150,12 +1150,14 @@ it. Two lookups of one lane start at least 10 s apart. While no attempt reaches 
 gap doubles up to 120 s. The loss of a link that had lasted 5 s starts the gap over; a shorter link
 does not. Only attempts and lost links ask: a lane that no longer dials looks nothing up.
 
-These refresh lookups of one `Peer` run one at a time, only when no other lookup of the Peer has the
-turn, and none starts within 20 s after the one before ended. A lane that finds them busy or resting,
-or the resolver still busy, asks again 10 s later; there is no order among the lanes. Each walk is
-bounded by 10 s, so refresh walks hold the turn at most a third of the time and number at most 3 a
-minute per `Peer`, however many lanes ask. A `connect` or `resolve` that needs the turn can wait up to
-10 s behind one. A failed or empty lookup keeps the addresses the lane has, and the resolver refuses a
+These refresh lookups of one `Peer` run one at a time and none starts within 20 s after the one
+before ended. The lanes wait for theirs in the order they asked, so every lane gets one; a lane that
+reaches its destination while it waits gives its place up. A lane whose turn comes while another
+lookup of the Peer runs, or while the resolver is still busy, asks again 10 s later, at the back.
+Each walk is bounded by 10 s, so refresh walks hold the lookup turn at most a third of the time and
+number at most 3 a minute per `Peer`, however many lanes ask. A lane therefore waits up to 30 s for
+each lane ahead of it. A `connect` or `resolve` that needs the turn can wait up to 10 s behind one
+walk and never waits in that order. A failed or empty lookup keeps the addresses the lane has, and the resolver refuses a
 record older than one it has seen.
 
 The 20 s bound of an open covers only the wait for a route, that is for a direct session to the

@@ -5,11 +5,11 @@
 #![forbid(unsafe_code)]
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{Mutex, Semaphore, watch};
 use tokio::time::{Instant, timeout_at};
 
 use crate::native_discovery::runtime::owner::RuntimeError;
@@ -25,6 +25,9 @@ const SETTLE: Duration = Duration::from_secs(3);
 /// How long after a refresh walk the Peer starts no other: with a walk of at most 10 s they
 /// hold the lookup turn at most a third of the time.
 const REFRESH_REST: Duration = Duration::from_secs(20);
+
+/// How long one refresh walk may take, and so keep the queue and the turn.
+const WALK_BOUND: Duration = Duration::from_secs(10);
 
 /// The candidate addresses of a lane: those of its record lookup, awaited by the first native
 /// attempts while it still runs, and then those of the lookups that the lane's attempts ask
@@ -44,6 +47,16 @@ struct Asked {
     up: Option<Instant>,
     /// How many links that had lasted [`STABLE_LINK`] ended.
     lasted: u32,
+    /// How many times a request was taken back: by a lookup that took it, or by an answer
+    /// that made it needless.
+    withdrawals: u32,
+}
+
+impl Asked {
+    fn withdraw(&mut self) {
+        self.lookup = false;
+        self.withdrawals = self.withdrawals.wrapping_add(1);
+    }
 }
 
 impl From<Vec<SocketAddr>> for LaneAddresses {
@@ -76,7 +89,11 @@ impl LaneAddresses {
     /// asked for, and a reached one withdraws that.
     fn attempted(&self, reached: bool) {
         self.asked.send_modify(|asked| {
-            asked.lookup = !reached;
+            if reached {
+                asked.withdraw();
+            } else {
+                asked.lookup = true;
+            }
             let up = std::mem::replace(&mut asked.up, reached.then(Instant::now));
             if !reached && up.is_some_and(|at| at.elapsed() >= STABLE_LINK) {
                 asked.lasted = asked.lasted.wrapping_add(1);
@@ -85,7 +102,18 @@ impl LaneAddresses {
     }
 
     fn withdraw(&self) {
-        self.asked.send_modify(|asked| asked.lookup = false);
+        self.asked.send_modify(Asked::withdraw);
+    }
+
+    /// Resolves once a request is taken back after this call. cancel-safe: YES — it only
+    /// watches.
+    pub(crate) fn withdrawn(&self) -> impl std::future::Future<Output = ()> {
+        let mut asks = self.asked.subscribe();
+        let before = asks.borrow().withdrawals;
+        async move {
+            // The sender outlives the wait: it cannot fail.
+            let _ = asks.wait_for(|asked| asked.withdrawals != before).await;
+        }
     }
 
     /// Whether no address is known, not yet or not at all.
@@ -125,7 +153,9 @@ impl LaneAddresses {
     {
         let mut asks = self.asked.subscribe();
         let (mut last, mut wait, mut lasted) = (Instant::now(), Duration::ZERO, 0);
-        let (mut since, mut skipped) = (None, false);
+        // `skipped` marks the request of a lookup that did not run: it stands while nothing
+        // has been withdrawn since.
+        let (mut since, mut skipped) = (None, None);
         loop {
             let asked = *asks.borrow_and_update();
             if std::mem::replace(&mut lasted, asked.lasted) != asked.lasted {
@@ -133,7 +163,8 @@ impl LaneAddresses {
             }
             since = asked.lookup.then(|| since.unwrap_or_else(Instant::now));
             let missing = self.is_missing();
-            let gap = if skipped || missing {
+            let retry = skipped == Some(asked.withdrawals);
+            let gap = if retry || missing {
                 pause
             } else {
                 wait.max(pause)
@@ -149,8 +180,9 @@ impl LaneAddresses {
             }
             self.withdraw();
             since = None;
+            let taken = self.asked.borrow().withdrawals;
             let answer = walk().await;
-            skipped = answer.is_none();
+            skipped = answer.is_none().then_some(taken);
             match answer {
                 Some(found) => {
                     // Not `found`: a request made during the walk, as by a loss, stays.
@@ -163,56 +195,66 @@ impl LaneAddresses {
                 }
                 None => self
                     .asked
-                    .send_modify(|asked| asked.lookup = asked.up.is_none()),
+                    .send_modify(|asked| asked.lookup |= asked.withdrawals == taken),
             }
             last = Instant::now();
         }
     }
 }
 
-/// The rest between the refresh walks of the lanes of one Peer.
+/// The queue of the refresh walks of the lanes of one Peer, and the rest between them.
 #[derive(Default)]
 pub(crate) struct Refreshes {
-    /// No walk starts before this. Only the holder of the lookup turn touches it, so the
-    /// lock is never contended, and it is not held across an await.
+    /// Holds the instant before which no walk starts. Its lock is the queue: it serves the
+    /// lanes in the order they asked, so none is shut out, and it is held over the rest and
+    /// the walk on purpose. Only refresh walks take it, and dropping one that waits or walks
+    /// gives its place up.
     rest_until: Mutex<Option<Instant>>,
 }
 
 impl Refreshes {
-    /// One refresh walk in the Peer's `turn`. `None`, not run, while another lookup has the
-    /// turn (it queues behind none), while the walks rest, or when the resolver is still
-    /// busy with a dropped lookup. A failed one gives no address.
+    /// One refresh walk in the Peer's `turn`, once the walks asked for earlier are done and
+    /// the rest is over. `None`, not run, if `withdrawn` resolves while it waits, another
+    /// lookup has the turn (it queues behind none), or the resolver is still busy with a
+    /// dropped lookup. `walk` is told its deadline and is cut there; a failed or cut one
+    /// gives no address.
     /// cancel-safe: NO — a dropped walk is abandoned; its turn is freed and the rest holds.
     pub(crate) async fn walk<F>(
         &self,
         turn: &Semaphore,
-        walk: impl FnOnce() -> F,
+        withdrawn: impl std::future::Future<Output = ()>,
+        walk: impl FnOnce(Instant) -> F,
     ) -> Option<Vec<SocketAddr>>
     where
         F: std::future::Future<Output = Result<Vec<SocketAddr>, RuntimeError>>,
     {
+        let place = async {
+            let rest_until = self.rest_until.lock().await;
+            if let Some(until) = *rest_until {
+                tokio::time::sleep_until(until).await;
+            }
+            rest_until
+        };
+        let mut rest_until = tokio::select! {
+            biased;
+            () = withdrawn => return None,
+            guard = place => guard,
+        };
         let _turn = turn.try_acquire().ok()?;
-        let rested = *self.until();
-        if rested.is_some_and(|until| Instant::now() < until) {
-            return None;
-        }
-        *self.until() = Some(Instant::now() + REFRESH_REST);
-        match walk().await {
+        let rested = *rest_until;
+        *rest_until = Some(Instant::now() + REFRESH_REST);
+        let deadline = Instant::now() + WALK_BOUND;
+        let walked = timeout_at(deadline, walk(deadline)).await;
+        match walked.unwrap_or(Err(RuntimeError::DeadlineExceeded)) {
             Err(RuntimeError::ResolveBusy) => {
-                *self.until() = rested;
+                *rest_until = rested;
                 None
             }
             answer => {
-                *self.until() = Some(Instant::now() + REFRESH_REST);
+                *rest_until = Some(Instant::now() + REFRESH_REST);
                 Some(answer.unwrap_or_default())
             }
         }
-    }
-
-    fn until(&self) -> std::sync::MutexGuard<'_, Option<Instant>> {
-        self.rest_until
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 

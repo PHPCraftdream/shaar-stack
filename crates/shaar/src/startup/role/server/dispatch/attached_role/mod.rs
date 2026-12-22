@@ -6,8 +6,8 @@
 //! payload binding of its peer and stands by over it, only while the native path is missing
 //! (PDN-3). A lane whose record lookup still runs, or answered none, dials that standby beside
 //! its first native attempt. A native attempt that reaches nothing and a lost native link ask
-//! for another record lookup (PDN-8); the Peer's refresh walks rest between each other. The
-//! lane's path watch is told the path a new stream would take.
+//! for another record lookup (PDN-8); the Peer's lanes queue for these, with a rest between.
+//! The lane's path watch is told the path a new stream would take.
 //! The role builds no composition, endpoint, Mainline node, mapping keeper, registration of
 //! its own or relay reservation, and runs no birthday trial.
 
@@ -39,11 +39,9 @@ use crate::startup::role::server_close::DeskClaim;
 const DIAL_BUDGET: Duration = Duration::from_secs(20);
 
 /// The least time between two lookups that a lane makes again, and the most that it grows to
-/// while the addresses it knows reach nothing; one of them has [`RELOOKUP_BOUND`] for its
-/// walk.
+/// while the addresses it knows reach nothing.
 const RELOOKUP_PAUSE: Duration = Duration::from_secs(10);
 const RELOOKUP_CAP: Duration = Duration::from_secs(120);
-const RELOOKUP_BOUND: Duration = Duration::from_secs(10);
 
 /// The most sessions of an idle lane: the newest one and the one it superseded, which has lost
 /// its paths or is a standby that native replaced, and may still carry streams.
@@ -146,7 +144,7 @@ impl AttachedRole {
             if early { owner.before_native() } else { owner }
         };
         let finding = known.find(RELOOKUP_PAUSE, RELOOKUP_CAP, || {
-            relookup(&turn, &refreshes, &lookups, peer)
+            relookup(&turn, &refreshes, &lookups, peer, known.withdrawn())
         });
         tokio::select! {
             () = serve_opens(requests, stop, refusals, build, paths) => {}
@@ -156,19 +154,19 @@ impl AttachedRole {
 }
 
 /// One more lookup of the peer's record, as [`Refreshes::walk`] runs it.
-/// cancel-safe: NO — a dropped lookup is abandoned; its turn is freed.
+/// cancel-safe: NO — a dropped lookup is abandoned; its turn and place are freed.
 async fn relookup(
     turn: &Semaphore,
     refreshes: &Refreshes,
     resources: &SharedResources,
     key: EndpointId,
+    withdrawn: impl Future<Output = ()>,
 ) -> Option<Vec<SocketAddr>> {
-    let walk = || async move {
-        let deadline = Instant::now() + RELOOKUP_BOUND;
+    let walk = |deadline: Instant| async move {
         let resolved = resources.resolve_until(key, true, deadline).await;
         resolved.map(|answer| answer.addresses().to_vec())
     };
-    refreshes.walk(turn, walk).await
+    refreshes.walk(turn, withdrawn, walk).await
 }
 
 /// A routed link of the lane.
