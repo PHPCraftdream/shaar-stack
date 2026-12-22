@@ -128,8 +128,20 @@ pub(super) async fn start_peer_at(
         .expect("the Peer starts")
 }
 
-/// One composed test Server of this file behind `handler(probe)`.
+/// One composed test Server of this file behind `handler(probe)`, in `signal`.
 pub(super) fn composed_peer_server(
+    tag: u8,
+    allow: Vec<PeerKey>,
+    probe: Probe,
+    bootstrap: SocketAddrV4,
+    transit_port: u16,
+) -> Server {
+    composed_server_in(Fallback::Signal, tag, allow, probe, bootstrap, transit_port)
+}
+
+/// [`composed_peer_server`] in the given fallback mode.
+pub(super) fn composed_server_in(
+    fallback: Fallback,
     tag: u8,
     allow: Vec<PeerKey>,
     probe: Probe,
@@ -144,7 +156,7 @@ pub(super) fn composed_peer_server(
             ygg_peers: vec![format!("tcp://127.0.0.1:{transit_port}")],
             relay: None,
         }))
-        .fallback(Fallback::Signal)
+        .fallback(fallback)
         .publish_address(PublishAddress::Off)
         .build()
         .expect("the composed test Server builds")

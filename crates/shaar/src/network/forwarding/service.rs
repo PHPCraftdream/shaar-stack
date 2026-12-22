@@ -13,9 +13,11 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
+    time::Duration,
 };
 
 use futures::FutureExt;
+use iroh::endpoint::VarInt;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::TcpStream,
@@ -28,6 +30,10 @@ use super::{
 };
 use crate::identity::PeerKey;
 use crate::network::Session;
+
+/// The longest a finished and dropped stream keeps the holder of its session waiting for the
+/// peer to have all of it.
+const DELIVERY_BOUND: Duration = Duration::from_secs(30);
 
 /// One bidirectional byte stream to the service.
 ///
@@ -51,6 +57,8 @@ enum Inner {
     /// Bounded local half of a tracked SDK open: the worker pumps the other
     /// half into the QUIC stream (`Session::forward_input`).
     Duplex(tokio::io::DuplexStream),
+    /// Left behind while the stream is being dropped.
+    Gone,
 }
 
 impl ServiceStream {
@@ -89,10 +97,37 @@ impl ServiceStream {
         }
     }
 
-    /// Ties `user` to the life of this stream.
+    /// Ties `user` to the life of this stream: it is dropped with the handle, or, for a QUIC
+    /// stream that was finished, once the peer has all of it.
     pub(crate) fn tie(&mut self, user: watch::Receiver<()>) {
         self.user = Some(user);
     }
+}
+
+impl Drop for ServiceStream {
+    fn drop(&mut self) {
+        let Some(user) = self.user.take() else {
+            return;
+        };
+        let Inner::Quic(stream) = std::mem::replace(&mut self.inner, Inner::Gone) else {
+            return;
+        };
+        // An unfinished stream is reset as it drops: nothing of it is left to deliver.
+        if stream.finished
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn(delivered(stream, user));
+        }
+    }
+}
+
+/// Holds `user` until the peer has acknowledged all of the finished `stream` or has stopped
+/// it, the session has ended, or [`DELIVERY_BOUND`] has passed.
+async fn delivered(mut stream: Stream, user: watch::Receiver<()>) {
+    // As the dropped handle would have done for its receive half.
+    let _ = stream.recv.stop(VarInt::from_u32(0));
+    let _ = tokio::time::timeout(DELIVERY_BOUND, stream.send.stopped()).await;
+    drop(user);
 }
 
 impl std::fmt::Debug for ServiceStream {
@@ -119,6 +154,7 @@ impl AsyncRead for ServiceStream {
             },
             Inner::Tcp(stream) => AsyncRead::poll_read(Pin::new(stream), cx, buf),
             Inner::Duplex(stream) => AsyncRead::poll_read(Pin::new(stream), cx, buf),
+            Inner::Gone => Poll::Ready(Err(io::ErrorKind::NotConnected.into())),
         }
     }
 }
@@ -141,6 +177,7 @@ impl AsyncWrite for ServiceStream {
             },
             Inner::Tcp(stream) => AsyncWrite::poll_write(Pin::new(stream), cx, buf),
             Inner::Duplex(stream) => AsyncWrite::poll_write(Pin::new(stream), cx, buf),
+            Inner::Gone => Poll::Ready(Err(io::ErrorKind::NotConnected.into())),
         }
     }
 
@@ -149,6 +186,7 @@ impl AsyncWrite for ServiceStream {
             Inner::Quic(stream) => AsyncWrite::poll_flush(Pin::new(&mut stream.send), cx),
             Inner::Tcp(stream) => AsyncWrite::poll_flush(Pin::new(stream), cx),
             Inner::Duplex(stream) => AsyncWrite::poll_flush(Pin::new(stream), cx),
+            Inner::Gone => Poll::Ready(Err(io::ErrorKind::NotConnected.into())),
         }
     }
 
@@ -164,6 +202,7 @@ impl AsyncWrite for ServiceStream {
             }
             Inner::Tcp(stream) => AsyncWrite::poll_shutdown(Pin::new(stream), cx),
             Inner::Duplex(stream) => AsyncWrite::poll_shutdown(Pin::new(stream), cx),
+            Inner::Gone => Poll::Ready(Err(io::ErrorKind::NotConnected.into())),
         }
     }
 }

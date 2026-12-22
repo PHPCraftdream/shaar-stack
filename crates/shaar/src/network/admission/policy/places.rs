@@ -2,7 +2,8 @@
 //! carrier resources. Native QUIC and the control channel check the whole table
 //! and need no place. The punch links of a relay-less Server and the Yggdrasil
 //! payload bindings follow the places as they change; a key that a lane dials
-//! gets a link and a binding also without a place. With a pinned relay the
+//! gets a link and a binding also without a place, and a binding is kept while a
+//! connection of its key is live. With a pinned relay the
 //! carrier resources are built at the start and stay until the Server stops: a
 //! removed or refused key gets no handshake through them, though its carrier
 //! link still comes up, a key added at run time gets none of them, and a start

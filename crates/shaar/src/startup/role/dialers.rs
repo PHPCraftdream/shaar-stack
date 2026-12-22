@@ -33,7 +33,8 @@ use crate::startup::role::server_close::DeskLink;
 use super::client::candidates::{candidate_is_local, dial_candidate_list, without_failed};
 use super::client::route_link::{DialLink, punch_round};
 pub(crate) use super::client::route_link::{
-    ErasedClientOwner, LaneDial, LaneYgg, MissingYggDialer, NativePort, RouteLink, YggDialer,
+    ErasedClientOwner, LaneAddresses, LaneDial, LaneYgg, MissingYggDialer, NativePort, RouteLink,
+    YggDialer,
 };
 
 #[cfg(test)]
@@ -252,7 +253,7 @@ impl<P: NativePort> NativeDialer<P> {
             // the record up again. A silent public address takes a whole attempt, so with a punch
             // link the next attempt leaves it out and punches; the one after dials it again.
             self.candidates.clear();
-            self.candidates.extend_from_slice(&lane.addresses);
+            lane.addresses.list(&mut self.candidates);
             if self.punch.is_some() {
                 self.candidates
                     .retain(|a| candidate_is_local(*a) || !self.failed.contains(a));

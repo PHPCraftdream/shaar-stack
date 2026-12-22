@@ -4,18 +4,20 @@
 //! runs a punch desk, the role claims the link of its peer on it and punches over that
 //! (PDN-2). Where the Server holds a Yggdrasil payload endpoint, the role claims the
 //! payload binding of its peer and stands by over it, only while the native path is missing
-//! (PDN-3). The role builds no composition, endpoint, Mainline node, mapping keeper,
-//! registration of its own or relay reservation, and runs no birthday trial.
+//! (PDN-3). A lane built without addresses, its record lookup having answered none, looks the
+//! record up again as its native attempts go on. The role builds no composition, endpoint,
+//! Mainline node, mapping keeper, registration of its own or relay reservation, and runs no
+//! birthday trial.
 
 #![forbid(unsafe_code)]
 
-use std::cell::Cell;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{mpsc, oneshot, watch};
+use iroh_base::EndpointId;
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::time::Instant;
 
 use super::attached::{AttachGuard, AttachedStack};
@@ -26,19 +28,20 @@ use crate::network::{
 use crate::path::{Dialer, Mode, PathKind, PolicyConfig, Route, StandbyError, StandbyOwner};
 use crate::startup::resources::SharedResources;
 use crate::startup::role::OpenReply;
-use crate::startup::role::dialers::{LaneDial, LaneYgg, NativeDialer};
+use crate::startup::role::dialers::{LaneAddresses, LaneDial, LaneYgg, NativeDialer};
 use crate::startup::role::server_close::DeskClaim;
 
 /// The total bound of one open while it waits for a route.
 const DIAL_BUDGET: Duration = Duration::from_secs(20);
 
+/// The pause before a lane without addresses looks its record up again, and between such
+/// lookups; one of them has this long for its walk too.
+const RELOOKUP_PAUSE: Duration = Duration::from_secs(10);
+const RELOOKUP_BOUND: Duration = Duration::from_secs(10);
+
 /// The most sessions of an idle lane: the newest one and the one it superseded, which has lost
 /// its paths or is a standby that native replaced, and may still carry streams.
 const HELD_SESSIONS: usize = 2;
-
-/// How long a standby session that native replaced is kept after its last stream is dropped,
-/// so that what the stream had finished writing can still be delivered.
-const STANDBY_LINGER: Duration = Duration::from_secs(5);
 
 /// The live attached role: its ONE attach guard, what the live Server lends it, the
 /// destination key and the candidate addresses of its lane.
@@ -48,7 +51,9 @@ pub(crate) struct AttachedRole {
     dial: NativeDial,
     resources: SharedResources,
     peer: PeerKey,
-    addresses: Arc<[SocketAddr]>,
+    addresses: LaneAddresses,
+    /// The turn that the record lookups of one Peer take.
+    turn: Arc<Semaphore>,
     /// The hold on the peer's punch link, released with the role.
     claim: Option<DeskClaim>,
     /// The hold on the peer's payload binding and the dial side that uses it.
@@ -66,6 +71,7 @@ impl AttachedRole {
             sink: _,
             desk,
             standby,
+            turn,
         } = stack;
         let guard = gate.attach();
         Self {
@@ -74,6 +80,7 @@ impl AttachedRole {
             resources,
             peer,
             addresses: addresses.into(),
+            turn,
             claim: desk.map(|desk| desk.claim(peer)),
             standby: standby.map(|dial| (dial.claim(peer.to_iroh()), dial)),
         }
@@ -96,14 +103,16 @@ impl AttachedRole {
             resources,
             peer,
             addresses,
+            turn,
             claim,
             standby,
         } = self;
         let peer = peer.to_iroh();
         let (report, refusals) = watch::channel(None);
+        let (known, lookups) = (addresses.clone(), resources.clone());
         let build = move || {
             let lane = LaneDial {
-                addresses: Arc::clone(&addresses),
+                addresses: addresses.clone(),
                 refusals: report.clone(),
                 denied: false,
             };
@@ -119,8 +128,31 @@ impl AttachedRole {
                 .expect("the default path policy is valid")
                 .on_demand()
         };
-        serve_opens(requests, stop, refusals, build).await;
+        let finding = async {
+            known
+                .find(RELOOKUP_PAUSE, || relookup(&turn, &lookups, peer))
+                .await;
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            () = serve_opens(requests, stop, refusals, build) => {}
+            () = finding => {}
+        }
     }
+}
+
+/// One more lookup of the peer's record, skipped while another lookup of the Peer has the
+/// turn, so that it queues behind none. cancel-safe: NO — a dropped lookup is abandoned; its
+/// turn is freed.
+async fn relookup(
+    turn: &Semaphore,
+    resources: &SharedResources,
+    key: EndpointId,
+) -> Option<Vec<SocketAddr>> {
+    let _turn = turn.try_acquire().ok()?;
+    let deadline = Instant::now() + RELOOKUP_BOUND;
+    let resolved = resources.resolve_until(key, true, deadline).await.ok()?;
+    Some(resolved.addresses().to_vec())
 }
 
 /// A routed link of the lane.
@@ -200,10 +232,9 @@ async fn end_of<N: LaneLink, Y: LaneLink>(route: &Route<N, Y>) {
 /// One session of the lane's streams.
 struct Kept<N, Y> {
     route: Route<N, Y>,
-    /// Every stream of the session holds a receiver.
+    /// Every stream of the session holds a receiver, a finished and dropped one until the peer
+    /// has all of it.
     users: watch::Sender<()>,
-    /// Since when a replaced standby has had no stream.
-    drained: Cell<Option<Instant>>,
 }
 
 impl<N: LaneLink, Y: LaneLink> Kept<N, Y> {
@@ -215,33 +246,32 @@ impl<N: LaneLink, Y: LaneLink> Kept<N, Y> {
         }
     }
 
-    /// A drained standby whose linger is over.
-    fn retired(&self) -> bool {
-        self.drained
-            .get()
-            .is_some_and(|since| since.elapsed() >= STANDBY_LINGER)
+    /// A standby session that no stream uses: the lane lets it go. The owner keeps the one
+    /// it stands by.
+    fn idle(&self) -> bool {
+        matches!(self.route, Route::Yggdrasil(_)) && self.users.receiver_count() == 0
     }
 
-    /// Resolves once no stream has held the session for [`STANDBY_LINGER`].
-    /// cancel-safe: YES — the start of the linger is kept.
-    async fn drain(&self) {
-        let since = match self.drained.get() {
-            Some(since) => since,
-            None => {
-                self.users.closed().await;
-                let now = Instant::now();
-                self.drained.set(Some(now));
-                now
+    /// Resolves once the session has ended or, for a standby one, has no stream left.
+    /// cancel-safe: YES.
+    async fn over(&self) {
+        let unused = async {
+            match self.route {
+                Route::Native(_) => std::future::pending().await,
+                Route::Yggdrasil(_) => self.users.closed().await,
             }
         };
-        tokio::time::sleep_until(since + STANDBY_LINGER).await;
+        tokio::select! {
+            () = end_of(&self.route) => {}
+            () = unused => {}
+        }
     }
 }
 
 /// The sessions of the lane's streams, oldest first. A stream does not hold its session, so
 /// the lane does while the session is open, as a forward of the Client holds its lease: the
-/// owner gives a link up also when only its paths are gone. A standby session that native
-/// replaced is let go once its streams are gone.
+/// owner gives a link up also when only its paths are gone. A standby session is let go with
+/// its last stream.
 struct Held<N, Y>(Vec<Kept<N, Y>>);
 
 impl<N: LaneLink, Y: LaneLink> Held<N, Y> {
@@ -269,51 +299,46 @@ impl<N: LaneLink, Y: LaneLink> Held<N, Y> {
     fn keep(&mut self, route: Route<N, Y>, users: watch::Sender<()>) {
         if !self.holds(&route) {
             self.make_room(&route);
-            self.0.push(Kept {
-                route,
-                users,
-                drained: Cell::new(None),
-            });
+            self.0.push(Kept { route, users });
         }
     }
 
-    /// Drops the sessions that have ended and the retired standby, which frees their admission
-    /// slots; `true` when the peer ended one of them with its access denial.
+    /// Drops the sessions that have ended and the unused standby ones, which frees their
+    /// admission slots; `true` when the peer ended one of them with its access denial.
     fn release_ended(&mut self) -> bool {
         let mut denied = false;
         self.0.retain(|kept| {
             let (open, refused) = state_of(&kept.route);
             denied |= !open && refused;
-            open && !kept.retired()
+            open && !kept.idle()
         });
         denied
     }
 
-    /// Resolves once a kept session ends or, while native has `replaced` the standby, the
-    /// standby is retired; never without either. cancel-safe: YES.
-    async fn ended(&self, replaced: bool) {
-        let ends = async {
-            match self.0.as_slice() {
-                [] => std::future::pending().await,
-                [only] => end_of(&only.route).await,
-                [older, newer, ..] => tokio::select! {
-                    () = end_of(&older.route) => {}
-                    () = end_of(&newer.route) => {}
-                },
-            }
-        };
-        let retires = async {
-            let standby = |kept: &&Kept<N, Y>| matches!(kept.route, Route::Yggdrasil(_));
-            match self.0.iter().find(standby).filter(|_| replaced) {
-                Some(kept) => kept.drain().await,
-                None => std::future::pending().await,
-            }
-        };
-        tokio::select! {
-            () = ends => {}
-            () = retires => {}
+    /// Resolves once a kept session is over; never without one. cancel-safe: YES.
+    async fn ended(&self) {
+        match self.0.as_slice() {
+            [] => std::future::pending().await,
+            [only] => only.over().await,
+            [older, newer, ..] => tokio::select! {
+                () = older.over() => {}
+                () = newer.over() => {}
+            },
         }
     }
+}
+
+/// Whether a noted refusal ends the owner. A full pool does not while the owner's standby
+/// holds a link or dials one: that standby may hold the slot itself.
+fn ends_owner<D, F>(refusal: Option<NetworkError>, owner: &Option<StandbyOwner<D, F>>) -> bool
+where
+    D: Dialer + 'static,
+    D::Link: 'static,
+    F: Dialer + 'static,
+    F::Link: 'static,
+{
+    let full = matches!(refusal, Some(NetworkError::Capacity));
+    !(full && owner.as_ref().is_some_and(StandbyOwner::standby_in_use))
 }
 
 /// The answer channel of one open.
@@ -411,15 +436,13 @@ async fn idle<D, F>(
     if held.release_ended() {
         return discard(owner).await;
     }
-    let mut replaced = false;
     if let Some(route) = owner.as_ref().and_then(StandbyOwner::route) {
         held.make_room(&route);
-        replaced = matches!(route, Route::Native(_));
     }
     let spent = tokio::select! {
         biased;
-        Ok(()) = refusals.changed() => true,
-        () = held.ended(replaced) => held.release_ended(),
+        Ok(()) = refusals.changed() => ends_owner(*refusals.borrow_and_update(), owner),
+        () = held.ended() => held.release_ended(),
         advanced = follow(owner) => advanced.is_err(),
     };
     if spent {
@@ -443,7 +466,8 @@ where
 {
     // A refusal that the idle wait has not taken yet ends the kept owner all the same: this
     // open dials afresh and hears the peer's present answer.
-    let refused = held.release_ended() || refusals.has_changed().unwrap_or(false);
+    let noted = refusals.has_changed().unwrap_or(false) && ends_owner(*refusals.borrow(), owner);
+    let refused = held.release_ended() || noted;
     refusals.mark_unchanged();
     // A session that ended since the last open is dialed anew at once.
     let stale = owner
@@ -516,6 +540,10 @@ where
             }
             None => {
                 let refused = *refusals.borrow_and_update();
+                // The standby goes on, and with it the open.
+                if !ends_owner(refused, owner) {
+                    continue;
+                }
                 discard(owner).await;
                 return Err(refused.map(forward_error));
             }

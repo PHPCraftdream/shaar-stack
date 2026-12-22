@@ -156,17 +156,6 @@ impl YggCarrier {
                 .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
         }
     }
-
-    /// Resolves once `peer` is no longer bound or the carrier has closed.
-    /// cancel-safe: yes — the check is level-triggered.
-    pub async fn unbound(&self, peer: &[u8; 32]) {
-        let mut changes = self.shared.changes.subscribe();
-        while self.shared.peer_address(peer).is_ok() {
-            if changes.changed().await.is_err() {
-                return;
-            }
-        }
-    }
 }
 
 /// The bounds of a peer set of the carrier of `local_key` over `bridge`.

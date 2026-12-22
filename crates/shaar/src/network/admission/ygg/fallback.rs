@@ -1,79 +1,178 @@
 use std::fmt;
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use futures::stream::{FuturesUnordered, StreamExt};
+use iroh::endpoint::Connection;
 use iroh_base::PublicKey;
 use shaar_ygg::{YggBridge, YggCarrier, YggPump};
-use tokio::sync::Notify;
-use tokio::time::{Instant, timeout_at};
+use tokio::sync::{Notify, watch};
+use tokio::time::{Instant, sleep, sleep_until, timeout_at};
 
 use super::{HANDSHAKE_TIMEOUT, YggEndpoint, handshake};
 use crate::identity::PeerKey;
 use crate::network::session::Origin;
-use crate::network::{AdmissionSlots, Allowlist, FALLBACK_PLACES, NetworkError, Session, observe};
+use crate::network::{
+    AdmissionSlots, Allowlist, FALLBACK_PLACES, NetworkError, Refusal, Session, observe,
+};
 use crate::path::{DialError, Dialer};
 
 /// The wait before the first timed retry of a binding that was not opened; it doubles.
 const RETRY_FIRST: Duration = Duration::from_secs(1);
 /// Timed retries in a row; each change of a claim or of the table retries besides.
 const RETRIES: u32 = 5;
+/// How long a connection keeps the binding of its peer after it has closed, so that its close
+/// frame leaves.
+const CLOSE_FLUSH: Duration = Duration::from_secs(1);
 
-/// The claimed keys and their holders, the oldest claim first.
-#[derive(Default)]
-struct ClaimState {
-    held: Mutex<Vec<([u8; 32], usize)>>,
-    changed: Notify,
+/// A connection of the endpoint.
+struct Carried {
+    peer: [u8; 32],
+    connection: Connection,
+    /// Since when it has been seen closed.
+    closed: Option<Instant>,
 }
 
-/// The claims of one payload endpoint, shared with its dial handles. The lock covers the short
-/// list only and is never held across an await.
-#[derive(Clone, Default)]
-pub(super) struct Claims(Arc<ClaimState>);
+#[derive(Default)]
+struct State {
+    /// The claimed keys and their holders, the oldest claim first.
+    claims: Vec<([u8; 32], usize)>,
+    carried: Vec<Carried>,
+    /// The claimed keys that found every binding in use.
+    crowded: Vec<[u8; 32]>,
+}
 
-impl Claims {
-    fn lock(&self) -> MutexGuard<'_, Vec<([u8; 32], usize)>> {
-        self.0.held.lock().unwrap_or_else(PoisonError::into_inner)
+impl State {
+    /// Notes what has closed and drops what closed [`CLOSE_FLUSH`] ago.
+    fn sweep(&mut self, now: Instant) {
+        self.carried.retain_mut(|carried| {
+            if carried.closed.is_none() && carried.connection.close_reason().is_some() {
+                carried.closed = Some(now);
+            }
+            carried.closed.is_none_or(|at| now < at + CLOSE_FLUSH)
+        });
+    }
+}
+
+#[derive(Default)]
+struct Demand {
+    state: Mutex<State>,
+    changed: Notify,
+    crowding: watch::Sender<()>,
+    /// An owner follows the table; without one no connection is noted.
+    followed: AtomicBool,
+}
+
+/// What the bindings of one payload endpoint are wanted for, shared with its dial handles. The
+/// lock covers short lists only and is never held across an await.
+#[derive(Clone, Default)]
+pub(super) struct Bindings(Arc<Demand>);
+
+impl Bindings {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.0.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn claim(&self, peer: [u8; 32]) -> YggClaim {
         {
-            let mut held = self.lock();
-            match held.iter_mut().find(|claim| claim.0 == peer) {
+            let mut state = self.lock();
+            match state.claims.iter_mut().find(|claim| claim.0 == peer) {
                 Some(claim) => claim.1 += 1,
-                None => held.push((peer, 1)),
+                None => state.claims.push((peer, 1)),
             }
         }
         self.0.changed.notify_one();
         YggClaim {
-            claims: self.clone(),
+            bindings: self.clone(),
             peer,
         }
     }
 
-    fn keys(&self) -> Vec<[u8; 32]> {
-        self.lock().iter().map(|claim| claim.0).collect()
+    fn claimed(&self) -> Vec<[u8; 32]> {
+        self.lock().claims.iter().map(|claim| claim.0).collect()
+    }
+
+    /// Notes a connection of `peer`, which keeps its binding until it has closed.
+    pub(super) fn carry(&self, peer: [u8; 32], connection: Connection) {
+        if !self.0.followed.load(Ordering::Acquire) {
+            return;
+        }
+        {
+            let mut state = self.lock();
+            state.sweep(Instant::now());
+            state.carried.push(Carried {
+                peer,
+                connection,
+                closed: None,
+            });
+        }
+        self.0.changed.notify_one();
+    }
+
+    /// The peers that a connection keeps bound, the connections still open, and when the first
+    /// closed one lets go.
+    fn carried(&self) -> (Vec<[u8; 32]>, Vec<Connection>, Option<Instant>) {
+        let mut state = self.lock();
+        state.sweep(Instant::now());
+        let peers = state.carried.iter().map(|carried| carried.peer).collect();
+        let open = state
+            .carried
+            .iter()
+            .filter(|carried| carried.closed.is_none());
+        let open = open.map(|carried| carried.connection.clone()).collect();
+        let closed = state.carried.iter().filter_map(|carried| carried.closed);
+        (peers, open, closed.min().map(|at| at + CLOSE_FLUSH))
+    }
+
+    /// Publishes the claimed keys that get no binding.
+    fn crowd(&self, keys: Vec<[u8; 32]>) {
+        {
+            let mut state = self.lock();
+            if state.crowded == keys {
+                return;
+            }
+            state.crowded = keys;
+        }
+        self.0.crowding.send_replace(());
+    }
+
+    /// Resolves once `peer` is claimed and finds every binding in use.
+    /// cancel-safe: yes — the check is level-triggered.
+    async fn crowded_out(&self, peer: &[u8; 32]) {
+        let mut changes = self.0.crowding.subscribe();
+        while !self.lock().crowded.contains(peer) {
+            if changes.changed().await.is_err() {
+                return std::future::pending().await;
+            }
+        }
+    }
+
+    /// Lets go of the connections as the endpoint closes.
+    pub(super) fn clear(&self) {
+        self.lock().carried.clear();
     }
 }
 
 /// One lane's hold on the payload binding of a key, released on drop.
 pub(crate) struct YggClaim {
-    claims: Claims,
+    bindings: Bindings,
     peer: [u8; 32],
 }
 
 impl Drop for YggClaim {
     fn drop(&mut self) {
         {
-            let mut held = self.claims.lock();
-            if let Some(at) = held.iter().position(|claim| claim.0 == self.peer) {
-                held[at].1 -= 1;
-                if held[at].1 == 0 {
-                    held.remove(at);
+            let mut state = self.bindings.lock();
+            if let Some(at) = state.claims.iter().position(|claim| claim.0 == self.peer) {
+                state.claims[at].1 -= 1;
+                if state.claims[at].1 == 0 {
+                    state.claims.remove(at);
                 }
             }
         }
-        self.claims.0.changed.notify_one();
+        self.bindings.0.changed.notify_one();
     }
 }
 
@@ -86,40 +185,68 @@ pub(crate) struct YggDial {
     carrier: Arc<YggCarrier>,
     allowlist: Allowlist,
     slots: AdmissionSlots,
-    claims: Claims,
+    bindings: Bindings,
 }
 
 impl YggDial {
     /// Asks for a binding of `peer` for as long as the claim is held. It is opened while the
-    /// Server admits the key, within the bound of 16 bindings.
+    /// Server admits the key, unless all 16 bindings are in use.
     pub(crate) fn claim(&self, peer: PublicKey) -> YggClaim {
-        self.claims.claim(*peer.as_bytes())
+        self.bindings.claim(*peer.as_bytes())
     }
 
-    /// Dials `peer` once its binding is there; a key that the Server does not admit is refused
-    /// at once. Without a binding it waits, so the caller bounds the call.
+    /// Whether the Server admits `peer` now; a key that it does not has no standby.
+    pub(crate) fn admits(&self, peer: PeerKey) -> bool {
+        self.allowlist.contains(&peer)
+    }
+
+    /// Dials `peer` once its binding is there. A key that the Server does not admit is refused
+    /// at once; a claimed key that finds every binding in use answers `Capacity`. A binding that
+    /// is still opening is waited for, so the caller bounds the call. The session is closed by a
+    /// removal with its sessions, as an accepted one.
     /// cancel-safe: NO — connection attempts may be completed remotely after cancellation.
     pub(crate) async fn connect(&self, peer: PublicKey) -> Result<Session, NetworkError> {
-        if !self.allowlist.contains(&PeerKey::from_iroh(peer)) {
+        let key = PeerKey::from_iroh(peer);
+        if !self.admits(key) {
             return Err(NetworkError::AccessDenied);
         }
-        let address = self
-            .carrier
-            .bound(peer.as_bytes())
-            .await
-            .map_err(NetworkError::signaling_operation)?;
+        let address = tokio::select! {
+            biased;
+            bound = self.carrier.bound(peer.as_bytes()) => {
+                bound.map_err(NetworkError::signaling_operation)?
+            }
+            () = self.bindings.crowded_out(peer.as_bytes()) => return Err(NetworkError::Capacity),
+        };
         if self.inner.is_closed() {
             return Err(NetworkError::Closed);
         }
         let admission = self.slots.try_admit().map_err(|_| NetworkError::Capacity)?;
         let origin = Origin::new(PeerKey::from_iroh(self.inner.id()), &self.slots);
-        handshake(&self.inner, &self.carrier, origin, admission, peer, address).await
+        let mut session =
+            handshake(&self.inner, &self.carrier, origin, admission, peer, address).await?;
+        self.bindings
+            .carry(*peer.as_bytes(), session.close_handle());
+        let lease = self
+            .allowlist
+            .register_dialed(key, session.close_handle())
+            .map_err(|refusal| match refusal {
+                Refusal::Inactive => NetworkError::AccessDenied,
+                Refusal::Full => NetworkError::Capacity,
+            })?;
+        session.attach_lease(lease);
+        Ok(session)
     }
 
-    /// Resolves once `peer` has no binding: nothing reaches it over Yggdrasil then.
+    /// Resolves once the Server no longer admits `peer`.
     /// cancel-safe: yes — the check is level-triggered.
-    pub(crate) async fn unbound(&self, peer: PublicKey) {
-        self.carrier.unbound(peer.as_bytes()).await;
+    pub(crate) async fn unadmitted(&self, peer: PublicKey) {
+        let peer = PeerKey::from_iroh(peer);
+        let mut changes = self.allowlist.changes();
+        while self.allowlist.contains(&peer) {
+            if changes.changed().await.is_err() {
+                return;
+            }
+        }
     }
 
     /// Whether `peer` has a binding now.
@@ -137,23 +264,23 @@ impl YggEndpoint {
             carrier: Arc::clone(&self.carrier),
             allowlist: self.allowlist.clone(),
             slots: self.slots.clone(),
-            claims: self.claims.clone(),
+            bindings: self.bindings.clone(),
         }
     }
 
-    /// Keeps the payload bindings in step with the claims and the live table, until it is
-    /// dropped: an admitted claimed key first, then the fallback places, at most 16. `bridge` is
-    /// the one this endpoint was bound over.
+    /// Keeps the payload bindings in step with the claims, the connections and the live table,
+    /// until it is dropped. `bridge` is the one this endpoint was bound over.
     /// cancel-safe: yes — a dropped open revokes itself.
     pub(crate) fn follow_table(
         &self,
         bridge: Arc<YggBridge>,
     ) -> impl Future<Output = ()> + Send + use<> {
+        self.bindings.0.followed.store(true, Ordering::Release);
         follow(
             Arc::clone(&self.carrier),
             bridge,
             self.allowlist.clone(),
-            self.claims.clone(),
+            self.bindings.clone(),
         )
     }
 }
@@ -162,15 +289,22 @@ async fn follow(
     carrier: Arc<YggCarrier>,
     bridge: Arc<YggBridge>,
     members: Allowlist,
-    claims: Claims,
+    bindings: Bindings,
 ) {
     // Subscribed before the first read of the places, so no change is missed.
     let mut changes = members.changes();
     let mut retries = 0;
     loop {
         let places: Vec<[u8; 32]> = members.places().iter().map(|k| *k.as_bytes()).collect();
+        let claimed = bindings.claimed();
+        let (carried, open, flushed) = bindings.carried();
         let admitted = |peer: &[u8; 32]| members.contains_bytes(peer);
-        let wanted = wanted(&claims.keys(), admitted, &places);
+        let bound = |peer: &[u8; 32]| carrier.peer_address(peer).is_ok();
+        let wanted = wanted(&claimed, &places, &carried, admitted, bound);
+        let left_out = claimed
+            .iter()
+            .filter(|peer| admitted(peer) && !wanted.contains(peer));
+        bindings.crowd(left_out.copied().collect());
         let applied = carrier
             .set_peers(&bridge, &wanted, HANDSHAKE_TIMEOUT)
             .await
@@ -180,26 +314,35 @@ async fn follow(
         } else {
             observe::emit_str("shaar: ygg payload binding unavailable");
         }
+        // The end of a connection wakes the owner.
+        let mut ends: FuturesUnordered<_> = open.iter().map(|c| c.closed()).collect();
         tokio::select! {
-            () = claims.0.changed.notified() => {}
+            () = bindings.0.changed.notified() => {}
             Ok(()) = changes.changed() => {}
-            () = tokio::time::sleep(RETRY_FIRST * (1 << retries)),
-                if !applied && retries < RETRIES =>
-            {
+            Some(_) = ends.next() => {}
+            () = sleep_until(flushed.unwrap_or_else(Instant::now)), if flushed.is_some() => {}
+            () = sleep(RETRY_FIRST * (1 << retries)), if !applied && retries < RETRIES => {
                 retries += 1;
             }
         }
     }
 }
 
-/// The keys to bind: the admitted claimed ones, then the places, each once, at most 16.
+/// The keys to bind, each once and at most 16, what must not be cut first: the admitted claimed
+/// keys that are bound, the bound keys that a connection keeps (also a removed or refused one),
+/// the other admitted claimed keys, then the places. An idle place holder is displaced first.
 fn wanted(
     claimed: &[[u8; 32]],
-    admitted: impl Fn(&[u8; 32]) -> bool,
     places: &[[u8; 32]],
+    carried: &[[u8; 32]],
+    admitted: impl Fn(&[u8; 32]) -> bool,
+    bound: impl Fn(&[u8; 32]) -> bool,
 ) -> Vec<[u8; 32]> {
+    let held = claimed.iter().filter(|peer| admitted(peer) && bound(peer));
+    let alive = carried.iter().filter(|peer| bound(peer));
+    let asked = claimed.iter().filter(|peer| admitted(peer));
     let mut wanted: Vec<[u8; 32]> = Vec::with_capacity(FALLBACK_PLACES);
-    for peer in claimed.iter().filter(|peer| admitted(peer)).chain(places) {
+    for peer in held.chain(alive).chain(asked).chain(places) {
         if wanted.len() < FALLBACK_PLACES && !wanted.contains(peer) {
             wanted.push(*peer);
         }
@@ -338,33 +481,54 @@ mod tests {
     use shaar_ygg::YggTransport;
 
     #[test]
-    fn claimed_admitted_keys_come_first_then_the_places_and_never_more_than_sixteen() {
+    fn nothing_alive_is_cut_and_an_idle_place_holder_is_displaced_first() {
         let key = |tag: u8| [tag; 32];
         let places: Vec<_> = (1..=16).map(key).collect();
         let admitted = |peer: &[u8; 32]| peer[0] != 40;
-        let none = wanted(&[], admitted, &places);
-        assert_eq!(none, places);
-        // A claim outside the places takes the place of the last one; a refused claim none.
+        let in_places = |peer: &[u8; 32]| peer[0] <= 16;
+        assert_eq!(wanted(&[], &places, &[], admitted, in_places), places);
+        // A claim outside the places takes the last idle place; a refused one takes none.
         let claimed = [key(30), key(40), key(3)];
-        let taken = wanted(&claimed, admitted, &places);
+        let taken = wanted(&claimed, &places, &[], admitted, in_places);
         assert_eq!(taken.len(), 16);
-        assert_eq!(taken[..3], [key(30), key(3), key(1)]);
+        assert_eq!(taken[..3], [key(3), key(30), key(1)]);
         assert!(!taken.contains(&key(40)) && !taken.contains(&key(16)));
-        let many: Vec<_> = (50..=80).map(key).collect();
-        assert_eq!(wanted(&many, admitted, &places), many[..16]);
+        // The last place holder has a connection: the idle one before it goes instead.
+        let taken = wanted(&claimed, &places, &[key(16)], admitted, in_places);
+        assert!(taken.contains(&key(16)) && !taken.contains(&key(15)));
+        // A refused key that a connection keeps stays; an unbound one is not opened for it.
+        let kept = [key(40), key(41)];
+        let bound = |peer: &[u8; 32]| peer[0] <= 16 || peer[0] == 40;
+        let taken = wanted(&[], &places, &kept, admitted, bound);
+        assert_eq!(taken[0], key(40));
+        assert!(!taken.contains(&key(41)));
+        // All 16 carry something: a new claim gets no binding.
+        let full = wanted(&[key(30)], &places, &places, admitted, in_places);
+        assert_eq!(full, places);
     }
 
     #[test]
     fn a_claim_lasts_while_one_holder_has_it() {
-        let claims = Claims::default();
-        let (first, second) = (claims.claim([1; 32]), claims.claim([2; 32]));
-        let again = claims.claim([1; 32]);
+        let bindings = Bindings::default();
+        let (first, second) = (bindings.claim([1; 32]), bindings.claim([2; 32]));
+        let again = bindings.claim([1; 32]);
         drop(first);
-        assert_eq!(claims.keys(), [[1; 32], [2; 32]]);
+        assert_eq!(bindings.claimed(), [[1; 32], [2; 32]]);
         drop(again);
-        assert_eq!(claims.keys(), [[2; 32]]);
+        assert_eq!(bindings.claimed(), [[2; 32]]);
         drop(second);
-        assert!(claims.keys().is_empty());
+        assert!(bindings.claimed().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_claim_that_finds_every_binding_in_use_is_told_so() {
+        let bindings = Bindings::default();
+        let mut told = Box::pin(bindings.crowded_out(&[7; 32]));
+        assert!(futures::poll!(told.as_mut()).is_pending());
+        bindings.crowd(vec![[8; 32]]);
+        assert!(futures::poll!(told.as_mut()).is_pending());
+        bindings.crowd(vec![[7; 32], [8; 32]]);
+        assert!(futures::poll!(told.as_mut()).is_ready());
     }
 
     #[tokio::test]

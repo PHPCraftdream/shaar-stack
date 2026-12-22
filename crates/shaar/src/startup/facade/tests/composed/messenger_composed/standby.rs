@@ -1,0 +1,190 @@
+//! A first dial by key without a record: a Peer in `standby` builds the lane all the same and
+//! reaches the destination over Yggdrasil, and takes the native path once a later lookup of
+//! the lane finds the record. Without a standby the lookup's answer stays.
+
+use std::net::SocketAddr;
+
+use tokio::time::timeout;
+
+use super::super::messenger::{
+    Probe, WAIT, assert_reply, composed_peer_server, composed_server_in, key, stop, transit_seed,
+};
+use super::key_only::{bootstrap_loopback, exchange};
+use super::{empty_server, start_recording};
+use crate::config::Fallback;
+use crate::startup::facade::{Peer, PeerError, PeerTarget, SdkError, Server, StreamPath};
+use crate::startup::role::server_close::set_punch_candidates_for_tests;
+
+async fn started(server: Server) -> Peer {
+    timeout(WAIT, Peer::start(server))
+        .await
+        .expect("the composed Peer starts in time")
+        .expect("the composed Peer starts")
+}
+
+/// Makes the punch answers of `peer` carry an address that answers nothing, so that no dialer
+/// reaches it natively without its record. The socket is kept by the caller.
+fn silent_punch(peer: &Peer) -> std::net::UdpSocket {
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").expect("the silent candidate binds");
+    let address: SocketAddr = silent.local_addr().expect("the silent candidate address");
+    let port = peer.local_addr().expect("a bound address").port();
+    set_punch_candidates_for_tests(port, vec![address]);
+    silent
+}
+
+#[tokio::test]
+async fn a_first_dial_with_an_unreachable_dht_stands_by_and_later_goes_native() {
+    const A: u8 = 210;
+    const B: u8 = 211;
+    let (mut bootstrap, bootstrap_address) = bootstrap_loopback().await;
+    let (transit, transit_port) = super::super::local_transit_listener_seed(transit_seed(60)).await;
+    let (b_probe, _b_signal) = Probe::new(None);
+    let b_server = composed_server_in(
+        Fallback::Standby,
+        B,
+        vec![key(A)],
+        b_probe.clone(),
+        bootstrap_address,
+        transit_port,
+    );
+    let (mut peer_b, item_b, _) = start_recording(b_server, &mut bootstrap).await;
+    let _silent = silent_punch(&peer_b);
+    let (a_probe, _a_signal) = Probe::new(None);
+    let a_server = composed_server_in(
+        Fallback::Standby,
+        A,
+        vec![key(B)],
+        a_probe,
+        bootstrap_address,
+        transit_port,
+    );
+    let mut peer_a = started(a_server).await;
+
+    // Nothing answers the lookup.
+    let opened = timeout(WAIT * 4, peer_a.connect(PeerTarget::by_key(key(B))))
+        .await
+        .expect("the first dial resolves in time")
+        .expect("the first dial reaches B without a record");
+    assert_eq!(opened.path(), StreamPath::YggdrasilStandby);
+    let payload: &[u8] = b"no record yet";
+    assert_reply(&exchange(opened, payload).await, key(A), payload);
+
+    // The DHT answers again: a later lookup of the lane finds the record.
+    let native = async {
+        loop {
+            let opened = peer_a
+                .connect(PeerTarget::by_key(key(B)))
+                .await
+                .expect("the lane serves");
+            let path = opened.path();
+            assert_reply(&exchange(opened, payload).await, key(A), payload);
+            if path == StreamPath::Native {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    };
+    timeout(WAIT * 4, async {
+        tokio::select! {
+            () = native => {}
+            _ = bootstrap.serve_record(&item_b) => unreachable!("serves until native"),
+        }
+    })
+    .await
+    .expect("a later open reports Native");
+    assert_eq!(peer_a.lane_builds(key(B)), 1, "one lane all along");
+
+    stop(&mut peer_a).await;
+    stop(&mut peer_b).await;
+    timeout(WAIT, transit.close())
+        .await
+        .expect("the transit closes in time")
+        .expect("the transit closes");
+    drop(bootstrap);
+}
+
+#[tokio::test]
+async fn a_key_without_a_record_stays_not_found_unless_the_lane_can_stand_by() {
+    const A: u8 = 212;
+    const B: u8 = 213;
+    const PLAIN: u8 = 214;
+    const UNKNOWN: u8 = 215;
+    let (mut bootstrap, bootstrap_address) = bootstrap_loopback().await;
+    let (transit, transit_port) = super::super::local_transit_listener_seed(transit_seed(61)).await;
+    let (b_probe, _b_signal) = Probe::new(None);
+    let b_server = composed_server_in(
+        Fallback::Standby,
+        B,
+        vec![key(A)],
+        b_probe,
+        bootstrap_address,
+        transit_port,
+    );
+    let mut peer_b = started(b_server).await;
+    let _silent = silent_punch(&peer_b);
+    let (a_probe, _a_signal) = Probe::new(None);
+    let a_server = composed_server_in(
+        Fallback::Standby,
+        A,
+        vec![key(B)],
+        a_probe,
+        bootstrap_address,
+        transit_port,
+    );
+    let mut peer_a = started(a_server).await;
+    let (plain_probe, _plain_signal) = Probe::new(None);
+    let plain_server = composed_peer_server(
+        PLAIN,
+        vec![key(B)],
+        plain_probe,
+        bootstrap_address,
+        transit_port,
+    );
+    let mut plain = started(plain_server).await;
+
+    let served = std::cell::Cell::new(0_u32);
+    let asked = key(B);
+    let case = async {
+        // In standby, to a key that the dialer does not allow: no standby, the answer stays.
+        let unknown = peer_a.connect(PeerTarget::by_key(key(UNKNOWN))).await;
+        assert!(
+            matches!(unknown, Err(SdkError::Peer(PeerError::NotFound))),
+            "{unknown:?}"
+        );
+        // In signal: no standby either.
+        let without = plain.connect(PeerTarget::by_key(key(B))).await;
+        assert!(
+            matches!(without, Err(SdkError::Peer(PeerError::NotFound))),
+            "{without:?}"
+        );
+        // The DHT holds no record of B: the dial stands by, as the ordinary Client does.
+        let opened = peer_a
+            .connect(PeerTarget::by_key(key(B)))
+            .await
+            .expect("the dial reaches B without a record");
+        assert_eq!(opened.path(), StreamPath::YggdrasilStandby);
+        let payload: &[u8] = b"absent record";
+        assert_reply(&exchange(opened, payload).await, key(A), payload);
+    };
+    timeout(WAIT * 4, async {
+        tokio::select! {
+            () = case => {}
+            _ = empty_server(&mut bootstrap, asked.as_bytes(), &served) => {
+                unreachable!("the empty responder serves until the case ends")
+            }
+        }
+    })
+    .await
+    .expect("the dials resolve in time");
+    assert_eq!(peer_a.destination_count(), 1, "only B holds a place");
+    assert_eq!(plain.destination_count(), 0);
+
+    stop(&mut peer_a).await;
+    stop(&mut plain).await;
+    stop(&mut peer_b).await;
+    timeout(WAIT, transit.close())
+        .await
+        .expect("the transit closes in time")
+        .expect("the transit closes");
+    drop(bootstrap);
+}

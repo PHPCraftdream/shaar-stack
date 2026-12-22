@@ -7,7 +7,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use iroh::endpoint::VarInt;
 use iroh_base::PublicKey;
 use tokio::time::{Instant, timeout_at};
 
@@ -106,10 +105,55 @@ impl NativePort for NativeDial {
     }
 }
 
-/// What the attached role gives its dialer: the addresses of the lane's one record lookup,
-/// listed again at every attempt and never looked up here, and where a refusal is told.
+/// The candidate addresses of a lane: those of its one record lookup or, for a lane built
+/// without any, those that a later lookup finds. Clones share them.
+#[derive(Clone)]
+pub(crate) struct LaneAddresses {
+    known: tokio::sync::watch::Sender<Arc<[SocketAddr]>>,
+    /// A native attempt found none and asks for a lookup.
+    wanted: Arc<tokio::sync::Notify>,
+}
+
+impl From<Vec<SocketAddr>> for LaneAddresses {
+    fn from(addresses: Vec<SocketAddr>) -> Self {
+        Self {
+            known: tokio::sync::watch::Sender::new(addresses.into()),
+            wanted: Arc::default(),
+        }
+    }
+}
+
+impl LaneAddresses {
+    /// Adds the known addresses to `candidates`; with none known, asks for a lookup.
+    pub(crate) fn list(&self, candidates: &mut Vec<SocketAddr>) {
+        let known = self.known.borrow();
+        if known.is_empty() {
+            self.wanted.notify_one();
+        }
+        candidates.extend_from_slice(&known);
+    }
+
+    /// Runs the lookups that attempts ask for, one at a time and each only `pause` after the
+    /// one before, until addresses are known. cancel-safe: YES — a dropped lookup frees what
+    /// it holds.
+    pub(crate) async fn find<F>(&self, pause: Duration, mut lookup: impl FnMut() -> F)
+    where
+        F: std::future::Future<Output = Option<Vec<SocketAddr>>>,
+    {
+        while self.known.borrow().is_empty() {
+            tokio::time::sleep(pause).await;
+            self.wanted.notified().await;
+            if let Some(found) = lookup().await {
+                self.known.send_replace(found.into());
+            }
+        }
+    }
+}
+
+/// What the attached role gives its dialer: the addresses of the lane, listed again at every
+/// attempt and never looked up here, and where a refusal is told.
 pub(crate) struct LaneDial {
-    pub(crate) addresses: Arc<[SocketAddr]>,
+    pub(crate) addresses: LaneAddresses,
     pub(crate) refusals: tokio::sync::watch::Sender<Option<NetworkError>>,
     /// The peer ended a link of this dialer with its access denial: it dials no more.
     pub(crate) denied: bool,
@@ -496,8 +540,8 @@ impl Dialer for LaneYgg {
         }
     }
 
-    /// Also lost once the key has no binding: it was removed or refused, and its session is
-    /// closed here, since nothing of it can be carried any more.
+    /// Also lost once the Server no longer admits the key: the link takes no new stream, and
+    /// what runs on it goes on until a `CloseLive` removal closes it.
     /// cancel-safe: yes — both observations are level-triggered.
     async fn lost(&mut self, link: &Session) {
         let Some(dial) = self.dial.as_ref() else {
@@ -506,7 +550,7 @@ impl Dialer for LaneYgg {
         tokio::select! {
             biased;
             _ = link.closed() => {}
-            () = dial.unbound(self.peer) => link.close_handle().close(VarInt::from_u32(0), b""),
+            () = dial.unadmitted(self.peer) => {}
         }
         if link.is_denied() {
             self.denied = true;

@@ -14,11 +14,36 @@ use tokio::sync::mpsc;
 
 use super::super::client::{OPEN_QUEUE, tracked_open};
 use super::super::runtime::{self, Ready, Running};
-use super::super::{OpenedStream, SdkError, WorkRole};
+use super::super::{OpenedStream, PeerError, SdkError, WorkRole};
 use crate::identity::PeerKey;
 use crate::startup::role::OpenReply;
 use crate::startup::role::server::dispatch::attached::AttachedStack;
 use crate::startup::role::server::dispatch::attached_role::AttachedRole;
+
+/// The candidates of a by-key lane whose record lookup answered `looked`. A lane that can
+/// stand by over Yggdrasil is built also when the lookup found no record or ended without an
+/// answer: it starts without candidates, as the ordinary Client dials its standby whatever
+/// its lookup answers. Every other answer stays.
+pub(super) fn lane_candidates(
+    stack: Option<&AttachedStack>,
+    peer: PeerKey,
+    looked: Result<Vec<SocketAddr>, SdkError>,
+) -> Result<Vec<SocketAddr>, SdkError> {
+    let dial = stack.and_then(|stack| stack.standby.as_ref());
+    or_standby(dial.is_some_and(|dial| dial.admits(peer)), looked)
+}
+
+fn or_standby(
+    standby: bool,
+    looked: Result<Vec<SocketAddr>, SdkError>,
+) -> Result<Vec<SocketAddr>, SdkError> {
+    match looked {
+        Err(SdkError::Peer(PeerError::NotFound | PeerError::LookupFailed)) if standby => {
+            Ok(Vec::new())
+        }
+        looked => looked,
+    }
+}
 
 /// One attached Client role running in the shared generation (MES-1b).
 ///
@@ -79,5 +104,24 @@ impl AttachedClient {
     /// Resolves when the attached role is stopped and joined, exactly once.
     pub(crate) async fn wait(&mut self) -> Result<(), SdkError> {
         self.running.wait().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_lane_with_a_standby_is_built_without_a_record() {
+        for missing in [PeerError::NotFound, PeerError::LookupFailed] {
+            let looked = or_standby(true, Err(SdkError::Peer(missing)));
+            assert!(matches!(looked, Ok(candidates) if candidates.is_empty()));
+            let looked = or_standby(false, Err(SdkError::Peer(missing)));
+            assert!(matches!(looked, Err(SdkError::Peer(error)) if error == missing));
+        }
+        let closed = or_standby(true, Err(SdkError::Closed));
+        assert!(matches!(closed, Err(SdkError::Closed)));
+        let found = vec![SocketAddr::from(([127, 0, 0, 1], 9))];
+        assert_eq!(or_standby(true, Ok(found.clone())).ok(), Some(found));
     }
 }

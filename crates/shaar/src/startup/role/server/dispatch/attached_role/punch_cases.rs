@@ -322,7 +322,7 @@ impl NativePort for SilentPublic {
 /// What a lane that looked up [`PUBLIC`] alone gives its dialer.
 fn public_lane() -> LaneDial {
     LaneDial {
-        addresses: Arc::from([PUBLIC]),
+        addresses: vec![PUBLIC].into(),
         refusals: tokio::sync::watch::channel(None).0,
         denied: false,
     }

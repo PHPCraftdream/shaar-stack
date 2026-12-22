@@ -6,7 +6,7 @@ use iroh::{EndpointAddr, TransportAddr, endpoint::IncomingAddr};
 use iroh_base::{CustomAddr, PublicKey};
 use shaar_ygg::{YggBridge, YggCarrier, YggPump};
 
-use fallback::Claims;
+use fallback::Bindings;
 
 #[cfg(test)]
 use super::PendingHandshake;
@@ -25,8 +25,8 @@ pub(crate) struct YggEndpoint {
     carrier: Arc<YggCarrier>,
     allowlist: Allowlist,
     slots: AdmissionSlots,
-    /// The keys that lanes dial through this endpoint ([`YggDial`]).
-    claims: Claims,
+    /// The claims and connections that the bindings are kept for ([`Self::follow_table`]).
+    bindings: Bindings,
     control: Option<ControlPort>,
     /// Concurrent inbound handshakes allowed before authentication.
     pending_cap: usize,
@@ -102,7 +102,7 @@ impl YggEndpoint {
                 carrier,
                 allowlist,
                 slots,
-                claims: Claims::default(),
+                bindings: Bindings::default(),
                 control: None,
                 pending_cap: sessions,
                 pending: Pending::new(),
@@ -288,14 +288,16 @@ impl YggEndpoint {
         }
         if connection.alpn() == CONTROL_ALPN {
             let own = PeerKey::from_iroh(self.inner.id());
-            return classify_control(
+            let carried = connection.clone();
+            let control = classify_control(
                 connection,
                 PeerKey::from_iroh(peer),
                 own,
                 &self.allowlist,
                 self.control.as_ref().map(ControlPort::context),
-            )
-            .map(Accepted::Control);
+            )?;
+            self.bindings.carry(*peer.as_bytes(), carried);
+            return Ok(Accepted::Control(control));
         }
         if connection.alpn() != ALPN {
             connection.close(VarInt::from_u32(2), b"");
@@ -314,6 +316,8 @@ impl YggEndpoint {
         // ingress still runs in the accept loop, and a ROLE admission is
         // reported by the subsequent `SessionAdmitted` event.
         let session = super::Endpoint::session(self.origin(), connection, admission)?;
+        self.bindings
+            .carry(*peer.as_bytes(), session.close_handle());
         crate::network::observe::emit_str("shaar: ygg accept completed");
         Ok(Accepted::Data(session))
     }
@@ -328,6 +332,7 @@ impl YggEndpoint {
         self.pending.clear();
         #[cfg(test)]
         self.note_pending_change();
+        self.bindings.clear();
         self.inner.close().await;
         pump.close()
             .await

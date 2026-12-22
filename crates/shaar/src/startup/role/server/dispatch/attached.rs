@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 
 use crate::network::observe::SinkHandle;
 use crate::network::{NativeDial, SignaledEndpoint, YggDial};
@@ -136,6 +136,9 @@ pub(crate) struct AttachedStack {
     /// The dial side of the Server's Yggdrasil payload endpoint, the standby of the lanes;
     /// `None` without one (`fallback: signal`).
     pub(crate) standby: Option<YggDial>,
+    /// The turn that the record lookups of the lanes take; set by the Server's owner to the
+    /// one of its own lookups.
+    pub(crate) turn: Arc<Semaphore>,
 }
 
 /// Builds the stack from the live parts; `None` without a live endpoint.
@@ -154,6 +157,7 @@ pub(in crate::startup::role) fn stack_of(parts: &ServerParts) -> Option<Attached
                 .payload
                 .as_ref()
                 .map(|(endpoint, _)| endpoint.dial_handle()),
+            turn: Arc::new(Semaphore::new(1)),
         })
 }
 

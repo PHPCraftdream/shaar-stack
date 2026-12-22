@@ -689,9 +689,10 @@ bindings (written, not yet run), with or without a pinned relay. A key added
 while the Server runs ranks last: it displaces nobody and gets them at once when
 a place is free. A removed or refused key frees its place for the next key in
 rank, and reopening a refused key puts it back at its rank. A contact that
-accepts a rotation offered to it ranks last from then on. A key that loses its
-place also loses its Yggdrasil binding, so a session of it over Yggdrasil stops
-being carried. With a pinned relay, the carrier and its punch channels are built
+accepts a rotation offered to it ranks last from then on. An Yggdrasil binding is
+not taken from a key while a connection of it over Yggdrasil is live, also when
+the key loses its place or is refused: it goes a second after the last one has
+closed. With a pinned relay, the carrier and its punch channels are built
 once, from the places at the start: a start key that held a place and is removed
 and allowed again in the same run keeps those; a key added while the Server runs
 gets none of them.
@@ -703,9 +704,12 @@ typed refusal, its punch or Yggdrasil dial is dropped and **ends in a timeout**.
 Behind a NAT with no mapping it cannot connect at all. The one exception: while a
 lane of this Server dials such a key [by key](#messenger-peer), its punch link and,
 in `standby`, its Yggdrasil binding are held, so its punch offers are answered and
-its standby session is accepted if the key is allowed. Claimed keys come before
-the places, at most 16 bindings in all: with every place taken, a dialed key takes
-the binding of the last place holder, which gets it back when the lane ends.
+its standby session is accepted if the key is allowed. There are at most 16
+bindings in all. What is alive is not cut: dialed keys and keys with a live
+connection keep theirs, and a newly dialed key takes the binding of the last place
+holder that has none, which gets it back when the lane ends. The displaced holder
+is not told: its Yggdrasil dial meets silence and times out. With all 16 bindings
+in use, a newly dialed key gets none and its lane stays native.
 
 A restart hands out the places again from the new start list and drops the live
 sessions; the application decides when. A Server started with an empty list in
@@ -724,11 +728,11 @@ dropped as it would start) and no Yggdrasil probe reply. A relay-less Server als
 drops the key's punch worker shortly after the call, which aborts its running
 birthday trial and frees its place. A burst already running keeps probing to its
 own bound, as does a trial on a Server with a pinned relay, and the session of a
-trial hit is refused. In `standby` the key's Yggdrasil payload binding is taken
-away shortly after the call (written, not yet run): nothing of the key is carried
-over Yggdrasil from then on, also a session kept by `KeepLive` or running under a
-`Refused` key, which then ends by its idle timeout; over Yggdrasil the peer may
-see silence instead of the access-denied code. A datagram whose send was already under way when the call
+trial hit is refused. In `standby` (written, not yet run) a session kept by
+`KeepLive`, or running under a `Refused` key, goes on over Yggdrasil too: the
+key's payload binding stays until its last connection has closed, and a new dial
+over it is denied meanwhile. The binding then goes, after a second in which the
+close frames leave, and the key's later dials meet silence. A datagram whose send was already under way when the call
 was made may still leave. On a Server with a pinned relay the key's relay carrier
 link still comes up, because the carrier admits the peers it was built with; every
 handshake on that link is refused. Allowing the key again serves it again:
@@ -1019,7 +1023,7 @@ composition (one absolute lookup deadline of 30 s) and dials the record's native
 addresses through the live Server's native stack. The attached Client role uses the Client's
 native dial: public addresses first, the next one started 250 ms after a silent one, 1 s for a
 private or local address, 3 s per attempt, up to 6 attempts with a backoff of 500 ms to 4 s. The
-lane never looks the record up again. It keeps the session it found, watches it and dials a lost
+lane does not look a found record up again. It keeps the session it found, watches it and dials a lost
 path again; once the attempts are spent, or after a refusal, it dials no more until the next open.
 
 The 20 s bound of an open covers only the wait for a route, that is for a direct session to the
@@ -1047,7 +1051,8 @@ The destination must allow this key and holds a punch link for it only when this
 there or the destination is dialing it by key too. The dialer need not allow the destination; it then
 answers none of its offers. While the lane lives, the destination takes one of the 16 punch links of
 this Server, and with all of them in use it takes that of the last place holder, which gets it back
-when the lane ends. A key without a record is still `NotFound`: nothing is punched without a lookup answer.
+when the lane ends. Without a standby (below) a key without a record is still `NotFound`: no lane is
+built without a lookup answer.
 A silent public address takes a whole attempt, so a punching lane leaves the public addresses that
 just failed out of its next attempt and punches in it; the attempt after that dials them again, as does
 the first one after a lost path.
@@ -1059,12 +1064,25 @@ path is missing: after a native attempt has failed (so a first open waits for th
 3 s) or the native link is lost. It never dials the standby beside a first native attempt. An open
 then reports `StreamPath::YggdrasilStandby`. Once native carries payload again (up for 5 s), new
 opens report `Native`, the lane stops standing by and no open stream moves; the standby session, with
-its session slot, stays until the last stream on it is dropped and 5 s more, so finish a stream
-before dropping it. The destination must allow this key, hold a binding for it (a place, or its own
-lane to this key) and run `standby` too. This Server must allow the destination as well: a key that
-is removed, refused or was never added gets no standby, though it may still be dialed natively. The
-record lookup needs the DHT: a lane that is **not yet built** while UDP is blocked answers
-`PeerError::LookupFailed` and does not try Yggdrasil.
+its session slot, stays until its last stream is gone. A stream that was shut down and dropped still
+counts until the destination has all of it, at most 30 s; one dropped without a shutdown is reset. A
+full session pool does not end a lane whose standby holds or dials a session. The destination must
+allow this key, hold a binding for it (a place, or its own lane to this key) and run `standby` too.
+This Server must allow the destination as well: a key that was never added gets no standby, though it
+may still be dialed natively. Removing or refusing the destination takes the standby from new
+streams; what already runs over it goes on until it ends, or `remove_key` with `CloseLive` closes it,
+as it does every session that this Server dialed over Yggdrasil.
+
+**The first dial while the DHT cannot be reached** (written, not yet run). Where the lane has the
+standby, a lookup that finds no record (`NotFound`) or ends without an answer (`LookupFailed`) does
+not fail the first dial: the lane is built without addresses and reaches the destination over
+Yggdrasil, whose address follows from the key. This is what the ordinary Client does, whose standby
+dials whatever its lookup answers. While its native attempts go on, such a lane looks the record up
+again, 10 s after the last lookup ended, each walk bounded by 10 s and only when no other lookup of
+the Peer has the turn; once found, the native path takes over as above. The first dial still waits
+for its lookup (at most 30 s). A destination that is offline, or has never published, is then not
+answered with `NotFound` but by the dial's outcome, `PathUnavailable` or `Deadline`, and it keeps
+its destination place until `forget`. Without the standby the two errors stay as they are.
 
 That leg has no birthday trial or relay negotiation; its dial and open
 failures stay `SdkError::Forward(..)`: a denial is `ForwardError::AccessDenied` and a full pool

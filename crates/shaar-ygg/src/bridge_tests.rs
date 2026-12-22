@@ -525,9 +525,6 @@ async fn a_carrier_peer_set_changes_after_the_attach() {
         .set_peers(&bridge, &[], BUDGET)
         .await
         .expect("the peer is taken away");
-    timeout(BUDGET, carrier.unbound(&remote_key))
-        .await
-        .expect("an unbound peer resolves at once");
     assert!(carrier.authenticated_peer(&address).is_err());
     let again = bridge
         .open_datagrams(remote_key, BUDGET)

@@ -154,19 +154,38 @@ impl Registry {
 pub(crate) struct SessionLease {
     table: Arc<RwLock<Table>>,
     id: u64,
+    /// The session is one that this side dialed.
+    dialed: bool,
 }
 
 impl SessionLease {
     /// The lease of the session `id` registered in `table`.
     pub(in crate::network) fn new(table: Arc<RwLock<Table>>, id: u64) -> Self {
-        Self { table, id }
+        Self {
+            table,
+            id,
+            dialed: false,
+        }
+    }
+
+    /// The lease of the dialed session `id` registered in `table`.
+    pub(in crate::network) fn dialed(table: Arc<RwLock<Table>>, id: u64) -> Self {
+        Self {
+            table,
+            id,
+            dialed: true,
+        }
     }
 
     /// Whether a removal closed this session: only a removal revokes a
     /// session whose lease is still alive.
     pub(crate) fn is_revoked(&self) -> bool {
         let table = self.table.read().unwrap_or_else(PoisonError::into_inner);
-        !table.is_registered(self.id)
+        if self.dialed {
+            !table.is_dialed(self.id)
+        } else {
+            !table.is_registered(self.id)
+        }
     }
 
     /// The monotonic, never-reused id of the registered session.
@@ -179,7 +198,11 @@ impl SessionLease {
 impl Drop for SessionLease {
     fn drop(&mut self) {
         let mut table = self.table.write().unwrap_or_else(PoisonError::into_inner);
-        table.unregister_session(self.id);
+        if self.dialed {
+            table.unregister_dialed(self.id);
+        } else {
+            table.unregister_session(self.id);
+        }
     }
 }
 

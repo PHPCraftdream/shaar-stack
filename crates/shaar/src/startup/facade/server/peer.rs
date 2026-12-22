@@ -54,7 +54,7 @@ use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use super::Server;
-use super::attached::AttachedClient;
+use super::attached::{AttachedClient, lane_candidates};
 pub use super::lane::PeerError;
 use super::lane::{
     Claim, LANE_QUEUE, Lane, LaneClient, LaneHandle, Lanes, lookup, peer_down, run_lane,
@@ -162,7 +162,7 @@ pub struct Peer {
     /// The [`ROTATION_REQUESTS`] slots of the rotation requests.
     rotation_slots: Semaphore,
     /// The one turn of the record lookups, taken in the order they asked.
-    lookup_turn: Semaphore,
+    lookup_turn: Arc<Semaphore>,
 }
 
 impl fmt::Debug for Peer {
@@ -200,10 +200,14 @@ impl Peer {
         let direct = server.config().network().is_none();
         let sink = server.log_sink.clone();
         let server = server.start().await?;
-        // The attached roles print through the Server's sink.
-        let stack = server
-            .attached_stack()
-            .map(|stack| AttachedStack { sink, ..stack });
+        // The attached roles print through the Server's sink and look up in the Peer's turn.
+        let lookup_turn = Arc::new(Semaphore::new(1));
+        let turn = Arc::clone(&lookup_turn);
+        let stack = server.attached_stack().map(|stack| AttachedStack {
+            sink,
+            turn,
+            ..stack
+        });
         let server_stop = server.stop_requests();
         Ok(Self {
             address,
@@ -218,7 +222,7 @@ impl Peer {
             failure: None,
             next: 0,
             rotation_slots: Semaphore::new(ROTATION_REQUESTS),
-            lookup_turn: Semaphore::new(1),
+            lookup_turn,
         })
     }
 
@@ -258,7 +262,8 @@ impl Peer {
     /// is a network one, never served from the lookup cache. A Direct
     /// destination that went away answers [`PeerError::PeerDown`], and the
     /// next open rebuilds its lane (the peer may have come back); a key-only
-    /// destination's errors stay `SdkError::Forward(..)`. A first build that
+    /// destination's errors stay `SdkError::Forward(..)`. A lane that can stand by
+    /// is built also without a record or an answer. A first build that
     /// fails (a lookup without a record, a failed lookup, a failed start) frees
     /// the destination slot again before the error returns, so failed dials
     /// never exhaust the destination limit; so does a dropped first build, unless
@@ -614,7 +619,8 @@ impl Peer {
                 })?,
             )),
             None => {
-                let addresses = self.resolve_addresses(target.key(), true).await?;
+                let looked = self.resolve_addresses(target.key(), true).await;
+                let addresses = lane_candidates(self.stack.as_ref(), target.key(), looked)?;
                 let stack = self.stack.clone().ok_or(SdkError::Closed)?;
                 Ok(LaneClient::Attached(
                     AttachedClient::start(stack, self.address, target.key(), addresses).await?,

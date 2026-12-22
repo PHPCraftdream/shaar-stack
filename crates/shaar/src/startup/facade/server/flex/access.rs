@@ -115,9 +115,9 @@ impl ServerControl {
     /// interrupted. A later [`Self::allow_key`] admits the key again, also for
     /// a handshake that began before the removal. A relay-less Server drops the
     /// key's punch worker, and with it a running trial, shortly after the call.
-    /// The key's Yggdrasil payload binding is taken away shortly after the call,
-    /// so nothing of the key is carried over Yggdrasil, a session kept with
-    /// `KeepLive` included; such a peer may see silence and not the close code.
+    /// A session kept with `KeepLive` goes on over Yggdrasil too: the key's
+    /// payload binding stays until its last connection has closed, then goes
+    /// after a second in which the close frames leave.
     /// What was built for the key at the start with a pinned relay (signaling
     /// peer, carrier punch workers) lives until the Server stops. Its relay
     /// carrier link still comes up (the carrier admits the peers it was built
@@ -139,9 +139,7 @@ impl ServerControl {
     /// `UnknownKey`; a repeated call with the same state is `Ok`.
     /// [`KeyAccess::Refused`] leaves the live sessions running: the hard cut
     /// is `remove_key(key, SessionClose::CloseLive)`. A Refused key gets no
-    /// punch Answer, burst or probe reply, as after a removal, and its Yggdrasil
-    /// payload binding is taken away: a session of it over Yggdrasil stops being
-    /// carried. Only an explicit
+    /// punch Answer, burst or probe reply, as after a removal. Only an explicit
     /// [`KeyAccess::Active`] reopens a Refused key (`allow_key` does not).
     /// The Server's own key is `OwnKey`, the pinned relay's peer identity
     /// `Reserved`, and after `Stopping` or `Stopped` the call is `Closed`.
