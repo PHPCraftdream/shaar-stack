@@ -20,10 +20,11 @@ pub use startup::facade::{
     BudgetError, Client, ClientBuilder, Contact, ContactState, ControlError, DEFAULT_LIVE_LIMIT,
     Domain, Grouping, HARD_LIVE_LIMIT, Handler, KeyAccess, KeyError, KeyRotationProof, LogSink,
     Network, NetworkSpec, OpenedStream, PeerKey, PlanError, ProgramBudget, ProgramTotals,
-    PublicationFailure, RotationBounds, RotationError, RotationGroup, RotationPlan,
-    RotationRequest, RotationTarget, RunningClient, RunningServer, SdkError, Server, ServerBudget,
-    ServerBuilder, ServerControl, ServerEvent, Service, ServingState, SessionClose, ShareCodeError,
-    Signature, StreamPath, plan_rotation,
+    PublicationFailure, RotationBounds, RotationConfirm, RotationError, RotationGroup,
+    RotationOffer, RotationOfferError, RotationPhase, RotationPlan, RotationRequest,
+    RotationTarget, RunningClient, RunningServer, SdkError, Server, ServerBudget, ServerBuilder,
+    ServerControl, ServerEvent, Service, ServingState, SessionClose, ShareCodeError, Signature,
+    StreamPath, plan_rotation,
 };
 #[doc(hidden)]
 pub use startup::facade::{AllowAction, allowlist_command};

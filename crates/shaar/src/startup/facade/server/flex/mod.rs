@@ -10,13 +10,13 @@ pub(in crate::startup::facade) mod access;
 pub(in crate::startup::facade) mod address;
 pub(in crate::startup::facade) mod control;
 mod planner;
-mod rotation;
+pub(in crate::startup::facade) mod rotation;
 #[cfg(test)]
 mod tests;
 
 use crate::identity::{Identity, PeerKey};
 
-pub use crate::network::KeyAccess;
+pub use crate::network::{KeyAccess, RotationOffer, RotationOfferError, RotationPhase};
 pub use access::{AccessError, SessionClose};
 pub use address::{
     AddressError, AddressId, AddressInfo, AddressRegistry, DEFAULT_LIVE_LIMIT, HARD_LIVE_LIMIT,
@@ -26,6 +26,7 @@ pub use planner::{
     Contact, ContactState, Grouping, PlanError, RotationBounds, RotationGroup, RotationPlan,
     RotationRequest, RotationTarget, plan_rotation,
 };
+pub use rotation::desk::RotationConfirm;
 pub use rotation::{KeyRotationProof, RotationError};
 
 /// The protocol domain a signature is bound to.

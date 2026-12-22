@@ -44,6 +44,7 @@ pub(super) const WAIT: Duration = Duration::from_secs(30);
 mod access;
 mod exchange;
 mod native;
+mod rotating;
 
 fn loopback() -> SocketAddr {
     "127.0.0.1:0".parse().expect("loopback bind address")

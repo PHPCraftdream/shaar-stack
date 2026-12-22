@@ -1,6 +1,6 @@
 # Public SDK API (`shaar` crate)
 
-The crate is `publish = false` and lives in this workspace. Add it as a path dependency of a crate in the same workspace; a detached consumer workspace additionally needs the product root's patch entries and the prepared source trees (see the recipe below). The supported embedding surface is the facade described in "The facade (crate root)" plus the lower layers documented in the sections below (`shaar::identity` with `provision`, `shaar::config`, `shaar::network` and `shaar::startup`); signatures are taken from the source. The `pub` names listed in the deliberate allowlist below are exactly the public root declarations of `crates/shaar/src/lib.rs` (four public modules and 60 root re-exports); the structural checker compares the two on every CI run. `AllowAction` and `allowlist_command` are public only for the workspace products and are `#[doc(hidden)]`. The CLI commands, diagnostic formatters and NAT/port-measurement helpers remain public for the workspace products; they are not part of the supported embedding surface. Exceptions from the facade, still supported: `LogSink` is a supported facade alias, and signature companions such as `StreamHandler` and `YggStartFailure` are supported because they occur in the public signatures of the composed roles. The two binaries are the reference callers: `crates/shaar-server/src/main.rs`, `crates/shaar-client/src/main.rs`, and the public-API integration tests `crates/shaar/tests/sdk_network.rs`.
+The crate is `publish = false` and lives in this workspace. Add it as a path dependency of a crate in the same workspace; a detached consumer workspace additionally needs the product root's patch entries and the prepared source trees (see the recipe below). The supported embedding surface is the facade described in "The facade (crate root)" plus the lower layers documented in the sections below (`shaar::identity` with `provision`, `shaar::config`, `shaar::network` and `shaar::startup`); signatures are taken from the source. The `pub` names listed in the deliberate allowlist below are exactly the public root declarations of `crates/shaar/src/lib.rs` (four public modules and 64 root re-exports); the structural checker compares the two on every CI run. `AllowAction` and `allowlist_command` are public only for the workspace products and are `#[doc(hidden)]`. The CLI commands, diagnostic formatters and NAT/port-measurement helpers remain public for the workspace products; they are not part of the supported embedding surface. Exceptions from the facade, still supported: `LogSink` is a supported facade alias, and signature companions such as `StreamHandler` and `YggStartFailure` are supported because they occur in the public signatures of the composed roles. The two binaries are the reference callers: `crates/shaar-server/src/main.rs`, `crates/shaar-client/src/main.rs`, and the public-API integration tests `crates/shaar/tests/sdk_network.rs`.
 
 ```text
 shaar-root-declarations
@@ -47,8 +47,12 @@ export startup::facade::ProgramBudget
 export startup::facade::ProgramTotals
 export startup::facade::PublicationFailure
 export startup::facade::RotationBounds
+export startup::facade::RotationConfirm
 export startup::facade::RotationError
 export startup::facade::RotationGroup
+export startup::facade::RotationOffer
+export startup::facade::RotationOfferError
+export startup::facade::RotationPhase
 export startup::facade::RotationPlan
 export startup::facade::RotationRequest
 export startup::facade::RotationTarget
@@ -123,7 +127,7 @@ let mut stream = running_client.connect().await?;      // AsyncRead + AsyncWrite
 |---|---|
 | `PeerKey` | A public Ed25519 key: the address of a Server, the name of a Client. Text form 64 hex digits (parsing accepts either case and the key type's other text forms); `of(&Identity)`, `from_bytes`, `as_bytes`, `peer_id()` (libp2p text), `ygg_ip()`, `summary_lines()`, `to_share_code() -> String` and `from_share_code(&str) -> Result<PeerKey, ShareCodeError>` (see [Share codes](#share-codes)). Ordered and hashable. |
 | `AllowList` | Distinct client keys, sorted. `new(keys)`, `parse(text)`, `read(path).await` use the allowlist file format and its bounds (at most 256 input keys counted before deduplication, 16,896 bytes) with the messages of the binary. Facade peer lists are deduplicated before composed preflight, which accepts at most 16 distinct application-peer keys. `text_with` and `text_without` edit allowlist text keeping comments. |
-| `Server::builder(identity)` | `allow`, `forward_to(loopback target)` or `handler(..)` (one is required), `network(Network)`, `fallback`, `publish_address`, `address_key_file`, `address_key` (in-memory; see below), `bind` (direct shape only), `start_paused()` (the Server binds but neither advertises nor admits until the first `resume`; see [Server control](#server-control)), `budget(ProgramBudget, weight)` (initial process-budget share weight) to bind this Server identity to a process-wide weighted stream budget, `slow(soft_streams, slow_bytes_per_second)` (the optional slowdown pair, equivalent to the configuration fields of the same names; it needs a process budget at build time) |
+| `Server::builder(identity)` | `allow`, `forward_to(loopback target)` or `handler(..)` (one is required), `network(Network)`, `fallback`, `publish_address`, `address_key_file`, `address_key` (in-memory; see below), `bind` (direct shape only), `start_paused()` (the Server binds but neither advertises nor admits until the first `resume`; see [Server control](#server-control)), `rotation_confirm(hook)`, `rotation_proof_validity(Duration)` and `restore_rotation(contact, offer, phase)` (see [Rotating the contacts of an address](#rotating-the-contacts-of-an-address)), `budget(ProgramBudget, weight)` (initial process-budget share weight) to bind this Server identity to a process-wide weighted stream budget, `slow(soft_streams, slow_bytes_per_second)` (the optional slowdown pair, equivalent to the configuration fields of the same names; it needs a process budget at build time) |
 | `Server::from_config_file(path)` / `Server::from_config_file_with_password(path, password)` (for a key file `key encrypt` made) / `Server::from_config(config, identity, allow) -> Result<Server, SdkError>` | Loads or accepts a validated configuration; file form loads identity, clients and TCP target. `from_config` returns a `Result` and attaches the process budget through its own SDK entry, which runs the ONE transaction that also serves the builder (see [Program-wide stream budget](#program-wide-stream-budget)): it accepts configured `program_threads` as the `ProgramTotals.threads` total (minimum four, equal totals share, conflicts fail, and a new total after first role start is refused), reconciles `program_streams`, registers the identity at file `weight` (default 1), and applies the slowdown pair. CLI configurations use the same declaration validation and budget transaction in legacy and unified Server commands, in direct and composed shapes. The public attachment hook and `ServerRole::new` also accept configured `program_threads`. |
 | `Server::run(shutdown)` | A start-paused Server is refused with `SdkError::Setup` before any bind (`run` has no handle to resume it). Without a sink, serves on the caller's runtime when no `ProgramTotals.threads` total is installed (no SDK runtime or thread starts; the caller's runtime is never resized). With one installed, it fails typed with `BudgetError::SinkFreeRunThreadsInstalled` — its Display names `program_threads` — BEFORE anything starts: a sink-free run and the fixed shared-generation sizing are mutually exclusive, so use `Server::start` or configure `log_sink`/`with_log_sink` instead. A sink-free run still claims the generation-start slot, so a NEW thread total afterwards fails with `BudgetError::ProgramThreadsAfterStart`. With `log_sink`/`with_log_sink`, serves through the same shared generation as `Server::start`, awaits startup before polling, then selects caller shutdown against role completion, and joins shutdown on request; dropping the run future is not clean shutdown. |
 | `Server::start()` | Runs the Server through the shared generation (one supervisor, one host thread, one shared runtime; no dedicated per-role thread) and returns a `Send` `RunningServer` once it is up: `address()`, `local_addr()` (the native socket; a wildcard IP means all interfaces), `request_stop()`, `shutdown().await`, `wait().await`. `wait()` is cancel-safe to resume: dropping it keeps the outcome and the joined shutdown, and a later `wait()` returns the original outcome exactly once (`Closed` afterwards). `shutdown().await` consumes the handle, so a cancelled `shutdown` cannot resume; prefer `request_stop()` (synchronous, idempotent) followed by `wait()`. |
@@ -407,6 +411,50 @@ no handle to resume with, so it refuses a start-paused Server with
 `SdkError::Setup` before any bind. `RunningServer::control`, `request_stop`,
 `shutdown`, `wait` and `Peer::start`, `Peer::server_control`,
 `Peer::request_stop` all work from `Paused`.
+
+### Rotating the contacts of an address
+
+A Server moves chosen contacts to another of the application's keys one by one. The Server
+side is below; the Client side of the exchange is not written yet. The application starts and
+publishes the Server of the target key itself.
+
+- `ServerBuilder::rotation_confirm(hook)` installs the `RotationConfirm` hook, implemented for
+  every `Fn(PeerKey, RotationOffer) -> impl Future<Output = bool>`. It records durably that the
+  contact accepted. Without it nothing can be offered.
+- `ServerControl::offer_rotation(contact, RotationOffer { rotation_id, target, window_end })`
+  offers a move to an `Active` contact, also while `Paused`. `rotation_id` is not all zeros,
+  `target` is neither the Server's nor the contact's key, and `window_end` (Unix seconds,
+  exclusive) is after now and at most 30 days ahead. The same id and target again is `Ok` and
+  takes the new window end; an exact repeat stays `Ok` after the window. Another offer replaces
+  one that is not accepted.
+- `ServerControl::withdraw_rotation(contact, rotation_id)` removes an offer that is not
+  accepted, idempotently. `ServerControl::rotation(&contact)` reads
+  `Option<(RotationOffer, RotationPhase)>`.
+
+`RotationPhase` has two values. `Offered`: the data sessions of the contact go on and new ones
+are admitted. The contact asks over the control channel and gets a `KeyRotationProof` made at
+that moment for it alone, valid 5 minutes by default (`rotation_proof_validity`, from 1 second
+to 1 hour) and never beyond `window_end`; other contacts get no proof. `Moved`: the contact
+sent a valid signed acceptance and the hook returned `true`. New data sessions of the contact
+on this key get the access-denied code, live ones may finish, the control channel stays, and a
+repeated acceptance is answered again. A hook that returns `false`, panics or gives no result
+within 3 s answers a refusal and leaves `Offered`; it runs again for the same offer and must be
+idempotent. Its future can be dropped at any await, also after it wrote its record: a record is
+the consent of the contact, and the move is done once `rotation` says `Moved` or the record is
+restored as `Moved`. After `window_end` no proof is issued and no first acceptance is taken;
+nothing else changes. A stop during the hook drops it and confirms nothing.
+
+`RotationOfferError` is `#[non_exhaustive]` and names no key: `Closed`, `NoConfirmation`,
+`NotActive`, `Target`, `RotationId`, `Window`, `Confirming` (an acceptance is being confirmed:
+retry) and `Accepted` (the contact already moved; an offer never moves it back).
+
+The state lives in memory. After a restart, give each recorded rotation back with
+`ServerBuilder::restore_rotation(contact, offer, phase)`; the contact must be in the allow
+list. `remove_key` drops the rotation of the key, with either `SessionClose`, so removing and
+adding a key again resets it. `set_access(key, KeyAccess::Refused)` keeps it.
+
+The contact signs, under `Domain::Control`, the 113 bytes `0x02 || rotation_id || old key ||
+target || contact key`.
 
 ### Messenger (`Peer`)
 

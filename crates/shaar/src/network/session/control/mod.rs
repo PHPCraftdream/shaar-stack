@@ -4,11 +4,14 @@
 //! A control connection is admitted only for an Active allowlisted contact
 //! while the admission gate is open, and only while one of a fixed handful of
 //! control slots is free. The serve loop answers exactly one framed request
-//! (see [`wire`]) and never reads a second frame. The admission gate moved
+//! (see [`wire`]) and never reads a second frame; the gate and the contact are
+//! checked again before the answer. The admission gate moved
 //! here from the startup dispatch ingress: it is now shared by the session
 //! ingress and this channel.
 
 use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -25,15 +28,30 @@ use crate::network::admission::policy::Refusal;
 use crate::network::{Allowlist, CONTROL_ALPN, NetworkError, Session, observe};
 
 mod offer;
+mod rotation;
 mod wire;
 
 pub(crate) use offer::{ControlPort, Offer, OfferFailure};
-#[cfg(test)]
-pub(crate) use wire::Acceptance;
-pub(crate) use wire::{Answer, ReadError, Request};
+pub(in crate::network) use rotation::Rotations;
+pub(crate) use rotation::{Confirmation, Flight};
+pub use rotation::{RotationOffer, RotationOfferError, RotationPhase};
+pub(crate) use wire::{Acceptance, Answer, ReadError, Request};
 
 #[cfg(test)]
 mod tests;
+
+/// The answer of one control request, ready once the desk has decided it.
+pub(crate) type AnswerFuture<'a> = Pin<Box<dyn Future<Output = Answer> + Send + 'a>>;
+
+/// Resolves when the asking connection is gone.
+pub(crate) type Gone<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+
+/// What the control requests of one Server are answered from; `peer` is TLS-authenticated.
+/// A request that only waits for another one of the same contact ends with `gone`, so a
+/// contact that reconnects holds no control slot for its closed connections.
+pub(crate) trait RotationAnswers: Send + Sync {
+    fn answer<'a>(&'a self, peer: PeerKey, request: Request, gone: Gone<'a>) -> AnswerFuture<'a>;
+}
 
 /// The QUIC application close code for protocol-level refusals.
 pub(crate) const PROTOCOL_CLOSE_CODE: u32 = 2;
@@ -124,17 +142,25 @@ impl ControlSlots {
     }
 }
 
-/// The shared control-channel state of one endpoint: its slot pool and the
-/// admission gate.
+/// The shared control-channel state of one endpoint: its slot pool, the
+/// admission gate and the rotation desk of its Server.
 #[derive(Clone)]
 pub(crate) struct ControlContext {
     slots: ControlSlots,
     gate: AdmissionGate,
+    desk: Option<Arc<dyn RotationAnswers>>,
 }
 
 impl ControlContext {
     pub(crate) fn new(slots: ControlSlots, gate: AdmissionGate) -> Self {
-        Self { slots, gate }
+        let desk = None;
+        Self { slots, gate, desk }
+    }
+
+    /// Answers from `desk`; without one no contact has a rotation.
+    pub(crate) fn with_desk(mut self, desk: Option<Arc<dyn RotationAnswers>>) -> Self {
+        self.desk = desk;
+        self
     }
 
     /// Whether at least one control slot is free right now.
@@ -148,9 +174,26 @@ impl ControlContext {
 /// a hit session does.
 pub(crate) struct ControlConnection {
     connection: Connection,
+    contact: Contact,
     _lease: ControlLease,
     owner: Option<HitEndpoint>,
     _permit: OwnedSemaphorePermit,
+}
+
+/// Who one control connection talks to and what decides its answer.
+struct Contact {
+    peer: PeerKey,
+    gate: AdmissionGate,
+    allowlist: Allowlist,
+    desk: Option<Arc<dyn RotationAnswers>>,
+}
+
+impl Contact {
+    /// Whether an answer is still due: the gate is open and the key still Active. A
+    /// moved contact stays Active here.
+    fn still_admitted(&self) -> bool {
+        self.gate.is_open() && self.allowlist.contains(&self.peer)
+    }
 }
 
 impl ControlConnection {
@@ -224,6 +267,12 @@ pub(crate) fn classify_control(
     match allowlist.register_control(peer, connection.clone()) {
         Ok(lease) => Ok(ControlConnection {
             connection,
+            contact: Contact {
+                peer,
+                gate: control.gate.clone(),
+                allowlist: allowlist.clone(),
+                desk: control.desk.clone(),
+            },
             _lease: lease,
             owner: None,
             _permit: permit,
@@ -251,7 +300,7 @@ pub(crate) async fn serve_control(control: ControlConnection, mut stop: watch::R
         () = wait_stopped(&mut stop) => {
             control.connection.close(VarInt::from_u32(0), b"");
         }
-        () = serve_exchange(&control.connection) => {}
+        () = serve_exchange(&control.connection, &control.contact) => {}
     }
 }
 
@@ -265,35 +314,35 @@ async fn wait_stopped(stop: &mut watch::Receiver<bool>) {
 
 /// The one-request serve loop: bound every I/O step, answer once, never read a
 /// second frame.
-async fn serve_exchange(connection: &Connection) {
-    let opened = match tokio::time::timeout(READ_BOUND, connection.accept_bi()).await {
-        Ok(Ok(streams)) => streams,
-        Ok(Err(_)) => {
-            observe::emit_str("shaar: control refused (malformed)");
-            connection.close(VarInt::from_u32(PROTOCOL_CLOSE_CODE), b"");
-            return;
-        }
-        Err(_elapsed) => {
-            observe::emit_str("shaar: control refused (read bound)");
-            connection.close(VarInt::from_u32(PROTOCOL_CLOSE_CODE), b"");
-            return;
-        }
+async fn serve_exchange(connection: &Connection, contact: &Contact) {
+    let refuse = |code: u32, line: &str| {
+        observe::emit_str(line);
+        connection.close(VarInt::from_u32(code), b"");
     };
-    let (mut send, mut recv) = opened;
-    let request = match read_request_bounded(&mut recv).await {
-        Ok(request) => request,
+    let (mut send, _recv, request) = match receive_request(connection.accept_bi()).await {
+        Ok(received) => received,
         Err(ReadFailure::Bound) => {
-            observe::emit_str("shaar: control refused (read bound)");
-            connection.close(VarInt::from_u32(PROTOCOL_CLOSE_CODE), b"");
-            return;
+            return refuse(PROTOCOL_CLOSE_CODE, "shaar: control refused (read bound)");
         }
-        Err(_) => {
-            observe::emit_str("shaar: control refused (malformed)");
-            connection.close(VarInt::from_u32(PROTOCOL_CLOSE_CODE), b"");
-            return;
-        }
+        Err(_) => return refuse(PROTOCOL_CLOSE_CODE, "shaar: control refused (malformed)"),
     };
-    let answer = answer_for(&request);
+    // A pause or a removal since the admission: no answer and no confirmation hook.
+    if !contact.still_admitted() {
+        return refuse(ACCESS_DENIED, "shaar: control refused (gate)");
+    }
+    let answer = match &contact.desk {
+        Some(desk) => {
+            let gone = Box::pin(async {
+                connection.closed().await;
+            });
+            desk.answer(contact.peer, request, gone).await
+        }
+        None => answer_without_desk(&request),
+    };
+    // The hook takes time: check again.
+    if !contact.still_admitted() {
+        return refuse(ACCESS_DENIED, "shaar: control refused (gate)");
+    }
     let written = tokio::time::timeout(READ_BOUND, async {
         let (frame, length) = wire::encode_answer(&answer);
         send.write_all(&frame[..length]).await.map_err(|_| ())?;
@@ -308,22 +357,22 @@ async fn serve_exchange(connection: &Connection) {
             return;
         }
     }
-    if matches!(answer, Answer::Stale) {
-        observe::emit_str("shaar: control stale");
+    match answer {
+        Answer::Proof(_) => observe::emit_str("shaar: control proof issued"),
+        Answer::Accepted => observe::emit_str("shaar: control accepted"),
+        Answer::Stale => observe::emit_str("shaar: control stale"),
+        Answer::Refused => observe::emit_str("shaar: control acceptance refused"),
+        Answer::NoRotation | Answer::WindowClosed => {}
     }
     let _ = tokio::time::timeout(CLOSE_WAIT, connection.closed()).await;
     connection.close(VarInt::from_u32(0), b"");
 }
 
-/// The L4a answer: a contact without a rotation gets `NoRotation` for a proof
-/// ask, and `Stale` for an acceptance (L4b verifies the signed acceptance).
-fn answer_for(request: &Request) -> Answer {
+/// Without a desk no contact has a rotation.
+fn answer_without_desk(request: &Request) -> Answer {
     match request {
         Request::AskProof => Answer::NoRotation,
-        Request::Accept(acceptance) => {
-            let _ = (acceptance.rotation_id, acceptance.new, acceptance.signature);
-            Answer::Stale
-        }
+        Request::Accept(_) => Answer::Stale,
     }
 }
 
@@ -335,17 +384,33 @@ enum ReadFailure {
     Bound,
 }
 
-/// One request read under the [`READ_BOUND`]; a silent peer is cut, freeing
-/// its control slot.
+/// The request stream and its one frame under ONE [`READ_BOUND`]; a silent or a slow
+/// peer is cut, freeing its control slot.
+async fn receive_request<S, R, E>(
+    accept: impl Future<Output = Result<(S, R), E>>,
+) -> Result<(S, R, Request), ReadFailure>
+where
+    R: AsyncRead + Unpin,
+{
+    let received = tokio::time::timeout(READ_BOUND, async {
+        let (send, mut recv) = accept.await.map_err(|_| ReadFailure::Malformed)?;
+        match wire::read_request_frame(&mut recv).await {
+            Ok(request) => Ok((send, recv, request)),
+            Err(ReadError::Oversize) => Err(ReadFailure::Oversize),
+            Err(ReadError::Malformed) => Err(ReadFailure::Malformed),
+        }
+    })
+    .await;
+    received.unwrap_or(Err(ReadFailure::Bound))
+}
+
+/// [`receive_request`] over a stream that is already open.
+#[cfg(test)]
 async fn read_request_bounded<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> Result<Request, ReadFailure> {
-    match tokio::time::timeout(READ_BOUND, wire::read_request_frame(reader)).await {
-        Ok(Ok(request)) => Ok(request),
-        Ok(Err(ReadError::Oversize)) => Err(ReadFailure::Oversize),
-        Ok(Err(ReadError::Malformed)) => Err(ReadFailure::Malformed),
-        Err(_elapsed) => Err(ReadFailure::Bound),
-    }
+    let open = std::future::ready(Ok::<_, ()>(((), reader)));
+    receive_request(open).await.map(|(_, _, request)| request)
 }
 
 /// Spawns the serve task of one control connection and takes the finished ones out of the
