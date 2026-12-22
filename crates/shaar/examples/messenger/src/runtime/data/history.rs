@@ -169,7 +169,20 @@ impl Thread {
         };
         self.index.remove(&entry.id);
         self.bytes -= entry.text.len();
+        self.shrink();
         true
+    }
+
+    /// Gives back room once a container is under a quarter full, so that an evicted
+    /// conversation does not keep what it once held. Half stays free: amortized constant.
+    fn shrink(&mut self) {
+        let length = self.entries.len();
+        if length < self.entries.capacity() / 4 {
+            self.entries.shrink_to(2 * length);
+        }
+        if length < self.index.capacity() / 4 {
+            self.index.shrink_to(2 * length);
+        }
     }
 
     /// Moves a message to a state above `Queued`.
@@ -230,6 +243,14 @@ impl History {
     /// What counts against [`MAX_HISTORY_PENDING_BYTES`].
     pub fn pending_charged_bytes(&self) -> usize {
         charged(self.pending_bytes, self.pending_messages)
+    }
+
+    /// The room held for the entries and for the ids of one conversation.
+    #[cfg(test)]
+    pub(super) fn room(&self, conversation: ConversationId) -> (usize, usize) {
+        self.threads.get(&conversation).map_or((0, 0), |thread| {
+            (thread.entries.capacity(), thread.index.capacity())
+        })
     }
 
     /// The message with `id` in `conversation`.

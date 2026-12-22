@@ -101,9 +101,9 @@ impl<E: Env> Owner<E> {
     ) {
         let target = named(&self.model, address, contact).and_then(|found| {
             let id = MessageId::try_from(message)?;
-            Ok((found.id(), found.conversation(), id))
+            Ok((chat_of(found), found.conversation(), id))
         });
-        let (contact, conversation, id) = match target {
+        let (chat, conversation, id) = match target {
             Ok(target) => target,
             Err(code) => return self.output.fail(ticket, code),
         };
@@ -112,7 +112,14 @@ impl<E: Env> Owner<E> {
         if records.is_empty() {
             return;
         }
-        let receipts = self.messages.receipts.entry(contact).or_default();
+        if self.output.watched.contains(&chat) {
+            let marked = records.iter().filter_map(|record| match record {
+                Record::State(_, id, _) => Some((chat, *id)),
+                _ => None,
+            });
+            self.output.states.extend(marked);
+        }
+        let receipts = self.messages.receipts.entry(chat.1).or_default();
         receipts.extend(records.iter().filter_map(|record| match record {
             Record::State(_, id, _) => Some(*id),
             _ => None,
@@ -161,6 +168,16 @@ impl<E: Env> Owner<E> {
         let revision = self.revision;
         self.after_durable(revision, move |owner: &mut Self, saved| {
             if !saved {
+                if new {
+                    // Never to be sent: failed in memory, since nothing more is saved.
+                    owner.messages.unsaved.remove(&(conversation, id));
+                    let failed = owner
+                        .history
+                        .advance(conversation, id, DeliveryState::Failed);
+                    if failed.is_some() && owner.output.watched.contains(&chat) {
+                        owner.output.states.insert((chat, id));
+                    }
+                }
                 return owner.output.fail(ticket, (&StoreError::Failed).into());
             }
             owner.output.reply(ticket, Reply::Conversation(chat));
@@ -227,12 +244,15 @@ impl<E: Env> Owner<E> {
         if error != ConversationError::Backpressure {
             return;
         }
-        let incoming = self
-            .model
-            .contact(contact)
-            .and_then(|found| self.history.entry(found.conversation(), id))
-            .is_some_and(|entry| entry.direction == MessageDirection::Incoming);
-        if incoming {
+        let Some(found) = self.model.contact(contact) else {
+            return;
+        };
+        // A text read may be evicted by now: only one known to be ours has no receipt.
+        let ours = self
+            .history
+            .entry(found.conversation(), id)
+            .is_some_and(|entry| entry.direction == MessageDirection::Outgoing);
+        if !ours {
             let receipts = self.messages.receipts.entry(contact).or_default();
             if receipts.len() < DEDUP_WINDOW && !receipts.contains(&id) {
                 receipts.push_front(id);
@@ -625,6 +645,22 @@ mod tests {
         read(&mut owner, 4);
         owner.forget_talk(BOB);
         assert_eq!(owner.next_receipt(BOB), None);
+    }
+
+    #[tokio::test]
+    async fn a_read_mark_outlives_its_evicted_message() {
+        // A full conversation: the next arrival evicts the oldest text.
+        let (_, records) = received(1000);
+        let mut owner = owner_with(records).await;
+        read(&mut owner, 1);
+        events(&mut owner);
+        assert_eq!(owner.next_receipt(BOB), Some(mid(1)));
+        owner.text_arrived(BOB, &arrived(1001, "in"));
+        assert_eq!(state(&owner, 1), None);
+        owner.not_queued(BOB, mid(1), ConversationError::Backpressure);
+        owner.not_queued(ContactId::new(9), mid(1), ConversationError::Backpressure);
+        assert_eq!(receipts(&mut owner), [mid(1)]);
+        assert_eq!(owner.next_receipt(ContactId::new(9)), None);
     }
 
     #[tokio::test]
