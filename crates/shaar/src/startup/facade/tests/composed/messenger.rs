@@ -57,13 +57,14 @@ pub(crate) fn transit_seed(tag: u8) -> [u8; 32] {
 #[derive(Clone)]
 pub(crate) struct Probe {
     hits: Arc<AtomicUsize>,
-    signal: mpsc::Sender<PeerKey>,
+    signal: mpsc::UnboundedSender<PeerKey>,
     barrier: Option<Arc<Barrier>>,
 }
 
 impl Probe {
-    pub(crate) fn new(barrier: Option<Arc<Barrier>>) -> (Self, mpsc::Receiver<PeerKey>) {
-        let (signal, receiver) = mpsc::channel(4);
+    pub(crate) fn new(barrier: Option<Arc<Barrier>>) -> (Self, mpsc::UnboundedReceiver<PeerKey>) {
+        // Unbounded: a case that does not read the signals must not stall its handlers.
+        let (signal, receiver) = mpsc::unbounded_channel();
         let probe = Self {
             hits: Arc::new(AtomicUsize::new(0)),
             signal,
@@ -87,7 +88,7 @@ fn handler(
         let probe = probe.clone();
         Box::pin(async move {
             probe.hits.fetch_add(1, Ordering::SeqCst);
-            let _ = probe.signal.send(peer).await;
+            let _ = probe.signal.send(peer);
             let mut request = Vec::new();
             if stream.read_to_end(&mut request).await.is_err() {
                 return;
