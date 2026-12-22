@@ -53,8 +53,8 @@ pub use client::{Client, ClientBuilder, RunningClient};
 pub use peers::{AllowAction, allowlist_command};
 pub use peers::{AllowList, AllowListError};
 pub use server::flex::{
-    AccessError, AddressError, AddressId, AddressInfo, AddressRegistry, DEFAULT_LIVE_LIMIT,
-    HARD_LIVE_LIMIT, Contact, ContactState, ControlError, Grouping, KeyAccess, PlanError,
+    AccessError, AddressError, AddressId, AddressInfo, AddressRegistry, Contact, ContactState,
+    ControlError, DEFAULT_LIVE_LIMIT, Grouping, HARD_LIVE_LIMIT, KeyAccess, PlanError,
     PublicationFailure, RotationBounds, RotationGroup, RotationPlan, RotationRequest,
     RotationTarget, ServerControl, ServerEvent, ServingState, SessionClose, plan_rotation,
 };

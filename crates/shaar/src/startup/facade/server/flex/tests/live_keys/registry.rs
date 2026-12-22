@@ -7,7 +7,6 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::task::{Context, Poll, Waker};
 
-
 use tokio::time::timeout;
 
 use crate::identity::{Identity, PeerKey};
@@ -136,7 +135,9 @@ async fn one_of_two_addresses_pauses_and_stops_alone() {
     let serving = ServingState::Serving;
     assert_eq!(listed(&registry), [(1, serving), (2, serving)]);
 
-    let control = registry.control(id(1)).expect("a live address has a control");
+    let control = registry
+        .control(id(1))
+        .expect("a live address has a control");
     timeout(WAIT, control.pause())
         .await
         .expect("the pause resolves in time")
@@ -215,13 +216,18 @@ async fn a_dropped_start_gives_the_id_and_the_place_back() {
 async fn an_address_that_ended_is_listed_and_its_id_is_reusable() {
     let registry = registry(1);
     start(&registry, 1, 0x41).await;
-    let control = registry.control(id(1)).expect("a live address has a control");
+    let control = registry
+        .control(id(1))
+        .expect("a live address has a control");
     let mut status = control.status();
     control.request_stop();
-    timeout(WAIT, status.wait_for(|state| *state == ServingState::Stopped))
-        .await
-        .expect("the end is seen in time")
-        .expect("the control stays alive");
+    timeout(
+        WAIT,
+        status.wait_for(|state| *state == ServingState::Stopped),
+    )
+    .await
+    .expect("the end is seen in time")
+    .expect("the control stays alive");
     assert_eq!(listed(&registry), [(1, ServingState::Stopped)]);
     // Same id, same key, limit one: the start joins the old Server first.
     start(&registry, 1, 0x41).await;
@@ -305,5 +311,4 @@ async fn a_stopped_address_gives_its_budget_registration_back() {
     ends(&registry, 1).await;
     let free = builder(0x81).budget(budget, 1).build();
     assert!(free.is_ok(), "the registration left with the Server");
-
 }

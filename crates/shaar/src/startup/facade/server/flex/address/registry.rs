@@ -83,7 +83,10 @@ struct Slot {
 
 enum Phase {
     /// A `start` call owns the Server; it stops it again when `stop` was asked meanwhile.
-    Starting { start: u64, stop: bool },
+    Starting {
+        start: u64,
+        stop: bool,
+    },
     Live(Live),
 }
 
@@ -290,10 +293,13 @@ impl AddressRegistry {
         let live: Vec<_> = {
             let mut table = self.table();
             table.closed = true;
-            let live = table.slots.iter().filter_map(|(id, slot)| match &slot.phase {
-                Phase::Starting { .. } => None,
-                Phase::Live(live) => Some((*id, live.clone())),
-            });
+            let live = table
+                .slots
+                .iter()
+                .filter_map(|(id, slot)| match &slot.phase {
+                    Phase::Starting { .. } => None,
+                    Phase::Live(live) => Some((*id, live.clone())),
+                });
             live.collect()
         };
         for (_, live) in &live {
@@ -344,7 +350,9 @@ impl Place<'_> {
         let mut table = self.registry.table();
         let closed = table.closed;
         let slot = match table.slots.get_mut(&self.id) {
-            Some(slot) if !closed && !matches!(slot.phase, Phase::Starting { stop: true, .. }) => slot,
+            Some(slot) if !closed && !matches!(slot.phase, Phase::Starting { stop: true, .. }) => {
+                slot
+            }
             _ => return Some(running),
         };
         slot.phase = Phase::Live(Live {

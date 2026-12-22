@@ -16,13 +16,14 @@ pub use network::{
     DEFAULT_MAX_FRAME, FrameError, FrameReader, FrameWriter, Framed, SendStart, ServiceStream,
 };
 pub use startup::facade::{
-    AccessError, AddressError, AddressId, AddressInfo, AddressRegistry, DEFAULT_LIVE_LIMIT, HARD_LIVE_LIMIT, AllowList, AllowListError, BudgetError, Client, ClientBuilder,
-    Contact, ContactState, ControlError, Domain, Grouping, Handler, KeyAccess, KeyError,
-    KeyRotationProof, LogSink, Network, NetworkSpec, OpenedStream, PeerKey, PlanError,
-    ProgramBudget, ProgramTotals, PublicationFailure, RotationBounds, RotationError, RotationGroup,
-    RotationPlan, RotationRequest, RotationTarget, RunningClient, RunningServer, SdkError, Server,
-    ServerBudget, ServerBuilder, ServerControl, ServerEvent, Service, ServingState, SessionClose,
-    ShareCodeError, Signature, StreamPath, plan_rotation,
+    AccessError, AddressError, AddressId, AddressInfo, AddressRegistry, AllowList, AllowListError,
+    BudgetError, Client, ClientBuilder, Contact, ContactState, ControlError, DEFAULT_LIVE_LIMIT,
+    Domain, Grouping, HARD_LIVE_LIMIT, Handler, KeyAccess, KeyError, KeyRotationProof, LogSink,
+    Network, NetworkSpec, OpenedStream, PeerKey, PlanError, ProgramBudget, ProgramTotals,
+    PublicationFailure, RotationBounds, RotationError, RotationGroup, RotationPlan,
+    RotationRequest, RotationTarget, RunningClient, RunningServer, SdkError, Server, ServerBudget,
+    ServerBuilder, ServerControl, ServerEvent, Service, ServingState, SessionClose, ShareCodeError,
+    Signature, StreamPath, plan_rotation,
 };
 #[doc(hidden)]
 pub use startup::facade::{AllowAction, allowlist_command};

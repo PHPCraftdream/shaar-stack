@@ -4,9 +4,7 @@
 pub(in crate::startup::facade) mod lease;
 mod registry;
 
-pub use registry::{
-    AddressId, AddressInfo, AddressRegistry, DEFAULT_LIVE_LIMIT, HARD_LIVE_LIMIT,
-};
+pub use registry::{AddressId, AddressInfo, AddressRegistry, DEFAULT_LIVE_LIMIT, HARD_LIVE_LIMIT};
 
 use std::fmt;
 
@@ -42,16 +40,17 @@ pub enum AddressError {
 impl fmt::Display for AddressError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::KeyInUse => {
-                f.write_str("another live Server in this process holds this key")
-            }
+            Self::KeyInUse => f.write_str("another live Server in this process holds this key"),
             Self::IdInUse => f.write_str("a live address has this id"),
             Self::UnknownId => f.write_str("no address has this id"),
             Self::LiveLimit { limit } => {
                 write!(f, "the limit of {limit} live addresses is reached")
             }
             Self::InvalidLimit { limit } => {
-                write!(f, "a limit of {limit} live addresses is not in 1..={HARD_LIVE_LIMIT}")
+                write!(
+                    f,
+                    "a limit of {limit} live addresses is not in 1..={HARD_LIVE_LIMIT}"
+                )
             }
             Self::Stopped => f.write_str("the address was stopped while it was starting"),
             Self::RegistryClosed => f.write_str("the address registry is shut down"),
