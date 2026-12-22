@@ -29,8 +29,9 @@ pub use planner::{
 pub use rotation::client::{RotationFailure, RotationNotice, VerifiedRotation};
 pub use rotation::desk::RotationConfirm;
 pub use rotation::driver::{
-    ContactProgress, GroupFailure, GroupStatus, RotationHost, RotationStage, RotationStatus,
-    RotationView, Rotator, RotatorError, TargetFailure, TargetRequest, TargetServer,
+    ContactProgress, GroupFailure, GroupStatus, JournalSeal, RotationHost, RotationStage,
+    RotationStatus, RotationView, Rotator, RotatorError, TargetFailure, TargetRequest,
+    TargetServer,
 };
 pub use rotation::{KeyRotationProof, RotationError};
 

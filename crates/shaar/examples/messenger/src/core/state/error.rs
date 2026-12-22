@@ -13,6 +13,8 @@ pub enum ModelError {
     TooManyAddresses,
     /// The address already holds 256 contacts.
     TooManyContacts,
+    /// The model holds [`MAX_CUT_MARKS`](super::MAX_CUT_MARKS) cut marks.
+    TooManyCutMarks,
     /// No address has this id.
     UnknownAddress(AddressId),
     /// An address with this id already exists.
@@ -67,6 +69,7 @@ impl fmt::Display for ModelError {
         match self {
             Self::TooManyAddresses => f.write_str("the model holds the maximum of 32 addresses"),
             Self::TooManyContacts => f.write_str("the address holds the maximum of 256 contacts"),
+            Self::TooManyCutMarks => f.write_str("the model holds the maximum of 4096 cut marks"),
             Self::UnknownAddress(id) => write!(f, "no address has id {}", id.get()),
             Self::DuplicateAddressId(id) => {
                 write!(f, "an address with id {} already exists", id.get())

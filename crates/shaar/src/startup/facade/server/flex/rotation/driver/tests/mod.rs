@@ -7,6 +7,7 @@
 mod advance;
 mod journey;
 mod loopback;
+mod seal;
 
 use std::collections::HashMap;
 use std::future::Future;

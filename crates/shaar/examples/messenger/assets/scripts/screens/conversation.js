@@ -30,6 +30,8 @@ export function createConversationScreen() {
   let currentKey = null;
   let lastLanguage = null;
   let draft = '';
+  // Changes with another conversation, not when this one moves to another address.
+  let talk = 0;
   let sending = false;
   let attempt = null;
   let sendError = null;
@@ -153,7 +155,7 @@ export function createConversationScreen() {
     const addressId = params.addressId;
     const contactId = params.contactId;
     if (!addressId || !contactId) return;
-    const keyAtSend = addressId + ':' + contactId;
+    const talkAtSend = talk;
     const text = draft;
     const used = utf8Bytes(text);
     if (used === 0) {
@@ -178,7 +180,7 @@ export function createConversationScreen() {
       message_id: attempt.id,
       text,
     }).then(() => {
-      if (currentKey !== keyAtSend) return;
+      if (talk !== talkAtSend) return;
       sending = false;
       attempt = null;
       if (draft === text && textarea) {
@@ -188,7 +190,7 @@ export function createConversationScreen() {
       sendError = null;
       refreshComposer();
     }).catch((error) => {
-      if (currentKey !== keyAtSend) return;
+      if (talk !== talkAtSend) return;
       sending = false;
       sendError = { code: error && error.code ? error.code : 'internal' };
       refreshComposer();
@@ -392,12 +394,16 @@ export function createConversationScreen() {
       const key = addressId + ':' + contactId;
       let load = false;
       if (key !== currentKey) {
+        const moved = currentKey !== null && params.movedFrom === currentKey;
         currentKey = key;
-        lastLanguage = null;
-        draft = '';
-        sending = false;
-        attempt = null;
-        sendError = null;
+        if (!moved) {
+          talk += 1;
+          lastLanguage = null;
+          draft = '';
+          sending = false;
+          attempt = null;
+          sendError = null;
+        }
         load = true;
       }
       if (state.language !== lastLanguage || !list) {

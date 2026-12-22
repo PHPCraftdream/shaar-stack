@@ -1,16 +1,23 @@
 //! The network seam between the owner and the SDK.
 //!
 //! A [`Net`] brings up one [`Host`] per running address. [`SdkNet`] is the real one; the
-//! runtime tests script the same traits.
+//! runtime tests script the same traits. A network may keep the key rotations too, through
+//! [`Rotations`].
 
+mod rotation;
 mod sdk;
 
+pub use crate::core::rotation::{Progress, RotationId};
+pub use rotation::{KeyGroup, Rotation, Rotations, ViewChanges};
 pub use sdk::{Directory, SdkHost, SdkNet};
 
 use std::future::Future;
 
 use shaar::identity::Identity;
-use shaar::{AccessError, AllowList, ControlError, PeerKey, SdkError, ServingState};
+use shaar::{
+    AccessError, AllowList, ControlError, PeerKey, RotatorError, SdkError, ServingState,
+    VerifiedRotation,
+};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, watch};
 
@@ -64,6 +71,17 @@ pub trait Net: Send + Sync + 'static {
     /// Most keys one host admits at a time.
     fn key_capacity(&self) -> usize;
 
+    /// Opens the rotation journal of this network, once and before the first start: the
+    /// hosts started after it restore what it records. `None` when it keeps none; after an
+    /// error they start without it.
+    ///
+    /// cancel-safe: NO: the journal is not asked for again.
+    fn open_rotations(
+        &self,
+    ) -> impl Future<Output = Option<Result<Rotations, RotatorError>>> + Send {
+        std::future::ready(None)
+    }
+
     /// Brings one address up. It admits the keys of `allow` and hands their streams to
     /// `inbox`; a `start_paused` host admits nobody until [`Host::resume`].
     ///
@@ -103,6 +121,26 @@ pub trait Host: Dialer + Send + Sync + 'static {
 
     /// Reopens admission.
     fn resume(&self) -> impl Future<Output = Result<(), ControlError>> + Send;
+
+    /// Asks the Server at `old`, under the key of this host, whether it moved. `Some` is an
+    /// offer whose proof passed every check. A network without key changes has none.
+    ///
+    /// cancel-safe: YES.
+    fn ask(
+        &self,
+        old: PeerKey,
+    ) -> impl Future<Output = Result<Option<VerifiedRotation>, SdkError>> + Send {
+        let _ = old;
+        std::future::ready(Ok(None))
+    }
+
+    /// Accepts an offer that [`Host::ask`] gave to a host of this key.
+    ///
+    /// cancel-safe: NO: the acceptance may be recorded; repeat the call.
+    fn accept(&self, offer: VerifiedRotation) -> impl Future<Output = Result<(), SdkError>> + Send {
+        let _ = offer;
+        std::future::ready(Err(SdkError::Closed))
+    }
 
     /// Stops and waits for everything the host started; all of its streams end.
     ///

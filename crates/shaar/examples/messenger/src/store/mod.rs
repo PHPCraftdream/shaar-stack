@@ -11,14 +11,18 @@ pub mod vault;
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::io;
+use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use shaar::JournalSeal;
 use shaar::identity::KeyCost;
 
-use self::disk::{Disk, KeyName};
+use self::disk::{Disk, KeyName, RealDisk};
 use self::journal::slots::{self, Sealer};
 use self::keys::FileKeys;
+use self::seal::{NONCE_LEN, TAG_LEN};
 use self::vault::{OpenError, Unlocked};
 
 /// An opened store. Every part it hands out shares it, so the lock of the state folder is held
@@ -75,6 +79,13 @@ impl<D: Disk> Store<D> {
         FileKeys::new(Arc::clone(&self.opened))
     }
 
+    /// The seal of the rotation journal of this store.
+    fn rotation_seal(&self) -> RotationSeal<D> {
+        RotationSeal {
+            opened: Arc::clone(&self.opened),
+        }
+    }
+
     /// [`vault::change_password`] while the store is open, under its lock. Blocks.
     pub fn change_password(
         &self,
@@ -88,6 +99,51 @@ impl<D: Disk> Store<D> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         vault::change_password_held(&opened.disk, &opened.unlocked, old, new, cost)
+    }
+}
+
+impl Store<RealDisk> {
+    /// The file of the rotation journal in the state folder and its seal, for
+    /// [`SdkNet::with_rotations`](crate::runtime::net::SdkNet::with_rotations). Blocks.
+    pub fn rotation_journal(&self) -> io::Result<(PathBuf, RotationSeal<RealDisk>)> {
+        let path = self.opened.disk.rotations_path()?;
+        Ok((path, self.rotation_seal()))
+    }
+}
+
+/// The seal of the rotation journal: XChaCha20-Poly1305 under a subkey of its own, with the
+/// vault id bound in and a fresh nonce for every write. The sealed form is the nonce, the
+/// ciphertext and the tag. It is a part of the store: the folder stays locked while it lives.
+pub struct RotationSeal<D: Disk> {
+    opened: Arc<Opened<D>>,
+}
+
+impl<D: Disk> JournalSeal for RotationSeal<D> {
+    fn seal(&self, plain: &[u8]) -> Option<Vec<u8>> {
+        let unlocked = &self.opened.unlocked;
+        let mut out = Vec::with_capacity(NONCE_LEN + plain.len() + TAG_LEN);
+        out.resize(NONCE_LEN, 0);
+        out.extend_from_slice(plain);
+        let (key, aad) = (&unlocked.rotations_key, &unlocked.vault_id);
+        let (nonce, tag) = seal::seal(key, seal::os_random, aad, &mut out[NONCE_LEN..]).ok()?;
+        out[..NONCE_LEN].copy_from_slice(&nonce);
+        out.extend_from_slice(&tag);
+        Some(out)
+    }
+
+    fn open(&self, sealed: &[u8]) -> Option<Vec<u8>> {
+        let unlocked = &self.opened.unlocked;
+        let (nonce, rest) = sealed.split_first_chunk::<NONCE_LEN>()?;
+        let (body, tag) = rest.split_last_chunk::<TAG_LEN>()?;
+        let mut plain = body.to_vec();
+        let (key, aad) = (&unlocked.rotations_key, &unlocked.vault_id);
+        seal::open(key, nonce, aad, &mut plain, tag).then_some(plain)
+    }
+}
+
+impl<D: Disk> fmt::Debug for RotationSeal<D> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RotationSeal { .. }")
     }
 }
 

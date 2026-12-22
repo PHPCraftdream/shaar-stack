@@ -48,6 +48,7 @@ pub(crate) enum MemberState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum JournalError {
     TooLarge,
+    Sealed,
     Malformed,
     Version,
     BadId,
@@ -89,6 +90,7 @@ impl fmt::Display for JournalError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let rule = match self {
             Self::TooLarge => "the rotation journal is larger than 1 MiB",
+            Self::Sealed => "the rotation journal is not one that this seal opens",
             Self::Malformed => "the rotation journal is not a valid ktav document of its schema",
             Self::Version => "the rotation journal version is not 1",
             Self::BadId => "a rotation id is not 32 lowercase hex digits",

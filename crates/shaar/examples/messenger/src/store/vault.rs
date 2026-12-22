@@ -44,6 +44,7 @@ const VAULT_LEN: usize = TAG_AT + TAG_LEN;
 
 const KEYS_PURPOSE: &str = "shaar-messenger keys v1";
 const JOURNAL_PURPOSE: &str = "shaar-messenger journal v1";
+const ROTATIONS_PURPOSE: &str = "shaar-messenger rotations v1";
 
 /// The bytes of a vault file.
 type VaultBytes = Zeroizing<[u8; VAULT_LEN]>;
@@ -176,6 +177,7 @@ pub struct Unlocked<L> {
     pub(in crate::store) keys_key: Key,
     #[allow(dead_code, reason = "read by the journal store, leaf S6")]
     pub(in crate::store) journal_key: Key,
+    pub(in crate::store) rotations_key: Key,
 }
 
 impl<L> Unlocked<L> {
@@ -185,6 +187,7 @@ impl<L> Unlocked<L> {
             vault_id,
             keys_key: seal::subkey(master, &vault_id, KEYS_PURPOSE),
             journal_key: seal::subkey(master, &vault_id, JOURNAL_PURPOSE),
+            rotations_key: seal::subkey(master, &vault_id, ROTATIONS_PURPOSE),
         }
     }
 }

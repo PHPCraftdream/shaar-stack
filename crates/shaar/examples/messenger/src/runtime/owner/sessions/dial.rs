@@ -46,7 +46,7 @@ use super::state::{Dial, Wired};
 use super::{Env, Owner, StreamOf};
 use crate::bridge::ErrorCode;
 use crate::core::contacts::{Contact, ContactId, TrustState};
-use crate::core::proto::{Connected, Dialer, Halt, WalkError, connect_contact};
+use crate::core::proto::{Connected, Dialer, FailedDial, Halt, WalkError, connect_contact};
 use crate::core::state::{AddressId, RunState};
 
 impl<E: Env> Owner<E> {
@@ -120,6 +120,7 @@ impl<E: Env> Owner<E> {
         for contact in quiet.into_iter().take(WAKE_QUIET) {
             self.rouse(contact);
         }
+        self.follow_wake(address);
     }
 
     /// The time of `SessionsState::next_due` has come.
@@ -142,15 +143,17 @@ impl<E: Env> Owner<E> {
         }
     }
 
-    /// The address of a contact that may have a session now: accepted and saved so, on a
-    /// host that is not stopping.
+    /// The address of a contact that may have a session now: accepted and saved so, not cut
+    /// from it, on a host that is not stopping.
     pub(super) fn reachable(&self, contact: ContactId) -> Option<AddressId> {
         if self.sessions.stopped {
             return None;
         }
         let found = self.model.contact(contact)?;
         let address = found.address();
+        let mut keys = found.keys().keys().iter();
         (found.trust() == TrustState::Accepted
+            && !keys.any(|&key| self.model.is_cut(address, key))
             && !self.contacts.awaits_save(contact)
             && self.lifecycle.hosts.contains_key(&address))
         .then_some(address)
@@ -158,7 +161,7 @@ impl<E: Env> Owner<E> {
 
     /// Whether an address is open for dialing. A start in flight shows as `Starting` until
     /// its host opens or stays paused; any pause after that leaves the address open.
-    fn is_open(&self, address: AddressId) -> bool {
+    pub(super) fn is_open(&self, address: AddressId) -> bool {
         self.model.address(address).is_some_and(|found| {
             matches!(
                 found.serving(),
@@ -187,9 +190,8 @@ impl<E: Env> Owner<E> {
 
     /// Walks now, or puts the contact in line for a place.
     fn dial(&mut self, contact: ContactId, address: AddressId) {
-        let found = self.model.contact(contact);
-        let keys = found.map_or(&[][..], |found| found.keys().keys());
-        if self.sessions.held_back(contact, address, keys) {
+        let keys = self.walk_order(contact);
+        if self.sessions.held_back(contact, address, &keys) {
             return;
         }
         if self.sessions.has_place(address) {
@@ -285,10 +287,10 @@ impl<E: Env> Owner<E> {
         let Some(host) = self.lifecycle.hosts.get(&address).cloned() else {
             return;
         };
-        let Some(found) = self.model.contact(contact) else {
+        let order = self.walk_order(contact);
+        if order.is_empty() {
             return;
-        };
-        let order = found.keys().dial_order();
+        }
         let (stop, stopped) = oneshot::channel();
         let talk = self.sessions.talk(contact, address);
         talk.dial = Dial::Walking(Some(stop));
@@ -319,17 +321,42 @@ impl<E: Env> Owner<E> {
         }
         match outcome {
             // Its lane stays with the stream.
-            Some(Ok(Connected { key, stream, .. })) => {
-                let wired = Wired {
-                    stream,
-                    peer: key,
-                    dialed: true,
-                };
-                self.offer(contact, address, wired);
+            Some(Ok(Connected {
+                key,
+                stream,
+                failed,
+            })) => {
+                let found = self.model.contact(contact);
+                let live = found.is_some_and(|found| found.keys().is_live(key));
+                if !live && self.offered_to_try(contact) == Some(key) {
+                    // Only a greeting under the offered key says that the move stands.
+                    self.probe(contact, address, key, Some(stream));
+                } else {
+                    let refused = self.refused_current(contact, key, &failed);
+                    let wired = Wired {
+                        stream,
+                        peer: key,
+                        dialed: true,
+                    };
+                    if live {
+                        self.offer(contact, address, wired);
+                    } else {
+                        // A key that is not the contact's brings no session of it.
+                        self.discard(contact, address, wired);
+                    }
+                    // It may have moved, and the word of that was lost.
+                    if let Some(old) = refused {
+                        self.follow(contact, old);
+                    }
+                    self.recover(contact);
+                }
             }
             Some(Err(WalkError::Cancelled { .. })) => self.sessions.free_lane(contact),
             Some(Err(error)) => {
                 self.failed(contact, walk_verdict(&error));
+                if matches!(error, WalkError::AllFailed(_)) {
+                    self.recover(contact);
+                }
                 match error {
                     // The walk kept the lane of the key it halted at: nobody needs it.
                     WalkError::Halted {
@@ -344,14 +371,27 @@ impl<E: Env> Owner<E> {
             None => {
                 self.output.error(ErrorCode::Internal);
                 self.failed(contact, Verdict::Retry);
-                let found = self.model.contact(contact);
-                let keys = found.map_or_else(Vec::new, |found| found.keys().keys().to_vec());
+                let keys = self.walk_order(contact);
                 self.release(contact, address, keys);
             }
         }
         self.join_if_idle(address);
         self.settle_talk(contact);
         self.fill_places(address);
+    }
+
+    /// The current key of `contact`, when it refused this walk and another key answered.
+    fn refused_current(
+        &self,
+        contact: ContactId,
+        answered: PeerKey,
+        failed: &[FailedDial],
+    ) -> Option<PeerKey> {
+        let current = self.model.contact(contact)?.keys().current();
+        let refused = failed
+            .iter()
+            .any(|dial| dial.key == current && verdict(&dial.error) == Verdict::Refused);
+        (answered != current && refused).then_some(current)
     }
 
     /// Frees the lanes of dialed keys on a spawned call.

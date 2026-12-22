@@ -27,6 +27,8 @@ pub const MAX_ROTATION_CONTACTS: usize = 64;
 pub const MAX_ROTATION_GROUPS: usize = 32;
 /// Most warnings in one rotation preview.
 pub const MAX_ROTATION_WARNINGS: usize = 3;
+/// Most rotations in one snapshot.
+pub const MAX_ROTATIONS: usize = 64;
 
 fn validate_id(candidate: &str) -> Result<(), ErrorCode> {
     if candidate.is_empty() || candidate.len() > ID_MAX_BYTES {
@@ -94,6 +96,10 @@ id_newtype!(
 id_newtype!(
     /// An application-local message identifier.
     MessageId
+);
+id_newtype!(
+    /// The identifier of one key change.
+    RotationId
 );
 
 impl AddressId {
@@ -520,4 +526,109 @@ pub struct ShareImportedView {
     pub code: ShareCodeText,
     /// The display fingerprint of the code's public key.
     pub fingerprint: Fingerprint,
+}
+
+closed_code_enum! {
+    /// Where one contact of a key change stands.
+    pub enum RotationProgress {
+        /// The new address is being set up.
+        Planned => "planned",
+        /// Offered and not accepted: the old address works.
+        Offered => "offered",
+        /// The window ended without an acceptance.
+        WindowClosed => "window_closed",
+        /// The contact uses the new address.
+        Moved => "moved",
+        /// The offer was withdrawn.
+        Cancelled => "cancelled",
+        /// Removed from the old address before it moved.
+        Cut => "cut",
+        /// Removed from the old address after it moved.
+        MovedCut => "moved_cut",
+    }
+}
+
+fn serialize_number<S: Serializer>(number: &u64, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(number)
+}
+
+/// One contact of a key change.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct RotationMemberView {
+    /// The contact identifier.
+    pub contact_id: ContactId,
+    /// The user-visible name.
+    #[serde(serialize_with = "serialize_display_name")]
+    pub name: DisplayName,
+    /// Where the contact stands.
+    pub progress: RotationProgress,
+}
+
+/// The contacts of a key change that move to one new address.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct RotationGroupStateView {
+    /// The new address.
+    pub address_id: AddressId,
+    /// Its lifecycle state.
+    pub state: AddressState,
+    /// The contacts.
+    pub contacts: Vec<RotationMemberView>,
+}
+
+/// One key change.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct RotationStateView {
+    /// The identifier of the change.
+    pub rotation_id: RotationId,
+    /// The address the contacts move away from.
+    pub address_id: AddressId,
+    /// The Unix second at which the offers close, as a decimal text.
+    #[serde(serialize_with = "serialize_number")]
+    pub window_end: u64,
+    /// The lifecycle state of the old address.
+    pub source_state: AddressState,
+    /// The new addresses.
+    pub groups: Vec<RotationGroupStateView>,
+}
+
+/// The key changes, bounded to [`MAX_CONTACTS`] contacts in all.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct RotationsView {
+    /// The changes, those with an open offer first.
+    pub items: Vec<RotationStateView>,
+}
+
+/// A contact moved to another address; its conversation goes with it.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct ContactMovedView {
+    /// The address it left.
+    pub from_address_id: AddressId,
+    /// The address it is on now.
+    pub to_address_id: AddressId,
+    /// The contact.
+    pub contact_id: ContactId,
+}
+
+closed_code_enum! {
+    /// What came of a contact's change of its key.
+    pub enum FollowResult {
+        /// The contact is reached at its new key now.
+        Followed => "followed",
+        /// The offered key is another contact's, or an own one: nothing changed.
+        RefusedOtherContact => "refused_other_contact",
+        /// The move did not happen: the new key did not admit us, was not reached or is
+        /// not offered any more.
+        Failed => "failed",
+    }
+}
+
+/// A contact changed its key.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct ContactFollowedView {
+    /// The address the contact is on.
+    pub address_id: AddressId,
+    /// The contact.
+    pub contact_id: ContactId,
+    /// Whether it was followed.
+    pub result: FollowResult,
 }

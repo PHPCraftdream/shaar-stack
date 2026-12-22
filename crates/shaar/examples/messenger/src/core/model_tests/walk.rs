@@ -67,7 +67,7 @@ fn command(rng: &mut Rng) -> Command {
         TrustState::Accepted,
         TrustState::Blocked,
     ];
-    match rng.below(16) {
+    match rng.below(19) {
         0 => Command::AddAddress {
             id: AddressId::new(rng.below(10) + 1),
             label: name(NAMES[rng.below(4) as usize]),
@@ -128,6 +128,15 @@ fn command(rng: &mut Rng) -> Command {
         14 => Command::SetKeyLimit {
             limit: rng.below(19) as usize,
         },
+        15 => Command::CutKey {
+            address: pick_address(rng),
+            key: contact_key(rng.below(20) as u8),
+        },
+        16 => Command::LetBack {
+            address: pick_address(rng),
+            key: contact_key(rng.below(20) as u8),
+        },
+        17 => Command::ExpectRotations,
         _ => Command::ConfirmRotation {
             contact: pick_contact(rng),
             target: pick_address(rng),

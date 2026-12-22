@@ -26,6 +26,8 @@ pub enum DriverCommand {
         /// Validated text.
         text: MessageText,
     },
+    /// Tell the peer that this side offers it a move to another key.
+    KeyChange,
     /// Mark an incoming text as read and queue its Read acknowledgement.
     /// Send it again later when it is refused with `Backpressure`.
     MarkRead(MessageId),
@@ -245,6 +247,10 @@ where
                             conversation.say_bye()?;
                             *leave_by = Some(Instant::now() + LEAVE_BOUND);
                         }
+                        continue;
+                    }
+                    Some(DriverCommand::KeyChange) => {
+                        conversation.key_change();
                         continue;
                     }
                     Some(DriverCommand::Disconnect) => return Ok(SessionEnd::Disconnected),

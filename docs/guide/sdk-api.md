@@ -2,7 +2,7 @@
 
 Start with [a program with its own key and contacts](#a-program-with-its-own-key-and-contacts). The sections after it are the reference, and every bound is in one [table](#bounds).
 
-The crate is `publish = false` and lives in this workspace. Add it as a path dependency of a crate in the same workspace; a detached consumer workspace additionally needs the product root's patch entries and the prepared source trees (see the [recipe](#appendix-detached-direct-consumer-checkout)). The supported embedding surface is the facade described in "The facade (crate root)" plus the lower layers documented in the sections below (`shaar::identity` with `provision`, `shaar::config`, `shaar::network` and `shaar::startup`); signatures are taken from the source. The `pub` names listed in the deliberate [allowlist](#appendix-root-declarations) are exactly the public root declarations of `crates/shaar/src/lib.rs` (four public modules and 84 root re-exports); the structural checker compares the two on every CI run. `AllowAction` and `allowlist_command` are public only for the workspace products and are `#[doc(hidden)]`. The CLI commands, diagnostic formatters and NAT/port-measurement helpers remain public for the workspace products; they are not part of the supported embedding surface. Exceptions from the facade, still supported: `LogSink` is a supported facade alias, and signature companions such as `StreamHandler` and `YggStartFailure` are supported because they occur in the public signatures of the composed roles. The two binaries are the reference callers: `crates/shaar-server/src/main.rs`, `crates/shaar-client/src/main.rs`, and the public-API integration tests `crates/shaar/tests/sdk_network.rs`.
+The crate is `publish = false` and lives in this workspace. Add it as a path dependency of a crate in the same workspace; a detached consumer workspace additionally needs the product root's patch entries and the prepared source trees (see the [recipe](#appendix-detached-direct-consumer-checkout)). The supported embedding surface is the facade described in "The facade (crate root)" plus the lower layers documented in the sections below (`shaar::identity` with `provision`, `shaar::config`, `shaar::network` and `shaar::startup`); signatures are taken from the source. The `pub` names listed in the deliberate [allowlist](#appendix-root-declarations) are exactly the public root declarations of `crates/shaar/src/lib.rs` (four public modules and 85 root re-exports); the structural checker compares the two on every CI run. `AllowAction` and `allowlist_command` are public only for the workspace products and are `#[doc(hidden)]`. The CLI commands, diagnostic formatters and NAT/port-measurement helpers remain public for the workspace products; they are not part of the supported embedding surface. Exceptions from the facade, still supported: `LogSink` is a supported facade alias, and signature companions such as `StreamHandler` and `YggStartFailure` are supported because they occur in the public signatures of the composed roles. The two binaries are the reference callers: `crates/shaar-server/src/main.rs`, `crates/shaar-client/src/main.rs`, and the public-API integration tests `crates/shaar/tests/sdk_network.rs`.
 
 ## A program with its own key and contacts
 
@@ -356,7 +356,7 @@ Cancellation: unless an item says otherwise, **dropping a future is not a clean 
 
 ## The facade (crate root)
 
-The facade wraps the composed roles and the direct endpoint in typed builders and `Send` handles; everything below it stays available. The supported facade items are the ones in the table below — `PeerKey`, `KeyError` and `ShareCodeError`, `AllowList` and `AllowListError`, `Server` and `Service`, `Client` with their builders and running handles, `Handler`, `Network` and `NetworkSpec`, `ServiceStream`, `OpenedStream` and `StreamPath`, the optional message framing helper `Framed` with `FrameError`, `DEFAULT_MAX_FRAME` and its split halves `FrameReader`, `FrameWriter` with `SendStart` (see [Framing messages](#framing-messages)), and the messenger `Peer` with `PeerTarget`, `PeerError`, `MAX_PEERS` and `HARD_PEER_LIMIT`, the [Server control](#server-control) handle `ServerControl`, the [`AddressRegistry`](#several-addresses-in-one-program), the [`Rotator`](#the-rotation-driver-rotator) with its `RotationHost`, and the [`ProgramBudget`](#program-wide-stream-budget) — plus `LogSink` (its own section below), `SdkError` and the `AddressError` it wraps. The example [`sdk-example.rs`](sdk-example.rs) is included in the crate's test build (`#[cfg(test)]` only — it is not part of the shipped library) and run verbatim by `startup::facade::tests::guide`.
+The facade wraps the composed roles and the direct endpoint in typed builders and `Send` handles; everything below it stays available. The supported facade items are the ones in the table below — `PeerKey`, `KeyError` and `ShareCodeError`, `AllowList` and `AllowListError`, `Server` and `Service`, `Client` with their builders and running handles, `Handler`, `Network` and `NetworkSpec`, `ServiceStream`, `OpenedStream` and `StreamPath`, the optional message framing helper `Framed` with `FrameError`, `DEFAULT_MAX_FRAME` and its split halves `FrameReader`, `FrameWriter` with `SendStart` (see [Framing messages](#framing-messages)), and the messenger `Peer` with `PeerTarget`, `PeerError`, `MAX_PEERS` and `HARD_PEER_LIMIT`, the [Server control](#server-control) handle `ServerControl`, the [`AddressRegistry`](#several-addresses-in-one-program), the [`Rotator`](#the-rotation-driver-rotator) with its `RotationHost` and `JournalSeal`, and the [`ProgramBudget`](#program-wide-stream-budget) — plus `LogSink` (its own section below), `SdkError` and the `AddressError` it wraps. The example [`sdk-example.rs`](sdk-example.rs) is included in the crate's test build (`#[cfg(test)]` only — it is not part of the shipped library) and run verbatim by `startup::facade::tests::guide`.
 
 ```rust
 let server = Server::builder(server_identity)
@@ -386,7 +386,7 @@ let mut stream = running_client.connect().await?;      // AsyncRead + AsyncWrite
 | `Handler` | Implemented for `Fn(PeerKey, ServiceStream) -> Fut` where the closure is `Send + Sync + 'static` and `Fut: Future<Output = ()> + Send + 'static`; called once per admitted stream with the authenticated client key; at most 16 per client session; a panic ends that stream only. |
 | `ServerControl` | The cloneable handle of a running Server (`RunningServer::control()`, `Peer::server_control()`): state, events, `pause`, `resume`, `request_stop`, the live allowed keys and the rotation offers. See [Server control](#server-control). |
 | `AddressRegistry` | The Servers of one program, one per key, under one budget. It listens only. See [Several addresses in one program](#several-addresses-in-one-program). |
-| `Rotator` / `RotationHost` | Moves chosen contacts of an address to new keys from a journal file. See [the rotation driver](#the-rotation-driver-rotator). |
+| `Rotator` / `RotationHost` / `JournalSeal` | Moves chosen contacts of an address to new keys from a journal file, plain or sealed by the program. See [the rotation driver](#the-rotation-driver-rotator). |
 | `ProgramBudget` | Program-wide totals of streams and threads, shared by key weights. See [Program-wide stream budget](#program-wide-stream-budget). |
 | `Peer::start(server)` / `Peer::start_with_limit(server, destinations)` / `Peer` | Starts the supplied `Server` through the shared generation and keeps its identity privately (the second form sets the [destination limit](#bounds)); returns a `Peer` with `address()`, `local_addr()` (same meaning and `Option<SocketAddr>` shape as `RunningServer::local_addr`), `server_control()`, `resolve(&self, PeerKey) -> Result<Vec<PeerTarget>, SdkError>`, `connect(&self, PeerTarget)`, `forget(&self, PeerKey)`, `ask_rotation(&self, PeerTarget)` and `accept_rotation(&self, &VerifiedRotation, old, target)` (see [Rotating the contacts of an address](#rotating-the-contacts-of-an-address)), synchronous idempotent `request_stop()`, and resumable `wait()`. It dials and listens: how it opens, fails and stops is in [Messenger](#messenger-peer). |
 | `PeerTarget` | One destination: `PeerTarget::direct(PeerKey, SocketAddr)` or `From<(PeerKey, SocketAddr)>` (a Direct target with a stored address), or `PeerTarget::by_key(PeerKey)` (a key-only target accepted only by a composed Peer), with `key()` and `address() -> Option<SocketAddr>` (`None` for a key-only target). The same key reuses the existing lane; the first registered target wins. |
@@ -608,6 +608,10 @@ is final and later calls change nothing.
   overtook a resume, `State(ServingState)` while still `Starting`, and
   `Publication(PublicationFailure)` with `Closed`, `Timeout`, `Failed` or
   `NoAddress`) and never carries internals.
+- Written, not yet run: `pause` also holds the Server, one that was `Paused` already (a
+  start-paused one) included, and `resume` lifts the hold. The publish gate of a
+  [`Rotator`](#the-rotation-driver-rotator) opens a Server that was only started paused and
+  never a held one.
 - `request_stop()` is synchronous and idempotent and has the same effect as
   `RunningServer::request_stop`, callable from any clone without `&mut`.
 
@@ -929,6 +933,8 @@ The calls:
 - `Rotator::open(path, host).await` opens or starts the journal. `<path>.lock` keeps a second
   `Rotator` out (`RotatorError::Locked`); on a platform without file locks that rule is the
   application's. An invalid journal is refused and left as it is.
+- `Rotator::open_sealed(path, host, seal).await` is the same for a journal that stays unreadable
+  on disk. See [a sealed journal](#a-sealed-journal) below.
 - `attach(builder).await -> ServerBuilder` installs the confirmation hook, restores the offered
   and moved contacts that are in the builder's allow list, and keeps the hard-cut contacts out
   of that list. Call it for every start of a source, just before the start. A
@@ -939,8 +945,11 @@ The calls:
 - `begin(plan_rotation(..)?, window).await -> [u8; 16]` records the plan; nothing is offered.
 - `advance(id).await` asks for the target of every group, admits the group's contacts on it and
   passes the publish gate: `resume` of the target, at most 60 s (longer than the publisher's
-  own bound of 45 s), `Ok` only when its record is published (it also reopens a paused
-  target; a refresh that fails later is not seen). Only when every group passed, all offers are
+  own bound of 45 s), `Ok` only when its record is published (a refresh that fails later is not
+  seen). Written, not yet run: the gate opens a target that was only started paused. One that a
+  call of `ServerControl::pause` holds stays paused, also when the call came after the host's
+  answer, and its group fails with `GroupFailure::Gate(ControlError::State(ServingState::Paused))`
+  until the program resumes it. Only when every group passed, all offers are
   recorded in one write and given to the source. Otherwise nobody is offered, the call is
   `RotatorError::Targets` and the view names each failed group (`GroupFailure`): repeat the
   call, or cancel the group's contacts and the rest go on. A window that closed while the
@@ -982,6 +991,28 @@ merging into an existing address is not offered as a feature (a plan may name a 
 host then serves that key); no countersignature; nothing is retired automatically; a `cancel` or `cut` between `attach` and the start of the source is
 not applied to that start (the acceptance of a cancelled contact is still refused; repeat the
 `cut`).
+
+##### A sealed journal
+
+Written, not yet run.
+
+The journal names the source key, the keys of the new addresses and the contacts, so it tells
+which addresses belong together. A program that encrypts its own state seals it too:
+`Rotator::open_sealed(path, host, seal)` takes a `JournalSeal` of the program, with
+`seal(plain) -> Option<Vec<u8>>` and `open(sealed) -> Option<Vec<u8>>`. The SDK holds no key and
+encrypts nothing itself. The program brings an authenticated encryption, takes a new nonce in
+every `seal` and keeps the key.
+
+- The file and the staged `<path>.new` hold a fixed mark and what `seal` made. `<path>.lock`
+  holds nothing.
+- `seal` adds at most 4096 bytes. `None`, or a longer result, is a failed write
+  (`RotatorError::File`): nothing is recorded and no Server is told. Both calls run on a
+  blocking thread and do not call the `Rotator`.
+- A journal of another key, a damaged file and a plain journal are `RotatorError::Content` and
+  stay as they are; so is a sealed journal given to `Rotator::open`. Nothing converts one form
+  into the other.
+- The seal does not hide that the journal exists or how large it is, and it does not stop
+  somebody from putting an older sealed file back.
 
 ### Messenger (`Peer`)
 
@@ -1437,7 +1468,7 @@ The bounds an embedding program can meet, in this one table. "Setting" names wha
 | Local forwards and queued opens of a `RunningClient` | 16; 8 | — | waits |
 | Server event channel | 16 | — | `Lagged`; `state()` stays right |
 | Contacts and groups of one rotation plan | 64 and 32, at most 256 and 32 | `RotationRequest::bounds` | `PlanError` |
-| Rotation journal | 64 rotations, 2048 entries, 32 groups and 256 contacts per rotation, 1 MiB; 64 queued calls | — | `RotatorError::Limit`; `Busy` for the queue |
+| Rotation journal | 64 rotations, 2048 entries, 32 groups and 256 contacts per rotation, 1 MiB (a sealed file: the mark and 4096 bytes more); 64 queued calls | — | `RotatorError::Limit`; `Busy` for the queue |
 | Rotation window | at most 30 days, no default | the `window` of `begin` | `RotatorError::Window` |
 | Rotation proof validity | 5 minutes, from 1 second to 1 hour | `rotation_proof_validity` | `build` refuses another value |
 | Confirmation hook; target future; publish gate | 3 s; 60 s; 60 s | — | refusal, the offer stays; asked again later; a `GroupFailure` |
@@ -1506,6 +1537,7 @@ export startup::facade::Grouping
 export startup::facade::HARD_LIVE_LIMIT
 export startup::facade::HARD_PEER_LIMIT
 export startup::facade::Handler
+export startup::facade::JournalSeal
 export startup::facade::KeyAccess
 export startup::facade::KeyError
 export startup::facade::KeyRotationProof

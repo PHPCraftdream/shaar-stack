@@ -5,12 +5,14 @@ use serde::ser::{Serialize, SerializeMap, Serializer};
 use crate::bridge::ErrorCode;
 use crate::bridge::codec::{Fields, WireValue, string_item};
 use crate::bridge::view::{
-    AddressId, AddressState, AddressView, AddressesView, ContactId, ContactState, ContactView,
-    ContactsView, ConversationPage, Fingerprint, MAX_ADDRESSES, MAX_CONTACTS, MAX_PAGE_MESSAGES,
-    MAX_ROTATION_CONTACTS, MAX_ROTATION_GROUPS, MAX_ROTATION_WARNINGS, MessageDirection, MessageId,
-    MessageState, MessageStateView, MessageText, MessageView, RequestId, RotationGroupView,
-    RotationPreviewView, RotationTargetCode, RotationWarning, ShareCodeText, ShareCodeView,
-    ShareImportedView, parse_display_name,
+    AddressId, AddressState, AddressView, AddressesView, ContactFollowedView, ContactId,
+    ContactMovedView, ContactState, ContactView, ContactsView, ConversationPage, Fingerprint,
+    FollowResult, MAX_ADDRESSES, MAX_CONTACTS, MAX_PAGE_MESSAGES, MAX_ROTATION_CONTACTS,
+    MAX_ROTATION_GROUPS, MAX_ROTATION_WARNINGS, MAX_ROTATIONS, MessageDirection, MessageId,
+    MessageState, MessageStateView, MessageText, MessageView, RequestId, RotationGroupStateView,
+    RotationGroupView, RotationId, RotationMemberView, RotationPreviewView, RotationProgress,
+    RotationStateView, RotationTargetCode, RotationWarning, RotationsView, ShareCodeText,
+    ShareCodeView, ShareImportedView, parse_display_name,
 };
 
 /// One message from the core to the page.
@@ -38,12 +40,23 @@ pub enum EventBody {
     MessageState(MessageStateView),
     /// The result of a rotation preview.
     RotationPreview(RotationPreviewView),
+    /// The key changes and where their contacts stand.
+    Rotations(RotationsView),
+    /// A contact moved to another address.
+    ContactMoved(ContactMovedView),
+    /// A contact changed its key, and it was followed or refused.
+    ContactFollowed(ContactFollowedView),
     /// The share code of one address.
     ShareCode(ShareCodeView),
     /// The validated result of a share code import.
     ShareImported(ShareImportedView),
     /// A typed error with a stable code and no internals.
     Error(ErrorCode),
+    /// A typed error about one contact, on the wire an `error` that names it.
+    ContactError {
+        code: ErrorCode,
+        contact_id: ContactId,
+    },
 }
 
 impl Event {
@@ -110,6 +123,22 @@ impl Serialize for Event {
                 map.serialize_entry("groups", &view.groups)?;
                 map.serialize_entry("warnings", &view.warnings)?;
             }
+            EventBody::Rotations(view) => {
+                map.serialize_entry("type", "rotations")?;
+                map.serialize_entry("items", &view.items)?;
+            }
+            EventBody::ContactMoved(view) => {
+                map.serialize_entry("type", "contact_moved")?;
+                map.serialize_entry("from_address_id", &view.from_address_id)?;
+                map.serialize_entry("to_address_id", &view.to_address_id)?;
+                map.serialize_entry("contact_id", &view.contact_id)?;
+            }
+            EventBody::ContactFollowed(view) => {
+                map.serialize_entry("type", "contact_followed")?;
+                map.serialize_entry("address_id", &view.address_id)?;
+                map.serialize_entry("contact_id", &view.contact_id)?;
+                map.serialize_entry("result", &view.result)?;
+            }
             EventBody::ShareCode(view) => {
                 map.serialize_entry("type", "share_code")?;
                 map.serialize_entry("address_id", &view.address_id)?;
@@ -123,6 +152,11 @@ impl Serialize for Event {
             EventBody::Error(code) => {
                 map.serialize_entry("type", "error")?;
                 map.serialize_entry("code", code)?;
+            }
+            EventBody::ContactError { code, contact_id } => {
+                map.serialize_entry("type", "error")?;
+                map.serialize_entry("code", code)?;
+                map.serialize_entry("contact_id", contact_id)?;
             }
         }
         map.end()
@@ -195,6 +229,33 @@ pub(crate) fn event_from_wire(value: WireValue) -> Result<Event, ErrorCode> {
                 warnings,
             })
         }
+        "rotations" => {
+            fields.deny_unknown(&["items"])?;
+            let items = fields.take_array("items")?;
+            EventBody::Rotations(RotationsView {
+                items: parse_rotations(items)?,
+            })
+        }
+        "contact_moved" => {
+            fields.deny_unknown(&["from_address_id", "to_address_id", "contact_id"])?;
+            EventBody::ContactMoved(ContactMovedView {
+                from_address_id: AddressId::from_string(fields.take_string("from_address_id")?)?,
+                to_address_id: AddressId::from_string(fields.take_string("to_address_id")?)?,
+                contact_id: ContactId::from_string(fields.take_string("contact_id")?)?,
+            })
+        }
+        "contact_followed" => {
+            fields.deny_unknown(&["address_id", "contact_id", "result"])?;
+            let address_id = AddressId::from_string(fields.take_string("address_id")?)?;
+            let contact_id = ContactId::from_string(fields.take_string("contact_id")?)?;
+            let result = FollowResult::from_code(&fields.take_string("result")?)
+                .ok_or(ErrorCode::InvalidField)?;
+            EventBody::ContactFollowed(ContactFollowedView {
+                address_id,
+                contact_id,
+                result,
+            })
+        }
         "share_code" => {
             fields.deny_unknown(&["address_id", "code"])?;
             let address_id = AddressId::from_string(fields.take_string("address_id")?)?;
@@ -208,10 +269,16 @@ pub(crate) fn event_from_wire(value: WireValue) -> Result<Event, ErrorCode> {
             EventBody::ShareImported(ShareImportedView { code, fingerprint })
         }
         "error" => {
-            fields.deny_unknown(&["code"])?;
+            fields.deny_unknown(&["code", "contact_id"])?;
             let code = ErrorCode::from_code(&fields.take_string("code")?)
                 .ok_or(ErrorCode::InvalidField)?;
-            EventBody::Error(code)
+            match fields.take("contact_id") {
+                None => EventBody::Error(code),
+                Some(value) => EventBody::ContactError {
+                    code,
+                    contact_id: ContactId::from_string(string_item(value)?)?,
+                },
+            }
         }
         _ => return Err(ErrorCode::UnknownEvent),
     };
@@ -318,6 +385,67 @@ fn parse_rotation_groups(items: Vec<WireValue>) -> Result<Vec<RotationGroupView>
     Ok(groups)
 }
 
+fn parse_rotations(items: Vec<WireValue>) -> Result<Vec<RotationStateView>, ErrorCode> {
+    if items.len() > MAX_ROTATIONS {
+        return Err(ErrorCode::LimitExceeded);
+    }
+    let mut rotations = Vec::with_capacity(items.len());
+    for item in items {
+        let mut fields = Fields::new(item)?;
+        fields.deny_unknown(&[
+            "rotation_id",
+            "address_id",
+            "window_end",
+            "source_state",
+            "groups",
+        ])?;
+        let rotation_id = RotationId::from_string(fields.take_string("rotation_id")?)?;
+        let address_id = AddressId::from_string(fields.take_string("address_id")?)?;
+        let window_end: u64 = fields
+            .take_string("window_end")?
+            .parse()
+            .map_err(|_| ErrorCode::InvalidField)?;
+        let source_state = AddressState::from_code(&fields.take_string("source_state")?)
+            .ok_or(ErrorCode::InvalidField)?;
+        let mut groups = Vec::new();
+        for group in fields.take_array("groups")? {
+            groups.push(parse_group_state(group)?);
+        }
+        rotations.push(RotationStateView {
+            rotation_id,
+            address_id,
+            window_end,
+            source_state,
+            groups,
+        });
+    }
+    Ok(rotations)
+}
+
+fn parse_group_state(item: WireValue) -> Result<RotationGroupStateView, ErrorCode> {
+    let mut fields = Fields::new(item)?;
+    fields.deny_unknown(&["address_id", "state", "contacts"])?;
+    let address_id = AddressId::from_string(fields.take_string("address_id")?)?;
+    let state =
+        AddressState::from_code(&fields.take_string("state")?).ok_or(ErrorCode::InvalidField)?;
+    let mut contacts = Vec::new();
+    for member in fields.take_array("contacts")? {
+        let mut fields = Fields::new(member)?;
+        fields.deny_unknown(&["contact_id", "name", "progress"])?;
+        contacts.push(RotationMemberView {
+            contact_id: ContactId::from_string(fields.take_string("contact_id")?)?,
+            name: parse_display_name(&fields.take_string("name")?)?,
+            progress: RotationProgress::from_code(&fields.take_string("progress")?)
+                .ok_or(ErrorCode::InvalidField)?,
+        });
+    }
+    Ok(RotationGroupStateView {
+        address_id,
+        state,
+        contacts,
+    })
+}
+
 fn parse_rotation_warnings(items: Vec<WireValue>) -> Result<Vec<RotationWarning>, ErrorCode> {
     if items.len() > MAX_ROTATION_WARNINGS {
         return Err(ErrorCode::LimitExceeded);
@@ -372,10 +500,20 @@ pub(crate) fn validate_event(event: &Event) -> Result<(), ErrorCode> {
                 }
             }
         }
-        EventBody::MessageState(_)
+        EventBody::Rotations(view) => {
+            let groups = || view.items.iter().flat_map(|item| &item.groups);
+            let contacts: usize = groups().map(|group| group.contacts.len()).sum();
+            if view.items.len() > MAX_ROTATIONS || contacts > MAX_CONTACTS {
+                return Err(ErrorCode::LimitExceeded);
+            }
+        }
+        EventBody::ContactMoved(_)
+        | EventBody::ContactFollowed(_)
+        | EventBody::MessageState(_)
         | EventBody::ShareCode(_)
         | EventBody::ShareImported(_)
-        | EventBody::Error(_) => {}
+        | EventBody::Error(_)
+        | EventBody::ContactError { .. } => {}
     }
     Ok(())
 }

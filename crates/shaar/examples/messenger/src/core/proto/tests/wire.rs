@@ -1,8 +1,10 @@
 use crate::core::proto::{
-    CARD_BYTES, Frame, Hello, IdentityCard, MAX_DISPLAY_NAME_BYTES, MAX_FRAME_BYTES, MessageId,
-    MessageText, PROTOCOL_VERSION, ProtocolError, TEXT_MAX_BYTES, TextMessage, TimestampHint,
+    CARD_BYTES, Conversation, ConversationError, ConversationEvent, Frame, Hello, IdentityCard,
+    MAX_DISPLAY_NAME_BYTES, MAX_FRAME_BYTES, MessageId, MessageText, PROTOCOL_VERSION,
+    ProtocolError, TEXT_MAX_BYTES, TextMessage, TimestampHint,
 };
 use crate::core::{DisplayName, DisplayNameError};
+use shaar::identity::Identity;
 use shaar::{PeerKey, Signature};
 
 /// RFC 8032 section 7.1 test 1 public key (a public test vector, not a secret).
@@ -366,4 +368,68 @@ fn errors_do_not_echo_rejected_input() {
     let error = MessageText::new("SECRET\rVALUE").expect_err("raw control is refused");
     assert_eq!(error, ProtocolError::TextControl);
     assert!(!error.to_string().contains("SECRET"));
+}
+
+#[test]
+fn key_change_is_written_by_hand_and_known_only_with_the_optional_bit() {
+    let bytes: Vec<u8> = vec![0x01, 0x86];
+    assert_eq!(
+        Frame::KeyChange.encode().expect("key change encodes"),
+        bytes
+    );
+    assert_eq!(Frame::decode(&bytes), Ok(Some(Frame::KeyChange)));
+    assert_eq!(
+        Frame::decode(&[0x01, 0x06]),
+        Err(ProtocolError::UnknownRequiredKind)
+    );
+    assert_eq!(
+        Frame::decode(&[0x01, 0x86, 0x00]),
+        Err(ProtocolError::TrailingBytes)
+    );
+}
+
+#[test]
+fn key_change_is_queued_once_and_reported_a_bounded_number_of_times_a_stream() {
+    let (id_a, id_b) = (identity(1), identity(2));
+    let (key_a, key_b) = (PeerKey::of(&id_a), PeerKey::of(&id_b));
+    let name = DisplayName::new("Ada").expect("name");
+    let mut a = Conversation::new(&id_a, name.clone(), key_b);
+    let mut b = Conversation::new(&id_b, name, key_a);
+    a.key_change();
+    assert_eq!(a.next_outbound(), None, "nothing without a stream");
+
+    for _ in 0..2 {
+        a.connect().expect("A connects");
+        b.connect().expect("B connects");
+        let hello = a.next_outbound().expect("A's hello");
+        b.receive(hello).expect("B takes the hello");
+        a.key_change();
+        a.key_change();
+        assert_eq!(a.next_outbound(), Some(Frame::KeyChange));
+        assert_eq!(a.next_outbound(), None, "one while it waited");
+        let reported = (0..100)
+            .filter_map(|_| b.receive(Frame::KeyChange).expect("accepted"))
+            .collect::<Vec<_>>();
+        assert_eq!(reported, vec![ConversationEvent::KeyChange; 8]);
+        a.disconnect();
+        b.disconnect();
+    }
+}
+
+#[test]
+fn key_change_before_hello_ends_the_conversation() {
+    let (id_a, id_b) = (identity(3), identity(4));
+    let name = DisplayName::new("Ada").expect("name");
+    let mut a = Conversation::new(&id_a, name, PeerKey::of(&id_b));
+    a.connect().expect("A connects");
+    assert_eq!(
+        a.receive(Frame::KeyChange),
+        Err(ConversationError::UnexpectedFrame)
+    );
+}
+
+fn identity(tag: u8) -> Identity {
+    let mut seed = [tag; 32];
+    seed[..4].copy_from_slice(b"pStK");
+    Identity::from_seed(seed)
 }

@@ -27,7 +27,7 @@ use tokio::task::{JoinError, JoinSet};
 use tokio::time::{Instant, sleep_until};
 
 use self::addresses::Lifecycle;
-use self::contacts::ContactsState;
+use self::contacts::{ContactsState, Follows, KeyChanges};
 use self::messages::MessagesState;
 use self::output::{Output, Reply, Ticket};
 use self::sessions::{GOODBYE_BOUND, SessionsState};
@@ -36,7 +36,7 @@ use super::data::{
     Clock, History, Journal, KeyStore, PicturePicker, Record, Revision, Saved, StoreError,
 };
 use super::link::Note;
-use super::net::{Inbound, Net};
+use super::net::{Inbound, Net, ViewChanges};
 use super::{INBOUND_QUEUE, MAX_GATED_EFFECTS, MAX_UNSAVED, NOTES_QUEUE, QrKeys};
 use crate::bridge::{Action, ErrorCode, decode_command};
 use crate::core::state::Model;
@@ -84,6 +84,8 @@ struct Owner<E: Env> {
     /// Effects in the order of their revisions.
     gate: VecDeque<(Revision, Effect<E>)>,
     lifecycle: Lifecycle<E::Net>,
+    changes: KeyChanges,
+    follows: Follows,
     contacts: ContactsState,
     share: ShareState<E::Picker>,
     messages: MessagesState<E::Clock>,
@@ -109,11 +111,23 @@ pub(super) async fn run<N: Net, K: KeyStore, J: Journal, P: PicturePicker, C: Cl
     };
     let seams = (net, keys, journal, picker, clock);
     let mut owner = Owner::new(seams, inbound_sender, note_sender, qr);
+    // Before the loaded model starts any host; with no saved state none is started.
+    if let Ok(found) = &saved {
+        let model = found.model.as_ref();
+        let expected = model.is_some_and(|model| model.rotations_expected);
+        owner.open_rotations(expected).await;
+    }
+    // Watched before the load reads the view, so that no change is missed.
+    let mut views = owner.changes.watch();
     owner.load(saved);
     loop {
         let saved = *durable.borrow();
         owner.release_gate(saved);
-        let due: Option<Instant> = owner.sessions.next_due();
+        let sessions: Option<Instant> = owner.sessions.next_due();
+        let due = [sessions, owner.changes.next_due(), owner.follows.next_due()]
+            .into_iter()
+            .flatten()
+            .min();
         // Not stopped by the journal: a block or a removal is always read.
         let reads = owner.output.accepts_input();
         tokio::select! {
@@ -134,8 +148,17 @@ pub(super) async fn run<N: Net, K: KeyStore, J: Journal, P: PicturePicker, C: Cl
             }
             Some(arrived) = inbound.recv() => owner.admit(arrived),
             Some(note) = notes.recv() => owner.on_note(note),
+            changed = next_view(&mut views), if views.is_some() => {
+                if changed {
+                    owner.rotations_changed();
+                } else {
+                    views = None;
+                }
+            }
             () = sleep_until(due.unwrap_or_else(Instant::now)), if due.is_some() => {
                 owner.on_due();
+                owner.on_key_due();
+                owner.on_follow_due();
             }
             command = input.recv(), if reads => match command {
                 Some(text) if !sink.is_closed() => owner.command(&text),
@@ -151,6 +174,16 @@ pub(super) async fn run<N: Net, K: KeyStore, J: Journal, P: PicturePicker, C: Cl
     journal.finish().await;
 }
 
+/// The next change of the rotations; `false` when no further one can come.
+///
+/// cancel-safe: YES.
+async fn next_view(views: &mut Option<ViewChanges>) -> bool {
+    match views {
+        Some(views) => views.changed().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Whether a command takes on something new to save. A stop, a pause, a block, a removal
 /// and what only reads or marks are never refused.
 fn adds(action: &Action) -> bool {
@@ -164,6 +197,8 @@ fn adds(action: &Action) -> bool {
             | Action::ContactRename { .. }
             | Action::ContactAccept { .. }
             | Action::SendText { .. }
+            | Action::RotationStart { .. }
+            | Action::RotationLetBack { .. }
     )
 }
 
@@ -200,6 +235,8 @@ impl<N: Net, K: KeyStore, J: Journal, P: PicturePicker, C: Clock> Owner<(N, K, J
             calls: JoinSet::new(),
             gate: VecDeque::new(),
             lifecycle: Lifecycle::new(net, inbound),
+            changes: KeyChanges::default(),
+            follows: Follows::default(),
             contacts,
             share: ShareState::new(picker),
             messages: MessagesState::new(clock),
@@ -223,6 +260,8 @@ impl<E: Env> Owner<E> {
         let keys = self.model.addresses();
         self.qr
             .send_modify(|qr| qr.extend(keys.map(|address| (address.id(), address.key()))));
+        // Before any host starts: what the journal says moved or was cut is applied.
+        self.rotations_changed();
         self.resume_addresses();
     }
 
@@ -264,7 +303,10 @@ impl<E: Env> Owner<E> {
                 address_id,
                 contact_id,
                 name,
-            } => self.rename_contact(ticket, &address_id, &contact_id, name),
+            } => {
+                let address_id = self.meant(address_id, &contact_id);
+                self.rename_contact(ticket, &address_id, &contact_id, name);
+            }
             Action::ContactAccept {
                 address_id,
                 contact_id,
@@ -272,32 +314,64 @@ impl<E: Env> Owner<E> {
             Action::ContactBlock {
                 address_id,
                 contact_id,
-            } => self.block_contact(ticket, &address_id, &contact_id),
+            } => {
+                let address_id = self.meant(address_id, &contact_id);
+                self.block_contact(ticket, &address_id, &contact_id);
+            }
             Action::ContactRemove {
                 address_id,
                 contact_id,
-            } => self.remove_contact(ticket, &address_id, &contact_id),
+            } => {
+                let address_id = self.meant(address_id, &contact_id);
+                self.remove_contact(ticket, &address_id, &contact_id);
+            }
             Action::ConversationPage {
                 address_id,
                 contact_id,
                 before,
-            } => self.conversation_page(ticket, &address_id, &contact_id, before),
+            } => {
+                let address_id = self.meant(address_id, &contact_id);
+                self.conversation_page(ticket, &address_id, &contact_id, before);
+            }
             Action::ConversationRead {
                 address_id,
                 contact_id,
                 message_id,
-            } => self.conversation_read(ticket, &address_id, &contact_id, &message_id),
+            } => {
+                let address_id = self.meant(address_id, &contact_id);
+                self.conversation_read(ticket, &address_id, &contact_id, &message_id);
+            }
             Action::SendText {
                 address_id,
                 contact_id,
                 message_id,
                 text,
-            } => self.send_text(ticket, &address_id, &contact_id, &message_id, text),
+            } => {
+                let address_id = self.meant(address_id, &contact_id);
+                self.send_text(ticket, &address_id, &contact_id, &message_id, text);
+            }
             Action::RotationPreview {
                 address_id,
                 chosen,
                 grouping,
             } => self.preview_rotation(ticket, &address_id, chosen, grouping),
+            Action::RotationStart {
+                address_id,
+                chosen,
+                grouping,
+            } => self.start_rotation(ticket, &address_id, chosen, grouping),
+            Action::RotationCancel {
+                rotation_id,
+                contact_ids,
+            } => self.cancel_rotation(ticket, &rotation_id, &contact_ids),
+            Action::RotationRetire {
+                rotation_id,
+                contact_id,
+            } => self.retire_contact(ticket, &rotation_id, &contact_id),
+            Action::RotationLetBack {
+                address_id,
+                contact_id,
+            } => self.let_back(ticket, &address_id, &contact_id),
         }
     }
 
@@ -305,6 +379,7 @@ impl<E: Env> Owner<E> {
     fn page_ready(&mut self, ticket: Ticket) {
         let addresses = self.model.addresses().map(|address| address.id());
         self.output.contacts.extend(addresses);
+        self.output.rotations = self.changes.open();
         self.output.reply(ticket, Reply::Addresses);
     }
 
@@ -404,6 +479,7 @@ impl<E: Env> Owner<E> {
     ) -> E::Journal {
         self.share.stop();
         self.sessions.stop();
+        self.changes.stop();
         self.stop_addresses();
         let mut cut_at = Some(Instant::now() + GOODBYE_BOUND);
         loop {
@@ -418,6 +494,11 @@ impl<E: Env> Owner<E> {
             if self.calls.is_empty() && self.gate.is_empty() && self.revision == revision {
                 break;
             }
+        }
+        // Every call and host is gone. The rotation journal lets go of its files, and of
+        // the state folder, before the store's journal ends.
+        if let Some(rotations) = self.changes.journal.take() {
+            rotations.close().await;
         }
         self.journal
     }

@@ -147,6 +147,14 @@ record per live address; redirecting contacts per address 64/256; contacts per r
   walkthrough and one table of bounds) are written, not yet run. With them a Direct lane whose session was closed
   as denied ends, answers the denial and is rebuilt by the next open. L9e (a registry that hands out dialing
   addresses) is dropped (2026-12-22): one `Peer` per address covers it, and it advances no scenario step.
+- Messenger key change (2026-12-22), written with both sides: the changing side and the contact that follows.
+  Changes from the first design, each found by review: the offered key is a saved pending target, not admitted or
+  attributed, until the move is accepted or the new key greets (admitting it first let a contact name another
+  person's key); only the old key's own word drops a saved offer; the earlier keys of a contact go after the first
+  success by the new one; a contact that is let back gets its open offer again, since the SDK drops the offer of a
+  removed key; there is no let back for a contact that has moved. Remaining: an accepted contact can still name a
+  key whose owner also admits us (a countersignature of the target is a later protocol change), and the SDK has no
+  call to lift one cut entry of a rotation or to restore the moved mark of a key that was removed and allowed again.
 - L5 was split (2026-12-22) into L5a, DELIVERED: the process-wide key lease (one live facade Server per key in the
   process, `AddressError::KeyInUse` refused before any bind, generation claim or budget side effect, released by the role
   task tail before `wait()`/`shutdown()` return, also on failed/dropped/panicked starts) and L5b: the thin

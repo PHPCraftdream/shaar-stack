@@ -19,6 +19,7 @@
 mod file;
 mod owner;
 mod record;
+mod seal;
 #[cfg(test)]
 mod tests;
 
@@ -27,9 +28,12 @@ use std::fmt;
 
 use record::{Group, Hex, MAX_ENTRIES, MAX_ROTATIONS, MemberState, Rotation};
 
-pub(super) use file::{FileError, SystemDisk};
+pub(super) use file::{FileError, JournalAt, SystemDisk};
 pub(super) use owner::{EffectError, Effects, JournalHandle, QUEUE, RunError};
 pub(super) use record::{Journal, JournalError, RotationId};
+pub use seal::JournalSeal;
+#[cfg(test)]
+pub(super) use seal::ToySeal;
 
 use crate::identity::PeerKey;
 use crate::network::{RotationOffer, RotationPhase};

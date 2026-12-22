@@ -120,6 +120,7 @@ fn session(owner: &mut Owner<Seams>, room: usize) -> mpsc::Receiver<DriverComman
     let (commands, inbox) = mpsc::channel(room);
     owner.sessions.talk(BOB, HOME).session = Some(Session {
         epoch: 1,
+        address: HOME,
         commands,
         cut: None,
         peer: PeerKey::of(&identity(0x72)),

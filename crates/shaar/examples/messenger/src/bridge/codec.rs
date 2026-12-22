@@ -10,8 +10,8 @@ use crate::bridge::ErrorCode;
 use crate::bridge::commands::{Command, command_from_wire, validate_action};
 use crate::bridge::events::{Event, EventBody, event_from_wire, validate_event};
 
-/// Maximum encoded message size in both directions: 64 KiB. Only the contacts snapshot
-/// has a bound of its own, [`MAX_CONTACTS_MESSAGE_BYTES`].
+/// Maximum encoded message size in both directions: 64 KiB. Only the contacts and
+/// rotations snapshots have a bound of their own, [`MAX_CONTACTS_MESSAGE_BYTES`].
 pub const MAX_MESSAGE_BYTES: usize = 65_536;
 /// Maximum encoded size of the contacts snapshot: 384 KiB. All 256 contacts of an address
 /// with the longest fields, every character escaped, take 326 584 bytes.
@@ -37,7 +37,7 @@ pub fn encode_command(command: &Command) -> Result<String, ErrorCode> {
 /// Decode one event text.
 pub fn decode_event(text: &str) -> Result<Event, ErrorCode> {
     let value = parse_message(text, MAX_CONTACTS_MESSAGE_BYTES)?;
-    if text.len() > MAX_MESSAGE_BYTES && !is_contacts(&value) {
+    if text.len() > MAX_MESSAGE_BYTES && !is_snapshot(&value) {
         return Err(ErrorCode::MessageTooLarge);
     }
     event_from_wire(value)
@@ -47,18 +47,21 @@ pub fn decode_event(text: &str) -> Result<Event, ErrorCode> {
 pub fn encode_event(event: &Event) -> Result<String, ErrorCode> {
     validate_event(event)?;
     let limit = match event.body {
-        EventBody::Contacts(_) => MAX_CONTACTS_MESSAGE_BYTES,
+        EventBody::Contacts(_) | EventBody::Rotations(_) => MAX_CONTACTS_MESSAGE_BYTES,
         _ => MAX_MESSAGE_BYTES,
     };
     encode_value(event, limit)
 }
 
-/// Whether a message claims to be the one kind with the larger bound.
-fn is_contacts(value: &WireValue) -> bool {
+/// Whether a message claims to be a kind with the larger bound.
+fn is_snapshot(value: &WireValue) -> bool {
     let WireValue::Object(entries) = value else {
         return false;
     };
-    matches!(entries.get("type"), Some(WireValue::String(kind)) if kind == "contacts")
+    matches!(
+        entries.get("type"),
+        Some(WireValue::String(kind)) if kind == "contacts" || kind == "rotations"
+    )
 }
 
 /// Escape JSON text for embedding in a script context.

@@ -83,12 +83,8 @@ fn removing_the_current_or_an_unknown_key_is_refused() {
         ModelError::UnknownContact(cid(7))
     );
     accept(&mut model, cid(1));
+    // A redirected contact may change its keys.
     step(&mut model, Command::BeginRedirect { contact: cid(1) });
-    assert_eq!(
-        refuse(&mut model, remove(2)),
-        ModelError::PhaseConflict(cid(1))
-    );
-    step(&mut model, Command::CancelRedirect { contact: cid(1) });
     assert_eq!(
         model.apply(remove(2)),
         Ok(vec![Change::ContactKeyRemoved {

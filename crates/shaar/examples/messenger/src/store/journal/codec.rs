@@ -18,10 +18,10 @@ use super::{CodecError, FRAME_BYTES, MAX_FRAME_CHANGES, PAD_BYTES, PART_BYTES};
 use crate::bridge::MessageDirection;
 use crate::core::contacts::{
     ContactId, ContactPhase, ContactSnapshot, ConversationId, KEY_LABEL_MAX, KeyLabel,
-    MAX_KEYS_PER_CONTACT, TrustState,
+    MAX_KEYS_PER_CONTACT, Offered, TrustState,
 };
 use crate::core::proto::{MessageId, MessageText, TEXT_MAX_BYTES, check_text};
-use crate::core::state::{AddressId, AddressSnapshot, RunState};
+use crate::core::state::{AddressId, AddressSnapshot, CutMark, CutState, RunState};
 use crate::core::{DISPLAY_NAME_MAX, DisplayName};
 use crate::runtime::data::{DeliveryState, Entry, Record};
 
@@ -80,6 +80,18 @@ impl<'de: 'a, 'a, const MAX: usize> Deserialize<'de> for Text<'a, MAX> {
 
 /// A list of at most `MAX` items.
 pub(super) struct Seq<T, const MAX: usize>(pub(super) Vec<T>);
+
+impl<T, const MAX: usize> Default for Seq<T, MAX> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<T, const MAX: usize> Seq<T, MAX> {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
 
 impl<T: Serialize, const MAX: usize> Serialize for Seq<T, MAX> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -177,6 +189,7 @@ macro_rules! disk_enum {
 disk_enum!(Wanted for RunState { Running, Paused, Stopped });
 disk_enum!(Trust for TrustState { Pending, Accepted, Blocked });
 disk_enum!(Phase for ContactPhase { Active, Redirecting });
+disk_enum!(Mark for CutState { Cut, LetBack });
 disk_enum!(Direction for MessageDirection { Incoming, Outgoing });
 disk_enum!(Delivery for DeliveryState { Queued, Failed, Delivered, Read });
 
@@ -211,6 +224,32 @@ pub(super) struct Contact<'a> {
     current: Key,
     trust: Trust,
     phase: Phase,
+    #[serde(default, skip_serializing_if = "Seq::is_empty")]
+    spent: Seq<Key, MAX_KEYS_PER_CONTACT>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    offered: Option<Offer>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Offer {
+    target: Key,
+    asker: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Cut {
+    address: u64,
+    key: Key,
+    state: Mark,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Uncut {
+    address: u64,
+    key: Key,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -242,6 +281,9 @@ pub(super) enum Op<'a> {
     AddressRemove(u64),
     ContactPut(#[serde(borrow)] Contact<'a>),
     ContactRemove(u64),
+    CutPut(Cut),
+    CutRemove(Uncut),
+    RotationsExpected(bool),
     RemovedKey(#[serde(borrow)] Text<'a, KEY_LABEL_MAX>),
     Appended(#[serde(borrow)] Appended<'a>),
     State(Advanced),
@@ -273,6 +315,19 @@ impl<'a> Op<'a> {
             current: Key(contact.current),
             trust: contact.trust.into(),
             phase: contact.phase.into(),
+            spent: Seq(contact.spent.iter().copied().map(Key).collect()),
+            offered: contact.offered.map(|offered| Offer {
+                target: Key(offered.target),
+                asker: offered.asker.get(),
+            }),
+        })
+    }
+
+    pub(super) fn cut(mark: CutMark) -> Self {
+        Self::CutPut(Cut {
+            address: mark.address.get(),
+            key: Key(mark.key),
+            state: mark.state.into(),
         })
     }
 
@@ -317,8 +372,20 @@ impl<'a> Op<'a> {
                 current: contact.current.0,
                 trust: contact.trust.into(),
                 phase: contact.phase.into(),
+                spent: contact.spent.0.into_iter().map(|key| key.0).collect(),
+                offered: contact.offered.map(|offered| Offered {
+                    target: offered.target.0,
+                    asker: AddressId::new(offered.asker),
+                }),
             }),
             Self::ContactRemove(id) => Change::ContactRemove(ContactId::new(id)),
+            Self::CutPut(cut) => Change::CutPut(CutMark {
+                address: AddressId::new(cut.address),
+                key: cut.key.0,
+                state: cut.state.into(),
+            }),
+            Self::CutRemove(gone) => Change::CutRemove(AddressId::new(gone.address), gone.key.0),
+            Self::RotationsExpected(expected) => Change::RotationsExpected(expected),
             Self::RemovedKey(label) => Change::RemovedKey(key_label(&label.0)?),
             Self::Appended(appended) => {
                 check_text(&appended.text.0).map_err(|_| CodecError::Malformed)?;
@@ -352,6 +419,12 @@ impl<'a> From<&'a Change> for Op<'a> {
             Change::AddressRemove(id) => Self::AddressRemove(id.get()),
             Change::ContactPut(contact) => Self::contact(contact),
             Change::ContactRemove(id) => Self::ContactRemove(id.get()),
+            Change::CutPut(mark) => Self::cut(*mark),
+            Change::CutRemove(address, key) => Self::CutRemove(Uncut {
+                address: address.get(),
+                key: Key(*key),
+            }),
+            Change::RotationsExpected(expected) => Self::RotationsExpected(*expected),
             Change::RemovedKey(label) => Self::removed_key(label),
             Change::History(record) => match record {
                 Record::Appended(conversation, entry) => Self::appended(*conversation, entry),
@@ -391,6 +464,8 @@ pub(super) struct Counts {
     pub(super) model: bool,
     pub(super) addresses: usize,
     pub(super) contacts: usize,
+    pub(super) cuts: usize,
+    pub(super) rotations_expected: bool,
     pub(super) removed_keys: usize,
     pub(super) messages: usize,
 }

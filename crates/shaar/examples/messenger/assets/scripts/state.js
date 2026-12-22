@@ -1,5 +1,29 @@
 import { post, request } from './bridge.js';
 
+/* The names of the key-change messages of the bridge live here and in the `case` labels
+   of `applyEvent`. The screens see only the values on the right of these tables. */
+export const rotationIntent = {
+  start: (addressId, chosen, grouping) => ({ cmd: 'rotation_start', address_id: addressId, chosen, grouping }),
+  cancel: (rotationId, contactIds) => ({ cmd: 'rotation_cancel', rotation_id: rotationId, contact_ids: contactIds }),
+  retire: (rotationId, contactId) => ({ cmd: 'rotation_retire', rotation_id: rotationId, contact_id: contactId }),
+  letBack: (addressId, contactId) => ({ cmd: 'rotation_let_back', address_id: addressId, contact_id: contactId }),
+};
+export const NO_ROOM_CODE = 'too_many_running';
+export const KEPT_OUT_CODE = 'contact_kept_out';
+const PHASES = {
+  planned: 'preparing',
+  offered: 'offered',
+  moved: 'moved',
+  window_closed: 'window_closed',
+  cancelled: 'cancelled',
+  cut: 'retired',
+  moved_cut: 'moved_retired',
+};
+const DOWN_STATES = { paused: 'paused', stopping: 'stopped', stopped: 'stopped', failed: 'stopped' };
+const FOLLOW_RESULTS = { followed: 'followed', refused_other_contact: 'refused', failed: 'failed' };
+const WIRE_ID = /^[A-Za-z0-9._:-]{1,64}$/;
+const MAX_FOLLOWS = 8;
+
 const listeners = new Set();
 /* The messages already reported as seen, oldest first. */
 const MAX_REPORTED = 4096;
@@ -25,6 +49,9 @@ const state = {
     status: 'idle',
     error: null,
   },
+  rotationStart: { addressId: null, status: 'idle', code: null },
+  rotations: [],
+  follows: [],
   notice: null,
 };
 
@@ -80,6 +107,25 @@ export function setRotation(rotation) {
   notify();
 }
 
+export function setRotationStart(rotationStart) {
+  state.rotationStart = rotationStart;
+  notify();
+}
+
+export function dismissFollow(follow) {
+  state.follows = state.follows.filter((item) => item !== follow);
+  notify();
+}
+
+/* What makes the shell build a new screen. A conversation whose contact moved to another
+   address keeps its identity, so its screen and draft stay. */
+export function screenIdentity(value) {
+  const params = value.routeParams || {};
+  if (value.route === 'share') return 'share:' + (params.addressId || '');
+  if (value.route !== 'conversation') return value.route;
+  return 'conversation:' + (params.view || (params.addressId || '') + ':' + (params.contactId || ''));
+}
+
 export function dismissNotice() {
   state.notice = null;
   notify();
@@ -132,9 +178,12 @@ export function loadConversation(addressId, contactId, before) {
   const key = addressId + ':' + contactId;
   const intent = { cmd: 'conversation_page', address_id: addressId, contact_id: contactId };
   if (before) intent.before = before;
+  const cached = Boolean(state.conversations[key]);
   setConversation(key, { loadingOlder: Boolean(before), error: null });
   return request(intent).then((event) => {
     if (event.type !== 'conversation') throw new Error('unexpected answer');
+    // The contact moved away meanwhile: the old conversation must not come back.
+    if (cached && !state.conversations[key]) return;
     if (before) addOlderPage(key, before, event);
     else applyEvent(event);
     setConversation(key, { loadingOlder: false });
@@ -250,6 +299,16 @@ export function applyEvent(event) {
       notify();
       return true;
     }
+    case 'rotations':
+      state.rotations = rotationsOf(event.items);
+      notify();
+      return true;
+    case 'contact_moved':
+      moveContact(event.from_address_id, event.to_address_id, event.contact_id);
+      return true;
+    case 'contact_followed':
+      addFollow(event.address_id, event.contact_id, lookup(FOLLOW_RESULTS, event.result));
+      return true;
     case 'share_code':
       state.share = {
         addressId: event.address_id,
@@ -277,6 +336,103 @@ export function applyEvent(event) {
     default:
       return false;
   }
+}
+
+function isId(value) {
+  return typeof value === 'string' && WIRE_ID.test(value);
+}
+
+function lookup(table, name) {
+  return Object.prototype.hasOwnProperty.call(table, name) ? table[name] : null;
+}
+
+function records(value) {
+  return Array.isArray(value) ? value.filter((item) => item && typeof item === 'object') : [];
+}
+
+/* Unix seconds from a number or its decimal text; milliseconds are told by their size. */
+function secondsOf(value) {
+  const number = Number(value);
+  if (!Number.isFinite(number) || number <= 0) return null;
+  return number > 1e11 ? Math.floor(number / 1000) : number;
+}
+
+/* An entry without usable ids is left out: nothing could be asked about it. */
+function rotationsOf(items) {
+  return records(items)
+    .filter((item) => isId(item.rotation_id) && isId(item.address_id))
+    .map((item) => ({
+      id: item.rotation_id,
+      addressId: item.address_id,
+      windowEnd: secondsOf(item.window_end),
+      sourceDown: lookup(DOWN_STATES, item.source_state),
+      groups: records(item.groups).map((group) => ({
+        addressId: isId(group.address_id) ? group.address_id : null,
+        down: lookup(DOWN_STATES, group.state) !== null,
+        contacts: records(group.contacts)
+          .filter((contact) => isId(contact.contact_id))
+          .map((contact) => ({
+            id: contact.contact_id,
+            name: typeof contact.name === 'string' ? contact.name : '',
+            phase: lookup(PHASES, contact.progress) || 'unknown',
+          })),
+      })),
+    }));
+}
+
+function addFollow(addressId, contactId, result) {
+  if (!result || !isId(addressId) || !isId(contactId)) return;
+  const others = state.follows.filter((item) => item.addressId !== addressId || item.contactId !== contactId);
+  state.follows = others.concat({ addressId, contactId, result }).slice(-MAX_FOLLOWS);
+  notify();
+}
+
+/* The contact keeps its id and its history under the new address. */
+function moveContact(from, to, contactId) {
+  if (!isId(from) || !isId(to) || !isId(contactId) || from === to) return;
+  moveContactRow(from, to, contactId);
+  const fromKey = from + ':' + contactId;
+  moveConversation(fromKey, to + ':' + contactId, to);
+  const params = state.routeParams || {};
+  if (state.route === 'conversation' && params.addressId === from && params.contactId === contactId) {
+    state.routeParams = { addressId: to, contactId, view: params.view || fromKey, movedFrom: fromKey };
+    state.selectedAddressId = to;
+  }
+  notify();
+}
+
+/* Until the core's snapshots arrive, the contact is already listed where it now is. */
+function moveContactRow(from, to, contactId) {
+  const source = state.contacts[from];
+  const found = source ? source.items.find((contact) => contact.id === contactId) : null;
+  if (!found) return;
+  const rest = source.items.filter((contact) => contact.id !== contactId);
+  const next = Object.assign({}, state.contacts, { [from]: Object.assign({}, source, { items: rest }) });
+  const target = state.contacts[to] || { status: 'ready', items: [], error: null };
+  if (!target.items.some((contact) => contact.id === contactId)) {
+    const moved = Object.assign({}, found, { state: 'active' });
+    next[to] = Object.assign({}, target, { items: target.items.concat(moved) });
+  }
+  state.contacts = next;
+}
+
+function moveConversation(fromKey, toKey, to) {
+  const old = state.conversations[fromKey];
+  if (!old) return;
+  const there = state.conversations[toKey];
+  let entry = Object.assign({}, old, { key: toKey, addressId: to, loadingOlder: false });
+  if (there && there.messages.length > 0) {
+    const known = new Set(old.messages.map((message) => message.id));
+    if (there.messages.some((message) => known.has(message.id))) {
+      entry.messages = mergeMessages(old.messages, there.messages);
+      entry.status = 'ready';
+    } else {
+      entry = there;
+    }
+  }
+  const next = Object.assign({}, state.conversations, { [toKey]: entry });
+  delete next[fromKey];
+  state.conversations = next;
 }
 
 function rebuildIndex(indexOf, list, from) {

@@ -10,7 +10,7 @@ use super::super::{GroupFailure, RotationStage, RotatorError};
 use super::*;
 use crate::startup::resources::maintain::MaintenanceCommand;
 use crate::startup::resources::{PublicationControl, PublicationControlError};
-use crate::{ControlError, PublicationFailure};
+use crate::{ControlError, PublicationFailure, ServingState};
 
 const WINDOW: Duration = Duration::from_secs(600);
 
@@ -201,6 +201,120 @@ async fn a_publication_that_never_answers_ends_the_gate_at_its_bound() {
         status(&rotator, id).groups[0].failure,
         Some(GroupFailure::Timeout)
     );
+    assert_eq!(bench.source.offer_to(A), None);
+    rotator.close().await;
+}
+
+/// The gate's answer for a target that a call of `pause` holds.
+const HELD: GroupFailure = GroupFailure::Gate(ControlError::State(ServingState::Paused));
+
+/// A target started paused: no call has paused it.
+fn born_paused(tag: u16) -> Fake {
+    let table = Allowlist::live(&[], 64, key(tag), None).expect("table builds");
+    let cell = ControlCell::paused(AdmissionGate::closed(), table.clone());
+    let cell = Arc::new(cell);
+    Fake {
+        key: key(tag),
+        table,
+        control: ServerControl::from_cell(Arc::clone(&cell)),
+        cell,
+    }
+}
+
+#[tokio::test]
+async fn a_target_that_was_only_started_paused_is_opened() {
+    let bench = Bench::new();
+    let target = born_paused(T0);
+    bench.script.answer(0, target.server());
+    let rotator = bench.open().await;
+    let id = rotator.begin(fresh(&[A]), WINDOW).await.expect("begun");
+    assert_eq!(rotator.advance(id).await, Ok(()));
+    assert_eq!(target.control.state(), ServingState::Serving);
+    assert!(bench.source.offer_to(A).is_some());
+    rotator.close().await;
+}
+
+#[tokio::test]
+async fn a_pause_of_a_paused_target_holds_it_until_a_resume() {
+    let bench = Bench::new();
+    let target = born_paused(T0);
+    bench.script.answer(0, target.server());
+    let rotator = bench.open().await;
+    let id = rotator.begin(fresh(&[A]), WINDOW).await.expect("begun");
+
+    target.control.pause().await.expect("paused already");
+    assert_eq!(rotator.advance(id).await, Err(RotatorError::Targets));
+    assert_eq!(status(&rotator, id).groups[0].failure, Some(HELD));
+    assert_eq!(target.control.state(), ServingState::Paused);
+    assert_eq!(bench.source.offer_to(A), None);
+
+    target.control.resume().await.expect("resumed");
+    assert_eq!(rotator.advance(id).await, Ok(()));
+    assert!(bench.source.offer_to(A).is_some());
+    rotator.close().await;
+}
+
+#[tokio::test]
+async fn a_pause_after_the_hosts_answer_is_not_undone_by_the_gate() {
+    let bench = Bench::new();
+    let target = Fake::new(T0, &[]);
+    bench.script.answer(0, target.server());
+    let rotator = bench.open().await;
+    let id = rotator.begin(fresh(&[A]), WINDOW).await.expect("begun");
+    let (entered, mut calls) = mpsc::unbounded_channel();
+    let release = Arc::new(Semaphore::new(0));
+    *bench.script.held.lock().expect("held") = Some((entered, Arc::clone(&release)));
+
+    let (done, ()) = tokio::join!(rotator.advance(id), async {
+        calls.recv().await.expect("the host is asked");
+        // The host has chosen its answer and not given it yet.
+        target.control.pause().await.expect("paused");
+        release.add_permits(1);
+    });
+    assert_eq!(done, Err(RotatorError::Targets));
+    assert_eq!(status(&rotator, id).groups[0].failure, Some(HELD));
+    assert_eq!(target.control.state(), ServingState::Paused);
+    assert!(!target.cell.admission_open());
+    assert_eq!(bench.source.offer_to(A), None);
+    rotator.close().await;
+}
+
+#[tokio::test]
+async fn a_pause_during_the_gates_publication_withdraws_the_record_again() {
+    let bench = Bench::new();
+    let target = Fake::new(T0, &[]);
+    let (commands, mut received) = mpsc::channel(4);
+    target
+        .cell
+        .install_publication(PublicationControl::from_commands(commands));
+    bench.script.answer(0, target.server());
+    let rotator = bench.open().await;
+    let id = rotator.begin(fresh(&[A]), WINDOW).await.expect("begun");
+
+    let (done, ()) = tokio::join!(rotator.advance(id), async {
+        let Some(MaintenanceCommand::Resume(published)) = received.recv().await else {
+            panic!("the gate publishes");
+        };
+        let ((), paused) = tokio::join!(
+            async {
+                let Some(MaintenanceCommand::Pause(withdrawn)) = received.recv().await else {
+                    panic!("the pause withdraws");
+                };
+                let _ = withdrawn.send(Ok(()));
+                // The publication still reports success: the gate does not rely on it.
+                let _ = published.send(Ok(()));
+                let Some(MaintenanceCommand::Pause(again)) = received.recv().await else {
+                    panic!("the gate withdraws again");
+                };
+                let _ = again.send(Ok(()));
+            },
+            target.control.pause()
+        );
+        paused.expect("paused");
+    });
+    assert_eq!(done, Err(RotatorError::Targets));
+    assert_eq!(status(&rotator, id).groups[0].failure, Some(HELD));
+    assert_eq!(target.control.state(), ServingState::Paused);
     assert_eq!(bench.source.offer_to(A), None);
     rotator.close().await;
 }

@@ -34,12 +34,13 @@ use self::host::{HostEffects, JournalLock};
 use self::view::Board;
 use super::desk::{Clock, unix_now};
 use super::run::{
-    EffectError, FileError, JournalError, JournalHandle, QUEUE, RunError, SystemDisk,
+    EffectError, FileError, JournalAt, JournalError, JournalHandle, QUEUE, RunError, SystemDisk,
 };
 use crate::identity::PeerKey;
 use crate::network::RotationOfferError;
 use crate::{AccessError, RotationPlan, ServerBuilder, SessionClose};
 
+pub use super::run::JournalSeal;
 pub use host::{RotationHost, TargetFailure, TargetRequest, TargetServer};
 pub use view::{
     ContactProgress, GroupFailure, GroupStatus, RotationStage, RotationStatus, RotationView,
@@ -195,29 +196,49 @@ impl fmt::Debug for Rotator {
 
 impl Rotator {
     /// Opens the journal at `path`, creating none until the first change, for the
-    /// Servers of `host`. An invalid file is refused and left as it is.
+    /// Servers of `host`. An invalid file, a sealed one included, is refused and
+    /// left as it is.
     /// cancel-safe: YES — a dropped call releases the file.
     pub async fn open(
         path: impl Into<PathBuf>,
         host: impl RotationHost,
     ) -> Result<Self, RotatorError> {
-        Self::with_clock(path.into(), Arc::new(host), Arc::new(unix_now)).await
+        let path: PathBuf = path.into();
+        Self::with_clock(path, Arc::new(host), Arc::new(unix_now)).await
+    }
+
+    /// [`Rotator::open`] for a journal that is sealed on disk: the file and the
+    /// staged `<file>.new` hold only what `seal` made, so no key can be read there
+    /// without it. A plain journal, one of another seal and a damaged file are
+    /// [`RotatorError::Content`] and left as they are; nothing converts a plain
+    /// journal. A seal that fails is a failed write: [`RotatorError::File`].
+    /// cancel-safe: YES — a dropped call releases the file.
+    pub async fn open_sealed(
+        path: impl Into<PathBuf>,
+        host: impl RotationHost,
+        seal: impl JournalSeal,
+    ) -> Result<Self, RotatorError> {
+        let at = JournalAt {
+            path: path.into(),
+            seal: Some(Arc::new(seal)),
+        };
+        Self::with_clock(at, Arc::new(host), Arc::new(unix_now)).await
     }
 
     async fn with_clock(
-        path: PathBuf,
+        at: impl Into<JournalAt>,
         host: Arc<dyn RotationHost>,
         clock: Clock,
     ) -> Result<Self, RotatorError> {
-        let locked = path.clone();
+        let at: JournalAt = at.into();
+        let locked = at.path.clone();
         let lock = tokio::task::spawn_blocking(move || JournalLock::take(&locked))
             .await
             .map_err(|_| RotatorError::File(io::ErrorKind::Other))??;
         let board = Arc::new(Board::new(host, Arc::clone(&clock)));
         let effects = HostEffects::new(Arc::clone(&board), lock);
         let (handle, task) =
-            JournalHandle::start(path, Arc::new(SystemDisk), Box::new(effects), clock, QUEUE)
-                .await?;
+            JournalHandle::start(at, Arc::new(SystemDisk), Box::new(effects), clock, QUEUE).await?;
         board.written(&handle.snapshot().await?);
         Ok(Self {
             handle,

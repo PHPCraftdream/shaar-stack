@@ -6,7 +6,6 @@
 
 use std::fmt;
 use std::io;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use tokio::sync::mpsc::error::TrySendError;
@@ -14,7 +13,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use super::super::desk::Clock;
-use super::file::{Disk, FileError, JournalFile, Step};
+use super::file::{Disk, FileError, JournalAt, JournalFile, Step};
 use super::record::{Journal, JournalError, MemberState, RotationId};
 use crate::identity::PeerKey;
 use crate::network::{RotationOffer, RotationOfferError};
@@ -159,13 +158,14 @@ impl JournalHandle {
     /// queue of `queue` commands, at least 1. The task ends once every handle and
     /// hook is dropped.
     pub(crate) async fn start(
-        path: PathBuf,
+        at: impl Into<JournalAt>,
         disk: Arc<dyn Disk>,
         effects: Box<dyn Effects>,
         clock: Clock,
         queue: usize,
     ) -> Result<(Self, JoinHandle<()>), FileError> {
-        let opened = tokio::task::spawn_blocking(move || JournalFile::open(path, disk)).await;
+        let at: JournalAt = at.into();
+        let opened = tokio::task::spawn_blocking(move || JournalFile::open(at, disk)).await;
         let (file, journal) =
             opened.map_err(|_| FileError::Io(Step::Read, io::ErrorKind::Other))??;
         let (commands, received) = mpsc::channel(queue);

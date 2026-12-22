@@ -213,6 +213,7 @@ fn every_refusal_has_its_own_message() {
     use JournalError::*;
     let all = [
         TooLarge,
+        Sealed,
         Malformed,
         Version,
         BadId,
