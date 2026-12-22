@@ -839,7 +839,8 @@ retry) and `Accepted` (the contact already moved; an offer never moves it back).
 The state lives in memory. After a restart, give each recorded rotation back with
 `ServerBuilder::restore_rotation(contact, offer, phase)`; the contact must be in the allow
 list. `remove_key` drops the rotation of the key, with either `SessionClose`, so removing and
-adding a key again resets it. `set_access(key, KeyAccess::Refused)` keeps it. A clock set
+adding a key again resets it (a `Rotator` puts its record back with `reapply`; written, not yet
+run). `set_access(key, KeyAccess::Refused)` keeps it. A clock set
 back does not fail a start: a restored offer whose window ends more than 30 days ahead is
 shortened to 30 days, and the window of a `Moved` contact is not looked at.
 
@@ -966,8 +967,26 @@ The calls:
   `remove_key` on the source, and kept out by `attach` at every later start. It does not concern
   the target: a contact that had moved is shown as `ContactProgress::MovedCut` and stays one of
   its target's contacts; one cut while only offered is `Cut`.
+- `lift_cut(id, contact).await` (written, not yet run) undoes the cut of one contact that was
+  only offered: its entry becomes `Cancelled`, `attach` keeps the key in the list again and
+  `begin` takes the contact for a new move, while the rest of the rotation, its moved contacts
+  included, stays as it is. It admits nobody and offers nothing: the program decides about its
+  own list and calls `allow_key` on a running source. A contact that is not cut stays as it is.
+  The cut of a moved contact (`MovedCut`) is final: `RotatorError::ContactNotActive`.
+- `reapply(source, &contacts).await` (written, not yet run) gives the running Server of `source`
+  what the journal records of `contacts`: the open offer, or the move. Call it after
+  `allow_key` on a running source: `remove_key` dropped the rotation of the key, and `attach`
+  restores only the contacts of the builder's list, so a contact added later has none either.
+  Until the call, the contact's own key can open a data session on the old address, also when
+  it had moved. The journal is only read and nobody is admitted. A cancelled or cut contact and
+  one the journal does not know change nothing; a rotation that the Server holds is not
+  replaced, and only a recorded move of the same rotation and target marks it, so a running
+  confirmation goes on. A source that does not run is `Ok`. A recorded contact that the Server
+  does not admit is `RotatorError::Offer(RotationOfferError::NotActive)`, and the others are
+  still done. Pass all contacts in one call: it is one command in the journal's bounded queue.
 - `forget(id).await` drops a finished rotation. Its moved and cut contacts are no longer
-  restored or kept out, so take them out of the source's contact list first.
+  restored or kept out, so take them out of the source's contact list first. To free one cut
+  contact and keep the rest, use `lift_cut`.
 - `watch()` gives the `RotationView`: per rotation its stage (`Planned`, `Offered`,
   `Finished`), per group the target key and the last failure, per contact its
   `ContactProgress`, and whether the source or a target is down. It is published at every change
@@ -992,7 +1011,8 @@ covers on the public network; a target's contact without a
 merging into an existing address is not offered as a feature (a plan may name a key, and the
 host then serves that key); no countersignature; nothing is retired automatically; a `cancel` or `cut` between `attach` and the start of the source is
 not applied to that start (the acceptance of a cancelled contact is still refused; repeat the
-`cut`).
+`cut`), and a `lift_cut` or `forget` in that window does not put a key back into its list (call
+`allow_key` and `reapply` on the started source).
 
 ##### A sealed journal
 

@@ -16,7 +16,7 @@ use super::super::desk::Clock;
 use super::file::{Disk, FileError, JournalAt, JournalFile, Step};
 use super::record::{Journal, JournalError, MemberState, RotationId};
 use crate::identity::PeerKey;
-use crate::network::{RotationOffer, RotationOfferError};
+use crate::network::{RotationOffer, RotationOfferError, RotationPhase};
 use crate::{AccessError, RotationConfirm, RotationPlan, SessionClose};
 
 /// How many commands may wait for the owner.
@@ -47,6 +47,16 @@ pub(crate) trait Effects: Send + 'static {
         contact: PeerKey,
         close: SessionClose,
     ) -> Result<(), AccessError>;
+
+    /// Puts the recorded offer or move of `contact` back into the live table of a
+    /// Server that lost it.
+    fn reapply(
+        &self,
+        source: PeerKey,
+        contact: PeerKey,
+        offer: RotationOffer,
+        phase: RotationPhase,
+    ) -> Result<(), RotationOfferError>;
 
     /// The record says durably that `contact` moved: the live Server is told, so a
     /// lost answer of the hook strands nobody.
@@ -136,6 +146,16 @@ enum Command {
     },
     Forget {
         id: RotationId,
+        reply: Reply,
+    },
+    LiftCut {
+        id: RotationId,
+        contact: PeerKey,
+        reply: Reply,
+    },
+    Reapply {
+        source: PeerKey,
+        contacts: Vec<PeerKey>,
         reply: Reply,
     },
     Snapshot {
@@ -241,6 +261,27 @@ impl JournalHandle {
     /// must have dropped them from its own contact list before.
     pub(crate) async fn forget(&self, id: RotationId) -> Result<(), RunError> {
         self.call(|reply| Command::Forget { id, reply }).await?
+    }
+
+    /// Records that the cut of an offered `contact` is lifted; no effect follows.
+    pub(crate) async fn lift_cut(&self, id: RotationId, contact: PeerKey) -> Result<(), RunError> {
+        self.call(|reply| Command::LiftCut { id, contact, reply })
+            .await?
+    }
+
+    /// Puts what the record holds of `contacts` back on the Server of `source`;
+    /// nothing is written. One command, however many contacts.
+    pub(crate) async fn reapply(
+        &self,
+        source: PeerKey,
+        contacts: Vec<PeerKey>,
+    ) -> Result<(), RunError> {
+        self.call(|reply| Command::Reapply {
+            source,
+            contacts,
+            reply,
+        })
+        .await?
     }
 
     /// The record as last written.
@@ -390,6 +431,17 @@ impl Owner {
                 let next = self.journal.forget(id, (self.clock)());
                 let _ = reply.send(self.commit(next).await);
             }
+            Command::LiftCut { id, contact, reply } => {
+                let next = self.journal.lift_cut(id, contact);
+                let _ = reply.send(self.commit(next).await);
+            }
+            Command::Reapply {
+                source,
+                contacts,
+                reply,
+            } => {
+                let _ = reply.send(self.reapply(source, contacts));
+            }
             Command::Snapshot { reply } => {
                 let _ = reply.send(Arc::clone(&self.journal));
             }
@@ -454,6 +506,19 @@ impl Owner {
         for (contact, offer) in self.journal.offers(source, (self.clock)()) {
             if offer.rotation_id == id {
                 done = done.and(rotated(self.effects.offer(source, contact, offer)));
+            }
+        }
+        done
+    }
+
+    /// Reapplies the offered and moved ones of `contacts`; the first failure is the
+    /// answer, and the others are still done.
+    fn reapply(&self, source: PeerKey, mut contacts: Vec<PeerKey>) -> Result<(), RunError> {
+        contacts.sort_unstable();
+        let mut done = Ok(());
+        for (contact, offer, phase) in self.journal.restore(source) {
+            if contacts.binary_search(&contact).is_ok() {
+                done = done.and(rotated(self.effects.reapply(source, contact, offer, phase)));
             }
         }
         done

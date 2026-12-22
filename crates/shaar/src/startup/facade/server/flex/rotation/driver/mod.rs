@@ -251,8 +251,10 @@ impl Rotator {
     /// the journal (it replaces `rotation_confirm`), restores the offered and moved
     /// contacts that are in its allow list, and keeps the hard-cut ones out of that
     /// list. Call it for every start of a source, just before the start: it reads
-    /// the journal as it is now. A `rotation_confirm` after it would lose the
-    /// recorded consent, so the build of such a builder is refused.
+    /// the journal as it is now, and a later [`Rotator::lift_cut`] or
+    /// [`Rotator::forget`] gives no key back to the builder's list. A
+    /// `rotation_confirm` after it would lose the recorded consent, so the build of
+    /// such a builder is refused.
     ///
     /// The open offers are restored without the publish gate of
     /// [`Rotator::advance`]. That is harmless, because a contact asks the target
@@ -313,8 +315,8 @@ impl Rotator {
 
     /// The hard cut of an offered or moved contact from the old key: records it and
     /// removes the key from the source, which [`Rotator::attach`] repeats at every
-    /// later start. It concerns the old key only: a contact that had moved stays a
-    /// contact of its target.
+    /// later start, until [`Rotator::lift_cut`]. It concerns the old key only: a
+    /// contact that had moved stays a contact of its target.
     /// cancel-safe: NO — see [`Rotator::cancel`].
     pub async fn cut(
         &self,
@@ -323,6 +325,34 @@ impl Rotator {
         close: SessionClose,
     ) -> Result<(), RotatorError> {
         Ok(self.handle.cut(id, contact, close).await?)
+    }
+
+    /// Lifts the hard cut of a contact that was only offered: its entry becomes
+    /// cancelled, so [`Rotator::attach`] keeps its key in the list again and
+    /// [`Rotator::begin`] takes it. Nobody is admitted and nothing is offered: a
+    /// running source that left the key out needs `ServerControl::allow_key`. A
+    /// contact that is not cut stays as it is. The cut of a moved contact is final:
+    /// `ContactNotActive`.
+    /// cancel-safe: NO — it may be recorded; repeat the call.
+    pub async fn lift_cut(&self, id: [u8; 16], contact: PeerKey) -> Result<(), RotatorError> {
+        Ok(self.handle.lift_cut(id, contact).await?)
+    }
+
+    /// Gives the running Server of `source` what the journal records of `contacts`:
+    /// the open offer or the move. A Server drops the rotation of a key that leaves
+    /// its allow list, and [`Rotator::attach`] restores the listed keys only, so call
+    /// this after `ServerControl::allow_key`. Until then the contact's key can open a
+    /// data session on the old address, also one that had moved.
+    ///
+    /// The journal is only read, and nobody is admitted. A contact without a recorded
+    /// offer or move changes nothing, as does a rotation the Server holds, except that
+    /// a recorded move marks an offer of the same rotation and target. A source that
+    /// does not run is `Ok`. A recorded contact that the Server does not admit is
+    /// `Offer(NotActive)`; the others are still done. Pass all contacts in one call:
+    /// it is one command of the journal, whose queue is bounded.
+    /// cancel-safe: NO — it may still be applied; repeat the call.
+    pub async fn reapply(&self, source: PeerKey, contacts: &[PeerKey]) -> Result<(), RotatorError> {
+        Ok(self.handle.reapply(source, contacts.to_vec()).await?)
     }
 
     /// Drops a finished rotation from the journal. Its moved contacts are no longer

@@ -9,6 +9,7 @@ mod advance;
 mod composed;
 mod journey;
 mod loopback;
+mod restore;
 mod seal;
 
 use std::collections::HashMap;

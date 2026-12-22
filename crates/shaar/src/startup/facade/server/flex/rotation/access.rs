@@ -22,7 +22,8 @@ impl ServerControl {
     /// [`ServerBuilder::rotation_confirm`](crate::ServerBuilder::rotation_confirm).
     ///
     /// The state lives in memory: record it first, and give it back to the builder after
-    /// a restart. Removing the contact key drops it.
+    /// a restart. Removing the contact key drops it; a `Rotator` puts its record back
+    /// with [`Rotator::reapply`](crate::Rotator::reapply).
     /// cancel-safe: N/A.
     pub fn offer_rotation(
         &self,
@@ -54,6 +55,25 @@ impl ServerControl {
         self.cell
             .allowlist()
             .withdraw_rotation(&contact, rotation_id)
+    }
+
+    /// Puts back what the application's record holds for `contact`; see
+    /// `Allowlist::reapply_rotation`.
+    pub(in crate::startup::facade) fn reapply_rotation(
+        &self,
+        contact: PeerKey,
+        offer: RotationOffer,
+        phase: RotationPhase,
+    ) -> Result<(), RotationOfferError> {
+        if self.is_stopping() {
+            return Err(RotationOfferError::Closed);
+        }
+        if !self.cell.confirms() {
+            return Err(RotationOfferError::NoConfirmation);
+        }
+        self.cell
+            .allowlist()
+            .reapply_rotation(contact, offer, phase, unix_now())
     }
 
     /// Marks `contact` moved after the application's record said so; see

@@ -15,7 +15,7 @@ use super::super::file::{Disk, SystemDisk};
 use super::super::owner::{Effects, JournalHandle, QUEUE};
 use super::file::Scratch;
 use super::*;
-use crate::network::{RotationOffer, RotationOfferError};
+use crate::network::{RotationOffer, RotationOfferError, RotationPhase};
 use crate::{AccessError, RotationConfirm, SessionClose};
 
 /// The commands of the swept scenario.
@@ -242,6 +242,27 @@ impl Effects for Arc<World> {
         self.effect(Seen::Remove(source, contact, closed))
             .then_some(())
             .ok_or(AccessError::UnknownKey)
+    }
+
+    fn reapply(
+        &self,
+        source: PeerKey,
+        contact: PeerKey,
+        offer: RotationOffer,
+        phase: RotationPhase,
+    ) -> Result<(), RotationOfferError> {
+        let RotationOffer {
+            rotation_id,
+            target,
+            window_end,
+        } = offer;
+        let seen = match phase {
+            RotationPhase::Offered => Seen::Offer(source, contact, rotation_id, target, window_end),
+            RotationPhase::Moved => Seen::Moved(source, contact, rotation_id, target),
+        };
+        self.effect(seen)
+            .then_some(())
+            .ok_or(RotationOfferError::NotActive)
     }
 
     /// No step of its own: a live Server's state dies with the process anyway.

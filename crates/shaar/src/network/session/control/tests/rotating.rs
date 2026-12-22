@@ -220,6 +220,68 @@ fn a_recorded_move_marks_only_the_same_offer_and_outlives_its_confirmation() {
 }
 
 #[test]
+fn a_reapply_fills_an_empty_slot_and_changes_a_held_one_only_by_a_move() {
+    use RotationPhase::{Moved, Offered};
+    let table = table();
+    let held = offer(1, TARGET, NOW + 60);
+    assert_eq!(
+        table.reapply_rotation(key(7), held, Moved, NOW),
+        Err(RotationOfferError::NotActive)
+    );
+    assert_eq!(
+        table.reapply_rotation(key(CONTACT), held, Offered, NOW),
+        Ok(())
+    );
+    assert_eq!(table.rotation_of(&key(CONTACT)), Some((held, Offered)));
+    let other = offer(2, TARGET, NOW + 90);
+    for recorded in [Offered, Moved] {
+        assert_eq!(
+            table.reapply_rotation(key(CONTACT), other, recorded, NOW),
+            Ok(())
+        );
+        assert_eq!(table.rotation_of(&key(CONTACT)), Some((held, Offered)));
+    }
+    // A recorded move marks the held offer, and a recorded offer never moves it back.
+    for recorded in [Moved, Offered] {
+        assert_eq!(
+            table.reapply_rotation(key(CONTACT), held, recorded, NOW),
+            Ok(())
+        );
+        assert_eq!(phase(&table, CONTACT), Some(Moved));
+    }
+    assert_eq!(table.reapply_rotation(key(OTHER), held, Moved, NOW), Ok(()));
+    assert_eq!(phase(&table, OTHER), Some(Moved));
+}
+
+#[test]
+fn a_reapply_keeps_a_running_confirmation() {
+    let table = table();
+    let current = offer(1, TARGET, NOW + 60);
+    table
+        .offer_rotation(key(CONTACT), current, NOW)
+        .expect("offered");
+    let Confirmation::Lead(flight, _) = table.begin_confirmation(&key(CONTACT), &current, NOW)
+    else {
+        panic!("the first acceptance leads");
+    };
+    table
+        .reapply_rotation(key(CONTACT), current, RotationPhase::Offered, NOW)
+        .expect("nothing to do");
+    assert!(matches!(
+        table.begin_confirmation(&key(CONTACT), &current, NOW),
+        Confirmation::Follow(_)
+    ));
+    table
+        .reapply_rotation(key(CONTACT), current, RotationPhase::Moved, NOW)
+        .expect("moved");
+    assert_eq!(phase(&table, CONTACT), Some(RotationPhase::Moved));
+    assert_eq!(
+        table.finish_confirmation(&key(CONTACT), &flight, false),
+        Some(true)
+    );
+}
+
+#[test]
 fn a_restore_takes_past_windows_but_no_foreign_key() {
     let table = table();
     for phase in [RotationPhase::Offered, RotationPhase::Moved] {

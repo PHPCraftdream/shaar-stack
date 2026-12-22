@@ -3,9 +3,9 @@
 //! The record and the state machine use no file, clock, randomness or secret.
 //!
 //! A contact goes `planned -> offered | cancelled`, `offered -> moved |
-//! cancelled | cut` and `moved -> moved-cut`; `cancelled`, `cut` and `moved-cut`
-//! are final. A cut concerns the old key only, so a cut contact that had moved
-//! stays a contact of its target.
+//! cancelled | cut`, `cut -> cancelled` when the cut is lifted and `moved ->
+//! moved-cut`; `cancelled` and `moved-cut` are final. A cut concerns the old key
+//! only, so a cut contact that had moved stays a contact of its target.
 //!
 //! Every event reads one record and gives the next one or a refusal, and the
 //! given record never changes, so the executor can write the next one before any
@@ -382,6 +382,24 @@ impl Journal {
             MemberState::Cancelled => return Err(JournalError::Cancelled),
         };
         Ok(self.with(id, group, contact, cut))
+    }
+
+    /// Lifts the hard cut of a contact that was only offered: its entry becomes
+    /// cancelled, so the contact is kept out no more and may be chosen again. Every
+    /// other state stays, and the cut of a moved contact is final.
+    pub(crate) fn lift_cut(&self, id: RotationId, contact: PeerKey) -> Result<Self, JournalError> {
+        let (group, state) = self
+            .rotation(&id)?
+            .member(&contact)
+            .ok_or(JournalError::UnknownContact(0))?;
+        match state {
+            MemberState::Cut => Ok(self.with(id, group, contact, MemberState::Cancelled)),
+            MemberState::MovedCut => Err(JournalError::ContactNotActive(0)),
+            MemberState::Planned
+            | MemberState::Offered
+            | MemberState::Moved
+            | MemberState::Cancelled => Ok(self.clone()),
+        }
     }
 
     /// Drops a finished rotation with its moved and cut entries, so the journal

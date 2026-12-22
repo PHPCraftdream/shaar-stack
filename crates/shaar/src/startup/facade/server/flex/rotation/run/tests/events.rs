@@ -29,7 +29,7 @@ type Event = fn(&Journal) -> Result<Journal, JournalError>;
 fn every_state_meets_every_event_as_the_table_says() {
     // `Ok(None)` means the rotation is forgotten.
     type Cell = Result<Option<MemberState>, JournalError>;
-    let events: [Event; 7] = [
+    let events: [Event; 8] = [
         |j| j.accept(source(), contact(0), ID, target(0), END - 1),
         |j| j.accept(source(), contact(0), ID, target(0), END),
         |j| j.cancel(ID, &[contact(0)]).map(|(next, _)| next),
@@ -37,8 +37,9 @@ fn every_state_meets_every_event_as_the_table_says() {
         |j| j.offer_all(ID, &[Some(target(0))], NOW),
         |j| j.forget(ID, END - 1),
         |j| j.forget(ID, END),
+        |j| j.lift_cut(ID, contact(0)),
     ];
-    let table: [(MemberState, [Cell; 7]); 6] = [
+    let table: [(MemberState, [Cell; 8]); 6] = [
         (
             Planned,
             [
@@ -49,6 +50,7 @@ fn every_state_meets_every_event_as_the_table_says() {
                 Ok(Some(Offered)),
                 Err(E::Unfinished),
                 Err(E::Unfinished),
+                Ok(Some(Planned)),
             ],
         ),
         (
@@ -61,6 +63,7 @@ fn every_state_meets_every_event_as_the_table_says() {
                 Ok(Some(Offered)),
                 Err(E::Unfinished),
                 Ok(None),
+                Ok(Some(Offered)),
             ],
         ),
         (
@@ -73,6 +76,7 @@ fn every_state_meets_every_event_as_the_table_says() {
                 Ok(Some(Moved)),
                 Ok(None),
                 Ok(None),
+                Ok(Some(Moved)),
             ],
         ),
         (
@@ -85,6 +89,7 @@ fn every_state_meets_every_event_as_the_table_says() {
                 Ok(Some(Cancelled)),
                 Ok(None),
                 Ok(None),
+                Ok(Some(Cancelled)),
             ],
         ),
         (
@@ -97,6 +102,7 @@ fn every_state_meets_every_event_as_the_table_says() {
                 Ok(Some(Cut)),
                 Ok(None),
                 Ok(None),
+                Ok(Some(Cancelled)),
             ],
         ),
         (
@@ -109,6 +115,7 @@ fn every_state_meets_every_event_as_the_table_says() {
                 Ok(Some(MovedCut)),
                 Ok(None),
                 Ok(None),
+                Err(E::ContactNotActive(0)),
             ],
         ),
     ];
@@ -124,6 +131,37 @@ fn every_state_meets_every_event_as_the_table_says() {
             assert_eq!(before, in_state(state), "{state:?}, event {column}");
         }
     }
+}
+
+#[test]
+fn lifting_a_cut_cancels_it_and_frees_the_contact() {
+    let lifted = in_state(Cut).lift_cut(ID, contact(0)).expect("lifted");
+    round_trip(&lifted);
+    assert_eq!(state_of(&lifted, ID, contact(0)), Some(Cancelled));
+    assert!(lifted.cuts(source()).is_empty());
+    assert_eq!(lifted.lift_cut(ID, contact(0)).as_ref(), Ok(&lifted));
+    let again = plan(source(), &[contact(0)], Grouping::OneNewKey);
+    assert!(lifted.begin(&again, OTHER, END, NOW).is_ok());
+}
+
+#[test]
+fn a_moved_cut_is_never_lifted() {
+    let cut = in_state(MovedCut);
+    assert_eq!(cut.lift_cut(ID, contact(0)), Err(E::ContactNotActive(0)));
+    assert_eq!(cut.cuts(source()), [contact(0)]);
+}
+
+#[test]
+fn lifting_leaves_other_entries_and_refuses_the_unknown() {
+    let journal = offered(&[contact(0), contact(1)])
+        .accept(source(), contact(1), ID, target(0), NOW)
+        .and_then(|next| next.cut(ID, contact(0)))
+        .expect("events");
+    let lifted = journal.lift_cut(ID, contact(0)).expect("lifted");
+    assert_eq!(state_of(&lifted, ID, contact(1)), Some(Moved));
+    assert_eq!(lifted.restore(source()), journal.restore(source()));
+    assert_eq!(journal.lift_cut(OTHER, contact(0)), Err(E::UnknownRotation));
+    assert_eq!(journal.lift_cut(ID, contact(2)), Err(E::UnknownContact(0)));
 }
 
 #[test]

@@ -13,7 +13,7 @@ use super::super::run::{Effects, Journal, RotationId};
 use super::RotatorError;
 use super::view::Board;
 use crate::identity::PeerKey;
-use crate::network::{RotationOffer, RotationOfferError};
+use crate::network::{RotationOffer, RotationOfferError, RotationPhase};
 use crate::{AccessError, ServerControl, SessionClose};
 
 /// The Servers of one program, as its [`Rotator`](crate::Rotator) sees them.
@@ -152,6 +152,18 @@ impl Effects for HostEffects {
             .host
             .source(source)
             .map_or(Ok(()), |server| server.remove_key(contact, close))
+    }
+
+    fn reapply(
+        &self,
+        source: PeerKey,
+        contact: PeerKey,
+        offer: RotationOffer,
+        phase: RotationPhase,
+    ) -> Result<(), RotationOfferError> {
+        self.board.host.source(source).map_or(Ok(()), |server| {
+            server.reapply_rotation(contact, offer, phase)
+        })
     }
 
     fn moved(&self, source: PeerKey, contact: PeerKey, offer: RotationOffer) {
