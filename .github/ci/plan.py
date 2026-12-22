@@ -14,6 +14,8 @@ SHA = re.compile(r"[0-9a-f]{40}\Z")
 CONTROL_KEYS = ("selection", "scope", "head", "base", "checkout")
 CONTROL_OUTPUT = "control_metadata"
 SELECTION_KEYS = frozenset((*POLICY.DOMAINS, "ci_policy", "identity_probe", "full", "rust", "product", "prepare"))
+# Present only when selected, so the receipt of any other diff keeps its bytes.
+OPTIONAL_KEYS = frozenset(("page",))
 CONTROL_LIMIT = 4096
 FULL_MARKER = re.compile(r"(?m)^\[ci:full\]\r?$")
 
@@ -100,7 +102,7 @@ def serialize_outputs(result, expected_checkout):
     if not isinstance(result, dict) or not set(required).issubset(result):
         raise ValueError("CI plan result is missing required metadata")
     selection = result["selection"]
-    if (not isinstance(selection, dict) or set(selection) != SELECTION_KEYS
+    if (not isinstance(selection, dict) or set(selection) - OPTIONAL_KEYS != SELECTION_KEYS
             or any(type(value) is not bool for value in selection.values())):
         raise ValueError("CI selection schema is invalid")
     scope = result["scope"]
