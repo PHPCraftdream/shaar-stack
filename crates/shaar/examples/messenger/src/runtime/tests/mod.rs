@@ -5,6 +5,7 @@ mod addresses;
 mod contacts;
 mod messages;
 mod scripted;
+mod sessions;
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};

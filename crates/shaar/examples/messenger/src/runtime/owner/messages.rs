@@ -1,7 +1,8 @@
 //! The conversations: what the page reads and writes, and what a session reports of one.
 //!
 //! The history is the authority for the texts. A text to send is saved before its command is
-//! answered and before a session gets it.
+//! answered and before a session gets it. A read receipt is not saved: one that was never
+//! sent is lost at a restart.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -127,6 +128,7 @@ impl<E: Env> Owner<E> {
         let excess = receipts.len().saturating_sub(DEDUP_WINDOW);
         receipts.drain(..excess);
         self.append(records);
+        self.receipts_ready(chat.1);
     }
 
     /// Takes a text to send. The same text under the same id is answered again and added
@@ -183,14 +185,13 @@ impl<E: Env> Owner<E> {
             owner.output.reply(ticket, Reply::Conversation(chat));
             if new {
                 owner.messages.unsaved.remove(&(conversation, id));
-                owner.wake_talk(chat.1);
+                owner.text_ready(chat.1, id);
             }
         });
     }
 
     /// A text of the peer arrived. It is dropped unless the contact is accepted, and when the
     /// conversation already holds its id.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the sessions leaf calls it"))]
     pub(super) fn text_arrived(&mut self, contact: ContactId, message: &TextMessage) {
         let Some(found) = self
             .model
@@ -215,26 +216,17 @@ impl<E: Env> Owner<E> {
     }
 
     /// The peer acknowledged one of our texts.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the sessions leaf calls it"))]
     pub(super) fn peer_received(&mut self, contact: ContactId, id: MessageId) {
         self.advance_text(contact, id, DeliveryState::Delivered);
     }
 
     /// The peer read one of our texts; this may come before its acknowledgement.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the sessions leaf calls it"))]
     pub(super) fn peer_read(&mut self, contact: ContactId, id: MessageId) {
         self.advance_text(contact, id, DeliveryState::Read);
     }
 
-    /// A pending text will not be sent.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the sessions leaf calls it"))]
-    pub(super) fn text_given_up(&mut self, contact: ContactId, id: MessageId) {
-        self.advance_text(contact, id, DeliveryState::Failed);
-    }
-
     /// The conversation refused a command. A text stays pending for the next top-up; a read
     /// mark refused for room is handed out again.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the sessions leaf calls it"))]
     pub(super) fn not_queued(
         &mut self,
         contact: ContactId,
@@ -261,7 +253,6 @@ impl<E: Env> Owner<E> {
     }
 
     /// The saved texts of a contact that still wait for delivery, oldest first.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the sessions leaf calls it"))]
     pub(super) fn pending_texts(&self, contact: ContactId) -> impl Iterator<Item = &Entry> {
         let conversation = self.model.contact(contact).map(Contact::conversation);
         conversation.into_iter().flat_map(move |conversation| {
@@ -272,7 +263,6 @@ impl<E: Env> Owner<E> {
     }
 
     /// Takes the oldest read mark that no session has taken.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the sessions leaf calls it"))]
     pub(super) fn next_receipt(&mut self, contact: ContactId) -> Option<MessageId> {
         self.messages.receipts.get_mut(&contact)?.pop_front()
     }
@@ -549,7 +539,6 @@ mod tests {
         let revision = owner.revision;
         owner.peer_received(BOB, mid(1));
         owner.peer_read(BOB, mid(2));
-        owner.text_given_up(BOB, mid(2));
         owner.peer_read(BOB, mid(9));
         owner.peer_received(EVE, mid(1));
         owner.peer_read(ContactId::new(9), mid(1));
@@ -593,13 +582,6 @@ mod tests {
         assert_eq!(pending(&owner), [mid(2), mid(1)]);
         assert_eq!(owner.pending_texts(EVE).count(), 0);
         assert_eq!(owner.pending_texts(ContactId::new(9)).count(), 0);
-
-        owner.text_given_up(BOB, mid(2));
-        assert_eq!(pending(&owner), [mid(1)]);
-        assert_eq!(state(&owner, 2), Some(DeliveryState::Failed));
-        // A later proof of arrival replaces the failure.
-        owner.peer_received(BOB, mid(2));
-        assert_eq!(state(&owner, 2), Some(DeliveryState::Delivered));
     }
 
     #[tokio::test]

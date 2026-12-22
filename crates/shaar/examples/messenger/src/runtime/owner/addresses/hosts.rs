@@ -1,221 +1,31 @@
-//! The addresses of the program: making, naming and removing them, and their lifecycle.
-//!
-//! An address that is not down is starting, up or stopping; `hosts` holds only those that are
-//! up. A host is started, toggled and joined on spawned calls: the owner awaits none of them.
+//! The hosts of the addresses. One is started, toggled and joined on spawned calls: the owner
+//! awaits none of them.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use shaar::identity::Identity;
 use shaar::{AccessError, AllowList, ControlError, PeerKey, SdkError, ServingState};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 
-use super::contacts::admitted_keys;
-use super::output::{Reply, Ticket};
-use super::{Env, Owner};
+use super::super::contacts::admitted_keys;
+use super::super::output::{Reply, Ticket};
+use super::super::{Env, Owner};
+use super::{Live, Stage};
 use crate::bridge::{self, ErrorCode};
-use crate::core::DisplayName;
-use crate::core::contacts::{ContactId, ConversationId, KeyLabel};
-use crate::core::state::{AddressId, Command, MAX_ADDRESSES, Model, ModelError, RunState};
-use crate::runtime::data::{Journal, KeyStore, Record, StoreError};
-use crate::runtime::net::{Host, Inbound, Inbox, Net};
+use crate::core::state::{AddressId, Command, Model, ModelError, RunState};
+use crate::runtime::data::{Journal, KeyStore, StoreError};
+use crate::runtime::net::{Host, Inbox, Net};
 
 /// Most addresses that are starting, up or stopping at one time.
 const MAX_LIVE_ADDRESSES: usize = 8;
 
-/// An address that is not down.
-struct Live<H> {
-    /// Which start this is, so that a late word of an earlier host is told apart.
-    epoch: u64,
-    stage: Stage<H>,
-}
-
-enum Stage<H> {
-    /// The key is being loaded or the host started; `stop` once that is no longer wanted.
-    Starting { stop: bool },
-    /// The host is in `hosts`; `toggling` while a pause or resume runs.
-    Up { toggling: bool },
-    /// The host was asked to stop and is joined once nothing else holds it; `ended` when it
-    /// began to end on its own.
-    Stopping { host: Option<Arc<H>>, ended: bool },
-}
-
-/// What the owner keeps about its addresses beside the model.
-pub(super) struct Lifecycle<N: Net> {
-    /// The id of the next new address, above every id used in this run.
-    next_id: u64,
-    /// Keys being made for addresses that are not yet in the model.
-    creating: usize,
-    pub(super) net: Arc<N>,
-    /// The host of every address that is up.
-    pub(super) hosts: HashMap<AddressId, Arc<N::Host>>,
-    /// Every address that is not down.
-    live: HashMap<AddressId, Live<N::Host>>,
-    /// Starts made so far.
-    starts: u64,
-    inbound: mpsc::Sender<Inbound<N::Stream>>,
-}
-
-impl<N: Net> Lifecycle<N> {
-    pub(super) fn new(net: N, inbound: mpsc::Sender<Inbound<N::Stream>>) -> Self {
-        Self {
-            next_id: 1,
-            creating: 0,
-            net: Arc::new(net),
-            hosts: HashMap::new(),
-            live: HashMap::new(),
-            starts: 0,
-            inbound,
-        }
-    }
-
-    pub(super) fn load(&mut self, model: &Model) {
-        let last = model.addresses().last().map_or(0, |found| found.id().get());
-        self.next_id = last.saturating_add(1);
-    }
-
-    fn stage_mut(&mut self, address: AddressId) -> Option<&mut Stage<N::Host>> {
-        self.live.get_mut(&address).map(|live| &mut live.stage)
-    }
-}
-
 impl<E: Env> Owner<E> {
-    /// The key is stored first, then the address that names it.
-    pub(super) fn create_address(&mut self, ticket: Ticket, name: DisplayName) {
-        if !self.can_save() {
-            return self.output.fail(ticket, (&StoreError::Failed).into());
-        }
-        // Checked before a key is made: the model would refuse the address after it.
-        if self.model.addresses().count() + self.lifecycle.creating >= MAX_ADDRESSES {
-            return self
-                .output
-                .fail(ticket, (&ModelError::TooManyAddresses).into());
-        }
-        self.lifecycle.creating += 1;
-        let keys = Arc::clone(&self.keys);
-        self.spawn(
-            async move { KeyStore::create(keys.as_ref()).await },
-            move |owner: &mut Self, made| owner.address_created(ticket, name, made),
-        );
-    }
-
-    fn address_created(
-        &mut self,
-        ticket: Ticket,
-        name: DisplayName,
-        made: Result<(KeyLabel, Identity), StoreError>,
-    ) {
-        self.lifecycle.creating -= 1;
-        let (key_label, identity) = match made {
-            Ok(made) => made,
-            Err(error) => return self.output.fail(ticket, (&error).into()),
-        };
-        let id = AddressId::new(self.lifecycle.next_id);
-        let key = PeerKey::of(&identity);
-        let added = self.model.apply(Command::AddAddress {
-            id,
-            label: name,
-            key,
-            key_label: key_label.clone(),
-        });
-        if let Err(error) = added {
-            self.output.fail(ticket, (&error).into());
-            // A label that an address already uses holds that address's key.
-            let used = self
-                .model
-                .addresses()
-                .any(|own| own.key_label() == &key_label);
-            if !used {
-                self.delete_key(key_label);
-            }
-            return;
-        }
-        self.lifecycle.next_id = self.lifecycle.next_id.saturating_add(1);
-        self.commit();
-        self.qr.send_modify(|keys| {
-            keys.insert(id, key);
-        });
-        self.output.reply(ticket, Reply::Addresses);
-        self.output.contacts.insert(id);
-    }
-
-    pub(super) fn rename_address(
+    pub(in crate::runtime::owner) fn start_address(
         &mut self,
         ticket: Ticket,
         id: &bridge::AddressId,
-        label: DisplayName,
     ) {
-        let address = match AddressId::try_from(id) {
-            Ok(address) => address,
-            Err(code) => return self.output.fail(ticket, code),
-        };
-        match self.model.apply(Command::RenameAddress { address, label }) {
-            Ok(changes) => {
-                if !changes.is_empty() {
-                    self.commit();
-                }
-                self.output.reply(ticket, Reply::Addresses);
-            }
-            Err(error) => self.output.fail(ticket, (&error).into()),
-        }
-    }
-
-    /// Removes a stopped address with its contacts and histories. Its key is deleted only
-    /// once the removal is durable, so no saved address is ever left without one.
-    pub(super) fn remove_address(&mut self, ticket: Ticket, id: &bridge::AddressId) {
-        let address = match AddressId::try_from(id) {
-            Ok(address) => address,
-            Err(code) => return self.output.fail(ticket, code),
-        };
-        let key_label = self
-            .model
-            .address(address)
-            .map(|found| found.key_label().clone());
-        let contacts: Vec<(ContactId, ConversationId)> = self
-            .model
-            .contacts_of(address)
-            .map(|contact| (contact.id(), contact.conversation()))
-            .collect();
-        if let Err(error) = self.model.apply(Command::RemoveAddress { address }) {
-            return self.output.fail(ticket, (&error).into());
-        }
-        let mut records = vec![Record::Model(self.model.snapshot())];
-        records.extend(
-            contacts
-                .iter()
-                .filter_map(|&(_, conversation)| self.history.remove(conversation)),
-        );
-        let revision = self.append(records);
-        self.qr.send_modify(|keys| {
-            keys.remove(&address);
-        });
-        self.output.forget_address(address);
-        for (contact, _) in contacts {
-            self.forget_talk(contact);
-        }
-        self.output.reply(ticket, Reply::Addresses);
-        if let Some(key_label) = key_label {
-            self.after_durable(revision, move |owner: &mut Self, saved| {
-                if saved {
-                    owner.delete_key(key_label);
-                }
-            });
-        }
-    }
-
-    fn delete_key(&mut self, key_label: KeyLabel) {
-        let keys = Arc::clone(&self.keys);
-        self.spawn(
-            async move { KeyStore::delete(keys.as_ref(), &key_label).await },
-            |owner: &mut Self, deleted| {
-                if let Err(error) = deleted {
-                    owner.output.error((&error).into());
-                }
-            },
-        );
-    }
-
-    pub(super) fn start_address(&mut self, ticket: Ticket, id: &bridge::AddressId) {
         let address = match known_address(&self.model, id) {
             Ok(address) => address,
             Err(code) => return self.output.fail(ticket, code),
@@ -241,15 +51,27 @@ impl<E: Env> Owner<E> {
         self.output.reply(ticket, Reply::Addresses);
     }
 
-    pub(super) fn pause_address(&mut self, ticket: Ticket, id: &bridge::AddressId) {
+    pub(in crate::runtime::owner) fn pause_address(
+        &mut self,
+        ticket: Ticket,
+        id: &bridge::AddressId,
+    ) {
         self.toggle_address(ticket, id, true);
     }
 
-    pub(super) fn resume_address(&mut self, ticket: Ticket, id: &bridge::AddressId) {
+    pub(in crate::runtime::owner) fn resume_address(
+        &mut self,
+        ticket: Ticket,
+        id: &bridge::AddressId,
+    ) {
         self.toggle_address(ticket, id, false);
     }
 
-    pub(super) fn stop_address(&mut self, ticket: Ticket, id: &bridge::AddressId) {
+    pub(in crate::runtime::owner) fn stop_address(
+        &mut self,
+        ticket: Ticket,
+        id: &bridge::AddressId,
+    ) {
         let address = match known_address(&self.model, id) {
             Ok(address) => address,
             Err(code) => return self.output.fail(ticket, code),
@@ -268,7 +90,7 @@ impl<E: Env> Owner<E> {
     }
 
     /// Starts what the loaded model was left running, a paused address as paused.
-    pub(super) fn resume_addresses(&mut self) {
+    pub(in crate::runtime::owner) fn resume_addresses(&mut self) {
         let left: Vec<AddressId> = self
             .model
             .addresses()
@@ -284,7 +106,7 @@ impl<E: Env> Owner<E> {
     }
 
     /// Asks every host to stop, at shutdown. What the user wants stays as it is.
-    pub(super) fn stop_addresses(&mut self) {
+    pub(in crate::runtime::owner) fn stop_addresses(&mut self) {
         let live: Vec<AddressId> = self.lifecycle.live.keys().copied().collect();
         for address in live {
             match self.lifecycle.stage_mut(address) {
@@ -420,8 +242,10 @@ impl<E: Env> Owner<E> {
         let started_with = admitted.clone();
         self.spawn_or(
             async move {
-                let started = net.start(identity, admitted, true, inbox).await;
-                started.map_err(|error| ErrorCode::from(&error))
+                let started = net.start(identity.clone(), admitted, true, inbox).await;
+                started
+                    .map(|host| (identity, host))
+                    .map_err(|error| ErrorCode::from(&error))
             },
             || Err(ErrorCode::Internal),
             move |owner: &mut Self, started| {
@@ -434,10 +258,10 @@ impl<E: Env> Owner<E> {
         &mut self,
         address: AddressId,
         admitted: &AllowList,
-        started: Result<<E::Net as Net>::Host, ErrorCode>,
+        started: Result<(Identity, <E::Net as Net>::Host), ErrorCode>,
     ) {
-        let host = match started {
-            Ok(host) => Arc::new(host),
+        let (identity, host) = match started {
+            Ok((identity, host)) => (identity, Arc::new(host)),
             // A stop was asked for, so the failure is of no interest.
             Err(_) if self.start_stopped(address) => return,
             Err(code) => return self.refuse_start(address, code),
@@ -461,6 +285,7 @@ impl<E: Env> Owner<E> {
         let status = host.status();
         let serving = *status.borrow();
         self.lifecycle.hosts.insert(address, host);
+        self.sessions.keep_identity(address, identity);
         let stage = Stage::Up { toggling: false };
         self.lifecycle.live.insert(address, Live { epoch, stage });
         self.spawn(ending(status), move |owner: &mut Self, ()| {
@@ -487,7 +312,11 @@ impl<E: Env> Owner<E> {
 
     /// Brings a new host in line with contacts that changed while it started: a key that is
     /// no longer accepted goes at once, a new one is admitted once that is saved.
-    pub(super) fn reconcile_admitted(&mut self, address: AddressId, admitted: &AllowList) {
+    pub(in crate::runtime::owner) fn reconcile_admitted(
+        &mut self,
+        address: AddressId,
+        admitted: &AllowList,
+    ) {
         let Some(host) = self.lifecycle.hosts.get(&address) else {
             return;
         };
@@ -595,6 +424,8 @@ impl<E: Env> Owner<E> {
             if let Some(code) = failed {
                 self.output.error(code);
             }
+            // Its contacts could not be dialed while it was on its way up.
+            self.wake_address(address);
         }
     }
 
@@ -619,7 +450,6 @@ impl<E: Env> Owner<E> {
         let Some(host) = self.lifecycle.hosts.remove(&address) else {
             return;
         };
-        host.request_stop();
         if let Some(live) = self.lifecycle.live.get_mut(&address) {
             live.stage = Stage::Stopping {
                 host: Some(host),
@@ -627,12 +457,33 @@ impl<E: Env> Owner<E> {
             };
         }
         self.observe_serving(address, ServingState::Stopping);
+        self.stop_host(address);
+    }
+
+    /// Asks the host of a stopping address to stop, once its sessions have said goodbye,
+    /// and joins it.
+    pub(in crate::runtime::owner) fn stop_host(&mut self, address: AddressId) {
+        if self.sessions.live_on(address) {
+            return;
+        }
+        if let Some(Live {
+            stage: Stage::Stopping {
+                host: Some(host), ..
+            },
+            ..
+        }) = self.lifecycle.live.get(&address)
+        {
+            host.request_stop();
+        }
         self.join_if_idle(address);
     }
 
-    /// Joins the host of a stopping address once the owner alone holds it. Whoever held a
-    /// clone of it calls this when done.
-    pub(super) fn join_if_idle(&mut self, address: AddressId) {
+    /// Joins the host of a stopping address once the owner alone holds it and no session
+    /// runs on it. Whoever held a clone of it calls this when done.
+    pub(in crate::runtime::owner) fn join_if_idle(&mut self, address: AddressId) {
+        if self.sessions.live_on(address) {
+            return;
+        }
         let Some(Live {
             stage: Stage::Stopping { host, .. },
             ..
