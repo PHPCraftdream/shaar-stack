@@ -241,7 +241,9 @@ def verdict(spec, counters, result):
     contract.require(OFFER_LINE in answer and answer.endswith("answer=sent"), "peer-b printed no answered punch offer")
     punch = re.search(r"shaar: client punch candidates=(\d+) ", str(lines.get("punch")))
     contract.require(punch is not None and int(punch.group(1)) >= 1, "peer-a printed no punch attempt with candidates")
+    # A counter that read 0 under the block has to count once it is lifted.
+    live = ("peer_sent", "peer_recv", "ygg_tcp") + (("native_out",) if standby else ())
     for router in ROUTERS:
-        for name in ("peer_sent", "peer_recv", "ygg_tcp"):
+        for name in live:
             contract.require(counters[router][name]["packets"] > 0,
                              f"{router} {name} is zero: no punched path between the routers over the rendezvous")

@@ -51,7 +51,7 @@ def blocked_evidence(result_extra):
 def peer_evidence(spec, routers, result_extra):
     """Passing receipts of a peer case, added to the builder of `phase_tests.evidence`; returns the observations."""
     for router in routers:
-        for name, value in (("peer_sent", 5), ("peer_recv", 6), ("ygg_tcp", 9)):
+        for name, value in (("peer_sent", 5), ("peer_recv", 6), ("ygg_tcp", 9), ("native_out", 7)):
             routers[router]["counters"][name]["packets"] = value
     result_extra["nat_calibration"] = [{"router": router, "flavor": "cone", "kept": 3, "moved": 0} for router in routers]
     result_extra["punch_control"] = {"status": "pass", "receipts": [{"host": "host_a"}, {"host": "host_b"}]}
@@ -90,7 +90,8 @@ REASONS = {
     "peer-no-rendezvous": "rtr_b ygg_tcp is zero",
 }
 COUNTER_BREAKS = {"peer-a-received-nothing": ("rtr_a", "peer_recv"), "peer-b-received-nothing": ("rtr_b", "peer_recv"),
-                  "peer-nothing-sent": ("rtr_a", "peer_sent"), "peer-no-rendezvous": ("rtr_b", "ygg_tcp")}
+                  "peer-nothing-sent": ("rtr_a", "peer_sent"), "peer-no-rendezvous": ("rtr_b", "ygg_tcp"),
+                  "peer-cut-counter-dead": ("rtr_a", "native_out")}
 # The same for the blocked case; the counter breaks prove that its zero counters are live ones.
 BLOCKED_REASONS = {
     "peer-cut-first-refused": "the dial under the block failed",
@@ -116,7 +117,8 @@ BLOCKED_REASONS = {
     "peer-cut-punch-direct": "under the block did not fail",
     "peer-cut-no-answer": "no answered punch offer",
     "peer-cut-punch-empty": "no punch attempt with candidates",
-    **{name: REASONS[name] for name in COUNTER_BREAKS},
+    **{name: REASONS[name] for name in COUNTER_BREAKS if name in REASONS},
+    "peer-cut-counter-dead": "rtr_a native_out is zero",
 }
 
 
