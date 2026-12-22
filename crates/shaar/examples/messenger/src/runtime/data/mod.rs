@@ -123,10 +123,10 @@ impl fmt::Debug for Saved {
     }
 }
 
-/// Where the secret keys of the addresses are kept. The store chooses the label, a name of
-/// its own that no other of its keys has.
+/// Where the secret keys of the addresses are kept. The store chooses the label: a name of its
+/// own, unique in the store.
 pub trait KeyStore: Send + Sync + 'static {
-    /// Generates and stores a new key.
+    /// Generates and stores a new key under a new label.
     fn create(&self) -> impl Future<Output = Result<(KeyLabel, Identity), StoreError>> + Send;
 
     /// The key stored under `label`.
@@ -148,6 +148,16 @@ pub trait Journal: Send + Sync + 'static {
     /// The newest revision that is durably stored. A closed channel means that the journal is
     /// lost: nothing more becomes durable.
     fn durable(&self) -> watch::Receiver<Revision>;
+
+    /// Ends the journal and returns once it holds nothing any more, such as the lock of its
+    /// folder. One that holds nothing is only dropped.
+    fn finish(self) -> impl Future<Output = ()> + Send
+    where
+        Self: Sized,
+    {
+        drop(self);
+        std::future::ready(())
+    }
 }
 
 /// The user's choice of a picture file; the core never sees a path.

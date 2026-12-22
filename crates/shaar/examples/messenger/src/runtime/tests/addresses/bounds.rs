@@ -225,6 +225,18 @@ async fn shutdown_waits_until_everything_is_durable() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn shutdown_returns_only_once_the_journal_has_ended() {
+    let mut app = App::new();
+    app.ask(Action::PageReady).await;
+    app.journal.lingers.send_replace(true);
+    let shutdown = tokio::spawn(app.handle.shutdown());
+    settle().await;
+    assert!(!shutdown.is_finished());
+    app.journal.lingers.send_replace(false);
+    within(shutdown).await.expect("the shutdown ends");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_dropped_handle_ends_the_owner_after_its_calls() {
     let mut app = App::new();
     app.ask(Action::PageReady).await;
