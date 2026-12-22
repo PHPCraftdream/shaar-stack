@@ -174,7 +174,7 @@ async fn a_closed_admission_gate_refuses_new_clients_while_a_live_session_contin
 
     let calls = Arc::new(AtomicUsize::new(0));
     let gate = AdmissionGate::new();
-    let server = Server::builder(identity(1))
+    let server = Server::builder(fresh_identity())
         .allow(AllowList::new([key(2), key(4), key(5)]).unwrap())
         .bind(loopback())
         .handler(pong_handler(Arc::clone(&calls)))

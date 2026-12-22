@@ -38,6 +38,17 @@ pub(super) fn pause_transit_seed(tag: u8) -> [u8; 32] {
     seed
 }
 
+pub(super) fn pause_direct_seed(tag: u8) -> [u8; 32] {
+    let mut seed = [tag; 32];
+    seed[..4].copy_from_slice(b"l5Pd");
+    seed[4] = tag;
+    seed
+}
+
+pub(super) fn pause_direct_identity(tag: u8) -> Identity {
+    Identity::from_seed(pause_direct_seed(tag))
+}
+
 pub(super) fn composed_identity(tag: u8) -> Identity {
     Identity::from_seed(pause_seed(tag))
 }
@@ -47,13 +58,14 @@ pub(super) fn composed_key(tag: u8) -> PeerKey {
 }
 
 pub(super) async fn start_direct_with(
+    tag: u8,
     calls: Arc<AtomicUsize>,
     allowed: &[u8],
     start_paused: bool,
 ) -> RunningServer {
     let allow = AllowList::new(allowed.iter().map(|seed| direct_key(*seed)))
         .expect("the test allowlist is valid");
-    let builder = Server::builder(Identity::from_seed([1; 32]))
+    let builder = Server::builder(pause_direct_identity(tag))
         .allow(allow)
         .bind(loopback())
         .handler(pong_handler(calls));

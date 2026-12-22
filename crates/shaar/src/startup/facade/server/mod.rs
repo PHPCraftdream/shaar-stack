@@ -19,6 +19,7 @@ use std::sync::Arc;
 use tokio::task::JoinSet;
 
 use self::flex::control::{ControlCell, ServerControl, StopGuard, stop_requested};
+use self::flex::lease::KeyLease;
 use super::runtime::{self, Ready, Running};
 use super::{
     AllowList, BudgetError, PeerKey, ProgramBudget, SdkError, ServerBudget, Service, WorkLane,
@@ -185,6 +186,11 @@ impl Server {
     /// and role completion, then joins shutdown on request. The shutdown future need not be
     /// `Send`; a sink callback must not call back into the same Server.
     /// A Server built with `start_paused` is refused with [`SdkError::Setup`] before any bind.
+    /// A sink-free run also takes the process-wide key lease first: another live Server in
+    /// this process holding the key is refused with `SdkError::Address(AddressError::KeyInUse)`
+    /// before the generation claim or any bind, and the lease is released when the
+    /// run ends or this future is dropped (a sink-free run holds the lease on the caller
+    /// future itself). With a sink, the role task releases it instead.
     /// cancel-safe: NO — dropping it leaves the shutdown to a best-effort drop.
     pub async fn run(self, shutdown: impl Future<Output = ()>) -> Result<(), SdkError> {
         if self.start_paused {
@@ -193,6 +199,11 @@ impl Server {
             ));
         }
         if self.log_sink.is_none() {
+            // The process-wide key lease comes FIRST: no claim, bind or budget
+            // side effect happens when another live Server holds this key.
+            // `_lease` lives across the whole sink-free drive and drops when
+            // `run` returns or this future is dropped.
+            let _lease = KeyLease::acquire(self.address())?;
             // The claim is atomic with the totals read: a declared
             // `program_threads` total refuses the sink-free run before any
             // start, while an uncapped claim keeps the caller-runtime path.
@@ -217,10 +228,22 @@ impl Server {
     /// Runs the Server through the shared generation and returns once the Server is up; the
     /// handle is `Send`. With `start_paused`, the Server binds and claims its identity but
     /// advertises and admits nothing until the first `resume`; the ready announcement does
-    /// not publish `Serving`. cancel-safe: NO — startup cancellation does not guarantee the
+    /// not publish `Serving`. The process-wide key lease is taken before any bind, generation
+    /// claim or budget side effect and is refused typed with
+    /// `SdkError::Address(AddressError::KeyInUse)` when another live Server in this process
+    /// holds the key. It is released at the role task tail, after the joined close, so
+    /// `wait()`/`shutdown()` return after the release and a same-key restart succeeds
+    /// directly without retry; a dropped handle releases asynchronously, and a dropped start
+    /// future or failed start releases through the role tail. Honest scope limit: the lease
+    /// covers only facade Servers in this process — not other processes, other devices
+    /// holding the same seed, or crate-internal roles that bypass the facade.
+    /// cancel-safe: NO — startup cancellation does not guarantee the
     /// role has ended: it is asked to stop but may outlive this future.
     pub async fn start(self) -> Result<RunningServer, SdkError> {
         let address = self.address();
+        // Before any bind, generation claim or budget side effect: a refused
+        // start leaves nothing behind.
+        let lease = KeyLease::acquire(address)?;
         let explicit_weight = self.explicit_weight;
         let start_paused = self.start_paused;
         let admission = if start_paused {
@@ -240,7 +263,7 @@ impl Server {
             ControlCell::new(admission, live.clone())
         });
         let role_cell = Arc::clone(&cell);
-        let running = runtime::spawn_with_role(
+        let running = runtime::spawn_with_role_guard(
             "shaar-server",
             sink,
             // The Server's OWN key names its single work account, so a
@@ -249,6 +272,7 @@ impl Server {
                 key: address,
                 explicit_weight,
             },
+            Box::new(lease),
             move |stop, mut ready: Ready<ServerReady>| {
                 let cell = Arc::clone(&role_cell);
                 async move {

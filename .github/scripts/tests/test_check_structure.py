@@ -428,6 +428,7 @@ class UnsafePolicyTests(TempCase):
                 (b"crates/shaar-client/src/cli/lib.rs", "shaar-client"),
                 (b"crates/shaar-ygg/src/lib.rs", "shaar-ygg"),
                 (b"crates/shaar-platform/src/lib.rs", "shaar-platform"),
+                (b"crates/shaar/examples/messenger/src/lib.rs", "shaar-messenger"),
             ]
             self.assertEqual(cs.check_unsafe_policy(Path.cwd(), targets), [])
 

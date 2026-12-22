@@ -191,8 +191,8 @@ async fn a_composed_invalid_target_replacement_fails_the_start_with_the_config_r
         let error = timeout(
             WAIT,
             composed_forward_server(
-                REPLACE_SERVER,
-                REPLACE_CLIENT,
+                REPLACE_INVALID_SERVER,
+                REPLACE_INVALID_CLIENT,
                 original,
                 bootstrap_address,
                 1,

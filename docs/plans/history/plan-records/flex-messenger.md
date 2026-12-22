@@ -111,9 +111,12 @@ record per live address; redirecting contacts per address 64/256; contacts per r
   while `Paused` and return `Closed` after `Stopping` or `Stopped`. Two limits remain: on a Server with a network, a
   key added at run time is served over native QUIC only until a restart; a removed key keeps its start-time punch
   worker and Yggdrasil binding until the Server stops [security review].
-- L4 control ALPN, on-demand proof, idempotent confirmation [security review]; L5 `AddressRegistry`, lease, budgets
-  [security review]; L6 contacts, multi-key dialing, identity card; L7 pure planner; L8 executor, journal and loopback
-  integration; L9 bounds as settings, guide and example.
+- L4 control ALPN, on-demand proof, idempotent confirmation [security review]; L6 contacts, multi-key dialing, identity card;
+  L7 pure planner; L8 executor, journal and loopback integration; L9 bounds as settings, guide and example.
+- L5 was split (2026-12-22) into L5a, DELIVERED: the process-wide key lease (one live facade Server per key in the
+  process, `AddressError::KeyInUse` refused before any bind, generation claim or budget side effect, released by the role
+  task tail before `wait()`/`shutdown()` return, also on failed/dropped/panicked starts) and L5b, design only:
+  `AddressRegistry` (start, pause, resume, stop, limits, weights, typed refusals) [security review].
 - Deferred and not on this path: the knock channel for unknown keys, address change of a live session and a global
   control stream; each is an independent opt-in feature.
 - Timing tests use loopback and a paused tokio clock with `advance` where the fixture runs on the test runtime; the facade

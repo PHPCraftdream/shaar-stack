@@ -4445,6 +4445,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "shaar-messenger"
+version = "0.1.0"
+dependencies = [
+ "shaar",
+]
+
+[[package]]
 name = "shaar-p2p"
 version = "0.1.0"
 dependencies = [

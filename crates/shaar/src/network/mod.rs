@@ -92,8 +92,8 @@ pub use error::{FailureKind, NetworkError};
 pub(crate) use forwarding::LocalForward;
 pub(crate) use forwarding::StreamGate;
 pub use forwarding::{
-    DEFAULT_MAX_FRAME, ForwardError, ForwardStats, FrameError, Framed, ServeReport, ServiceStream,
-    observe,
+    DEFAULT_MAX_FRAME, ForwardError, ForwardStats, FrameError, FrameReader, FrameWriter, Framed,
+    SendStart, ServeReport, ServiceStream, observe,
 };
 pub use session::Session;
 // The FLEX-L4a control channel: admission, serve loop and shared context.

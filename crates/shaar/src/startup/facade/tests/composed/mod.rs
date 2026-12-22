@@ -13,11 +13,11 @@ use tokio::time::timeout;
 use super::identity;
 use crate::config::{ConfigError, Fallback, PublishAddress, ValidationKind};
 use crate::network::{ForwardError, NetworkError, ServiceStream};
+use crate::startup::StartupError;
 use crate::startup::facade::{
-    AllowList, Client, Network, NetworkSpec, PeerKey, RunningClient, RunningServer, SdkError,
-    Server, Service, StreamPath,
+    AddressError, AllowList, Client, Network, NetworkSpec, PeerKey, RunningClient, RunningServer,
+    SdkError, Server, Service, StreamPath,
 };
-use crate::startup::{StartupError, YggStartFailure};
 use shaar_ygg::{YggConfig, YggError, YggTransport};
 
 const WAIT: Duration = Duration::from_secs(20);
@@ -148,6 +148,9 @@ const REVERSE_TRANSIT: u8 = 0x9E;
 const REPLACE_SERVER: u8 = 0xB9;
 const REPLACE_CLIENT: u8 = 0xBA;
 const REPLACE_TRANSIT: u8 = 0xBB;
+// Distinct seeds for the invalid-target replacement refusal case.
+const REPLACE_INVALID_SERVER: u8 = 0xB7;
+const REPLACE_INVALID_CLIENT: u8 = 0xB8;
 // Distinct seeds for the tracked-open failure/recovery and channel cases.
 const TRACKED_SERVER: u8 = 0xEE;
 const TRACKED_CLIENT: u8 = 0xEF;
