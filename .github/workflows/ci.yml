@@ -572,7 +572,7 @@ jobs:
         run: |
           set -euo pipefail
           log="$RUNNER_TEMP/shaar-test.log"
-          if cargo test --workspace --locked --features shaar/peer-probe,shaar-server/unified >"$log" 2>&1 &&
+          if cargo test --workspace --locked --features shaar/peer-probe,shaar-server/unified --no-fail-fast >"$log" 2>&1 &&
             cargo test --locked --target-dir target --manifest-path crates/shaar-ygg-core/Cargo.toml >>"$log" 2>&1; then
             status=0
           else

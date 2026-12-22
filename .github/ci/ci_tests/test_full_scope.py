@@ -43,6 +43,10 @@ class FullScopeTests(unittest.TestCase):
                     with self.subTest(command=command.strip(), feature=feature):
                         self.assertIn(package + "/" + feature, enabled)
 
+    def test_a_red_full_run_still_runs_every_later_target(self):
+        command, = [line for line in step("cargo test").splitlines() if "cargo test --workspace" in line]
+        self.assertIn(" --no-fail-fast ", command)
+
     def test_full_scope_lints_and_tests_every_nested_manifest_locked(self):
         for package, manifest in POLICY.NESTED.items():
             selected = " ".join(RUN.package_arguments(POLICY.target(package)))

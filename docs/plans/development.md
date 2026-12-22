@@ -267,6 +267,15 @@ of the review above:
 8. **A question to the owner blocks only if its default cannot be undone** (licences, deletion, the
    phone, money). Every other question gets the recommended default, is recorded, and stays open to
    correction.
+9. **A full run after every third merged train**, or at once after a train that changes `Cargo.lock` or a
+   test seam shared by the process. Only the full scope runs all cases of a crate in one process and
+   the lock guards. The sprint of 2026-12-22 asked for it after five trains and got two red runs in
+   a row, neither cause visible to a targeted run. Item 3 holds for the full scope too: its
+   `cargo test` step runs with `--no-fail-fast`.
+10. **A cause is named after the evidence of both systems.** The first explanation of the red run
+   51143573814 (a port that the system handed out again) was committed from the Linux log alone; the
+   Windows log showed the same port number, which refuted it. Before a repair is committed, its
+   explanation must account for every number in the failure output.
 
 ### 6.4. Bounded delivery commitment after the second process review
 
