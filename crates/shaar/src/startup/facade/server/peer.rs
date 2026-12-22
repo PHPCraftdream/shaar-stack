@@ -177,6 +177,8 @@ pub struct Peer {
     stack: Option<AttachedStack>,
     lanes: Mutex<Lanes>,
     stopping: AtomicBool,
+    /// `true` after a stop request of the Server, also one through its control.
+    server_stop: watch::Receiver<bool>,
     /// The lane join currently awaited by `wait`, kept across cancellation so a
     /// resumed wait continues instead of losing the handle.
     cursor: Option<JoinHandle<Result<(), SdkError>>>,
@@ -208,8 +210,13 @@ impl Peer {
         let address = server.address();
         let identity = server.identity.clone();
         let direct = server.config().network().is_none();
+        let sink = server.log_sink.clone();
         let server = server.start().await?;
-        let stack = server.attached_stack();
+        // The attached roles print through the Server's sink.
+        let stack = server
+            .attached_stack()
+            .map(|stack| AttachedStack { sink, ..stack });
+        let server_stop = server.stop_requests();
         Ok(Self {
             address,
             identity,
@@ -218,6 +225,7 @@ impl Peer {
             stack,
             lanes: Mutex::new(Lanes::default()),
             stopping: AtomicBool::new(false),
+            server_stop,
             cursor: None,
             failure: None,
             next: 0,
@@ -266,14 +274,15 @@ impl Peer {
     /// never exhaust [`MAX_PEERS`]; so does a dropped first build, unless
     /// another call holds the same destination. A new destination
     /// beyond [`MAX_PEERS`] is refused with [`PeerError::LimitReached`] before
-    /// its lane starts. A stop request refuses new opens with
+    /// its lane starts. A stop request, through this Peer or its
+    /// [`ServerControl`], refuses new opens with
     /// [`SdkError::Closed`], and an open waiting for room in a lane's bounded
     /// queue ends with [`SdkError::Closed`] when the stop arrives, as does an
     /// open cut by [`Peer::forget`].
     /// cancel-safe: NO — cancellation abandons the caller's result; the
     /// destination may still observe the open.
     pub async fn connect(&self, target: PeerTarget) -> Result<OpenedStream, SdkError> {
-        if self.stopping.load(Ordering::SeqCst) {
+        if self.stop_asked() {
             return Err(SdkError::Closed);
         }
         if target.address().is_none() {
@@ -292,7 +301,7 @@ impl Peer {
             }
         };
         let unavailable = || {
-            let cut = self.stopping.load(Ordering::SeqCst) || claim.lane().is_retired();
+            let cut = self.stop_asked() || claim.lane().is_retired();
             unavailable_lane(cut, target.address().is_some())
         };
         let (reply, answer) = oneshot::channel();
@@ -371,7 +380,9 @@ impl Peer {
         let client = self.build_lane_client(target).await?;
         let (opens, commands) = mpsc::channel(LANE_QUEUE);
         let (stop, stopped) = watch::channel(false);
-        let join = tokio::spawn(run_lane(client, commands, stopped, Arc::downgrade(lane)));
+        let server_stop = self.server_stop.clone();
+        let lane_task = run_lane(client, commands, stopped, server_stop, Arc::downgrade(lane));
+        let join = tokio::spawn(lane_task);
         lane.join
             .lock()
             .expect("the peer lane join lock")
@@ -551,6 +562,10 @@ impl Peer {
                 self.failure = Some(SdkError::Forward(ForwardError::TaskFailure));
             }
         }
+        // The lanes are joined: nothing prints through the stack's sink any more.
+        if let Some(stack) = self.stack.as_mut() {
+            stack.sink = None;
+        }
         let outcome = match self.server.as_mut() {
             Some(server) => server.wait().await,
             None => Err(SdkError::Closed),
@@ -559,6 +574,11 @@ impl Peer {
             Some(error) => Err(error),
             None => outcome,
         }
+    }
+
+    /// Whether this Peer or its Server was asked to stop.
+    fn stop_asked(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst) || *self.server_stop.borrow()
     }
 
     /// The registered destination lane of `key`, created under the limit.

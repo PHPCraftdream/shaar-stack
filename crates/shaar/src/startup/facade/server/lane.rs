@@ -6,8 +6,10 @@
 //! away) clears its handle and answers [`PeerError::PeerDown`] to the open
 //! and every queued one; the next open rebuilds the lane, so a destination
 //! that returns under the same key is reachable again. A key-only (attached)
-//! lane needs no rebuild because its role re-dials lazily at every open; its
-//! errors stay forwarding errors.
+//! lane needs no rebuild because its role dials a lost path again, at the latest
+//! at the next open; its errors stay forwarding errors. A stop request of the
+//! Server, also one through its control, ends every lane as a stop of the Peer
+//! does.
 //!
 //! A lane leaves the map in two ways: `Peer::forget` retires and joins it, or
 //! the last [`Claim`] of a lane that never got a handle or task drops it.
@@ -288,26 +290,36 @@ async fn stop_requested(stopped: &mut watch::Receiver<bool>) {
     }
 }
 
+/// Resolves once the lane or its Server is asked to stop.
+async fn either_stop(lane: &mut watch::Receiver<bool>, server: &mut watch::Receiver<bool>) {
+    tokio::select! {
+        () = stop_requested(lane) => {}
+        () = stop_requested(server) => {}
+    }
+}
+
 /// Owns one started destination client: opens streams in arrival order, answers
-/// every queued open, stops on the lane stop signal, clears the lane handle
-/// when the client role ended on its own, and joins the client.
+/// every queued open, stops on the lane stop signal or a stop request of the
+/// Server, clears the lane handle when the client role ended on its own, and
+/// joins the client.
 pub(super) async fn run_lane(
     mut client: LaneClient,
     mut commands: mpsc::Receiver<OpenReply>,
     mut stopped: watch::Receiver<bool>,
+    mut server_stopped: watch::Receiver<bool>,
     lane: Weak<Lane>,
 ) -> Result<(), SdkError> {
     let direct = matches!(&client, LaneClient::Direct(_));
     loop {
         let command = tokio::select! {
             biased;
-            () = stop_requested(&mut stopped) => break,
+            () = either_stop(&mut stopped, &mut server_stopped) => break,
             command = commands.recv() => command,
         };
         let Some(reply) = command else { break };
         let outcome = tokio::select! {
             biased;
-            () = stop_requested(&mut stopped) => {
+            () = either_stop(&mut stopped, &mut server_stopped) => {
                 let _ = reply.send(Err(SdkError::Closed));
                 break;
             }

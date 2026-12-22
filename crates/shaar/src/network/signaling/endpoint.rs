@@ -193,6 +193,16 @@ impl NativeDial {
         }
     }
 
+    /// The slotless NAT-punch probe over the same socket.
+    pub(crate) fn probe_handle(&self) -> ProbeHandle {
+        ProbeHandle::new(self.inner.clone())
+    }
+
+    /// The bound native address of the socket.
+    pub(crate) fn local_addr(&self) -> SocketAddr {
+        self.address
+    }
+
     /// One outbound connect equal to the endpoint's own path (MES-1a): the
     /// dial-address policy, one admission from the shared pool, the ALPN, the
     /// remote identity and source check, the shared handshake timeout.
