@@ -341,12 +341,14 @@ async fn read_request_bounded<R: AsyncRead + Unpin>(
     }
 }
 
-/// Classifies one connection on the native endpoint and spawns its serve task.
+/// Spawns the serve task of one control connection and takes the finished ones out of the
+/// set: the slots bound the live tasks, and so the set, however many exchanges a Server serves.
 pub(crate) fn spawn_control(
     tasks: &mut tokio::task::JoinSet<()>,
     control: ControlConnection,
     stop: watch::Receiver<bool>,
 ) {
+    while tasks.try_join_next().is_some() {}
     tasks.spawn(observe::SinkContext::capture().wrap_worker(serve_control(control, stop)));
 }
 

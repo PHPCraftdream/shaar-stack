@@ -16,8 +16,10 @@ pub(crate) const MAX_ANSWER_BODY: usize = 4096;
 const VERSION: u8 = 1;
 const KIND_ASK_PROOF: u8 = 1;
 const KIND_ACCEPT: u8 = 2;
-const ACCEPT_BODY_LEN: usize = 116;
-const PROOF_BODY_LEN: usize = 196;
+/// Rotation id, new key and signature, after the four bytes every body starts with.
+const ACCEPT_PAYLOAD_LEN: usize = 16 + 32 + 64;
+const ACCEPT_BODY_LEN: usize = MIN_BODY + ACCEPT_PAYLOAD_LEN;
+const PROOF_BODY_LEN: usize = MIN_BODY + PROOF_PAYLOAD_LEN;
 const PROOF_PAYLOAD_LEN: usize = 192;
 const MIN_BODY: usize = 4;
 
@@ -151,7 +153,7 @@ fn parse_request(body: &[u8]) -> Result<Request, ReadError> {
     }
     match *kind {
         KIND_ASK_PROOF if rest.is_empty() => Ok(Request::AskProof),
-        KIND_ACCEPT if rest.len() == ACCEPT_BODY_LEN => {
+        KIND_ACCEPT if rest.len() == ACCEPT_PAYLOAD_LEN => {
             // Curve-point and nonzero-rotation checks live in the application
             // layer, not the framing.
             let mut acceptance = Acceptance {
@@ -437,6 +439,13 @@ mod tests {
             set_prefix(&mut frame, length);
             malformed_request(frame).await;
         }
+        // Complete bodies of a wrong length: nothing is missing, only the length is wrong.
+        for body in (0..=MAX_REQUEST_BODY).filter(|body| *body != 116) {
+            let mut frame = accept_frame();
+            frame.resize(2 + body, 0);
+            set_prefix(&mut frame, body as u16);
+            malformed_request(frame).await;
+        }
     }
 
     #[tokio::test]
@@ -450,6 +459,12 @@ mod tests {
         for length in [4_u16, 195, 197] {
             let mut frame = answer_frame(1);
             set_prefix(&mut frame, length);
+            malformed_answer(frame).await;
+        }
+        for body in [0, 4, 192, 195, 197, 200, MAX_ANSWER_BODY] {
+            let mut frame = answer_frame(1);
+            frame.resize(2 + body, 0);
+            set_prefix(&mut frame, body as u16);
             malformed_answer(frame).await;
         }
         for status in [0_u8, 2, 3, 4, 5] {
