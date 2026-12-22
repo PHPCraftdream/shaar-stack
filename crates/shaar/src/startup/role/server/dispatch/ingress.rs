@@ -3,9 +3,6 @@
 //! (one shared handle), and the live-session pool bound, before an admitted session
 //! exists.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use crate::identity::{Identity, PeerKey};
 use crate::network::{Allowlist, Origin, Session};
 
@@ -42,56 +39,9 @@ impl Rejection {
     }
 }
 
-/// Crate-private admission gate of one Server: open by default. Closing it
-/// refuses NEW sessions at the ingress with the same application close code an
-/// unknown key gets, while every already admitted session keeps running.
-#[derive(Clone)]
-pub(in crate::startup) struct AdmissionGate {
-    open: Arc<AtomicBool>,
-}
-
-impl AdmissionGate {
-    /// A gate that admits new sessions.
-    pub(in crate::startup) fn new() -> Self {
-        Self {
-            open: Arc::new(AtomicBool::new(true)),
-        }
-    }
-
-    /// A gate closed at birth: refuses new sessions until it is opened.
-    pub(in crate::startup) fn closed() -> Self {
-        Self {
-            open: Arc::new(AtomicBool::new(false)),
-        }
-    }
-
-    /// Closes admission of new sessions; idempotent.
-    pub(in crate::startup) fn close(&self) {
-        self.open.store(false, Ordering::Release);
-    }
-
-    /// Reopens admission of new sessions; idempotent.
-    pub(in crate::startup) fn open(&self) {
-        self.open.store(true, Ordering::Release);
-    }
-
-    /// Whether new sessions are currently admitted.
-    pub(in crate::startup) fn is_open(&self) -> bool {
-        self.open.load(Ordering::Acquire)
-    }
-}
-
-impl Default for AdmissionGate {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl std::fmt::Debug for AdmissionGate {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("AdmissionGate(..)")
-    }
-}
+// The admission gate moved into the FLEX-L4a control channel
+// (`network::session::control`); the startup dispatch imports it from there.
+pub(in crate::startup) use crate::network::AdmissionGate;
 
 /// The ingress provenance of one Server: its local key, the token of the one
 /// admission pool it serves through, and the ONE live allowed-key table the

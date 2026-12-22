@@ -23,10 +23,12 @@ use tokio::sync::Notify;
 use super::ygg::custom_only_builder;
 use crate::identity::{Identity, PeerKey};
 use crate::network::{
-    ALPN, AdmissionPermit, AdmissionSlots, Allowlist, FailureKind, Limits, NetworkError, Session,
-    session::ACCESS_DENIED,
+    ALPN, Accepted, AdmissionPermit, AdmissionSlots, Allowlist, CONTROL_ALPN, ControlContext,
+    FailureKind, Limits, NetworkError, Session, classify_control, session::ACCESS_DENIED,
 };
 
+#[cfg(test)]
+mod control_tests;
 pub(crate) mod handover;
 #[cfg(test)]
 mod handover_tests;
@@ -88,6 +90,7 @@ pub(crate) struct HitEndpoint {
     peer: Option<SocketAddrV4>,
     allowlist: Allowlist,
     slots: AdmissionSlots,
+    control: Option<ControlContext>,
     #[cfg(test)]
     gate: Option<AcceptGate>,
 }
@@ -120,6 +123,7 @@ impl HitEndpoint {
             peer: None,
             allowlist,
             slots,
+            control: None,
             #[cfg(test)]
             gate: None,
         })
@@ -135,6 +139,11 @@ impl HitEndpoint {
         let gate = AcceptGate::armed();
         self.gate = Some(gate.clone());
         gate
+    }
+
+    /// Installs the control-pool context shared with the other endpoints.
+    pub(crate) fn attach_control(&mut self, control: ControlContext) {
+        self.control = Some(control);
     }
 
     /// The datagrams that passed through the hit socket so far, in each direction.
@@ -198,9 +207,15 @@ impl HitEndpoint {
         self.slots.try_admit().map_err(|_| NetworkError::Capacity)
     }
 
-    /// Read-only saturation probe for preflight: it takes and drops no permit.
+    /// Read-only saturation probe for preflight: it takes and drops no permit. A full data pool
+    /// still admits a control handshake (and vice versa).
     fn has_capacity(&self) -> bool {
-        !self.inner.is_closed() && self.slots.available_permits() > 0
+        !self.inner.is_closed()
+            && (self.slots.available_permits() > 0
+                || self
+                    .control
+                    .as_ref()
+                    .is_some_and(ControlContext::has_capacity))
     }
 
     /// Dials the hit peer, which must hold `peer` as its key.
@@ -231,26 +246,45 @@ impl HitEndpoint {
             .map_err(|_| NetworkError::Deadline)?
     }
 
-    /// Accepts the next handshake that arrives from the hit peer.
+    /// Accepts the next data handshake from the hit peer (tests only).
     /// cancel-safe: NO — a received Initial may be consumed before cancellation;
     /// it is not replayed.
+    #[cfg(test)]
     pub(crate) async fn accept(&self) -> Result<Session, NetworkError> {
+        self.accept_any().await?.into_data_or_refuse()
+    }
+
+    /// Accepts the next handshake (data or control by ALPN).
+    /// cancel-safe: NO — a received Initial may be consumed before cancellation;
+    /// it is not replayed.
+    pub(crate) async fn accept_any(&self) -> Result<Accepted, NetworkError> {
         self.accept_inner(None).await
     }
 
-    /// [`Self::accept`] for a peer bound by key: the TLS `remote_id` must equal `expected` even
-    /// when another allowed key would also pass the allowlist.
+    /// [`Self::accept_any`] for a peer bound by key: the TLS `remote_id` must equal `expected`
+    /// even when another allowed key would also pass the allowlist.
     /// cancel-safe: NO — a received Initial may be consumed before cancellation;
     /// it is not replayed.
-    pub(crate) async fn accept_expected(&self, expected: PeerKey) -> Result<Session, NetworkError> {
+    pub(crate) async fn accept_any_expected(
+        &self,
+        expected: PeerKey,
+    ) -> Result<Accepted, NetworkError> {
         self.accept_inner(Some(expected)).await
+    }
+
+    /// [`Self::accept_any`] bound by key, returning data sessions only (tests only).
+    #[cfg(test)]
+    pub(crate) async fn accept_expected(&self, expected: PeerKey) -> Result<Session, NetworkError> {
+        self.accept_inner(Some(expected))
+            .await?
+            .into_data_or_refuse()
     }
 
     /// The shared accept path: the source is checked, a saturated pool is refused read-only
     /// before any TLS work, then the handshake is awaited under the deadline, then the allowlist
     /// and the optional expected key are verified — and only then is a session permit taken, so a
     /// parked handshake holds none.
-    async fn accept_inner(&self, expected: Option<PeerKey>) -> Result<Session, NetworkError> {
+    async fn accept_inner(&self, expected: Option<PeerKey>) -> Result<Accepted, NetworkError> {
         let incoming = self.inner.accept().await.ok_or(NetworkError::Closed)?;
         if !self.is_peer(&incoming.remote_addr()) {
             incoming.refuse();
@@ -285,6 +319,21 @@ impl HitEndpoint {
                 gate.release.notified().await;
             }
         }
+        if connection.alpn() == CONTROL_ALPN {
+            let own = self.id();
+            return classify_control(
+                connection,
+                remote,
+                own,
+                &self.allowlist,
+                self.control.as_ref(),
+            )
+            .map(Accepted::Control);
+        }
+        if connection.alpn() != ALPN {
+            connection.close(VarInt::from_u32(2), b"");
+            return Err(NetworkError::Protocol);
+        }
         let admission = match self.admit() {
             Ok(admission) => admission,
             Err(error) => {
@@ -292,7 +341,7 @@ impl HitEndpoint {
                 return Err(error);
             }
         };
-        Self::session(self.origin(), connection, admission)
+        Self::session(self.origin(), connection, admission).map(Accepted::Data)
     }
 
     /// Lets the transport follow the source of the first QUIC datagram when the hit peer has said

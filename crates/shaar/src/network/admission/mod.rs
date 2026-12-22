@@ -12,8 +12,8 @@ use tokio::sync::Semaphore;
 use crate::identity::{Identity, PeerKey};
 
 use super::{
-    ALPN, AdmissionPermit, AdmissionSlots, FailureKind, NetworkError, STREAM_LIMIT,
-    STREAM_TRANSPORT_LIMIT, Session, signaling::ProbeHandle,
+    ALPN, AdmissionPermit, AdmissionSlots, CONTROL_ALPN, ControlContext, FailureKind, NetworkError,
+    STREAM_LIMIT, STREAM_TRANSPORT_LIMIT, Session, signaling::ProbeHandle,
 };
 
 // The `AdmissionSlots`/`AdmissionPermit` newtypes are defined in the parent
@@ -172,6 +172,9 @@ pub struct Endpoint {
     allowlist: Allowlist,
     slots: AdmissionSlots,
     custom: Option<Arc<SignalingTransport>>,
+    /// The shared control-channel state, attached when a Server opens its
+    /// control channel; `None` endpoints accept no control connection.
+    control: Option<ControlContext>,
     /// Concurrent inbound handshakes allowed before authentication.
     pending_cap: usize,
     pending: Pending,
@@ -276,7 +279,7 @@ impl Endpoint {
             .datagram_send_buffer_size(0)
             .build();
         let builder = pq_peer_builder(identity)
-            .alpns(vec![ALPN.to_vec()])
+            .alpns(vec![ALPN.to_vec(), CONTROL_ALPN.to_vec()])
             .clear_ip_transports()
             .bind_addr(address)
             .map_err(|_| NetworkError::InvalidAddress)?;
@@ -359,6 +362,7 @@ impl Endpoint {
             allowlist,
             slots,
             custom,
+            control: None,
             pending_cap: limits.sessions,
             pending: Pending::new(),
         })
@@ -393,7 +397,24 @@ impl Endpoint {
     /// Read-only saturation probe for preflight: it takes and drops no permit, so a
     /// refused attempt cannot perturb the pool nor race a peer's admission.
     fn has_capacity(&self) -> bool {
-        !self.inner.is_closed() && self.slots.available_permits() > 0
+        !self.inner.is_closed()
+            && (self.slots.available_permits() > 0
+                || self
+                    .control
+                    .as_ref()
+                    .is_some_and(ControlContext::has_capacity))
+    }
+
+    /// Attaches the shared control-channel state; once attached, the endpoint
+    /// advertises the control ALPN and admits control connections.
+    pub(crate) fn attach_control(&mut self, control: ControlContext) {
+        self.control = Some(control);
+    }
+
+    /// Test-only raw endpoint view for the control fixtures.
+    #[cfg(test)]
+    pub(crate) fn raw_endpoint(&self) -> &iroh::Endpoint {
+        &self.inner
     }
     /// Pins the exact TLS identity at a native address; does not enable early data.
     /// This authenticates the server, not its acceptance of a later TCP request.

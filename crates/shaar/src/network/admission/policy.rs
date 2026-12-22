@@ -10,7 +10,8 @@ use libp2p_identity::PeerId;
 
 use crate::identity::PeerKey;
 use crate::network::session::ACCESS_DENIED;
-use crate::network::session::{Registry, SessionLease};
+use crate::network::session::{ControlLease, Registry, SessionLease};
+use crate::network::{Accepted, CONTROL_ALPN, classify_control};
 
 #[cfg(test)]
 use super::preflight_oracle::signal_preflight_probe_for_tests;
@@ -67,9 +68,9 @@ pub(in crate::network) struct Table {
     capacity: usize,
     own: Option<PeerKey>,
     reserved: Option<PeerId>,
-    /// The live sessions admitted from this table, bounded by the admission
-    /// permits of the Server; ids are never reused.
+    /// Admitted live session ids (never reused) and control connections (one per contact).
     sessions: Registry,
+    controls: Registry,
 }
 
 impl Table {
@@ -77,6 +78,11 @@ impl Table {
     /// by a removal is a no-op.
     pub(in crate::network) fn unregister_session(&mut self, id: u64) {
         self.sessions.remove(id);
+    }
+
+    /// Unregisters one control-connection id, idempotently.
+    pub(in crate::network) fn unregister_control(&mut self, id: u64) {
+        self.controls.remove(id);
     }
 
     /// Whether the live session `id` is still registered.
@@ -113,6 +119,7 @@ impl Default for Allowlist {
                 own: None,
                 reserved: None,
                 sessions: Registry::default(),
+                controls: Registry::default(),
             })),
         }
     }
@@ -164,6 +171,7 @@ impl Allowlist {
                 own,
                 reserved,
                 sessions: Registry::default(),
+                controls: Registry::default(),
             })),
         })
     }
@@ -228,15 +236,13 @@ impl Allowlist {
         }
     }
 
-    /// Crate-private live mutation: removes `key` (Active or Refused),
-    /// idempotent when the key is absent. With `close_live` it drains every
-    /// live session of `key` in the SAME write lock and closes them with the
-    /// access-denied code and an empty reason AFTER the lock is released, so a
-    /// removed contact observes what an unknown key observes. Without it the
-    /// live sessions stay registered, so a later call can still close them.
-    /// The Server's own key and the pinned relay peer identity are refused.
+    /// Crate-private live mutation: removes `key` (Active or Refused), idempotent when absent.
+    /// With `close_live` it drains every live session and control connection of `key` in the SAME
+    /// write lock and closes them with the access-denied code and an empty reason AFTER the lock
+    /// is released, so a removed contact observes what an unknown key observes; without it they
+    /// stay registered, so a later call can still close them. Own and reserved keys are refused.
     pub(crate) fn remove(&self, key: PeerKey, close_live: bool) -> Result<(), AccessError> {
-        let drained = {
+        let (drained, controls) = {
             let mut table = self
                 .table
                 .write()
@@ -246,33 +252,44 @@ impl Allowlist {
                 table.entries.remove(at);
             }
             if close_live {
-                table.sessions.take_of(&key)
+                (table.sessions.take_of(&key), table.controls.take_of(&key))
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new())
             }
         };
-        for handle in drained {
+        for handle in drained.into_iter().chain(controls) {
             handle.close(VarInt::from_u32(ACCESS_DENIED), b"");
         }
         Ok(())
     }
 
-    /// Crate-private live mutation: sets the access state of a present key;
-    /// an absent key is [`AccessError::Absent`]. The own and reserved keys
-    /// are refused as in [`Self::allow`].
+    /// Crate-private live mutation: sets the access state of a present key (absent is
+    /// [`AccessError::Absent`]; own and reserved refused as in [`Self::allow`]).
+    /// A change to [`KeyAccess::Refused`] closes the key's control connection;
+    /// [`KeyAccess::Active`] leaves it open.
     pub(crate) fn set_access(&self, key: PeerKey, access: KeyAccess) -> Result<(), AccessError> {
-        let mut table = self
-            .table
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard(&table, &key)?;
-        match table.entries.binary_search_by(|entry| entry.key.cmp(&key)) {
-            Ok(at) => {
-                table.entries[at].access = access;
-                Ok(())
+        let closed = {
+            let mut table = self
+                .table
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard(&table, &key)?;
+            match table.entries.binary_search_by(|entry| entry.key.cmp(&key)) {
+                Ok(at) => {
+                    table.entries[at].access = access;
+                    if access == KeyAccess::Refused {
+                        table.controls.take_of(&key)
+                    } else {
+                        Vec::new()
+                    }
+                }
+                Err(_) => return Err(AccessError::Absent),
             }
-            Err(_) => Err(AccessError::Absent),
+        };
+        for handle in closed {
+            handle.close(VarInt::from_u32(ACCESS_DENIED), b"");
         }
+        Ok(())
     }
 
     /// Registers one admitted live session of `key` under the SAME write lock
@@ -301,6 +318,30 @@ impl Allowlist {
         Ok(SessionLease::new(Arc::clone(&self.table), id))
     }
 
+    /// Registers one control connection of `key`: only while `key` is Active and holds none yet.
+    pub(crate) fn register_control(
+        &self,
+        key: PeerKey,
+        handle: Connection,
+    ) -> Result<ControlLease, Refusal> {
+        let mut table = self
+            .table
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let active = table
+            .entries
+            .binary_search_by(|entry| entry.key.cmp(&key))
+            .is_ok_and(|at| table.entries[at].access == KeyAccess::Active);
+        if !active {
+            return Err(Refusal::Inactive);
+        }
+        if table.controls.contains_key(&key) {
+            return Err(Refusal::Full);
+        }
+        let id = table.controls.insert(key, handle).ok_or(Refusal::Full)?;
+        Ok(ControlLease::new(Arc::clone(&self.table), id))
+    }
+
     /// Test-only: the number of live sessions registered in this table.
     #[cfg(test)]
     pub(crate) fn live_session_count(&self) -> usize {
@@ -309,6 +350,16 @@ impl Allowlist {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         table.sessions.len()
+    }
+
+    /// Test-only: the number of live control connections registered in this table.
+    #[cfg(test)]
+    pub(crate) fn live_control_count(&self) -> usize {
+        let table = self
+            .table
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        table.controls.len()
     }
 
     /// Test-only: the number of live sessions registered for `key`.
@@ -401,6 +452,12 @@ impl Endpoint {
     /// other parked handshakes stay in place; after [`Self::close`] the call
     /// answers [`NetworkError::Closed`].
     pub async fn accept(&mut self) -> Result<Session, NetworkError> {
+        self.accept_any().await?.into_data_or_refuse()
+    }
+
+    /// The raw accept behind [`Self::accept`]: data sessions and control connections, typed;
+    /// same loop and cancel-safety as [`Self::accept`].
+    pub(crate) async fn accept_any(&mut self) -> Result<Accepted, NetworkError> {
         loop {
             if self.inner.is_closed() {
                 return Err(NetworkError::Closed);
@@ -435,8 +492,8 @@ impl Endpoint {
         }
     }
 
-    /// Authenticates one completed handshake and charges the session slot only now.
-    fn finish_inbound(&self, outcome: HandshakeOutcome) -> Result<Session, NetworkError> {
+    /// Authenticates one completed handshake, routing by ALPN: control through the control channel, data through the session path.
+    fn finish_inbound(&self, outcome: HandshakeOutcome) -> Result<Accepted, NetworkError> {
         let connection = match outcome.connection {
             Ok(connection) => connection,
             Err(HandshakeFailure::Deadline) => return Err(NetworkError::Deadline),
@@ -444,16 +501,28 @@ impl Endpoint {
                 return Err(NetworkError::from_handshake(error));
             }
         };
-        if !self
-            .allowlist
-            .contains(&PeerKey::from_iroh(connection.remote_id()))
-        {
+        let peer = PeerKey::from_iroh(connection.remote_id());
+        if !self.allowlist.contains(&peer) {
             connection.close(VarInt::from_u32(ACCESS_DENIED), b"");
             return Err(NetworkError::AccessDenied);
         }
         if !self.source_matches(&outcome.source, &connection.remote_id()) {
             connection.close(VarInt::from_u32(2), b"");
             return Err(NetworkError::PeerMismatch);
+        }
+        if connection.alpn() == CONTROL_ALPN {
+            return classify_control(
+                connection,
+                peer,
+                self.id(),
+                &self.allowlist,
+                self.control.as_ref(),
+            )
+            .map(Accepted::Control);
+        }
+        if connection.alpn() != ALPN {
+            connection.close(VarInt::from_u32(2), b"");
+            return Err(NetworkError::Protocol);
         }
         let admission = match self.admit() {
             Ok(admission) => admission,
@@ -462,7 +531,7 @@ impl Endpoint {
                 return Err(error);
             }
         };
-        Self::session(self.origin(), connection, admission)
+        Self::session(self.origin(), connection, admission).map(Accepted::Data)
     }
 
     fn source_matches(&self, source: &IncomingAddr, peer: &PublicKey) -> bool {

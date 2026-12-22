@@ -131,14 +131,19 @@ pub(in crate::startup::role) fn spawn_responders(
         .as_ref()
         .expect("the live server holds its native endpoint in its parts")
         .admission_slots();
-    let (sink, hits) = HitSink::channel(Handover::with_allowlist(
-        identity,
-        allowlist.clone(),
-        limits,
-        pool,
-    ));
+    let handover = Handover::with_allowlist(identity, allowlist.clone(), limits, pool);
+    // Leaf L4a: when a control context is attached, the hit endpoints it binds
+    // admit control handshakes too; their connections reach the accept loop
+    // through `hit_controls`.
+    let handover = match &parts.control {
+        Some(control) => handover.with_control(control.clone()),
+        None => handover,
+    };
+    let (sink, hits, hit_controls) = HitSink::channel_with_control(handover);
     parts.hits = Some(hits);
+    parts.hit_controls = Some(hit_controls);
     parts.hits_down = false;
+    parts.hit_controls_down = false;
     #[cfg(test)]
     {
         let port = parts

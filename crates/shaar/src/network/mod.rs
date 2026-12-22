@@ -96,6 +96,16 @@ pub use forwarding::{
     observe,
 };
 pub use session::Session;
+// The FLEX-L4a control channel: admission, serve loop and shared context.
+pub(crate) use session::control::{
+    Accepted, AdmissionGate, ControlConnection, ControlContext, ControlSlots, classify_control,
+    spawn_control,
+};
+// Wire types and the client exchange are consumed by tests until L4c wires them.
+#[cfg(test)]
+pub(crate) use session::control::{
+    Acceptance, Answer, Request, exchange, exchange_on, serve_control,
+};
 // The local provenance of one session, read by the Server ingress.
 pub(crate) use session::Origin;
 // Crate-visible re-export of the private session cleanup facility for runtime consumers.
@@ -106,6 +116,9 @@ pub use signaling::ports;
 /// Exact protocol identifier; no compatibility with historical draft protocols.
 /// `/2` adds the stream-budget refusal status 3 of the forwarding exchange.
 pub const ALPN: &[u8] = b"shaar/tcp/2";
+
+/// Separate control-channel ALPN (FLEX-L4a); never carries payload.
+pub(crate) const CONTROL_ALPN: &[u8] = b"shaar/control/1";
 
 const STREAM_LIMIT: u8 = 16;
 

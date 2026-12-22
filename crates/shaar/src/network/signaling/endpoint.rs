@@ -561,7 +561,19 @@ impl SignaledEndpoint {
     /// cancel-safe: YES — inherits the native admission contract: in-flight
     /// handshakes are retained by the endpoint across cancellation and completed
     /// by a later call; failed attempts are reported once no attempt remains.
-    pub async fn accept(&mut self) -> Result<Session, NetworkError> {
+    pub(crate) async fn accept_any(&mut self) -> Result<crate::network::Accepted, NetworkError> {
+        self.endpoint.accept_any().await
+    }
+
+    /// Installs the control-pool context shared with the other endpoints.
+    pub(crate) fn attach_control(&mut self, control: crate::network::ControlContext) {
+        self.endpoint.attach_control(control);
+    }
+
+    /// Data-session accept, tests only.
+    /// cancel-safe: YES — see [`Self::accept_any`].
+    #[cfg(test)]
+    pub(crate) async fn accept(&mut self) -> Result<Session, NetworkError> {
         self.endpoint.accept().await
     }
 

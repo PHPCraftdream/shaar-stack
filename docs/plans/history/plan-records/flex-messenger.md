@@ -43,19 +43,25 @@ explicit partition) and a target per group (a fresh key; merging into an existin
 first version). A pure planner validates (every chosen contact is active on the source, groups are disjoint and cover the
 subset exactly, targets are distinct and never the source, bounds hold) and returns a plan; an executor drives it.
 
-- End state: each chosen contact maps to exactly one target key, unchosen contacts are untouched, targets are serving
-  and published BEFORE any contact is redirected, and outbound routing switches only at confirmation.
-- Per-contact state on the old address: `Active`, `Redirecting` (data refused as for an unknown key, live data sessions
-  closed, only the control channel admitted), `Moved` (data refused, only idempotent confirmation retries) and `Retired`.
+- End state: each chosen contact moves to exactly one target key, unchosen contacts are untouched, targets are serving
+  and published BEFORE any contact is offered, and outbound routing switches as each acceptance arrives.
+- An offer does not cut the contact off. Per-contact state on the old address is only `Offered` (data sessions on the
+  old key go on and proofs are issued on demand; the contact keeps working on the old key) and `Moved` (after the
+  signed acceptance: new data sessions on the old key are refused, while live data sessions on the old key may finish).
+- A hard cut is only the existing explicit calls: `set_access(key, KeyAccess::Refused)` or `remove_key(key,
+  SessionClose::CloseLive)`; they are not part of offering or accepting a rotation.
+- A declined or ignored offer leaves the contact working on the old key. A lost acceptance stays `Offered` and is
+  retried; the re-send of an acceptance is idempotent for the current rotation id and target, and stale for a
+  superseded one; only the contact's TLS key can send a verifying acceptance.
 - A bounded control ALPN `shaar/control/1`, separate from the data ALPN, authenticated by the peer key, never reaching
-  the application handler or its session slots (request at most 128 bytes, answer at most 4 KiB, 5 s read bound, at most
-  4 control connections per Server).
+  the application handler or its session slots (request at most 128 bytes, answer at most 4096 bytes, 5 s read bound,
+  at most 4 control connections per Server and one per contact key). Answer statuses are only 0 NoRotation, 1 Proof,
+  2 Accepted, 3 Stale, 4 Refused and 5 WindowClosed.
 - The proof is issued ON DEMAND for the authenticated contact (audience-bound: a proof for contact A never verifies for
   B), so a contact that was offline longer than the proof validity gets a fresh proof when it returns, while the old
-  address still holds its identity. The client checks the old key it knows, its own audience, the rotation id, the target
-  and the time window, then dials the target and sends a signed acceptance; the old address moves the contact to `Moved`
-  idempotently. A lost acceptance stays `Redirecting` and is retried.
-- Retire is only an explicit application call; a window that expires stops issuing proofs but retires nothing.
+  address still holds its identity. The client checks the old key it knows, its own audience, the rotation id, the
+  target and the time window, then dials the target and sends a signed acceptance; the old address moves the contact to
+  `Moved` idempotently. A window that expires stops issuing proofs but moves nothing.
 
 ## 4. Privacy and failure
 
@@ -63,12 +69,13 @@ subset exactly, targets are distinct and never the source, bounds hold) and retu
   of one group see the same target key and may correlate; the server knows the grouping. A distinct key per contact
   removes key-based correlation between contacts; timing correlation remains. The DHT shows the old record (still
   present for unchosen contacts) and each target record signed by its own key; no public cryptographic link old to new
-  is published. The interface must warn about shared keys and that the old key stays valid until retired.
+  is published. The interface must warn about shared keys and that the old key stays valid until it is explicitly removed or refused.
 - The application owns a durable journal (atomic write, schema version, public keys and key-store labels only, never a
-  seed). Per contact: `Planned`, `TargetReady`, `Redirecting`, `Redirected`, `Confirmed`, `Retired` or `Failed`; the
+  seed). Per contact: `Planned`, `TargetReady`, `Offered`, `Moved`, `Failed`, plus an explicit hard-cut record; the
   journal is written BEFORE each effect and every SDK call is idempotent, so a crash at any boundary resumes from the
   journal. Concurrent rotations of one source are allowed only for disjoint contact sets (`ContactBusy` otherwise).
-  Stopping a source with pending redirects leaves those contacts unreachable on the old key and the interface warns.
+  Stopping a source with pending offers leaves those contacts reachable and working on the old key (they were never cut
+  off); the interface warns that they are not yet moved. A rejected or declined offer leaves the contact on the old key.
 
 ## 5. Bounds (default / hard, all validated before any I/O, errors name the field and never print key material)
 

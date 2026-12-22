@@ -28,7 +28,8 @@ use crate::config::{PublishAddress, ServerConfig};
 use crate::identity::{AddressKey, Identity};
 use crate::network::observe::{LogSink, SinkContext, SinkHandle};
 use crate::network::{
-    Allowlist, Endpoint, ForwardError, Limits, NetworkError, ServeReport, ServiceStream,
+    Accepted, Allowlist, ControlContext, ControlSlots, Endpoint, ForwardError, Limits,
+    NetworkError, ServeReport, ServiceStream, spawn_control,
 };
 use crate::startup::resources::SharedResources;
 use crate::startup::role::server::dispatch::attached::AttachedStack;
@@ -436,6 +437,10 @@ async fn direct(
     let mut endpoint = Endpoint::bind(identity, config.bind(), live.clone(), limits)
         .await
         .map_err(SdkError::Network)?;
+    // The control connections share the SAME gate clone as the ControlCell:
+    // pause/resume closes and opens control admission with session admission.
+    let control = ControlContext::new(ControlSlots::of(), admission.clone());
+    endpoint.attach_control(control);
     // The direct shape dispatches through the same single ingress and plan
     // as the composed role, bound to this endpoint's exact admission pool.
     let slots = endpoint.admission_slots();
@@ -469,6 +474,7 @@ async fn accept_loop(
 ) -> Result<(), SdkError> {
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let mut sessions: JoinSet<SessionResult> = JoinSet::new();
+    let mut controls: JoinSet<()> = JoinSet::new();
     let outcome = 'serve: loop {
         while let Some(joined) = sessions.try_join_next() {
             if let Err(error) = reaped(joined) {
@@ -483,8 +489,14 @@ async fn accept_loop(
                     break Err(error);
                 }
             }
-            accepted = endpoint.accept(), if sessions.len() < MAX_SESSIONS => match accepted {
-                Ok(session) => {
+            accepted = endpoint.accept_any() => match accepted {
+                Ok(Accepted::Data(session)) => {
+                    if sessions.len() >= MAX_SESSIONS
+                        && let Some(joined) = sessions.join_next().await
+                        && let Err(error) = reaped(joined)
+                    {
+                        break 'serve Err(error);
+                    }
                     // The shared ingress of both Server shapes drops a refusal itself.
                     if let Some(admitted) =
                         admit_or_reject(dispatcher, session)
@@ -492,10 +504,14 @@ async fn accept_loop(
                         spawn_admitted(&mut sessions, admitted, dispatcher, &stop_rx)
                     }
                 }
+                Ok(Accepted::Control(control)) => {
+                    spawn_control(&mut controls, control, stop_rx.clone())
+                }
                 Err(NetworkError::Closed) => break Err(SdkError::Network(NetworkError::Closed)),
                 // A rejected or failed admission never ends the Server.
                 Err(_) => {}
             },
+            _ = controls.join_next(), if !controls.is_empty() => {},
         }
     };
     let _ = stop_tx.send(true);
@@ -505,6 +521,8 @@ async fn accept_loop(
             drained = Err(error);
         }
     }
+    // The stop watch released every control task; a failed join is tolerated.
+    while controls.join_next().await.is_some() {}
     outcome.and(drained)
 }
 
