@@ -13,10 +13,10 @@ import tempfile
 import time
 import unittest
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[3]
 WORKFLOW = ROOT / ".github/workflows/ci.yml"
 
-RUN_SPEC = importlib.util.spec_from_file_location("workflow_selected_runner", Path(__file__).with_name("run.py"))
+RUN_SPEC = importlib.util.spec_from_file_location("workflow_selected_runner", Path(__file__).resolve().parents[1] / "run.py")
 RUN = importlib.util.module_from_spec(RUN_SPEC)
 RUN_SPEC.loader.exec_module(RUN)
 
