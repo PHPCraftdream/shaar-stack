@@ -7,8 +7,8 @@
 //! the seed never leaves it.
 
 pub(in crate::startup::facade) mod access;
+pub(in crate::startup::facade) mod address;
 pub(in crate::startup::facade) mod control;
-pub(in crate::startup::facade) mod lease;
 mod planner;
 mod rotation;
 #[cfg(test)]
@@ -18,8 +18,10 @@ use crate::identity::{Identity, PeerKey};
 
 pub use crate::network::KeyAccess;
 pub use access::{AccessError, SessionClose};
+pub use address::{
+    AddressError, AddressId, AddressInfo, AddressRegistry, DEFAULT_LIVE_LIMIT, HARD_LIVE_LIMIT,
+};
 pub use control::{ControlError, PublicationFailure, ServerControl, ServerEvent, ServingState};
-pub use lease::AddressError;
 pub use planner::{
     Contact, ContactState, Grouping, PlanError, RotationBounds, RotationGroup, RotationPlan,
     RotationRequest, RotationTarget, plan_rotation,

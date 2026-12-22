@@ -17,6 +17,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::sync::{Mutex, OnceLock, PoisonError};
 
+use super::AddressError;
 use crate::identity::PeerKey;
 
 static LEASED: OnceLock<Mutex<HashSet<PeerKey>>> = OnceLock::new();
@@ -25,28 +26,13 @@ fn leased() -> &'static Mutex<HashSet<PeerKey>> {
     LEASED.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-/// Why the SDK refused a Server address operation.
-///
-/// More variants may be added in later versions: match with a wildcard arm.
-/// The key lease this error reports covers only facade Servers in this
-/// process: other processes, other devices holding the same seed and
-/// crate-internal roles that bypass the facade are not covered.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AddressError {
-    /// Another live Server in this process already holds this key.
-    KeyInUse,
+/// Whether a live facade Server of this process holds `key` right now.
+pub(super) fn is_held(key: &PeerKey) -> bool {
+    leased()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(key)
 }
-
-impl fmt::Display for AddressError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::KeyInUse => f.write_str("another live Server in this process holds this key"),
-        }
-    }
-}
-
-impl std::error::Error for AddressError {}
 
 /// One facade Server's exclusive hold on its key; the drop gives the key back.
 pub(in crate::startup::facade) struct KeyLease {

@@ -16,7 +16,7 @@ pub use network::{
     DEFAULT_MAX_FRAME, FrameError, FrameReader, FrameWriter, Framed, SendStart, ServiceStream,
 };
 pub use startup::facade::{
-    AccessError, AddressError, AllowList, AllowListError, BudgetError, Client, ClientBuilder,
+    AccessError, AddressError, AddressId, AddressInfo, AddressRegistry, DEFAULT_LIVE_LIMIT, HARD_LIVE_LIMIT, AllowList, AllowListError, BudgetError, Client, ClientBuilder,
     Contact, ContactState, ControlError, Domain, Grouping, Handler, KeyAccess, KeyError,
     KeyRotationProof, LogSink, Network, NetworkSpec, OpenedStream, PeerKey, PlanError,
     ProgramBudget, ProgramTotals, PublicationFailure, RotationBounds, RotationError, RotationGroup,

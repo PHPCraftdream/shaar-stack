@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 mod lease;
+mod registry;
 
 use std::future::Future;
 use std::pin::Pin;

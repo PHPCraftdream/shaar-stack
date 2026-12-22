@@ -108,8 +108,9 @@ record per live address; redirecting contacts per address 64/256; contacts per r
   L7 pure planner; L8 executor, journal and loopback integration; L9 bounds as settings, guide and example.
 - L5 was split (2026-12-22) into L5a, DELIVERED: the process-wide key lease (one live facade Server per key in the
   process, `AddressError::KeyInUse` refused before any bind, generation claim or budget side effect, released by the role
-  task tail before `wait()`/`shutdown()` return, also on failed/dropped/panicked starts) and L5b, design only:
-  `AddressRegistry` (start, pause, resume, stop, limits, weights, typed refusals) [security review].
+  task tail before `wait()`/`shutdown()` return, also on failed/dropped/panicked starts) and L5b: the thin
+  `AddressRegistry` (start, list, stop, bulk shutdown, live limit 8 of at most 32, weights, typed refusals before the
+  build); pause and resume stay on `ServerControl`; no merged event stream [security review].
 - Deferred and not on this path: the knock channel for unknown keys, address change of a live session and a global
   control stream; each is an independent opt-in feature.
 - Timing tests use loopback and a paused tokio clock with `advance` where the fixture runs on the test runtime; the facade

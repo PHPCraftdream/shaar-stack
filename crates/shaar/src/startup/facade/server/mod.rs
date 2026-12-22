@@ -19,7 +19,7 @@ use std::sync::Arc;
 use tokio::task::JoinSet;
 
 use self::flex::control::{ControlCell, ServerControl, StopGuard, stop_requested};
-use self::flex::lease::KeyLease;
+use self::flex::address::lease::KeyLease;
 use super::runtime::{self, Ready, Running};
 use super::{
     AllowList, BudgetError, PeerKey, ProgramBudget, SdkError, ServerBudget, Service, WorkLane,
