@@ -1,7 +1,10 @@
 //! The contacts of the addresses, the keys their hosts admit, and the rotation preview.
 //!
-//! A host admits the keys of the accepted contacts of its address. A removal reaches the
-//! host at once, whether or not it can be saved; an admission only once it is saved.
+//! A host admits the keys of the accepted contacts of its address. A block or a removal cuts
+//! them at once and is answered when it is saved; an admission waits until the accept that
+//! is in force is saved.
+
+use std::collections::{HashMap, HashSet};
 
 use shaar::{AccessError, PeerKey, RotationBounds, RotationRequest, RotationTarget, plan_rotation};
 
@@ -14,7 +17,7 @@ use crate::bridge::{
 use crate::core::DisplayName;
 use crate::core::contacts::{ContactId, ConversationId, TrustState};
 use crate::core::state::{AddressId, Command, Model};
-use crate::runtime::data::{Record, StoreError};
+use crate::runtime::data::{Record, Revision, StoreError};
 use crate::runtime::errors::preview;
 use crate::runtime::net::Host;
 
@@ -26,6 +29,9 @@ pub(super) struct ContactsState {
     next_contact: u64,
     /// Likewise for its conversation.
     next_conversation: u64,
+    /// The revision of each accept in force that is not yet saved. A block or a removal
+    /// takes it away, so what waits for it admits nothing.
+    unsaved: HashMap<ContactId, Revision>,
 }
 
 impl ContactsState {
@@ -34,6 +40,7 @@ impl ContactsState {
             key_capacity,
             next_contact: 1,
             next_conversation: 1,
+            unsaved: HashMap::new(),
         }
     }
 
@@ -99,7 +106,7 @@ impl<E: Env> Owner<E> {
         contact: &bridge::ContactId,
     ) {
         let blocked = self.blocked(address, contact);
-        self.answer_contacts(ticket, blocked);
+        self.answer_cut(ticket, blocked);
     }
 
     pub(super) fn remove_contact(
@@ -109,7 +116,7 @@ impl<E: Env> Owner<E> {
         contact: &bridge::ContactId,
     ) {
         let removed = self.removed(address, contact);
-        self.answer_contacts(ticket, removed);
+        self.answer_cut(ticket, removed);
     }
 
     /// Plans with the SDK's planner and changes nothing.
@@ -134,6 +141,22 @@ impl<E: Env> Owner<E> {
             Ok(address) => self.output.reply(ticket, Reply::Contacts(address)),
             Err(code) => self.output.fail(ticket, code),
         }
+    }
+
+    /// Answers a block or a removal once it is saved. The host has cut the keys already, so
+    /// the page is shown the change also when it cannot be saved, with an error beside it.
+    fn answer_cut(&mut self, ticket: Ticket, done: Result<AddressId, ErrorCode>) {
+        let address = match done {
+            Ok(address) => address,
+            Err(code) => return self.output.fail(ticket, code),
+        };
+        let revision = self.revision;
+        self.after_durable(revision, move |owner: &mut Self, saved| {
+            owner.output.reply(ticket, Reply::Contacts(address));
+            if !saved {
+                owner.output.error((&StoreError::Failed).into());
+            }
+        });
     }
 
     fn savable(&self) -> Result<(), ErrorCode> {
@@ -229,23 +252,47 @@ impl<E: Env> Owner<E> {
             .model
             .apply(Command::SetTrust { contact, trust })
             .map_err(|error| ErrorCode::from(&error))?;
-        if !changes.is_empty() {
-            self.commit();
+        if changes.is_empty() {
+            // Nothing to wait for: an accept that still waits admits by itself.
+            self.admit_contact(address, contact);
+        } else {
+            let revision = self.commit();
+            self.contacts.unsaved.insert(contact, revision);
+            self.after_durable(revision, move |owner: &mut Self, saved| {
+                // A block, a removal or a later accept may have taken its place.
+                if saved && owner.contacts.unsaved.get(&contact) == Some(&revision) {
+                    owner.contacts.unsaved.remove(&contact);
+                    owner.admit_contact(address, contact);
+                }
+            });
         }
-        let revision = self.revision;
-        self.after_durable(revision, move |owner: &mut Self, saved| {
-            // A block or a removal may have come while this waited.
-            let still = owner
-                .model
-                .contact(contact)
-                .is_some_and(|found| found.trust() == TrustState::Accepted);
-            if saved && still {
-                let keys = owner.keys_of(contact);
-                owner.let_in(address, &keys);
-                owner.wake_talk(contact);
-            }
-        });
         Ok(address)
+    }
+
+    /// Admits a contact of `address` whose accept is saved, and has it dialed.
+    fn admit_contact(&mut self, address: AddressId, contact: ContactId) {
+        let found = self.model.contact(contact);
+        if !found.is_some_and(|found| found.address() == address) {
+            return;
+        }
+        let saved = self.saved_keys(address);
+        let mut keys = self.keys_of(contact);
+        keys.retain(|key| saved.contains(key));
+        if !keys.is_empty() {
+            self.let_in(address, &keys);
+            self.wake_talk(contact);
+        }
+    }
+
+    /// The keys a running host of `address` may be given: those of the contacts whose accept
+    /// is saved.
+    pub(super) fn saved_keys(&self, address: AddressId) -> HashSet<PeerKey> {
+        self.model
+            .contacts_of(address)
+            .filter(|contact| contact.trust() == TrustState::Accepted)
+            .filter(|contact| !self.contacts.unsaved.contains_key(&contact.id()))
+            .flat_map(|contact| contact.keys().keys().iter().copied())
+            .collect()
     }
 
     /// The conversation and its outbox stay.
@@ -255,12 +302,14 @@ impl<E: Env> Owner<E> {
         contact: &bridge::ContactId,
     ) -> Result<AddressId, ErrorCode> {
         let (address, contact) = self.contact_on(address, contact)?;
+        self.cancel_redirect(contact);
         let trust = TrustState::Blocked;
         let changes = self
             .model
             .apply(Command::SetTrust { contact, trust })
             .map_err(|error| ErrorCode::from(&error))?;
         // Fail closed: the host first, also when the block cannot be saved.
+        self.contacts.unsaved.remove(&contact);
         let keys = self.keys_of(contact);
         self.shut_out(address, &keys);
         self.hush_talk(contact);
@@ -276,6 +325,7 @@ impl<E: Env> Owner<E> {
         contact: &bridge::ContactId,
     ) -> Result<AddressId, ErrorCode> {
         let (address, contact) = self.contact_on(address, contact)?;
+        self.cancel_redirect(contact);
         let Some(found) = self.model.contact(contact) else {
             return Err(ErrorCode::UnknownContact);
         };
@@ -284,6 +334,7 @@ impl<E: Env> Owner<E> {
         self.model
             .apply(Command::RemoveContact { contact })
             .map_err(|error| ErrorCode::from(&error))?;
+        self.contacts.unsaved.remove(&contact);
         self.shut_out(address, &keys);
         self.forget_talk(contact);
         self.output.forget_chat((address, contact));
@@ -292,6 +343,12 @@ impl<E: Env> Owner<E> {
         records.extend(self.history.remove(conversation));
         self.append(records);
         Ok(address)
+    }
+
+    /// A block and a removal always work: a running redirect of the contact ends first.
+    fn cancel_redirect(&mut self, contact: ContactId) {
+        // Refused only when no redirect runs.
+        let _ = self.model.apply(Command::CancelRedirect { contact });
     }
 
     fn keys_of(&self, contact: ContactId) -> Vec<PeerKey> {

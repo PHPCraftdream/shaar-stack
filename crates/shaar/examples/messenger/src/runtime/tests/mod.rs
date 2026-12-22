@@ -153,6 +153,13 @@ impl TestJournal {
         }
     }
 
+    /// Makes the revisions up to `revision` durable; the journal goes on holding.
+    fn release_to(&self, revision: Revision) {
+        if let Some(durable) = lock(&self.durable).as_ref() {
+            durable.send_replace(revision);
+        }
+    }
+
     /// The writer is gone: nothing becomes durable any more.
     fn lose(&self) {
         *lock(&self.durable) = None;

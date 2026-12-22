@@ -3,8 +3,8 @@
 
 use std::collections::VecDeque;
 use std::io::{Cursor, Read};
-use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, Mutex, mpsc};
 
 use png::{BitDepth, ColorType, Encoder};
 use qrcodegen::{QrCode, QrCodeEcc};
@@ -25,6 +25,24 @@ enum Choice {
     Endless,
     /// A file that cannot be read.
     Broken,
+    /// A file whose read hangs.
+    Stuck(Stuck),
+    /// The picker panics instead of answering.
+    Panic,
+}
+
+struct Stuck {
+    reading: Arc<AtomicBool>,
+    /// The read ends when its sender is dropped.
+    release: mpsc::Receiver<()>,
+}
+
+impl Read for Stuck {
+    fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+        self.reading.store(true, SeqCst);
+        let _ = self.release.recv();
+        Ok(0)
+    }
 }
 
 struct Broken;
@@ -68,6 +86,8 @@ impl PicturePicker for Arc<TestPicker> {
             Choice::File(file) => Box::new(Cursor::new(file)),
             Choice::Endless => Box::new(std::io::repeat(0)),
             Choice::Broken => Box::new(Broken),
+            Choice::Stuck(file) => Box::new(file),
+            Choice::Panic => panic!("the dialog broke"),
         };
         Some(file)
     }
@@ -238,4 +258,38 @@ async fn shutdown_ends_the_wait_of_an_open_dialog() {
     assert_eq!(picker.picks.load(SeqCst), 1, "the dialog is open");
     within(app.handle.shutdown()).await;
     assert_eq!(Arc::strong_count(&picker), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_picker_that_panics_fails_its_command_and_stays_usable() {
+    let (mut app, picker, _) = app_with_picker().await;
+    picker.choose(Choice::Panic);
+    let (request, events) = app.ask(Action::SharePickPicture).await;
+    assert_eq!(events, [refused(request, ErrorCode::Internal)]);
+    let file = to_picture(peer(1)).expect("the picture is drawn");
+    picker.choose(Choice::File(file));
+    let (request, events) = app.ask(Action::SharePickPicture).await;
+    assert_eq!(events, [Event::answer(request, imported(peer(1)))]);
+}
+
+/// The clock runs: a paused one does not move while a blocking read is in flight.
+#[tokio::test]
+async fn shutdown_does_not_wait_for_a_read_that_hangs() {
+    let (mut app, picker, _) = app_with_picker().await;
+    let reading = Arc::<AtomicBool>::default();
+    let (release, released) = mpsc::channel();
+    picker.choose(Choice::Stuck(Stuck {
+        reading: Arc::clone(&reading),
+        release: released,
+    }));
+    app.send(Action::SharePickPicture);
+    within(async {
+        while !reading.load(SeqCst) {
+            settle().await;
+        }
+    })
+    .await;
+    within(app.handle.shutdown()).await;
+    // Lets the blocking thread end, so that the runtime of the case can end too.
+    drop(release);
 }
