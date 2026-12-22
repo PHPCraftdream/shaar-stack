@@ -585,3 +585,49 @@ async fn a_stop_ends_the_wait_for_a_resume_and_releases_the_socket() {
     assert!(began.elapsed() < Duration::from_secs(10));
     assert_eq!(Arc::strong_count(&server_socket), 1);
 }
+
+#[tokio::test]
+async fn a_resume_of_a_removed_key_is_refused_at_the_resume_accept_check() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let allow = Allowlist::new(&[PeerKey::from_iroh(key(0xD1))]).expect("allowlist builds");
+        let server_handover = Handover::with_allowlist(
+            &identity(0xD2),
+            allow.clone(),
+            Limits::new(2).unwrap(),
+            AdmissionSlots::of(2),
+        );
+        let (client_socket, client_address) = socket().await;
+        let (server_socket, server_address) = socket().await;
+        let client_kept = HitResume {
+            socket: Arc::new(client_socket),
+            peer: server_address,
+            handover: Arc::new(handover(0xD1, 0xD2, AdmissionSlots::of(2))),
+        };
+        let server_kept = HitResume {
+            socket: Arc::new(server_socket),
+            peer: client_address,
+            handover: Arc::new(server_handover),
+        };
+        // The key is removed while the pair is parked: no session, no lease.
+        allow
+            .remove(PeerKey::from_iroh(key(0xD1)), false)
+            .expect("removing a listed key succeeds");
+        let window = Duration::from_secs(15);
+        let (dialed, accepted) = tokio::join!(
+            client_kept.open(Direction::Dial(key(0xD2)), window),
+            server_kept.open_until(
+                Direction::resume_of(PeerKey::from_iroh(key(0xD1))),
+                window,
+                std::future::pending()
+            ),
+        );
+        assert_eq!(
+            accepted.err(),
+            Some("access-denied"),
+            "a removed key never comes back through a resume"
+        );
+        drop(dialed);
+    })
+    .await
+    .expect("resume removal deadline");
+}

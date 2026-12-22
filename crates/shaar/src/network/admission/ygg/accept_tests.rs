@@ -495,7 +495,8 @@ async fn a_parked_yggdrasil_handshake_removed_before_the_endpoint_check_is_refus
             result = &mut accepting => panic!("accept finished while the handshake should stay parked: {result:?}"),
         }
         assert_eq!(parked_now(&parked), 1, "the gated handshake stays parked");
-        allow.remove(client_key);
+        allow.remove(client_key, false)
+            .expect("removing a listed key succeeds");
         assert!(
             !allow.contains(&client_key),
             "the live table refuses the removed key"

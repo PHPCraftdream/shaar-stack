@@ -4,12 +4,13 @@ use std::{
     sync::{Arc, RwLock},
 };
 
-use iroh::endpoint::{IncomingAddr, VarInt};
+use iroh::endpoint::{Connection, IncomingAddr, VarInt};
 use iroh_base::PublicKey;
 use libp2p_identity::PeerId;
 
 use crate::identity::PeerKey;
 use crate::network::session::ACCESS_DENIED;
+use crate::network::session::{Registry, SessionLease};
 
 #[cfg(test)]
 use super::preflight_oracle::signal_preflight_probe_for_tests;
@@ -22,27 +23,19 @@ use super::{
 const MAX_KEYS: usize = 256;
 
 /// The access state of one key in a live allowlist table.
+///
+/// More variants may be added in later versions: match with a wildcard arm.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum KeyAccess {
+pub enum KeyAccess {
     /// The key may authenticate and open a session.
     Active,
     /// The key is present in the table but refused like an unknown key.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "L3b refuses contacts of a running Server")
-    )]
     Refused,
 }
 
 /// Why a live allowlist mutation was refused; names no key material.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "L3b exposes live key-table mutations on the control handle"
-    )
-)]
 pub(crate) enum AccessError {
     /// The table already holds its construction-time limit of entries.
     Full { limit: usize },
@@ -54,29 +47,42 @@ pub(crate) enum AccessError {
     Absent,
 }
 
+/// Why a session could not be registered in the live allowlist table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    /// The key is absent or [`KeyAccess::Refused`] at registration.
+    Inactive,
+    /// The defensive live-session cap of the table is reached.
+    Full,
+}
+
 #[derive(Clone, Copy)]
 struct Entry {
     key: PeerKey,
     access: KeyAccess,
 }
 
-struct Table {
+pub(in crate::network) struct Table {
     entries: Vec<Entry>,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "L3b admits contacts in a running Server")
-    )]
     capacity: usize,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "L3b admits contacts in a running Server")
-    )]
     own: Option<PeerKey>,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "L3b admits contacts in a running Server")
-    )]
     reserved: Option<PeerId>,
+    /// The live sessions admitted from this table, bounded by the admission
+    /// permits of the Server; ids are never reused.
+    sessions: Registry,
+}
+
+impl Table {
+    /// Unregisters one live session id, idempotently; an id already drained
+    /// by a removal is a no-op.
+    pub(in crate::network) fn unregister_session(&mut self, id: u64) {
+        self.sessions.remove(id);
+    }
+
+    /// Whether the live session `id` is still registered.
+    pub(in crate::network) fn is_registered(&self, id: u64) -> bool {
+        self.sessions.contains(id)
+    }
 }
 
 /// The allowed keys of one endpoint or Server: sorted entries `{ key, state }`
@@ -106,6 +112,7 @@ impl Default for Allowlist {
                 capacity: MAX_KEYS,
                 own: None,
                 reserved: None,
+                sessions: Registry::default(),
             })),
         }
     }
@@ -156,6 +163,7 @@ impl Allowlist {
                 capacity,
                 own,
                 reserved,
+                sessions: Registry::default(),
             })),
         })
     }
@@ -194,10 +202,6 @@ impl Allowlist {
     /// refused key reopens only by an explicit `set_access`. The Server's own
     /// key and the pinned relay peer are refused; a full table is
     /// [`AccessError::Full`] with the limit.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "L3b admits contacts in a running Server")
-    )]
     pub(crate) fn allow(&self, key: PeerKey) -> Result<(), AccessError> {
         let mut table = self
             .table
@@ -224,32 +228,38 @@ impl Allowlist {
         }
     }
 
-    /// Crate-private live mutation: removes `key` (Active or Refused);
-    /// idempotent when the key is absent.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "L3b removes contacts of a running Server")
-    )]
-    pub(crate) fn remove(&self, key: PeerKey) {
-        let mut table = self
-            .table
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Ok(at) = table.entries.binary_search_by(|entry| entry.key.cmp(&key)) {
-            table.entries.remove(at);
+    /// Crate-private live mutation: removes `key` (Active or Refused),
+    /// idempotent when the key is absent. With `close_live` it drains every
+    /// live session of `key` in the SAME write lock and closes them with the
+    /// access-denied code and an empty reason AFTER the lock is released, so a
+    /// removed contact observes what an unknown key observes. Without it the
+    /// live sessions stay registered, so a later call can still close them.
+    /// The Server's own key and the pinned relay peer identity are refused.
+    pub(crate) fn remove(&self, key: PeerKey, close_live: bool) -> Result<(), AccessError> {
+        let drained = {
+            let mut table = self
+                .table
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard(&table, &key)?;
+            if let Ok(at) = table.entries.binary_search_by(|entry| entry.key.cmp(&key)) {
+                table.entries.remove(at);
+            }
+            if close_live {
+                table.sessions.take_of(&key)
+            } else {
+                Vec::new()
+            }
+        };
+        for handle in drained {
+            handle.close(VarInt::from_u32(ACCESS_DENIED), b"");
         }
+        Ok(())
     }
 
     /// Crate-private live mutation: sets the access state of a present key;
     /// an absent key is [`AccessError::Absent`]. The own and reserved keys
     /// are refused as in [`Self::allow`].
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "L3b refuses or reopens contacts of a running Server"
-        )
-    )]
     pub(crate) fn set_access(&self, key: PeerKey, access: KeyAccess) -> Result<(), AccessError> {
         let mut table = self
             .table
@@ -264,14 +274,56 @@ impl Allowlist {
             Err(_) => Err(AccessError::Absent),
         }
     }
+
+    /// Registers one admitted live session of `key` under the SAME write lock
+    /// that orders live-table mutations: succeeds only while `key` is
+    /// [`KeyAccess::Active`] in the table at that moment, so a registration
+    /// and a removal are decided by whoever takes the lock second. Ids are
+    /// never reused and the registry is bounded by the admission permits
+    /// (defensive cap 32).
+    pub(crate) fn register(
+        &self,
+        key: PeerKey,
+        handle: Connection,
+    ) -> Result<SessionLease, Refusal> {
+        let mut table = self
+            .table
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let active = table
+            .entries
+            .binary_search_by(|entry| entry.key.cmp(&key))
+            .is_ok_and(|at| table.entries[at].access == KeyAccess::Active);
+        if !active {
+            return Err(Refusal::Inactive);
+        }
+        let id = table.sessions.insert(key, handle).ok_or(Refusal::Full)?;
+        Ok(SessionLease::new(Arc::clone(&self.table), id))
+    }
+
+    /// Test-only: the number of live sessions registered in this table.
+    #[cfg(test)]
+    pub(crate) fn live_session_count(&self) -> usize {
+        let table = self
+            .table
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        table.sessions.len()
+    }
+
+    /// Test-only: the number of live sessions registered for `key`.
+    #[cfg(test)]
+    pub(crate) fn live_sessions_of(&self, key: &PeerKey) -> usize {
+        let table = self
+            .table
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        table.sessions.of_key(key)
+    }
 }
 
 /// Refuses the Server's own key and the pinned relay peer identity in
 /// mutations, the same identity rule as the composed start-up preflight.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "L3b admits contacts in a running Server")
-)]
 fn guard(table: &Table, key: &PeerKey) -> Result<(), AccessError> {
     if table.own == Some(*key) {
         return Err(AccessError::OwnKey);
@@ -448,7 +500,9 @@ mod tests {
         assert_eq!(empty.keys().count(), 0);
         assert!(!empty.contains(&a));
         let clone = list.clone();
-        clone.remove(b);
+        clone
+            .remove(b, false)
+            .expect("removing a listed key succeeds");
         assert!(!list.contains(&b), "a clone is the same live table");
         assert!(list.contains(&a));
         assert_eq!(format!("{list:?}"), "Allowlist(..)");
@@ -490,8 +544,16 @@ mod tests {
             "the refused add keeps the list at its limit"
         );
         assert!(!table.contains(&c));
-        table.remove(a);
-        table.remove(a);
+        assert_eq!(
+            table.remove(a, false),
+            Ok(()),
+            "a removal of a listed key succeeds"
+        );
+        assert_eq!(
+            table.remove(a, true),
+            Ok(()),
+            "a repeated removal is idempotent"
+        );
         assert!(!table.contains(&a));
         assert_eq!(table.allow(c), Ok(()), "a removed entry frees its slot");
         assert_eq!(table.keys().count(), 2);
@@ -532,6 +594,8 @@ mod tests {
             table.set_access(relay, KeyAccess::Active),
             Err(AccessError::Reserved)
         );
+        assert_eq!(table.remove(own, false), Err(AccessError::OwnKey));
+        assert_eq!(table.remove(relay, true), Err(AccessError::Reserved));
         assert!(!table.contains(&own) && !table.contains(&relay));
         let direct = Allowlist::live(&[], 4, own, None).expect("direct table builds");
         assert_eq!(direct.allow(relay), Ok(()), "a direct Server pins no relay");
