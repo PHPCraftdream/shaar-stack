@@ -388,8 +388,8 @@ impl Peer {
         let (opens, commands) = mpsc::channel(LANE_QUEUE);
         let (stop, stopped) = watch::channel(false);
         let server_stop = self.server_stop.clone();
-        let lane = Arc::downgrade(lane);
-        let lane_task = run_lane(client, search, commands, stopped, server_stop, lane);
+        let weak = Arc::downgrade(lane);
+        let lane_task = run_lane(client, search, commands, stopped, server_stop, weak);
         let join = tokio::spawn(lane_task);
         lane.join
             .lock()
