@@ -1,5 +1,5 @@
-//! The two nodes of a custom network on loopback: a Mainline node that keeps what is put to
-//! it, and an Yggdrasil node the Servers peer with.
+//! The nodes of two custom networks on loopback: one Mainline node that keeps what is put to
+//! it, and for each side an Yggdrasil node of its own for its Servers to peer with.
 
 use std::collections::{HashMap, HashSet};
 use std::net::TcpListener;
@@ -24,11 +24,12 @@ type Fields = HashMap<Vec<u8>, Value>;
 type Records = HashMap<Id, [(&'static [u8], Value); 4]>;
 
 pub(super) struct Nodes {
-    spec: NetworkSpec,
+    bootstrap: String,
     /// The keys that have a record.
     published: watch::Receiver<HashSet<[u8; 32]>>,
     mainline: JoinHandle<()>,
-    transit: YggTransport,
+    /// Not peered with each other, each with its port.
+    transits: [(YggTransport, u16); 2],
 }
 
 impl Nodes {
@@ -37,22 +38,23 @@ impl Nodes {
         let bootstrap = socket.local_addr().expect("a bound socket");
         let (keys, published) = watch::channel(HashSet::new());
         let mainline = tokio::spawn(serve(socket, keys));
-        let (transit, port) = transit().await;
-        let spec = NetworkSpec {
-            bootstrap: vec![bootstrap.to_string()],
-            ygg_peers: vec![format!("tcp://127.0.0.1:{port}")],
-            relay: None,
-        };
+        let transits = [transit(0).await, transit(1).await];
         Self {
-            spec,
+            bootstrap: bootstrap.to_string(),
             published,
             mainline,
-            transit,
+            transits,
         }
     }
 
-    pub(super) fn net(&self) -> SdkNet {
-        SdkNet::custom(self.spec.clone())
+    /// The network of side 0 or 1.
+    pub(super) fn net(&self, side: usize) -> SdkNet {
+        let (_, port) = &self.transits[side];
+        SdkNet::custom(NetworkSpec {
+            bootstrap: vec![self.bootstrap.clone()],
+            ygg_peers: vec![format!("tcp://127.0.0.1:{port}")],
+            relay: None,
+        })
     }
 
     /// Waits until the record of `key` can be looked up.
@@ -65,15 +67,16 @@ impl Nodes {
 
     pub(super) async fn close(self) {
         self.mainline.abort();
-        within(self.transit.close())
-            .await
-            .expect("the transit closes");
+        for (transit, _) in self.transits {
+            within(transit.close()).await.expect("the transit closes");
+        }
     }
 }
 
-async fn transit() -> (YggTransport, u16) {
+async fn transit(side: u8) -> (YggTransport, u16) {
     let mut seed = [0x5a; 32];
     seed[..4].copy_from_slice(b"msgT");
+    seed[4] = side;
     // The reserved port can be taken before the node listens on it.
     for _ in 0..50 {
         let reservation = TcpListener::bind("127.0.0.1:0").expect("a free port");
