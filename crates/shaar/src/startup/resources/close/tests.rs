@@ -137,13 +137,7 @@ async fn faulted_maintenance_retains_owner_and_joined_close_releases_resources()
     let identity = Identity::from_seed([0xC6; 32]);
     // A reserved explicit Mainline bind: rebinding this exact socket is
     // the independent backend-release oracle for the joined close.
-    let reserved_mainline =
-        std::net::UdpSocket::bind(("127.0.0.1", 0)).expect("reserve a loopback Mainline port");
-    let mainline_port = reserved_mainline
-        .local_addr()
-        .expect("reserved Mainline address")
-        .port();
-    drop(reserved_mainline);
+    let mainline_port = reserve_udp_port();
     let owner = RuntimeOwner::start(
         identity.clone(),
         SocketAddrV4::new(Ipv4Addr::LOCALHOST, mainline_port),

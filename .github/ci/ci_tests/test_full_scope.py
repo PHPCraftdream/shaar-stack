@@ -51,8 +51,9 @@ class FullScopeTests(unittest.TestCase):
         for package, manifest in POLICY.NESTED.items():
             selected = " ".join(RUN.package_arguments(POLICY.target(package)))
             self.assertNotIn("[features]", (ROOT / manifest).read_text(encoding="utf-8"))
-            for name, verb, scope in (("cargo clippy", "clippy", "--all-targets -- -D warnings"),
-                                      ("cargo test", "test", '>>"$log" 2>&1; then')):
+            # The core's lint keeps the target of the targeted rounds: its test targets were never linted.
+            for name, verb, scope in (("cargo clippy", "clippy", "--lib -- -D warnings"),
+                                      ("cargo test", "test", '--no-fail-fast >>"$log" 2>&1 || status=$?')):
                 with self.subTest(package=package, verb=verb):
                     self.assertIn(f"cargo {verb} --locked --target-dir target {selected} {scope}\n", step(name))
 
@@ -68,7 +69,8 @@ class FullScopeTests(unittest.TestCase):
         for tests, nested, cases, expected, ran in ((0, 0, 0, 0, True), (101, 0, 0, 101, False),
                                                     (0, 9, 0, 9, False), (0, 0, 7, 7, True)):
             with self.subTest(tests=tests, nested=nested, cases=cases), tempfile.TemporaryDirectory() as directory:
-                stubs = (f'cargo() {{ if [[ "$*" == *--manifest-path* ]]; then return {nested}; fi; return {tests}; }}\n'
+                stubs = (f'cargo() {{ if [[ "$*" == *--manifest-path* ]]; then printf ran > nested; return {nested}; '
+                         f'fi; return {tests}; }}\n'
                          'python() { if [[ "$*" == *process-feedback* ]]; then '
                          f"printf ran > marker; return {cases}; fi; }}\n"
                          "RUNNER_TEMP=.\n")
@@ -76,6 +78,7 @@ class FullScopeTests(unittest.TestCase):
                                         timeout=60, check=False)
                 self.assertEqual(result.returncode, expected)
                 self.assertEqual((Path(directory) / "marker").is_file(), ran)
+                self.assertTrue((Path(directory) / "nested").is_file(), "a red workspace still tests the core")
 
 
 if __name__ == "__main__":
