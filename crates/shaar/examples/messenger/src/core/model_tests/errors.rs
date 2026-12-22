@@ -1,12 +1,8 @@
 use crate::core::DisplayName;
 use crate::core::contacts::{
-    ContactId, ContactPhase, ContactSnapshot, ConversationId, KeyLabel, MAX_CONTACTS_PER_ADDRESS,
-    MAX_KEYS_PER_CONTACT, TrustState,
+    ContactId, ConversationId, KeyLabel, MAX_CONTACTS_PER_ADDRESS, MAX_KEYS_PER_CONTACT, TrustState,
 };
-use crate::core::state::{
-    AddressId, AddressSnapshot, Command, MAX_ADDRESSES, Model, ModelError, RunState,
-    SNAPSHOT_VERSION, Snapshot,
-};
+use crate::core::state::{AddressId, Command, MAX_ADDRESSES, Model, ModelError, RunState};
 use shaar::identity::Identity;
 use shaar::{PeerKey, ServingState};
 
@@ -15,27 +11,27 @@ fn key(space: u8, index: u8) -> PeerKey {
     seed[..5].copy_from_slice(&[b'M', b'O', b'D', space, index]);
     PeerKey::of(&Identity::from_seed(seed))
 }
-fn addr_key(index: u8) -> PeerKey {
+pub(super) fn addr_key(index: u8) -> PeerKey {
     key(0x10, index)
 }
-fn contact_key(index: u16) -> PeerKey {
+pub(super) fn contact_key(index: u16) -> PeerKey {
     let space = u8::try_from(index >> 8).unwrap();
     let low = u8::try_from(index & 0xFF).unwrap();
     key(0x20 + space, low)
 }
-fn name(text: &str) -> DisplayName {
+pub(super) fn name(text: &str) -> DisplayName {
     DisplayName::new(text).unwrap()
 }
-fn label(text: &str) -> KeyLabel {
+pub(super) fn label(text: &str) -> KeyLabel {
     KeyLabel::new(text).unwrap()
 }
-fn cid(index: u16) -> ContactId {
+pub(super) fn cid(index: u16) -> ContactId {
     ContactId::new(u64::from(index))
 }
-fn conv(index: u16) -> ConversationId {
+pub(super) fn conv(index: u16) -> ConversationId {
     ConversationId::new(u64::from(index))
 }
-const ADDRESS_A: AddressId = AddressId::new(1);
+pub(super) const ADDRESS_A: AddressId = AddressId::new(1);
 const ADDRESS_B: AddressId = AddressId::new(2);
 
 fn step(model: &mut Model, command: Command) {
@@ -54,7 +50,7 @@ fn refuse(model: &mut Model, command: Command) -> ModelError {
     assert_eq!(model.check(), Ok(()));
     error
 }
-fn add_address(model: &mut Model, id: AddressId, key_index: u8) {
+pub(super) fn add_address(model: &mut Model, id: AddressId, key_index: u8) {
     let store = format!("store-{}", id.get());
     step(
         model,
@@ -66,7 +62,7 @@ fn add_address(model: &mut Model, id: AddressId, key_index: u8) {
         },
     );
 }
-fn add_contact(model: &mut Model, address: AddressId, index: u16, key_index: u16) {
+pub(super) fn add_contact(model: &mut Model, address: AddressId, index: u16, key_index: u16) {
     step(
         model,
         Command::AddContact {
@@ -78,7 +74,7 @@ fn add_contact(model: &mut Model, address: AddressId, index: u16, key_index: u16
         },
     );
 }
-fn accept(model: &mut Model, contact: ContactId) {
+pub(super) fn accept(model: &mut Model, contact: ContactId) {
     step(
         model,
         Command::SetTrust {
@@ -87,7 +83,7 @@ fn accept(model: &mut Model, contact: ContactId) {
         },
     );
 }
-fn want(model: &mut Model, address: AddressId, wanted: RunState) {
+pub(super) fn want(model: &mut Model, address: AddressId, wanted: RunState) {
     step(model, Command::SetWanted { address, wanted });
 }
 fn observe(model: &mut Model, address: AddressId, serving: ServingState) {
@@ -109,27 +105,6 @@ fn fresh_request<'a>(
         grouping: shaar::Grouping::OneNewKey,
         targets,
         bounds: shaar::RotationBounds::DEFAULT,
-    }
-}
-fn snap_contact(id: u16, conversation: u16, key_index: u16) -> ContactSnapshot {
-    ContactSnapshot {
-        id: cid(id),
-        conversation: conv(conversation),
-        address: ADDRESS_A,
-        name: name("Ada"),
-        keys: vec![contact_key(key_index)],
-        current: contact_key(key_index),
-        trust: TrustState::Accepted,
-        phase: ContactPhase::Active,
-    }
-}
-fn address_snapshot(id: u64, key_index: u8, store: &str) -> AddressSnapshot {
-    AddressSnapshot {
-        id: AddressId::new(id),
-        label: name("Address"),
-        key: addr_key(key_index),
-        key_label: label(store),
-        wanted: RunState::Stopped,
     }
 }
 
@@ -705,130 +680,5 @@ fn rotation_input_rejects_bad_selections() {
             &fresh,
         )),
         Err(shaar::PlanError::ContactBusy(0))
-    );
-}
-
-fn base_snapshot() -> Snapshot {
-    let mut model = Model::empty();
-    add_address(&mut model, ADDRESS_A, 1);
-    want(&mut model, ADDRESS_A, RunState::Running);
-    add_contact(&mut model, ADDRESS_A, 1, 1);
-    accept(&mut model, cid(1));
-    model.snapshot()
-}
-
-#[test]
-fn from_snapshot_refuses_invalid_contacts() {
-    let mut broken = base_snapshot();
-    broken.version = SNAPSHOT_VERSION + 1;
-    assert_eq!(
-        Model::from_snapshot(broken),
-        Err(ModelError::SnapshotVersion)
-    );
-    let mut broken = base_snapshot();
-    broken.contacts[0].address = AddressId::new(9);
-    assert_eq!(
-        Model::from_snapshot(broken),
-        Err(ModelError::UnknownAddress(AddressId::new(9)))
-    );
-    let mut broken = base_snapshot();
-    broken.contacts.clear();
-    for index in 0..=256u16 {
-        broken.contacts.push(snap_contact(index, index, index));
-    }
-    assert_eq!(
-        Model::from_snapshot(broken),
-        Err(ModelError::TooManyContacts)
-    );
-    let mut broken = base_snapshot();
-    broken.contacts[0].keys = vec![];
-    assert_eq!(Model::from_snapshot(broken), Err(ModelError::NoKeys));
-    let mut broken = base_snapshot();
-    broken.contacts[0].keys = (0..=8u16).map(contact_key).collect();
-    broken.contacts[0].current = contact_key(0);
-    assert_eq!(Model::from_snapshot(broken), Err(ModelError::TooManyKeys));
-    let mut broken = base_snapshot();
-    broken.contacts[0].keys = vec![contact_key(1), contact_key(1)];
-    assert_eq!(Model::from_snapshot(broken), Err(ModelError::DuplicateKey));
-    let mut broken = base_snapshot();
-    broken.contacts[0].current = contact_key(2);
-    assert_eq!(Model::from_snapshot(broken), Err(ModelError::UnknownKey));
-    let mut broken = base_snapshot();
-    broken.contacts[0].keys = vec![addr_key(1)];
-    broken.contacts[0].current = addr_key(1);
-    assert_eq!(Model::from_snapshot(broken), Err(ModelError::OwnKey));
-    let mut broken = base_snapshot();
-    let mut second = broken.contacts[0].clone();
-    second.id = cid(2);
-    broken.contacts.push(second);
-    assert_eq!(
-        Model::from_snapshot(broken),
-        Err(ModelError::DuplicateConversation(conv(1)))
-    );
-    let mut broken = base_snapshot();
-    let mut second = broken.contacts[0].clone();
-    second.conversation = conv(2);
-    second.keys = vec![contact_key(2)];
-    second.current = contact_key(2);
-    broken.contacts.push(second);
-    assert_eq!(
-        Model::from_snapshot(broken),
-        Err(ModelError::DuplicateContactId(cid(1)))
-    );
-    let mut broken = base_snapshot();
-    let mut second = broken.contacts[0].clone();
-    second.id = cid(2);
-    second.conversation = conv(2);
-    broken.contacts.push(second);
-    assert_eq!(Model::from_snapshot(broken), Err(ModelError::DuplicateKey));
-    let mut broken = base_snapshot();
-    broken.contacts[0].trust = TrustState::Pending;
-    broken.contacts[0].phase = ContactPhase::Redirecting;
-    assert_eq!(
-        Model::from_snapshot(broken),
-        Err(ModelError::ContactNotAccepted(cid(1)))
-    );
-}
-
-#[test]
-fn from_snapshot_refuses_too_many_addresses() {
-    let mut broken = base_snapshot();
-    broken.addresses.clear();
-    broken.contacts.clear();
-    for id in 1..=33u64 {
-        let index = u8::try_from(id).unwrap();
-        let store = format!("store-{id}");
-        broken.addresses.push(address_snapshot(id, index, &store));
-    }
-    assert_eq!(
-        Model::from_snapshot(broken),
-        Err(ModelError::TooManyAddresses)
-    );
-}
-
-#[test]
-fn from_snapshot_refuses_duplicate_addresses() {
-    let first = address_snapshot(1, 1, "store-1");
-    let same_key = address_snapshot(2, 1, "store-2");
-    let same_label = address_snapshot(2, 2, "store-1");
-    let same_id = address_snapshot(1, 2, "store-2");
-    let pair_case = |pair: [AddressSnapshot; 2]| {
-        Model::from_snapshot(Snapshot {
-            version: SNAPSHOT_VERSION,
-            addresses: pair.to_vec(),
-            contacts: vec![],
-        })
-    };
-    assert_eq!(
-        pair_case([first.clone(), same_key]),
-        Err(ModelError::DuplicateAddressKey)
-    );
-    assert_eq!(
-        pair_case([first.clone(), same_label]),
-        Err(ModelError::DuplicateKeyLabel)
-    );
-    assert_eq!(
-        pair_case([first, same_id]),
-        Err(ModelError::DuplicateAddressId(ADDRESS_A))
     );
 }
