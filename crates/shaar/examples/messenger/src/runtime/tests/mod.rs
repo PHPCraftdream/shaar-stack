@@ -127,6 +127,8 @@ struct TestJournal {
     durable: Mutex<Option<watch::Sender<Revision>>>,
     held: AtomicBool,
     unreadable: AtomicBool,
+    /// The end of the journal waits while this is true.
+    lingers: watch::Sender<bool>,
 }
 
 impl Default for TestJournal {
@@ -136,6 +138,7 @@ impl Default for TestJournal {
             durable: Mutex::new(Some(watch::Sender::new(0))),
             held: AtomicBool::new(false),
             unreadable: AtomicBool::new(false),
+            lingers: watch::Sender::new(false),
         }
     }
 }
@@ -194,6 +197,12 @@ impl Journal for Arc<TestJournal> {
             Some(durable) => durable.subscribe(),
             None => watch::channel(0).1,
         }
+    }
+
+    async fn finish(self) {
+        let mut lingers = self.lingers.subscribe();
+        drop(self);
+        let _ = lingers.wait_for(|lingers| !*lingers).await;
     }
 }
 

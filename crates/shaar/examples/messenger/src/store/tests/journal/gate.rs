@@ -1,4 +1,5 @@
-//! A [`MemoryDisk`] whose syncs can be held and whose key files can be kept.
+//! A [`MemoryDisk`] whose syncs can be held or can panic, whose key files can be kept and
+//! whose lock tells what it saw when it was released.
 
 use std::io::{self, ErrorKind};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -6,6 +7,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use tokio::sync::watch;
 
 use super::within;
+use crate::runtime::data::Revision;
 use crate::store::disk::memory::{MemoryDisk, MemoryFile, MemoryLock};
 use crate::store::disk::{Dir, Disk, DiskFile, LockError, Name};
 
@@ -15,6 +17,11 @@ pub(super) struct Held {
     permits: Option<usize>,
     /// Key files cannot be removed.
     pub(super) keeps_keys: bool,
+    /// A sync panics.
+    pub(super) panics: bool,
+    /// Looked at when the folder lock is released.
+    probe: Option<watch::Receiver<Revision>>,
+    open_at_release: Option<bool>,
 }
 
 /// Holds the syncs of a disk and keeps its key files.
@@ -47,8 +54,21 @@ impl Gate {
         self.set(|held| held.permits = None);
     }
 
+    /// Notes at the release of the folder lock whether `durable` is still open.
+    pub(super) fn watch_release(&self, durable: watch::Receiver<Revision>) {
+        self.set(|held| held.probe = Some(durable));
+    }
+
+    pub(super) fn open_at_release(&self) -> Option<bool> {
+        self.lock().open_at_release
+    }
+
     fn sync(&self) {
         let mut held = self.lock();
+        if held.panics {
+            drop(held);
+            panic!("the sync of this case panics");
+        }
         if held.permits == Some(0) {
             self.arrived.send_modify(|arrived| *arrived += 1);
         }
@@ -127,12 +147,29 @@ impl DiskFile for GatedFile {
     }
 }
 
+pub(super) struct GatedLock {
+    _lock: MemoryLock,
+    gate: Gate,
+}
+
+impl Drop for GatedLock {
+    fn drop(&mut self) {
+        let mut held = self.gate.lock();
+        if let Some(durable) = held.probe.take() {
+            held.open_at_release = Some(durable.has_changed().is_ok());
+        }
+    }
+}
+
 impl Disk for Gated {
     type File = GatedFile;
-    type Lock = MemoryLock;
+    type Lock = GatedLock;
 
-    fn lock(&self) -> Result<MemoryLock, LockError> {
-        self.disk.lock()
+    fn lock(&self) -> Result<GatedLock, LockError> {
+        Ok(GatedLock {
+            _lock: self.disk.lock()?,
+            gate: self.gate.clone(),
+        })
     }
 
     fn create_new(&self, name: Name) -> io::Result<GatedFile> {

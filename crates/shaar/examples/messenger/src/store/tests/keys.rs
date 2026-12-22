@@ -378,3 +378,21 @@ async fn keys_made_after_an_unconfirmed_change_survive_a_power_loss() {
         }
     }
 }
+
+#[tokio::test]
+async fn one_key_removed_from_two_sides_at_once_is_no_error() {
+    let folder = TempFolder::new();
+    let store = Store::create(RealDisk::new(folder.state()), None, CHEAP).unwrap();
+    let keys = store.keys();
+    // As the owner deletes a key while the journal purges it.
+    for _ in 0..64 {
+        let (label, _) = keys.create().await.unwrap();
+        let journal = store.keys();
+        let removed = label.clone();
+        let purge = tokio::task::spawn_blocking(move || journal.purge([&removed]));
+        let (deleted, purged) = tokio::join!(keys.delete(&label), purge);
+        assert_eq!(deleted, Ok(()));
+        assert_eq!(purged.unwrap(), Ok(()));
+        assert_eq!(keys.load(&label).await.err(), Some(StoreError::Missing));
+    }
+}

@@ -6,9 +6,10 @@
 //! outgrows a frame is split between appends. Any failure ends the journal for the run: the
 //! queued records are dropped, nothing is tried again and the watch closes.
 //!
-//! A compaction follows a batch that removed an address, a contact or a conversation, and one
-//! after which the appended bytes exceed the snapshot and [`COMPACT_FLOOR`]. Before it the
-//! files of removed keys go, and only labels whose files are gone are forgotten.
+//! A compaction follows a batch that removed an address, a contact, a conversation or a key
+//! label, and one after which the appended bytes exceed the snapshot and [`COMPACT_FLOOR`].
+//! Before it the files of removed keys go, and only labels whose files are gone are forgotten.
+//! A start compacts where a stopped run owes it, and where it forgot a label.
 //!
 //! Dropping the journal does not wait: the thread still writes what is queued, then lets go of
 //! the store and closes the watch. A process that exits first loses those records, none of
@@ -113,8 +114,8 @@ where
     let sealer = Sealer::new(&claim.0.unlocked);
     let found = slots::recover(&claim.0.disk, &sealer)?;
     let mut mirror = found.mirror;
-    // Those a stopped run left.
-    purge(&claim.0, &mut mirror);
+    // Those a stopped run left. A label forgotten here is still on disk until a compaction.
+    let forgot = purge(&claim.0, &mut mirror);
     let loaded = Mutex::new(Some(mirror.saved()));
     let shared = Arc::new(Shared::default());
     let (sender, durable) = watch::channel(0);
@@ -126,11 +127,12 @@ where
         snapshot: found.snapshot,
         floor,
         claim,
+        durable: sender,
     };
-    let removed = found.removed;
+    let owed = found.removed || forgot;
     let thread = thread::Builder::new()
         .name("shaar-journal".to_owned())
-        .spawn(move || writer.work(removed, sender))
+        .spawn(move || writer.work(owed))
         .map_err(|_| OpenError::Io)?;
     Ok(FileJournal {
         shared,
@@ -141,13 +143,16 @@ where
     })
 }
 
-/// Removes the files of the removed keys and, only if all went, forgets their labels. A file
-/// that stays is tried again at the next compaction and the next start.
-fn purge<D: Disk>(opened: &Arc<Opened<D>>, mirror: &mut Mirror) {
+/// Removes the files of the removed keys and, only if all went, forgets their labels; whether
+/// it forgot any. A file that stays is tried again at the next compaction and the next start.
+fn purge<D: Disk>(opened: &Arc<Opened<D>>, mirror: &mut Mirror) -> bool {
     let keys = FileKeys::new(Arc::clone(opened));
-    if keys.purge(mirror.removed_keys()).is_ok() {
-        mirror.retain_removed_keys(|_| false);
+    let labels = !mirror.removed_keys().is_empty();
+    if keys.purge(mirror.removed_keys()).is_err() {
+        return false;
     }
+    mirror.retain_removed_keys(|_| false);
+    labels
 }
 
 impl FileJournal {
@@ -159,7 +164,7 @@ impl FileJournal {
     /// Writes what is queued, ends the writer and waits for it: an error when a record was not
     /// saved, now or earlier. Blocks: run it off the async executor.
     pub fn close(mut self) -> Result<(), StoreError> {
-        self.end();
+        self.stop();
         let joined = self.thread.take().map(JoinHandle::join);
         match joined {
             Some(Ok(())) if !self.shared.queue().failed => Ok(()),
@@ -173,7 +178,7 @@ impl FileJournal {
         self.shared.queue().appends.len()
     }
 
-    fn end(&self) {
+    fn stop(&self) {
         self.shared.queue().end = true;
         self.shared.wake.notify_one();
     }
@@ -181,7 +186,7 @@ impl FileJournal {
 
 impl Drop for FileJournal {
     fn drop(&mut self) {
-        self.end();
+        self.stop();
     }
 }
 
@@ -213,6 +218,14 @@ impl Journal for FileJournal {
     fn durable(&self) -> watch::Receiver<Revision> {
         self.durable.clone()
     }
+
+    /// Returns once the writer has ended and let its share of the store go.
+    async fn finish(self) {
+        // Only the writer holds a sender, so nothing else can keep the watch open.
+        let mut durable = self.durable.clone();
+        drop(self);
+        while durable.changed().await.is_ok() {}
+    }
 }
 
 /// What the writer thread owns.
@@ -226,6 +239,9 @@ struct Writer<D: Disk> {
     snapshot: u64,
     floor: u64,
     claim: Claim<D>,
+    /// The last field, so that the watch closes only after the share of the store is let go,
+    /// also when the thread panics.
+    durable: watch::Sender<Revision>,
 }
 
 // Also after a panic: no record stays queued.
@@ -239,18 +255,14 @@ impl<D: Disk> Drop for Writer<D> {
 }
 
 impl<D: Disk> Writer<D> {
-    fn work(mut self, removed: bool, durable: watch::Sender<Revision>) {
-        if self.run(removed, &durable).is_err() {
+    fn work(mut self, owed: bool) {
+        if self.run(owed).is_err() {
             self.shared.queue().failed = true;
         }
-        // The store is let go before the watch closes.
-        drop(self);
-        drop(durable);
     }
 
-    fn run(&mut self, removed: bool, durable: &watch::Sender<Revision>) -> Result<(), LogError> {
-        // A compaction that a stopped run owes.
-        if removed || self.outgrown() {
+    fn run(&mut self, owed: bool) -> Result<(), LogError> {
+        if owed || self.outgrown() {
             self.compact()?;
         }
         let mut taken = Vec::new();
@@ -270,17 +282,12 @@ impl<D: Disk> Writer<D> {
                 mem::swap(&mut queue.appends, &mut taken);
                 queue.revision
             };
-            self.save(&mut taken, newest, durable)?;
+            self.save(&mut taken, newest)?;
         }
     }
 
     /// Writes the taken appends, numbered one after another up to `newest`.
-    fn save(
-        &mut self,
-        taken: &mut Vec<Vec<Record>>,
-        newest: Revision,
-        durable: &watch::Sender<Revision>,
-    ) -> Result<(), LogError> {
+    fn save(&mut self, taken: &mut Vec<Vec<Record>>, newest: Revision) -> Result<(), LogError> {
         let mut revision = newest - taken.len() as Revision;
         let mut batch = Batch::default();
         let mut removed = false;
@@ -288,7 +295,7 @@ impl<D: Disk> Writer<D> {
             let changes = self.mirror.append(records)?;
             if !batch.push(&changes) {
                 self.flush(mem::take(&mut batch))?;
-                durable.send_replace(revision);
+                self.durable.send_replace(revision);
                 // An empty batch takes every append.
                 if !batch.push(&changes) {
                     return Err(CodecError::TooLarge.into());
@@ -298,7 +305,7 @@ impl<D: Disk> Writer<D> {
             revision += 1;
         }
         self.flush(batch)?;
-        durable.send_replace(newest);
+        self.durable.send_replace(newest);
         if removed || self.outgrown() {
             self.compact()?;
         }

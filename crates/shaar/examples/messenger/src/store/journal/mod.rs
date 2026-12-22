@@ -147,7 +147,7 @@ impl Replay {
         Ok(())
     }
 
-    /// Whether a batch removed an address, a contact or a conversation.
+    /// Whether a batch removed something that owes a compaction.
     fn removed(&self) -> bool {
         self.removed
     }

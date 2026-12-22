@@ -8,9 +8,10 @@
 //! A label is `addr-` and 32 random hex digits, not taken from the key: a listing of the folder
 //! does not tell which published addresses the device owns.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, MutexGuard, PoisonError};
 
 use shaar::identity::Identity;
 use zeroize::Zeroizing;
@@ -64,20 +65,25 @@ impl<D: Disk> FileKeys<D> {
         labels: impl IntoIterator<Item = &'a KeyLabel>,
     ) -> Result<(), StoreError> {
         let disk = &self.opened.disk;
-        let mut names = labels
+        let mut removed = removed(&self.opened);
+        let names: Vec<KeyName> = labels
             .into_iter()
             .filter_map(|label| KeyName::parse(label.as_str()))
-            .peekable();
-        if names.peek().is_none() {
+            .filter(|name| !removed.contains(name))
+            .collect();
+        if names.is_empty() {
             return Ok(());
         }
+        let mut gone = Vec::with_capacity(names.len());
         let mut result = Ok(());
         for name in names {
-            if remove_key(disk, name).is_err() {
-                result = Err(StoreError::Failed);
+            match remove_key(disk, name) {
+                Ok(()) => gone.push(name),
+                Err(_) => result = Err(StoreError::Failed),
             }
         }
         disk.sync_dir(Dir::Keys).map_err(failed)?;
+        removed.extend(gone);
         result
     }
 }
@@ -107,13 +113,28 @@ impl<D: Disk> KeyStore for FileKeys<D> {
             return Ok(());
         };
         let opened = Arc::clone(&self.opened);
-        blocking(move || {
-            let disk = &opened.disk;
-            remove_key(disk, name).map_err(failed)?;
-            disk.sync_dir(Dir::Keys).map_err(failed)
-        })
-        .await
+        blocking(move || delete_key(&opened, name)).await
     }
+}
+
+/// The files removed durably, and the right to remove one.
+fn removed<D: Disk>(opened: &Opened<D>) -> MutexGuard<'_, BTreeSet<KeyName>> {
+    opened
+        .removed
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+fn delete_key<D: Disk>(opened: &Opened<D>, name: KeyName) -> Result<(), StoreError> {
+    let mut removed = removed(opened);
+    // Touching it again could fail for no reason: Windows refuses a name that is still going.
+    if removed.contains(&name) {
+        return Ok(());
+    }
+    remove_key(&opened.disk, name).map_err(failed)?;
+    opened.disk.sync_dir(Dir::Keys).map_err(failed)?;
+    removed.insert(name);
+    Ok(())
 }
 
 /// Removes a key file; only `sync_dir` makes that durable. A file that is not there is made
@@ -125,7 +146,7 @@ fn remove_key<D: Disk>(disk: &D, name: KeyName) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             match disk.create_new(file) {
                 Ok(made) => drop(made),
-                // Another removal of the same label is at this point.
+                // A creation that did not finish left it; it is removed below.
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error),
             }

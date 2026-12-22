@@ -95,8 +95,11 @@ pub(super) async fn run<N: Net, K: KeyStore, J: Journal, P: PicturePicker, C: Cl
     let (note_sender, mut notes) = mpsc::channel(NOTES_QUEUE);
     let mut durable = journal.durable();
     let saved = tokio::select! {
-        () = sink.closed() => return,
-        saved = journal.load() => saved,
+        () = sink.closed() => None,
+        saved = journal.load() => Some(saved),
+    };
+    let Some(saved) = saved else {
+        return journal.finish().await;
     };
     let seams = (net, keys, journal, picker, clock);
     let mut owner = Owner::new(seams, inbound_sender, note_sender, qr);
@@ -137,7 +140,9 @@ pub(super) async fn run<N: Net, K: KeyStore, J: Journal, P: PicturePicker, C: Cl
     drop(sink);
     drop(input);
     drop(inbound);
-    owner.close(durable, notes).await;
+    // The rest of the owner, its key store among it, is gone by now.
+    let journal = owner.close(durable, notes).await;
+    journal.finish().await;
 }
 
 /// The saved state as a model and its history.
@@ -355,8 +360,12 @@ impl<E: Env> Owner<E> {
     }
 
     /// Asks everything that waits to end, then finishes the calls in flight and the saving.
-    /// No call is aborted.
-    async fn close(mut self, mut durable: watch::Receiver<Revision>, mut notes: Notes) {
+    /// No call is aborted. Gives back the journal and drops the rest.
+    async fn close(
+        mut self,
+        mut durable: watch::Receiver<Revision>,
+        mut notes: Notes,
+    ) -> E::Journal {
         self.share.stop();
         self.sessions.stop();
         self.stop_addresses();
@@ -374,6 +383,7 @@ impl<E: Env> Owner<E> {
                 break;
             }
         }
+        self.journal
     }
 
     /// Finishes every call, the session tasks among them, and takes what those report.

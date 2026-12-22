@@ -147,6 +147,16 @@ pub trait Journal: Send + Sync + 'static {
 
     /// The newest revision that is durably stored.
     fn durable(&self) -> watch::Receiver<Revision>;
+
+    /// Ends the journal and returns once it holds nothing any more, such as the lock of its
+    /// folder. One that holds nothing is only dropped.
+    fn finish(self) -> impl Future<Output = ()> + Send
+    where
+        Self: Sized,
+    {
+        drop(self);
+        std::future::ready(())
+    }
 }
 
 /// The user's choice of a picture file; the core never sees a path.

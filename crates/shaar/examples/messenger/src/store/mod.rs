@@ -9,13 +9,14 @@ mod seal;
 mod tests;
 pub mod vault;
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use shaar::identity::KeyCost;
 
-use self::disk::Disk;
+use self::disk::{Disk, KeyName};
 use self::journal::slots::{self, Sealer};
 use self::keys::FileKeys;
 use self::vault::{OpenError, Unlocked};
@@ -35,6 +36,9 @@ struct Opened<D: Disk> {
     changing: Mutex<()>,
     /// A journal writer lives: there is never a second one.
     writing: AtomicBool,
+    /// The key files this run has removed durably. Held over a removal: the owner and the
+    /// journal remove the same keys, and two removals of one file must not meet.
+    removed: Mutex<BTreeSet<KeyName>>,
 }
 
 impl<D: Disk> Store<D> {
@@ -61,6 +65,7 @@ impl<D: Disk> Store<D> {
                 unlocked,
                 changing: Mutex::new(()),
                 writing: AtomicBool::new(false),
+                removed: Mutex::default(),
             }),
         }
     }

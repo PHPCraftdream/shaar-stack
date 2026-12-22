@@ -34,11 +34,14 @@ pub(super) enum Change {
 }
 
 impl Change {
-    /// Whether it removes an address, a contact or a conversation.
+    /// Whether it removes an address, a contact, a conversation or a key label.
     pub(super) fn removes(&self) -> bool {
         matches!(
             self,
-            Self::AddressRemove(_) | Self::ContactRemove(_) | Self::History(Record::Dropped(_))
+            Self::AddressRemove(_)
+                | Self::ContactRemove(_)
+                | Self::RemovedKey(_)
+                | Self::History(Record::Dropped(_))
         )
     }
 
@@ -69,7 +72,7 @@ impl Changes {
         self.count == 0
     }
 
-    /// Whether it removed an address, a contact or a conversation.
+    /// Whether it removed an address, a contact, a conversation or a key label.
     pub fn removes(&self) -> bool {
         self.removes
     }

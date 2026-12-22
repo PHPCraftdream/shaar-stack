@@ -101,7 +101,10 @@ async fn the_owner_keeps_a_key_until_its_removal_is_saved_and_shuts_down_after_i
     gated.gate.open();
     within(shutdown).await.unwrap();
     assert!(disk.keys_empty().unwrap());
-    let loaded = found(&disk, Unsynced::Lost).await;
+    // The folder is free as soon as the shutdown has returned.
+    drop(store);
+    let journal = reopen(&gated).journal().unwrap();
+    let loaded = journal.load().await.unwrap();
     assert!(loaded.model.is_some_and(|model| model.addresses.is_empty()));
 }
 
@@ -111,8 +114,9 @@ async fn the_owner_reports_a_lost_journal_and_loses_no_key() {
     let store = create(&disk);
     let mut page = Page::start(&store).await;
     page.ask(add_address("Home")).await;
-    // Nothing is written from here on; the creation may still be on its way.
-    disk.stop_after(0);
+    // The next write of the journal fails, whether it is of the creation or of the rename.
+    // A removal of the key file would succeed, and so be seen.
+    disk.fail_nth(1, ErrorKind::StorageFull);
     page.send(Action::AddressRename {
         address_id: PageAddressId::new("1").unwrap(),
         name: name("Work"),

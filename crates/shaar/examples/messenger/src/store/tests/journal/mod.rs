@@ -4,13 +4,15 @@
 
 mod gate;
 mod owner;
+mod sweep;
 
 use std::io::ErrorKind;
+use std::thread;
 use std::time::Duration;
 
 use shaar::PeerKey;
 use shaar::identity::Identity;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio::time::timeout;
 
 use self::gate::Gated;
@@ -342,10 +344,49 @@ async fn a_label_stays_while_its_file_does_and_a_start_removes_both() {
     gated.gate.set(|held| held.keeps_keys = false);
     let store = reopen(&gated);
     let journal = store.journal().unwrap();
-    // Gone before the journal is handed out.
+    // Gone before the journal is handed out, and then from the disk's labels too.
     let load = store.keys().load(&label).await;
     assert_eq!(load.err(), Some(StoreError::Missing));
     assert_eq!(journal.close(), Ok(()));
+    assert_eq!(recovered(&disk), (3, Vec::new()));
+}
+
+#[tokio::test]
+async fn a_key_file_goes_only_once_the_frame_of_its_removal_is_synced() {
+    let gated = Gated::new();
+    let store = create(&gated);
+    let keys = store.keys();
+    let (label, _) = keys.create().await.unwrap();
+    let journal = store.journal().unwrap();
+    let mut durable = journal.durable();
+    let revision = journal.append(vec![Record::Model(model(&[&label]))]);
+    assert!(saved(&mut durable, revision).await);
+    gated.gate.hold();
+    journal.append(vec![Record::Model(model(&[]))]);
+    gated.gate.arrival(1).await;
+    assert!(keys.load(&label).await.is_ok(), "the removal is not synced");
+    gated.gate.open();
+    assert_eq!(journal.close(), Ok(()));
+    assert_eq!(keys.load(&label).await.err(), Some(StoreError::Missing));
+}
+
+#[tokio::test]
+async fn a_changed_key_label_compacts_and_the_old_file_goes() {
+    let disk = MemoryDisk::new();
+    let store = create(&disk);
+    let keys = store.keys();
+    let (old, _) = keys.create().await.unwrap();
+    let (new, _) = keys.create().await.unwrap();
+    let journal = store.journal().unwrap();
+    let mut durable = journal.durable();
+    let revision = journal.append(vec![Record::Model(model(&[&old]))]);
+    assert!(saved(&mut durable, revision).await);
+    // The same address under another label: nothing else is removed.
+    journal.append(vec![Record::Model(model(&[&new]))]);
+    assert_eq!(journal.close(), Ok(()));
+    assert_eq!(recovered(&disk), (2, Vec::new()));
+    assert_eq!(keys.load(&old).await.err(), Some(StoreError::Missing));
+    assert!(keys.load(&new).await.is_ok());
 }
 
 #[tokio::test]
@@ -410,10 +451,55 @@ async fn close_waits_for_what_is_queued_and_one_writer_lives_at_a_time() {
     journal.append(vec![message(1, 1, "a")]);
     gated.gate.arrival(1).await;
     journal.append(vec![message(1, 2, "b")]);
-    let closing = tokio::task::spawn_blocking(move || journal.close());
-    assert!(!closing.is_finished());
+    // A thread of its own: a close that never returns fails the case, and holds no runtime.
+    let (begun, has_begun) = oneshot::channel();
+    let (done, mut returned) = oneshot::channel();
+    thread::spawn(move || {
+        begun.send(()).ok();
+        let result = journal.close();
+        done.send((result, *durable.borrow())).ok();
+    });
+    within(has_begun).await.unwrap();
+    assert!(returned.try_recv().is_err(), "the writer is held");
     gated.gate.open();
-    assert_eq!(within(closing).await.unwrap(), Ok(()));
-    assert_eq!(*durable.borrow(), 2);
+    // With what was durable when it returned.
+    assert_eq!(within(returned).await.unwrap(), (Ok(()), 2));
     assert!(store.journal().is_ok());
+}
+
+#[tokio::test]
+async fn finishing_returns_only_once_the_writer_has_let_the_store_go() {
+    let gated = Gated::new();
+    let store = create(&gated);
+    let journal = store.journal().unwrap();
+    gated.gate.hold();
+    journal.append(vec![message(1, 1, "a")]);
+    gated.gate.arrival(1).await;
+    let finishing = tokio::spawn(journal.finish());
+    tokio::task::yield_now().await;
+    assert!(!finishing.is_finished());
+    gated.gate.open();
+    within(finishing).await.unwrap();
+    drop(store);
+    let journal = reopen(&gated).journal().unwrap();
+    assert_eq!(held(&journal.load().await.unwrap(), 1), [1]);
+}
+
+#[tokio::test]
+async fn a_writer_that_panics_lets_the_store_go_before_the_watch_closes() {
+    let gated = Gated::new();
+    let store = create(&gated);
+    let journal = store.journal().unwrap();
+    let mut durable = journal.durable();
+    // The writer holds the last share of the store.
+    drop(store);
+    gated.gate.watch_release(journal.durable());
+    gated.gate.set(|held| held.panics = true);
+    journal.append(vec![message(1, 1, "a")]);
+    closed(&mut durable).await;
+    assert_eq!(gated.gate.open_at_release(), Some(true));
+    assert_eq!(journal.queued(), 0);
+    assert_eq!(journal.close(), Err(StoreError::Failed));
+    gated.gate.set(|held| held.panics = false);
+    assert!(reopen(&gated).journal().is_ok());
 }
