@@ -245,6 +245,9 @@ real defect (a full Server that a client dialed without end) behind a wrong test
 ran after the push found defects that a new round then had to carry. These rules replace items 1, 3 and 4
 of the review above:
 
+0. **No CPU cap inside a CPU cap.** The session itself runs under `wnice -c 10`, and nested caps multiply: the
+   compiler of the lint got 0.2 % of the machine, 40 CPU seconds in 23 minutes. The lint sets no cap of its own; the
+   whole session stays inside the owner's 10 %. Check the real share of a slow command before anything else.
 1. **One lint pass with the toolchain of CI.** The older local stable and the newer nightly are not run
    anymore. The pass checks the library first, so a broken library fails in a few minutes, and then all
    targets with `--keep-going`, all packages of a train in one call.
