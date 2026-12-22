@@ -5,7 +5,13 @@
 mod address;
 mod codec;
 mod policy;
-#[cfg_attr(not(test), expect(dead_code, reason = "parts of the private runtime are used by tests only"))]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "parts of the private runtime are used by tests only"
+    )
+)]
 pub(crate) mod runtime;
 
 pub(crate) use address::compose_published;
