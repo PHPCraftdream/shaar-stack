@@ -196,6 +196,34 @@ async fn a_moved_contact_allowed_after_the_start_is_marked() {
 }
 
 #[tokio::test]
+async fn a_moved_contact_that_was_cut_and_is_allowed_again_is_moved() {
+    let bench = Bench::new();
+    let rotator = bench.open().await;
+    let id = offered(&bench, &rotator, &[A]).await;
+    let offer = bench.source.offer_to(A).expect("offered");
+    let hook = rotator.handle.confirm_hook(bench.source.key);
+    assert!(hook.confirm(key(A), offer).await);
+    let cut = rotator.cut(id, key(A), SessionClose::KeepLive).await;
+    assert_eq!(cut, Ok(()));
+    let source = bench.source.key;
+    // Not admitted: it is as the cut left it.
+    assert_eq!(rotator.reapply(source, &[key(A)]).await, Ok(()));
+    assert_eq!(bench.source.control.rotation(&key(A)), None);
+
+    bench.source.control.allow_key(key(A)).expect("allowed");
+    assert_eq!(rotator.reapply(source, &[key(A)]).await, Ok(()));
+    assert_eq!(
+        bench.source.control.rotation(&key(A)),
+        Some((offer, RotationPhase::Moved))
+    );
+    // A start still keeps it out.
+    let journal = rotator.handle.snapshot().await.expect("snapshot");
+    assert!(journal.restore(source).is_empty());
+    assert_eq!(journal.cuts(source), [key(A)]);
+    rotator.close().await;
+}
+
+#[tokio::test]
 async fn reapply_gives_back_an_open_offer_and_nothing_for_cancelled_or_cut() {
     let bench = Bench::new();
     let rotator = bench.open().await;

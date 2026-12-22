@@ -339,17 +339,20 @@ impl Rotator {
     }
 
     /// Gives the running Server of `source` what the journal records of `contacts`:
-    /// the open offer or the move. A Server drops the rotation of a key that leaves
-    /// its allow list, and [`Rotator::attach`] restores the listed keys only, so call
-    /// this after `ServerControl::allow_key`. Until then the contact's key can open a
-    /// data session on the old address, also one that had moved.
+    /// the open offer or the move, also the move of a contact that was cut from the
+    /// old key afterwards. A Server drops the rotation of a key that leaves its allow
+    /// list, and [`Rotator::attach`] restores the listed keys only, so call this after
+    /// `ServerControl::allow_key`. The two steps are not one: until this call takes
+    /// effect the contact's key can open a data session on the old address, also one
+    /// that had moved, and the mark does not close that session.
     ///
     /// The journal is only read, and nobody is admitted. A contact without a recorded
     /// offer or move changes nothing, as does a rotation the Server holds, except that
     /// a recorded move marks an offer of the same rotation and target. A source that
-    /// does not run is `Ok`. A recorded contact that the Server does not admit is
-    /// `Offer(NotActive)`; the others are still done. Pass all contacts in one call:
-    /// it is one command of the journal, whose queue is bounded.
+    /// does not run is `Ok`. An offered or moved contact that the Server does not
+    /// admit is `Offer(NotActive)`, and the others are still done; a cut one that is
+    /// not admitted is no error. Pass all contacts in one call: it is one command of
+    /// the journal, whose queue is bounded, and a full queue is `Busy`.
     /// cancel-safe: NO — it may still be applied; repeat the call.
     pub async fn reapply(&self, source: PeerKey, contacts: &[PeerKey]) -> Result<(), RotatorError> {
         Ok(self.handle.reapply(source, contacts.to_vec()).await?)

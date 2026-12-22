@@ -511,14 +511,24 @@ impl Owner {
         done
     }
 
-    /// Reapplies the offered and moved ones of `contacts`; the first failure is the
-    /// answer, and the others are still done.
+    /// Reapplies the recorded ones of `contacts`: the offered and the moved, and as
+    /// moved those cut after they moved, which have not moved back. The first failure
+    /// is the answer, and the others are still done; a cut one that is not admitted
+    /// is as its cut left it.
     fn reapply(&self, source: PeerKey, mut contacts: Vec<PeerKey>) -> Result<(), RunError> {
         contacts.sort_unstable();
         let mut done = Ok(());
-        for (contact, offer, phase) in self.journal.restore(source) {
-            if contacts.binary_search(&contact).is_ok() {
-                done = done.and(rotated(self.effects.reapply(source, contact, offer, phase)));
+        for (contact, offer, state) in self.journal.recorded(source) {
+            if contacts.binary_search(&contact).is_err() {
+                continue;
+            }
+            let phase = match state {
+                MemberState::Offered => RotationPhase::Offered,
+                _ => RotationPhase::Moved,
+            };
+            match self.effects.reapply(source, contact, offer, phase) {
+                Err(RotationOfferError::NotActive) if state == MemberState::MovedCut => {}
+                applied => done = done.and(rotated(applied)),
             }
         }
         done

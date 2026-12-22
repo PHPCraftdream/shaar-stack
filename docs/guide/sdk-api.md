@@ -974,16 +974,26 @@ The calls:
   own list and calls `allow_key` on a running source. A contact that is not cut stays as it is.
   The cut of a moved contact (`MovedCut`) is final: `RotatorError::ContactNotActive`.
 - `reapply(source, &contacts).await` (written, not yet run) gives the running Server of `source`
-  what the journal records of `contacts`: the open offer, or the move. Call it after
-  `allow_key` on a running source: `remove_key` dropped the rotation of the key, and `attach`
-  restores only the contacts of the builder's list, so a contact added later has none either.
-  Until the call, the contact's own key can open a data session on the old address, also when
-  it had moved. The journal is only read and nobody is admitted. A cancelled or cut contact and
-  one the journal does not know change nothing; a rotation that the Server holds is not
-  replaced, and only a recorded move of the same rotation and target marks it, so a running
-  confirmation goes on. A source that does not run is `Ok`. A recorded contact that the Server
-  does not admit is `RotatorError::Offer(RotationOfferError::NotActive)`, and the others are
-  still done. Pass all contacts in one call: it is one command in the journal's bounded queue.
+  what the journal records of `contacts`: the open offer, or the move. The move of a contact
+  that was cut after it moved (`MovedCut`) is given back too: a key the program admits again has
+  not moved back. Call it after `allow_key` on a running source: `remove_key` dropped the
+  rotation of the key, and `attach` restores only the contacts of the builder's list, so a
+  contact added later has none either. The journal is only read and nobody is admitted. A
+  cancelled contact, one cut while only offered and one the journal does not know change
+  nothing; a rotation that the Server holds is not replaced, and only a recorded move of the
+  same rotation and target marks it, so a running confirmation goes on. A source that does not
+  run is `Ok`. An offered or moved contact that the Server does not admit is
+  `RotatorError::Offer(RotationOfferError::NotActive)`, and the others are still done; a
+  `MovedCut` one that is not admitted is no error. Pass all contacts in one call: it is one
+  command in the journal's bounded queue, and a full queue is `RotatorError::Busy`, so repeat
+  the call after a pause.
+
+  **Gap:** `allow_key` and `reapply` are two steps, and this version has no call that does both
+  at once. Until `reapply` takes effect, the contact's own key can open a data session on the
+  old address, also when it had moved, and the later mark refuses new sessions only: it does
+  not close that one. A program that cannot accept this calls `ServerControl::pause` before
+  `allow_key` and `resume` after `reapply`: no new session is admitted meanwhile, for any
+  contact, and the published record is withdrawn and published again.
 - `forget(id).await` drops a finished rotation. Its moved and cut contacts are no longer
   restored or kept out, so take them out of the source's contact list first. To free one cut
   contact and keep the rest, use `lift_cut`.

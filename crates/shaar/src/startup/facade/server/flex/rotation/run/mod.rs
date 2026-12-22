@@ -438,26 +438,39 @@ impl Journal {
     /// The offered and moved contacts of `source`, each once, as the Server
     /// restores them; offers with a closed window are included.
     pub(crate) fn restore(&self, source: PeerKey) -> Vec<(PeerKey, RotationOffer, RotationPhase)> {
-        let mut restored = Vec::new();
-        for (&id, rotation) in &self.rotations {
-            if rotation.source != source {
-                continue;
-            }
-            for (group, contact, state) in rotation.members() {
+        self.recorded(source)
+            .filter_map(|(contact, offer, state)| {
                 let phase = match state {
                     MemberState::Offered => RotationPhase::Offered,
                     MemberState::Moved => RotationPhase::Moved,
-                    MemberState::Planned
-                    | MemberState::Cancelled
-                    | MemberState::Cut
-                    | MemberState::MovedCut => continue,
+                    _ => return None,
                 };
-                if let Some(offer) = rotation.offer(id, group) {
-                    restored.push((contact, offer, phase));
-                }
-            }
-        }
-        restored
+                Some((contact, offer, phase))
+            })
+            .collect()
+    }
+
+    /// The offered, moved and moved-cut contacts of `source`, each once, with their
+    /// offers.
+    fn recorded(
+        &self,
+        source: PeerKey,
+    ) -> impl Iterator<Item = (PeerKey, RotationOffer, MemberState)> {
+        self.rotations
+            .iter()
+            .filter(move |(_, rotation)| rotation.source == source)
+            .flat_map(|(&id, rotation)| {
+                rotation
+                    .members()
+                    .filter_map(move |(group, contact, state)| {
+                        let held = matches!(
+                            state,
+                            MemberState::Offered | MemberState::Moved | MemberState::MovedCut
+                        );
+                        let offer = rotation.offer(id, group).filter(|_| held)?;
+                        Some((contact, offer, state))
+                    })
+            })
     }
 
     /// What to offer on the Server of `source`: the open offers at `now`. A window
