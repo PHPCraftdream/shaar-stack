@@ -304,13 +304,10 @@ async fn search(ssdp: SocketAddr, bind: IpAddr, deadline: Instant) -> Result<Str
                 Ok(Err(error)) if error.raw_os_error() == Some(WSAEMSGSIZE) => {
                     received += 1;
                 }
+                // Windows reports a closed port here; another search may still be answered.
+                Ok(Err(error)) if error.kind() == ErrorKind::ConnectionReset => {}
                 // An ICMP error from a gateway that has no SSDP service.
-                Ok(Err(error))
-                    if matches!(
-                        error.kind(),
-                        ErrorKind::ConnectionReset | ErrorKind::ConnectionRefused
-                    ) =>
-                {
+                Ok(Err(error)) if error.kind() == ErrorKind::ConnectionRefused => {
                     return Err(MapError::Silent);
                 }
                 Ok(Err(_)) => return Err(MapError::Io),
