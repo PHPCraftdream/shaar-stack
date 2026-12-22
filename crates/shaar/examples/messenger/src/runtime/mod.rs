@@ -3,3 +3,5 @@
 
 pub mod data;
 pub mod net;
+#[cfg(test)]
+mod tests;
