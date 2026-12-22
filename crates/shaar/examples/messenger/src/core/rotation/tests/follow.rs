@@ -69,6 +69,10 @@ fn the_oldest_key_that_nothing_uses_goes() {
     ];
     assert_eq!(evicted(&model, &named, 2, 100), Ok(Some(key(7))));
     assert_eq!(evicted(&model, &named[..5], 2, 100), Ok(Some(key(7))));
+    // A cancelled entry uses its key no more.
+    let mut offered = named;
+    offered[5] = (7, Progress::Offered);
+    assert_eq!(evicted(&model, &offered, 2, 100), Ok(Some(key(8))));
 }
 
 #[test]

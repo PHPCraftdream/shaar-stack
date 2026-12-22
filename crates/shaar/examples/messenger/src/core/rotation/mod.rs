@@ -11,9 +11,9 @@ mod reconcile;
 #[cfg(test)]
 mod tests;
 
-pub use admit::admitted;
+pub use admit::Admission;
 pub use follow::{KeysFull, TargetRefusal, check_target, key_to_evict};
-pub use reconcile::{Call, Steps, reconcile};
+pub use reconcile::{Call, MoveRefusal, Refused, Steps, reconcile};
 
 use std::collections::BTreeMap;
 
@@ -65,8 +65,18 @@ pub struct RotationFacts {
     pub id: RotationId,
     /// The key the contacts move away from.
     pub source: PeerKey,
+    /// The window has ended: `window_end` is not ahead of the caller's clock.
+    pub lapsed: bool,
     /// The groups.
     pub groups: Vec<GroupFacts>,
+}
+
+impl RotationFacts {
+    /// Planned and past the window: the SDK neither offers nor closes such an entry, and
+    /// holds its key as busy until it is cancelled.
+    fn never_offered(&self, progress: Progress) -> bool {
+        self.lapsed && progress == Progress::Planned
+    }
 }
 
 /// Whether `groups` new addresses still fit: with the `live` ones (starting, up or stopping)
@@ -76,20 +86,26 @@ pub fn has_room(model: &Model, live: usize, live_limit: usize, groups: usize) ->
         && model.addresses().count().saturating_add(groups) <= MAX_ADDRESSES
 }
 
-/// Each contact record by its address and each key it holds; an address repeats no key.
-struct Records<'a>(BTreeMap<(AddressId, PeerKey), &'a Contact>);
+/// Each contact record by each key it holds and its address; an address repeats no key.
+struct Records<'a>(BTreeMap<(PeerKey, AddressId), &'a Contact>);
 
 impl<'a> Records<'a> {
     fn of(model: &'a Model) -> Self {
         let entries = model.raw_contacts().flat_map(|contact| {
             let keys = contact.keys().keys().iter();
-            keys.map(move |key| ((contact.address(), *key), contact))
+            keys.map(move |key| ((*key, contact.address()), contact))
         });
         Self(entries.collect())
     }
 
     fn get(&self, address: AddressId, key: PeerKey) -> Option<&'a Contact> {
-        self.0.get(&(address, key)).copied()
+        self.0.get(&(key, address)).copied()
+    }
+
+    /// The records of every address that hold `key`.
+    fn holding(&self, key: PeerKey) -> impl Iterator<Item = &'a Contact> {
+        let all = (key, AddressId::new(0))..=(key, AddressId::new(u64::MAX));
+        self.0.range(all).map(|(_, &contact)| contact)
     }
 }
 

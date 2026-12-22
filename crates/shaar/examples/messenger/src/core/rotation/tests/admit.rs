@@ -2,7 +2,7 @@
 
 use shaar::PeerKey;
 
-use super::super::{Progress, RotationFacts, admitted};
+use super::super::{Admission, Progress, RotationFacts};
 use super::{
     SOURCE, TARGET, THIRD, add_accepted, add_key, add_pending, at, cid, confirm, keys, redirect,
     rotation, set_trust, step, with_addresses,
@@ -31,7 +31,8 @@ fn first(progress: Progress) -> Vec<RotationFacts> {
 }
 
 fn on(model: &Model, rotations: &[RotationFacts], address: u64) -> Vec<PeerKey> {
-    admitted(model, rotations, at(address), |_| true)
+    Admission::new(model, rotations)
+        .admitted(at(address), |_| true)
         .into_iter()
         .collect()
 }
@@ -55,6 +56,15 @@ fn an_incoming_contact_is_admitted_on_the_target() {
     for progress in [Progress::Planned, Progress::Offered] {
         assert_eq!(on(&model, &first(progress), SOURCE), keys(&[1, 2, 11]));
     }
+}
+
+#[test]
+fn a_planned_entry_of_a_closed_window_brings_nobody() {
+    let model = two_contacts();
+    let mut rotations = first(Progress::Planned);
+    rotations[0].lapsed = true;
+    assert_eq!(on(&model, &rotations, TARGET), keys(&[]));
+    assert_eq!(on(&model, &rotations, SOURCE), keys(&[1, 2, 11]));
 }
 
 #[test]
@@ -95,7 +105,9 @@ fn a_blocked_pending_or_unsaved_contact_is_admitted_nowhere() {
         }
         let model = two_contacts();
         for address in [SOURCE, TARGET] {
-            let found = admitted(&model, &first(progress), at(address), |id| id != cid(1));
+            let rotations = first(progress);
+            let index = Admission::new(&model, &rotations);
+            let found = index.admitted(at(address), |id| id != cid(1));
             let expected: &[u64] = if address == SOURCE { &[2] } else { &[] };
             assert_eq!(found.into_iter().collect::<Vec<_>>(), keys(expected));
         }
@@ -135,6 +147,46 @@ fn a_contact_that_moved_twice_keeps_both_old_addresses() {
     for address in [SOURCE, TARGET, THIRD] {
         assert_eq!(on(&model, &rotations, address), keys(&[]));
     }
+}
+
+#[test]
+fn a_contact_that_changed_its_key_between_two_moves_is_followed() {
+    let mut model = with_addresses(&[SOURCE, TARGET, THIRD]);
+    add_accepted(&mut model, THIRD, 1, 1);
+    add_key(&mut model, 1, 5);
+    let rotations = [
+        rotation(1, SOURCE, TARGET, &[(1, Progress::Moved)]),
+        rotation(2, TARGET, THIRD, &[(5, Progress::Moved)]),
+    ];
+    assert_eq!(on(&model, &rotations, SOURCE), keys(&[1, 5]));
+}
+
+#[test]
+fn a_removed_contact_is_not_admitted_through_another_contacts_move() {
+    let mut model = with_addresses(&[SOURCE, TARGET, THIRD]);
+    // Contact 2 moved on from the target; a record of the removed key is at its end.
+    add_accepted(&mut model, THIRD, 2, 2);
+    add_accepted(&mut model, THIRD, 3, 1);
+    let rotations = [
+        rotation(1, SOURCE, TARGET, &[(1, Progress::Moved)]),
+        rotation(2, TARGET, THIRD, &[(2, Progress::Moved)]),
+    ];
+    assert_eq!(on(&model, &rotations, SOURCE), keys(&[]));
+}
+
+#[test]
+fn every_record_at_the_end_of_a_move_must_count() {
+    let mut model = with_addresses(&[SOURCE, TARGET, THIRD]);
+    add_accepted(&mut model, TARGET, 1, 1);
+    add_accepted(&mut model, THIRD, 2, 1);
+    let rotations = [
+        rotation(1, SOURCE, TARGET, &[(1, Progress::Moved)]),
+        rotation(2, TARGET, THIRD, &[(1, Progress::Moved)]),
+    ];
+    assert_eq!(on(&model, &rotations, SOURCE), keys(&[1]));
+    set_trust(&mut model, 2, TrustState::Blocked);
+    assert_eq!(on(&model, &rotations, SOURCE), keys(&[]));
+    assert_eq!(on(&model, &rotations, TARGET), keys(&[1]));
 }
 
 #[test]

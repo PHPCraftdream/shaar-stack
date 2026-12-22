@@ -1,5 +1,6 @@
 //! Bringing the model and the rotations in line. The result depends only on the arguments,
-//! and once it is applied the next one is empty, so it may run at load and on every change.
+//! so it may run at load and on every change. Once applied, the next one is empty, but for
+//! the forget of a rotation whose last open entry a new offer replaced.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -28,16 +29,36 @@ pub enum Call {
     Forget { rotation: RotationId },
 }
 
-/// What is left to do. The model accepts `commands` in their order; `calls` are in the order
-/// to make them, every cancel before every forget.
+/// Why an accepted move cannot be made in the model.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MoveRefusal {
+    /// The target address already has a record with one of the contact's keys.
+    KeyTaken,
+    /// The target address holds the most contacts it may.
+    TargetFull,
+}
+
+/// A contact that accepted a move and stays where it is.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Refused {
+    pub contact: ContactId,
+    pub target: AddressId,
+    pub reason: MoveRefusal,
+}
+
+/// What is left to do, in `commands` and `calls`, and what to show, in `refused`. The model
+/// accepts `commands` in their order; `calls` are in the order to make them: the cancels,
+/// the forgets, which free journal places, then the new offers.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Steps {
     pub commands: Vec<Command>,
     pub calls: Vec<Call>,
+    /// Said again at every run for as long as it holds; nothing is to be done about it.
+    pub refused: Vec<Refused>,
 }
 
 impl Steps {
-    /// Whether the model and the rotations agree.
+    /// Whether nothing is left to do; `refused` does not count.
     pub fn is_empty(&self) -> bool {
         self.commands.is_empty() && self.calls.is_empty()
     }
@@ -60,23 +81,24 @@ struct Seen {
 /// target keys of a start whose addresses are not in the model yet: a rotation that names
 /// one is left alone, else it would be taken for an orphan and cancelled.
 ///
-/// A move that the model would refuse (the target holds one of the keys, or is full) is not
-/// emitted, and the contact stays as it is. Call it only with a view that was read: an empty
+/// A move that the model would refuse is listed in [`Steps::refused`] instead, and the
+/// contact stays as it is. Call it only with a view that was read: an empty
 /// one ends every redirect.
 pub fn reconcile(model: &Model, rotations: &[RotationFacts], starting: &[PeerKey]) -> Steps {
     let own = own_addresses(model);
     let records = Records::of(model);
     let mut seen: BTreeMap<ContactId, Seen> = BTreeMap::new();
     let mut cancels: BTreeMap<RotationId, BTreeSet<PeerKey>> = BTreeMap::new();
-    let mut forgets = Vec::new();
+    let started = |rotation: &RotationFacts| {
+        rotation
+            .groups
+            .iter()
+            .any(|group| group.target.is_some_and(|key| starting.contains(&key)))
+    };
     for rotation in rotations {
         let source = own.get(&rotation.source).copied();
         let record = |key: PeerKey| source.and_then(|address| records.get(address, key));
-        let started = rotation
-            .groups
-            .iter()
-            .any(|group| group.target.is_some_and(|key| starting.contains(&key)));
-        if started {
+        if started(rotation) {
             for &(key, _) in rotation.groups.iter().flat_map(|group| &group.contacts) {
                 if let Some(record) = record(key) {
                     seen.entry(record.id()).or_default().leave = true;
@@ -84,15 +106,11 @@ pub fn reconcile(model: &Model, rotations: &[RotationFacts], starting: &[PeerKey
             }
             continue;
         }
-        let mut targets_gone = true;
-        let mut nothing_offered_stays = true;
         for group in &rotation.groups {
             let target = group
                 .target
                 .and_then(|key| own.get(&key).map(|&address| (key, address)));
-            targets_gone &= target.is_none();
             for &(key, progress) in &group.contacts {
-                nothing_offered_stays &= progress.is_pending() || progress == Progress::Cancelled;
                 let Some(record) = record(key) else {
                     // Removed, or its source is gone.
                     if progress.is_pending() {
@@ -104,7 +122,10 @@ pub fn reconcile(model: &Model, rotations: &[RotationFacts], starting: &[PeerKey
                 let seen = seen.entry(record.id()).or_default();
                 match progress {
                     Progress::Planned | Progress::Offered => match target {
-                        Some((target, _)) if record.trust() == TrustState::Accepted => {
+                        Some((target, _))
+                            if record.trust() == TrustState::Accepted
+                                && !rotation.never_offered(progress) =>
+                        {
                             seen.open.push((rotation.id, key, target));
                         }
                         _ => {
@@ -124,12 +145,6 @@ pub fn reconcile(model: &Model, rotations: &[RotationFacts], starting: &[PeerKey
                 }
             }
         }
-        // A removed source, or a rotation that offered nothing and lost its targets.
-        if source.is_none() || (targets_gone && nothing_offered_stays) {
-            forgets.push(Call::Forget {
-                rotation: rotation.id,
-            });
-        }
     }
     let mut steps = Steps::default();
     let mut reoffers = Vec::new();
@@ -146,26 +161,37 @@ pub fn reconcile(model: &Model, rotations: &[RotationFacts], starting: &[PeerKey
         }
         let redirecting = record.phase() == ContactPhase::Redirecting;
         if let Some(to) = seen.to {
+            if record.trust() != TrustState::Accepted {
+                continue;
+            }
             let keys = record.keys().keys();
             let count = held.entry(to).or_default();
-            let fits = record.trust() == TrustState::Accepted
-                && *count < MAX_CONTACTS_PER_ADDRESS
-                && keys
-                    .iter()
-                    .all(|&key| records.get(to, key).is_none() && !arriving.contains(&(to, key)));
-            if fits {
-                *count += 1;
-                arriving.extend(keys.iter().map(|&key| (to, key)));
-                if !redirecting {
-                    steps.commands.push(Command::BeginRedirect { contact });
-                }
-                steps.commands.push(Command::ConfirmRotation {
+            let taken = keys
+                .iter()
+                .any(|&key| records.get(to, key).is_some() || arriving.contains(&(to, key)));
+            if taken || *count >= MAX_CONTACTS_PER_ADDRESS {
+                steps.refused.push(Refused {
                     contact,
                     target: to,
+                    reason: if taken {
+                        MoveRefusal::KeyTaken
+                    } else {
+                        MoveRefusal::TargetFull
+                    },
                 });
-                for (rotation, key, _) in seen.open {
-                    cancels.entry(rotation).or_default().insert(key);
-                }
+                continue;
+            }
+            *count += 1;
+            arriving.extend(keys.iter().map(|&key| (to, key)));
+            if !redirecting {
+                steps.commands.push(Command::BeginRedirect { contact });
+            }
+            steps.commands.push(Command::ConfirmRotation {
+                contact,
+                target: to,
+            });
+            for (rotation, key, _) in seen.open {
+                cancels.entry(rotation).or_default().insert(key);
             }
             continue;
         }
@@ -199,14 +225,31 @@ pub fn reconcile(model: &Model, rotations: &[RotationFacts], starting: &[PeerKey
             }
         }
     }
+    // Nothing is worth remembering of a removed source, or of entries that are all cancelled.
+    let forgets: Vec<Call> = rotations
+        .iter()
+        .filter(|rotation| {
+            let cancelled = cancels.get(&rotation.id);
+            let mut entries = rotation.groups.iter().flat_map(|group| &group.contacts);
+            !started(rotation)
+                && (!own.contains_key(&rotation.source)
+                    || entries.all(|(key, progress)| {
+                        *progress == Progress::Cancelled
+                            || cancelled.is_some_and(|keys| keys.contains(key))
+                    }))
+        })
+        .map(|rotation| Call::Forget {
+            rotation: rotation.id,
+        })
+        .collect();
     steps.calls = cancels
         .into_iter()
         .map(|(rotation, contacts)| Call::Cancel {
             rotation,
             contacts: contacts.into_iter().collect(),
         })
-        .chain(reoffers)
         .chain(forgets)
+        .chain(reoffers)
         .collect();
     steps
 }

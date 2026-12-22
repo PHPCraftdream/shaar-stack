@@ -121,6 +121,7 @@ fn rotation(id: u8, source: u64, target: u64, contacts: &[(u64, Progress)]) -> R
     RotationFacts {
         id: [id; 16],
         source: own(source),
+        lapsed: false,
         groups: vec![GroupFacts {
             target: Some(own(target)),
             contacts: contacts
@@ -163,6 +164,7 @@ fn apply(model: &mut Model, rotations: &mut Vec<RotationFacts>, steps: &Steps) {
                 rotations.push(RotationFacts {
                     id: [200; 16],
                     source: source.key(),
+                    lapsed: false,
                     groups: vec![GroupFacts {
                         target: Some(*target),
                         contacts: vec![(record.keys().current(), Progress::Planned)],
@@ -177,11 +179,18 @@ fn apply(model: &mut Model, rotations: &mut Vec<RotationFacts>, steps: &Steps) {
     }
 }
 
-/// Reconciles, applies the result and checks that nothing is left to do.
-fn settle(model: &mut Model, rotations: &mut Vec<RotationFacts>) -> Steps {
+/// Reconciles once and applies the result.
+fn run(model: &mut Model, rotations: &mut Vec<RotationFacts>) -> Steps {
     let steps = reconcile(model, rotations, &[]);
     apply(model, rotations, &steps);
     assert_eq!(model.check(), Ok(()));
-    assert_eq!(reconcile(model, rotations, &[]), Steps::default());
+    steps
+}
+
+/// [`run`], then checks that nothing is left to do.
+fn settle(model: &mut Model, rotations: &mut Vec<RotationFacts>) -> Steps {
+    let steps = run(model, rotations);
+    let next = reconcile(model, rotations, &[]);
+    assert!(next.is_empty(), "{next:?}");
     steps
 }

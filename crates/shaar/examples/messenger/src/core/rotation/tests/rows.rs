@@ -3,10 +3,10 @@
 
 use shaar::{ContactState, Grouping, RotationBounds, RotationRequest, RotationTarget};
 
-use super::super::{Call, Progress, Steps, reconcile};
+use super::super::{Call, MoveRefusal, Progress, Refused, Steps, reconcile};
 use super::{
     SOURCE, TARGET, THIRD, add_accepted, add_key, add_pending, at, cid, key, keys, own, redirect,
-    rotation, set_current, set_trust, settle, step, with_addresses,
+    rotation, run, set_current, set_trust, settle, step, with_addresses,
 };
 use crate::core::contacts::{ContactPhase, TrustState};
 use crate::core::state::{Command, Model, ModelError};
@@ -53,7 +53,19 @@ fn reoffer(replaced: u64) -> Call {
 }
 
 fn steps(commands: Vec<Command>, calls: Vec<Call>) -> Steps {
-    Steps { commands, calls }
+    Steps {
+        commands,
+        calls,
+        refused: Vec::new(),
+    }
+}
+
+fn refused(contact: u64, target: u64, reason: MoveRefusal) -> Vec<Refused> {
+    vec![Refused {
+        contact: cid(contact),
+        target: at(target),
+        reason,
+    }]
 }
 
 #[test]
@@ -78,7 +90,11 @@ fn each_progress_state_gives_its_row() {
             }
             let mut rotations = vec![rotation(1, SOURCE, TARGET, &[(1, progress)])];
             let found = settle(&mut model, &mut rotations);
-            assert_eq!(found, steps(expected.clone(), vec![]), "{progress:?}");
+            let calls = match progress {
+                Progress::Cancelled => vec![forget(1)],
+                _ => vec![],
+            };
+            assert_eq!(found, steps(expected.clone(), calls), "{progress:?}");
             let record = model.contact(cid(1)).unwrap();
             assert_eq!(record.address(), at(address), "{progress:?}");
             assert_eq!(record.phase(), phase, "{progress:?}");
@@ -102,7 +118,7 @@ fn a_blocked_removed_or_unaccepted_contact_is_cancelled() {
         for mut model in [blocked, removed, added] {
             let mut rotations = vec![rotation(1, SOURCE, TARGET, &[(1, progress)])];
             let found = settle(&mut model, &mut rotations);
-            assert_eq!(found, steps(vec![], vec![cancel(1, &[1])]));
+            assert_eq!(found, steps(vec![], vec![cancel(1, &[1]), forget(1)]));
         }
     }
 }
@@ -135,8 +151,32 @@ fn an_older_entry_does_not_undo_a_newer_one() {
             rotation(3, SOURCE, TARGET, &[(1, older)]),
         ];
         let found = settle(&mut model, &mut rotations);
-        assert_eq!(found, steps(vec![begin()], vec![]));
+        let calls = match older {
+            Progress::Cancelled => vec![forget(1), forget(3)],
+            _ => vec![],
+        };
+        assert_eq!(found, steps(vec![begin()], calls), "{older:?}");
     }
+}
+
+#[test]
+fn a_planned_entry_of_a_closed_window_is_cancelled() {
+    for (redirected, commands) in [(true, vec![end()]), (false, vec![])] {
+        let mut model = one_contact();
+        if redirected {
+            redirect(&mut model, 1);
+        }
+        let mut rotations = vec![rotation(1, SOURCE, TARGET, &[(1, Progress::Planned)])];
+        rotations[0].lapsed = true;
+        let found = settle(&mut model, &mut rotations);
+        assert_eq!(found, steps(commands, vec![cancel(1, &[1]), forget(1)]));
+    }
+    // The SDK itself says when an offer's window closed.
+    let mut model = one_contact();
+    let mut rotations = vec![rotation(1, SOURCE, TARGET, &[(1, Progress::Offered)])];
+    rotations[0].lapsed = true;
+    let found = settle(&mut model, &mut rotations);
+    assert_eq!(found, steps(vec![begin()], vec![]));
 }
 
 #[test]
@@ -169,7 +209,7 @@ fn a_rotation_that_lost_its_target_before_any_move_is_dropped() {
 }
 
 #[test]
-fn a_rotation_with_a_move_or_a_live_target_is_kept() {
+fn a_rotation_with_a_move_or_an_open_entry_is_kept() {
     // The target is gone, but the move is worth remembering.
     let mut model = with_addresses(&[SOURCE]);
     add_accepted(&mut model, SOURCE, 1, 1);
@@ -177,10 +217,15 @@ fn a_rotation_with_a_move_or_a_live_target_is_kept() {
     let mut rotations = vec![rotation(1, SOURCE, TARGET, &[(1, Progress::Moved)])];
     let found = settle(&mut model, &mut rotations);
     assert_eq!(found, steps(vec![end()], vec![]));
-    // Cancelled by the user while its target is there.
+    // One entry is cancelled now, another is still open.
     let mut model = one_contact();
-    let mut rotations = vec![rotation(1, SOURCE, TARGET, &[(1, Progress::Cancelled)])];
-    assert_eq!(settle(&mut model, &mut rotations), Steps::default());
+    set_trust(&mut model, 1, TrustState::Blocked);
+    add_accepted(&mut model, SOURCE, 2, 2);
+    redirect(&mut model, 2);
+    let entries = [(1, Progress::Offered), (2, Progress::Offered)];
+    let mut rotations = vec![rotation(1, SOURCE, TARGET, &entries)];
+    let found = settle(&mut model, &mut rotations);
+    assert_eq!(found, steps(vec![], vec![cancel(1, &[1])]));
 }
 
 #[test]
@@ -197,17 +242,26 @@ fn a_removed_source_cancels_what_is_open_and_forgets() {
 }
 
 #[test]
-fn a_move_that_the_model_would_refuse_is_not_made() {
+fn a_move_that_the_model_would_refuse_is_shown_and_not_made() {
     let mut taken = one_contact();
     add_accepted(&mut taken, TARGET, 9, 1);
     let mut full = one_contact();
     for index in 0..256 {
         add_pending(&mut full, TARGET, 100 + index, 100 + index);
     }
-    for mut model in [taken, full] {
+    let cases = [
+        (taken, MoveRefusal::KeyTaken),
+        (full, MoveRefusal::TargetFull),
+    ];
+    for (mut model, reason) in cases {
         redirect(&mut model, 1);
         let mut rotations = vec![rotation(1, SOURCE, TARGET, &[(1, Progress::Moved)])];
-        assert_eq!(settle(&mut model, &mut rotations), Steps::default());
+        // Shown at every run, with nothing to do.
+        for _ in 0..2 {
+            let found = settle(&mut model, &mut rotations);
+            assert!(found.is_empty());
+            assert_eq!(found.refused, refused(1, TARGET, reason));
+        }
     }
 }
 
@@ -225,7 +279,9 @@ fn two_records_of_one_key_do_not_both_move_to_one_address() {
         target: at(THIRD),
     };
     let found = settle(&mut model, &mut rotations);
-    assert_eq!(found, steps(vec![begin(), to_third], vec![]));
+    assert_eq!(found.commands, vec![begin(), to_third]);
+    assert_eq!(found.calls, vec![]);
+    assert_eq!(found.refused, refused(2, THIRD, MoveRefusal::KeyTaken));
 }
 
 /// Contact 1 took key 2 while it was offered the move of key 1.
@@ -245,8 +301,12 @@ fn a_contact_that_changed_its_key_is_offered_again() {
         for progress in [Progress::Planned, Progress::Offered] {
             let mut model = changed_key(redirected);
             let mut rotations = vec![rotation(1, SOURCE, TARGET, &[(1, progress)])];
-            let found = settle(&mut model, &mut rotations);
+            let found = run(&mut model, &mut rotations);
             assert_eq!(found, steps(commands.clone(), vec![reoffer(1)]));
+            // The replaced rotation gives its journal place back.
+            let found = settle(&mut model, &mut rotations);
+            assert_eq!(found, steps(vec![], vec![forget(1)]));
+            assert_eq!(rotations.len(), 1);
         }
     }
     // An offer of the current key that ran out is made again, too.
@@ -255,8 +315,20 @@ fn a_contact_that_changed_its_key_is_offered_again() {
         rotation(1, SOURCE, TARGET, &[(1, Progress::Offered)]),
         rotation(2, SOURCE, TARGET, &[(2, Progress::WindowClosed)]),
     ];
-    let found = settle(&mut model, &mut rotations);
+    let found = run(&mut model, &mut rotations);
     assert_eq!(found, steps(vec![], vec![reoffer(1)]));
+    let found = settle(&mut model, &mut rotations);
+    assert_eq!(found, steps(vec![], vec![forget(1)]));
+    // One that was never made is cancelled and forgotten before the new one.
+    let mut model = changed_key(true);
+    let mut rotations = vec![
+        rotation(1, SOURCE, TARGET, &[(1, Progress::Offered)]),
+        rotation(2, SOURCE, TARGET, &[(2, Progress::Planned)]),
+    ];
+    rotations[1].lapsed = true;
+    let found = run(&mut model, &mut rotations);
+    let calls = vec![cancel(2, &[2]), forget(2), reoffer(1)];
+    assert_eq!(found, steps(vec![], calls));
 }
 
 #[test]
@@ -275,7 +347,8 @@ fn a_stale_offer_is_cancelled_once_the_current_key_is_covered() {
             rotation(2, SOURCE, TARGET, &[(2, current)]),
         ];
         let found = settle(&mut model, &mut rotations);
-        assert_eq!(found, steps(commands, vec![cancel(1, &[1])]), "{current:?}");
+        let calls = vec![cancel(1, &[1]), forget(1)];
+        assert_eq!(found, steps(commands, calls), "{current:?}");
     }
 }
 
@@ -287,7 +360,8 @@ fn a_move_accepted_while_the_new_offer_is_open_moves_and_cancels_it() {
         rotation(2, SOURCE, TARGET, &[(2, Progress::Offered)]),
     ];
     let found = settle(&mut model, &mut rotations);
-    assert_eq!(found, steps(vec![moved()], vec![cancel(2, &[2])]));
+    let calls = vec![cancel(2, &[2]), forget(2)];
+    assert_eq!(found, steps(vec![moved()], calls));
 }
 
 #[test]
