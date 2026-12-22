@@ -13,6 +13,7 @@
 //! paused or not yet serving a follow waits for it to open.
 
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use shaar::{PeerKey, RotationFailure, SdkError, ServingState, VerifiedRotation};
 use tokio::time::Instant;
@@ -26,7 +27,8 @@ use crate::core::rotation::{Progress, RotationId, check_target};
 use crate::core::state::{AddressId, Command, RunState};
 use crate::runtime::net::Host;
 
-/// Failed attempts in a row after which only a new signal tries again.
+/// Failed attempts in a row after which a follow with no saved offer waits for a new signal,
+/// and the user is told of one that has a saved offer.
 const MAX_ATTEMPTS: u32 = 10;
 /// Most refusals remembered, so that each is told once in a run.
 const MAX_REFUSED: usize = 256;
@@ -484,8 +486,7 @@ impl<E: Env> Owner<E> {
         }
     }
 
-    /// An attempt failed: repeated at once if signalled meanwhile, else after a pause. With
-    /// the retries spent the user is told, and a saved offer stays for a later dial to take up.
+    /// An attempt failed: repeated at once if signalled meanwhile, else after a pause.
     fn follow_failed(&mut self, contact: ContactId) {
         let Some(follow) = self.follows.under_way.get_mut(&contact) else {
             return;
@@ -495,14 +496,20 @@ impl<E: Env> Owner<E> {
             follow.attempts = 0;
             return self.try_follow(contact);
         }
-        if follow.attempts >= MAX_ATTEMPTS {
-            let saved = self.model.contact(contact).and_then(Contact::offered);
-            if let Some(offered) = saved {
-                self.tell_once(contact, offered.target, FollowResult::Failed);
-            }
-            return self.drop_follow(contact);
+        let attempts = follow.attempts;
+        let saved = self.model.contact(contact).and_then(Contact::offered);
+        let target = saved.map(|offered| offered.target);
+        if attempts >= MAX_ATTEMPTS
+            && let Some(target) = target
+        {
+            self.tell_once(contact, target, FollowResult::Failed);
         }
-        follow.due = Some(Instant::now() + retry_delay(follow.attempts.saturating_sub(1)));
+        let Some(pause) = next_attempt(attempts, target.is_some()) else {
+            return self.drop_follow(contact);
+        };
+        if let Some(follow) = self.follows.under_way.get_mut(&contact) {
+            follow.due = Some(Instant::now() + pause);
+        }
     }
 
     /// Nothing is left to do, unless signalled meanwhile.
@@ -527,5 +534,27 @@ impl<E: Env> Owner<E> {
 
     fn drop_follow(&mut self, contact: ContactId) {
         self.follows.under_way.remove(&contact);
+    }
+}
+
+/// The pause before the attempt that follows `attempts` failed ones; `None` when only a new
+/// signal tries again. A saved offer is asked about for as long as the program runs: the other
+/// side may have moved this contact already, and then nothing else brings it here.
+fn next_attempt(attempts: u32, saved_offer: bool) -> Option<Duration> {
+    (saved_offer || attempts < MAX_ATTEMPTS).then(|| retry_delay(attempts.saturating_sub(1)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::proto::{RETRY_FIRST, RETRY_MAX};
+
+    #[test]
+    fn a_saved_offer_is_still_asked_about_after_the_retries_are_spent() {
+        assert_eq!(next_attempt(1, false), Some(RETRY_FIRST));
+        assert_eq!(next_attempt(MAX_ATTEMPTS - 1, false), Some(RETRY_MAX));
+        assert_eq!(next_attempt(MAX_ATTEMPTS, false), None);
+        assert_eq!(next_attempt(MAX_ATTEMPTS, true), Some(RETRY_MAX));
+        assert_eq!(next_attempt(u32::MAX, true), Some(RETRY_MAX));
     }
 }
