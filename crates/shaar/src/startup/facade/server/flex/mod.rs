@@ -6,6 +6,7 @@
 //! domain never verifies under another. Signing happens inside `Identity`;
 //! the seed never leaves it.
 
+pub(in crate::startup::facade) mod access;
 pub(in crate::startup::facade) mod control;
 mod planner;
 mod rotation;
@@ -14,6 +15,8 @@ mod tests;
 
 use crate::identity::{Identity, PeerKey};
 
+pub use crate::network::KeyAccess;
+pub use access::{AccessError, SessionClose};
 pub use control::{ControlError, PublicationFailure, ServerControl, ServerEvent, ServingState};
 pub use planner::{
     Contact, ContactState, Grouping, PlanError, RotationBounds, RotationGroup, RotationPlan,

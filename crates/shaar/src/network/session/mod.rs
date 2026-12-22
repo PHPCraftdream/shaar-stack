@@ -8,6 +8,11 @@ use crate::identity::PeerKey;
 
 pub(crate) const ACCESS_DENIED: u32 = 1;
 
+mod lease;
+
+pub(in crate::network) use lease::Registry;
+pub(crate) use lease::SessionLease;
+
 /// Where a Session came from: the local endpoint key and the exact admission
 /// pool (Arc allocation identity) that accepted it. Built only by the network
 /// constructors at the real accept/connect sites; no public constructor.
@@ -38,6 +43,10 @@ impl Origin {
 /// Fully handshaken peer. Not Clone; drop requests immediate close, not async drain.
 /// The endpoint owns the separate drain/UDP shutdown boundary.
 pub struct Session {
+    /// The live-table registration of this session, attached by the Server
+    /// ingress. It drops BEFORE the admission permit below it, so the
+    /// registry never holds an entry whose permit was already released.
+    pub(super) lease: Option<SessionLease>,
     pub(super) connection: Connection,
     pub(super) streams: tokio::sync::Semaphore,
     pub(super) _admission: AdmissionPermit,
@@ -65,6 +74,24 @@ impl Session {
     /// whose constructor did not record it.
     pub(crate) fn accepted_by(&self) -> Option<Origin> {
         self.origin
+    }
+
+    /// A clone of the connection handle the live-session registry holds to
+    /// close this session on a `CloseLive` removal.
+    pub(crate) fn close_handle(&self) -> Connection {
+        self.connection.clone()
+    }
+
+    /// Whether a removal of the peer's key closed this session. The local close
+    /// looks like a lost path to the serve loop; this tells them apart.
+    pub(crate) fn is_revoked(&self) -> bool {
+        self.lease.as_ref().is_some_and(SessionLease::is_revoked)
+    }
+
+    /// Attaches the live-table registration when the ingress admits this
+    /// session; dropping the session unregisters it.
+    pub(crate) fn attach_lease(&mut self, lease: SessionLease) {
+        self.lease = Some(lease);
     }
 
     /// How long ago a hit session was established; `None` for every other session.

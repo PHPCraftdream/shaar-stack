@@ -133,7 +133,9 @@ impl Ingress {
     /// this Server's own key and this Server's one admission pool, and its peer must be an
     /// allowed key other than this Server's own key. The live-session bound is the permit
     /// the session owns from that pool, so no count is compared here. A closed
-    /// admission gate refuses after the allowlist check.
+    /// admission gate refuses after the allowlist check. The registration in
+    /// [`Self::admit`] re-checks the live table under the same write lock as
+    /// every mutation.
     pub(in crate::startup) fn decision(
         &self,
         origin: Option<Origin>,
@@ -160,20 +162,34 @@ impl Ingress {
         Ok(())
     }
 
-    /// Makes the [`AdmittedSession`] only after the check passes; a refused
-    /// session comes back owned, and dropping it is the terminal reject: the
-    /// connection closes, no service and no admitted event is reached.
+    /// Makes the [`AdmittedSession`] only after the check passes and the
+    /// session is registered in the SAME live table under its write lock: a
+    /// key removed or refused at that moment is refused here like an unknown
+    /// key, and a removal after this registration drains and closes the
+    /// session on `CloseLive`. A refused session comes back owned, and
+    /// dropping it is the terminal reject: the connection closes, no service
+    /// and no admitted event is reached.
     #[expect(
         clippy::result_large_err,
         reason = "a refused session comes back owned for its terminal reject"
     )]
     pub(in crate::startup) fn admit(
         &self,
-        session: Session,
+        mut session: Session,
     ) -> Result<AdmittedSession, (Session, Rejection)> {
-        match self.decision(session.accepted_by(), session.peer_id()) {
-            Ok(()) => Ok(AdmittedSession { session }),
-            Err(rejection) => Err((session, rejection)),
+        let peer = session.peer_id();
+        if let Err(rejection) = self.decision(session.accepted_by(), peer) {
+            return Err((session, rejection));
+        }
+        let handle = session.close_handle();
+        match self.allowed.register(peer, handle) {
+            Ok(lease) => {
+                session.attach_lease(lease);
+                Ok(AdmittedSession { session })
+            }
+            // The key left the table between the check and the registration
+            // (a removal or a refusal): the same rejection as an unknown key.
+            Err(_) => Err((session, Rejection::NotAllowlisted)),
         }
     }
 }
