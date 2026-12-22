@@ -36,7 +36,7 @@ fn echo(tag: u16, allowed: &[u16]) -> ServerBuilder {
         })
 }
 
-async fn started(builder: ServerBuilder) -> RunningServer {
+pub(super) async fn started(builder: ServerBuilder) -> RunningServer {
     let server = builder.build().expect("the Server builds");
     timeout(WAIT, server.start())
         .await
@@ -80,7 +80,7 @@ async fn served(peer: &Peer, server: &RunningServer) -> bool {
     reply == b"ping"
 }
 
-fn host_server(server: &RunningServer) -> TargetServer {
+pub(super) fn host_server(server: &RunningServer) -> TargetServer {
     TargetServer {
         key: server.address(),
         control: server.control(),
@@ -106,7 +106,7 @@ async fn moves(peer: &Peer, home: &RunningServer, target: &RunningServer) {
     .expect("accepted");
 }
 
-async fn stop(server: RunningServer) {
+pub(super) async fn stop(server: RunningServer) {
     timeout(WAIT, server.shutdown())
         .await
         .expect("the Server stops in time")
