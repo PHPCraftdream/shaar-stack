@@ -1,8 +1,11 @@
 //! Contacts by bridge texts: what the list shows and which keys a host admits. `admission`
 //! covers when a host is told, `preview` the rotation preview, `rotation` the rotation seam
-//! and the sealed journal behind it, `share` codes and pictures.
+//! and the sealed journal behind it, `share` codes and pictures, `moves` a key change of the
+//! running program and `crashes` what a run finds after one that broke off.
 
 mod admission;
+mod crashes;
+mod moves;
 mod preview;
 mod rotation;
 mod share;

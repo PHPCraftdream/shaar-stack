@@ -1,12 +1,14 @@
 //! Byte-exact round trips of every command and event, and script escaping.
 
 use crate::bridge::{
-    Action, AddressId, AddressState, AddressView, AddressesView, Command, ContactId, ContactState,
-    ContactView, ContactsView, ConversationPage, DisplayName, ErrorCode, Event, EventBody,
-    Fingerprint, Grouping, MessageDirection, MessageId, MessageState, MessageStateView,
-    MessageText, MessageView, RequestId, RotationGroupView, RotationPreviewView,
-    RotationTargetCode, RotationWarning, ShareCodeText, ShareCodeView, ShareImportedView,
-    decode_command, decode_event, encode_command, encode_event, escape_for_script,
+    Action, AddressId, AddressState, AddressView, AddressesView, Command, ContactId,
+    ContactMovedView, ContactState, ContactView, ContactsView, ConversationPage, DisplayName,
+    ErrorCode, Event, EventBody, Fingerprint, Grouping, MessageDirection, MessageId, MessageState,
+    MessageStateView, MessageText, MessageView, RequestId, RotationGroupStateView,
+    RotationGroupView, RotationId, RotationMemberView, RotationPreviewView, RotationProgress,
+    RotationStateView, RotationTargetCode, RotationWarning, RotationsView, ShareCodeText,
+    ShareCodeView, ShareImportedView, decode_command, decode_event, encode_command, encode_event,
+    escape_for_script,
 };
 
 fn request_id() -> RequestId {
@@ -263,6 +265,17 @@ fn round_trips_every_command_byte_exact() {
             },
             r#"{"id":"r1","cmd":"rotation_preview","address_id":"a1","chosen":["c1","c2"],"grouping":{"kind":"partition","groups":[["c1"],["c2"]]}}"#,
         ),
+        (
+            Command {
+                request_id: request_id(),
+                action: Action::RotationStart {
+                    address_id: address_id(),
+                    chosen: vec![contact_id()],
+                    grouping: Grouping::PerContact,
+                },
+            },
+            r#"{"id":"r1","cmd":"rotation_start","address_id":"a1","chosen":["c1"],"grouping":{"kind":"per_contact"}}"#,
+        ),
     ];
     for (command, expected) in cases {
         let encoded = encode_command(&command).unwrap();
@@ -391,6 +404,57 @@ fn round_trips_every_event_byte_exact() {
 }
 
 #[test]
+fn round_trips_the_events_of_a_key_change() {
+    let member = |progress| RotationMemberView {
+        contact_id: contact_id(),
+        name: DisplayName::new("Bob").unwrap(),
+        progress,
+    };
+    let rotations = RotationsView {
+        items: vec![RotationStateView {
+            rotation_id: RotationId::new("0a").unwrap(),
+            address_id: address_id(),
+            window_end: 7,
+            source_state: AddressState::Paused,
+            groups: vec![RotationGroupStateView {
+                address_id: AddressId::new("a2").unwrap(),
+                state: AddressState::Starting,
+                contacts: vec![
+                    member(RotationProgress::Planned),
+                    member(RotationProgress::MovedCut),
+                ],
+            }],
+        }],
+    };
+    let cases = [
+        (
+            Event::push(EventBody::Rotations(rotations)),
+            r#"{"type":"rotations","items":[{"rotation_id":"0a","address_id":"a1","window_end":"7","source_state":"paused","groups":[{"address_id":"a2","state":"starting","contacts":[{"contact_id":"c1","name":"Bob","progress":"planned"},{"contact_id":"c1","name":"Bob","progress":"moved_cut"}]}]}]}"#,
+        ),
+        (
+            Event::answer(
+                request_id(),
+                EventBody::Rotations(RotationsView { items: Vec::new() }),
+            ),
+            r#"{"id":"r1","type":"rotations","items":[]}"#,
+        ),
+        (
+            Event::push(EventBody::ContactMoved(ContactMovedView {
+                from_address_id: address_id(),
+                to_address_id: AddressId::new("a2").unwrap(),
+                contact_id: contact_id(),
+            })),
+            r#"{"type":"contact_moved","from_address_id":"a1","to_address_id":"a2","contact_id":"c1"}"#,
+        ),
+    ];
+    for (event, expected) in cases {
+        let encoded = encode_event(&event).unwrap();
+        assert_eq!(encoded, expected);
+        assert_eq!(decode_event(expected).unwrap(), event);
+    }
+}
+
+#[test]
 fn round_trips_every_message_state_of_the_update_event() {
     let states = [
         (MessageState::Queued, "queued"),
@@ -422,6 +486,7 @@ fn round_trips_the_codes_of_the_runtime() {
         (ErrorCode::DuplicateContact, "duplicate_contact"),
         (ErrorCode::ContactNotAccepted, "contact_not_accepted"),
         (ErrorCode::StartFailed, "start_failed"),
+        (ErrorCode::TooManyRunning, "too_many_running"),
     ];
     for (code, text) in codes {
         let answered = format!(r#"{{"id":"r1","type":"error","code":"{text}"}}"#);

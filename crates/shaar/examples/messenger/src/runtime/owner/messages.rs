@@ -36,6 +36,11 @@ impl<C: Clock> MessagesState<C> {
     /// Takes what a loaded model fixes.
     pub(super) fn load(&mut self, _model: &Model) {}
 
+    /// The wall clock, in Unix seconds.
+    pub(super) fn now(&self) -> u64 {
+        self.clock.unix_seconds()
+    }
+
     /// Drops what is kept for a removed contact.
     pub(super) fn forget(&mut self, contact: ContactId) {
         self.receipts.remove(&contact);
@@ -170,6 +175,8 @@ impl<E: Env> Owner<E> {
         let revision = self.revision;
         let ticket = self.output.park(ticket);
         self.after_durable(revision, move |owner: &mut Self, saved| {
+            // A key change may have moved the contact meanwhile.
+            let chat = owner.model.contact(chat.1).map_or(chat, chat_of);
             if !saved {
                 if new {
                     // Never to be sent: failed in memory, since nothing more is saved.

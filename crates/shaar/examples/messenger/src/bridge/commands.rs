@@ -104,6 +104,12 @@ pub enum Action {
         chosen: Vec<ContactId>,
         grouping: Grouping,
     },
+    /// Make the new keys of a selective rotation and offer them to the chosen contacts.
+    RotationStart {
+        address_id: AddressId,
+        chosen: Vec<ContactId>,
+        grouping: Grouping,
+    },
 }
 
 /// How a rotation preview groups the chosen contacts.
@@ -268,6 +274,16 @@ impl Serialize for Command {
                 map.serialize_entry("chosen", chosen)?;
                 map.serialize_entry("grouping", grouping)?;
             }
+            Action::RotationStart {
+                address_id,
+                chosen,
+                grouping,
+            } => {
+                map.serialize_entry("cmd", "rotation_start")?;
+                map.serialize_entry("address_id", address_id)?;
+                map.serialize_entry("chosen", chosen)?;
+                map.serialize_entry("grouping", grouping)?;
+            }
         }
         map.end()
     }
@@ -407,11 +423,16 @@ pub(crate) fn command_from_wire(value: WireValue) -> Result<Command, ErrorCode> 
             }
         }
         "rotation_preview" => {
-            fields.deny_unknown(&["address_id", "chosen", "grouping"])?;
-            let address_id = take_address_id(&mut fields)?;
-            let chosen = take_chosen(&mut fields)?;
-            let grouping = grouping_from_fields(fields.take_object("grouping")?)?;
+            let (address_id, chosen, grouping) = take_choice(&mut fields)?;
             Action::RotationPreview {
+                address_id,
+                chosen,
+                grouping,
+            }
+        }
+        "rotation_start" => {
+            let (address_id, chosen, grouping) = take_choice(&mut fields)?;
+            Action::RotationStart {
                 address_id,
                 chosen,
                 grouping,
@@ -420,6 +441,15 @@ pub(crate) fn command_from_wire(value: WireValue) -> Result<Command, ErrorCode> 
         _ => return Err(ErrorCode::UnknownCommand),
     };
     Ok(Command { request_id, action })
+}
+
+/// The address, contacts and grouping of a rotation command.
+fn take_choice(fields: &mut Fields) -> Result<(AddressId, Vec<ContactId>, Grouping), ErrorCode> {
+    fields.deny_unknown(&["address_id", "chosen", "grouping"])?;
+    let address_id = take_address_id(fields)?;
+    let chosen = take_chosen(fields)?;
+    let grouping = grouping_from_fields(fields.take_object("grouping")?)?;
+    Ok((address_id, chosen, grouping))
 }
 
 fn take_address_id(fields: &mut Fields) -> Result<AddressId, ErrorCode> {
@@ -512,6 +542,9 @@ fn grouping_from_fields(mut fields: Fields) -> Result<Grouping, ErrorCode> {
 pub(crate) fn validate_action(action: &Action) -> Result<(), ErrorCode> {
     let (chosen, grouping) = match action {
         Action::RotationPreview {
+            chosen, grouping, ..
+        }
+        | Action::RotationStart {
             chosen, grouping, ..
         } => (chosen, grouping),
         Action::SendText { message_id: id, .. }

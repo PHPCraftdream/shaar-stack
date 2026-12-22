@@ -5,7 +5,9 @@
 
 mod hosts;
 
-use std::collections::HashMap;
+pub(super) use hosts::MAX_LIVE_ADDRESSES;
+
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use shaar::PeerKey;
@@ -42,12 +44,14 @@ enum Stage<H> {
 /// What the owner keeps about its addresses beside the model.
 pub(super) struct Lifecycle<N: Net> {
     /// The id of the next new address, above every id used in this run.
-    next_id: u64,
+    pub(super) next_id: u64,
     /// Keys being made for addresses that are not yet in the model.
-    creating: usize,
+    pub(super) creating: usize,
     pub(super) net: Arc<N>,
     /// The host of every address that is up.
     pub(super) hosts: HashMap<AddressId, Arc<N::Host>>,
+    /// The keys each up host was given to admit and has not lost since.
+    pub(super) given: HashMap<AddressId, BTreeSet<PeerKey>>,
     /// Every address that is not down.
     live: HashMap<AddressId, Live<N::Host>>,
     /// Starts made so far.
@@ -64,11 +68,17 @@ impl<N: Net> Lifecycle<N> {
             creating: 0,
             net: Arc::new(net),
             hosts: HashMap::new(),
+            given: HashMap::new(),
             live: HashMap::new(),
             starts: 0,
             toggles: 0,
             inbound,
         }
+    }
+
+    /// How many addresses are starting, up or stopping.
+    pub(super) fn live_count(&self) -> usize {
+        self.live.len()
     }
 
     pub(super) fn load(&mut self, model: &Model) {
@@ -196,6 +206,8 @@ impl<E: Env> Owner<E> {
             self.forget_talk(contact);
         }
         self.output.reply(ticket, Reply::Addresses);
+        // Its rotations end, and its keys leave the hosts that were to take its contacts.
+        self.rotations_changed();
         if let Some(key_label) = key_label {
             self.after_durable(revision, move |owner: &mut Self, saved| {
                 if saved {
@@ -205,7 +217,7 @@ impl<E: Env> Owner<E> {
         }
     }
 
-    fn delete_key(&mut self, key_label: KeyLabel) {
+    pub(super) fn delete_key(&mut self, key_label: KeyLabel) {
         let keys = Arc::clone(&self.keys);
         self.spawn(
             async move { KeyStore::delete(keys.as_ref(), &key_label).await },

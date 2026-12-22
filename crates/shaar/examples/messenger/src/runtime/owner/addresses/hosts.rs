@@ -1,14 +1,12 @@
 //! The hosts of the addresses. One is started, toggled and joined on spawned calls: the owner
 //! awaits none of them.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use shaar::identity::Identity;
-use shaar::{AccessError, AllowList, ControlError, PeerKey, SdkError, ServingState};
+use shaar::{AllowList, ControlError, SdkError, ServingState};
 use tokio::sync::watch;
 
-use super::super::contacts::admitted_keys;
 use super::super::output::{Reply, Ticket};
 use super::super::{Env, Owner};
 use super::{Live, Stage};
@@ -18,7 +16,7 @@ use crate::runtime::data::{Journal, KeyStore, StoreError};
 use crate::runtime::net::{Host, Inbox, Net};
 
 /// Most addresses that are starting, up or stopping at one time.
-const MAX_LIVE_ADDRESSES: usize = 8;
+pub(in crate::runtime::owner) const MAX_LIVE_ADDRESSES: usize = 8;
 
 impl<E: Env> Owner<E> {
     pub(in crate::runtime::owner) fn start_address(
@@ -98,10 +96,15 @@ impl<E: Env> Owner<E> {
             .map(|found| found.id())
             .collect();
         for address in left {
-            match self.start_admission(address) {
-                Ok(()) => self.launch_host(address),
-                Err(code) => self.refuse_start(address, code),
-            }
+            self.launch(address);
+        }
+    }
+
+    /// Starts the host of an address that is down and wanted up.
+    pub(in crate::runtime::owner) fn launch(&mut self, address: AddressId) {
+        match self.start_admission(address) {
+            Ok(()) => self.launch_host(address),
+            Err(code) => self.refuse_start(address, code),
         }
     }
 
@@ -154,7 +157,7 @@ impl<E: Env> Owner<E> {
 
     /// What a host of `address` admits now.
     fn admitted_list(&self, address: AddressId) -> Result<AllowList, ErrorCode> {
-        let admitted = AllowList::new(admitted_keys(&self.model, address))
+        let admitted = AllowList::new(self.admitted(address))
             .map_err(|error| ErrorCode::from(&SdkError::AllowList(error)))?;
         if admitted.len() > self.lifecycle.net.key_capacity() {
             return Err(ErrorCode::LimitExceeded);
@@ -326,6 +329,7 @@ impl<E: Env> Owner<E> {
         if host.is_some_and(|host| *host.status().borrow() == ServingState::Serving) {
             self.show_serving(address, ServingState::Serving);
             self.wake_address(address);
+            self.advance_address(address);
         }
     }
 
@@ -335,52 +339,6 @@ impl<E: Env> Owner<E> {
         self.set_wanted(address, RunState::Stopped);
         self.show_serving(address, ServingState::Stopped);
         self.output.error(code);
-    }
-
-    /// Brings a new host in line with contacts that changed while it started: a key that is
-    /// no longer accepted goes at once, a new one is admitted once that is saved.
-    pub(in crate::runtime::owner) fn reconcile_admitted(
-        &mut self,
-        address: AddressId,
-        admitted: &AllowList,
-    ) {
-        let Some(host) = self.lifecycle.hosts.get(&address) else {
-            return;
-        };
-        let accepted: HashSet<PeerKey> = admitted_keys(&self.model, address).collect();
-        // A key whose accept is not saved goes too: that accept admits it once it is.
-        let saved = self.saved_keys(address);
-        for &key in admitted.keys() {
-            if !saved.contains(&key) {
-                // It fails only on a host that admits nobody any more.
-                let _ = host.remove(key);
-            }
-        }
-        let added: Vec<PeerKey> = accepted
-            .into_iter()
-            .filter(|key| !admitted.contains(key))
-            .collect();
-        if !added.is_empty() {
-            self.after_durable(self.revision, move |owner: &mut Self, saved| {
-                if saved {
-                    owner.admit_added(address, added);
-                }
-            });
-        }
-    }
-
-    fn admit_added(&mut self, address: AddressId, added: Vec<PeerKey>) {
-        let Some(host) = self.lifecycle.hosts.get(&address) else {
-            return;
-        };
-        let accepted = self.saved_keys(address);
-        for key in added.into_iter().filter(|key| accepted.contains(key)) {
-            match host.allow(key) {
-                // The end of a host is reported by its watcher.
-                Ok(()) | Err(AccessError::Closed) => {}
-                Err(error) => self.output.error((&error).into()),
-            }
-        }
     }
 
     /// Pauses or resumes an up address, one call at a time.
@@ -465,6 +423,9 @@ impl<E: Env> Owner<E> {
             if starting && !pause {
                 self.wake_address(address);
             }
+            if !pause && serving == ServingState::Serving {
+                self.advance_address(address);
+            }
         }
     }
 
@@ -489,6 +450,7 @@ impl<E: Env> Owner<E> {
         let Some(host) = self.lifecycle.hosts.remove(&address) else {
             return;
         };
+        self.lifecycle.given.remove(&address);
         if let Some(live) = self.lifecycle.live.get_mut(&address) {
             live.stage = Stage::Stopping {
                 host: Some(host),

@@ -174,6 +174,7 @@ export const ru = {
   'error.several_addresses': 'На картинке несколько адресов.',
   'error.picture_too_large': 'Картинка слишком большая.',
   'error.rotation_refused': 'План смены ключей отклонён.',
+  'error.too_many_running': 'Запущено слишком много адресов. Остановите один или объедините контакты в группы.',
   'error.unsupported': 'Это пока не поддерживается.',
   'error.internal': 'В ядре произошла ошибка.',
   'error.timeout': 'Ответ не пришёл вовремя.',

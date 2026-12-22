@@ -29,18 +29,18 @@ use crate::store::Store;
 use crate::store::disk::RealDisk;
 use crate::store::journal::FileJournal;
 
-const WINDOW: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-const COST: KeyCost = KeyCost {
+pub(super) const WINDOW: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+pub(super) const COST: KeyCost = KeyCost {
     memory_kib: 8,
     passes: 1,
     lanes: 1,
 };
 
 /// A folder of one case, removed at its end.
-struct Folder(PathBuf);
+pub(super) struct Folder(pub(super) PathBuf);
 
 impl Folder {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let number = NEXT.fetch_add(1, Ordering::Relaxed);
         let name = format!("shaar-messenger-rotation-{}-{number}", std::process::id());
@@ -50,15 +50,15 @@ impl Folder {
         Self(path)
     }
 
-    fn state(&self) -> PathBuf {
+    pub(super) fn state(&self) -> PathBuf {
         self.0.join("state")
     }
 
-    fn made(&self) -> Store<RealDisk> {
+    pub(super) fn made(&self) -> Store<RealDisk> {
         Store::create(RealDisk::new(self.state()), None, COST).expect("the store is made")
     }
 
-    fn reopened(&self) -> Store<RealDisk> {
+    pub(super) fn reopened(&self) -> Store<RealDisk> {
         Store::unlock(RealDisk::new(self.state()), None).expect("the state folder is free")
     }
 }
@@ -70,13 +70,13 @@ impl Drop for Folder {
 }
 
 /// A network with the rotation journal of `store`, and the journal's file.
-fn net_over(store: &Store<RealDisk>, directory: &Directory) -> (SdkNet, PathBuf) {
+pub(super) fn net_over(store: &Store<RealDisk>, directory: &Directory) -> (SdkNet, PathBuf) {
     let (file, seal) = store.rotation_journal().expect("the state folder is there");
     let net = SdkNet::direct(directory.clone()).with_rotations(file.clone(), seal);
     (net, file)
 }
 
-async fn opened(net: &SdkNet) -> Rotations {
+pub(super) async fn opened(net: &SdkNet) -> Rotations {
     within(net.open_rotations())
         .await
         .expect("the network keeps a journal")
@@ -84,7 +84,7 @@ async fn opened(net: &SdkNet) -> Rotations {
 }
 
 /// A contact of its own: a raw SDK `Peer`, not a host of the application.
-async fn raw_peer(case: u8, index: u8, knows: PeerKey) -> Peer {
+pub(super) async fn raw_peer(case: u8, index: u8, knows: PeerKey) -> Peer {
     let server = Server::builder(identity(case, index))
         .allow(AllowList::new([knows]).expect("the list is valid"))
         .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
@@ -94,18 +94,18 @@ async fn raw_peer(case: u8, index: u8, knows: PeerKey) -> Peer {
     within(Peer::start(server)).await.expect("the Peer starts")
 }
 
-async fn gone(mut peer: Peer) {
+pub(super) async fn gone(mut peer: Peer) {
     peer.request_stop();
     within(peer.wait()).await.expect("the Peer stops");
 }
 
-fn dialed(directory: &Directory, key: PeerKey) -> PeerTarget {
+pub(super) fn dialed(directory: &Directory, key: PeerKey) -> PeerTarget {
     let address = directory.get(key).expect("a started host has an address");
     PeerTarget::direct(key, address)
 }
 
 /// `contact` moves from `source` to the new key `target`.
-fn plan(source: PeerKey, contact: PeerKey, target: PeerKey) -> RotationPlan {
+pub(super) fn plan(source: PeerKey, contact: PeerKey, target: PeerKey) -> RotationPlan {
     let contacts = [Contact {
         key: contact,
         state: ContactState::Active,
@@ -130,7 +130,7 @@ fn progress(rotations: &Rotations) -> Vec<Progress> {
         .collect()
 }
 
-fn holds(bytes: &[u8], word: &[u8]) -> bool {
+pub(super) fn holds(bytes: &[u8], word: &[u8]) -> bool {
     bytes.windows(word.len()).any(|held| held == word)
 }
 
@@ -310,7 +310,7 @@ async fn a_stop_ends_the_wait_of_a_call_in_flight() {
 }
 
 /// A runtime on `net`; `App` speaks to it, its key store and journal are not these.
-fn app_of(handle: RuntimeHandle) -> App {
+pub(super) fn app_of(handle: RuntimeHandle) -> App {
     App {
         handle,
         keys: Arc::default(),
@@ -320,7 +320,7 @@ fn app_of(handle: RuntimeHandle) -> App {
 }
 
 /// Every event up to the first that satisfies `wanted`.
-async fn upto(app: &mut App, wanted: impl Fn(&EventBody) -> bool) -> Vec<EventBody> {
+pub(super) async fn upto(app: &mut App, wanted: impl Fn(&EventBody) -> bool) -> Vec<EventBody> {
     within(async {
         let mut seen = Vec::new();
         loop {
@@ -336,14 +336,14 @@ async fn upto(app: &mut App, wanted: impl Fn(&EventBody) -> bool) -> Vec<EventBo
     .await
 }
 
-fn serving(body: &EventBody) -> bool {
+pub(super) fn serving(body: &EventBody) -> bool {
     matches!(body, EventBody::Addresses(view) if !view.addresses.is_empty()
         && view.addresses.iter().all(|found| found.state == AddressState::Serving))
 }
 
 /// Makes and starts one address, and gives every event until it serves and for a quiet
 /// second after.
-async fn served(app: &mut App) -> Vec<EventBody> {
+pub(super) async fn served(app: &mut App) -> Vec<EventBody> {
     app.send(Action::PageReady);
     app.send(Action::AddressCreate {
         name: named("Home"),
@@ -359,7 +359,7 @@ async fn served(app: &mut App) -> Vec<EventBody> {
     seen
 }
 
-fn errors(seen: &[EventBody]) -> Vec<ErrorCode> {
+pub(super) fn errors(seen: &[EventBody]) -> Vec<ErrorCode> {
     seen.iter()
         .filter_map(|body| match body {
             EventBody::Error(code) => Some(*code),
@@ -411,7 +411,7 @@ impl<S: JournalSeal> JournalSeal for Marked<S> {
 }
 
 /// Whether the lock file of a rotation journal can be taken.
-fn free(lock_file: &Path) -> bool {
+pub(super) fn free(lock_file: &Path) -> bool {
     OpenOptions::new()
         .write(true)
         .open(lock_file)

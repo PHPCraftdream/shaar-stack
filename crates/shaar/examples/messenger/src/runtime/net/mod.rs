@@ -7,7 +7,8 @@
 mod rotation;
 mod sdk;
 
-pub use rotation::{KeyGroup, Progress, Rotation, RotationId, Rotations, ViewChanges};
+pub use crate::core::rotation::{Progress, RotationId};
+pub use rotation::{KeyGroup, Rotation, Rotations, ViewChanges};
 pub use sdk::{Directory, SdkHost, SdkNet};
 
 use std::future::Future;

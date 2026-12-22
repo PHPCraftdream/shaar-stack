@@ -75,6 +75,12 @@ pub struct RotationFacts {
 }
 
 impl RotationFacts {
+    /// Something is planned, or an offer is open.
+    pub fn unfinished(&self) -> bool {
+        let mut entries = self.groups.iter().flat_map(|group| &group.contacts);
+        entries.any(|&(_, progress)| progress.is_pending())
+    }
+
     /// Planned and past the window: the SDK neither offers nor closes such an entry, and
     /// holds its key as busy until it is cancelled.
     fn never_offered(&self, progress: Progress) -> bool {

@@ -1,24 +1,27 @@
-//! The contacts of the addresses, the keys their hosts admit, and the rotation preview.
+//! The contacts of the addresses and the keys their hosts admit. `rotation` keeps the key
+//! changes in line with the model, `start` previews and starts one.
 //!
-//! A host admits the keys of the accepted contacts of its address. A block or a removal cuts
-//! them at once and is answered when it is saved; an admission waits until the accept that
-//! is in force is saved.
+//! Whom a host admits is said by [`Admission`](crate::core::rotation::Admission): the accepted
+//! contacts of its address and those a key change brings to it or keeps on it. What a host
+//! must not admit any more goes at once, so a block or a removal is answered when it is
+//! saved; an admission waits until the accept that is in force is saved.
 
-use std::collections::{HashMap, HashSet};
+mod rotation;
+mod start;
 
-use shaar::{AccessError, PeerKey, RotationBounds, RotationRequest, RotationTarget, plan_rotation};
+pub(super) use rotation::KeyChanges;
+
+use std::collections::{BTreeSet, HashMap};
+
+use shaar::{AccessError, AllowList, PeerKey};
 
 use super::output::{Reply, Ticket};
 use super::{Env, Owner};
-use crate::bridge::{
-    self, ErrorCode, EventBody, Grouping, RotationGroupView, RotationPreviewView,
-    RotationTargetCode, RotationWarning, ShareCodeText,
-};
+use crate::bridge::{self, ErrorCode, ShareCodeText};
 use crate::core::DisplayName;
-use crate::core::contacts::{ContactId, ConversationId, TrustState};
+use crate::core::contacts::{Contact, ContactId, ConversationId, TrustState};
 use crate::core::state::{AddressId, Command, Model};
 use crate::runtime::data::{Record, Revision, StoreError};
-use crate::runtime::errors::preview;
 use crate::runtime::net::Host;
 
 /// What the owner keeps about contacts beside the model.
@@ -60,14 +63,6 @@ impl ContactsState {
             }
         }
     }
-}
-
-/// Every key a host of `address` admits.
-pub(super) fn admitted_keys(model: &Model, address: AddressId) -> impl Iterator<Item = PeerKey> {
-    model
-        .contacts_of(address)
-        .filter(|contact| contact.trust() == TrustState::Accepted)
-        .flat_map(|contact| contact.keys().keys().iter().copied())
 }
 
 impl<E: Env> Owner<E> {
@@ -122,23 +117,6 @@ impl<E: Env> Owner<E> {
     ) {
         let removed = self.removed(address, contact);
         self.answer_cut(ticket, removed);
-    }
-
-    /// Plans with the SDK's planner and changes nothing.
-    pub(super) fn preview_rotation(
-        &mut self,
-        ticket: Ticket,
-        address: &bridge::AddressId,
-        chosen: Vec<bridge::ContactId>,
-        grouping: Grouping,
-    ) {
-        match self.previewed(address, &chosen, grouping) {
-            Ok(view) => {
-                let body = EventBody::RotationPreview(view);
-                self.output.reply(ticket, Reply::Body(body));
-            }
-            Err(code) => self.output.fail(ticket, code),
-        }
     }
 
     fn answer_contacts(&mut self, ticket: Ticket, done: Result<AddressId, ErrorCode>) {
@@ -253,9 +231,7 @@ impl<E: Env> Owner<E> {
             .contact(contact)
             .filter(|found| found.trust() != TrustState::Accepted)
             .map_or(0, |found| found.keys().key_count());
-        if more > 0
-            && admitted_keys(&self.model, address).count() + more > self.contacts.key_capacity
-        {
+        if more > 0 && self.admitted(address).len() + more > self.contacts.key_capacity {
             return Err(ErrorCode::LimitExceeded);
         }
         let trust = TrustState::Accepted;
@@ -265,7 +241,7 @@ impl<E: Env> Owner<E> {
             .map_err(|error| ErrorCode::from(&error))?;
         if changes.is_empty() {
             // Nothing to wait for: an accept that still waits admits by itself.
-            self.admit_contact(address, contact);
+            self.admit_contact(contact);
         } else {
             let revision = self.commit();
             self.contacts.unsaved.insert(contact, revision);
@@ -273,19 +249,19 @@ impl<E: Env> Owner<E> {
                 // A block, a removal or a later accept may have taken its place.
                 if saved && owner.contacts.unsaved.get(&contact) == Some(&revision) {
                     owner.contacts.unsaved.remove(&contact);
-                    owner.admit_contact(address, contact);
+                    owner.admit_contact(contact);
                 }
             });
         }
         Ok(address)
     }
 
-    /// Admits a contact of `address` whose accept is saved, and has it dialed.
-    fn admit_contact(&mut self, address: AddressId, contact: ContactId) {
-        let found = self.model.contact(contact);
-        if !found.is_some_and(|found| found.address() == address) {
+    /// Admits a contact whose accept is saved, and has it dialed. It is taken where it is
+    /// now: a key change may have moved it since the accept.
+    fn admit_contact(&mut self, contact: ContactId) {
+        let Some(address) = self.model.contact(contact).map(Contact::address) else {
             return;
-        }
+        };
         let saved = self.saved_keys(address);
         let mut keys = self.keys_of(contact);
         keys.retain(|key| saved.contains(key));
@@ -293,17 +269,82 @@ impl<E: Env> Owner<E> {
             self.let_in(address, &keys);
             self.wake_talk(contact);
         }
+        // A key change may name it on other addresses too.
+        self.sync_hosts();
     }
 
-    /// The keys a running host of `address` may be given: those of the contacts whose accept
-    /// is saved.
-    pub(super) fn saved_keys(&self, address: AddressId) -> HashSet<PeerKey> {
-        self.model
-            .contacts_of(address)
-            .filter(|contact| contact.trust() == TrustState::Accepted)
-            .filter(|contact| !self.contacts.unsaved.contains_key(&contact.id()))
-            .flat_map(|contact| contact.keys().keys().iter().copied())
-            .collect()
+    /// Every key a host of `address` admits now.
+    pub(super) fn admitted(&self, address: AddressId) -> BTreeSet<PeerKey> {
+        let admission = self.changes.admission(&self.model);
+        admission.admitted(address, |_| true)
+    }
+
+    /// Of those, the keys a running host may be given: of contacts whose accept is saved.
+    fn saved_keys(&self, address: AddressId) -> BTreeSet<PeerKey> {
+        let admission = self.changes.admission(&self.model);
+        admission.admitted(address, |contact| !self.contacts.awaits_save(contact))
+    }
+
+    /// Brings a new host in line with what changed while it started.
+    pub(super) fn reconcile_admitted(&mut self, address: AddressId, started_with: &AllowList) {
+        let keys = started_with.keys().iter().copied().collect();
+        self.lifecycle.given.insert(address, keys);
+        self.sync(vec![address]);
+    }
+
+    /// Brings every up host in line, when there are key changes to follow.
+    pub(super) fn sync_hosts(&mut self) {
+        if self.changes.open() {
+            let up = self.lifecycle.hosts.keys().copied().collect();
+            self.sync(up);
+        }
+    }
+
+    /// What a host of `addresses` holds and should not goes at once; the rest it should hold
+    /// is admitted once that is saved.
+    fn sync(&mut self, addresses: Vec<AddressId>) {
+        let wanted: Vec<_> = {
+            let admission = self.changes.admission(&self.model);
+            addresses
+                .into_iter()
+                .map(|address| {
+                    let all = admission.admitted(address, |_| true);
+                    let saved =
+                        admission.admitted(address, |contact| !self.contacts.awaits_save(contact));
+                    (address, all, saved)
+                })
+                .collect()
+        };
+        for (address, all, saved) in wanted {
+            let Some(given) = self.lifecycle.given.get(&address) else {
+                continue;
+            };
+            // A key whose accept is not saved goes too: that accept admits it once it is.
+            let gone: Vec<PeerKey> = given
+                .iter()
+                .filter(|key| !saved.contains(key))
+                .copied()
+                .collect();
+            self.shut_out(address, &gone);
+            let given = self.lifecycle.given.get(&address);
+            let added: Vec<PeerKey> = all
+                .into_iter()
+                .filter(|key| given.is_none_or(|given| !given.contains(key)))
+                .collect();
+            if !added.is_empty() {
+                self.after_durable(self.revision, move |owner: &mut Self, saved| {
+                    if saved {
+                        owner.admit_added(address, added);
+                    }
+                });
+            }
+        }
+    }
+
+    fn admit_added(&mut self, address: AddressId, mut added: Vec<PeerKey>) {
+        let saved = self.saved_keys(address);
+        added.retain(|key| saved.contains(key));
+        self.let_in(address, &added);
     }
 
     /// The conversation and its outbox stay.
@@ -327,6 +368,7 @@ impl<E: Env> Owner<E> {
         if !changes.is_empty() {
             self.commit();
         }
+        self.rotations_changed();
         Ok(address)
     }
 
@@ -353,6 +395,7 @@ impl<E: Env> Owner<E> {
         let mut records = vec![Record::Model(self.model.snapshot())];
         records.extend(self.history.remove(conversation));
         self.append(records);
+        self.rotations_changed();
         Ok(address)
     }
 
@@ -373,10 +416,14 @@ impl<E: Env> Owner<E> {
         let Some(host) = self.lifecycle.hosts.get(&address) else {
             return;
         };
+        let given = self.lifecycle.given.entry(address).or_default();
         for &key in keys {
             match host.allow(key) {
+                Ok(()) => {
+                    given.insert(key);
+                }
                 // A closed host admits nobody: its successor starts from the model.
-                Ok(()) | Err(AccessError::Closed) => {}
+                Err(AccessError::Closed) => {}
                 Err(error) => self.output.error((&error).into()),
             }
         }
@@ -388,100 +435,14 @@ impl<E: Env> Owner<E> {
             return;
         };
         for &key in keys {
+            if let Some(given) = self.lifecycle.given.get_mut(&address) {
+                given.remove(&key);
+            }
             match host.remove(key) {
                 Ok(()) | Err(AccessError::Closed | AccessError::UnknownKey) => {}
                 Err(error) => self.output.error((&error).into()),
             }
         }
-    }
-
-    fn previewed(
-        &self,
-        address: &bridge::AddressId,
-        chosen: &[bridge::ContactId],
-        grouping: Grouping,
-    ) -> Result<RotationPreviewView, ErrorCode> {
-        let address = AddressId::try_from(address)?;
-        let Some(source) = self.model.address(address) else {
-            return Err(ErrorCode::UnknownAddress);
-        };
-        let ids = chosen
-            .iter()
-            .map(ContactId::try_from)
-            .collect::<Result<Vec<_>, _>>()?;
-        let input = self
-            .model
-            .rotation_input(address, &ids)
-            .map_err(|error| preview(&error))?;
-        let (grouping, count) = match grouping {
-            Grouping::OneNewKey => (shaar::Grouping::OneNewKey, 1),
-            Grouping::PerContact => (shaar::Grouping::PerContact, ids.len()),
-            Grouping::Partition(groups) => {
-                let groups = groups
-                    .iter()
-                    .map(|group| self.current_keys(address, group))
-                    .collect::<Result<Vec<_>, _>>()?;
-                let count = groups.len();
-                (shaar::Grouping::Partition(groups), count)
-            }
-        };
-        let targets = vec![RotationTarget::Fresh; count];
-        let request = RotationRequest {
-            source: source.key(),
-            contacts: input.contacts(),
-            chosen: input.chosen(),
-            grouping,
-            targets: &targets,
-            bounds: RotationBounds::DEFAULT,
-        };
-        let plan = plan_rotation(&request).map_err(|error| ErrorCode::from(&error))?;
-        let groups: Vec<RotationGroupView> = plan
-            .groups()
-            .iter()
-            .map(|group| RotationGroupView {
-                target: RotationTargetCode::Fresh,
-                contacts: group
-                    .contacts()
-                    .iter()
-                    .filter_map(|key| {
-                        let at = input.chosen().iter().position(|held| held == key)?;
-                        chosen.get(at).cloned()
-                    })
-                    .collect(),
-            })
-            .collect();
-        let mut warnings = Vec::new();
-        if groups.iter().any(|group| group.contacts.len() > 1) {
-            warnings.push(RotationWarning::SharedKey);
-        }
-        warnings.extend([
-            RotationWarning::OldKeyStaysValid,
-            RotationWarning::OfflineWindowSevenDays,
-        ]);
-        Ok(RotationPreviewView {
-            address_id: address.into(),
-            groups,
-            warnings,
-        })
-    }
-
-    /// The current keys of a group the page names.
-    fn current_keys(
-        &self,
-        address: AddressId,
-        group: &[bridge::ContactId],
-    ) -> Result<Vec<PeerKey>, ErrorCode> {
-        group
-            .iter()
-            .map(|member| {
-                let member = ContactId::try_from(member)?;
-                self.model
-                    .contact(member)
-                    .filter(|found| found.address() == address)
-                    .map(|found| found.keys().current())
-                    .ok_or(ErrorCode::UnknownContact)
-            })
-            .collect()
     }
 }
 
@@ -491,13 +452,14 @@ impl<E: Env> Owner<E> {
 pub(in crate::runtime) mod probe {
     use std::sync::Arc;
 
+    use shaar::identity::Identity;
     use shaar::{AllowList, PeerKey};
     use tokio::sync::{mpsc, watch};
 
     use super::super::{Owner, QrKeys};
     use crate::core::state::AddressId;
     use crate::runtime::data::{Journal, KeyStore, MemoryClock, MemoryPicker, Revision};
-    use crate::runtime::net::Net;
+    use crate::runtime::net::{Inbound, Net, Rotations};
 
     type Seams<N, K, J> = (N, K, J, MemoryPicker, MemoryClock);
 
@@ -541,9 +503,31 @@ pub(in crate::runtime) mod probe {
             self.settle()
         }
 
-        /// The keys a host of `address` would be started with now.
+        /// The keys a host of `address` would be started with now, its own contacts' only,
+        /// in the order of the list.
         pub(in crate::runtime) fn admitted_keys(&self, address: AddressId) -> Vec<PeerKey> {
-            super::admitted_keys(&self.owner.model, address).collect()
+            let admitted = self.owner.admitted(address);
+            let contacts = self.owner.model.contacts_of(address);
+            contacts
+                .flat_map(|contact| contact.keys().keys().iter().copied())
+                .filter(|key| admitted.contains(key))
+                .collect()
+        }
+
+        /// Gives the owner an open journal whose view it has not read yet.
+        pub(in crate::runtime) fn rotations(&mut self, rotations: Rotations) {
+            self.owner.changes.journal = Some(rotations);
+        }
+
+        /// The identity of an address whose host the case puts in place.
+        pub(in crate::runtime) fn identity(&mut self, address: AddressId, identity: Identity) {
+            self.owner.sessions.keep_identity(address, identity);
+        }
+
+        /// A stream that a host admitted.
+        pub(in crate::runtime) fn admit(&mut self, inbound: Inbound<N::Stream>) -> Vec<String> {
+            self.owner.admit(inbound);
+            self.settle()
         }
 
         /// Puts a host in place as if it had been up all along.

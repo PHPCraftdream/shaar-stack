@@ -20,41 +20,19 @@ use shaar::{
 };
 use tokio::sync::watch;
 
-/// The id of one rotation.
-pub type RotationId = [u8; 16];
+use crate::core::rotation::{GroupFacts, Progress, RotationFacts, RotationId};
 
-/// Where one contact of a rotation stands.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Progress {
-    /// Not offered yet.
-    Planned,
-    /// Offered and not accepted: it works on the old key.
-    Offered,
-    /// The window ended without an acceptance.
-    WindowClosed,
-    /// It accepted the move.
-    Moved,
-    /// Withdrawn: it stays on the old key.
-    Cancelled,
-    /// Removed from the old key while it was only offered.
-    Cut,
-    /// Removed from the old key after it had moved.
-    MovedCut,
-}
-
-impl Progress {
-    /// `None` for a state that this build does not know: such a contact is left out.
-    fn of(progress: ContactProgress) -> Option<Self> {
-        match progress {
-            ContactProgress::Planned => Some(Self::Planned),
-            ContactProgress::Offered => Some(Self::Offered),
-            ContactProgress::WindowClosed => Some(Self::WindowClosed),
-            ContactProgress::Moved => Some(Self::Moved),
-            ContactProgress::Cancelled => Some(Self::Cancelled),
-            ContactProgress::Cut => Some(Self::Cut),
-            ContactProgress::MovedCut => Some(Self::MovedCut),
-            _ => None,
-        }
+/// `None` for a state that this build does not know: such a contact is left out.
+fn progress_of(progress: ContactProgress) -> Option<Progress> {
+    match progress {
+        ContactProgress::Planned => Some(Progress::Planned),
+        ContactProgress::Offered => Some(Progress::Offered),
+        ContactProgress::WindowClosed => Some(Progress::WindowClosed),
+        ContactProgress::Moved => Some(Progress::Moved),
+        ContactProgress::Cancelled => Some(Progress::Cancelled),
+        ContactProgress::Cut => Some(Progress::Cut),
+        ContactProgress::MovedCut => Some(Progress::MovedCut),
+        _ => None,
     }
 }
 
@@ -99,6 +77,22 @@ pub struct Rotation {
     pub groups: Vec<KeyGroup>,
 }
 
+impl Rotation {
+    /// What the pure rules read of it at the Unix second `now`.
+    pub fn facts(&self, now: u64) -> RotationFacts {
+        let groups = self.groups.iter().map(|group| GroupFacts {
+            target: group.target,
+            contacts: group.contacts.clone(),
+        });
+        RotationFacts {
+            id: self.id,
+            source: self.source,
+            lapsed: self.window_end <= now,
+            groups: groups.collect(),
+        }
+    }
+}
+
 impl fmt::Debug for Rotation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Rotation")
@@ -128,7 +122,7 @@ fn copy(view: &RotationView) -> Vec<Rotation> {
                     contacts: group
                         .contacts
                         .iter()
-                        .filter_map(|&(key, progress)| Some((key, Progress::of(progress)?)))
+                        .filter_map(|&(key, progress)| Some((key, progress_of(progress)?)))
                         .collect(),
                 })
                 .collect(),
@@ -156,9 +150,15 @@ impl ViewChanges {
 pub struct Rotations {
     rotator: Arc<Rotator>,
     stopped: watch::Sender<bool>,
+    found: bool,
 }
 
 impl Rotations {
+    /// Whether the journal file was there when it was opened; a new one has none yet.
+    pub fn found(&self) -> bool {
+        self.found
+    }
+
     /// Records `plan`, whose offers close `window` from now; nothing is offered yet.
     ///
     /// cancel-safe: NO: the rotation may be recorded.
@@ -266,6 +266,11 @@ impl Shelf {
     /// Opens the journal; `None` when it was asked before.
     pub(super) async fn open(&self) -> Option<Result<Rotations, RotatorError>> {
         let (path, seal) = lock(&self.unopened).take()?;
+        let file = path.clone();
+        // A file that cannot be looked at counts as there: the open then tells.
+        let found = tokio::task::spawn_blocking(move || file.try_exists().unwrap_or(true))
+            .await
+            .unwrap_or(true);
         let opened = Rotator::open_sealed(path, self.hosts.clone(), seal).await;
         Some(opened.map(|rotator| {
             let rotator = Arc::new(rotator);
@@ -274,6 +279,7 @@ impl Shelf {
             Rotations {
                 rotator,
                 stopped: watch::Sender::new(false),
+                found,
             }
         }))
     }

@@ -4,19 +4,22 @@
 //! current state, so a slow window gets each changed thing once and at its newest. Answers
 //! come first, then the addresses, contacts, message states, conversation pages and errors.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write;
 
 use shaar::{PeerKey, ServingState};
 
 use crate::bridge::{
-    self, AddressState, AddressView, AddressesView, ContactState, ContactView, ContactsView,
-    ErrorCode, Event, EventBody, Fingerprint, MessageStateView, RequestId, encode_event,
+    self, AddressState, AddressView, AddressesView, ContactMovedView, ContactState, ContactView,
+    ContactsView, ErrorCode, Event, EventBody, Fingerprint, MAX_CONTACTS, MessageStateView,
+    RequestId, RotationGroupStateView, RotationMemberView, RotationProgress, RotationStateView,
+    RotationsView, encode_event,
 };
 use crate::core::contacts::{Contact, ContactId, ContactPhase, TrustState};
 use crate::core::proto::MessageId;
 use crate::core::state::{AddressId, Model};
 use crate::runtime::data::History;
+use crate::runtime::net::{Progress, Rotation};
 use crate::runtime::{MAX_QUEUED_ERRORS, MAX_QUEUED_REPLIES};
 
 /// One conversation as the page names it.
@@ -40,6 +43,8 @@ pub(super) enum Reply {
     Body(EventBody),
     /// The newest page of a conversation as it is when the answer is written.
     Conversation(Chat),
+    /// The key changes as they are when the answer is written.
+    Rotations,
 }
 
 /// The queues and marks of the output. The marks are sets, so a thing that changes twice
@@ -67,6 +72,12 @@ pub(super) struct Output {
     pub(super) pages: BTreeSet<Chat>,
     /// The conversations the page has asked for.
     pub(super) watched: BTreeSet<Chat>,
+    /// Contacts that moved, each once, with the address the page knows it on.
+    moved: VecDeque<(ContactId, AddressId, AddressId)>,
+    /// The key changes changed.
+    pub(super) rotations: bool,
+    /// The key changes as last read.
+    view: Vec<Rotation>,
 }
 
 impl Output {
@@ -80,6 +91,8 @@ impl Output {
         self.states.clear();
         self.pages.clear();
         self.watched.clear();
+        self.moved.clear();
+        self.rotations = false;
     }
 
     /// Whether another command may be read: the answers that wait are bounded. Those that
@@ -128,6 +141,42 @@ impl Output {
         }
     }
 
+    pub(super) fn set_rotations(&mut self, view: Vec<Rotation>) {
+        if self.view != view {
+            self.view = view;
+            self.rotations = true;
+        }
+    }
+
+    /// A contact moved: the page is told, and its conversation goes by the new address.
+    pub(super) fn contact_moved(&mut self, from: AddressId, to: AddressId, contact: ContactId) {
+        let (old, new) = ((from, contact), (to, contact));
+        if self.watched.remove(&old) {
+            self.watched.insert(new);
+        }
+        if self.pages.remove(&old) {
+            self.pages.insert(new);
+        }
+        let states = std::mem::take(&mut self.states).into_iter();
+        self.states = states
+            .map(|(chat, message)| (if chat == old { new } else { chat }, message))
+            .collect();
+        for (_, reply) in &mut self.replies {
+            if let Reply::Conversation(chat) = reply
+                && *chat == old
+            {
+                *chat = new;
+            }
+        }
+        if !self.ready {
+            return;
+        }
+        match self.moved.iter_mut().find(|held| held.0 == contact) {
+            Some(held) => held.2 = to,
+            None => self.moved.push_back((contact, from, to)),
+        }
+    }
+
     /// Drops every mark of an address that is gone.
     pub(super) fn forget_address(&mut self, address: AddressId) {
         self.contacts.remove(&address);
@@ -150,6 +199,8 @@ impl Output {
                 || !self.contacts.is_empty()
                 || !self.states.is_empty()
                 || !self.pages.is_empty()
+                || !self.moved.is_empty()
+                || self.rotations
                 || !self.errors.is_empty())
     }
 
@@ -173,7 +224,12 @@ impl Output {
             let body = match reply {
                 Reply::Addresses => {
                     self.addresses = false;
+                    self.rotations |= !self.view.is_empty();
                     addresses_body(model)
+                }
+                Reply::Rotations => {
+                    self.rotations = false;
+                    rotations_body(model, &self.view)
                 }
                 Reply::Contacts(address) => contacts_body(model, address),
                 Reply::Body(body) => body,
@@ -187,12 +243,26 @@ impl Output {
             return Some(Event::answer(request, body));
         }
         if std::mem::take(&mut self.addresses) {
+            // They show the state of the addresses of each change.
+            self.rotations |= !self.view.is_empty();
             return Some(Event::push(addresses_body(model)));
+        }
+        // Before the lists, so that the page takes an open conversation along.
+        if let Some((contact, from, to)) = self.moved.pop_front() {
+            let body = EventBody::ContactMoved(ContactMovedView {
+                from_address_id: from.into(),
+                to_address_id: to.into(),
+                contact_id: contact.into(),
+            });
+            return Some(Event::push(body));
         }
         if let Some(address) = self.contacts.pop_first() {
             return model
                 .address(address)
                 .map(|_| Event::push(contacts_body(model, address)));
+        }
+        if std::mem::take(&mut self.rotations) {
+            return Some(Event::push(rotations_body(model, &self.view)));
         }
         if let Some((chat, message)) = self.states.pop_first() {
             return state_body(model, history, chat, message).map(Event::push);
@@ -294,4 +364,88 @@ fn newest_page(model: &Model, history: &History, chat: Chat) -> Option<EventBody
         .page(conversation, chat.0.into(), chat.1.into(), None)
         .ok()
         .map(EventBody::Conversation)
+}
+
+fn progress_view(progress: Progress) -> RotationProgress {
+    match progress {
+        Progress::Planned => RotationProgress::Planned,
+        Progress::Offered => RotationProgress::Offered,
+        Progress::WindowClosed => RotationProgress::WindowClosed,
+        Progress::Moved => RotationProgress::Moved,
+        Progress::Cancelled => RotationProgress::Cancelled,
+        Progress::Cut => RotationProgress::Cut,
+        Progress::MovedCut => RotationProgress::MovedCut,
+    }
+}
+
+/// The key changes of the addresses there are, with their contacts that there are. At most
+/// [`MAX_CONTACTS`] contacts are shown, those of the unfinished changes first.
+fn rotations_body(model: &Model, view: &[Rotation]) -> EventBody {
+    let own: BTreeMap<PeerKey, _> = model
+        .addresses()
+        .map(|address| (address.key(), address))
+        .collect();
+    let records: BTreeMap<(AddressId, PeerKey), &Contact> = model
+        .addresses()
+        .flat_map(|address| model.contacts_of(address.id()))
+        .flat_map(|contact| {
+            let keys = contact.keys().keys().iter();
+            keys.map(move |&key| ((contact.address(), key), contact))
+        })
+        .collect();
+    let mut left = MAX_CONTACTS;
+    let mut items = Vec::new();
+    let open = view.iter().filter(|found| !found.finished);
+    for rotation in open.chain(view.iter().filter(|found| found.finished)) {
+        let Some(source) = own.get(&rotation.source) else {
+            continue;
+        };
+        let mut groups = Vec::new();
+        for group in &rotation.groups {
+            let Some(target) = group.target.and_then(|key| own.get(&key)) else {
+                continue;
+            };
+            let contacts: Vec<RotationMemberView> = group
+                .contacts
+                .iter()
+                .filter_map(|&(key, progress)| {
+                    let here = records.get(&(source.id(), key));
+                    let contact = here.or_else(|| records.get(&(target.id(), key)))?;
+                    Some(RotationMemberView {
+                        contact_id: contact.id().into(),
+                        name: contact.name().clone(),
+                        progress: progress_view(progress),
+                    })
+                })
+                .take(left)
+                .collect();
+            left -= contacts.len();
+            if !contacts.is_empty() {
+                groups.push(RotationGroupStateView {
+                    address_id: target.id().into(),
+                    state: address_state(target.serving()),
+                    contacts,
+                });
+            }
+        }
+        if groups.is_empty() {
+            continue;
+        }
+        let mut id = String::with_capacity(32);
+        for byte in rotation.id {
+            // Writing to a String cannot fail.
+            let _ = write!(id, "{byte:02x}");
+        }
+        let Ok(rotation_id) = bridge::RotationId::new(&id) else {
+            continue;
+        };
+        items.push(RotationStateView {
+            rotation_id,
+            address_id: source.id().into(),
+            window_end: rotation.window_end,
+            source_state: address_state(source.serving()),
+            groups,
+        });
+    }
+    EventBody::Rotations(RotationsView { items })
 }

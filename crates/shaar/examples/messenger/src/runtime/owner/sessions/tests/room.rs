@@ -36,6 +36,7 @@ fn dialed(owner: &mut Owner<Seams>, number: u64) -> mpsc::Receiver<DriverCommand
     let (commands, inbox) = mpsc::channel(4);
     owner.sessions.talk(contact(number), HOME).session = Some(Session {
         epoch: number,
+        address: HOME,
         commands,
         cut: None,
         peer: PeerKey::of(&identity(0x72)),

@@ -53,11 +53,12 @@ impl<E: Env> Owner<E> {
             stream,
         } = inbound;
         // Looked up now: the host may have admitted the stream just before a block.
-        let contact = self
-            .model
-            .contacts_of(address)
-            .find(|found| found.trust() == TrustState::Accepted && found.keys().contains(peer))
-            .map(Contact::id);
+        let mut contact = self.sender_on(address, peer);
+        // It may dial its new address before the model has its move: applied, then asked again.
+        if contact.is_none() && self.changes.open() {
+            self.rotations_changed();
+            contact = self.sender_on(address, peer);
+        }
         if let Some(contact) = contact {
             let wired = Wired {
                 stream,
@@ -66,6 +67,14 @@ impl<E: Env> Owner<E> {
             };
             self.offer(contact, address, wired);
         }
+    }
+
+    /// The accepted contact of `address` that holds `peer`.
+    fn sender_on(&self, address: AddressId, peer: PeerKey) -> Option<ContactId> {
+        let mut contacts = self.model.contacts_of(address);
+        contacts
+            .find(|found| found.trust() == TrustState::Accepted && found.keys().contains(peer))
+            .map(Contact::id)
     }
 
     pub(super) fn on_note(&mut self, note: Note) {
@@ -161,6 +170,46 @@ impl<E: Env> Owner<E> {
                 None => {}
             }
         }
+        // Sessions of contacts that a key change has moved elsewhere.
+        let left = sessions
+            .talks
+            .values_mut()
+            .filter(|talk| talk.address != address)
+            .filter_map(|talk| talk.session.as_mut())
+            .filter(|session| session.address == address);
+        for session in left {
+            if held {
+                session.cut();
+            } else {
+                session.say_bye();
+            }
+        }
+    }
+
+    /// A key change moved `contact` from `from` to `to`. Its walk and session on the old
+    /// address end, the lane of the old one is freed when that session has ended, and it is
+    /// dialed from the new address. Its conversation and outbox go with it.
+    pub(super) fn move_talk(&mut self, contact: ContactId, from: AddressId, to: AddressId) {
+        self.output.contact_moved(from, to, contact);
+        self.sessions.set_due(contact, None);
+        self.sessions.unqueue(contact);
+        if let Some(talk) = self.sessions.talks.get_mut(&contact) {
+            talk.cancel_walk();
+            talk.forget_attempts();
+            let offered = talk.offered.take();
+            if let Some(session) = &mut talk.session {
+                session.say_bye();
+            }
+            // Counted on the old line, so freed before the contact leaves it.
+            self.sessions.free_lane(contact);
+            if let Some(talk) = self.sessions.talks.get_mut(&contact) {
+                talk.address = to;
+            }
+            if let Some(wired) = offered {
+                self.discard(contact, from, wired);
+            }
+        }
+        self.rouse(contact);
     }
 
     /// A contact was blocked: its walk, session, dialed lane and place in line end; its
@@ -308,6 +357,7 @@ impl<E: Env> Owner<E> {
         talk.wanted = false;
         talk.session = Some(Session {
             epoch,
+            address,
             commands,
             cut: Some(cut),
             peer: wired.peer,
@@ -438,7 +488,7 @@ impl<E: Env> Owner<E> {
         if !broke {
             talk.breaks = 0;
         }
-        let (address, replaced) = (talk.address, talk.offered.is_some());
+        let (address, replaced) = (session.address, talk.offered.is_some());
         if let Some(count) = self.sessions.running.get_mut(&address) {
             *count = count.saturating_sub(1);
         }

@@ -174,6 +174,7 @@ export const he = {
   'error.several_addresses': 'בתמונה יש יותר מכתובת אחת.',
   'error.picture_too_large': 'התמונה גדולה מדי.',
   'error.rotation_refused': 'תוכנית החלפת המפתחות נדחתה.',
+  'error.too_many_running': 'יותר מדי כתובות פעילות. עצרו אחת או קבצו את אנשי הקשר.',
   'error.unsupported': 'זה עדיין לא נתמך.',
   'error.internal': 'משהו השתבש בליבה.',
   'error.timeout': 'לא הגיעה תשובה בזמן.',

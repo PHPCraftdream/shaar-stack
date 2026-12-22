@@ -1,12 +1,13 @@
 //! Type-level guard: the public bridge surface carries no SDK secret type.
 
 use crate::bridge::{
-    Action, AddressId, AddressState, AddressView, AddressesView, Command, ContactId, ContactState,
-    ContactView, ContactsView, ConversationPage, DisplayName, ErrorCode, Event, EventBody,
-    Fingerprint, Grouping, MessageDirection, MessageId, MessageState, MessageStateView,
-    MessageText, MessageView, RequestId, RotationGroupView, RotationPreviewView,
-    RotationTargetCode, RotationWarning, ShareCodeText, ShareCodeView, ShareImportedView,
-    encode_command, encode_event,
+    Action, AddressId, AddressState, AddressView, AddressesView, Command, ContactId,
+    ContactMovedView, ContactState, ContactView, ContactsView, ConversationPage, DisplayName,
+    ErrorCode, Event, EventBody, Fingerprint, Grouping, MessageDirection, MessageId, MessageState,
+    MessageStateView, MessageText, MessageView, RequestId, RotationGroupStateView,
+    RotationGroupView, RotationId, RotationMemberView, RotationPreviewView, RotationProgress,
+    RotationStateView, RotationTargetCode, RotationWarning, RotationsView, ShareCodeText,
+    ShareCodeView, ShareImportedView, encode_command, encode_event,
 };
 
 const SECRET_TYPES: &[&str] = &[
@@ -49,6 +50,13 @@ const ALLOWED_FIELDS: &[&str] = &[
     "contacts",
     "target",
     "warnings",
+    "items",
+    "rotation_id",
+    "window_end",
+    "source_state",
+    "progress",
+    "from_address_id",
+    "to_address_id",
 ];
 
 fn check_keys(value: &serde_json::Value) {
@@ -147,6 +155,7 @@ fn touch_error_code(code: ErrorCode) -> &'static str {
         | ErrorCode::SeveralAddresses
         | ErrorCode::PictureTooLarge
         | ErrorCode::RotationRefused
+        | ErrorCode::TooManyRunning
         | ErrorCode::Unsupported
         | ErrorCode::Internal => code.as_str(),
     }
@@ -179,7 +188,8 @@ fn touch_action(action: &Action) -> &'static str {
         | Action::ContactRemove { .. }
         | Action::ConversationRead { .. }
         | Action::SendText { .. }
-        | Action::RotationPreview { .. } => "action",
+        | Action::RotationPreview { .. }
+        | Action::RotationStart { .. } => "action",
     }
 }
 
@@ -190,6 +200,8 @@ fn touch_event_body(body: &EventBody) -> &'static str {
         | EventBody::Conversation(_)
         | EventBody::MessageState(_)
         | EventBody::RotationPreview(_)
+        | EventBody::Rotations(_)
+        | EventBody::ContactMoved(_)
         | EventBody::ShareCode(_)
         | EventBody::ShareImported(_)
         | EventBody::Error(_) => "event",
@@ -313,6 +325,7 @@ fn public_types_have_no_secret_fields_by_construction() {
         ErrorCode::SeveralAddresses,
         ErrorCode::PictureTooLarge,
         ErrorCode::RotationRefused,
+        ErrorCode::TooManyRunning,
         ErrorCode::Unsupported,
         ErrorCode::Internal,
     ];
@@ -407,6 +420,11 @@ fn public_types_have_no_secret_fields_by_construction() {
             chosen: vec![contact_id.clone()],
             grouping: Grouping::PerContact,
         },
+        Action::RotationStart {
+            address_id: address_id.clone(),
+            chosen: vec![contact_id.clone()],
+            grouping: Grouping::PerContact,
+        },
     ];
     for action in &actions {
         assert_eq!(touch_action(action), "action");
@@ -468,6 +486,29 @@ fn public_types_have_no_secret_fields_by_construction() {
             RotationWarning::OfflineWindowSevenDays,
         ],
     };
+    let member = RotationMemberView {
+        contact_id: contact_id.clone(),
+        name: name.clone(),
+        progress: RotationProgress::Offered,
+    };
+    let rotations = RotationsView {
+        items: vec![RotationStateView {
+            rotation_id: RotationId::new("0a").unwrap(),
+            address_id: address_id.clone(),
+            window_end: 1,
+            source_state: AddressState::Serving,
+            groups: vec![RotationGroupStateView {
+                address_id: address_id.clone(),
+                state: AddressState::Starting,
+                contacts: vec![member],
+            }],
+        }],
+    };
+    let contact_moved = ContactMovedView {
+        from_address_id: address_id.clone(),
+        to_address_id: address_id.clone(),
+        contact_id: contact_id.clone(),
+    };
     let share_code_view = ShareCodeView {
         address_id: address_id.clone(),
         code: share_code.clone(),
@@ -483,6 +524,8 @@ fn public_types_have_no_secret_fields_by_construction() {
         Event::answer(request_id.clone(), EventBody::Conversation(page)),
         Event::push(EventBody::MessageState(message_state)),
         Event::push(EventBody::RotationPreview(preview)),
+        Event::push(EventBody::Rotations(rotations)),
+        Event::push(EventBody::ContactMoved(contact_moved)),
         Event::answer(request_id.clone(), EventBody::ShareCode(share_code_view)),
         Event::push(EventBody::ShareImported(share_imported_view)),
         Event::answer_error(request_id.clone(), ErrorCode::UnknownAddress),

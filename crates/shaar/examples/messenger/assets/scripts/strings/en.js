@@ -174,6 +174,7 @@ export const en = {
   'error.several_addresses': 'The picture shows more than one address.',
   'error.picture_too_large': 'The picture is too large.',
   'error.rotation_refused': 'The key change plan was refused.',
+  'error.too_many_running': 'Too many addresses are running. Stop one or group the contacts.',
   'error.unsupported': 'This is not supported yet.',
   'error.internal': 'Something went wrong in the core.',
   'error.timeout': 'No answer arrived in time.',

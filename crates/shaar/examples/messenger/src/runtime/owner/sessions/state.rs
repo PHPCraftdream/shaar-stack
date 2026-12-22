@@ -27,6 +27,8 @@ pub(super) struct Wired<S> {
 /// The task that runs a stream, as the owner sees it.
 pub(super) struct Session {
     pub(super) epoch: u64,
+    /// The address whose stream it runs; its contact may have moved since.
+    pub(super) address: AddressId,
     pub(super) commands: mpsc::Sender<DriverCommand>,
     /// Dropped to end the session at once.
     pub(super) cut: Option<oneshot::Sender<()>>,
@@ -364,10 +366,10 @@ impl<S: Wire> SessionsState<S> {
     /// Whether a lane of the address is on its way to being freed.
     pub(super) fn freeing(&self, address: AddressId) -> bool {
         self.talks.values().any(|talk| {
-            let leaving = |session: &Session| session.dialed && session.ending;
-            talk.address == address
-                && (matches!(talk.dial, Dial::Releasing)
-                    || talk.session.as_ref().is_some_and(leaving))
+            let leaving =
+                |session: &Session| session.address == address && session.dialed && session.ending;
+            (talk.address == address && matches!(talk.dial, Dial::Releasing))
+                || talk.session.as_ref().is_some_and(leaving)
         })
     }
 

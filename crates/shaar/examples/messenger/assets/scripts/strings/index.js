@@ -75,6 +75,7 @@ export const ERROR_KEYS = {
   'several_addresses': 'error.several_addresses',
   'picture_too_large': 'error.picture_too_large',
   'rotation_refused': 'error.rotation_refused',
+  'too_many_running': 'error.too_many_running',
   'unsupported': 'error.unsupported',
   'internal': 'error.internal',
   'timeout': 'error.timeout',
