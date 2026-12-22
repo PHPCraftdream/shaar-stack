@@ -50,8 +50,8 @@ pub(crate) struct Handover {
     slots: AdmissionSlots,
 }
 
-/// The handover's allowed-key storage. `Shared` is the role's own immutable
-/// allowlist: the handover holds a clone of its backing allocation, so every
+/// The handover's allowed-key storage. `Shared` is the role's own live
+/// allowlist: the handover holds a handle to the same table, so every
 /// hit endpoint it binds authenticates against the very same storage as the
 /// role's native endpoint and its Server ingress — never a per-open copy.
 enum Allowed {
@@ -77,8 +77,8 @@ impl Handover {
         }
     }
 
-    /// [`Self::new`] over the role's OWN immutable allowlist: the handover
-    /// holds a clone of its backing allocation, so the hit endpoint it binds
+    /// [`Self::new`] over the role's OWN live allowlist: the handover
+    /// holds a handle to the same table, so the hit endpoint it binds
     /// authenticates against the same storage as the native endpoint and the
     /// ingress — the storage is never rebuilt per open.
     pub(crate) fn with_allowlist(
@@ -95,8 +95,8 @@ impl Handover {
         }
     }
 
-    /// The immutable allowed-key storage of the next hit endpoint: a clone of
-    /// the shared backing, or a build from the raw keys of [`Self::new`].
+    /// The allowed-key table of the next hit endpoint: a clone of
+    /// the shared handle, or a build from the raw keys of [`Self::new`].
     fn open_allowlist(&self) -> Result<Allowlist, NetworkError> {
         match &self.allowed {
             Allowed::Shared(allowlist) => Ok(allowlist.clone()),

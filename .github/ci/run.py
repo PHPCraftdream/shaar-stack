@@ -80,6 +80,7 @@ def validate(targets):
 
 
 NESTED = POLICY.NESTED
+PACKAGE_ROOTS = {"shaar-messenger": "crates/shaar/examples/messenger"}  # Workspace members nested below crates/<package>.
 
 
 def package_arguments(spec):
@@ -97,7 +98,7 @@ def feature_arguments(spec):
 
 def executable(messages, spec):
     found = set()
-    source_root = (ROOT / "crates" / spec["package"]).resolve()
+    source_root = (ROOT / PACKAGE_ROOTS.get(spec["package"], "crates/" + spec["package"])).resolve()
     external_source = None
     if (spec["package"], spec["kind"], spec["name"]) == ("shaar", "test", "native_graph_witness"):
         external_source = (ROOT / ".github/probes/native-graph/fixture/witness.rs").resolve()

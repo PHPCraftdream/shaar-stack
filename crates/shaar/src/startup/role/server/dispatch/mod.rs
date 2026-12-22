@@ -3,9 +3,9 @@
 //!
 //! [`Dispatcher`] carries the ingress provenance of one Server — its local
 //! key, the exact admission pool it serves through (the pool's Arc allocation
-//! is the token every Session records at its constructor), the immutable
-//! allowed-key storage cloned (shared backing) from the same allowlist the
-//! endpoints authenticate against, — plus the
+//! is the token every Session records at its constructor), the ONE live
+//! allowed-key table shared (same handle) with the endpoints the
+//! Server authenticates against, — plus the
 //! configured service selection (exactly one fixed TCP target or one
 //! application handler) and this Server's stream-budget registration. Every
 //! accepted Session of the composed role and of the direct SDK Server passes
@@ -14,7 +14,9 @@
 //! names this Server and this pool, whose authenticated peer is an allowed
 //! key other than this Server's own key becomes an [`ingress::AdmittedSession`]; the admitted
 //! event is only emitted after that check, and a refused session is rejected
-//! terminally by dropping it, so no service is reached.
+//! terminally: a `NotAllowlisted` or `Paused` refusal closes with the
+//! access-denied application code, every other refusal is dropped, so no
+//! service is reached.
 
 pub(in crate::startup) mod attached;
 pub(in crate::startup) mod attached_role;
@@ -34,8 +36,8 @@ pub(in crate::startup) use serve::ServicePlan;
 
 /// Validates every accepted Session of one Server and dispatches the admitted
 /// ones to exactly the configured Target or Handler under the shared budget
-/// gate and stream-serving implementation. Clones share the ingress's
-/// immutable allowed-key backing, so a session task can re-run the SAME
+/// gate and stream-serving implementation. Clones share the ingress's live
+/// allowed-key table (one shared handle), so a session task can re-run the SAME
 /// ingress on a resumed hit session.
 #[derive(Clone)]
 pub(in crate::startup) struct Dispatcher {
@@ -46,9 +48,9 @@ pub(in crate::startup) struct Dispatcher {
 
 impl Dispatcher {
     /// Collects one Server's ingress provenance and service selection. The
-    /// ingress holds a clone of the allowlist's immutable backing allocation;
-    /// the pool is the exact bound pool the sessions are served through (its
-    /// Arc allocation is the ingress token).
+    /// ingress holds a clone of the allowlist's ONE live table (a shared
+    /// handle, not a copy); the pool is the exact bound pool the sessions are
+    /// served through (its Arc allocation is the ingress token).
     pub(in crate::startup) fn new(
         identity: &Identity,
         slots: &crate::network::AdmissionSlots,
@@ -71,12 +73,13 @@ impl Dispatcher {
     }
 
     /// Validates one accepted Session against its recorded local provenance
-    /// (this Server's key and this Server's one admission pool), the
-    /// immutable allowed-key storage. Only a
+    /// (this Server's key and this Server's one admission pool) and the
+    /// live allowed-key table. Only a
     /// validated session is wrapped as an [`AdmittedSession`]; a refused
-    /// session is returned owned for the terminal reject (drop closes the
-    /// connection; no service and no admitted event is reached). A paused
-    /// refusal closes with the same access-denied application code an unknown key gets.
+    /// session is returned owned for the terminal reject: a `NotAllowlisted`
+    /// or `Paused` refusal closes with the access-denied application code an
+    /// unknown key gets (no service and no admitted event is reached), and
+    /// every other refusal is dropped, closing the connection.
     #[expect(
         clippy::result_large_err,
         reason = "a refused session comes back owned for its terminal reject"
@@ -105,7 +108,9 @@ impl Dispatcher {
 /// The single accept-side ingress of BOTH Server shapes — the composed role's
 /// accept arms and the direct SDK accept loop all call this. It validates the
 /// session through the dispatcher and, on refusal, performs the terminal
-/// reject: the session is dropped (closing the connection, reaching no
+/// reject: a `NotAllowlisted` or `Paused` session is denied with the
+/// access-denied application code; any other refusal is dropped (closing the
+/// connection, reaching no
 /// service and no admitted event) and the rejection's operator line is
 /// emitted. `Some` only for a session that may be served.
 pub(in crate::startup) fn admit_or_reject(
@@ -115,7 +120,7 @@ pub(in crate::startup) fn admit_or_reject(
     match dispatcher.admit(session) {
         Ok(admitted) => Some(admitted),
         Err((session, rejection)) => {
-            if rejection == Rejection::Paused {
+            if matches!(rejection, Rejection::Paused | Rejection::NotAllowlisted) {
                 session.deny();
             } else {
                 drop(session);

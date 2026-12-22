@@ -1,6 +1,6 @@
 # Public SDK API (`shaar` crate)
 
-The crate is `publish = false` and lives in this workspace. Add it as a path dependency of a crate in the same workspace; a detached consumer workspace additionally needs the product root's patch entries and the prepared source trees (see the recipe below). The supported embedding surface is the facade described in "The facade (crate root)" plus the lower layers documented in the sections below (`shaar::identity` with `provision`, `shaar::config`, `shaar::network` and `shaar::startup`); signatures are taken from the source. The `pub` names listed in the deliberate allowlist below are exactly the public root declarations of `crates/shaar/src/lib.rs` (four public modules and 41 root re-exports); the structural checker compares the two on every CI run. `AllowAction` and `allowlist_command` are public only for the workspace products and are `#[doc(hidden)]`. The CLI commands, diagnostic formatters and NAT/port-measurement helpers remain public for the workspace products; they are not part of the supported embedding surface. Exceptions from the facade, still supported: `LogSink` is a supported facade alias, and signature companions such as `StreamHandler` and `YggStartFailure` are supported because they occur in the public signatures of the composed roles. The two binaries are the reference callers: `crates/shaar-server/src/main.rs`, `crates/shaar-client/src/main.rs`, and the public-API integration tests `crates/shaar/tests/sdk_network.rs`.
+The crate is `publish = false` and lives in this workspace. Add it as a path dependency of a crate in the same workspace; a detached consumer workspace additionally needs the product root's patch entries and the prepared source trees (see the recipe below). The supported embedding surface is the facade described in "The facade (crate root)" plus the lower layers documented in the sections below (`shaar::identity` with `provision`, `shaar::config`, `shaar::network` and `shaar::startup`); signatures are taken from the source. The `pub` names listed in the deliberate allowlist below are exactly the public root declarations of `crates/shaar/src/lib.rs` (four public modules and 51 root re-exports); the structural checker compares the two on every CI run. `AllowAction` and `allowlist_command` are public only for the workspace products and are `#[doc(hidden)]`. The CLI commands, diagnostic formatters and NAT/port-measurement helpers remain public for the workspace products; they are not part of the supported embedding surface. Exceptions from the facade, still supported: `LogSink` is a supported facade alias, and signature companions such as `StreamHandler` and `YggStartFailure` are supported because they occur in the public signatures of the composed roles. The two binaries are the reference callers: `crates/shaar-server/src/main.rs`, `crates/shaar-client/src/main.rs`, and the public-API integration tests `crates/shaar/tests/sdk_network.rs`.
 
 ```text
 shaar-root-declarations
@@ -21,8 +21,11 @@ export startup::facade::AllowListError
 export startup::facade::BudgetError
 export startup::facade::Client
 export startup::facade::ClientBuilder
+export startup::facade::Contact
+export startup::facade::ContactState
 export startup::facade::ControlError
 export startup::facade::Domain
+export startup::facade::Grouping
 export startup::facade::Handler
 export startup::facade::KeyError
 export startup::facade::KeyRotationProof
@@ -31,10 +34,16 @@ export startup::facade::Network
 export startup::facade::NetworkSpec
 export startup::facade::OpenedStream
 export startup::facade::PeerKey
+export startup::facade::PlanError
 export startup::facade::ProgramBudget
 export startup::facade::ProgramTotals
 export startup::facade::PublicationFailure
+export startup::facade::RotationBounds
 export startup::facade::RotationError
+export startup::facade::RotationGroup
+export startup::facade::RotationPlan
+export startup::facade::RotationRequest
+export startup::facade::RotationTarget
 export startup::facade::RunningClient
 export startup::facade::RunningServer
 export startup::facade::SdkError
@@ -49,6 +58,7 @@ export startup::facade::ShareCodeError
 export startup::facade::Signature
 export startup::facade::StreamPath
 export startup::facade::allowlist_command hidden
+export startup::facade::plan_rotation
 ```
 
 ## Detached Direct consumer checkout
@@ -227,6 +237,27 @@ key for its audience until `not_after`; checking that the new key is live is the
 separate job. The fixed wire form is 192 bytes (`to_bytes`, `from_bytes`); `from_bytes` validates
 the length and the three keys and does not verify the signature or the audience, so the receiver
 calls `verify`. `RotationError` carries no key material.
+
+### Rotation planner
+
+`plan_rotation(&RotationRequest) -> Result<RotationPlan, PlanError>` is a pure
+function that only plans: it creates no key, contacts nobody and stops nothing.
+The request borrows the source `PeerKey`, the source's `contacts` (`Contact {
+key, state }` with `ContactState::Active`, `Redirecting`, `Moved` or
+`Retired`), the non-empty `chosen` subset, a `Grouping` (`OneNewKey`,
+`PerContact`, or `Partition` of disjoint groups covering the choice) and one
+`RotationTarget` per group (`Key(PeerKey)` or `Fresh`, a key the executor will
+generate). `RotationBounds::DEFAULT` allows 64 chosen contacts and 32 groups;
+`RotationBounds::HARD` allows 256 chosen contacts and 32 groups; each group is
+a new live address and live addresses are bounded by the address registry (a
+later leaf), so a key per contact works for up to 32 contacts by default. The
+planner checks, in order, the bounds, the contact list (no repeated key and
+never the source), the non-empty choice, the contact bound, the choice (known,
+distinct and `Active` contacts), the group bound, the partition, the target
+count and the targets (never the source, a contact key or another group's
+key). `RotationPlan` exposes `source()`, `groups()` (`RotationGroup::target()`
+and `contacts()`, in the order of `chosen`) and `target_of(&contact)`.
+`PlanError` carries positions, never key material.
 
 ### Server control
 

@@ -42,7 +42,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(test)]
 #[derive(Clone)]
-struct AcceptGate {
+pub(crate) struct AcceptGate {
     armed: Arc<AtomicBool>,
     arrived: Arc<Notify>,
     release: Arc<Notify>,
@@ -57,9 +57,14 @@ impl AcceptGate {
         }
     }
 
+    /// Test seam: resolves after the accept side reached the gate.
+    pub(crate) async fn wait_arrived(&self) {
+        self.arrived.notified().await;
+    }
+
     /// Lets the parked accept continue. `notify_one` stores a permit, so the release is never
     /// lost even if the accept side has not polled `notified` yet.
-    fn release(&self) {
+    pub(crate) fn release(&self) {
         self.armed.store(false, Ordering::Release);
         self.release.notify_one();
     }
@@ -122,6 +127,14 @@ impl HitEndpoint {
 
     pub(crate) fn id(&self) -> PeerKey {
         PeerKey::from_iroh(self.inner.id())
+    }
+
+    /// Test seam: installs an armed accept gate and returns it for the test.
+    #[cfg(test)]
+    pub(crate) fn install_accept_gate_for_tests(&mut self) -> AcceptGate {
+        let gate = AcceptGate::armed();
+        self.gate = Some(gate.clone());
+        gate
     }
 
     /// The datagrams that passed through the hit socket so far, in each direction.

@@ -28,6 +28,7 @@ impl AdmissionSlots {
 mod policy;
 pub(super) use policy::dial_address;
 pub(super) use policy::native_ip;
+pub(crate) use policy::{AccessError, KeyAccess};
 pub use policy::{Allowlist, Limits};
 #[cfg_attr(
     not(test),

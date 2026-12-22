@@ -301,7 +301,7 @@ impl YggEndpoint {
         // The operator line means ENDPOINT-LEVEL completion only: the peer
         // authenticated against this endpoint's allowlist and the endpoint
         // session was built. It does NOT mean role admission: the role
-        // ingress (local provenance, the immutable allowed-key storage, the
+        // ingress (local provenance, the live allowed-key table, the
         // live-session pool) still runs in the accept loop, and a ROLE
         // admission is reported by the subsequent `SessionAdmitted` event.
         let session = super::Endpoint::session(self.origin(), connection, admission)?;
