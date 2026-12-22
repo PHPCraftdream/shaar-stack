@@ -1,7 +1,24 @@
-//! The example of the SDK guide is compiled into the crate and run verbatim.
+//! The example of the SDK guide and the `contacts` example are compiled into the crate and
+//! run verbatim.
+
+use super::FixtureDir;
+
+#[path = "../../../../examples/contacts.rs"]
+#[allow(dead_code)] // Its `main` is for `cargo run --example contacts`.
+mod contacts;
 
 #[path = "../../../../../../docs/guide/sdk-example.rs"]
 mod example;
+
+/// Rotation of one contact of two, a restart from the state directories, and the refusal of
+/// the old key; the run bounds itself.
+#[tokio::test]
+async fn the_contacts_example_moves_one_contact_and_restarts() {
+    let dir = FixtureDir::new();
+    contacts::run(dir.0.join("state"))
+        .await
+        .expect("the example succeeds");
+}
 
 #[tokio::test]
 async fn the_guide_example_round_trips_one_exchange() {

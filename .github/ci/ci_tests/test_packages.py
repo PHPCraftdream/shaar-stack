@@ -1,4 +1,4 @@
-"""Ownership and artifact lookup of a workspace package that is nested below another package."""
+"""Ownership of what lies below a package: a nested workspace member and an example."""
 
 import importlib.util
 import json
@@ -56,6 +56,18 @@ class MessengerPackageTests(unittest.TestCase):
             self.assertEqual(RUN.executable(artifact(MESSENGER + "src/lib.rs"), spec), binary.resolve())
             with self.assertRaises(ValueError):
                 RUN.executable(artifact("crates/shaar-messenger/src/lib.rs"), spec)
+
+
+class SdkExampleTests(unittest.TestCase):
+
+    def test_the_contacts_example_selects_the_sdk_cases_and_the_detached_consumer(self):
+        result = POLICY.select(["crates/shaar/examples/contacts.rs"])
+        self.assertEqual(result["targets"], [POLICY.target("shaar", POLICY.SUITES["sdk-startup"][1])])
+        self.assertEqual(result["suites"], ["sdk-startup"])
+        self.assertTrue(result["selection"]["sdk"])
+        self.assertTrue(result["selection"]["rust"])
+        self.assertFalse(result["selection"]["full"])
+        RUN.validate(result["targets"])
 
 
 if __name__ == "__main__":

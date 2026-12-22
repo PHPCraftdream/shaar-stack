@@ -103,6 +103,8 @@ SUITES = {
 # First matching owner wins. Shared wiring gets small contract suites, not SDK/dependency campaigns.
 RULES = (
     (MESSENGER_DIR, ("apps",)),
+    # The SDK example that a library test compiles and runs; the detached consumer runs it too.
+    ("crates/shaar/examples/contacts.rs", ("sdk-startup",)),
     ("crates/shaar-p2p/src/bridge/", ("p2p-bridge",)),
     ("crates/shaar-p2p/src/executor.rs", ("p2p-executor",)),
     ("crates/shaar-p2p/src/packet.rs", ("p2p-packet",)),
@@ -459,6 +461,7 @@ def select(paths, *, full=False):
         if path.startswith((
             "crates/shaar/src/startup/facade/",
             "docs/guide/sdk-example",
+            "crates/shaar/examples/contacts.rs",
             "crates/shaar/src/native_discovery/runtime/tests/fixture/wire.rs",
             "crates/shaar/tests/identity/process_smoke/composed/mod.rs",
         )):

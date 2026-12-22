@@ -1,130 +1,362 @@
 # Public SDK API (`shaar` crate)
 
-The crate is `publish = false` and lives in this workspace. Add it as a path dependency of a crate in the same workspace; a detached consumer workspace additionally needs the product root's patch entries and the prepared source trees (see the recipe below). The supported embedding surface is the facade described in "The facade (crate root)" plus the lower layers documented in the sections below (`shaar::identity` with `provision`, `shaar::config`, `shaar::network` and `shaar::startup`); signatures are taken from the source. The `pub` names listed in the deliberate allowlist below are exactly the public root declarations of `crates/shaar/src/lib.rs` (four public modules and 84 root re-exports); the structural checker compares the two on every CI run. `AllowAction` and `allowlist_command` are public only for the workspace products and are `#[doc(hidden)]`. The CLI commands, diagnostic formatters and NAT/port-measurement helpers remain public for the workspace products; they are not part of the supported embedding surface. Exceptions from the facade, still supported: `LogSink` is a supported facade alias, and signature companions such as `StreamHandler` and `YggStartFailure` are supported because they occur in the public signatures of the composed roles. The two binaries are the reference callers: `crates/shaar-server/src/main.rs`, `crates/shaar-client/src/main.rs`, and the public-API integration tests `crates/shaar/tests/sdk_network.rs`.
+Start with [a program with its own key and contacts](#a-program-with-its-own-key-and-contacts). The sections after it are the reference, and every bound is in one [table](#bounds).
 
-```text
-shaar-root-declarations
-module config
-module identity
-module network
-module startup
-export network::DEFAULT_MAX_FRAME
-export network::FrameError
-export network::FrameReader
-export network::FrameWriter
-export network::Framed
-export network::SendStart
-export network::ServiceStream
-export startup::facade::AccessError
-export startup::facade::AddressError
-export startup::facade::AddressId
-export startup::facade::AddressInfo
-export startup::facade::AddressRegistry
-export startup::facade::AllowAction hidden
-export startup::facade::AllowList
-export startup::facade::AllowListError
-export startup::facade::BudgetError
-export startup::facade::Client
-export startup::facade::ClientBuilder
-export startup::facade::Contact
-export startup::facade::ContactProgress
-export startup::facade::ContactState
-export startup::facade::ControlError
-export startup::facade::DEFAULT_LIVE_LIMIT
-export startup::facade::Domain
-export startup::facade::GroupFailure
-export startup::facade::GroupStatus
-export startup::facade::Grouping
-export startup::facade::HARD_LIVE_LIMIT
-export startup::facade::HARD_PEER_LIMIT
-export startup::facade::Handler
-export startup::facade::KeyAccess
-export startup::facade::KeyError
-export startup::facade::KeyRotationProof
-export startup::facade::LogSink
-export startup::facade::MAX_PEERS
-export startup::facade::Network
-export startup::facade::NetworkSpec
-export startup::facade::OpenedStream
-export startup::facade::Peer
-export startup::facade::PeerError
-export startup::facade::PeerKey
-export startup::facade::PeerTarget
-export startup::facade::PlanError
-export startup::facade::ProgramBudget
-export startup::facade::ProgramTotals
-export startup::facade::PublicationFailure
-export startup::facade::RotationBounds
-export startup::facade::RotationConfirm
-export startup::facade::RotationError
-export startup::facade::RotationFailure
-export startup::facade::RotationGroup
-export startup::facade::RotationHost
-export startup::facade::RotationNotice
-export startup::facade::RotationOffer
-export startup::facade::RotationOfferError
-export startup::facade::RotationPhase
-export startup::facade::RotationPlan
-export startup::facade::RotationRequest
-export startup::facade::RotationStage
-export startup::facade::RotationStatus
-export startup::facade::RotationTarget
-export startup::facade::RotationView
-export startup::facade::Rotator
-export startup::facade::RotatorError
-export startup::facade::RunningClient
-export startup::facade::RunningServer
-export startup::facade::SdkError
-export startup::facade::Server
-export startup::facade::ServerBudget
-export startup::facade::ServerBuilder
-export startup::facade::ServerControl
-export startup::facade::ServerEvent
-export startup::facade::Service
-export startup::facade::ServingState
-export startup::facade::SessionClose
-export startup::facade::ShareCodeError
-export startup::facade::Signature
-export startup::facade::StreamPath
-export startup::facade::TargetFailure
-export startup::facade::TargetRequest
-export startup::facade::TargetServer
-export startup::facade::VerifiedRotation
-export startup::facade::allowlist_command hidden
-export startup::facade::plan_rotation
+The crate is `publish = false` and lives in this workspace. Add it as a path dependency of a crate in the same workspace; a detached consumer workspace additionally needs the product root's patch entries and the prepared source trees (see the [recipe](#appendix-detached-direct-consumer-checkout)). The supported embedding surface is the facade described in "The facade (crate root)" plus the lower layers documented in the sections below (`shaar::identity` with `provision`, `shaar::config`, `shaar::network` and `shaar::startup`); signatures are taken from the source. The `pub` names listed in the deliberate [allowlist](#appendix-root-declarations) are exactly the public root declarations of `crates/shaar/src/lib.rs` (four public modules and 84 root re-exports); the structural checker compares the two on every CI run. `AllowAction` and `allowlist_command` are public only for the workspace products and are `#[doc(hidden)]`. The CLI commands, diagnostic formatters and NAT/port-measurement helpers remain public for the workspace products; they are not part of the supported embedding surface. Exceptions from the facade, still supported: `LogSink` is a supported facade alias, and signature companions such as `StreamHandler` and `YggStartFailure` are supported because they occur in the public signatures of the composed roles. The two binaries are the reference callers: `crates/shaar-server/src/main.rs`, `crates/shaar-client/src/main.rs`, and the public-API integration tests `crates/shaar/tests/sdk_network.rs`.
+
+## A program with its own key and contacts
+
+[`examples/contacts.rs`](../../crates/shaar/examples/contacts.rs) is a whole program on the public API: an owner with the contacts Bob and Carol moves Bob, and only Bob, to a new key, then every program stops and comes back from its state directory. It uses the Direct shape on loopback. The snippets below are excerpts of it; the small helpers they call (`blocking`, `save`, `load`, `check`, `lock` and the `Directory` table) are in the same file. Written, not yet run: neither its library test nor the detached `cargo run --example contacts -- contacts-state` (a directory that does not exist yet) has run in CI.
+
+### 1. Identity and state directory
+
+Each program owns a directory: its key file, its contact file and, for the owner, the rotation journal and the keys of its new addresses.
+
+```rust
+/// A new state directory with its own key; gives the share code of that key.
+async fn new_program(dir: PathBuf) -> Result<String, Failure> {
+    let made = dir.clone();
+    blocking(move || std::fs::create_dir(made)).await?;
+    let identity = Identity::load_or_create(dir.join("key")).await?;
+    Ok(PeerKey::of(&identity).to_share_code())
+}
 ```
 
-## Detached Direct consumer checkout
+`Identity::load_or_create` creates the key file on the first start; later starts use `Identity::load`, which never creates one. The key files of the example are **not** encrypted: `shaar::identity::provision::encrypt_key` encrypts one and `Identity::load_with_password` opens it.
 
-This recipe assumes the product checkout is at `../shaar-stack`, with its source trees prepared under `target/` (CI does it with the prepare-sources action; on a machine that holds the pinned archives, `.github/actions/prepare-sources/local_prepare.py` runs the same prepare-only recipes offline), and an independent consumer application is at `../shaar-sdk-consumer`. The consumer has its own workspace and lockfile; it is not a member of the product workspace. The consumer manifest is not hand-written: the product root `Cargo.toml` owns the `[patch.crates-io]` table that redirects crates-io dependencies to the prepared source trees under `target/`, and the consumer workspace must carry the same patch entries rebased to its own location, plus a `shaar` path dependency on the product's `crates/shaar` and the pinned `tokio` declaration. Generate it by running, from the product checkout root:
+### 2. Share codes and contacts
 
-```sh
-python -I .github/actions/prepare-sources/sdk-consumer/render_consumer_manifest.py Cargo.toml ../shaar-sdk-consumer/Cargo.toml
+A program shows its key as a [share code](#share-codes); the other side decodes it and keeps the key in its contact file. The file has the allowlist format, so `AllowList::read` loads it and `AllowList::text_with` adds a key.
+
+```rust
+/// Adds the key behind `code` to the contact file of `dir`, in the allowlist format.
+async fn add_contact(dir: &Path, code: &str) -> Result<(), Failure> {
+    let key = PeerKey::from_share_code(code)?;
+    let path = dir.join("contacts.txt");
+    let read = path.clone();
+    let text = blocking(move || match std::fs::read_to_string(read) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(String::new()),
+        other => other,
+    })
+    .await?;
+    if let Some(text) = AllowList::text_with(&text, &key)? {
+        save(path, text).await?;
+    }
+    Ok(())
+}
 ```
 
-The helper reads the product root manifest and writes the consumer `Cargo.toml` with every `[patch.crates-io]` entry rebased to a forward-slash path. It fails with a nonzero status, and writes nothing, when the table is missing or empty, when an entry or another patch source carries more than a plain `path` (the helper cannot copy it faithfully), or when a patch target is absent: the message names the missing path and says that the product sources must be prepared first. It never falls back to the crates.io registry. It also never overwrites: when the output file already exists it fails and leaves that file byte-for-byte unchanged, so for an existing application render to a fresh file name beside the host workspace manifest and merge its patch table and two dependencies into the host manifest by hand. CI runs this recipe on every change of the fixture, in a consumer directory whose name contains a space and which is not the checked-in fixture directory. Use a binary root beginning with `#![forbid(unsafe_code)]`. To demonstrate the bounded public API path, copy `../shaar-stack/.github/actions/prepare-sources/sdk-consumer/src/main.rs` to `src/main.rs`. It starts an in-process handler Server and a Client explicitly configured for `Network::Direct`, exchanges and compares 300,000 exact binary bytes, reports a nonzero mismatch error, then shuts down Client before Server. With the product sources prepared, from the consumer application directory generate and verify its lock without hand-writing it:
+A connection is admitted by the Server that is dialed, so both sides add each other:
 
-```sh
-cp ../shaar-stack/Cargo.lock Cargo.lock
-cargo build
-python -I ../shaar-stack/.github/actions/prepare-sources/sdk-consumer/lock_check.py --product-lock ../shaar-stack/Cargo.lock --consumer-lock Cargo.lock --root-package shaar-sdk-consumer
-cargo build --locked
-cargo run --locked
+```rust
+// Share codes are what one program shows and another one reads.
+add_contact(&owner_dir, &bob_code).await?;
+add_contact(&owner_dir, &carol_code).await?;
+add_contact(&bob_dir, &owner_code).await?;
+add_contact(&carol_dir, &owner_code).await?;
 ```
 
-The first build is intentionally unlocked so Cargo can add the consumer root package to the copied product lock. The checker requires every non-root consumer package to match the product lock's name, version, source and checksum, and confirms the root depends on `shaar`; the consumer-only root is ignored. **CI acceptance scope:** this fixture covers only public-facade Direct loopback with an in-process handler and an exact byte exchange. It does not verify composed networking, discovery, external service forwarding, or publication/install from a registry. The fixture's lockfile is CI-generated and is not checked in.
+### 3. Start
 
-The runnable example [`examples/composed.rs`](../../.github/actions/prepare-sources/sdk-consumer/examples/composed.rs) of the CI fixture, together with its product-side driver, is designed to verify composed discovery: that a detached application using the public facade can discover and reach its in-process handler through a controlled Mainline record. Evidence is claimed only conditionally: for a candidate whose CI run prints the exact receipt `SDK_CONSUMER_COMPOSED_OK` on BOTH Ubuntu and Windows. Until such a run is printed on both platforms, no composed-discovery evidence is claimed by this paragraph. The same composed example also exercises `connect_with_path()` and, after a verified exact exchange, reports the payload path on the exact line `SDK_CONSUMER_COMPOSED_PATH=native` (this fixture's Client uses `Fallback::Signal`, so the only possible path is native). Raw `ServerRole`/`ClientRole` use from a third-party crate remains unverified.
+One builder gives the Server of a program, with the contacts as its allow list and a handler for their streams. Here the handler echoes [framed messages](#framing-messages):
 
-Cancellation: unless an item says otherwise, **dropping a future is not a clean shutdown**. Await the explicit `close`/`shutdown`/`stop` operations. Many futures are documented `cancel-safe: NO` in their doc comments.
+```rust
+/// A Server that admits `allow` and sends every framed message back.
+fn echo(identity: Identity, allow: AllowList) -> ServerBuilder {
+    Server::builder(identity)
+        .allow(allow)
+        .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .handler(|_: PeerKey, stream: ServiceStream| async move {
+            let mut framed = Framed::new(stream);
+            let mut message = Vec::new();
+            while let Ok(true) = framed.recv_into(&mut message).await {
+                if framed.send(&message).await.is_err() {
+                    return;
+                }
+            }
+            // A stream dropped without a shutdown is reset.
+            let _ = framed.into_inner().shutdown().await;
+        })
+}
+```
+
+`Peer::start` starts that Server and lets the program dial as well:
+
+```rust
+async fn start(builder: ServerBuilder, directory: &Directory) -> Result<Peer, Failure> {
+    let peer = Peer::start(builder.build()?).await?;
+    directory.enter(peer.address(), peer.local_addr())?;
+    Ok(peer)
+}
+```
+
+### 4. Dial a contact
+
+The Direct shape has no lookup: the application keeps the address of each key, and the ports of a loopback run change at every start.
+
+```rust
+fn target(&self, key: PeerKey) -> Result<PeerTarget, Failure> {
+    let address = lock(&self.0).get(&key).copied();
+    let address = address.ok_or("no address is known for the key")?;
+    Ok(PeerTarget::direct(key, address))
+}
+```
+
+```rust
+/// One message to the Server at `to`, which sends it back.
+async fn greet(from: &Peer, to: PeerTarget) -> Result<(), Failure> {
+    let mut framed = Framed::new(from.connect(to).await?.into_stream());
+    framed.send(b"hello").await?;
+    let mut reply = Vec::new();
+    let answered = framed.recv_into(&mut reply).await?;
+    check(answered && reply == b"hello", "the message is not echoed")?;
+    framed.into_inner().shutdown().await?;
+    Ok(())
+}
+```
+
+A composed Peer needs no such table: `PeerTarget::by_key(key)` (see [Messenger](#messenger-peer)). A destination holds one of the Peer's [destination places](#bounds) until `peer.forget(key)`.
+
+**Adding and removing a contact at run time** (not part of the example). `peer.server_control().allow_key(key)` admits a key and `remove_key(key, SessionClose::CloseLive)` removes it and closes its sessions (see [Server control](#server-control)). Both change the running Server only: write the contact file too, because a restart starts from it. On a Server with a network a key added at run time has no [fallback place](#fallback-places) until a restart, so it connects over native QUIC only. `remove_key` does not touch the lane this program dials the contact with; `peer.forget(key)` does.
+
+A contact that is refused gets the typed denial, also when the close of its session arrives before the open:
+
+```rust
+/// A moved contact gets no data session on the old key.
+async fn refused(from: &Peer, to: PeerTarget) -> Result<(), Failure> {
+    match from.connect(to).await {
+        Err(
+            SdkError::Network(NetworkError::AccessDenied)
+            | SdkError::Forward(ForwardError::AccessDenied),
+        ) => Ok(()),
+        Err(other) => Err(other.into()),
+        Ok(_) => Err("the old key still serves a moved contact".into()),
+    }
+}
+```
+
+A Direct destination of a `Peer` answers `SdkError::Network(NetworkError::AccessDenied)`; a key-only one answers `SdkError::Forward(ForwardError::AccessDenied)`.
+
+### 5. Rotate chosen contacts
+
+The `Rotator` drives the move (see [The rotation driver](#the-rotation-driver-rotator)). The application gives it two things: the running Server of a source key, and a Server for the key of each group. `request.label` names that key for good, so the example stores the key under the label before a Server uses it, never makes an offered key anew and reuses a Server that already runs:
+
+```rust
+/// The Server of the new key that `request.label` names.
+async fn serve(&self, request: TargetRequest) -> Result<TargetServer, Failure> {
+    let path = self.dir.join(format!("{}.key", request.label));
+    // The seed is on disk before a Server uses it, and an offered key is never made anew.
+    let identity = match request.expected {
+        Some(_) => Identity::load(path).await?,
+        None => Identity::load_or_create(path).await?,
+    };
+    let key = PeerKey::of(&identity);
+    if let Some(control) = self.control(key) {
+        return Ok(TargetServer { key, control });
+    }
+    let allow = AllowList::new(request.contacts)?;
+    let server = echo(identity, allow).build()?.start().await?;
+    self.directory.enter(key, server.local_addr())?;
+    let control = server.control();
+    lock(&self.running).insert(key, control.clone());
+    lock(&self.targets).push(server);
+    Ok(TargetServer { key, control })
+}
+```
+
+```rust
+impl RotationHost for Host {
+    fn source(&self, key: PeerKey) -> Option<ServerControl> {
+        self.0.control(key)
+    }
+
+    fn target(
+        &self,
+        request: TargetRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<TargetServer, TargetFailure>> + Send>> {
+        let owner = Arc::clone(&self.0);
+        Box::pin(async move { owner.serve(request).await.map_err(|_| TargetFailure) })
+    }
+}
+```
+
+The owner records the plan and advances it. Only the chosen contacts take part:
+
+```rust
+/// Offers Bob, and not Carol, a move to a new key.
+async fn offer_move(
+    owner: &OwnerProgram,
+    bob: PeerKey,
+    carol: PeerKey,
+) -> Result<[u8; 16], Failure> {
+    let contacts = [bob, carol].map(|key| Contact {
+        key,
+        state: ContactState::Active,
+    });
+    let plan = plan_rotation(&RotationRequest {
+        source: owner.home.address(),
+        contacts: &contacts,
+        chosen: &[bob],
+        grouping: Grouping::PerContact,
+        targets: &[RotationTarget::Fresh],
+        bounds: RotationBounds::DEFAULT,
+    })?;
+    let id = owner.rotator.begin(plan, WINDOW).await?;
+    // Starts the Server of the new key, admits Bob on it, then records and gives the offer.
+    owner.rotator.advance(id).await?;
+    Ok(id)
+}
+```
+
+The contact asks over the key it already trusts, stores the offered key **before** it accepts, then accepts:
+
+```rust
+/// Bob's side: asks the key he trusts, keeps the new one, then accepts.
+async fn accept_move(
+    bob: &Peer,
+    home: PeerKey,
+    dir: &Path,
+    directory: &Directory,
+) -> Result<(), Failure> {
+    let old = directory.target(home)?;
+    let RotationNotice::Offered(offer) = bob.ask_rotation(old).await? else {
+        return Err("Bob is offered no move".into());
+    };
+    // A program must refuse a target it knows as another contact's key; Bob has one contact.
+    // The target is kept before the acceptance, whose answer may be lost.
+    save(dir.join("moved-to.txt"), offer.target().to_share_code()).await?;
+    let new = directory.target(offer.target())?;
+    bob.accept_rotation(&offer, old, new).await?;
+    Ok(())
+}
+```
+
+The program, not the SDK, judges the target: it refuses a key it knows as another contact's or as its own address. The proof carries only the new key: how a contact learns where to dial it is the application's matter in the Direct shape (here the address table); a composed Peer dials it by key.
+
+The owner's view follows the acceptance:
+
+```rust
+let moved = [(bob.address(), ContactProgress::Moved)];
+let mut view = owner.rotator.watch();
+view.wait_for(|view| {
+    view.rotations.iter().any(|rotation| {
+        rotation.id == id
+            && rotation.stage == RotationStage::Finished
+            && rotation.groups.iter().all(|group| group.contacts == moved)
+    })
+})
+.await?;
+```
+
+A finished rotation stays in the journal until `Rotator::forget`; the journal is [bounded](#bounds). Take its moved and cut contacts out of the source's contact list before that call.
+
+### 6. Stop and restart
+
+What a program keeps on disk, and what the example calls it:
+
+| State | File | Who |
+|---|---|---|
+| Own key | `key` | every program |
+| Contacts and their keys | `contacts.txt` | every program |
+| A key a contact moved to, written before the acceptance | `moved-to.txt` | the contact |
+| Rotation journal (and its `.lock`) | `rotations.ktav` | the owner |
+| The key of each new address, under its label | `<label>.key` | the owner |
+
+Sessions, lanes, lookups and the address table are not kept. The owner comes back in this order: open the `Rotator`, advance every rotation that is unfinished or has a moved contact, attach the source and start it, advance the same rotations again.
+
+```rust
+async fn start(dir: PathBuf, directory: &Directory) -> Result<Self, Failure> {
+    let identity = Identity::load(dir.join("key")).await?;
+    let contacts = AllowList::read(dir.join("contacts.txt")).await?;
+    let journal = dir.join("rotations.ktav");
+    let owner = Arc::new(Owner {
+        dir,
+        directory: directory.clone(),
+        running: Mutex::default(),
+        targets: Mutex::default(),
+    });
+    let rotator = Rotator::open(journal, Host(Arc::clone(&owner))).await?;
+    // The order the Rotator asks for after a restart: advance, attach and start the
+    // source, advance again. A first start has nothing to advance.
+    let pending = pending(&rotator);
+    for &id in &pending {
+        rotator.advance(id).await?;
+    }
+    // `attach` right before every start: it installs the journal's confirmation hook.
+    let builder = rotator.attach(echo(identity, contacts)).await?;
+    let home = start(builder, directory).await?;
+    lock(&owner.running).insert(home.address(), home.server_control());
+    for &id in &pending {
+        rotator.advance(id).await?;
+    }
+    Ok(Self {
+        owner,
+        rotator,
+        home,
+    })
+}
+```
+
+```rust
+fn pending(rotator: &Rotator) -> Vec<[u8; 16]> {
+    let view = rotator.watch().borrow().clone();
+    view.rotations
+        .iter()
+        .filter(|rotation| {
+            let mut contacts = rotation.groups.iter().flat_map(|group| &group.contacts);
+            rotation.stage != RotationStage::Finished
+                || contacts.any(|&(_, progress)| {
+                    matches!(progress, ContactProgress::Moved | ContactProgress::MovedCut)
+                })
+        })
+        .map(|rotation| rotation.id)
+        .collect()
+}
+```
+
+It stops the source first, then ends the journal, then stops the Servers the `Rotator` was given:
+
+```rust
+async fn stop(self) -> Result<(), Failure> {
+    stop(self.home).await?;
+    // The journal ends before the Servers that the host holds.
+    self.rotator.close().await;
+    let targets = std::mem::take(&mut *lock(&self.owner.targets));
+    for server in targets {
+        server.shutdown().await?;
+    }
+    Ok(())
+}
+```
+
+After the restart Bob reaches the new key, Carol the old one, and the old key gives Bob no data session:
+
+```rust
+greet(&bob, directory.target(new)?).await?;
+greet(&carol, directory.target(carol_knows)?).await?;
+refused(&bob, directory.target(old)?).await?;
+```
+
+### 7. On a real network
+
+The example shows the Direct shape; the composed shape below has not been run with it.
+
+- Build each Server with `.network(Network::Public)` or `Network::Custom(..)`, without `bind`. It publishes its record under its own key, and a contact dials `PeerTarget::by_key(key)` with no address table (see [Messenger](#messenger-peer)).
+- A first dial by key takes a record lookup (at most 30 s) and then waits at most 20 s for a route; set your own timeout for one total bound.
+- Only 16 contacts of an address have a [fallback place](#fallback-places) (hole punching, Yggdrasil standby, relay carrier). Name them with `fallback_priority`, also on every Server built for a new key; the others connect only where the Server is directly reachable.
+- The publish gate of `Rotator::advance` waits until the record of the new key is published, at most 60 s.
+- An [`AddressRegistry`](#several-addresses-in-one-program) holds several listening Servers and dials from none. A program whose addresses also dial keeps one `Peer` for each and its own table of them.
+
 
 ## SDK shutdown and thread footprint
 
 A cancelled `start()` future is not proof that its role has stopped or been joined. For a running handle, use `request_stop()` then `wait()` when you need a resumable, joined stop; `shutdown().await` is also available as documented for each handle. Roles do NOT each own a dedicated thread or runtime: every started role runs through ONE process-wide shared generation — a single supervisor thread, a single host thread and one shared serving runtime whose configured-total layout comes from the SDK generation sizing function and defaults to the machine's parallelism when unset. The bootstrap/control runtime which calls into a configured CLI serving run remains alive but idle while that call joins the dedicated serving thread; it is not absent during the wait. This separate CLI runtime is not the SDK shared generation's default serving pool. One small process-wide supervisor thread remains parked even after all roles end; it does not mean a role is still running. A sinkless `Server::run` serves on the caller's runtime, and a declared `program_threads` total makes it fail typed before anything starts.
 
+Cancellation: unless an item says otherwise, **dropping a future is not a clean shutdown**. Await the explicit `close`/`shutdown`/`stop` operations. Many futures are documented `cancel-safe: NO` in their doc comments.
+
 ## The facade (crate root)
 
-Start here. The facade wraps the composed roles and the direct endpoint in typed builders and `Send` handles; everything below it stays available. The supported facade items are the ones in the table below — `PeerKey`, `KeyError` and `ShareCodeError`, `AllowList` and `AllowListError`, `Server` and `Service`, `Client` with their builders and running handles, `Handler`, `Network` and `NetworkSpec`, `ServiceStream`, `OpenedStream` and `StreamPath`, the optional message framing helper `Framed` with `FrameError`, `DEFAULT_MAX_FRAME` and its split halves `FrameReader`, `FrameWriter` with `SendStart` (see [Framing messages](#framing-messages)), and the messenger `Peer` with `PeerTarget`, `PeerError`, `MAX_PEERS` and `HARD_PEER_LIMIT` — plus `LogSink` (its own section below), `SdkError` and the `AddressError` it wraps. The example [`sdk-example.rs`](sdk-example.rs) is included in the crate's test build (`#[cfg(test)]` only — it is not part of the shipped library) and run verbatim by `startup::facade::tests::guide`.
+The facade wraps the composed roles and the direct endpoint in typed builders and `Send` handles; everything below it stays available. The supported facade items are the ones in the table below — `PeerKey`, `KeyError` and `ShareCodeError`, `AllowList` and `AllowListError`, `Server` and `Service`, `Client` with their builders and running handles, `Handler`, `Network` and `NetworkSpec`, `ServiceStream`, `OpenedStream` and `StreamPath`, the optional message framing helper `Framed` with `FrameError`, `DEFAULT_MAX_FRAME` and its split halves `FrameReader`, `FrameWriter` with `SendStart` (see [Framing messages](#framing-messages)), and the messenger `Peer` with `PeerTarget`, `PeerError`, `MAX_PEERS` and `HARD_PEER_LIMIT`, the [Server control](#server-control) handle `ServerControl`, the [`AddressRegistry`](#several-addresses-in-one-program), the [`Rotator`](#the-rotation-driver-rotator) with its `RotationHost`, and the [`ProgramBudget`](#program-wide-stream-budget) — plus `LogSink` (its own section below), `SdkError` and the `AddressError` it wraps. The example [`sdk-example.rs`](sdk-example.rs) is included in the crate's test build (`#[cfg(test)]` only — it is not part of the shipped library) and run verbatim by `startup::facade::tests::guide`.
 
 ```rust
 let server = Server::builder(server_identity)
@@ -152,16 +384,20 @@ let mut stream = running_client.connect().await?;      // AsyncRead + AsyncWrite
 | `Server::run(shutdown)` | A start-paused Server is refused with `SdkError::Setup` before any bind (`run` has no handle to resume it). Without a sink, serves on the caller's runtime when no `ProgramTotals.threads` total is installed (no SDK runtime or thread starts; the caller's runtime is never resized). With one installed, it fails typed with `BudgetError::SinkFreeRunThreadsInstalled` — its Display names `program_threads` — BEFORE anything starts: a sink-free run and the fixed shared-generation sizing are mutually exclusive, so use `Server::start` or configure `log_sink`/`with_log_sink` instead. A sink-free run still claims the generation-start slot, so a NEW thread total afterwards fails with `BudgetError::ProgramThreadsAfterStart`. With `log_sink`/`with_log_sink`, serves through the same shared generation as `Server::start`, awaits startup before polling, then selects caller shutdown against role completion, and joins shutdown on request; dropping the run future is not clean shutdown. |
 | `Server::start()` | Runs the Server through the shared generation (one supervisor, one host thread, one shared runtime; no dedicated per-role thread) and returns a `Send` `RunningServer` once it is up: `address()`, `local_addr()` (the native socket; a wildcard IP means all interfaces), `request_stop()`, `shutdown().await`, `wait().await`. `wait()` is cancel-safe to resume: dropping it keeps the outcome and the joined shutdown, and a later `wait()` returns the original outcome exactly once (`Closed` afterwards). `shutdown().await` consumes the handle, so a cancelled `shutdown` cannot resume; prefer `request_stop()` (synchronous, idempotent) followed by `wait()`. |
 | `Handler` | Implemented for `Fn(PeerKey, ServiceStream) -> Fut` where the closure is `Send + Sync + 'static` and `Fut: Future<Output = ()> + Send + 'static`; called once per admitted stream with the authenticated client key; at most 16 per client session; a panic ends that stream only. |
-| `Peer::start(server)` / `Peer::start_with_limit(server, destinations)` / `Peer` | Starts the supplied `Server` through the shared generation and keeps its identity privately (the second form sets the [destination limit](#messenger-peer)); returns a `Peer` with `address()`, `local_addr()` (same meaning and `Option<SocketAddr>` shape as `RunningServer::local_addr`), `resolve(&self, PeerKey) -> Result<Vec<PeerTarget>, SdkError>`, `connect(&self, PeerTarget)`, `ask_rotation(&self, PeerTarget)` and `accept_rotation(&self, &VerifiedRotation, old, target)` (see [Rotating the contacts of an address](#rotating-the-contacts-of-an-address)), synchronous idempotent `request_stop()`, and resumable `wait()`. A Direct Peer has no network object: `resolve` answers `SdkError::Peer(PeerError::NotComposed)`. A composed Peer resolves the key's published record through its Server's own Mainline lookup with one bounded deadline and returns the record's native candidate addresses as Direct targets in record order (private and loopback addresses included); a key without a record answers `PeerError::NotFound`, a lookup that ends without an answer answers `PeerError::LookupFailed`, and a stopped Peer or a closed Server answers `SdkError::Closed`. Both Direct and composed Peers accept `PeerTarget::direct`: the first `connect` for a distinct destination key builds and starts one Direct `Client` with a clone of the Peer identity, and later opens reuse it. A Direct open uses `RunningClient::connect_with_path`, so success proves remote admission and reports `StreamPath::Native`; a Direct target's address dials only the Direct lane, without key-directed punching, relay negotiation or Yggdrasil standby for the dialed leg. A `PeerTarget::by_key` is accepted only by a composed Peer (a Direct Peer answers `PeerError::NotComposed` before any destination is registered): a key-only destination's lane resolves the key's record once through the Peer's own Server composition (one absolute lookup deadline of 30 s) and dials the candidate addresses through the live Server's native stack (the attached Client role) with the Client's native attempt schedule under one 20 s total bound per open (see **By key** below), without key-directed punching, relay negotiation or Yggdrasil standby for the dialed leg; its dial and open failures stay `SdkError::Forward(..)`, and a stopped Peer or a Server that has ended answers `SdkError::Closed`. A Direct destination that went away answers `SdkError::Peer(PeerError::PeerDown)` and the next `connect` rebuilds its lane (no timer or background retry: one attempt per `connect`); an allowlist denial of a Direct destination stays the typed `SdkError::Network(NetworkError::AccessDenied)` or `PeerMismatch`. `wait()` stops and joins the Server and every destination Client, returns the Server's outcome, and survives cancellation; destination Client outcomes are joined but not surfaced (a panicked control task is `ForwardError::TaskFailure`). Destination control tasks use the caller's Tokio runtime. |
+| `ServerControl` | The cloneable handle of a running Server (`RunningServer::control()`, `Peer::server_control()`): state, events, `pause`, `resume`, `request_stop`, the live allowed keys and the rotation offers. See [Server control](#server-control). |
+| `AddressRegistry` | The Servers of one program, one per key, under one budget. It listens only. See [Several addresses in one program](#several-addresses-in-one-program). |
+| `Rotator` / `RotationHost` | Moves chosen contacts of an address to new keys from a journal file. See [the rotation driver](#the-rotation-driver-rotator). |
+| `ProgramBudget` | Program-wide totals of streams and threads, shared by key weights. See [Program-wide stream budget](#program-wide-stream-budget). |
+| `Peer::start(server)` / `Peer::start_with_limit(server, destinations)` / `Peer` | Starts the supplied `Server` through the shared generation and keeps its identity privately (the second form sets the [destination limit](#bounds)); returns a `Peer` with `address()`, `local_addr()` (same meaning and `Option<SocketAddr>` shape as `RunningServer::local_addr`), `server_control()`, `resolve(&self, PeerKey) -> Result<Vec<PeerTarget>, SdkError>`, `connect(&self, PeerTarget)`, `forget(&self, PeerKey)`, `ask_rotation(&self, PeerTarget)` and `accept_rotation(&self, &VerifiedRotation, old, target)` (see [Rotating the contacts of an address](#rotating-the-contacts-of-an-address)), synchronous idempotent `request_stop()`, and resumable `wait()`. It dials and listens: how it opens, fails and stops is in [Messenger](#messenger-peer). |
 | `PeerTarget` | One destination: `PeerTarget::direct(PeerKey, SocketAddr)` or `From<(PeerKey, SocketAddr)>` (a Direct target with a stored address), or `PeerTarget::by_key(PeerKey)` (a key-only target accepted only by a composed Peer), with `key()` and `address() -> Option<SocketAddr>` (`None` for a key-only target). The same key reuses the existing lane; the first registered target wins. |
-| `PeerError` | The one typed carrier for Peer outcomes: `PeerError::LimitReached { limit }`, `PeerError::NotComposed` (a Direct Peer has no Mainline lookup), `PeerError::NotFound` (the key has no published address record), `PeerError::LookupFailed` (the lookup ended without an answer) and `PeerError::PeerDown` (a Direct destination could not be reached; Display `the destination peer could not be reached`). A Direct destination becomes `PeerDown` when its first dial fails with a timeout, connection, handshake or native-path failure, or when its established session or Client role has ended (the peer closed it or the path was lost); a Direct denial (`SdkError::Network(NetworkError::AccessDenied)` or `PeerMismatch`), `LimitReached`, `NotComposed`, `NotFound`, `LookupFailed`, a key-only destination's `SdkError::Forward(..)` errors and the `SdkError::Closed` of a stopped Peer or a closed Server are never `PeerDown`. The destination limit is produced before a destination Client is built or started. |
+| `PeerError` | The one typed carrier for Peer outcomes: `PeerError::LimitReached { limit }`, `PeerError::NotComposed` (a Direct Peer has no Mainline lookup), `PeerError::NotFound` (the key has no published address record), `PeerError::LookupFailed` (the lookup ended without an answer) and `PeerError::PeerDown` (a Direct destination could not be reached; Display `the destination peer could not be reached`; when: [Messenger](#messenger-peer)). The destination limit is produced before a destination Client is built or started. |
 | `SdkError::Peer(PeerError)` | The facade variant that carries a `PeerError`, so a Peer precondition refusal or a Direct destination that went away is told apart from a failed open. Its Display is `peer: ...`, and the typed error is available as `source()`. |
 | `MAX_PEERS` / `HARD_PEER_LIMIT` | The destination limit of a `Peer`: `MAX_PEERS = 16` is what `Peer::start` uses, and `Peer::start_with_limit(server, destinations)` takes `1..=HARD_PEER_LIMIT` (32). A value outside that range is `SdkError::Setup` before anything is bound or leased. The chosen value is the `limit` reported by `PeerError::LimitReached { limit }`. Key-only destinations take session slots of the Peer's Server, a pool of 32 shared with inbound sessions, so a high limit can leave no slot for inbound clients. |
 | `Client::builder(identity, server)` | `server_address` (required for `Network::Direct`), `network`, `fallback`, `listen`, `address_key_file`, `address_key` (in-memory; see below), and `log_sink(impl LogSink)`; `build()` validates like a config file (a Direct builder rejects a missing server address at build, whereas parsed config text can retain no address until start; an in-memory `address_key` is not subject to the file-path Direct-mode rejection). `Client::from_config_file(path)`, `from_config_file_with_password(path, password)`, `from_config(config, identity)` and `with_log_sink(impl LogSink)` are also available. |
 | `Client::start()` / `RunningClient` | `start()` returns a running handle; `connect().await -> Result<ServiceStream, SdkError>` and `connect_with_path().await -> Result<OpenedStream, SdkError>` are methods on `RunningClient` (the latter additionally reports which payload path opened that stream (`StreamPath`), resolving only after the Server acknowledges setup); `local_addr()` (the loopback listener, when there is one: always in the composed shape and in the config-file/`from_config` shapes, in the direct builder shape only when `listen` was set); `request_stop`, `shutdown`, `wait`. `wait()` is cancel-safe to resume: the outcome is returned exactly once (`Closed` afterwards), after the role is joined through the shared generation. `shutdown().await` consumes the handle, so a cancelled `shutdown` cannot resume; prefer `request_stop()` followed by `wait()`. After such a joined stop, a further `connect()` on the retained handle returns `Closed` without dialing the stale loopback address. The direct shape opens a QUIC stream on the session; the composed shape connects to the role's loopback listener, which forwards over the active path. A successful direct `connect()` returns after the Server acknowledged the stream; a successful composed `connect()` only establishes the local hop (a local `TcpStream` to the role's loopback listener) and does not prove remote admission by the Server; `connect_with_path()` on the composed shape asks the role to open the stream itself and resolves after the acknowledgement. |
 | `Network` | `Direct` (one QUIC socket, no discovery), `Public` (the defaults `init` writes) or `Custom(NetworkSpec { bootstrap, ygg_peers, relay })`. |
 | `ServiceStream` | One bidirectional byte stream. `shutdown()` finishes the sending side and keeps written bytes deliverable; dropping an unfinished stream resets it (QUIC-backed streams reset on drop — this includes what the Server's handlers receive, in both shapes; a composed Client's `connect()` returns the ordinary TCP wrapper with normal socket-drop semantics). |
-| `SdkError` | Wraps the config, identity, allowlist, startup, network, stream and local I/O errors (`From` for each); forwarding failures wrap as `SdkError::Forward(ForwardError)`, including `LimitReached` for the peer's stream-budget refusal (see the `shaar::network` wire protocol below). `SdkError::Rotation(RotationFailure)` is a rotation that was not offered or accepted (see [Rotating the contacts of an address](#rotating-the-contacts-of-an-address)). `SdkError::Peer(PeerError)` carries the messenger preconditions, lookup outcomes and Direct peer-down (the destination limit reached, a Direct Peer asked to resolve or given a key-only target, a key with no record, a lookup without an answer, `PeerDown` for a Direct destination that went away). `SdkError::Address(AddressError)` refuses a second live Server with one key (below). Plus `Setup(&'static str)` for builder misuse and `Closed`; `RolePanicked` is returned by `wait()` when the joined role panics after publishing `Ok(())`. Display names fields and stages only; exceptions: identity I/O errors forward the OS error's text, which may include a path, and `SdkError::Io` retains its `std::io::Error` as `source()`. |
+| `SdkError` | Wraps the config, identity, allowlist, startup, network, stream and local I/O errors (`From` for each); forwarding failures wrap as `SdkError::Forward(ForwardError)`, including `LimitReached` for the peer's stream-budget refusal (see the `shaar::network` wire protocol below). `SdkError::Rotation(RotationFailure)` is a rotation that was not offered or accepted (see [Rotating the contacts of an address](#rotating-the-contacts-of-an-address)). `SdkError::Peer(PeerError)` carries the messenger preconditions, lookup outcomes and Direct peer-down (the destination limit reached, a Direct Peer asked to resolve or given a key-only target, a key with no record, a lookup without an answer, `PeerDown` for a Direct destination that went away). `SdkError::Address(AddressError)` refuses a second live Server with one key (below), and `SdkError::Budget(BudgetError)` a [program budget](#program-wide-stream-budget) that could not be installed, registered or activated. Plus `Setup(&'static str)` for builder misuse and `Closed`; `RolePanicked` is returned by `wait()` when the joined role panics after publishing `Ok(())`. Display names fields and stages only; exceptions: identity I/O errors forward the OS error's text, which may include a path, and `SdkError::Io` retains its `std::io::Error` as `source()`. |
 
 **One live Server per key (process-wide lease).** `Server::start`, `Server::run` and `Peer::start` (both Direct and composed shapes) take a process-wide lease on the Server's `PeerKey` before any bind, generation claim or budget activation; a second live Server with the same key in the same process is refused with `SdkError::Address(AddressError::KeyInUse)` (the message carries no key text). The lease is released when the Server's resources are gone: after its joined close and before `wait()`/`shutdown()` returns, so a same-key restart starts directly without a retry loop (the `Stopped` status comes a moment earlier and is not that barrier); a failed start, a dropped start future or handle, and a panicked role release it too. A dropped `run` future without a log sink releases it at once, while its resources may still be closing. Two Clients, or a Client and a Server, may still share one key. The lease does not cover other processes, other devices holding the same seed, or crate-internal roles that bypass the facade.
 
@@ -189,6 +425,9 @@ listed as `Stopped` until `stop_and_wait` takes it away or a new `start` reuses 
 32 ended entries are kept, the lowest ids go first). An address stopped while it starts is ended
 by its own `start` call, which returns `Stopped`; `stop_and_wait` and `shutdown` do not wait for
 such a call, so await it too before the program ends.
+
+A registry only listens: no method of it gives a `Peer`. A program whose addresses also dial keeps
+one `Peer` for each address and its own table of them.
 
 The addresses have independent keys, sockets and records, but one program does not hide that
 they belong together: they share the public IP address of the device, and records published or
@@ -313,9 +552,11 @@ key, state }` with `ContactState::Active`, `Redirecting`, `Moved` or
 `PerContact`, or `Partition` of disjoint groups covering the choice) and one
 `RotationTarget` per group (`Key(PeerKey)` or `Fresh`, a key the executor will
 generate). `RotationBounds::DEFAULT` allows 64 chosen contacts and 32 groups;
-`RotationBounds::HARD` allows 256 chosen contacts and 32 groups; each group is
-a new live address and live addresses are bounded by the address registry (a
-later leaf), so a key per contact works for up to 32 contacts by default. The
+`RotationBounds::HARD` allows 256 chosen contacts and 32 groups. Each group is
+a new live address, and the planner does not know how many the application can
+serve: through one [`AddressRegistry`](#several-addresses-in-one-program), which
+holds 8 live addresses by default and at most 32, the source included, a key
+per contact serves at most 7 contacts by default and 31 at the highest limit. The
 planner checks, in order, the bounds, the contact list (no repeated key and
 never the source), the non-empty choice, the contact bound, the choice (known,
 distinct and `Active` contacts), the group bound, the partition, the target
@@ -599,6 +840,8 @@ What the program must do itself:
 - Judge the target. The SDK cannot know whose key it is. Refuse, or ask the user about, a target
   that is another contact's key or one of the program's own addresses: otherwise messages meant
   for one contact reach another.
+- Find the target. The proof carries its key only: a composed Peer dials it by key, a Direct program
+  needs its address from somewhere else.
 - Store `offer.target()` before `accept_rotation`, and try it if the old address later refuses
   data. The answer can be lost after the move was recorded, and `Refused` after a slow
   confirmation hook is not final: the hook may have written its record, and the Server then
@@ -699,6 +942,8 @@ The calls:
 After a restart of the application: `open`; `advance` every rotation that is not finished or has
 a moved contact; start each source through `attach`; then `advance` the same rotations again.
 
+The journal is [bounded](#bounds) and keeps finished rotations until `forget`.
+
 A move is the contact's consent once it is recorded. When the answer of the hook is lost (the
 3 s bound, a stop of the call), the journal tells the running source that the contact moved, so
 a retry is accepted also after the window.
@@ -789,10 +1034,15 @@ arrives — the caller's own timeout is the only other deadline.
 
 **When a peer goes away.** A Direct destination that went away answers
 `SdkError::Peer(PeerError::PeerDown)` and the next `connect` rebuilds that destination's lane (no
-timer or background retry: one attempt per `connect`); an allowlist denial of a Direct destination
-stays the typed `SdkError::Network(NetworkError::AccessDenied)` or `PeerMismatch`. A key-only
-destination keeps its lane: the attached role dials a lost path again, at the latest at the next
-open, and its failures stay `SdkError::Forward(..)`.
+timer or background retry: one attempt per `connect`). It goes away when its first dial fails with
+a timeout, connection, handshake or native-path failure, or when its established session or Client
+role has ended (the peer closed it or the path was lost). An allowlist denial is never `PeerDown`:
+it stays the typed `SdkError::Network(NetworkError::AccessDenied)` or `PeerMismatch`. A session
+that was closed as denied ends the lane too, so the open that meets it and the ones queued behind
+it answer the denial and the next `connect` dials again (written, not yet run). Nor are
+`LimitReached`, `NotComposed`, `NotFound`, `LookupFailed`, a stopped Peer or a closed Server
+(`SdkError::Closed`) `PeerDown`. A key-only destination keeps its lane: the attached role dials a
+lost path again, at the latest at the next open, and its failures stay `SdkError::Forward(..)`.
 
 **Forgetting a destination.** `peer.forget(key).await` stops and joins the lane of `key` and frees
 its slot: `Ok(true)` when a lane was registered, `Ok(false)` when there was none,
@@ -1074,3 +1324,156 @@ This layer is a supported lower-layer choice for embedding the composed roles di
 Multi-instance use from one process is source-verified by the in-crate test fixture: it composes two independently keyed Servers (distinct Server identities and distinct per-Client allowlists, services and handle lifetimes) in a single process against a shared bootstrap, and a duplicate start with a live composed identity is refused with `Yggdrasil start failed: key already in use by a live transport`. This fixture does not prove detached composed or key-only discovery across processes.
 
 The binaries wire exactly this sequence, plus signal handling and error printing, in each binary's `src/cli/lib.rs` (`main.rs` delegates to it). **Verified**: the real binaries in CI. **Unverified**: use of the composed roles from a third-party crate. See the detached-consumer recipe above for the narrower Direct loopback facade path covered by the CI acceptance case; composed roles from a third-party crate remain unverified.
+
+## Bounds
+
+The bounds an embedding program can meet, in this one table. "Setting" names what changes a bound; "—" means it is fixed.
+
+| Bound | Value | Setting | At the bound |
+|---|---|---|---|
+| Destinations of a `Peer` | 16, at most 32 (written, not yet run) | `Peer::start_with_limit` | `PeerError::LimitReached { limit }` |
+| Live addresses of an `AddressRegistry` | 8, at most 32 | `with_live_limit` | `AddressError::LiveLimit` |
+| Ended registry entries kept | 32 | — | the lowest ids are dropped |
+| Live Servers of one key in a process | 1 | — | `AddressError::KeyInUse` |
+| Allow list, built or read from a file | 256 entries (`AllowList::MAX_ENTRIES`), 16,896 bytes | — | `AllowListError::TooMany` or `TooLarge` |
+| Live key table of a running Server | 256 keys | — | `AccessError::KeyLimit` |
+| [Fallback places](#fallback-places) (punch, Yggdrasil standby, relay carrier) | 16 | `fallback_priority` names who holds them | the other keys: native QUIC and control channel only, no typed refusal |
+| Live data sessions of a Server, inbound and by-key outbound | 32 | — (a lower-level `ServerRole`: 1 to 32) | refused; a by-key dial answers `ForwardError::Capacity` |
+| Pending inbound handshakes; parked hit resumes | the session limit, each | — | refused; dropped |
+| Live data sessions of one client key | 8 (`MAX_SESSIONS_PER_KEY`), [details](#per-key-session-limit) | — | closed after the handshake, without the denial code |
+| Live sessions of one Client endpoint | 1 | — | a composed Client's native and standby sessions are on two endpoints |
+| Streams per session, and handler calls of a session at once | 16 | — | refused, no queue |
+| QUIC windows | receive 256 KiB per stream and 1 MiB per connection; send 1 MiB | — | backpressure |
+| Native idle timeout; keepalive; handshake; stream setup | 5 s; 2 s; 10 s; 10 s | — | the session or the open fails |
+| Control connections | 4 per Server, 1 per contact | — | closed for capacity; a Client asks up to 4 times |
+| Queued opens of one `Peer` lane | 8 | — | the open waits |
+| Held sessions of one by-key lane | 2 | — | the oldest is given up and its streams are cut |
+| Rotation requests of one `Peer` at once | 4 | — | the request waits |
+| By-key record lookup; route wait; Direct connect | 30 s; 20 s; 3 attempts of 12 s | the caller's own timeout around the call | `PeerError::LookupFailed`; `ForwardError::Deadline`; a `Peer` answers `PeerDown` |
+| Local forwards and queued opens of a `RunningClient` | 16; 8 | — | waits |
+| Server event channel | 16 | — | `Lagged`; `state()` stays right |
+| Contacts and groups of one rotation plan | 64 and 32, at most 256 and 32 | `RotationRequest::bounds` | `PlanError` |
+| Rotation journal | 64 rotations, 2048 entries, 32 groups and 256 contacts per rotation, 1 MiB; 64 queued calls | — | `RotatorError::Limit`; `Busy` for the queue |
+| Rotation window | at most 30 days, no default | the `window` of `begin` | `RotatorError::Window` |
+| Rotation proof validity | 5 minutes, from 1 second to 1 hour | `rotation_proof_validity` | `build` refuses another value |
+| Confirmation hook; target future; publish gate | 3 s; 60 s; 60 s | — | refusal, the offer stays; asked again later; a `GroupFailure` |
+| [Program totals](#program-wide-stream-budget) of streams and threads; weights; slowdown | no cap unless installed; a thread total is at least 4 | `ProgramBudget`, `budget`, `slow` | `ForwardError::LimitReached`; `BudgetError` |
+| Work accounts; work tasks | 64 Server keys and one Client class; 16,384 | — | refused |
+| Framed message | 1 MiB (`DEFAULT_MAX_FRAME`) | `Framed::with_max` | `FrameError::TooLarge` |
+| Composed network | 1 to 4 bootstrap entries, 1 to 4 Yggdrasil peers, 4 addresses per record, configuration file 1 MiB | `NetworkSpec`, configuration file | configuration error |
+
+## Appendix: detached Direct consumer checkout
+
+This recipe assumes the product checkout is at `../shaar-stack`, with its source trees prepared under `target/` (CI does it with the prepare-sources action; on a machine that holds the pinned archives, `.github/actions/prepare-sources/local_prepare.py` runs the same prepare-only recipes offline), and an independent consumer application is at `../shaar-sdk-consumer`. The consumer has its own workspace and lockfile; it is not a member of the product workspace. The consumer manifest is not hand-written: the product root `Cargo.toml` owns the `[patch.crates-io]` table that redirects crates-io dependencies to the prepared source trees under `target/`, and the consumer workspace must carry the same patch entries rebased to its own location, plus a `shaar` path dependency on the product's `crates/shaar` and the pinned `tokio` declaration. Generate it by running, from the product checkout root:
+
+```sh
+python -I .github/actions/prepare-sources/sdk-consumer/render_consumer_manifest.py Cargo.toml ../shaar-sdk-consumer/Cargo.toml
+```
+
+The helper reads the product root manifest and writes the consumer `Cargo.toml` with every `[patch.crates-io]` entry rebased to a forward-slash path. It fails with a nonzero status, and writes nothing, when the table is missing or empty, when an entry or another patch source carries more than a plain `path` (the helper cannot copy it faithfully), or when a patch target is absent: the message names the missing path and says that the product sources must be prepared first. It never falls back to the crates.io registry. It also never overwrites: when the output file already exists it fails and leaves that file byte-for-byte unchanged, so for an existing application render to a fresh file name beside the host workspace manifest and merge its patch table and two dependencies into the host manifest by hand. CI runs this recipe on every change of the fixture, in a consumer directory whose name contains a space and which is not the checked-in fixture directory. Use a binary root beginning with `#![forbid(unsafe_code)]`. To demonstrate the bounded public API path, copy `../shaar-stack/.github/actions/prepare-sources/sdk-consumer/src/main.rs` to `src/main.rs`. It starts an in-process handler Server and a Client explicitly configured for `Network::Direct`, exchanges and compares 300,000 exact binary bytes, reports a nonzero mismatch error, then shuts down Client before Server. With the product sources prepared, from the consumer application directory generate and verify its lock without hand-writing it:
+
+```sh
+cp ../shaar-stack/Cargo.lock Cargo.lock
+cargo build
+python -I ../shaar-stack/.github/actions/prepare-sources/sdk-consumer/lock_check.py --product-lock ../shaar-stack/Cargo.lock --consumer-lock Cargo.lock --root-package shaar-sdk-consumer
+cargo build --locked
+cargo run --locked
+```
+
+The first build is intentionally unlocked so Cargo can add the consumer root package to the copied product lock. The checker requires every non-root consumer package to match the product lock's name, version, source and checksum, and confirms the root depends on `shaar`; the consumer-only root is ignored. **CI acceptance scope:** this fixture covers only public-facade Direct loopback with an in-process handler and an exact byte exchange. It does not verify composed networking, discovery, external service forwarding, or publication/install from a registry. The fixture's lockfile is CI-generated and is not checked in.
+
+The runnable example [`examples/composed.rs`](../../.github/actions/prepare-sources/sdk-consumer/examples/composed.rs) of the CI fixture, together with its product-side driver, is designed to verify composed discovery: that a detached application using the public facade can discover and reach its in-process handler through a controlled Mainline record. Evidence is claimed only conditionally: for a candidate whose CI run prints the exact receipt `SDK_CONSUMER_COMPOSED_OK` on BOTH Ubuntu and Windows. Until such a run is printed on both platforms, no composed-discovery evidence is claimed by this paragraph. The same composed example also exercises `connect_with_path()` and, after a verified exact exchange, reports the payload path on the exact line `SDK_CONSUMER_COMPOSED_PATH=native` (this fixture's Client uses `Fallback::Signal`, so the only possible path is native). Raw `ServerRole`/`ClientRole` use from a third-party crate remains unverified.
+
+## Appendix: root declarations
+
+```text
+shaar-root-declarations
+module config
+module identity
+module network
+module startup
+export network::DEFAULT_MAX_FRAME
+export network::FrameError
+export network::FrameReader
+export network::FrameWriter
+export network::Framed
+export network::SendStart
+export network::ServiceStream
+export startup::facade::AccessError
+export startup::facade::AddressError
+export startup::facade::AddressId
+export startup::facade::AddressInfo
+export startup::facade::AddressRegistry
+export startup::facade::AllowAction hidden
+export startup::facade::AllowList
+export startup::facade::AllowListError
+export startup::facade::BudgetError
+export startup::facade::Client
+export startup::facade::ClientBuilder
+export startup::facade::Contact
+export startup::facade::ContactProgress
+export startup::facade::ContactState
+export startup::facade::ControlError
+export startup::facade::DEFAULT_LIVE_LIMIT
+export startup::facade::Domain
+export startup::facade::GroupFailure
+export startup::facade::GroupStatus
+export startup::facade::Grouping
+export startup::facade::HARD_LIVE_LIMIT
+export startup::facade::HARD_PEER_LIMIT
+export startup::facade::Handler
+export startup::facade::KeyAccess
+export startup::facade::KeyError
+export startup::facade::KeyRotationProof
+export startup::facade::LogSink
+export startup::facade::MAX_PEERS
+export startup::facade::Network
+export startup::facade::NetworkSpec
+export startup::facade::OpenedStream
+export startup::facade::Peer
+export startup::facade::PeerError
+export startup::facade::PeerKey
+export startup::facade::PeerTarget
+export startup::facade::PlanError
+export startup::facade::ProgramBudget
+export startup::facade::ProgramTotals
+export startup::facade::PublicationFailure
+export startup::facade::RotationBounds
+export startup::facade::RotationConfirm
+export startup::facade::RotationError
+export startup::facade::RotationFailure
+export startup::facade::RotationGroup
+export startup::facade::RotationHost
+export startup::facade::RotationNotice
+export startup::facade::RotationOffer
+export startup::facade::RotationOfferError
+export startup::facade::RotationPhase
+export startup::facade::RotationPlan
+export startup::facade::RotationRequest
+export startup::facade::RotationStage
+export startup::facade::RotationStatus
+export startup::facade::RotationTarget
+export startup::facade::RotationView
+export startup::facade::Rotator
+export startup::facade::RotatorError
+export startup::facade::RunningClient
+export startup::facade::RunningServer
+export startup::facade::SdkError
+export startup::facade::Server
+export startup::facade::ServerBudget
+export startup::facade::ServerBuilder
+export startup::facade::ServerControl
+export startup::facade::ServerEvent
+export startup::facade::Service
+export startup::facade::ServingState
+export startup::facade::SessionClose
+export startup::facade::ShareCodeError
+export startup::facade::Signature
+export startup::facade::StreamPath
+export startup::facade::TargetFailure
+export startup::facade::TargetRequest
+export startup::facade::TargetServer
+export startup::facade::VerifiedRotation
+export startup::facade::allowlist_command hidden
+export startup::facade::plan_rotation
+```
