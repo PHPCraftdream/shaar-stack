@@ -22,11 +22,13 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::Duration;
 
 use iroh_base::PublicKey;
+use shaar_ygg::{DatagramError, ProbeError, YggBridge, YggConfig, YggTransport};
 use tokio::sync::oneshot;
 
 use crate::config::{ClientConfig, ClientOverrides};
-use crate::identity::PeerKey;
-use crate::network::{Allowlist, Limits};
+use crate::identity::{Identity, PeerKey};
+use crate::network::signaling::punch::{self, Kind, PunchChannel, PunchLink, PunchMessage};
+use crate::network::{Allowlist, Limits, RotationOffer, RotationPhase};
 use crate::path::PathKind;
 use crate::startup::role::server_close::set_punch_candidates_for_tests;
 use crate::startup::role::{ClientRole, RoleEvent, ServerRole};
@@ -402,4 +404,194 @@ async fn punch_exchange_establishes_the_direct_path_and_ygg_payload_stays_zero()
     })
     .await
     .expect("punch role acceptance completes within its budget");
+}
+
+// Seeds unused anywhere else in this binary; the clients have a prefix of their own.
+const PLACES_SERVICE: u8 = 0x05;
+const PLACES_TRANSIT: u8 = 0x06;
+/// How long silence is watched for after a removal.
+const QUIET: Duration = Duration::from_secs(3);
+
+/// The punch responder follows the fallback places, not every allowed key: with
+/// the first of 17 keys moved, the seventeenth gets a channel and the first none.
+/// A removal then silences that link and the probe replies of the composition.
+///
+/// The carrier responder has no such case: the carrier admits only the places and
+/// its router has no bound, so a link for any other key is never fed and nothing
+/// outside the responder could tell.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn punch_channels_follow_the_fallback_places() {
+    tokio::time::timeout(PUNCH_BUDGET, async {
+        let (transit, transit_port) = start_listener(PLACES_TRANSIT).await;
+        let transit_uri = format!("tcp://127.0.0.1:{transit_port}");
+        let dead_bootstrap = {
+            let socket =
+                std::net::UdpSocket::bind("127.0.0.1:0").expect("dead bootstrap binds loopback");
+            match socket.local_addr().expect("dead bootstrap address") {
+                SocketAddr::V4(address) => address,
+                SocketAddr::V6(_) => panic!("loopback bootstrap binds IPv4"),
+            }
+        };
+        let server_identity = identity(PLACES_SERVICE);
+        let server_key = server_identity.public_key_bytes();
+        let mut clients: Vec<(PeerKey, [u8; 32])> = (1..=17u8)
+            .map(|tag| {
+                let mut seed = [tag; 32];
+                seed[..4].copy_from_slice(b"l3cP");
+                seed[4] = tag;
+                (PeerKey::of(&Identity::from_seed(seed)), seed)
+            })
+            .collect();
+        clients.sort_unstable_by_key(|(key, _)| *key);
+        let keys: Vec<PeerKey> = clients.iter().map(|(key, _)| *key).collect();
+        let (first, (last, last_seed)) = (keys[0], clients[16]);
+
+        let allowlist = Allowlist::new(&keys).expect("fixture allowlist");
+        let offer = RotationOffer {
+            rotation_id: [1; 16],
+            target: PeerKey::of(&identity(PLACES_TRANSIT)),
+            window_end: 0,
+        };
+        allowlist
+            .restore_rotation(first, offer, RotationPhase::Moved, 0)
+            .expect("the first key is restored as moved");
+        assert_eq!(allowlist.places(), keys[1..].to_vec());
+        let members = allowlist.clone();
+
+        let config = server_role_config_without_relay(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 9)),
+            dead_bootstrap,
+            &transit_uri,
+            "signal",
+        );
+        let (server_log, _) = role_logs();
+        let mut server_role = ServerRole::with_events(
+            config,
+            &server_identity,
+            allowlist,
+            Limits::new(4).expect("fixture limits"),
+            tuned_policy(),
+            server_log,
+        )
+        .expect("server role builds");
+        tokio::time::timeout(ROLE_BUDGET, server_role.start())
+            .await
+            .expect("server start completes within the budget")
+            .expect("server role starts");
+        let server_bridge = server_role
+            .ygg_bridge_for_tests()
+            .expect("started server retains its Ygg bridge");
+        let port = server_role
+            .native_addr()
+            .expect("started server reports its native bound address")
+            .port();
+        set_punch_candidates_for_tests(port, vec![SocketAddr::from((Ipv4Addr::LOCALHOST, port))]);
+
+        // A bare bridge holding the last key in place order stands in for its Client.
+        let transport = YggTransport::start(YggConfig {
+            seed: last_seed,
+            listen: Vec::new(),
+            peers: vec![transit_uri.clone()],
+            allowed_public_keys: Vec::new(),
+            group_password: None,
+        })
+        .await
+        .expect("client transport starts");
+        let client_bridge = YggBridge::new(transport, [server_key]);
+
+        {
+            let (stop, stop_rx) = oneshot::channel::<()>();
+            let mut shutdown = std::pin::pin!(async move {
+                let _ = stop_rx.await;
+            });
+            let mut run = std::pin::pin!(server_role.run(&mut shutdown));
+            let mut channel = PunchChannel::open(&client_bridge, server_key)
+                .await
+                .expect("client punch channel opens");
+            let exchange = async {
+                client_bridge
+                    .probe(server_key, PROBE_BUDGET)
+                    .await
+                    .expect("real authenticated Ygg Ping/Pong warms the path");
+                // No candidates: the Server answers and probes nothing.
+                let offer = PunchMessage {
+                    kind: Kind::Offer,
+                    epoch: 1,
+                    candidates: Vec::new(),
+                };
+                // An Offer is lost until the Server has registered its channels.
+                loop {
+                    let _ = channel.send(&offer, PROBE_BUDGET).await;
+                    let wait = Duration::from_millis(500);
+                    if let Ok(raw) = tokio::time::timeout(wait, channel.recv_raw()).await {
+                        break punch::decode(&raw.expect("client punch channel stays open"));
+                    }
+                }
+            };
+            let answer = tokio::time::timeout(ROLE_BUDGET, async {
+                tokio::select! {
+                    result = &mut run => panic!("server ended before the answer: {result:?}"),
+                    answer = exchange => answer,
+                }
+            })
+            .await
+            .expect("the seventeenth key, last in place order, gets an Answer");
+            assert_eq!(answer.map(|message| message.kind), Some(Kind::Answer));
+
+            // The last channel is registered, so all of them are: the table is full.
+            assert!(matches!(
+                PunchChannel::open(&server_bridge, *last.as_bytes()).await,
+                Err(DatagramError::AlreadyRegistered)
+            ));
+            assert!(matches!(
+                PunchChannel::open(&server_bridge, *first.as_bytes()).await,
+                Err(DatagramError::Busy)
+            ));
+
+            // Removed while the Server runs: no Answer and no Pong.
+            members.remove(last, false).expect("the key is removed");
+            let offer = PunchMessage {
+                kind: Kind::Offer,
+                epoch: 2,
+                candidates: Vec::new(),
+            };
+            let answered = tokio::time::timeout(QUIET, async {
+                loop {
+                    let _ = channel.send(&offer, PROBE_BUDGET).await;
+                    let wait = Duration::from_millis(500);
+                    if let Ok(raw) = tokio::time::timeout(wait, channel.recv_raw()).await {
+                        let message = raw.as_deref().and_then(punch::decode);
+                        // A late copy of the first Answer carries epoch 1.
+                        if message.is_none_or(|message| message.epoch == 2) {
+                            return;
+                        }
+                    }
+                }
+            })
+            .await;
+            assert!(answered.is_err(), "an Offer of a removed key was answered");
+            assert_eq!(
+                client_bridge.probe(server_key, QUIET).await,
+                Err(ProbeError::TimedOut)
+            );
+
+            let _ = stop.send(());
+            tokio::time::timeout(ROLE_BUDGET, &mut run)
+                .await
+                .expect("server run ends within the budget")
+                .expect("server run ends successfully");
+        }
+
+        tokio::time::timeout(ROLE_BUDGET, server_role.shutdown())
+            .await
+            .expect("server joined close completes within the budget")
+            .expect("server joined close succeeds");
+        client_bridge.close().await.expect("client bridge closes");
+        transit.close().await.expect("transit closes");
+        probe_claim_free(PLACES_SERVICE, "service identity claim released").await;
+        probe_claim_free(PLACES_TRANSIT, "transit identity claim released").await;
+        set_punch_candidates_for_tests(port, Vec::new());
+    })
+    .await
+    .expect("fallback place punch case completes within its budget");
 }

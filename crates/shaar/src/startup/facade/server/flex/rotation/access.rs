@@ -56,6 +56,12 @@ impl ServerControl {
             .withdraw_rotation(&contact, rotation_id)
     }
 
+    /// Marks `contact` moved after the application's record said so; see
+    /// `Allowlist::mark_moved`.
+    pub(in crate::startup::facade) fn mark_moved(&self, contact: PeerKey, offer: &RotationOffer) {
+        self.cell.allowlist().mark_moved(&contact, offer);
+    }
+
     /// The rotation of `contact`, also after the Server stopped. cancel-safe: N/A.
     pub fn rotation(&self, contact: &PeerKey) -> Option<(RotationOffer, RotationPhase)> {
         self.cell.allowlist().rotation_of(contact)

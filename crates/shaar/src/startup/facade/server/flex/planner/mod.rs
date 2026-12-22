@@ -6,10 +6,14 @@
 //! application keeps the contact list, the choice, the targets, the key store
 //! and the journal; the executor drives the plan.
 //!
-//! Each group becomes one new live address. The number of live addresses is
-//! bounded by the address registry (a later leaf), not by a second smaller
-//! limit here, so [`RotationBounds::DEFAULT`] allows 32 groups and a key per
-//! contact for up to 32 contacts.
+//! Each group becomes one new live address. The planner does not know how many
+//! the application can serve: an [`AddressRegistry`](crate::AddressRegistry)
+//! holds 8 live addresses by default
+//! ([`DEFAULT_LIVE_LIMIT`](crate::DEFAULT_LIVE_LIMIT)) and at most 32
+//! ([`HARD_LIVE_LIMIT`](crate::HARD_LIVE_LIMIT)), the source address included.
+//! So through a registry one rotation with a key per contact serves at most 7
+//! contacts by default and 31 at the highest limit, fewer when other addresses
+//! are live, although [`RotationBounds::DEFAULT`] allows 32 groups.
 //!
 //! Validation runs in a fixed order and the first failure wins: the bounds
 //! range, the contact-list contract (`contacts` repeats no key and never
@@ -96,9 +100,9 @@ pub struct RotationBounds {
 
 impl RotationBounds {
     /// Default bounds: 64 contacts and 32 groups. Each group becomes one new
-    /// live address, and live addresses are bounded by the address registry
-    /// (a later leaf), not by a second smaller limit here, so a key per
-    /// contact works for up to 32 contacts by default.
+    /// live address; an [`AddressRegistry`](crate::AddressRegistry) holds 8 by
+    /// default and at most 32, the source address included, so serving the
+    /// groups may be bounded well below this (see the module documentation).
     pub const DEFAULT: Self = Self {
         contacts: 64,
         groups: 32,

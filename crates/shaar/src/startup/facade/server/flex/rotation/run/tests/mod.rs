@@ -1,8 +1,10 @@
 //! Journal tests: the fixed document text, redaction and the shared helpers.
 
 mod bounds;
+mod crash;
 mod document;
 mod events;
+mod file;
 mod walk;
 
 use super::record::{Journal, JournalError, MemberState, RotationId};
@@ -80,7 +82,7 @@ fn planned(chosen: &[PeerKey]) -> Journal {
 /// The rotation `ID` of `chosen`, offered with `target(0)`.
 fn offered(chosen: &[PeerKey]) -> Journal {
     planned(chosen)
-        .offer_all(ID, &[Some(target(0))])
+        .offer_all(ID, &[Some(target(0))], NOW)
         .expect("fixture offer")
 }
 
@@ -109,7 +111,7 @@ fn sample() -> Journal {
         .expect("begin");
     let (journal, kept) = journal.cancel(ID, &[e]).expect("cancel");
     assert_eq!(kept, Vec::<usize>::new());
-    let journal = journal.offer_all(ID, &[Some(b), None]).expect("offer");
+    let journal = journal.offer_all(ID, &[Some(b), None], NOW).expect("offer");
     journal.accept(a, c, ID, b, NOW).expect("accept")
 }
 

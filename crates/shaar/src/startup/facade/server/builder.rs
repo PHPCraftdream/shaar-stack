@@ -13,7 +13,7 @@ use super::{Handler, Server};
 use crate::config::{Fallback, PublishAddress, ServerConfig, ServerOverrides, load_server};
 use crate::identity::{AddressKey, Identity};
 use crate::network::observe::{LogSink, SinkHandle};
-use crate::network::{RotationOffer, RotationPhase};
+use crate::network::{FALLBACK_PLACES, RotationOffer, RotationPhase};
 use crate::startup::facade::{
     AllowList, Network, PeerKey, ProgramBudget, ProgramTotals, SdkError, Service, Text,
     attach_builder_budget, attach_sdk_config_budget,
@@ -26,6 +26,8 @@ use crate::startup::role::server::dispatch::AdmissionGate;
 pub struct ServerBuilder {
     identity: Identity,
     allow: AllowList,
+    /// The keys that take the fallback places first.
+    priority: Vec<PeerKey>,
     service: Option<Service>,
     network: Network,
     fallback: Fallback,
@@ -53,6 +55,7 @@ impl ServerBuilder {
         Self {
             identity,
             allow: AllowList::empty(),
+            priority: Vec::new(),
             service: None,
             network: Network::Direct,
             fallback: Fallback::default(),
@@ -78,6 +81,16 @@ impl ServerBuilder {
     /// The clients to admit; the default list is empty and admits nobody.
     pub fn allow(mut self, allow: AllowList) -> Self {
         self.allow = allow;
+        self
+    }
+
+    /// Names the start keys that hold the fallback places of a Server with a network
+    /// (hole punching, Yggdrasil standby, relay carrier), in the order given; the other
+    /// start keys follow in key order. At most 16 names, each in the allow list
+    /// (checked by [`ServerBuilder::build`]); a repeated call replaces the names.
+    pub fn fallback_priority(mut self, keys: impl IntoIterator<Item = PeerKey>) -> Self {
+        // One more than the bound is enough to refuse.
+        self.priority = keys.into_iter().take(FALLBACK_PLACES + 1).collect();
         self
     }
 
@@ -176,6 +189,7 @@ impl ServerBuilder {
     /// told; [`ServerControl::offer_rotation`](crate::ServerControl::offer_rotation)
     /// needs it.
     pub fn rotation_confirm(mut self, hook: impl RotationConfirm) -> Self {
+        self.rotation.replaced |= self.rotation.journal;
         self.rotation.confirm = Some(Arc::new(hook));
         self
     }
@@ -190,8 +204,10 @@ impl ServerBuilder {
     /// Puts back a rotation recorded before a restart, so the Server starts with it.
     /// `contact` must be in the allow list and named once, and the Server needs
     /// [`ServerBuilder::rotation_confirm`]. A `Moved` contact gets the control channel
-    /// only, never a data session. Invalid records are refused by `build` or, for
-    /// those checked against the Server's key table, by the start before any bind.
+    /// only, never a data session. The window of a moved contact is not checked, and
+    /// an offer that ends more than 30 days ahead (a clock set back) is shortened to
+    /// that. Invalid records are refused by `build` or, for those checked against the
+    /// Server's key table, by the start before any bind.
     pub fn restore_rotation(
         mut self,
         contact: PeerKey,
@@ -202,8 +218,52 @@ impl ServerBuilder {
         self
     }
 
+    /// What a `Rotator` keeps for this Server: its confirmation hook, the recorded
+    /// rotations and the hard-cut contacts.
+    pub(in crate::startup::facade) fn rotation_records(
+        mut self,
+        hook: impl RotationConfirm,
+        recorded: Vec<(PeerKey, RotationOffer, RotationPhase)>,
+        cut: Vec<PeerKey>,
+    ) -> Self {
+        self.rotation.recorded = recorded;
+        self.rotation.cut = cut;
+        self.rotation.confirm = Some(Arc::new(hook));
+        self.rotation.journal = true;
+        self.rotation.replaced = false;
+        self
+    }
+
+    /// Takes the cut contacts out of the allow list and restores the recorded
+    /// rotations of the contacts that stay in it.
+    fn apply_records(&mut self) {
+        let RotationSettings {
+            recorded,
+            cut,
+            restored,
+            ..
+        } = &mut self.rotation;
+        if !cut.is_empty() {
+            let kept = self.allow.keys().iter().copied();
+            self.allow = AllowList::new(kept.filter(|key| !cut.contains(key)))
+                .expect("a subset of a valid list is valid");
+        }
+        let allow = &self.allow;
+        restored.extend(recorded.drain(..).filter(|(key, ..)| allow.contains(key)));
+    }
+
     /// Validates everything and builds the Server; nothing is bound or contacted yet.
-    pub fn build(self) -> Result<Server, SdkError> {
+    pub fn build(mut self) -> Result<Server, SdkError> {
+        // Before the records take the cut contacts out: a cut name is skipped, not refused.
+        if self.priority.len() > FALLBACK_PLACES {
+            return Err(SdkError::Setup("fallback_priority names more than 16 keys"));
+        }
+        if self.priority.iter().any(|key| !self.allow.contains(key)) {
+            return Err(SdkError::Setup(
+                "fallback_priority names a key outside the allow list",
+            ));
+        }
+        self.apply_records();
         if self.address_key.is_some() && self.address_key_file.is_some() {
             return Err(SdkError::Setup(
                 "address_key and address_key_file cannot both be set",
@@ -272,6 +332,7 @@ impl ServerBuilder {
             identity: self.identity,
             allow: self.allow,
             service,
+            priority: self.priority,
             address_key: self.address_key,
             log_sink: self.log_sink,
             budget: server_budget,
@@ -353,6 +414,7 @@ impl Server {
             admission: AdmissionGate::new(),
             publication_withheld: false,
             start_paused: false,
+            priority: Vec::new(),
             rotation: RotationSettings::default(),
         })
     }

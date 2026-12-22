@@ -15,8 +15,9 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 pub use admission::{Allowlist, Endpoint, KeyAccess, Limits};
 // The live allowlist mutations and their typed refusal (L3a/L3b) stay crate-private.
 pub(crate) use admission::AccessError;
-#[cfg(test)]
+pub(crate) use admission::FALLBACK_PLACES;
 pub(crate) use admission::Refusal;
+pub use session::MAX_SESSIONS_PER_KEY;
 // Narrow crate-private re-export: the composed startup builds the custom-only
 // payload endpoint from the admitted bridge (a production consumer exists).
 pub(crate) use admission::ygg::YggEndpoint;
@@ -59,6 +60,24 @@ impl AdmissionSlots {
     }
     pub(crate) fn pool_token(&self) -> usize {
         std::sync::Arc::as_ptr(&self.0) as *const u8 as usize
+    }
+}
+
+/// One admission slot for the candidates of one outbound dial: the candidate whose session it
+/// becomes takes it, so a dial holds one slot however many addresses it tries.
+#[derive(Clone)]
+pub(crate) struct DialSlot(std::sync::Arc<std::sync::Mutex<Option<AdmissionPermit>>>);
+
+impl DialSlot {
+    fn of(permit: AdmissionPermit) -> Self {
+        Self(std::sync::Arc::new(std::sync::Mutex::new(Some(permit))))
+    }
+    /// The lock is held for the take alone, never across an await.
+    fn take(&self) -> Option<AdmissionPermit> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 }
 

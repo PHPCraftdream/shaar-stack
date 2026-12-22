@@ -48,12 +48,12 @@ fn server(
 async fn a_composed_peer_asks_and_accepts_by_key_without_a_lane() {
     const ME: u8 = 110;
     const OLD: u8 = 111;
-    const TARGET: u8 = 112;
+    const TARGET: u8 = 120;
     let mut bootstrap = LoopbackPeer::bind().await;
     let SocketAddr::V4(bootstrap_address) = bootstrap.address else {
         unreachable!("the bootstrap fixture is IPv4 loopback");
     };
-    let (transit, transit_port) = super::super::local_transit_listener_seed(transit_seed(15)).await;
+    let (transit, transit_port) = super::super::local_transit_listener_seed(transit_seed(17)).await;
     let confirmed = Arc::new(AtomicUsize::new(0));
     let old_server = server(
         OLD,
@@ -155,7 +155,7 @@ async fn a_key_only_target_without_a_record_gets_no_acceptance_sent() {
     let SocketAddr::V4(bootstrap_address) = bootstrap.address else {
         unreachable!("the bootstrap fixture is IPv4 loopback");
     };
-    let (transit, transit_port) = super::super::local_transit_listener_seed(transit_seed(16)).await;
+    let (transit, transit_port) = super::super::local_transit_listener_seed(transit_seed(18)).await;
     let confirmed = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&confirmed);
     let old_server = Server::builder(marked(OLD))

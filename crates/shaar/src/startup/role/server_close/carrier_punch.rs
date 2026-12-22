@@ -13,8 +13,8 @@ use crate::startup::facade::WorkLane;
 use crate::startup::role::server::ServerParts;
 
 /// Spawns the carrier responder when the composition pins a relay; a no-op without an
-/// allowlisted peer or when the port was already taken. Joined by the same abort-and-join close
-/// as the Yggdrasil responder.
+/// allowlisted peer in a fallback place or when the port was already taken. Joined by the same
+/// abort-and-join close as the Yggdrasil responder.
 pub(in crate::startup::role) fn spawn_carrier_responder(
     parts: &mut ServerParts,
     allowlist: &crate::network::Allowlist,
@@ -24,10 +24,11 @@ pub(in crate::startup::role) fn spawn_carrier_responder(
         return;
     };
     let peers: Vec<([u8; 32], PeerId)> = allowlist
-        .keys()
+        .places()
+        .into_iter()
         .filter_map(|key| Some((*key.as_bytes(), peer_id(&key.to_iroh()).ok()?)))
         .collect();
-    // Empty allowlist: no authenticated peer can ever offer.
+    // No key holds a place: no authenticated peer can ever offer.
     if peers.is_empty() {
         return;
     }
@@ -39,13 +40,14 @@ pub(in crate::startup::role) fn spawn_carrier_responder(
     let nodes = parts.nodes.clone();
     let probes = endpoint.probe_handle();
     let (links, router) = punch::route(port, &peers);
+    let members = allowlist.clone();
     let context = SinkContext::capture();
     parts.punch_task = Some(tokio::spawn(context.wrap_gated(
         async move {
             // The router ends with the transport; the workers end once every link closed.
             tokio::select! {
                 () = router => {}
-                () = drive_links(links, provider, probes, sink, resources, nodes) => {}
+                () = drive_links(links, provider, probes, sink, resources, nodes, members) => {}
             }
         },
         WorkLane::Worker,

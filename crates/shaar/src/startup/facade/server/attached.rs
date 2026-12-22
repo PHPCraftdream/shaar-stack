@@ -1,8 +1,8 @@
 //! The attached Client role handle (MES-1b): a sibling role under the shared
 //! generation that dials ONE key-only destination through the live Server's own
 //! `NativeDial` and opens handler streams through a bounded tracked-open
-//! channel. Native only: no second composition, endpoint, mapping keeper,
-//! Mainline node, relay or Yggdrasil standby.
+//! channel. Native direct paths only: no second composition, endpoint, mapping
+//! keeper, Mainline node, punch, relay or Yggdrasil standby.
 
 #![forbid(unsafe_code)]
 
@@ -32,9 +32,9 @@ pub(crate) struct AttachedClient {
 impl AttachedClient {
     /// Starts one attached Client role for the destination `(peer, addresses)`,
     /// under the live Server's `stack`, with `own_key` naming the Client's
-    /// work account route; `addresses` are walked in order under ONE total
-    /// dial deadline. The role takes its ONE guard before it announces
-    /// readiness and holds it until its future ends.
+    /// work account route; `addresses` are the candidates of every native
+    /// attempt, under ONE total bound per open. The role takes its ONE guard
+    /// before it announces readiness and holds it until its future ends.
     pub(crate) async fn start(
         stack: AttachedStack,
         own_key: PeerKey,
@@ -42,9 +42,10 @@ impl AttachedClient {
         addresses: Vec<SocketAddr>,
     ) -> Result<Self, SdkError> {
         let (opener, requests) = mpsc::channel::<OpenReply>(OPEN_QUEUE);
+        let sink = stack.sink.clone();
         let running = runtime::spawn_with_role(
             "shaar-attached-client",
-            None,
+            sink,
             WorkRole::ClientKeyed { key: own_key },
             move |stop, mut ready: Ready<()>| {
                 let role = AttachedRole::new(stack, peer, addresses);

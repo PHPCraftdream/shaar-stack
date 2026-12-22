@@ -463,7 +463,7 @@ class GitTests(unittest.TestCase):
         self.git("commit", "-qm", message)
         return self.git("rev-parse", "HEAD")
 
-    def event(self, base, head, ref="refs/heads/develop"):
+    def event(self, base, head, ref="refs/heads/main"):
         return {"before": base, "after": head, "ref": ref}
 
     def test_rename_and_deletion_include_both_sides(self):
@@ -476,7 +476,7 @@ class GitTests(unittest.TestCase):
 
     def test_feature_repair_preserves_original_own_test_selectors(self):
         base = self.commit_file("common.rs", "one")
-        self.git("update-ref", "refs/remotes/ci-upstream/develop", base)
+        self.git("update-ref", "refs/remotes/ci-upstream/main", base)
         failed = self.commit_file("crates/shaar/src/network/mod.rs", "two")
         failed = self.commit_file("crates/shaar-p2p/src/carrier/fault_tests.rs", "fault obligation", "fault tests")
         head = self.commit_file("crates/shaar-p2p/src/carrier/driver/runtime/protocols/guard.rs", "three")
@@ -489,7 +489,7 @@ class GitTests(unittest.TestCase):
 
     def test_native_discovery_obligation_survives_policy_only_repair_push(self):
         base = self.commit_file("common.rs", "one")
-        self.git("update-ref", "refs/remotes/ci-upstream/develop", base)
+        self.git("update-ref", "refs/remotes/ci-upstream/main", base)
         failed = self.commit_file("crates/shaar/src/native_discovery/tests/address.rs", "native test")
         head = self.commit_file(".github/ci/policy.py", "policy repair")
         result = PLAN.plan("push", self.event(failed, head, "refs/heads/feature"), head)
@@ -502,7 +502,7 @@ class GitTests(unittest.TestCase):
 
     def test_native_discovery_shared_obligation_survives_policy_only_repair_push(self):
         base = self.commit_file("common.rs", "one")
-        self.git("update-ref", "refs/remotes/ci-upstream/develop", base)
+        self.git("update-ref", "refs/remotes/ci-upstream/main", base)
         for name in ("crates/shaar/src/native_discovery/tests/address.rs", "crates/shaar/src/lib.rs",
                      "crates/shaar/Cargo.toml", "Cargo.lock"):
             failed = self.commit_file(name, "fixture")
@@ -517,7 +517,7 @@ class GitTests(unittest.TestCase):
 
     def test_mainline_obligation_survives_policy_only_repair_push(self):
         base = self.commit_file("common.rs", "one")
-        self.git("update-ref", "refs/remotes/ci-upstream/develop", base)
+        self.git("update-ref", "refs/remotes/ci-upstream/main", base)
         failed = self.commit_file(".github/scripts/p2p/discovery/mainline/owner.rs", "mainline obligation")
         head = self.commit_file(".github/ci/policy.py", "policy repair")
         result = PLAN.plan("push", self.event(failed, head, "refs/heads/feature"), head)
@@ -561,7 +561,7 @@ class GitTests(unittest.TestCase):
     def test_actions_manual_full_and_targeted_are_available(self):
         self.commit_file("docs/old.md", "one")
         head = self.commit_file("docs/new.md", "two")
-        targeted = PLAN.plan("workflow_dispatch", {"inputs": {"scope": "targeted"}}, head, "refs/heads/develop")
+        targeted = PLAN.plan("workflow_dispatch", {"inputs": {"scope": "targeted"}}, head, "refs/heads/main")
         self.assertFalse(targeted["selection"]["rust"])
         full = PLAN.plan("workflow_dispatch", {"inputs": {"scope": "full"}}, head)
         self.assertEqual(full["trigger"], "manual-full")

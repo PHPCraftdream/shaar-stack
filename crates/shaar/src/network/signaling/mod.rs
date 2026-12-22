@@ -22,8 +22,12 @@ use crate::identity::Identity;
 
 use super::{FailureKind, NetworkError};
 
+/// The most application peers one carrier admits. A Server hands it the keys of
+/// its fallback places only, never its whole allowed-key table.
+pub(crate) const MAX_SIGNALING_PEERS: usize = 16;
+
 /// Constructs a caller-driven signaling carrier using the same identity as native QUIC.
-/// Accepts at most 16 public-key entries, before deduplication, and requires a Tokio runtime.
+/// Accepts at most [`MAX_SIGNALING_PEERS`] entries, before deduplication; requires a Tokio runtime.
 /// No root task is spawned. The caller must drive and await `Carrier::run` for joined cleanup.
 /// This does not install an Iroh custom transport or make Endpoint::close own this carrier.
 pub(crate) fn bind_signaling(
@@ -67,7 +71,7 @@ fn bind_configured(
 }
 
 fn check_peers(peers: &[PublicKey]) -> Result<(), NetworkError> {
-    if peers.len() > 16 {
+    if peers.len() > MAX_SIGNALING_PEERS {
         return Err(NetworkError::Signaling {
             kind: FailureKind::Rejected,
         });

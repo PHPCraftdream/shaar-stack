@@ -21,6 +21,7 @@ use crate::network::signaling::ports::mapping::State;
 use super::MAX_SNAPSHOT_ADDRESSES;
 
 mod handle;
+use handle::abandoned;
 pub(crate) use handle::{PublicationControl, PublicationControlError};
 pub(super) mod held_lookup;
 mod publication;
@@ -210,6 +211,10 @@ pub(crate) async fn maintain(
             }
         }
 
+        // Callers that gave up hold no place among the bounded control waiters.
+        pause_waiters.retain(|waiter| !waiter.is_closed());
+        resume_waiters.retain(|waiter| !waiter.is_closed());
+
         let event = tokio::select! {
             biased;
             _ = &mut stop => Event::Stop,
@@ -265,6 +270,10 @@ pub(crate) async fn maintain(
             result = withdraw_result(&mut withdraw), if withdraw.is_some() => Event::Withdrawn(result),
             _ = async { resolve_reply.as_mut().expect("guarded resolve reply").closed().await }, if resolve_reply.is_some() => Event::ResolveCanceled,
             result = status_query_result(&mut status_query), if status_query.is_some() => Event::StatusQueried(result),
+            // At the bound no command is read, so a caller that gives up must wake the loop.
+            _ = abandoned(&mut resume_waiters), if resume_waiters.len() >= CONTROL_WAITERS => {
+                Event::Abandoned
+            }
             command = commands.recv(),
                 if pause_waiters.len() < CONTROL_WAITERS
                     && resume_waiters.len() < CONTROL_WAITERS => Event::Command(command),
@@ -329,6 +338,7 @@ pub(crate) async fn maintain(
                 }
             }
             Event::Command(Some(MaintenanceCommand::Resume(reply))) => {
+                resume_waiters.retain(|waiter| !waiter.is_closed());
                 if withheld {
                     withheld = false;
                     withdrawn = false;
@@ -345,10 +355,20 @@ pub(crate) async fn maintain(
                     publication.record_composition(&next);
                     publication.force(next);
                     resume_waiters.push(reply);
-                } else if !resume_waiters.is_empty() {
-                    resume_waiters.push(reply);
+                } else if resume_waiters.is_empty()
+                    && !publication.active()
+                    && publication.latest().is_none()
+                {
+                    let _ = reply.send(if publication.composed_nothing() {
+                        Err(PublicationControlError::NoAddress)
+                    } else {
+                        Ok(())
+                    });
                 } else {
-                    let _ = reply.send(Ok(()));
+                    // Nothing proves a record yet: a flight runs or waits, or the last
+                    // one failed and is tried again now.
+                    publication.retry_elapsed();
+                    resume_waiters.push(reply);
                 }
             }
             #[cfg(test)]
@@ -424,7 +444,8 @@ pub(crate) async fn maintain(
                     }
                 }
             }
-            Event::VoteIgnored => {}
+            // Dropped at the top of the loop.
+            Event::VoteIgnored | Event::Abandoned => {}
             Event::Retry => publication.retry_elapsed(),
             Event::Published(result) => {
                 publish = None;
@@ -448,7 +469,11 @@ pub(crate) async fn maintain(
                         Err(error) => format!("failed:{}", error.trace_token()),
                     };
                     emit(server_publication(&outcome, publication.retry_step()));
+                    // An empty list publishes no record: a resume is not done by it, and
+                    // waits when a newer list is already waiting.
+                    let empty = publication.current().is_some_and(Vec::is_empty);
                     let control = match &result {
+                        Ok(()) if empty => Err(PublicationControlError::NoAddress),
                         Ok(()) => Ok(()),
                         Err(error) => Err(publication_control_error(error)),
                     };
@@ -469,8 +494,12 @@ pub(crate) async fn maintain(
                             publication.failed(now);
                         }
                     }
-                    for reply in resume_waiters.drain(..) {
-                        let _ = reply.send(control.clone());
+                    let newer_waits = matches!(control, Err(PublicationControlError::NoAddress))
+                        && publication.latest().is_some();
+                    if !newer_waits {
+                        for reply in resume_waiters.drain(..) {
+                            let _ = reply.send(control.clone());
+                        }
                     }
                 }
             }
@@ -604,6 +633,8 @@ enum Event {
     Snapshot(Vec<TransportAddr>),
     /// A vote change that leaves the composed list as it is.
     VoteIgnored,
+    /// A resume caller gave up while the waiters were at their bound.
+    Abandoned,
     Retry,
     Published(Result<(), RuntimeError>),
     Withdrawn(Result<(), PublicationControlError>),

@@ -2,7 +2,7 @@
 
 use super::super::{Served, Status};
 use super::JournalError as E;
-use super::MemberState::{Cancelled, Cut, Moved, Offered, Planned};
+use super::MemberState::{Cancelled, Cut, Moved, MovedCut, Offered, Planned};
 use super::*;
 use crate::network::{RotationOffer, RotationPhase};
 
@@ -19,6 +19,7 @@ fn in_state(state: MemberState) -> Journal {
             .expect("accept"),
         Cancelled => planned(&chosen).cancel(ID, &chosen).expect("cancel").0,
         Cut => offered(&chosen).cut(ID, contact(0)).expect("cut"),
+        MovedCut => in_state(Moved).cut(ID, contact(0)).expect("cut"),
     }
 }
 
@@ -33,11 +34,11 @@ fn every_state_meets_every_event_as_the_table_says() {
         |j| j.accept(source(), contact(0), ID, target(0), END),
         |j| j.cancel(ID, &[contact(0)]).map(|(next, _)| next),
         |j| j.cut(ID, contact(0)),
-        |j| j.offer_all(ID, &[Some(target(0))]),
+        |j| j.offer_all(ID, &[Some(target(0))], NOW),
         |j| j.forget(ID, END - 1),
         |j| j.forget(ID, END),
     ];
-    let table: [(MemberState, [Cell; 7]); 5] = [
+    let table: [(MemberState, [Cell; 7]); 6] = [
         (
             Planned,
             [
@@ -68,7 +69,7 @@ fn every_state_meets_every_event_as_the_table_says() {
                 Ok(Some(Moved)),
                 Ok(Some(Moved)),
                 Ok(Some(Moved)),
-                Ok(Some(Cut)),
+                Ok(Some(MovedCut)),
                 Ok(Some(Moved)),
                 Ok(None),
                 Ok(None),
@@ -94,6 +95,18 @@ fn every_state_meets_every_event_as_the_table_says() {
                 Ok(Some(Cut)),
                 Ok(Some(Cut)),
                 Ok(Some(Cut)),
+                Ok(None),
+                Ok(None),
+            ],
+        ),
+        (
+            MovedCut,
+            [
+                Err(E::Cut),
+                Err(E::Cut),
+                Ok(Some(MovedCut)),
+                Ok(Some(MovedCut)),
+                Ok(Some(MovedCut)),
                 Ok(None),
                 Ok(None),
             ],
@@ -127,6 +140,8 @@ fn choosing_a_contact_again_depends_on_its_state_and_window() {
         (Cancelled, END, Ok(Cancelled)),
         (Cut, END - 1, Err(E::ContactNotActive(0))),
         (Cut, END, Err(E::ContactNotActive(0))),
+        (MovedCut, END - 1, Err(E::ContactNotActive(0))),
+        (MovedCut, END, Err(E::ContactNotActive(0))),
     ];
     let again = plan(source(), &[contact(0)], Grouping::OneNewKey);
     for (state, now, expected) in cases {
@@ -145,7 +160,7 @@ fn choosing_a_contact_again_depends_on_its_state_and_window() {
 #[test]
 fn another_source_is_free_to_choose_the_same_contact() {
     let other = plan(key(2), &[contact(0)], Grouping::OneNewKey);
-    for state in [Planned, Offered, Moved, Cut] {
+    for state in [Planned, Offered, Moved, Cut, MovedCut] {
         let next = in_state(state)
             .begin(&other, OTHER, END, NOW)
             .expect("begin");
@@ -239,7 +254,7 @@ fn repeated_events_change_nothing() {
 
     let journal = offered(&[contact(0), contact(1)]);
     let targets = [Some(target(0))];
-    assert_eq!(journal.offer_all(ID, &targets).as_ref(), Ok(&journal));
+    assert_eq!(journal.offer_all(ID, &targets, END).as_ref(), Ok(&journal));
     assert_eq!(journal.begin(&begun, ID, END, NOW).as_ref(), Ok(&journal));
 
     let moved = journal
@@ -290,7 +305,7 @@ fn accept_refuses_what_it_does_not_know() {
 #[test]
 fn events_on_unknown_rotations_and_contacts_are_refused() {
     let open = offered(&[contact(0)]);
-    assert_eq!(open.offer_all(OTHER, &[]), Err(E::UnknownRotation));
+    assert_eq!(open.offer_all(OTHER, &[], NOW), Err(E::UnknownRotation));
     assert_eq!(open.cancel(OTHER, &[]), Err(E::UnknownRotation));
     assert_eq!(open.cut(OTHER, contact(0)), Err(E::UnknownRotation));
     assert_eq!(open.cut(ID, contact(1)), Err(E::UnknownContact(0)));
@@ -336,16 +351,27 @@ fn offering_needs_a_distinct_foreign_target_per_live_group() {
         (vec![t0, t1, t0], E::RepeatedTarget),
         (vec![t0, t1, Some(contact(0))], E::TargetIsContact),
     ] {
-        assert_eq!(journal.offer_all(ID, &targets), Err(refusal));
+        assert_eq!(journal.offer_all(ID, &targets, NOW), Err(refusal));
     }
-    let next = journal.offer_all(ID, &[t0, t1, t2]).expect("offer");
+    // The targets may have taken long: nothing is offered from the window end on.
+    for now in [END, END + 1] {
+        assert_eq!(journal.offer_all(ID, &[t0, t1, t2], now), Err(E::Window));
+    }
+    assert!(journal.offer_all(ID, &[t0, t1, t2], END - 1).is_ok());
+    let next = journal.offer_all(ID, &[t0, t1, t2], NOW).expect("offer");
     round_trip(&next);
-    assert_eq!(next.offer_all(ID, &[t0, t2, t1]), Err(E::AlreadyOffered));
-    assert_eq!(next.offer_all(ID, &[t0, t1, None]), Err(E::AlreadyOffered));
+    assert_eq!(
+        next.offer_all(ID, &[t0, t2, t1], NOW),
+        Err(E::AlreadyOffered)
+    );
+    assert_eq!(
+        next.offer_all(ID, &[t0, t1, None], NOW),
+        Err(E::AlreadyOffered)
+    );
     // A group cancelled after the offer may be replayed without its key.
     let (cancelled, _) = next.cancel(ID, &[contact(2)]).expect("cancel");
     assert_eq!(
-        cancelled.offer_all(ID, &[t0, t1, None]).as_ref(),
+        cancelled.offer_all(ID, &[t0, t1, None], NOW).as_ref(),
         Ok(&cancelled)
     );
 }
@@ -358,16 +384,16 @@ fn a_cancelled_group_takes_no_target() {
         .expect("begin");
     let (journal, _) = journal.cancel(ID, &[contact(1)]).expect("cancel");
     let without = journal
-        .offer_all(ID, &[Some(target(0)), None])
+        .offer_all(ID, &[Some(target(0)), None], NOW)
         .expect("offer");
     // Even a key that would be refused for a live group is not recorded.
     let with = journal
-        .offer_all(ID, &[Some(target(0)), Some(source())])
+        .offer_all(ID, &[Some(target(0)), Some(source())], NOW)
         .expect("offer");
     assert_eq!(with, without);
     assert_eq!(without.served(NOW).len(), 1);
     assert_eq!(
-        without.offer_all(ID, &[Some(target(0)), Some(target(1))]),
+        without.offer_all(ID, &[Some(target(0)), Some(target(1))], NOW),
         Ok(without.clone())
     );
     round_trip(&without);
@@ -383,7 +409,7 @@ fn queries_give_the_restore_offer_and_serve_views() {
     assert!(journal.restore(source()).is_empty());
     assert!(journal.served(NOW).is_empty());
     let journal = journal
-        .offer_all(ID, &[Some(target(0)), Some(target(1))])
+        .offer_all(ID, &[Some(target(0)), Some(target(1))], NOW)
         .expect("offer")
         .accept(source(), contact(0), ID, target(0), NOW)
         .expect("accept");
@@ -407,6 +433,9 @@ fn queries_give_the_restore_offer_and_serve_views() {
         target: target(index),
     };
     assert_eq!(journal.served(NOW), [served(0, 0), served(1, 1)]);
+    // A contact cut while only offered keeps no target.
+    let dropped = journal.cut(ID, contact(1)).expect("cut");
+    assert_eq!(dropped.served(NOW), [served(0, 0)]);
     // A lapsed offer needs no server; a moved contact does, also after a cut.
     assert_eq!(journal.served(END), [served(0, 0)]);
     let cut = journal.cut(ID, contact(0)).expect("cut");
@@ -420,8 +449,37 @@ fn queries_give_the_restore_offer_and_serve_views() {
     assert_eq!(
         statuses,
         [
-            (0, contact(0), Status::Cut),
+            (0, contact(0), Status::MovedCut),
             (1, contact(1), Status::WindowClosed),
         ]
     );
+}
+
+#[test]
+fn cuts_are_the_hard_cut_contacts_of_one_source_until_forgotten() {
+    let chosen = [contact(0), contact(1), contact(2)];
+    let journal = offered(&chosen)
+        .accept(source(), contact(1), ID, target(0), NOW)
+        .expect("accept");
+    assert!(journal.cuts(source()).is_empty());
+    let other = plan(key(2), &chosen[..1], Grouping::OneNewKey);
+    let journal = journal
+        .begin(&other, OTHER, END, NOW)
+        .and_then(|next| next.offer_all(OTHER, &[Some(target(1))], NOW))
+        .and_then(|next| next.cut(OTHER, contact(0)))
+        .and_then(|next| next.cut(ID, contact(1)))
+        .and_then(|next| next.cancel(ID, &[contact(2)]).map(|(next, _)| next))
+        .expect("events");
+    assert_eq!(journal.cuts(source()), [contact(1)]);
+    assert_eq!(journal.cuts(key(2)), [contact(0)]);
+    assert!(journal.cuts(key(3)).is_empty());
+    assert!(journal.restore(key(2)).is_empty());
+    let journal = journal.cut(ID, contact(0)).expect("cut");
+    let mut cut = journal.cuts(source());
+    cut.sort();
+    let mut expected = [contact(0), contact(1)];
+    expected.sort();
+    assert_eq!(cut, expected);
+    let journal = journal.forget(ID, NOW).expect("forget");
+    assert!(journal.cuts(source()).is_empty());
 }

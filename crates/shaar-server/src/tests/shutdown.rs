@@ -65,7 +65,7 @@ async fn server_loop_joins_a_served_session_before_returning() {
         let _ = stop_tx.send(());
         let mut shutdown = Box::pin(std::future::ready(Ok(())));
         let loop_result = {
-            let loop_future = super::super::server_loop_with_sessions(
+            let loop_future = super::server_loop_with_sessions(
                 &mut server, target_address, 1, &mut shutdown, workers, "shaar-server",
             );
             tokio::pin!(loop_future);
@@ -113,7 +113,7 @@ async fn server_loop_waits_for_worker_and_reports_failure_on_shutdown() {
         });
         let mut shutdown = Box::pin(std::future::ready(Ok(())));
         let pending = {
-            let server = super::super::server_loop_with_sessions(
+            let server = super::server_loop_with_sessions(
                 &mut endpoint,
                 "127.0.0.1:9".parse().unwrap(),
                 1,

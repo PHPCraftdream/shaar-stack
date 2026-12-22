@@ -117,8 +117,15 @@ record per live address; redirecting contacts per address 64/256; contacts per r
   sessions running; registration happens only at the single ingress under the same lock as removal, so whoever takes
   the lock second decides and a parked or resumed hit session of a removed key never comes back. All three calls work
   while `Paused` and return `Closed` after `Stopping` or `Stopped`. Two limits remain: on a Server with a network, a
-  key added at run time is served over native QUIC only until a restart; a removed key keeps its start-time punch
-  worker and Yggdrasil binding until the Server stops [security review].
+  new key added at run time is served over native QUIC only until a restart; a removed key keeps its start-time punch
+  worker and Yggdrasil binding until the Server stops, so allowing it again uses them [security review].
+  L3c-1a (written, not yet run) lifts the composed limit from 16 to 256 allowed keys and gives punch, Yggdrasil and the
+  relay carrier to 16 fallback places; a key without a place has native QUIC and the control channel only, and a punch
+  or Yggdrasil dial of it times out without a typed refusal. A host that prepares a new address should therefore put
+  its contacts into the Server's start list and name them.
+  L3c-1b (written, not yet run): a removed or refused key gets no punch Answer, new burst or Pong once the call has
+  returned (running trials are not aborted); `ServerBuilder::fallback_priority` names the holders of the places; the
+  live table publishes a change counter for the leaves that follow it.
 - L4 control ALPN, on-demand proof, idempotent confirmation [security review]. L4a (transport and wire) is delivered.
   L4b (server side: `Offered` and `Moved`, the proof on demand, the durable confirmation hook, restore before start) is
   written, not yet run. L4c (client side: `Peer::ask_rotation` and `Peer::accept_rotation`, the proof checks, the
@@ -127,6 +134,13 @@ record per live address; redirecting contacts per address 64/256; contacts per r
   the window end; a resent one of a moved contact is answered `Accepted`, and a moved contact is given a proof, also
   later. L6 contacts, multi-key dialing, identity card;
   L7 pure planner; L8 executor, journal and loopback integration; L9 bounds as settings, guide and example.
+  L8 is split. L8a (the pure journal), L8b (the journal file and its single owner) and L8c (the driver: the
+  `Rotator` with its `RotationHost`, the publish gate, the view, a lost answer marked moved on the live Server,
+  the Direct loopback case) are written, not yet run. L8c also adds to the journal the key a plan named for a
+  group, and makes a repeated `resume` answer `Ok` only for a published record. After the review of L8c (written, not yet run): a cut concerns the old key
+  only, so a contact cut after it moved stays one of its target's; the publish gate is bounded above the
+  publisher's own bound; a `resume` with no address to publish fails. L8d (the publish gate of a
+  composed target on a DHT fixture) is not written.
 - L5 was split (2026-12-22) into L5a, DELIVERED: the process-wide key lease (one live facade Server per key in the
   process, `AddressError::KeyInUse` refused before any bind, generation claim or budget side effect, released by the role
   task tail before `wait()`/`shutdown()` return, also on failed/dropped/panicked starts) and L5b: the thin

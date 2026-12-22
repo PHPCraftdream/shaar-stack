@@ -3,7 +3,8 @@
 use std::collections::HashSet;
 
 use super::super::Status;
-use super::MemberState::{Cancelled, Cut, Moved, Offered, Planned};
+use super::super::record::Rotation;
+use super::MemberState::{Cancelled, Cut, Moved, MovedCut, Offered, Planned};
 use super::*;
 
 const SEEDS: u64 = 16;
@@ -38,6 +39,20 @@ impl World {
 
     fn contact(&self, rng: &mut Rng) -> PeerKey {
         self.contacts[usize::from(rng.below(4))]
+    }
+
+    /// Half of the time a contact of `held` in the state `wanted`, when there is one.
+    fn aimed(&self, held: Option<&Rotation>, wanted: MemberState, rng: &mut Rng) -> PeerKey {
+        let is_wanted = |contact: &&PeerKey| {
+            let member = held.and_then(|rotation| rotation.member(contact));
+            member.is_some_and(|(_, state)| state == wanted)
+        };
+        if rng.chance(4)
+            && let Some(&contact) = self.contacts.iter().find(is_wanted)
+        {
+            return contact;
+        }
+        self.contact(rng)
     }
 
     fn subset(&self, rng: &mut Rng) -> Vec<PeerKey> {
@@ -81,10 +96,10 @@ impl World {
                         }
                     })
                     .collect();
-                journal.offer_all(id, &targets)
+                journal.offer_all(id, &targets, now)
             }
             3 | 4 => {
-                let contact = self.contact(rng);
+                let contact = self.aimed(held, Offered, rng);
                 let member = held.and_then(|rotation| {
                     let (group, _) = rotation.member(&contact)?;
                     Some((rotation.source, rotation.groups[group].target?))
@@ -98,7 +113,7 @@ impl World {
             5 => journal
                 .cancel(id, &self.subset(rng)[..1])
                 .map(|(next, _)| next),
-            6 => journal.cut(id, self.contact(rng)),
+            6 => journal.cut(id, self.aimed(held, Moved, rng)),
             _ => journal.forget(id, now),
         }
     }
@@ -113,7 +128,7 @@ fn allowed(old: MemberState, new: MemberState) -> bool {
                 | (Offered, Moved)
                 | (Offered, Cancelled)
                 | (Offered, Cut)
-                | (Moved, Cut)
+                | (Moved, MovedCut)
         )
 }
 
@@ -180,6 +195,6 @@ fn a_random_walk_keeps_the_invariants() {
             journal = next;
         }
     }
-    assert_eq!(seen.len(), 5, "{seen:?}");
+    assert_eq!(seen.len(), 6, "{seen:?}");
     assert!(forgotten > 0);
 }

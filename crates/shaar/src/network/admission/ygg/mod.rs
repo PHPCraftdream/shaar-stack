@@ -72,12 +72,13 @@ impl YggEndpoint {
         if bridge.public_key() != local_key {
             return Err(NetworkError::PeerMismatch);
         }
-        let peer_keys: Vec<PeerKey> = allowlist.keys().collect();
-        if peer_keys.len() > shaar_ygg::MAX_DATAGRAM_PEERS {
-            return Err(NetworkError::Capacity);
-        }
         let sessions = limits.sessions;
-        let peers: Vec<[u8; 32]> = peer_keys.iter().map(|key| *key.as_bytes()).collect();
+        // Payload bindings follow the fallback places, not the whole table.
+        let peers: Vec<[u8; 32]> = allowlist
+            .places()
+            .iter()
+            .map(|key| *key.as_bytes())
+            .collect();
         let (carrier, pump) = YggCarrier::attach(bridge, local_key, &peers, HANDSHAKE_TIMEOUT)
             .await
             .map_err(NetworkError::signaling_operation)?;

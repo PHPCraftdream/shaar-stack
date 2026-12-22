@@ -1,10 +1,10 @@
 //! The private Server ingress: Session provenance (local Server key and exact
 //! admission pool), peer authentication against the live allowed-key table
-//! (one shared handle), and the live-session pool bound, before an admitted session
-//! exists.
+//! (one shared handle), the live-session pool bound and the per-key session cap,
+//! before an admitted session exists.
 
 use crate::identity::{Identity, PeerKey};
-use crate::network::{Allowlist, Origin, Session};
+use crate::network::{Allowlist, Origin, Refusal, Session};
 
 /// Why one accepted Session was refused at the ingress of this Server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,6 +23,9 @@ pub(in crate::startup) enum Rejection {
     NotAllowlisted,
     /// The Server's admission gate is closed to new sessions.
     Paused,
+    /// The peer key already holds its most live sessions. The new one is dropped, not
+    /// denied: a denial is final for a Client, and a place frees up later.
+    SessionLimit,
 }
 
 impl Rejection {
@@ -35,6 +38,9 @@ impl Rejection {
             Self::LocalKey => "shaar: ingress rejected a session of this Server's own key",
             Self::NotAllowlisted => "shaar: ingress rejected a session outside the allowlist",
             Self::Paused => "shaar: ingress refused a new session while admission is closed",
+            Self::SessionLimit => {
+                "shaar: ingress rejected a session over the live-session limit of its key"
+            }
         }
     }
 }
@@ -85,7 +91,7 @@ impl Ingress {
     /// the session owns from that pool, so no count is compared here. A closed
     /// admission gate refuses after the allowlist check. The registration in
     /// [`Self::admit`] re-checks the live table under the same write lock as
-    /// every mutation.
+    /// every mutation and there applies the per-key session cap.
     pub(in crate::startup) fn decision(
         &self,
         origin: Option<Origin>,
@@ -139,7 +145,11 @@ impl Ingress {
             }
             // The key left the table between the check and the registration
             // (a removal or a refusal): the same rejection as an unknown key.
-            Err(_) => Err((session, Rejection::NotAllowlisted)),
+            Err(Refusal::Inactive) => Err((session, Rejection::NotAllowlisted)),
+            // The new session is refused and no older one is replaced: its place and
+            // permit stay one and the same, and a crowded key cannot cut its own
+            // working sessions in turn. Dead sessions leave by their idle timeout.
+            Err(Refusal::Full) => Err((session, Rejection::SessionLimit)),
         }
     }
 }

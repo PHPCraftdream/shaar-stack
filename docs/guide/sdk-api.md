@@ -1,6 +1,6 @@
 # Public SDK API (`shaar` crate)
 
-The crate is `publish = false` and lives in this workspace. Add it as a path dependency of a crate in the same workspace; a detached consumer workspace additionally needs the product root's patch entries and the prepared source trees (see the recipe below). The supported embedding surface is the facade described in "The facade (crate root)" plus the lower layers documented in the sections below (`shaar::identity` with `provision`, `shaar::config`, `shaar::network` and `shaar::startup`); signatures are taken from the source. The `pub` names listed in the deliberate allowlist below are exactly the public root declarations of `crates/shaar/src/lib.rs` (four public modules and 67 root re-exports); the structural checker compares the two on every CI run. `AllowAction` and `allowlist_command` are public only for the workspace products and are `#[doc(hidden)]`. The CLI commands, diagnostic formatters and NAT/port-measurement helpers remain public for the workspace products; they are not part of the supported embedding surface. Exceptions from the facade, still supported: `LogSink` is a supported facade alias, and signature companions such as `StreamHandler` and `YggStartFailure` are supported because they occur in the public signatures of the composed roles. The two binaries are the reference callers: `crates/shaar-server/src/main.rs`, `crates/shaar-client/src/main.rs`, and the public-API integration tests `crates/shaar/tests/sdk_network.rs`.
+The crate is `publish = false` and lives in this workspace. Add it as a path dependency of a crate in the same workspace; a detached consumer workspace additionally needs the product root's patch entries and the prepared source trees (see the recipe below). The supported embedding surface is the facade described in "The facade (crate root)" plus the lower layers documented in the sections below (`shaar::identity` with `provision`, `shaar::config`, `shaar::network` and `shaar::startup`); signatures are taken from the source. The `pub` names listed in the deliberate allowlist below are exactly the public root declarations of `crates/shaar/src/lib.rs` (four public modules and 84 root re-exports); the structural checker compares the two on every CI run. `AllowAction` and `allowlist_command` are public only for the workspace products and are `#[doc(hidden)]`. The CLI commands, diagnostic formatters and NAT/port-measurement helpers remain public for the workspace products; they are not part of the supported embedding surface. Exceptions from the facade, still supported: `LogSink` is a supported facade alias, and signature companions such as `StreamHandler` and `YggStartFailure` are supported because they occur in the public signatures of the composed roles. The two binaries are the reference callers: `crates/shaar-server/src/main.rs`, `crates/shaar-client/src/main.rs`, and the public-API integration tests `crates/shaar/tests/sdk_network.rs`.
 
 ```text
 shaar-root-declarations
@@ -27,21 +27,29 @@ export startup::facade::BudgetError
 export startup::facade::Client
 export startup::facade::ClientBuilder
 export startup::facade::Contact
+export startup::facade::ContactProgress
 export startup::facade::ContactState
 export startup::facade::ControlError
 export startup::facade::DEFAULT_LIVE_LIMIT
 export startup::facade::Domain
+export startup::facade::GroupFailure
+export startup::facade::GroupStatus
 export startup::facade::Grouping
 export startup::facade::HARD_LIVE_LIMIT
+export startup::facade::HARD_PEER_LIMIT
 export startup::facade::Handler
 export startup::facade::KeyAccess
 export startup::facade::KeyError
 export startup::facade::KeyRotationProof
 export startup::facade::LogSink
+export startup::facade::MAX_PEERS
 export startup::facade::Network
 export startup::facade::NetworkSpec
 export startup::facade::OpenedStream
+export startup::facade::Peer
+export startup::facade::PeerError
 export startup::facade::PeerKey
+export startup::facade::PeerTarget
 export startup::facade::PlanError
 export startup::facade::ProgramBudget
 export startup::facade::ProgramTotals
@@ -51,13 +59,19 @@ export startup::facade::RotationConfirm
 export startup::facade::RotationError
 export startup::facade::RotationFailure
 export startup::facade::RotationGroup
+export startup::facade::RotationHost
 export startup::facade::RotationNotice
 export startup::facade::RotationOffer
 export startup::facade::RotationOfferError
 export startup::facade::RotationPhase
 export startup::facade::RotationPlan
 export startup::facade::RotationRequest
+export startup::facade::RotationStage
+export startup::facade::RotationStatus
 export startup::facade::RotationTarget
+export startup::facade::RotationView
+export startup::facade::Rotator
+export startup::facade::RotatorError
 export startup::facade::RunningClient
 export startup::facade::RunningServer
 export startup::facade::SdkError
@@ -72,6 +86,9 @@ export startup::facade::SessionClose
 export startup::facade::ShareCodeError
 export startup::facade::Signature
 export startup::facade::StreamPath
+export startup::facade::TargetFailure
+export startup::facade::TargetRequest
+export startup::facade::TargetServer
 export startup::facade::VerifiedRotation
 export startup::facade::allowlist_command hidden
 export startup::facade::plan_rotation
@@ -107,7 +124,7 @@ A cancelled `start()` future is not proof that its role has stopped or been join
 
 ## The facade (crate root)
 
-Start here. The facade wraps the composed roles and the direct endpoint in typed builders and `Send` handles; everything below it stays available. The supported facade items are the ones in the table below — `PeerKey`, `KeyError` and `ShareCodeError`, `AllowList` and `AllowListError`, `Server` and `Service`, `Client` with their builders and running handles, `Handler`, `Network` and `NetworkSpec`, `ServiceStream`, `OpenedStream` and `StreamPath`, the optional message framing helper `Framed` with `FrameError`, `DEFAULT_MAX_FRAME` and its split halves `FrameReader`, `FrameWriter` with `SendStart` (see [Framing messages](#framing-messages)), and the messenger `Peer` with `PeerTarget`, `PeerError` and `MAX_PEERS` — plus `LogSink` (its own section below), `SdkError` and the `AddressError` it wraps. The example [`sdk-example.rs`](sdk-example.rs) is included in the crate's test build (`#[cfg(test)]` only — it is not part of the shipped library) and run verbatim by `startup::facade::tests::guide`.
+Start here. The facade wraps the composed roles and the direct endpoint in typed builders and `Send` handles; everything below it stays available. The supported facade items are the ones in the table below — `PeerKey`, `KeyError` and `ShareCodeError`, `AllowList` and `AllowListError`, `Server` and `Service`, `Client` with their builders and running handles, `Handler`, `Network` and `NetworkSpec`, `ServiceStream`, `OpenedStream` and `StreamPath`, the optional message framing helper `Framed` with `FrameError`, `DEFAULT_MAX_FRAME` and its split halves `FrameReader`, `FrameWriter` with `SendStart` (see [Framing messages](#framing-messages)), and the messenger `Peer` with `PeerTarget`, `PeerError`, `MAX_PEERS` and `HARD_PEER_LIMIT` — plus `LogSink` (its own section below), `SdkError` and the `AddressError` it wraps. The example [`sdk-example.rs`](sdk-example.rs) is included in the crate's test build (`#[cfg(test)]` only — it is not part of the shipped library) and run verbatim by `startup::facade::tests::guide`.
 
 ```rust
 let server = Server::builder(server_identity)
@@ -129,22 +146,22 @@ let mut stream = running_client.connect().await?;      // AsyncRead + AsyncWrite
 | Item | Behaviour |
 |---|---|
 | `PeerKey` | A public Ed25519 key: the address of a Server, the name of a Client. Text form 64 hex digits (parsing accepts either case and the key type's other text forms); `of(&Identity)`, `from_bytes`, `as_bytes`, `peer_id()` (libp2p text), `ygg_ip()`, `summary_lines()`, `to_share_code() -> String` and `from_share_code(&str) -> Result<PeerKey, ShareCodeError>` (see [Share codes](#share-codes)). Ordered and hashable. |
-| `AllowList` | Distinct client keys, sorted. `new(keys)`, `parse(text)`, `read(path).await` use the allowlist file format and its bounds (at most 256 input keys counted before deduplication, 16,896 bytes) with the messages of the binary. Facade peer lists are deduplicated before composed preflight, which accepts at most 16 distinct application-peer keys. `text_with` and `text_without` edit allowlist text keeping comments. |
+| `AllowList` | Distinct client keys, sorted. `new(keys)`, `parse(text)`, `read(path).await` use the allowlist file format and its bounds (at most `AllowList::MAX_ENTRIES` = 256 input keys counted before deduplication, 16,896 bytes) with the messages of the binary. Facade peer lists are deduplicated before composed preflight, which accepts at most 256 application-peer entries; of those keys at most 16 hold a [fallback place](#fallback-places). `text_with` and `text_without` edit allowlist text keeping comments. |
 | `Server::builder(identity)` | `allow`, `forward_to(loopback target)` or `handler(..)` (one is required), `network(Network)`, `fallback`, `publish_address`, `address_key_file`, `address_key` (in-memory; see below), `bind` (direct shape only), `start_paused()` (the Server binds but neither advertises nor admits until the first `resume`; see [Server control](#server-control)), `rotation_confirm(hook)`, `rotation_proof_validity(Duration)` and `restore_rotation(contact, offer, phase)` (see [Rotating the contacts of an address](#rotating-the-contacts-of-an-address)), `budget(ProgramBudget, weight)` (initial process-budget share weight) to bind this Server identity to a process-wide weighted stream budget, `slow(soft_streams, slow_bytes_per_second)` (the optional slowdown pair, equivalent to the configuration fields of the same names; it needs a process budget at build time) |
 | `Server::from_config_file(path)` / `Server::from_config_file_with_password(path, password)` (for a key file `key encrypt` made) / `Server::from_config(config, identity, allow) -> Result<Server, SdkError>` | Loads or accepts a validated configuration; file form loads identity, clients and TCP target. `from_config` returns a `Result` and attaches the process budget through its own SDK entry, which runs the ONE transaction that also serves the builder (see [Program-wide stream budget](#program-wide-stream-budget)): it accepts configured `program_threads` as the `ProgramTotals.threads` total (minimum four, equal totals share, conflicts fail, and a new total after first role start is refused), reconciles `program_streams`, registers the identity at file `weight` (default 1), and applies the slowdown pair. CLI configurations use the same declaration validation and budget transaction in legacy and unified Server commands, in direct and composed shapes. The public attachment hook and `ServerRole::new` also accept configured `program_threads`. |
 | `Server::run(shutdown)` | A start-paused Server is refused with `SdkError::Setup` before any bind (`run` has no handle to resume it). Without a sink, serves on the caller's runtime when no `ProgramTotals.threads` total is installed (no SDK runtime or thread starts; the caller's runtime is never resized). With one installed, it fails typed with `BudgetError::SinkFreeRunThreadsInstalled` — its Display names `program_threads` — BEFORE anything starts: a sink-free run and the fixed shared-generation sizing are mutually exclusive, so use `Server::start` or configure `log_sink`/`with_log_sink` instead. A sink-free run still claims the generation-start slot, so a NEW thread total afterwards fails with `BudgetError::ProgramThreadsAfterStart`. With `log_sink`/`with_log_sink`, serves through the same shared generation as `Server::start`, awaits startup before polling, then selects caller shutdown against role completion, and joins shutdown on request; dropping the run future is not clean shutdown. |
 | `Server::start()` | Runs the Server through the shared generation (one supervisor, one host thread, one shared runtime; no dedicated per-role thread) and returns a `Send` `RunningServer` once it is up: `address()`, `local_addr()` (the native socket; a wildcard IP means all interfaces), `request_stop()`, `shutdown().await`, `wait().await`. `wait()` is cancel-safe to resume: dropping it keeps the outcome and the joined shutdown, and a later `wait()` returns the original outcome exactly once (`Closed` afterwards). `shutdown().await` consumes the handle, so a cancelled `shutdown` cannot resume; prefer `request_stop()` (synchronous, idempotent) followed by `wait()`. |
 | `Handler` | Implemented for `Fn(PeerKey, ServiceStream) -> Fut` where the closure is `Send + Sync + 'static` and `Fut: Future<Output = ()> + Send + 'static`; called once per admitted stream with the authenticated client key; at most 16 per client session; a panic ends that stream only. |
-| `Peer::start(server)` / `Peer` | Starts the supplied `Server` through the shared generation and keeps its identity privately; returns a `Peer` with `address()`, `local_addr()` (same meaning and `Option<SocketAddr>` shape as `RunningServer::local_addr`), `resolve(&self, PeerKey) -> Result<Vec<PeerTarget>, SdkError>`, `connect(&self, PeerTarget)`, `ask_rotation(&self, PeerTarget)` and `accept_rotation(&self, &VerifiedRotation, old, target)` (see [Rotating the contacts of an address](#rotating-the-contacts-of-an-address)), synchronous idempotent `request_stop()`, and resumable `wait()`. A Direct Peer has no network object: `resolve` answers `SdkError::Peer(PeerError::NotComposed)`. A composed Peer resolves the key's published record through its Server's own Mainline lookup with one bounded deadline and returns the record's native candidate addresses as Direct targets in record order (private and loopback addresses included); a key without a record answers `PeerError::NotFound`, a lookup that ends without an answer answers `PeerError::LookupFailed`, and a stopped Peer or a closed Server answers `SdkError::Closed`. Both Direct and composed Peers accept `PeerTarget::direct`: the first `connect` for a distinct destination key builds and starts one Direct `Client` with a clone of the Peer identity, and later opens reuse it. A Direct open uses `RunningClient::connect_with_path`, so success proves remote admission and reports `StreamPath::Native`; a Direct target's address dials only the Direct lane, without key-directed punching, relay negotiation or Yggdrasil standby for the dialed leg. A `PeerTarget::by_key` is accepted only by a composed Peer (a Direct Peer answers `PeerError::NotComposed` before any destination is registered): a key-only destination's lane resolves the key's record once through the Peer's own Server composition (one absolute lookup deadline of 30 s) and walks the candidate addresses through the live Server's native stack (the attached Client role) in record order under one 20 s total dial bound, with a 10 s handshake bound per candidate, without key-directed punching, relay negotiation or Yggdrasil standby for the dialed leg; its dial and open failures stay `SdkError::Forward(..)`, and a stopped Peer or a Server that has ended answers `SdkError::Closed`. A Direct destination that went away answers `SdkError::Peer(PeerError::PeerDown)` and the next `connect` rebuilds its lane (no timer or background retry: one attempt per `connect`); an allowlist denial of a Direct destination stays the typed `SdkError::Network(NetworkError::AccessDenied)` or `PeerMismatch`. `wait()` stops and joins the Server and every destination Client, returns the Server's outcome, and survives cancellation; destination Client outcomes are joined but not surfaced (a panicked control task is `ForwardError::TaskFailure`). Destination control tasks use the caller's Tokio runtime. |
+| `Peer::start(server)` / `Peer::start_with_limit(server, destinations)` / `Peer` | Starts the supplied `Server` through the shared generation and keeps its identity privately (the second form sets the [destination limit](#messenger-peer)); returns a `Peer` with `address()`, `local_addr()` (same meaning and `Option<SocketAddr>` shape as `RunningServer::local_addr`), `resolve(&self, PeerKey) -> Result<Vec<PeerTarget>, SdkError>`, `connect(&self, PeerTarget)`, `ask_rotation(&self, PeerTarget)` and `accept_rotation(&self, &VerifiedRotation, old, target)` (see [Rotating the contacts of an address](#rotating-the-contacts-of-an-address)), synchronous idempotent `request_stop()`, and resumable `wait()`. A Direct Peer has no network object: `resolve` answers `SdkError::Peer(PeerError::NotComposed)`. A composed Peer resolves the key's published record through its Server's own Mainline lookup with one bounded deadline and returns the record's native candidate addresses as Direct targets in record order (private and loopback addresses included); a key without a record answers `PeerError::NotFound`, a lookup that ends without an answer answers `PeerError::LookupFailed`, and a stopped Peer or a closed Server answers `SdkError::Closed`. Both Direct and composed Peers accept `PeerTarget::direct`: the first `connect` for a distinct destination key builds and starts one Direct `Client` with a clone of the Peer identity, and later opens reuse it. A Direct open uses `RunningClient::connect_with_path`, so success proves remote admission and reports `StreamPath::Native`; a Direct target's address dials only the Direct lane, without key-directed punching, relay negotiation or Yggdrasil standby for the dialed leg. A `PeerTarget::by_key` is accepted only by a composed Peer (a Direct Peer answers `PeerError::NotComposed` before any destination is registered): a key-only destination's lane resolves the key's record once through the Peer's own Server composition (one absolute lookup deadline of 30 s) and dials the candidate addresses through the live Server's native stack (the attached Client role) with the Client's native attempt schedule under one 20 s total bound per open (see **By key** below), without key-directed punching, relay negotiation or Yggdrasil standby for the dialed leg; its dial and open failures stay `SdkError::Forward(..)`, and a stopped Peer or a Server that has ended answers `SdkError::Closed`. A Direct destination that went away answers `SdkError::Peer(PeerError::PeerDown)` and the next `connect` rebuilds its lane (no timer or background retry: one attempt per `connect`); an allowlist denial of a Direct destination stays the typed `SdkError::Network(NetworkError::AccessDenied)` or `PeerMismatch`. `wait()` stops and joins the Server and every destination Client, returns the Server's outcome, and survives cancellation; destination Client outcomes are joined but not surfaced (a panicked control task is `ForwardError::TaskFailure`). Destination control tasks use the caller's Tokio runtime. |
 | `PeerTarget` | One destination: `PeerTarget::direct(PeerKey, SocketAddr)` or `From<(PeerKey, SocketAddr)>` (a Direct target with a stored address), or `PeerTarget::by_key(PeerKey)` (a key-only target accepted only by a composed Peer), with `key()` and `address() -> Option<SocketAddr>` (`None` for a key-only target). The same key reuses the existing lane; the first registered target wins. |
 | `PeerError` | The one typed carrier for Peer outcomes: `PeerError::LimitReached { limit }`, `PeerError::NotComposed` (a Direct Peer has no Mainline lookup), `PeerError::NotFound` (the key has no published address record), `PeerError::LookupFailed` (the lookup ended without an answer) and `PeerError::PeerDown` (a Direct destination could not be reached; Display `the destination peer could not be reached`). A Direct destination becomes `PeerDown` when its first dial fails with a timeout, connection, handshake or native-path failure, or when its established session or Client role has ended (the peer closed it or the path was lost); a Direct denial (`SdkError::Network(NetworkError::AccessDenied)` or `PeerMismatch`), `LimitReached`, `NotComposed`, `NotFound`, `LookupFailed`, a key-only destination's `SdkError::Forward(..)` errors and the `SdkError::Closed` of a stopped Peer or a closed Server are never `PeerDown`. The destination limit is produced before a destination Client is built or started. |
 | `SdkError::Peer(PeerError)` | The facade variant that carries a `PeerError`, so a Peer precondition refusal or a Direct destination that went away is told apart from a failed open. Its Display is `peer: ...`, and the typed error is available as `source()`. |
-| `MAX_PEERS` | The destination bound, `MAX_PEERS = 16`; it is the `limit` reported by `PeerError::LimitReached { limit }`. |
+| `MAX_PEERS` / `HARD_PEER_LIMIT` | The destination limit of a `Peer`: `MAX_PEERS = 16` is what `Peer::start` uses, and `Peer::start_with_limit(server, destinations)` takes `1..=HARD_PEER_LIMIT` (32). A value outside that range is `SdkError::Setup` before anything is bound or leased. The chosen value is the `limit` reported by `PeerError::LimitReached { limit }`. Key-only destinations take session slots of the Peer's Server, a pool of 32 shared with inbound sessions, so a high limit can leave no slot for inbound clients. |
 | `Client::builder(identity, server)` | `server_address` (required for `Network::Direct`), `network`, `fallback`, `listen`, `address_key_file`, `address_key` (in-memory; see below), and `log_sink(impl LogSink)`; `build()` validates like a config file (a Direct builder rejects a missing server address at build, whereas parsed config text can retain no address until start; an in-memory `address_key` is not subject to the file-path Direct-mode rejection). `Client::from_config_file(path)`, `from_config_file_with_password(path, password)`, `from_config(config, identity)` and `with_log_sink(impl LogSink)` are also available. |
 | `Client::start()` / `RunningClient` | `start()` returns a running handle; `connect().await -> Result<ServiceStream, SdkError>` and `connect_with_path().await -> Result<OpenedStream, SdkError>` are methods on `RunningClient` (the latter additionally reports which payload path opened that stream (`StreamPath`), resolving only after the Server acknowledges setup); `local_addr()` (the loopback listener, when there is one: always in the composed shape and in the config-file/`from_config` shapes, in the direct builder shape only when `listen` was set); `request_stop`, `shutdown`, `wait`. `wait()` is cancel-safe to resume: the outcome is returned exactly once (`Closed` afterwards), after the role is joined through the shared generation. `shutdown().await` consumes the handle, so a cancelled `shutdown` cannot resume; prefer `request_stop()` followed by `wait()`. After such a joined stop, a further `connect()` on the retained handle returns `Closed` without dialing the stale loopback address. The direct shape opens a QUIC stream on the session; the composed shape connects to the role's loopback listener, which forwards over the active path. A successful direct `connect()` returns after the Server acknowledged the stream; a successful composed `connect()` only establishes the local hop (a local `TcpStream` to the role's loopback listener) and does not prove remote admission by the Server; `connect_with_path()` on the composed shape asks the role to open the stream itself and resolves after the acknowledgement. |
 | `Network` | `Direct` (one QUIC socket, no discovery), `Public` (the defaults `init` writes) or `Custom(NetworkSpec { bootstrap, ygg_peers, relay })`. |
 | `ServiceStream` | One bidirectional byte stream. `shutdown()` finishes the sending side and keeps written bytes deliverable; dropping an unfinished stream resets it (QUIC-backed streams reset on drop — this includes what the Server's handlers receive, in both shapes; a composed Client's `connect()` returns the ordinary TCP wrapper with normal socket-drop semantics). |
-| `SdkError` | Wraps the config, identity, allowlist, startup, network, stream and local I/O errors (`From` for each); forwarding failures wrap as `SdkError::Forward(ForwardError)`, including `LimitReached` for the peer's stream-budget refusal (see the `shaar::network` wire protocol below). `SdkError::Rotation(RotationFailure)` is a rotation that was not offered or accepted (see [Rotating the contacts of an address](#rotating-the-contacts-of-an-address)). `SdkError::Peer(PeerError)` carries the messenger preconditions, lookup outcomes and Direct peer-down (`MAX_PEERS` reached, a Direct Peer asked to resolve or given a key-only target, a key with no record, a lookup without an answer, `PeerDown` for a Direct destination that went away). `SdkError::Address(AddressError)` refuses a second live Server with one key (below). Plus `Setup(&'static str)` for builder misuse and `Closed`; `RolePanicked` is returned by `wait()` when the joined role panics after publishing `Ok(())`. Display names fields and stages only; exceptions: identity I/O errors forward the OS error's text, which may include a path, and `SdkError::Io` retains its `std::io::Error` as `source()`. |
+| `SdkError` | Wraps the config, identity, allowlist, startup, network, stream and local I/O errors (`From` for each); forwarding failures wrap as `SdkError::Forward(ForwardError)`, including `LimitReached` for the peer's stream-budget refusal (see the `shaar::network` wire protocol below). `SdkError::Rotation(RotationFailure)` is a rotation that was not offered or accepted (see [Rotating the contacts of an address](#rotating-the-contacts-of-an-address)). `SdkError::Peer(PeerError)` carries the messenger preconditions, lookup outcomes and Direct peer-down (the destination limit reached, a Direct Peer asked to resolve or given a key-only target, a key with no record, a lookup without an answer, `PeerDown` for a Direct destination that went away). `SdkError::Address(AddressError)` refuses a second live Server with one key (below). Plus `Setup(&'static str)` for builder misuse and `Closed`; `RolePanicked` is returned by `wait()` when the joined role panics after publishing `Ok(())`. Display names fields and stages only; exceptions: identity I/O errors forward the OS error's text, which may include a path, and `SdkError::Io` retains its `std::io::Error` as `source()`. |
 
 **One live Server per key (process-wide lease).** `Server::start`, `Server::run` and `Peer::start` (both Direct and composed shapes) take a process-wide lease on the Server's `PeerKey` before any bind, generation claim or budget activation; a second live Server with the same key in the same process is refused with `SdkError::Address(AddressError::KeyInUse)` (the message carries no key text). The lease is released when the Server's resources are gone: after its joined close and before `wait()`/`shutdown()` returns, so a same-key restart starts directly without a retry loop (the `Stopped` status comes a moment earlier and is not that barrier); a failed start, a dropped start future or handle, and a panicked role release it too. A dropped `run` future without a log sink releases it at once, while its resources may still be closing. Two Clients, or a Client and a Server, may still share one key. The lease does not cover other processes, other devices holding the same seed, or crate-internal roles that bypass the facade.
 
@@ -339,12 +356,17 @@ is final and later calls change nothing.
   the withdraw or republish, so dropping the future does not cancel it; if the
   future is dropped before the command is queued (the bounded command queue is
   full), the state and gate stay committed and a repeated `pause` or `resume`
-  repeats the publication request (a repeated `resume` on a healthy `Serving`
-  Server is a no-op). Their error is
+  repeats the publication request. A repeated `resume` on a `Serving` Server is
+  `Ok` only when its record is published: it waits for a publication that runs
+  or waits, tries a failed one again at once, and answers without a publication
+  only after a successful one. A Server with no address to publish gets no
+  record, and `resume` then fails with `NoAddress`. `resume` does not see the
+  later refreshes of a published record: it still answers `Ok` after one
+  failed. The error of both calls is
   `ControlError` (`Closed` after a stop, `Superseded` when a later pause
   overtook a resume, `State(ServingState)` while still `Starting`, and
-  `Publication(PublicationFailure)` with `Closed`, `Timeout` or `Failed`) and
-  never carries internals.
+  `Publication(PublicationFailure)` with `Closed`, `Timeout`, `Failed` or
+  `NoAddress`) and never carries internals.
 - `request_stop()` is synchronous and idempotent and has the same effect as
   `RunningServer::request_stop`, callable from any clone without `&mut`.
 
@@ -393,12 +415,63 @@ A restart starts from the builder's list (`Server::builder(..).allow(..)` or
 the configuration file), so the application stores its own contact list and
 re-applies its changes after every start.
 
-Two limits are deliberate: (a) on a Server with a network, a key added at run
-time is served over native QUIC only until a restart — the signaling carrier,
-relay-punch router, punch and spray channels and the Yggdrasil payload bindings
-were built once from the builder's start list; (b) a removed key loses its
-sessions at once with `CloseLive` and gets no new one, but what was built for it
-at the start (the parts listed in (a)) lives until the Server stops.
+Two limits are deliberate: (a) on a Server with a network, a key that got no
+[fallback place](#fallback-places) at the start (a new key added at run time
+included) is served over native QUIC and the control channel only; (b) a removed
+key loses its sessions at once with `CloseLive` and gets no new one, but what was
+built for it at the start (punch worker, Yggdrasil binding, carrier entry) lives
+until the Server stops and [admits it to nothing](#removal-at-once), though its
+relay carrier link still comes up.
+
+#### Fallback places
+
+Written, not yet run.
+
+A Server with a network allows up to 256 keys, as a Direct Server does, but it
+builds hole punching, Yggdrasil standby and the relay-pinned signaling carrier
+for at most **16** of them: the keys that hold a *place* when it starts. The
+places go to the keys named with
+`ServerBuilder::fallback_priority(keys)`, in the order given, then to the other
+start keys in ascending public-key order; a contact restored as moved comes last,
+also when named, and a refused key holds none. `build` refuses with
+`SdkError::Setup` more than 16 names (a repeated name counts toward the 16 and
+takes one place) and a name outside the allow list; a name that a `Rotator` has
+cut from the list is skipped. A repeated call replaces the names. A Server built
+from a configuration file has none. No remote peer can raise its own rank or rank
+another key; the one change a peer causes is its own: a contact that accepts a
+rotation offered to it ranks itself last, which counts at the next start.
+
+A key **without a place** is a start key beyond those 16, or **any new key added
+while the Server runs**, also when a place is free or has just been freed. A start
+key that held a place and is removed and allowed again in the same run is not
+one: it keeps the punch channel, Yggdrasil binding and carrier entry built at the
+start. A key without a place connects over native QUIC only, so only when the
+Server's address is reachable directly (a public address or a router mapping);
+the control channel and rotation work there too. Coordinated punching, the
+birthday trial, Yggdrasil standby and the relay carrier do not serve it. It is
+**not told so**: there is no typed refusal, its punch or Yggdrasil dial is
+dropped and **ends in a timeout**. Behind a NAT with no mapping it cannot connect
+at all.
+
+A restart hands out the places again from the new start list and drops the live
+sessions; the application decides when. A Server started with an empty list builds
+no Yggdrasil payload endpoint and no punch responder, so every key added later is
+native only. A change made while the Server is still starting may reach one of
+these parts and not another; do not rely on either outcome.
+
+#### Removal at once
+
+Written, not yet run.
+
+After `remove_key` or `set_access(key, KeyAccess::Refused)` has returned, the key
+gets no punch or trial Answer, no new probe burst or trial (a queued one is
+dropped as it would start) and no Yggdrasil probe reply. What already runs is not
+aborted: a burst or a birthday trial keeps probing to its own bound, and the
+session of a trial hit is refused. A datagram whose send was already under way
+when the call was made may still leave. On a Server with a pinned relay the key's
+relay carrier link still comes up, because the carrier admits the peers it was
+built with; every handshake on that link is refused. Allowing the key again
+serves it again through what was built at the start.
 
 A paused Server looks to a client like an unknown or removed key: it refuses new
 sessions with the same access-denied close code and adds no wire message, ALPN
@@ -415,11 +488,49 @@ no handle to resume with, so it refuses a start-paused Server with
 `shutdown`, `wait` and `Peer::start`, `Peer::server_control`,
 `Peer::request_stop` all work from `Paused`.
 
+#### Per-key session limit
+
+A Server holds at most 8 live data sessions of one client key
+(`shaar::network::MAX_SESSIONS_PER_KEY`), counted over every path (native,
+Yggdrasil, hit and resumed sessions). This applies to a direct or composed SDK
+Server and to the command-line Server, its direct-only mode included. It does
+**not** apply to the public `Endpoint::accept` with `Session::serve`: an
+application that serves sessions this way bounds them itself.
+
+The limit is fixed and control connections do not count. It concerns session
+places only: what one key holds there leaves the other keys their places, while
+pending handshakes and connections that still drain have bounds of their own,
+shared by all keys. A further session is refused and no older one is replaced:
+it passes the handshake and is then closed at once, without the access-denied
+code. A key that was removed with `CloseLive` and allowed again finds the
+places of its closing sessions taken until they end. An SDK Server prints
+`shaar: ingress rejected a session over the live-session limit of its key`; the
+direct-only command-line Server prints `rejected/failed session: over the
+live-session limit of its key` after its program name.
+
+Everything that runs under one key shares these places. A composed `standby`
+Client holds two (native and Yggdrasil) and for a moment three, the third being
+a hit session that nothing has taken yet; a Direct Client holds one. So two
+`standby` Clients or eight Direct Clients of one key fit.
+
+A session that lost its network keeps its place until the Server ends it,
+normally at its idle timeout (5 s for native and hit sessions, the transport
+default of about 30 s for a Yggdrasil session). It can hold the place longer
+while a signaling path of its connection still lives, or while all 16 of its
+stream workers are busy, because the Server may then not see the end of the
+connection until one of them finishes.
+
+A refused Client sees a closed connection, not a denial. A Direct Client starts
+and then ends with `NetworkError::Closed`. A Direct lane of a `Peer` reports
+`PeerError::PeerDown` although the other side answered. A composed Client dials
+again under its path policy; in `signal` mode repeated refusals spend its
+native attempts and it ends with `StartupError::Exhausted`.
+
 ### Rotating the contacts of an address
 
 A Server moves chosen contacts to another of the application's keys one by one. The Server
-side is below, then the contact's side. The application starts and publishes the Server of the
-target key itself.
+side is below, then the contact's side, then the `Rotator`, which drives the Server side from a
+journal file. The application starts and publishes the Server of the target key itself.
 
 - `ServerBuilder::rotation_confirm(hook)` installs the `RotationConfirm` hook, implemented for
   every `Fn(PeerKey, RotationOffer) -> impl Future<Output = bool>`. It records durably that the
@@ -456,7 +567,9 @@ retry) and `Accepted` (the contact already moved; an offer never moves it back).
 The state lives in memory. After a restart, give each recorded rotation back with
 `ServerBuilder::restore_rotation(contact, offer, phase)`; the contact must be in the allow
 list. `remove_key` drops the rotation of the key, with either `SessionClose`, so removing and
-adding a key again resets it. `set_access(key, KeyAccess::Refused)` keeps it.
+adding a key again resets it. `set_access(key, KeyAccess::Refused)` keeps it. A clock set
+back does not fail a start: a restored offer whose window ends more than 30 days ahead is
+shortened to 30 days, and the window of a `Moved` contact is not looked at.
 
 The contact signs, under `Domain::Control`, the 113 bytes `0x02 || rotation_id || old key ||
 target || contact key`.
@@ -514,6 +627,90 @@ contacts together does not use up the connections of the Server's endpoint; a fu
 for its turn, it does not fail, and that wait is outside the bounds above. A dropped call leaves
 nothing running; the Server may keep the contact's control slot for a few seconds.
 
+#### The rotation driver (`Rotator`)
+
+Written, not yet run: no build or test of it has been executed.
+
+`Rotator` moves chosen contacts of a source address to new keys and records every step. It
+replaces the calls above for a program: the hook, `offer_rotation` and `restore_rotation`.
+
+Who keeps what. The SDK keeps the journal, the order of the steps, the state of each contact and
+the confirmation hook. The application keeps the journal path, the seeds of the new keys, builds
+and stops the Servers, owns the contact lists and decides every cut and every retirement. It
+answers through `RotationHost`:
+
+- `source(key) -> Option<ServerControl>`: the running Server of `key`. It is called from the
+  SDK's tasks, so it returns at once, does not panic and does not call the `Rotator`.
+- `target(TargetRequest { label, expected, contacts }) -> Future<Result<TargetServer { key,
+  control }, TargetFailure>>`: the started Server of one group's new key. The same `label`
+  (`r{rotation id in hex}-{group}`) always names the same key: store the seed under it before
+  returning, and reuse a Server that already runs. `expected` is the key the Server must have,
+  when the plan named one or it was offered already. `contacts` are the ones to put into its
+  allow list: those to be offered, and later the offered and moved ones, also the moved ones
+  that were cut from the old key since; a contact cut while only offered is left out. The
+  future is dropped after 60 s, or with the call, and asked again later.
+  Build a new target with `contacts` in its **START list** and name them with
+  `ServerBuilder::fallback_priority`, at most 16. On a target with a network, a contact
+  admitted to a running Server, and one beyond the 16, has no
+  [fallback place](#fallback-places): it reaches the new key over native QUIC only.
+
+The calls:
+
+- `Rotator::open(path, host).await` opens or starts the journal. `<path>.lock` keeps a second
+  `Rotator` out (`RotatorError::Locked`); on a platform without file locks that rule is the
+  application's. An invalid journal is refused and left as it is.
+- `attach(builder).await -> ServerBuilder` installs the confirmation hook, restores the offered
+  and moved contacts that are in the builder's allow list, and keeps the hard-cut contacts out
+  of that list. Call it for every start of a source, just before the start. A
+  `rotation_confirm` after it would lose the recorded consent, so `build` refuses that with
+  `SdkError::Setup`. The open offers are restored without the publish gate: that is harmless,
+  because a contact asks the target before it sends its acceptance and keeps the old key when
+  the target does not answer. Advance the rotation first to spare it that failed try.
+- `begin(plan_rotation(..)?, window).await -> [u8; 16]` records the plan; nothing is offered.
+- `advance(id).await` asks for the target of every group, admits the group's contacts on it and
+  passes the publish gate: `resume` of the target, at most 60 s (longer than the publisher's
+  own bound of 45 s), `Ok` only when its record is published (it also reopens a paused
+  target; a refresh that fails later is not seen). Only when every group passed, all offers are
+  recorded in one write and given to the source. Otherwise nobody is offered, the call is
+  `RotatorError::Targets` and the view names each failed group (`GroupFailure`): repeat the
+  call, or cancel the group's contacts and the rest go on. A window that closed while the
+  targets were prepared is `RotatorError::Window`, and nothing is offered. Later calls see that
+  the targets of offered and moved contacts, also of those cut after they moved, are served with
+  the recorded keys and offer the open offers again; a target with another key is a failure and
+  never replaces the recorded one. A second
+  `advance` of the same id at the same time is `Busy`; other rotations pass.
+- `cancel(id, &contacts).await` withdraws planned and offered contacts and returns the positions
+  of the moved and cut ones, which stay. While the source confirms an acceptance the call
+  repeats for about 5 s.
+- `cut(id, contact, SessionClose).await` is the hard cut from the OLD key: recorded, then
+  `remove_key` on the source, and kept out by `attach` at every later start. It does not concern
+  the target: a contact that had moved is shown as `ContactProgress::MovedCut` and stays one of
+  its target's contacts; one cut while only offered is `Cut`.
+- `forget(id).await` drops a finished rotation. Its moved and cut contacts are no longer
+  restored or kept out, so take them out of the source's contact list first.
+- `watch()` gives the `RotationView`: per rotation its stage (`Planned`, `Offered`,
+  `Finished`), per group the target key and the last failure, per contact its
+  `ContactProgress`, and whether the source or a target is down. It is published at every change
+  of the journal and every advance. A stopped Server is noticed at the next of those, or at the
+  next call of `watch()`.
+- `close().await` ends the journal and releases the file, also while a Server still holds the
+  hook; that Server then refuses every acceptance.
+
+After a restart of the application: `open`; `advance` every rotation that is not finished or has
+a moved contact; start each source through `attach`; then `advance` the same rotations again.
+
+A move is the contact's consent once it is recorded. When the answer of the hook is lost (the
+3 s bound, a stop of the call), the journal tells the running source that the contact moved, so
+a retry is accepted also after the window.
+
+Limits of this version: the gate of a composed target relies on the publication of its own
+record and has not been proven on a DHT fixture; a target's contact that was admitted at run
+time is served over native QUIC only until the target restarts with it in its start list;
+merging into an existing address is not offered as a feature (a plan may name a key, and the
+host then serves that key); no countersignature; nothing is retired automatically; a `cancel` or `cut` between `attach` and the start of the source is
+not applied to that start (the acceptance of a cancelled contact is still refused; repeat the
+`cut`).
+
 ### Messenger (`Peer`)
 
 The application performs exactly one `Server::builder(..).build()` and passes the resulting Server
@@ -530,8 +727,9 @@ appears among its allowed application peers, reporting `identity role conflict:
 application identity collides with a distinct required role`.
 
 `Peer::connect` takes `&self`, so distinct destinations may be opened concurrently; a destination's
-lane entry is created once per distinct key and reused, and at most `MAX_PEERS = 16` distinct
-destinations are held. A new destination beyond that bound is refused with
+lane entry is created once per distinct key and reused. `Peer::start` holds at most `MAX_PEERS = 16`
+distinct destinations; `Peer::start_with_limit` takes another limit, `1..=HARD_PEER_LIMIT` (32), and
+refuses any other value with `SdkError::Setup`. A new destination beyond the limit is refused with
 `SdkError::Peer(PeerError::LimitReached)` before any I/O, and a stop request refuses new opens and
 `resolve` with `SdkError::Closed`. Both Direct and composed Peers accept `PeerTarget::direct`. A
 composed Peer's `resolve(key)` looks the key's published record up through the Server's own
@@ -549,14 +747,38 @@ with an address key). A Direct destination publishes no record, so a key-only di
 answers `PeerError::NotFound`. Only a composed Peer accepts a key-only target (a Direct
 Peer answers `PeerError::NotComposed` before any destination is registered). A key-only
 destination's lane resolves the key's published record once through the Peer's own Server
-composition (one absolute lookup deadline of 30 s) and walks the record's native candidate
-addresses through the live Server's native stack: the attached Client role dials them in record
-order under one 20 s total walk bound, with a 10 s handshake bound per candidate. That leg has no
-key-directed punching, relay negotiation or Yggdrasil standby; its dial and open failures stay
-`SdkError::Forward(..)` (a denial as `ForwardError::AccessDenied`; a deadline as `Deadline`, a full
-pool as `Capacity`, other dial failures as `PathUnavailable`, a key mismatch at the
-dialed address included); a stopped Peer, a Server that has ended, a missing attach
-stack, or an attached lane whose role ended answers `SdkError::Closed`. While the attached role
+composition (one absolute lookup deadline of 30 s) and dials the record's native candidate
+addresses through the live Server's native stack. The attached Client role uses the Client's
+native dial: public addresses first, the next one started 250 ms after a silent one, 1 s for a
+private or local address, 3 s per attempt, up to 6 attempts with a backoff of 500 ms to 4 s. The
+lane never looks the record up again. It keeps the session it found, watches it and dials a lost
+path again; once the attempts are spent, or after a refusal, it dials no more until the next open.
+
+The 20 s bound of an open covers only the wait for a route, that is for a direct session to the
+destination. It does not cover the record lookup of the first open (30 s, counted from its turn),
+the wait for that turn, the wait behind earlier opens in the lane's queue, or the setup of the
+stream on the session found (which has its own bound). A caller that needs one total bound sets
+its own timeout around `connect`; a dropped `connect` gives its open up, queued or running.
+
+The record lookups of one Peer (`connect` by key, `resolve`, rotation calls by key) take turns in
+the order they asked, since the Server resolves one key at a time; a stop ends the running lookup
+and the waiting ones with `SdkError::Closed`.
+
+One dial of a lane holds one session slot of the Server's pool of 32, however many addresses it
+tries, so 16 lanes dialing for the first time take half of the pool and leave the rest to inbound
+sessions; with a destination limit of 32 the lanes can take the whole pool and leave inbound clients
+none. A stream keeps its session: a lane holds up to two sessions while they are open (the
+newest one and one superseded, whose paths were lost) and releases each as soon as it ends; a
+third one gives up an ended session first, else the oldest, whose streams are cut. Those held
+sessions come on top of the slot of a dial.
+
+That leg has no key-directed punching, relay negotiation or Yggdrasil standby; its dial and open
+failures stay `SdkError::Forward(..)`: a denial is `ForwardError::AccessDenied` and a full pool
+`Capacity`, both at once; a peer that does not answer is `PathUnavailable` when the attempts are
+spent, or `Deadline` when the 20 s end first (a key mismatch at the dialed address is one of
+these). A stopped Peer, a Server that has ended, a
+missing attach stack, or an attached lane whose role ended answers `SdkError::Closed`. The
+role's operator lines go to the Server's `LogSink`, labelled `shaar-client`. While the attached role
 lives it holds one attach guard on
 the live Server, and the Server's joined close waits (bounded, 2 s) for that guard to be released;
 `Peer::wait` stops and joins every lane before the Server.
@@ -569,12 +791,12 @@ arrives — the caller's own timeout is the only other deadline.
 `SdkError::Peer(PeerError::PeerDown)` and the next `connect` rebuilds that destination's lane (no
 timer or background retry: one attempt per `connect`); an allowlist denial of a Direct destination
 stays the typed `SdkError::Network(NetworkError::AccessDenied)` or `PeerMismatch`. A key-only
-destination keeps its lane: the attached role re-dials at every open, and its failures stay
-`SdkError::Forward(..)`.
+destination keeps its lane: the attached role dials a lost path again, at the latest at the next
+open, and its failures stay `SdkError::Forward(..)`.
 
 **Forgetting a destination.** `peer.forget(key).await` stops and joins the lane of `key` and frees
 its slot: `Ok(true)` when a lane was registered, `Ok(false)` when there was none,
-`SdkError::Closed` once the Peer was asked to stop (a panicked lane task answers
+`SdkError::Closed` once the Peer or its Server was asked to stop (a panicked lane task answers
 `ForwardError::TaskFailure` after the slot is freed). The next `connect` builds a new lane; a
 key-only lane build always looks the record up on the network, not in the lookup cache, so a
 changed record is seen. **Forgetting cuts the streams already opened through the lane**, Direct and
@@ -590,6 +812,12 @@ it takes no new opens and is asked to stop, and it may keep its slot until a lat
 are joined but not surfaced, except that a destination control task that panicked is reported as
 `SdkError::Forward(ForwardError::TaskFailure)` and replaces the Server outcome.
 
+A stop requested through `peer.server_control().request_stop()` ends every destination lane,
+Direct and key-only, as `Peer::request_stop` does: pending and later opens answer
+`SdkError::Closed`, also one whose Direct lane is still starting, the lanes' streams are cut and
+rotation requests are refused, so the Server's close does not wait out the bound of an attached
+lane. Call `wait()` to observe the outcome.
+
 Dropping a `Peer` without `request_stop()` and `wait()` still winds the stack down: the
 dropped `RunningServer` sends its best-effort stop signal, each lane's stop sender goes
 away, and every lane control task (which holds only a `Weak` lane reference) observes
@@ -597,8 +825,8 @@ the stop, stops and joins its destination Client. No outcome is observed. Prefer
 `request_stop()` plus `wait()` for a joined, observable stop.
 
 Outbound targets are never added to the inbound allowlist: a Server
-admits only the keys it was built with. This surface lives at `shaar::startup::facade`; the
-`shaar-root-declarations` block is unchanged because no root re-export is needed. See the
+admits only the keys it was built with. `Peer`, `PeerTarget`, `PeerError`, `MAX_PEERS` and
+`HARD_PEER_LIMIT` are root re-exports (and stay reachable at `shaar::startup::facade`). See the
 `messenger` function in [`sdk-example.rs`](sdk-example.rs) for the one build/start, N connects,
 one stop/join shape (it uses the Direct shape).
 
@@ -841,7 +1069,7 @@ This layer is a supported lower-layer choice for embedding the composed roles di
 2. `run(&mut Pin<&mut impl Future<Output = ()>>).await`: serves until the supplied shutdown future completes (`Ok`) or a terminal error occurs (`Err(StartupError)`).
 3. `shutdown().await`: joined, ordered close; call it after `run` returns on every path, including errors. Dropping a role is only a best-effort fallback.
 
-`RoleOptions::default()` carries the path-policy tuning described in [operations.md](operations.md#path-modes). The roles are not `Send`. `ServerRole::with_stream_budget(budget)` returns `Result<Self, BudgetError>` and checks that the opaque registration belongs to this Server's identity immediately; a registration for another identity returns `BudgetError::IdentityMismatch` before start I/O. A role built by `ServerRole::new` already attaches the configuration budget and does not need this method. The public `attach_server_budget` hook is for the separate direct/config-file serving path, not an additional step for `ServerRole::new`; matching same-identity, same-weight registrations do not inherently conflict, while a conflicting live weight does. See [Program-wide stream budget](#program-wide-stream-budget) for the SDK builder and config-file attachment paths. Server `Limits` of 32 and a client `Limits` of 1 mirror the binaries. `StartupError` variants are listed with their messages in [operations.md](operations.md#error-messages-and-recovery); most errors name stages and fields, never values (`TooManyAppPeers` includes the numeric count), and the table is not an exhaustive enum reference (it also omits, for example, `InvalidPolicy`, `BootstrapUnresolved` and `BootstrapDns`). `TooManyAppPeers` reports the raw entries supplied to preflight (`raw application-peer entries: <N> exceeds the composed startup bound of 16`); the facade deduplicates peer lists before preflight, so this 16-key cap is on distinct keys. The facade allowlist builder accepts at most 256 inputs before deduplication. A Yggdrasil key-in-use failure is also reported; the binaries append `; joined close failed: <error>` when the shutdown that follows a primary error also fails (the facade returns the primary error alone). Exact display texts of the startup errors include `path policy configuration rejected` (`InvalidPolicy`), ``no bootstrap host of `network.mainline.bootstrap` could be resolved`` (`BootstrapUnresolved`), and `Yggdrasil start failed: key already in use by a live transport` (`Ygg(YggStartFailure::KeyInUse)`).
+`RoleOptions::default()` carries the path-policy tuning described in [operations.md](operations.md#path-modes). The roles are not `Send`. `ServerRole::with_stream_budget(budget)` returns `Result<Self, BudgetError>` and checks that the opaque registration belongs to this Server's identity immediately; a registration for another identity returns `BudgetError::IdentityMismatch` before start I/O. A role built by `ServerRole::new` already attaches the configuration budget and does not need this method. The public `attach_server_budget` hook is for the separate direct/config-file serving path, not an additional step for `ServerRole::new`; matching same-identity, same-weight registrations do not inherently conflict, while a conflicting live weight does. See [Program-wide stream budget](#program-wide-stream-budget) for the SDK builder and config-file attachment paths. Server `Limits` of 32 and a client `Limits` of 1 mirror the binaries. `StartupError` variants are listed with their messages in [operations.md](operations.md#error-messages-and-recovery); most errors name stages and fields, never values (`TooManyAppPeers` includes the numeric count), and the table is not an exhaustive enum reference (it also omits, for example, `InvalidPolicy`, `BootstrapUnresolved` and `BootstrapDns`). `TooManyAppPeers` reports the raw entries supplied to preflight (`raw application-peer entries: <N> exceeds the composed startup bound of 256`); the facade deduplicates peer lists before preflight, and its allowlist builder accepts at most 256 inputs before deduplication, so a facade Server does not reach this bound. Of the allowed keys at most 16 hold a [fallback place](#fallback-places). A Yggdrasil key-in-use failure is also reported; the binaries append `; joined close failed: <error>` when the shutdown that follows a primary error also fails (the facade returns the primary error alone). Exact display texts of the startup errors include `path policy configuration rejected` (`InvalidPolicy`), ``no bootstrap host of `network.mainline.bootstrap` could be resolved`` (`BootstrapUnresolved`), and `Yggdrasil start failed: key already in use by a live transport` (`Ygg(YggStartFailure::KeyInUse)`).
 
 Multi-instance use from one process is source-verified by the in-crate test fixture: it composes two independently keyed Servers (distinct Server identities and distinct per-Client allowlists, services and handle lifetimes) in a single process against a shared bootstrap, and a duplicate start with a live composed identity is refused with `Yggdrasil start failed: key already in use by a live transport`. This fixture does not prove detached composed or key-only discovery across processes.
 

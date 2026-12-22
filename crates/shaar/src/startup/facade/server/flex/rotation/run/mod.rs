@@ -1,10 +1,14 @@
-//! The journal of the selective rotations of an application and the pure state
-//! machine over it (FLEX-L8a): no file, clock, randomness or secret.
+//! The journal of the selective rotations of an application: the pure state
+//! machine over it (FLEX-L8a), its file and its single owner task (FLEX-L8b).
+//! The record and the state machine use no file, clock, randomness or secret.
 //!
 //! A contact goes `planned -> offered | cancelled`, `offered -> moved |
-//! cancelled | cut` and `moved -> cut`; `cancelled` and `cut` are final. Every
-//! event reads one record and gives the next one or a refusal, and the given
-//! record never changes, so the executor can write the next one before any
+//! cancelled | cut` and `moved -> moved-cut`; `cancelled`, `cut` and `moved-cut`
+//! are final. A cut concerns the old key only, so a cut contact that had moved
+//! stays a contact of its target.
+//!
+//! Every event reads one record and gives the next one or a refusal, and the
+//! given record never changes, so the executor can write the next one before any
 //! effect. An event clones the record (at most 2048 entries), once per action.
 //!
 //! The window is open while `now < not_after`. A planned contact stays busy at
@@ -12,11 +16,8 @@
 //! entry in the same step, so one source never holds two entries of a contact
 //! that are not cancelled.
 
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the L8b executor does not use the journal yet")
-)]
-
+mod file;
+mod owner;
 mod record;
 #[cfg(test)]
 mod tests;
@@ -24,14 +25,15 @@ mod tests;
 use std::collections::HashMap;
 use std::fmt;
 
-use record::{
-    Group, Hex, Journal, JournalError, MAX_ENTRIES, MAX_ROTATIONS, MemberState, Rotation,
-    RotationId,
-};
+use record::{Group, Hex, MAX_ENTRIES, MAX_ROTATIONS, MemberState, Rotation};
 
-use crate::RotationPlan;
+pub(super) use file::{FileError, SystemDisk};
+pub(super) use owner::{EffectError, Effects, JournalHandle, QUEUE, RunError};
+pub(super) use record::{Journal, JournalError, RotationId};
+
 use crate::identity::PeerKey;
 use crate::network::{RotationOffer, RotationPhase};
+use crate::{RotationPlan, RotationTarget};
 
 /// The longest window a Server takes.
 const MAX_WINDOW_SECONDS: u64 = 30 * 24 * 60 * 60;
@@ -46,6 +48,7 @@ pub(crate) enum Status {
     Moved,
     Cancelled,
     Cut,
+    MovedCut,
 }
 
 impl Status {
@@ -57,6 +60,7 @@ impl Status {
             MemberState::Moved => Self::Moved,
             MemberState::Cancelled => Self::Cancelled,
             MemberState::Cut => Self::Cut,
+            MemberState::MovedCut => Self::MovedCut,
         }
     }
 }
@@ -74,6 +78,29 @@ impl fmt::Debug for Served {
         f.debug_struct("Served")
             .field("group", &self.group)
             .finish_non_exhaustive()
+    }
+}
+
+/// One rotation as the driver reads it.
+pub(crate) struct Outline {
+    pub(crate) source: PeerKey,
+    pub(crate) not_after: u64,
+    pub(crate) groups: Vec<OutlineGroup>,
+}
+
+/// The keys of one group: the one the rotation was offered with, and the one its
+/// plan named.
+#[derive(Clone, Copy)]
+pub(crate) struct OutlineGroup {
+    pub(crate) target: Option<PeerKey>,
+    pub(crate) expected: Option<PeerKey>,
+}
+
+/// The key a plan names for `group`; none for a fresh one.
+fn named(group: &crate::RotationGroup) -> Option<PeerKey> {
+    match group.target() {
+        RotationTarget::Key(key) => Some(key),
+        RotationTarget::Fresh => None,
     }
 }
 
@@ -96,7 +123,10 @@ impl Rotation {
         self.members().all(|(_, _, state)| match state {
             MemberState::Planned => false,
             MemberState::Offered => now >= self.not_after,
-            MemberState::Moved | MemberState::Cancelled | MemberState::Cut => true,
+            MemberState::Moved
+            | MemberState::Cancelled
+            | MemberState::Cut
+            | MemberState::MovedCut => true,
         })
     }
 
@@ -111,7 +141,8 @@ impl Rotation {
     /// Whether this rotation is what `begin` would make of `plan`.
     fn is_request(&self, plan: &RotationPlan, not_after: u64) -> bool {
         let same = |(held, planned): (&Group, &crate::RotationGroup)| {
-            held.contacts.len() == planned.contacts().len()
+            held.expected == named(planned)
+                && held.contacts.len() == planned.contacts().len()
                 && planned
                     .contacts()
                     .iter()
@@ -174,7 +205,7 @@ impl Journal {
                 MemberState::Offered => {
                     lapsed.push((entry.rotation_id, entry.group, *contact));
                 }
-                MemberState::Moved | MemberState::Cut => {
+                MemberState::Moved | MemberState::Cut | MemberState::MovedCut => {
                     return Err(JournalError::ContactNotActive(position));
                 }
                 MemberState::Cancelled => {}
@@ -189,6 +220,7 @@ impl Journal {
             .iter()
             .map(|group| Group {
                 target: None,
+                expected: named(group),
                 contacts: group
                     .contacts()
                     .iter()
@@ -208,11 +240,13 @@ impl Journal {
     /// The one commit point: `targets[i]` is the key of group `i` and every
     /// planned contact becomes offered. A group whose contacts are all cancelled
     /// needs none, and a key given for it is not recorded. A repeat with the
-    /// recorded targets changes nothing.
+    /// recorded targets changes nothing. A planned contact is offered only before
+    /// the window closes at `now`.
     pub(crate) fn offer_all(
         &self,
         id: RotationId,
         targets: &[Option<PeerKey>],
+        now: u64,
     ) -> Result<Self, JournalError> {
         let rotation = self.rotation(&id)?;
         if targets.len() != rotation.groups.len() {
@@ -235,6 +269,10 @@ impl Journal {
                 Err(JournalError::AlreadyOffered)
             };
         }
+        // The targets may have taken long: a closed window offers nothing.
+        if now >= rotation.not_after {
+            return Err(JournalError::Window);
+        }
         let mut next = self.clone();
         let groups = &mut next
             .rotations
@@ -247,6 +285,9 @@ impl Journal {
             }
             let target = given.ok_or(JournalError::MissingTarget)?;
             rotation.check_target(target)?;
+            if group.expected.is_some_and(|expected| expected != target) {
+                return Err(JournalError::Stale);
+            }
             if groups[..index]
                 .iter()
                 .any(|earlier| earlier.target == Some(target))
@@ -283,7 +324,7 @@ impl Journal {
         match state {
             MemberState::Planned => return Err(JournalError::NotOffered),
             MemberState::Cancelled => return Err(JournalError::Cancelled),
-            MemberState::Cut => return Err(JournalError::Cut),
+            MemberState::Cut | MemberState::MovedCut => return Err(JournalError::Cut),
             MemberState::Offered | MemberState::Moved => {}
         }
         if rotation.groups[group].target != Some(target) {
@@ -314,32 +355,35 @@ impl Journal {
                 MemberState::Planned | MemberState::Offered => {
                     next.set(id, group, *contact, MemberState::Cancelled);
                 }
-                MemberState::Moved | MemberState::Cut => kept.push(position),
+                MemberState::Moved | MemberState::Cut | MemberState::MovedCut => {
+                    kept.push(position);
+                }
                 MemberState::Cancelled => {}
             }
         }
         Ok((next, kept))
     }
 
-    /// Records the hard cut of an offered or moved contact; a repeat changes
-    /// nothing.
+    /// Records the hard cut of an offered or moved contact from the old key; a
+    /// repeat changes nothing.
     pub(crate) fn cut(&self, id: RotationId, contact: PeerKey) -> Result<Self, JournalError> {
         let (group, state) = self
             .rotation(&id)?
             .member(&contact)
             .ok_or(JournalError::UnknownContact(0))?;
-        match state {
-            MemberState::Offered | MemberState::Moved | MemberState::Cut => {
-                Ok(self.with(id, group, contact, MemberState::Cut))
-            }
-            MemberState::Planned => Err(JournalError::NotOffered),
-            MemberState::Cancelled => Err(JournalError::Cancelled),
-        }
+        let cut = match state {
+            MemberState::Offered | MemberState::Cut => MemberState::Cut,
+            MemberState::Moved | MemberState::MovedCut => MemberState::MovedCut,
+            MemberState::Planned => return Err(JournalError::NotOffered),
+            MemberState::Cancelled => return Err(JournalError::Cancelled),
+        };
+        Ok(self.with(id, group, contact, cut))
     }
 
     /// Drops a finished rotation with its moved and cut entries, so the journal
     /// no longer restores or refuses them. An unknown id changes nothing, so a
-    /// repeat is harmless.
+    /// repeat is harmless. A cut key leaves `cuts` here: the application must
+    /// drop it from its own contact list first.
     pub(crate) fn forget(&self, id: RotationId, now: u64) -> Result<Self, JournalError> {
         if self.is_finished(id, now) == Some(false) {
             return Err(JournalError::Unfinished);
@@ -356,6 +400,19 @@ impl Journal {
             .map(|rotation| rotation.finished(now))
     }
 
+    /// The hard-cut contacts of `source`, moved or not, each once: a contact has
+    /// one entry that is not cancelled. `restore` omits them, so before the source
+    /// starts these keys leave its allowed keys.
+    pub(crate) fn cuts(&self, source: PeerKey) -> Vec<PeerKey> {
+        self.rotations
+            .values()
+            .filter(|rotation| rotation.source == source)
+            .flat_map(Rotation::members)
+            .filter(|&(_, _, state)| matches!(state, MemberState::Cut | MemberState::MovedCut))
+            .map(|(_, contact, _)| contact)
+            .collect()
+    }
+
     /// The offered and moved contacts of `source`, each once, as the Server
     /// restores them; offers with a closed window are included.
     pub(crate) fn restore(&self, source: PeerKey) -> Vec<(PeerKey, RotationOffer, RotationPhase)> {
@@ -368,7 +425,10 @@ impl Journal {
                 let phase = match state {
                     MemberState::Offered => RotationPhase::Offered,
                     MemberState::Moved => RotationPhase::Moved,
-                    MemberState::Planned | MemberState::Cancelled | MemberState::Cut => continue,
+                    MemberState::Planned
+                    | MemberState::Cancelled
+                    | MemberState::Cut
+                    | MemberState::MovedCut => continue,
                 };
                 if let Some(offer) = rotation.offer(id, group) {
                     restored.push((contact, offer, phase));
@@ -378,25 +438,30 @@ impl Journal {
         restored
     }
 
-    /// What to offer on the Server of `source`: the open offers at `now`.
+    /// What to offer on the Server of `source`: the open offers at `now`. A window
+    /// that ends further ahead than a Server takes (a clock set back) is shortened.
     pub(crate) fn offers(&self, source: PeerKey, now: u64) -> Vec<(PeerKey, RotationOffer)> {
+        let latest = now.saturating_add(MAX_WINDOW_SECONDS);
         self.restore(source)
             .into_iter()
             .filter(|(_, offer, phase)| *phase == RotationPhase::Offered && now < offer.window_end)
-            .map(|(contact, offer, _)| (contact, offer))
+            .map(|(contact, mut offer, _)| {
+                offer.window_end = offer.window_end.min(latest);
+                (contact, offer)
+            })
             .collect()
     }
 
-    /// The targets with a moved, cut or openly offered contact. A cut contact
-    /// counts: it may have moved before the old key cut it.
+    /// The targets with a moved or openly offered contact. A contact cut after it
+    /// moved counts as moved; one cut while only offered needs no target.
     pub(crate) fn served(&self, now: u64) -> Vec<Served> {
         let mut served = Vec::new();
         for (&rotation_id, rotation) in &self.rotations {
             for (group, held) in rotation.groups.iter().enumerate() {
                 let needed = held.contacts.values().any(|&state| match state {
-                    MemberState::Moved | MemberState::Cut => true,
+                    MemberState::Moved | MemberState::MovedCut => true,
                     MemberState::Offered => now < rotation.not_after,
-                    MemberState::Planned | MemberState::Cancelled => false,
+                    MemberState::Planned | MemberState::Cancelled | MemberState::Cut => false,
                 });
                 if let Some(target) = held.target.filter(|_| needed) {
                     served.push(Served {
@@ -408,6 +473,34 @@ impl Journal {
             }
         }
         served
+    }
+
+    /// Whether `id` names a rotation of the record.
+    pub(crate) fn holds(&self, id: RotationId) -> bool {
+        self.rotations.contains_key(&id)
+    }
+
+    /// The ids of the rotations, in order.
+    pub(crate) fn ids(&self) -> impl Iterator<Item = RotationId> {
+        self.rotations.keys().copied()
+    }
+
+    /// The source, window end and group keys of `id`.
+    pub(crate) fn outline(&self, id: RotationId) -> Option<Outline> {
+        let rotation = self.rotations.get(&id)?;
+        let groups = rotation
+            .groups
+            .iter()
+            .map(|group| OutlineGroup {
+                target: group.target,
+                expected: group.expected,
+            })
+            .collect();
+        Some(Outline {
+            source: rotation.source,
+            not_after: rotation.not_after,
+            groups,
+        })
     }
 
     /// Group index, contact and status of every entry of `id`; empty when unknown.

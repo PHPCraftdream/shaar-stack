@@ -670,7 +670,7 @@ on_both_nets!(
 );
 
 #[test]
-fn the_key_capacity_follows_the_network_shape() {
-    assert_eq!(SdkNet::public().key_capacity(), 16);
+fn the_key_capacity_is_the_same_in_both_network_shapes() {
+    assert_eq!(SdkNet::public().key_capacity(), 256);
     assert_eq!(SdkNet::direct(Directory::default()).key_capacity(), 256);
 }

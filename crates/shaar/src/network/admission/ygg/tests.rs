@@ -304,7 +304,7 @@ fn custom_mapped_is_exact_prefix_and_rejects_other_address_families() {
     }
 }
 #[tokio::test]
-async fn identity_mismatch_capacity_and_outbound_allowlist_are_rejected() {
+async fn identity_mismatch_and_outbound_allowlist_are_rejected() {
     let (transport, _) = listener(0xA3).await;
     let bridge = YggBridge::new(transport, []);
     let sdk_identity = identity(0xA3);
@@ -317,23 +317,6 @@ async fn identity_mismatch_capacity_and_outbound_allowlist_are_rejected() {
         )
         .await,
         Err(NetworkError::PeerMismatch)
-    ));
-    let keys: Vec<_> = (0..17).map(|seed| key(seed + 1)).collect();
-    assert!(matches!(
-        YggEndpoint::bind(
-            &sdk_identity,
-            &bridge,
-            Allowlist::new(
-                &keys
-                    .iter()
-                    .map(|key| PeerKey::from_iroh(*key))
-                    .collect::<Vec<_>>()
-            )
-            .unwrap(),
-            Limits::default()
-        )
-        .await,
-        Err(NetworkError::Capacity)
     ));
     let (mut endpoint, mut pump) = YggEndpoint::bind(
         &sdk_identity,
@@ -350,6 +333,45 @@ async fn identity_mismatch_capacity_and_outbound_allowlist_are_rejected() {
     assert_eq!(endpoint.slots.available_permits(), 1);
     endpoint.close(&mut pump).await.unwrap();
     bridge.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn seventeen_allowed_keys_bind_payload_only_for_the_fallback_places() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let server_identity = identity(0xA5);
+        let (transport, _) = listener(0xA5).await;
+        let bridge = YggBridge::new(transport, []);
+        let mut peers: Vec<PeerKey> = (1..=17).map(|seed| PeerKey::from_iroh(key(seed))).collect();
+        peers.sort_unstable();
+        let (mut endpoint, mut pump) = YggEndpoint::bind(
+            &server_identity,
+            &bridge,
+            Allowlist::new(&peers).unwrap(),
+            Limits::new(1).unwrap(),
+        )
+        .await
+        .unwrap();
+        let outside = peers.pop().unwrap().to_iroh();
+        for peer in &peers {
+            endpoint.peer_address(&peer.to_iroh()).unwrap();
+        }
+        let unbound = NetworkError::SignalingOperation {
+            kind: FailureKind::Unreachable,
+        };
+        assert_eq!(endpoint.peer_address(&outside), Err(unbound));
+        // Allowed by the table, so the dial fails for the missing binding only.
+        assert!(matches!(
+            endpoint.connect(outside).await,
+            Err(NetworkError::SignalingOperation {
+                kind: FailureKind::Unreachable
+            })
+        ));
+        assert_eq!(endpoint.slots.available_permits(), 1);
+        endpoint.close(&mut pump).await.unwrap();
+        bridge.close().await.unwrap();
+    })
+    .await
+    .expect("fallback place binding deadline");
 }
 
 #[tokio::test]

@@ -106,6 +106,22 @@ chosen-send-error preconditions, then fail only POST_FATAL_NOTIFICATION_DEADLINE
 Handshake, barrier, outer, slot-reuse and cleanup timeouts cannot satisfy it.
 These new regressions require CI validation; they have not been run locally.
 
+## Close of a failed first flight
+
+Our ClientHello carries a hybrid key share and fills two datagrams, so the server reads
+its TLS part (the ALPN list included) from the second one. When that fails, Noq 1.3.0
+sends CONNECTION_CLOSE only over a validated path, and no path is validated before a
+Handshake packet arrives. The server stayed silent and the client waited for its own
+timeout instead of learning the refusal (CI run 50990784163, 2026-12-22: a peer without
+the control ALPN, and a Server with a full data pool).
+
+`policy.connection` lets the close leave while the connection is still in the Initial
+space. The remote must be the address of the path, and the limit of three times the
+received bytes, which Noq checks on every server send over a path that is not validated,
+still applies (RFC 9000, sections 8.1 and 10.2.3). The later phases keep the original rule.
+The regressions are the SDK cases `exchange_to_data_only_endpoint_is_typed_and_bounded`
+and `full_data_pool_refuses_data_before_the_client_has_a_session`.
+
 ## Raw datagram queue boundary
 
 The async Noq wrapper used an unbounded channel to forward classified UDP events

@@ -19,6 +19,7 @@ use shaar_p2p::{
 use tokio::net::UdpSocket;
 #[cfg(test)]
 use tokio::sync::Notify;
+use tokio::sync::Semaphore;
 
 use super::ygg::custom_only_builder;
 use crate::identity::{Identity, PeerKey};
@@ -37,6 +38,10 @@ mod handover_tests;
 mod tests;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Most refused hit endpoints that stay attached at once to send their close.
+static REFUSAL_FLUSHES: Semaphore = Semaphore::const_new(8);
+/// Longest a refused hit endpoint stays attached for that.
+const REFUSAL_FLUSH: Duration = Duration::from_secs(1);
 
 /// Test-only pause between the accept's peer checks and its `admit()` (finding 2 regression):
 /// one gate per endpoint, so parallel tests never share it. The test arms it, waits for the
@@ -385,6 +390,27 @@ impl HitEndpoint {
     pub(crate) async fn close(self) {
         self.handle.detach();
         self.inner.close().await;
+    }
+
+    /// The end of the endpoint of a refused session: the close frame leaves over the hit
+    /// socket before the socket is detached, in a task of its own, so the caller does not
+    /// wait. No resume may follow on this socket. Above [`REFUSAL_FLUSHES`], or with no
+    /// runtime, the socket is detached at once and the peer learns by its idle timeout.
+    pub(in crate::network) fn close_after_flush(self) {
+        let (Ok(place), Ok(runtime)) = (
+            REFUSAL_FLUSHES.try_acquire(),
+            tokio::runtime::Handle::try_current(),
+        ) else {
+            return self.close_in_background();
+        };
+        // The role's joined close waits for this task through the lease.
+        let queue = crate::network::cleanup::current();
+        let lease = crate::network::cleanup::acquire_lease(queue.as_ref());
+        runtime.spawn(async move {
+            let _held = (place, lease);
+            let _ = tokio::time::timeout(REFUSAL_FLUSH, self.inner.close()).await;
+            self.handle.detach();
+        });
     }
 
     /// The close of an endpoint that a session owned, started from the session's drop. A drop

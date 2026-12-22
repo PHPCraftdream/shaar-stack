@@ -20,12 +20,21 @@ use crate::network::admission::policy::Table;
 /// (`Limits` accepts 1..=32), so a registered session never lacks a permit.
 const MAX_LIVE_SESSIONS: usize = 32;
 
-/// One registered live session: its monotonic id, its peer key and a clone of
-/// the connection handle used to close it on a `CloseLive` removal.
+/// The most live data sessions that one client key holds on one Server, over every path, so
+/// that one contact cannot take the whole session pool from the others. An [`Endpoint`]
+/// that the application serves itself does not apply it.
+///
+/// [`Endpoint`]: crate::network::Endpoint
+pub const MAX_SESSIONS_PER_KEY: usize = 8;
+
+/// One registered session: its monotonic id, its peer key and a clone of the
+/// connection handle used to close it on a `CloseLive` removal.
 struct LiveSession {
     id: u64,
     key: PeerKey,
-    handle: Connection,
+    /// `None` once a removal revoked the session. It is not live then, but it keeps its
+    /// place until its lease drops, which is when its admission permit is free.
+    handle: Option<Connection>,
 }
 
 /// The live sessions of one allowlist table: monotonic ids, one close handle
@@ -47,13 +56,32 @@ impl Registry {
         }
         let id = self.next_id;
         self.next_id += 1;
-        self.sessions.push(LiveSession { id, key, handle });
+        self.sessions.push(LiveSession {
+            id,
+            key,
+            handle: Some(handle),
+        });
         self.by_key.entry(key).or_default().push(id);
         Some(id)
     }
 
-    /// Unregisters `id`, idempotently: an id already drained by a removal is
-    /// a no-op, and dropping the handle clone never closes the session.
+    /// [`Self::insert`] for a data session: `None` also while `key` holds
+    /// [`MAX_SESSIONS_PER_KEY`] entries. A closed or revoked session counts until its
+    /// lease drops, because its admission permit is held until then.
+    pub(in crate::network) fn insert_session(
+        &mut self,
+        key: PeerKey,
+        handle: Connection,
+    ) -> Option<u64> {
+        let held = self.by_key.get(&key).map_or(0, Vec::len);
+        if held >= MAX_SESSIONS_PER_KEY {
+            return None;
+        }
+        self.insert(key, handle)
+    }
+
+    /// Unregisters `id`, idempotently: this frees its place, revoked or not, and
+    /// dropping the handle clone never closes the session.
     pub(in crate::network) fn remove(&mut self, id: u64) {
         let Ok(at) = self.sessions.binary_search_by_key(&id, |live| live.id) else {
             return;
@@ -71,54 +99,58 @@ impl Registry {
         }
     }
 
-    /// Drains every session of `key` and returns its close handles, leaving
-    /// the sessions of every other key registered.
+    /// Revokes every session of `key` and returns the close handles, leaving the sessions
+    /// of every other key live. The revoked entries stay until their leases drop.
     pub(in crate::network) fn take_of(&mut self, key: &PeerKey) -> Vec<Connection> {
-        let Some(ids) = self.by_key.remove(key) else {
+        let Some(ids) = self.by_key.get(key) else {
             return Vec::new();
         };
         let mut handles = Vec::with_capacity(ids.len());
         for id in ids {
-            if let Ok(at) = self.sessions.binary_search_by_key(&id, |live| live.id) {
-                handles.push(self.sessions.remove(at).handle);
+            if let Ok(at) = self.sessions.binary_search_by_key(id, |live| live.id)
+                && let Some(handle) = self.sessions[at].handle.take()
+            {
+                handles.push(handle);
             }
         }
         handles
     }
 
-    /// Whether `id` is still registered.
+    /// Whether `id` is registered and not revoked.
     pub(in crate::network) fn contains(&self, id: u64) -> bool {
         self.sessions
             .binary_search_by_key(&id, |live| live.id)
-            .is_ok()
+            .is_ok_and(|at| self.sessions[at].handle.is_some())
     }
 
     /// Whether `key` has an entry whose connection is still open. An entry of a closed
     /// connection only waits for its lease to drop: a peer that has its answer may come
     /// back before that.
     pub(in crate::network) fn has_open(&self, key: &PeerKey) -> bool {
-        self.sessions
-            .iter()
-            .any(|live| live.key == *key && live.handle.close_reason().is_none())
+        self.sessions.iter().any(|live| {
+            let open = |handle: &Connection| handle.close_reason().is_none();
+            live.key == *key && live.handle.as_ref().is_some_and(open)
+        })
     }
 
     /// The number of registered live sessions.
     #[cfg(test)]
     pub(in crate::network) fn len(&self) -> usize {
-        self.sessions.len()
+        self.sessions.iter().filter(|s| s.handle.is_some()).count()
     }
 
     /// The number of registered live sessions of `key`.
     #[cfg(test)]
     pub(in crate::network) fn of_key(&self, key: &PeerKey) -> usize {
-        self.by_key.get(key).map_or(0, Vec::len)
+        let live = |s: &&LiveSession| s.key == *key && s.handle.is_some();
+        self.sessions.iter().filter(live).count()
     }
 }
 
 /// The registration of one admitted session in the live allowlist table. The
 /// lease lives in the [`Session`](crate::network::Session) and unregisters
-/// the session when it drops, idempotently; a session already drained by a
-/// removal is a no-op.
+/// the session when it drops, idempotently; for a session that a removal
+/// revoked this only frees its place.
 pub(crate) struct SessionLease {
     table: Arc<RwLock<Table>>,
     id: u64,
@@ -130,7 +162,7 @@ impl SessionLease {
         Self { table, id }
     }
 
-    /// Whether a removal closed this session: only a removal unregisters a
+    /// Whether a removal closed this session: only a removal revokes a
     /// session whose lease is still alive.
     pub(crate) fn is_revoked(&self) -> bool {
         let table = self.table.read().unwrap_or_else(PoisonError::into_inner);

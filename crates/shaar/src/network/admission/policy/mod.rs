@@ -7,6 +7,7 @@ use std::{
 use iroh::endpoint::{Connection, IncomingAddr, VarInt};
 use iroh_base::PublicKey;
 use libp2p_identity::PeerId;
+use tokio::sync::watch;
 
 use crate::identity::PeerKey;
 use crate::network::session::ACCESS_DENIED;
@@ -19,6 +20,9 @@ use super::preflight_oracle::signal_preflight_probe_for_tests;
 use super::{
     Endpoint, HandshakeOutcome, NetworkError, Session, park_handshake, source_matches_custom,
 };
+
+mod places;
+pub(crate) use places::FALLBACK_PLACES;
 
 /// The most keys one table holds.
 const MAX_KEYS: usize = 256;
@@ -53,7 +57,7 @@ pub(crate) enum AccessError {
 pub(crate) enum Refusal {
     /// The key is absent or [`KeyAccess::Refused`] at registration.
     Inactive,
-    /// The defensive live-session cap of the table is reached.
+    /// The key's live-session cap or the table's defensive cap is reached.
     Full,
 }
 
@@ -61,10 +65,14 @@ pub(crate) enum Refusal {
 struct Entry {
     key: PeerKey,
     access: KeyAccess,
+    /// Place order: start keys in key order, then run-time additions.
+    rank: u64,
 }
 
 pub(in crate::network) struct Table {
     entries: Vec<Entry>,
+    /// The rank of the next added entry.
+    next_rank: u64,
     capacity: usize,
     pub(in crate::network) own: Option<PeerKey>,
     reserved: Option<PeerId>,
@@ -72,11 +80,13 @@ pub(in crate::network) struct Table {
     /// Admitted live session ids (never reused) and control connections (one per contact).
     sessions: Registry,
     controls: Registry,
+    /// Rises once per effective change of the keys, their access or their moves.
+    generation: watch::Sender<u64>,
 }
 
 impl Table {
-    /// Unregisters one live session id, idempotently; an id already drained
-    /// by a removal is a no-op.
+    /// Unregisters one session id, idempotently; for an id that a removal
+    /// revoked this frees its place.
     pub(in crate::network) fn unregister_session(&mut self, id: u64) {
         self.sessions.remove(id);
     }
@@ -89,6 +99,12 @@ impl Table {
     /// Whether the live session `id` is still registered.
     pub(in crate::network) fn is_registered(&self, id: u64) -> bool {
         self.sessions.contains(id)
+    }
+
+    /// Raises the generation; called under the write lock for each effective change.
+    pub(in crate::network) fn changed(&self) {
+        self.generation
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
     }
 
     /// The access state of `key`; `None` when the table does not hold it.
@@ -122,12 +138,14 @@ impl Default for Allowlist {
         Self {
             table: Arc::new(RwLock::new(Table {
                 entries: Vec::new(),
+                next_rank: 0,
                 capacity: MAX_KEYS,
                 own: None,
                 reserved: None,
                 rotations: Rotations::default(),
                 sessions: Registry::default(),
                 controls: Registry::default(),
+                generation: watch::Sender::new(0),
             })),
         }
     }
@@ -165,15 +183,17 @@ impl Allowlist {
         let mut sorted = keys.to_vec();
         sorted.sort_unstable();
         sorted.dedup();
-        let entries = sorted
-            .into_iter()
-            .map(|key| Entry {
+        let entries: Vec<Entry> = (0..)
+            .zip(sorted)
+            .map(|(rank, key)| Entry {
                 key,
                 access: KeyAccess::Active,
+                rank,
             })
             .collect();
         Ok(Self {
             table: Arc::new(RwLock::new(Table {
+                next_rank: entries.len() as u64,
                 entries,
                 capacity,
                 own,
@@ -181,6 +201,7 @@ impl Allowlist {
                 rotations: Rotations::default(),
                 sessions: Registry::default(),
                 controls: Registry::default(),
+                generation: watch::Sender::new(0),
             })),
         })
     }
@@ -195,8 +216,20 @@ impl Allowlist {
         table.access_of(key) == Some(KeyAccess::Active)
     }
 
+    /// [`Self::contains`] for a key held as bytes: no point decompression.
+    pub(crate) fn contains_bytes(&self, key: &[u8; 32]) -> bool {
+        let table = self
+            .table
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let at = table
+            .entries
+            .binary_search_by(|entry| entry.key.as_bytes().cmp(key));
+        at.is_ok_and(|at| table.entries[at].access == KeyAccess::Active)
+    }
+
     /// Owned snapshot of the [`KeyAccess::Active`] keys in ascending order,
-    /// for the start-time carriers and channels built once from the list.
+    /// for the start-time identity checks and Ping replies of every listed key.
     pub(crate) fn keys(&self) -> std::vec::IntoIter<PeerKey> {
         let table = self
             .table
@@ -230,13 +263,17 @@ impl Allowlist {
                         limit: table.capacity,
                     });
                 }
+                let rank = table.next_rank;
+                table.next_rank += 1;
                 table.entries.insert(
                     at,
                     Entry {
                         key,
                         access: KeyAccess::Active,
+                        rank,
                     },
                 );
+                table.changed();
                 Ok(())
             }
         }
@@ -257,6 +294,7 @@ impl Allowlist {
             guard(&table, &key)?;
             if let Ok(at) = table.entries.binary_search_by(|entry| entry.key.cmp(&key)) {
                 table.entries.remove(at);
+                table.changed();
             }
             table.rotations.remove(&key);
             if close_live {
@@ -284,7 +322,10 @@ impl Allowlist {
             guard(&table, &key)?;
             match table.entries.binary_search_by(|entry| entry.key.cmp(&key)) {
                 Ok(at) => {
-                    table.entries[at].access = access;
+                    if table.entries[at].access != access {
+                        table.entries[at].access = access;
+                        table.changed();
+                    }
                     if access == KeyAccess::Refused {
                         table.controls.take_of(&key)
                     } else {
@@ -305,7 +346,7 @@ impl Allowlist {
     /// [`KeyAccess::Active`] in the table at that moment, so a registration
     /// and a removal are decided by whoever takes the lock second. Ids are
     /// never reused and the registry is bounded by the admission permits
-    /// (defensive cap 32).
+    /// (defensive cap 32); one key holds at most `MAX_SESSIONS_PER_KEY` of them.
     pub(crate) fn register(
         &self,
         key: PeerKey,
@@ -319,7 +360,10 @@ impl Allowlist {
         if table.access_of(&key) != Some(KeyAccess::Active) || table.rotations.is_moved(&key) {
             return Err(Refusal::Inactive);
         }
-        let id = table.sessions.insert(key, handle).ok_or(Refusal::Full)?;
+        let id = table
+            .sessions
+            .insert_session(key, handle)
+            .ok_or(Refusal::Full)?;
         Ok(SessionLease::new(Arc::clone(&self.table), id))
     }
 
@@ -535,135 +579,4 @@ impl Endpoint {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::identity::Identity;
-    use crate::network::signaling::peer_id;
-
-    fn identity(tag: u8) -> Identity {
-        let mut seed = [tag; 32];
-        seed[..4].copy_from_slice(b"l3aT");
-        seed[4] = tag;
-        Identity::from_seed(seed)
-    }
-
-    fn key(tag: u8) -> PeerKey {
-        PeerKey::of(&identity(tag))
-    }
-
-    #[test]
-    fn new_and_default_start_lists_snapshot_in_order_and_clones_share_one_table() {
-        let (a, b, c) = (key(1), key(2), key(3));
-        let list = Allowlist::new(&[c, a, b, c]).expect("in-limit list builds");
-        let mut expected = vec![c, a, b];
-        expected.sort_unstable();
-        assert_eq!(list.keys().collect::<Vec<_>>(), expected);
-        assert!(list.contains(&a) && list.contains(&b) && list.contains(&c));
-        assert!(!list.contains(&key(4)));
-        let empty = Allowlist::default();
-        assert_eq!(empty.keys().count(), 0);
-        assert!(!empty.contains(&a));
-        let clone = list.clone();
-        clone
-            .remove(b, false)
-            .expect("removing a listed key succeeds");
-        assert!(!list.contains(&b), "a clone is the same live table");
-        assert!(list.contains(&a));
-        assert_eq!(format!("{list:?}"), "Allowlist(..)");
-        assert!(
-            !format!("{list:?}").contains(&a.to_string()),
-            "Debug reveals no key"
-        );
-    }
-
-    #[test]
-    fn allow_is_idempotent_and_never_reopens_a_refused_key() {
-        let (a, b) = (key(1), key(2));
-        let table = Allowlist::new(&[a]).expect("list builds");
-        assert_eq!(table.allow(a), Ok(()), "a present key is idempotent");
-        assert_eq!(table.allow(b), Ok(()));
-        assert!(table.contains(&b));
-        assert_eq!(
-            table.set_access(b, KeyAccess::Refused),
-            Ok(()),
-            "a present key changes access"
-        );
-        assert!(!table.contains(&b), "a refused key is not contained");
-        assert!(!table.keys().any(|listed| listed == b));
-        assert_eq!(table.allow(b), Ok(()), "allow on a present key succeeds");
-        assert!(!table.contains(&b), "allow does not reopen a refused key");
-        assert_eq!(table.set_access(b, KeyAccess::Active), Ok(()));
-        assert!(table.contains(&b), "explicit set_access reopens it");
-        assert_eq!(table.keys().filter(|listed| *listed == b).count(), 1);
-    }
-
-    #[test]
-    fn remove_is_idempotent_and_capacity_refuses_a_new_key() {
-        let (a, b, c) = (key(1), key(2), key(3));
-        let table = Allowlist::live(&[a, b], 2, key(9), None).expect("limit-2 table builds");
-        assert_eq!(table.allow(c), Err(AccessError::Full { limit: 2 }));
-        assert_eq!(
-            table.keys().count(),
-            2,
-            "the refused add keeps the list at its limit"
-        );
-        assert!(!table.contains(&c));
-        assert_eq!(
-            table.remove(a, false),
-            Ok(()),
-            "a removal of a listed key succeeds"
-        );
-        assert_eq!(
-            table.remove(a, true),
-            Ok(()),
-            "a repeated removal is idempotent"
-        );
-        assert!(!table.contains(&a));
-        assert_eq!(table.allow(c), Ok(()), "a removed entry frees its slot");
-        assert_eq!(table.keys().count(), 2);
-        assert_eq!(
-            Allowlist::live(&[a, b, c], 2, key(9), None).unwrap_err(),
-            NetworkError::AllowlistTooLarge,
-            "a start list over capacity is refused"
-        );
-    }
-
-    #[test]
-    fn set_access_on_an_absent_key_is_typed() {
-        let table = Allowlist::new(&[key(1)]).expect("list builds");
-        assert_eq!(
-            table.set_access(key(2), KeyAccess::Active),
-            Err(AccessError::Absent)
-        );
-        assert_eq!(
-            table.set_access(key(2), KeyAccess::Refused),
-            Err(AccessError::Absent)
-        );
-    }
-
-    #[test]
-    fn own_and_reserved_keys_are_refused_mutations() {
-        let own = key(1);
-        let relay = key(2);
-        let relay_peer = peer_id(&relay.to_iroh()).expect("an ed25519 key derives a peer id");
-        let table =
-            Allowlist::live(&[key(3)], 4, own, Some(relay_peer)).expect("live table builds");
-        assert_eq!(table.allow(own), Err(AccessError::OwnKey));
-        assert_eq!(
-            table.set_access(own, KeyAccess::Refused),
-            Err(AccessError::OwnKey)
-        );
-        assert_eq!(table.allow(relay), Err(AccessError::Reserved));
-        assert_eq!(
-            table.set_access(relay, KeyAccess::Active),
-            Err(AccessError::Reserved)
-        );
-        assert_eq!(table.remove(own, false), Err(AccessError::OwnKey));
-        assert_eq!(table.remove(relay, true), Err(AccessError::Reserved));
-        assert!(!table.contains(&own) && !table.contains(&relay));
-        let direct = Allowlist::live(&[], 4, own, None).expect("direct table builds");
-        assert_eq!(direct.allow(relay), Ok(()), "a direct Server pins no relay");
-        assert!(direct.contains(&relay));
-        assert_eq!(direct.allow(own), Err(AccessError::OwnKey));
-    }
-}
+mod tests;

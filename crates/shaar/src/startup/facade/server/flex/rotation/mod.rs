@@ -9,6 +9,7 @@
 mod access;
 pub(in crate::startup::facade) mod client;
 pub(in crate::startup::facade) mod desk;
+pub(in crate::startup::facade) mod driver;
 mod run;
 
 use std::fmt;

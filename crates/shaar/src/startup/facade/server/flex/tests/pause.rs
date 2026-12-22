@@ -387,6 +387,10 @@ fn control_error_and_state_traits_and_text() {
         PublicationFailure::Failed.to_string(),
         "the publication request failed"
     );
+    assert_eq!(
+        PublicationFailure::NoAddress.to_string(),
+        "there is no address to publish"
+    );
     assert_eq!(ServingState::Paused.to_string(), "paused");
     let wrapped = ControlError::Publication(PublicationFailure::Failed);
     assert_eq!(

@@ -171,8 +171,9 @@ fn a_confirmation_blocks_changes_and_a_removal_drops_the_state() {
         assert_eq!(phase(&table, CONTACT), Some(RotationPhase::Offered));
         table.remove(key(CONTACT), close_live).expect("removed");
         assert_eq!(phase(&table, CONTACT), None);
-        assert!(
-            !table.finish_confirmation(&key(CONTACT), &flight, true),
+        assert_eq!(
+            table.finish_confirmation(&key(CONTACT), &flight, true),
+            None,
             "the confirmed rotation is gone"
         );
         table.allow(key(CONTACT)).expect("re-added");
@@ -181,21 +182,50 @@ fn a_confirmation_blocks_changes_and_a_removal_drops_the_state() {
 }
 
 #[test]
-fn a_restore_takes_past_windows_but_no_foreign_key_or_far_window() {
+fn a_recorded_move_marks_only_the_same_offer_and_outlives_its_confirmation() {
+    let table = table();
+    let current = offer(1, TARGET, NOW + 60);
+    table.mark_moved(&key(CONTACT), &current);
+    assert_eq!(phase(&table, CONTACT), None, "no offer, nothing to mark");
+    table
+        .offer_rotation(key(CONTACT), current, NOW)
+        .expect("offered");
+    table.mark_moved(&key(CONTACT), &offer(2, TARGET, NOW + 60));
+    table.mark_moved(&key(CONTACT), &offer(1, 8, NOW + 60));
+    assert_eq!(phase(&table, CONTACT), Some(RotationPhase::Offered));
+    // From Offered, also after the window: a later acceptance is settled.
+    table.mark_moved(&key(CONTACT), &current);
+    table.mark_moved(&key(CONTACT), &current);
+    assert_eq!(phase(&table, CONTACT), Some(RotationPhase::Moved));
+    assert!(matches!(
+        table.begin_confirmation(&key(CONTACT), &current, NOW + 90),
+        Confirmation::Settled(Answer::Accepted)
+    ));
+
+    // From Confirming: the hook's late refusal does not undo the record.
+    let other = offer(3, TARGET, NOW + 60);
+    table
+        .offer_rotation(key(OTHER), other, NOW)
+        .expect("offered");
+    let Confirmation::Lead(flight, _) = table.begin_confirmation(&key(OTHER), &other, NOW) else {
+        panic!("the first acceptance leads");
+    };
+    table.mark_moved(&key(OTHER), &other);
+    assert_eq!(phase(&table, OTHER), Some(RotationPhase::Moved));
+    assert_eq!(
+        table.finish_confirmation(&key(OTHER), &flight, false),
+        Some(true)
+    );
+    assert_eq!(phase(&table, OTHER), Some(RotationPhase::Moved));
+}
+
+#[test]
+fn a_restore_takes_past_windows_but_no_foreign_key() {
     let table = table();
     for phase in [RotationPhase::Offered, RotationPhase::Moved] {
         assert_eq!(
             table.restore_rotation(key(7), offer(1, TARGET, NOW + 1), phase, NOW),
             Err(RotationOfferError::NotActive)
-        );
-        assert_eq!(
-            table.restore_rotation(
-                key(CONTACT),
-                offer(1, TARGET, NOW + THIRTY_DAYS + 1),
-                phase,
-                NOW
-            ),
-            Err(RotationOfferError::Window)
         );
     }
     let past = offer(1, TARGET, NOW - 1);
@@ -207,6 +237,27 @@ fn a_restore_takes_past_windows_but_no_foreign_key_or_far_window() {
         table.begin_confirmation(&key(CONTACT), &past, NOW),
         Confirmation::Settled(Answer::WindowClosed)
     ));
+}
+
+/// A clock set back leaves windows further ahead than an offer may be given.
+#[test]
+fn a_restore_shortens_a_far_offer_and_keeps_a_moved_contact_as_recorded() {
+    let table = table();
+    let far = offer(1, TARGET, NOW + THIRTY_DAYS + 1_000);
+    table
+        .restore_rotation(key(CONTACT), far, RotationPhase::Offered, NOW)
+        .expect("the offer is restored");
+    assert_eq!(
+        table.rotation_of(&key(CONTACT)),
+        Some((offer(1, TARGET, NOW + THIRTY_DAYS), RotationPhase::Offered))
+    );
+    table
+        .restore_rotation(key(OTHER), far, RotationPhase::Moved, NOW)
+        .expect("the move is restored");
+    assert_eq!(
+        table.rotation_of(&key(OTHER)),
+        Some((far, RotationPhase::Moved))
+    );
 }
 
 #[test]

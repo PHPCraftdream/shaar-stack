@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 
+use crate::network::observe::SinkHandle;
 use crate::network::{NativeDial, SignaledEndpoint};
 use crate::startup::resources::SharedResources;
 use crate::startup::role::server::ServerParts;
@@ -126,14 +127,9 @@ impl Drop for AttachGuard {
 pub(crate) struct AttachedStack {
     pub(crate) gate: AttachGate,
     pub(crate) dial: NativeDial,
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the attached role needs no composition handle; a test pins that the stack carries the retained one"
-        )
-    )]
     pub(crate) resources: SharedResources,
+    /// Where the operator lines of the attached roles go; set by the Server's owner.
+    pub(crate) sink: Option<SinkHandle>,
 }
 
 /// Builds the stack from the live parts; `None` without a live endpoint.
@@ -146,6 +142,7 @@ pub(in crate::startup::role) fn stack_of(parts: &ServerParts) -> Option<Attached
             gate: parts.attach.clone(),
             dial,
             resources: parts.resources.clone(),
+            sink: None,
         })
 }
 

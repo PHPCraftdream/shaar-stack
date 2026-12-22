@@ -9,7 +9,7 @@ mod lane;
 mod peer;
 
 pub use builder::ServerBuilder;
-pub use peer::{MAX_PEERS, Peer, PeerError, PeerTarget};
+pub use peer::{HARD_PEER_LIMIT, MAX_PEERS, Peer, PeerError, PeerTarget};
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -79,6 +79,8 @@ pub struct Server {
     config: ServerConfig,
     identity: Identity,
     allow: AllowList,
+    /// The keys that take the fallback places first.
+    priority: Vec<PeerKey>,
     service: Service,
     address_key: Option<AddressKey>,
     log_sink: Option<SinkHandle>,
@@ -152,31 +154,19 @@ impl Server {
 
     /// The one live allowed-key table of this Server: the start list, the
     /// Server's own key and, on a composed Server, the pinned relay's peer
-    /// identity refused by later mutations, within the shape's capacity
-    /// (`MAX_STARTUP_APP_PEERS` composed, `MAX_ENTRIES` direct).
+    /// identity refused by later mutations, within `MAX_ENTRIES` entries.
     fn live_allowlist(&self) -> Result<Allowlist, SdkError> {
-        let composed = self.config.network().is_some();
-        let capacity = if composed {
-            crate::startup::MAX_STARTUP_APP_PEERS
-        } else {
-            super::peers::MAX_ENTRIES
-        };
         let reserved = self
             .config
             .network()
             .and_then(|network| network.signaling())
             .and_then(|signaling| signaling.relay_peer_id());
-        let live = match self
+        let own = PeerKey::of(&self.identity);
+        let live = self
             .allow
-            .to_network(capacity, PeerKey::of(&self.identity), reserved)
-        {
-            Ok(live) => live,
-            Err(_) if composed => {
-                let count = self.allow.len();
-                return Err(SdkError::Startup(StartupError::TooManyAppPeers { count }));
-            }
-            Err(error) => return Err(SdkError::Network(error)),
-        };
+            .to_network(super::peers::MAX_ENTRIES, own, reserved)
+            .map_err(SdkError::Network)?;
+        live.prioritize(&self.priority);
         self.rotation.restore_into(&live)?;
         Ok(live)
     }
@@ -320,10 +310,12 @@ impl Server {
             },
         )
         .await?;
+        let stop_requests = cell.stop_receiver();
         Ok(RunningServer {
             address,
             running,
             control: ServerControl::from_cell(cell),
+            stop_requests,
         })
     }
     /// Start, serve and close; `ready` receives the bound native address once the Server is up.
@@ -337,6 +329,7 @@ impl Server {
             mut config,
             identity,
             allow: _,
+            priority: _,
             service,
             address_key,
             log_sink: _,
@@ -604,6 +597,7 @@ pub struct RunningServer {
     address: PeerKey,
     running: Running<ServerReady>,
     control: ServerControl,
+    stop_requests: tokio::sync::watch::Receiver<bool>,
 }
 
 /// What a started Server announces: its bound native address, for a
@@ -632,6 +626,12 @@ impl RunningServer {
     /// [`RunningServer::shutdown`].
     pub fn control(&self) -> ServerControl {
         self.control.clone()
+    }
+
+    /// Turns `true` at a stop request through this handle or any [`ServerControl`]
+    /// of this Server, and never at an end on its own.
+    pub(in crate::startup::facade) fn stop_requests(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.stop_requests.clone()
     }
 
     /// Crate-internal handle to the Server's composition resources for the

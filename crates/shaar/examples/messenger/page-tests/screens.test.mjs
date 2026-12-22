@@ -1,0 +1,199 @@
+// The screens with the stand-in; the shell is one subscription that updates the screen.
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { answer, body, lastSent, sentCount } from './standin.mjs';
+import * as state from '../assets/scripts/state.js';
+import * as strings from '../assets/scripts/strings/index.js';
+import { createAddContactScreen } from '../assets/scripts/screens/add_contact.js';
+import { createConversationScreen } from '../assets/scripts/screens/conversation.js';
+import { createRotationScreen } from '../assets/scripts/screens/rotation.js';
+
+const { t } = strings;
+
+function mount(context, factory) {
+  const screen = factory();
+  body.appendChild(screen.element);
+  const stop = state.subscribe((value) => screen.update(value));
+  let open = true;
+  const close = () => {
+    if (!open) return;
+    open = false;
+    stop();
+    if (screen.dispose) screen.dispose();
+    body.removeChild(screen.element);
+  };
+  context.after(close);
+  screen.update(state.getState());
+  return { root: screen.element, close };
+}
+
+const byFocus = (root, focus) => root.find((node) => node.getAttribute('data-focus') === focus);
+const byClass = (root, name) => root.find((node) => node.classList.contains(name));
+const retryButton = (root) => root.find((node) => node.tag === 'button'
+  && node.textContent === t('common.retry'));
+const imported = () => state.getState().imported;
+const code = (value) => ({ type: 'share_imported', code: value, fingerprint: 'f ' + value });
+const refusal = (value) => ({ type: 'error', code: value });
+
+function addContact(context) {
+  state.setImported({ status: 'idle', code: null, fingerprint: null, error: null });
+  state.dismissNotice();
+  return mount(context, createAddContactScreen);
+}
+
+function type(root, text) {
+  const box = byFocus(root, 'add:code');
+  box.value = text;
+  box.dispatch('input');
+}
+
+async function check(root, text) {
+  type(root, text);
+  byFocus(root, 'add:check').click();
+  await answer(lastSent('share_import'), code(text));
+}
+
+test('Add contact offers only the code that the box still holds', async (context) => {
+  const { root } = addContact(context);
+  await check(root, 'shaar-one');
+  assert.equal(imported().code, 'shaar-one');
+  assert.ok(byClass(root, 'imported-card'));
+  type(root, 'shaar-two');
+  assert.equal(imported().status, 'idle');
+  assert.ok(!byClass(root, 'imported-card'));
+});
+
+test('the answer for a code the box no longer holds is not offered', async (context) => {
+  const { root } = addContact(context);
+  type(root, 'shaar-one');
+  byFocus(root, 'add:check').click();
+  const asked = lastSent('share_import');
+  type(root, 'shaar-two');
+  await answer(asked, code('shaar-one'));
+  assert.equal(imported().status, 'idle');
+  assert.ok(!byClass(root, 'imported-card'));
+});
+
+test('the picture wait ends with the screen', async (context) => {
+  const screen = addContact(context);
+  byFocus(screen.root, 'add:picture').click();
+  const asked = lastSent('share_pick_picture');
+  screen.close();
+  await answer(asked, code('shaar-late'));
+  assert.equal(imported().status, 'idle');
+});
+
+test('a cancelled picture choice shows no error', async (context) => {
+  const { root } = addContact(context);
+  byFocus(root, 'add:picture').click();
+  await answer(lastSent('share_pick_picture'), refusal('dialog_cancelled'));
+  assert.ok(!byClass(root, 'panel-error'));
+  assert.ok(!byClass(root, 'panel-loading'));
+  assert.equal(state.getState().notice, null);
+});
+
+test('retry after a failed picture choice chooses a picture again', async (context) => {
+  const { root } = addContact(context);
+  byFocus(root, 'add:picture').click();
+  await answer(lastSent('share_pick_picture'), refusal('no_qr_code'));
+  const pictures = sentCount('share_pick_picture');
+  const checks = sentCount('share_import');
+  retryButton(root).click();
+  assert.equal(sentCount('share_pick_picture'), pictures + 1);
+  assert.equal(sentCount('share_import'), checks);
+});
+
+test('retry after a failed code check checks the code again', async (context) => {
+  const { root } = addContact(context);
+  type(root, 'shaar-one');
+  byFocus(root, 'add:check').click();
+  await answer(lastSent('share_import'), refusal('internal'));
+  const checks = sentCount('share_import');
+  retryButton(root).click();
+  assert.equal(sentCount('share_import'), checks + 1);
+  assert.equal(lastSent('share_import').code, 'shaar-one');
+});
+
+const contact = (id, status = 'active') => ({ id, name: id, state: status, fingerprint: id });
+const contacts = (address, items) => ({ type: 'contacts', address_id: address, contacts: items });
+const rotation = () => state.getState().rotation;
+const preview = (address) => ({ type: 'rotation_preview', address_id: address, groups: [], warnings: [] });
+
+function rotationScreen(context, address) {
+  state.setRotation(Object.assign({}, rotation(), { addressId: null }));
+  state.setSelectedAddress(address);
+  state.applyEvent({ type: 'addresses', addresses: [{ id: address, name: address, state: 'serving' }] });
+  state.applyEvent(contacts(address, [contact('a'), contact('b')]));
+  return mount(context, createRotationScreen).root;
+}
+
+function choose(root, id) {
+  const box = byFocus(root, 'rotation:contact:' + id);
+  box.checked = true;
+  box.dispatch('change');
+}
+
+test('the preview of an unchanged selection is shown', async (context) => {
+  const root = rotationScreen(context, 'kept');
+  choose(root, 'a');
+  byFocus(root, 'rotation:preview').click();
+  await answer(lastSent('rotation_preview'), preview('kept'));
+  assert.equal(rotation().status, 'ready');
+  assert.ok(byClass(root, 'preview-card'));
+});
+
+test('a late rotation preview for a changed selection is dropped', async (context) => {
+  const root = rotationScreen(context, 'changed');
+  choose(root, 'a');
+  byFocus(root, 'rotation:preview').click();
+  const asked = lastSent('rotation_preview');
+  choose(root, 'b');
+  await answer(asked, preview('changed'));
+  assert.equal(rotation().preview, null);
+  assert.equal(rotation().status, 'idle');
+});
+
+test('a late rotation refusal for a changed selection is dropped', async (context) => {
+  const root = rotationScreen(context, 'refused');
+  choose(root, 'a');
+  byFocus(root, 'rotation:preview').click();
+  const asked = lastSent('rotation_preview');
+  choose(root, 'b');
+  await answer(asked, refusal('rotation_refused'));
+  assert.equal(rotation().status, 'idle');
+  assert.equal(rotation().error, null);
+});
+
+test('a blocked contact leaves the rotation selection', (context) => {
+  const root = rotationScreen(context, 'blocked');
+  choose(root, 'a');
+  choose(root, 'b');
+  state.applyEvent(contacts('blocked', [contact('a'), contact('b', 'blocked')]));
+  assert.deepEqual(rotation().chosen, ['a']);
+  assert.deepEqual(Object.keys(rotation().assignments), ['a']);
+});
+
+test('a changed message does not move the later ones', async (context) => {
+  const message = (id, status) => ({ id, state: status, direction: 'outgoing', text: id });
+  const page = (middle) => ({
+    type: 'conversation',
+    address_id: 'talk',
+    contact_id: 'c',
+    messages: [message('m1', 'read'), message('m2', middle), message('m3', 'queued'), message('m4', 'queued')],
+    has_more: false,
+  });
+  state.openConversation('talk', 'c');
+  const { root } = mount(context, createConversationScreen);
+  await answer(lastSent('conversation_page'), page('queued'));
+  const list = byClass(root, 'messages');
+  const before = list.childNodes.slice();
+  list.inserted.length = 0;
+  state.applyEvent(page('delivered'));
+  const after = list.childNodes;
+  assert.equal(after.length, 4);
+  assert.ok(after[1] !== before[1], 'the changed message is drawn anew');
+  // Booleans and names only: a diff of two node graphs would not fit in memory.
+  assert.deepEqual(after.map((node, at) => node === before[at]), [true, false, true, true]);
+  const moved = list.inserted.map((node) => after.indexOf(node));
+  assert.deepEqual(moved, [1], 'only the changed message is put into the list');
+});
