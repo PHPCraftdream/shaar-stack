@@ -450,9 +450,9 @@ at all.
 
 A restart hands out the places again from the new start list and drops the live
 sessions; the application decides when. A Server started with an empty list builds
-no Yggdrasil payload endpoint and no punch responder, so every key added later is
-native only. A change made while the Server is still starting may reach one of
-these parts and not another; do not rely on either outcome.
+no Yggdrasil payload endpoint and its punch responder serves no key, so every key
+added later is native only. A change made while the Server is still starting may
+reach one of these parts and not another; do not rely on either outcome.
 
 #### Removal at once
 

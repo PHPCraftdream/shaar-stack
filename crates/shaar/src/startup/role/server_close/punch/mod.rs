@@ -3,8 +3,12 @@
 //! rate-limited probe bursts itself (Finding 1): bursts live inside the
 //! responder task, capped by [`punch::BURST_CONCURRENCY_CAP`] and rate-limited
 //! per peer by [`punch::BURST_MIN_INTERVAL`], so the accept loop never runs
-//! one. Present only for relay-less compositions; with relay fields the
-//! server behavior is unchanged.
+//! one. Present only for relay-less compositions, where the punch desk owns the
+//! control registrations; with relay fields the server behavior is unchanged.
+
+mod desk;
+
+pub(super) use desk::DeskHandle;
 
 use std::net::{SocketAddr, SocketAddrV4};
 use std::pin::Pin;
@@ -17,9 +21,9 @@ use tokio::sync::mpsc;
 
 use super::spray::{Ground, Real, Spray};
 use crate::identity::Identity;
-use crate::network::observe::{self, SinkContext};
+use crate::network::observe::SinkContext;
 use crate::network::signaling::punch::{
-    self, Kind, OfferBatch, PunchChannel, PunchLink, PunchMessage, SendError,
+    self, Kind, OfferBatch, PunchLink, PunchMessage, SendError,
 };
 use crate::network::signaling::spray::{Agreement, KnownNodes, Role};
 use crate::network::{Allowlist, Handover, HitSink, Limits};
@@ -289,9 +293,9 @@ where
     }
 }
 
-/// Spawns the punch responder when the composition is relay-less but
-/// retained a Yggdrasil bridge; otherwise a no-op (server behavior with
-/// relay fields present is byte-identical to before leaf L4).
+/// Starts the punch desk when the composition is relay-less and retained a
+/// Yggdrasil bridge; otherwise a no-op. It also starts with no key in a place: a
+/// claim links a key later.
 fn spawn_responder(
     parts: &mut ServerParts,
     allowlist: &crate::network::Allowlist,
@@ -301,23 +305,13 @@ fn spawn_responder(
     let Some(bridge) = parts.resources.ygg_bridge() else {
         return;
     };
-    let peers: Vec<[u8; 32]> = allowlist
-        .places()
-        .iter()
-        .map(|key| *key.as_bytes())
-        .collect();
-    // No key holds a place: no authenticated peer can ever offer.
-    if peers.is_empty() {
-        return;
-    }
     let local = parts
         .endpoint
         .as_ref()
         .expect("server holds the native endpoint while live")
         .local_addr();
     let provider = candidate_provider(local, parts.resources.clone());
-    let resources = parts.resources.clone();
-    let nodes = parts.nodes.clone();
+    let ground = real_ground(sink, parts.resources.clone(), parts.nodes.clone());
     // Slotless probe capability (Finding 3): a cloneable handle over the same
     // native socket — no admission slot, no allowlist, no `Session` built;
     // the accept loop keeps exclusive `&mut` ownership of the endpoint.
@@ -326,32 +320,43 @@ fn spawn_responder(
         .as_ref()
         .expect("server holds the native endpoint while live")
         .probe_handle();
+    let burst = move |batch| probe_batch(probes.clone(), batch);
+    let desk = parts.desk.clone();
     let members = allowlist.clone();
     let context = SinkContext::capture();
     let task = tokio::spawn(context.wrap_gated(
-        async move {
-            // One bounded channel open per allowlisted peer; a failed open
-            // silently disables that peer's punching.
-            let mut channels = Vec::with_capacity(peers.len());
-            let mut failed = 0usize;
-            for peer in peers {
-                match PunchChannel::open(&bridge, peer).await {
-                    Ok(channel) => channels.push((peer, channel)),
-                    Err(_) => failed += 1,
-                }
-            }
-            if failed > 0 {
-                observe::emit_str("shaar: punch registration unavailable");
-            }
-            drive_links(channels, provider, probes, sink, resources, nodes, members).await
-        },
+        desk.run(bridge, members, provider, ground, burst),
         WorkLane::Worker,
     ));
     parts.punch_task = Some(task);
 }
 
-/// Drives one punch worker per link together with the burst loop. Shared by the
-/// Yggdrasil and the carrier responders, which differ only in the links they hand over.
+/// The production burst of one batch: a sequential probe burst through the probe
+/// handle (the responder is aborted and joined before the composition closes the
+/// endpoint).
+async fn probe_batch(probes: crate::network::ProbeHandle, batch: OfferBatch) {
+    let Ok(peer) = PublicKey::from_bytes(&batch.peer) else {
+        return;
+    };
+    punch::probe_burst(&probes, peer, &batch.candidates, batch.burst, "server").await;
+}
+
+/// The production trial of one peer.
+fn real_ground(
+    sink: Option<HitSink>,
+    resources: crate::startup::resources::SharedResources,
+    nodes: KnownNodes,
+) -> impl Fn(PublicKey) -> Real + Send + 'static {
+    move |peer| Real {
+        sink: sink.clone(),
+        resources: resources.clone(),
+        nodes: nodes.clone(),
+        peer,
+    }
+}
+
+/// The punch responder of the carrier: one worker per link together with the burst
+/// loop. The Yggdrasil responder is the desk's.
 pub(super) async fn drive_links<L, P>(
     channels: Vec<([u8; 32], L)>,
     provider: P,
@@ -364,25 +369,32 @@ pub(super) async fn drive_links<L, P>(
     L: PunchLink + Send + Sync + 'static,
     P: Fn() -> Vec<SocketAddr> + Clone + Send + 'static,
 {
-    // Production burst: runs the sequential probe burst through the
-    // cloned probe handle (cloning keeps the socket alive; the responder
-    // is aborted and joined before the composition closes the endpoint).
-    let burst = move |batch: OfferBatch| {
-        let probes = probes.clone();
-        async move {
-            let Ok(peer) = PublicKey::from_bytes(&batch.peer) else {
-                return;
-            };
-            punch::probe_burst(&probes, peer, &batch.candidates, batch.burst, "server").await;
-        }
-    };
-    let ground = move |key| Real {
-        sink: sink.clone(),
-        resources: resources.clone(),
-        nodes: nodes.clone(),
-        peer: key,
-    };
+    let burst = move |batch| probe_batch(probes.clone(), batch);
+    let ground = real_ground(sink, resources, nodes);
     drive_workers(channels, provider, members, ground, burst).await;
+}
+
+/// The responder of one peer, with its link and its trial gated by `members`.
+fn responder<L, P, G>(
+    peer: [u8; 32],
+    provider: P,
+    batches: mpsc::Sender<OfferBatch>,
+    link: L,
+    ground: G,
+    members: &Allowlist,
+) -> impl std::future::Future<Output = ()> + use<L, P, G>
+where
+    L: PunchLink + Send + Sync,
+    P: Fn() -> Vec<SocketAddr> + Send,
+    G: Ground,
+{
+    serve_peer_with(
+        peer,
+        provider,
+        batches,
+        Gated::new(link, members.clone(), peer),
+        Some(Spray::new(Gated::new(ground, members.clone(), peer))),
+    )
 }
 
 /// The workers and the burst loop of [`drive_links`], with every link, trial and
@@ -413,12 +425,13 @@ pub(super) async fn drive_workers<L, P, G, F, Fut>(
                 Ok(key) => key,
                 Err(_) => return None,
             };
-            Some(Box::pin(serve_peer_with(
+            Some(Box::pin(responder(
                 peer,
                 provider.clone(),
                 batches.clone(),
-                Gated::new(channel, members.clone(), peer),
-                Some(Spray::new(Gated::new(ground(key), members.clone(), peer))),
+                channel,
+                ground(key),
+                &members,
             ))
                 as Pin<Box<dyn std::future::Future<Output = ()> + Send>>)
         })
@@ -595,5 +608,4 @@ where
 }
 
 #[cfg(test)]
-#[path = "punch_tests.rs"]
 mod tests;

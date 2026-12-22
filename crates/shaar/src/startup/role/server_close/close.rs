@@ -6,6 +6,7 @@ use shaar_ygg::YggPump;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
+use super::punch::DeskHandle;
 use super::{AttachGate, attach_bound, reap_session};
 use crate::network::signaling::RelayOperations;
 use crate::network::{
@@ -75,6 +76,9 @@ pub(in crate::startup::role) struct ServerParts {
     /// close (abort + join) and abort-only on degraded drop. Present only for
     /// relay-less compositions that retained a Yggdrasil bridge.
     pub(in crate::startup::role) punch_task: Option<tokio::task::JoinHandle<()>>,
+    /// The handle of the punch desk that the responder task of a relay-less
+    /// composition runs; idle until it starts.
+    pub(in crate::startup::role) desk: DeskHandle,
     /// Birthday-trial hit sessions (leaf BDAY-2c-2); the responder holds the sender side.
     pub(in crate::startup::role) hits: Option<tokio::sync::mpsc::Receiver<Session>>,
     /// Hit session tasks parked on a resume wait after their session dropped (leaf RESUME-1).
@@ -205,6 +209,7 @@ impl ServerParts {
             reserve_not_before: None,
             reserve_op: None,
             punch_task: None,
+            desk: DeskHandle::default(),
             hits: None,
             hits_down: false,
             control: None,
