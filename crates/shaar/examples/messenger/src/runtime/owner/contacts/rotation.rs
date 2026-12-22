@@ -221,6 +221,7 @@ enum Work {
     Cancel(RotationId, Vec<PeerKey>),
     /// With the address of the source, when the model has it.
     Cut(RotationId, PeerKey, Option<AddressId>),
+    Lift(RotationId, PeerKey),
     Forget(RotationId),
     Reoffer(RotationPlan, Vec<(RotationId, PeerKey)>),
 }
@@ -244,6 +245,7 @@ async fn run(journal: Rotations, work: Vec<(Call, Work)>) -> Ran {
                 ran.cut.extend(source.map(|source| (source, contact)));
                 journal.cut(id, contact).await
             }
+            Work::Lift(id, contact) => journal.lift_cut(id, contact).await,
             Work::Forget(id) => journal.forget(id).await,
             Work::Reoffer(plan, replaces) => match journal.begin(plan, WINDOW).await {
                 Ok(id) => {
@@ -330,13 +332,13 @@ impl<E: Env> Owner<E> {
         steps
             .calls
             .retain(|call| !self.changes.failed.contains(call));
-        // A cut is asked of the journal only once its mark is saved, and a rotation that a
-        // let back frees is dropped only once that is saved: without it the mark would
-        // stand and nothing would be left to lift it by.
+        // A cut is asked of the journal only once its mark is saved, and a let back is
+        // lifted there, or its rotation dropped, only once that is saved: without it the
+        // mark would stand and nothing would be left to lift it by.
         if self.revision > self.saved {
             let count = steps.calls.len();
             steps.calls.retain(|call| match call {
-                Call::Cut { .. } => false,
+                Call::Cut { .. } | Call::Lift { .. } => false,
                 Call::Forget { rotation } => !self.changes.lifts(*rotation, &self.model),
                 _ => true,
             });
@@ -499,6 +501,7 @@ impl<E: Env> Owner<E> {
                 });
                 Work::Cut(*rotation, *contact, source.map(|source| source.id()))
             }
+            Call::Lift { rotation, contact } => Work::Lift(*rotation, *contact),
             Call::Forget { rotation } => Work::Forget(*rotation),
             Call::Reoffer {
                 contact,

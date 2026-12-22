@@ -4,8 +4,8 @@
 //! A cut is a mark in the model first: the hosts follow it at once, and the journal is asked
 //! only when it is saved. A contact that has not moved is let back by lifting the mark. While
 //! the journal records the cut, its attach leaves the key out of every start, so the owner
-//! allows it again on each host that comes up. The rotation is dropped once nothing else in
-//! it is worth remembering; until then the journal begins no other change with that key.
+//! allows it again on each host that comes up. Once the lift is saved, the rotation is dropped
+//! when nothing else in it is worth remembering, else the journal lifts the cut alone.
 
 use shaar::{PeerKey, RotatorError};
 

@@ -10,6 +10,7 @@ use shaar::{JournalSeal, Peer, PeerKey, RotationNotice};
 use super::super::super::{App, Node, TestJournal, TestKeys, key, start, within};
 use super::super::rotation::{Folder, WINDOW, dialed, gone, net_over, opened, plan, raw_peer};
 use super::super::{accept, add, block, named, page_address, page_contact, put, remove, saved};
+use super::presence::once_offered;
 use super::{
     Gate, Offers, Plain, Scene, accept_move, again, all_serving, answer_of, answer_to, done, host,
     left, moved, offer_to, offered, redirecting, refusal, refused_by, rotation_start, run_with,
@@ -88,6 +89,32 @@ async fn kept_out(app: &mut App, action: Action) -> ContactId {
     }
 }
 
+/// Asks for a preview until the journal has freed the contact: that is a call of its own.
+async fn freed(app: &mut App, preview: Action) {
+    within(async {
+        loop {
+            match answer_of(app, preview.clone()).await {
+                EventBody::RotationPreview(_) => return,
+                EventBody::ContactError {
+                    code: ErrorCode::ContactKeptOut,
+                    ..
+                } => tokio::task::yield_now().await,
+                other => panic!("no preview: {other:?}"),
+            }
+        }
+    })
+    .await;
+}
+
+/// A preview of a change of contact 1 alone.
+fn preview_first() -> Action {
+    Action::RotationPreview {
+        address_id: page_address(1),
+        chosen: vec![page_contact(1)],
+        grouping: Grouping::PerContact,
+    }
+}
+
 fn has_no_change(body: &EventBody) -> bool {
     matches!(body, EventBody::Rotations(view) if view.items.is_empty())
 }
@@ -139,16 +166,12 @@ async fn retired_contacts_get_nothing_from_the_old_address_and_one_not_moved_is_
         refused_by(scene.peer(2), old).await;
         assert!(within(scene.peer(2).ask_rotation(old)).await.is_err());
     }
-    // The journal still holds the first one as cut, beside a move that it has to keep.
-    let preview = Action::RotationPreview {
-        address_id: page_address(1),
-        chosen: vec![page_contact(1)],
-        grouping: Grouping::PerContact,
-    };
-    let start = rotation_start(&[1], Grouping::PerContact);
-    for action in [preview, start] {
-        assert_eq!(kept_out(&mut scene.app, action).await, page_contact(1));
-    }
+    // The journal has lifted the cut of the first one, beside the move that it keeps.
+    freed(&mut scene.app, preview_first()).await;
+    scene.app.send(rotation_start(&[1], Grouping::PerContact));
+    offered(&mut scene.app, 1).await;
+    accept_move(scene.peer(1), &scene.directory, scene.source).await;
+    moved(&mut scene.app, 1).await;
     scene.end().await;
 }
 
@@ -259,8 +282,78 @@ async fn a_contact_let_back_before_the_journal_is_asked_keeps_its_offer() {
     assert!(first_is(&view, RotationProgress::Offered), "{view:?}");
     let old = dialed(&one.directory, one.source);
     drop(served_by(&one.peer, old).await);
-    offer_to(&one.peer, &one.directory, one.source).await;
+    // The offer is put back by a call of its own.
+    once_offered(&one.peer, &one.directory, one.source).await;
     one.end().await;
+}
+
+#[tokio::test]
+async fn a_contact_let_back_is_kept_out_until_the_journal_has_freed_it() {
+    let mut one = One::offered(138, Plain).await;
+    done(&mut one.app, retire(&one.change, 1)).await;
+    // The let back is not saved yet, so the journal is not asked.
+    one.journal.held.store(true, SeqCst);
+    let back = one.app.send(let_back(1));
+    let kept = kept_out(&mut one.app, preview_first()).await;
+    assert_eq!(kept, page_contact(1));
+    one.journal.release();
+    answer_to(&mut one.app, back).await;
+    freed(&mut one.app, preview_first()).await;
+    one.end().await;
+}
+
+/// The attach of a start leaves a cut key out. A lift that lands before the owner takes the
+/// host over must not keep the contact out of it.
+#[tokio::test]
+async fn a_host_started_during_a_lift_still_admits_the_contact() {
+    let folder = Folder::new();
+    let directory = Directory::default();
+    let net = SdkNet::direct(directory.clone()).with_rotations(folder.0.join("rotations"), Plain);
+    let rotations = opened(&net).await;
+    let contact = key(139, 11);
+    let first = start(&net, 139, 1, &[contact]).await;
+    let target = start(&net, 139, 2, &[contact]).await;
+    let source = first.key;
+    let change = plan(source, contact, target.key);
+    let id = within(rotations.begin(change, WINDOW))
+        .await
+        .expect("begun");
+    within(rotations.advance(id)).await.expect("advanced");
+    within(rotations.cut(id, contact)).await.expect("cut");
+    within(first.host.join()).await.expect("the host joins");
+
+    // The start attaches while the cut is recorded; the lift lands after it.
+    let second = start(&net, 139, 1, &[contact]).await;
+    let peer = raw_peer(139, 11, source).await;
+    refused_by(&peer, dialed(&directory, source)).await;
+    within(rotations.lift_cut(id, contact))
+        .await
+        .expect("lifted");
+
+    let mut model = Model::empty();
+    let command = state::Command::AddAddress {
+        id: state::AddressId::new(1),
+        label: named("Home"),
+        key: source,
+        key_label: KeyLabel::new("key-1").expect("the label is valid"),
+    };
+    model.apply(command).expect("the address is added");
+    put(&mut model, 1, contact, TrustState::Accepted);
+    let journal = Arc::<TestJournal>::default();
+    journal.memory.append(vec![Record::Model(model.snapshot())]);
+    let mut bench = Bench::load(net.clone(), Arc::<TestKeys>::default(), journal).await;
+    // Its view is read after the lift, so it shows no cut.
+    bench.rotations(rotations.clone());
+    bench.arrive(state::AddressId::new(1), second.host, &[contact]);
+    within(bench.finish()).await;
+    within(peer.forget(source)).await.expect("forgotten");
+    let admitted = within(peer.connect(dialed(&directory, source))).await;
+    drop(admitted.expect("admitted"));
+
+    drop(bench);
+    gone(peer).await;
+    within(target.host.join()).await.expect("the host joins");
+    within(rotations.close()).await;
 }
 
 #[tokio::test]

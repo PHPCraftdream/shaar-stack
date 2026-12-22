@@ -125,8 +125,9 @@ impl<E: Env> Owner<E> {
     }
 
     /// A chosen contact whose key the journal still records as cut from the address: it
-    /// begins no change with it, also after a let back. A choice that does not name the
-    /// address and its contacts is left to the other checks.
+    /// begins no change with it, also after a let back until the journal has lifted or
+    /// dropped the cut. A choice that does not name the address and its contacts is left to
+    /// the other checks.
     fn kept_out(
         &self,
         address: &bridge::AddressId,

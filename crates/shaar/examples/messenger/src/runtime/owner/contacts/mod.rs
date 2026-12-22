@@ -19,7 +19,7 @@ pub(super) use rotation::KeyChanges;
 
 use std::collections::{BTreeSet, HashMap};
 
-use shaar::{AccessError, AllowList, PeerKey};
+use shaar::{AccessError, AllowList, PeerKey, RotationOfferError, RotatorError};
 
 use super::output::{Reply, Ticket};
 use super::{Env, Owner};
@@ -326,6 +326,25 @@ impl<E: Env> Owner<E> {
         self.lifecycle.given.insert(address, keys);
         self.drop_recorded_cuts(address);
         self.sync(vec![address]);
+        self.admit_left_out(address);
+    }
+
+    /// The journal's attach left the keys it then recorded as cut out of the start, and it
+    /// may have lifted or dropped such a record since. What the host is taken to hold is
+    /// allowed again, which changes nothing for a key that it has.
+    fn admit_left_out(&mut self, address: AddressId) {
+        if !self.changes.open() {
+            return;
+        }
+        let given = self.lifecycle.given.get(&address).into_iter().flatten();
+        let held: Vec<PeerKey> = given.copied().collect();
+        if !held.is_empty() {
+            self.after_durable(self.revision, move |owner: &mut Self, saved| {
+                if saved {
+                    owner.admit_added(address, held);
+                }
+            });
+        }
     }
 
     /// Brings every up host in line, when there are key changes to follow.
@@ -456,22 +475,45 @@ impl<E: Env> Owner<E> {
         let Some(host) = self.lifecycle.hosts.get(&address) else {
             return;
         };
-        let source = self.model.address(address).map(|found| found.key());
         let given = self.lifecycle.given.entry(address).or_default();
+        let mut allowed = Vec::with_capacity(keys.len());
         for &key in keys {
             match host.allow(key) {
                 Ok(()) => {
                     given.insert(key);
-                    // An offer open when the key left the list is not on the host any more.
-                    if let (Some(journal), Some(source)) = (&self.changes.journal, source) {
-                        journal.offer_again(source, key);
-                    }
+                    allowed.push(key);
                 }
                 // A closed host admits nobody: its successor starts from the model.
                 Err(AccessError::Closed) => {}
                 Err(error) => self.output.error((&error).into()),
             }
         }
+        self.reapply(address, allowed);
+    }
+
+    /// An offer or a move of a key that left the list of the host of `address` is not on it
+    /// any more: the journal puts back what it records, in one call for all of `keys`.
+    fn reapply(&mut self, address: AddressId, keys: Vec<PeerKey>) {
+        let source = self.model.address(address).map(|found| found.key());
+        let (Some(journal), Some(source)) = (&self.changes.journal, source) else {
+            return;
+        };
+        if keys.is_empty() || self.changes.stopped {
+            return;
+        }
+        let journal = journal.clone();
+        self.spawn_or(
+            async move { journal.reapply(source, &keys).await },
+            || Err(RotatorError::Busy),
+            |owner: &mut Self, done| match done {
+                // Removed again meanwhile, or the shutdown.
+                Ok(())
+                | Err(
+                    RotatorError::Closed | RotatorError::Offer(RotationOfferError::NotActive),
+                ) => {}
+                Err(error) => owner.output.error((&error).into()),
+            },
+        );
     }
 
     /// Refuses `keys` on the host of `address` and closes the streams they dialed to it.
