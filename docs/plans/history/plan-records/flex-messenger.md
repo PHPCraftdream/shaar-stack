@@ -140,7 +140,7 @@ record per live address; redirecting contacts per address 64/256; contacts per r
   group, and makes a repeated `resume` answer `Ok` only for a published record. After the review of L8c (written, not yet run): a cut concerns the old key
   only, so a contact cut after it moved stays one of its target's; the publish gate is bounded above the
   publisher's own bound; a `resume` with no address to publish fails. L8d (the publish gate of a
-  composed target on a DHT fixture) is not written.
+  composed target on a DHT fixture, `rotation/driver/tests/composed.rs`) is written, not yet run.
   L9 is split (2026-12-22). L9a (`Peer` and its companions at the crate root, `AllowList::MAX_ENTRIES`, the live
   limits in the planner), L9b (`Peer::start_with_limit`, 1 to 32 destinations, 16 by default), L9c (the example
   `crates/shaar/examples/contacts.rs`: keys, contacts, a rotation of one contact, a restart) and L9d (the SDK guide
