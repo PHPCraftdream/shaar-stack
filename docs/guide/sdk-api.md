@@ -1227,7 +1227,7 @@ without a [fallback place](#fallback-places), and dials the destination over it 
 path is missing: after a native attempt has failed (so a first open waits for that attempt, at most
 3 s) or the native link is lost. It never dials the standby beside a first native attempt. An open
 then reports `StreamPath::YggdrasilStandby`. An open whose native link dies under it is made again
-over the standby (written, not yet run): the destination may then see one stream without data, and
+over the standby: the destination may then see one stream without data, and
 with neither path the open waits up to its 20 s bound. Once native carries payload again (up for 5 s), new
 opens report `Native`, the lane stops standing by and no open stream moves; the standby session, with
 its session slot, stays until its last stream is gone. A stream that was shut down and dropped still
