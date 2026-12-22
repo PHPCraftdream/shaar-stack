@@ -139,6 +139,10 @@ fn touch_error_code(code: ErrorCode) -> &'static str {
         | ErrorCode::AddressBusy
         | ErrorCode::ContactBusy
         | ErrorCode::InvalidShareCode
+        | ErrorCode::DialogCancelled
+        | ErrorCode::NoQrCode
+        | ErrorCode::SeveralAddresses
+        | ErrorCode::PictureTooLarge
         | ErrorCode::RotationRefused
         | ErrorCode::Unsupported
         | ErrorCode::Internal => code.as_str(),
@@ -297,6 +301,10 @@ fn public_types_have_no_secret_fields_by_construction() {
         ErrorCode::AddressBusy,
         ErrorCode::ContactBusy,
         ErrorCode::InvalidShareCode,
+        ErrorCode::DialogCancelled,
+        ErrorCode::NoQrCode,
+        ErrorCode::SeveralAddresses,
+        ErrorCode::PictureTooLarge,
         ErrorCode::RotationRefused,
         ErrorCode::Unsupported,
         ErrorCode::Internal,

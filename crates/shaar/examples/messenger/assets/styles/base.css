@@ -67,6 +67,8 @@ button, input, select, textarea { font: inherit; color: inherit; }
 img { max-inline-size: 100%; }
 [hidden] { display: none !important; }
 [dir="auto"] { unicode-bidi: isolate; }
+/* Each paragraph of a message takes its own direction. */
+.bubble[dir="auto"], textarea[dir="auto"] { unicode-bidi: plaintext; }
 :focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
 :focus:not(:focus-visible) { outline: none; }
 .visually-hidden {
@@ -88,7 +90,7 @@ img { max-inline-size: 100%; }
   transform: translateY(-200%);
 }
 .skip-control:focus { transform: none; }
-[dir="rtl"] .icon-back::before { transform: rotate(-135deg); }
+[dir="rtl"] .icon-back::before { transform: rotate(-45deg); }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;

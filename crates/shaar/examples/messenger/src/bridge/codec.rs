@@ -8,10 +8,14 @@ use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visit
 
 use crate::bridge::ErrorCode;
 use crate::bridge::commands::{Command, command_from_wire, validate_action};
-use crate::bridge::events::{Event, event_from_wire, validate_event};
+use crate::bridge::events::{Event, EventBody, event_from_wire, validate_event};
 
-/// Maximum encoded message size in both directions: 64 KiB.
+/// Maximum encoded message size in both directions: 64 KiB. Only the contacts snapshot
+/// has a bound of its own, [`MAX_CONTACTS_MESSAGE_BYTES`].
 pub const MAX_MESSAGE_BYTES: usize = 65_536;
+/// Maximum encoded size of the contacts snapshot: 384 KiB. All 256 contacts of an address
+/// with the longest fields, every character escaped, take 326 584 bytes.
+pub const MAX_CONTACTS_MESSAGE_BYTES: usize = 393_216;
 /// Maximum JSON container nesting: eight levels, the root object included.
 pub const MAX_DEPTH: usize = 8;
 
@@ -20,26 +24,41 @@ const DEPTH_MARKER: &str = "bridge-nesting-too-deep";
 
 /// Decode one command text. The text is untrusted.
 pub fn decode_command(text: &str) -> Result<Command, ErrorCode> {
-    let value = parse_message(text)?;
+    let value = parse_message(text, MAX_MESSAGE_BYTES)?;
     command_from_wire(value)
 }
 
 /// Encode one command text.
 pub fn encode_command(command: &Command) -> Result<String, ErrorCode> {
     validate_action(&command.action)?;
-    encode_value(command)
+    encode_value(command, MAX_MESSAGE_BYTES)
 }
 
 /// Decode one event text.
 pub fn decode_event(text: &str) -> Result<Event, ErrorCode> {
-    let value = parse_message(text)?;
+    let value = parse_message(text, MAX_CONTACTS_MESSAGE_BYTES)?;
+    if text.len() > MAX_MESSAGE_BYTES && !is_contacts(&value) {
+        return Err(ErrorCode::MessageTooLarge);
+    }
     event_from_wire(value)
 }
 
 /// Encode one event text, escaped for a script context.
 pub fn encode_event(event: &Event) -> Result<String, ErrorCode> {
     validate_event(event)?;
-    encode_value(event)
+    let limit = match event.body {
+        EventBody::Contacts(_) => MAX_CONTACTS_MESSAGE_BYTES,
+        _ => MAX_MESSAGE_BYTES,
+    };
+    encode_value(event, limit)
+}
+
+/// Whether a message claims to be the one kind with the larger bound.
+fn is_contacts(value: &WireValue) -> bool {
+    let WireValue::Object(entries) = value else {
+        return false;
+    };
+    matches!(entries.get("type"), Some(WireValue::String(kind)) if kind == "contacts")
 }
 
 /// Escape JSON text for embedding in a script context.
@@ -67,17 +86,17 @@ pub(crate) fn encoded_len<T: Serialize>(value: &T) -> Result<usize, ErrorCode> {
     Ok(escape_for_script(&json).len())
 }
 
-fn encode_value<T: Serialize>(value: &T) -> Result<String, ErrorCode> {
+fn encode_value<T: Serialize>(value: &T, limit: usize) -> Result<String, ErrorCode> {
     let json = serde_json::to_string(value).map_err(|_| ErrorCode::Internal)?;
     let escaped = escape_for_script(&json);
-    if escaped.len() > MAX_MESSAGE_BYTES {
+    if escaped.len() > limit {
         return Err(ErrorCode::MessageTooLarge);
     }
     Ok(escaped)
 }
 
-fn parse_message(text: &str) -> Result<WireValue, ErrorCode> {
-    if text.len() > MAX_MESSAGE_BYTES {
+fn parse_message(text: &str, limit: usize) -> Result<WireValue, ErrorCode> {
+    if text.len() > limit {
         return Err(ErrorCode::MessageTooLarge);
     }
     if exceeds_depth(text) {

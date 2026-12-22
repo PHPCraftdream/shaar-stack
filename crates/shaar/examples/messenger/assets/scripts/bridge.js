@@ -1,4 +1,6 @@
 const REQUEST_TIMEOUT_MS = 15000;
+// These answers wait for the user, not for the core: they have no time limit.
+const UNTIMED_COMMANDS = new Set(['share_pick_picture']);
 const pending = new Map();
 const listeners = new Set();
 let counter = 0;
@@ -24,23 +26,34 @@ function rawSend(text) {
   ipc.postMessage(text);
 }
 
-export function request(intent) {
+/* With `signal`, a caller that no longer wants the answer ends the wait. */
+export function request(intent, signal) {
   const id = nextRequestId();
   const text = JSON.stringify(Object.assign({ id }, intent));
   return new Promise((resolve, reject) => {
-    const timer = window.setTimeout(() => {
-      if (!pending.has(id)) return;
-      pending.delete(id);
-      reject(new BridgeError('timeout'));
-    }, REQUEST_TIMEOUT_MS);
-    pending.set(id, { resolve, reject, timer });
+    const entry = { resolve, reject, timer: null };
+    if (!UNTIMED_COMMANDS.has(intent.cmd)) {
+      entry.timer = window.setTimeout(() => {
+        if (!pending.delete(id)) return;
+        reject(new BridgeError('timeout'));
+      }, REQUEST_TIMEOUT_MS);
+    }
+    pending.set(id, entry);
     try {
       rawSend(text);
     } catch (error) {
       pending.delete(id);
-      window.clearTimeout(timer);
+      window.clearTimeout(entry.timer);
       const code = error instanceof BridgeError ? error.code : 'bridge_unavailable';
       reject(new BridgeError(code));
+      return;
+    }
+    if (signal) {
+      signal.addEventListener('abort', () => {
+        if (!pending.delete(id)) return;
+        window.clearTimeout(entry.timer);
+        reject(new BridgeError('dropped'));
+      }, { once: true });
     }
   });
 }

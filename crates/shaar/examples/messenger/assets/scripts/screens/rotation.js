@@ -1,4 +1,5 @@
-import { command, getState, setRotation, setSelectedAddress } from '../state.js';
+import { applyEvent, getState, setRotation, setSelectedAddress } from '../state.js';
+import { request } from '../bridge.js';
 import { CONTACT_STATE_KEYS, TARGET_KEYS, WARNING_KEYS, t } from '../strings/index.js';
 import {
   button,
@@ -9,6 +10,7 @@ import {
   loadingPanel,
   paint,
   peerText,
+  screenTitle,
   uniqueId,
 } from '../dom.js';
 
@@ -58,6 +60,23 @@ export function createRotationScreen() {
       ? state.selectedAddressId
       : addresses[0].id;
     setRotation(defaultRotation(preferred));
+    return true;
+  }
+
+  /* Only an active contact can take part: a blocked or removed one leaves the choice. */
+  function pruneChosen(state) {
+    const rotation = state.rotation;
+    const entry = state.contacts ? state.contacts[rotation.addressId] : null;
+    if (!entry || entry.status !== 'ready') return false;
+    const active = new Set(entry.items
+      .filter((contact) => contact.state === 'active')
+      .map((contact) => contact.id));
+    const chosen = rotation.chosen.filter((id) => active.has(id));
+    if (chosen.length === rotation.chosen.length) return false;
+    const assignments = {};
+    for (const id of chosen) assignments[id] = rotation.assignments[id];
+    problem = null;
+    setRotation(Object.assign({}, rotation, { chosen, assignments, preview: null, status: 'idle', error: null }));
     return true;
   }
 
@@ -142,17 +161,19 @@ export function createRotationScreen() {
       return;
     }
     problem = null;
-    setRotation(Object.assign({}, rotation, { status: 'loading', error: null, preview: null }));
-    command({
+    const asked = Object.assign({}, rotation, { status: 'loading', error: null, preview: null });
+    setRotation(asked);
+    // Every change of the selection replaces this object: a late answer is then dropped.
+    request({
       cmd: 'rotation_preview',
       address_id: rotation.addressId,
       chosen: rotation.chosen.slice(),
       grouping,
-    }).then(() => {
-      render(getState());
+    }).then((event) => {
+      if (getState().rotation === asked) applyEvent(event);
     }).catch((error) => {
-      const current = getState().rotation;
-      setRotation(Object.assign({}, current, { status: 'error', error: { code: codeOf(error) } }));
+      if (getState().rotation !== asked) return;
+      setRotation(Object.assign({}, asked, { status: 'error', error: { code: codeOf(error) } }));
     });
   }
 
@@ -205,7 +226,7 @@ export function createRotationScreen() {
     const rotation = state.rotation || defaultRotation(null);
     paint(root, () => {
       clear(root);
-      root.appendChild(el('h2', { class: 'screen-title', text: t('screen.rotation.title') }));
+      root.appendChild(screenTitle(t('screen.rotation.title')));
       root.appendChild(el('p', { class: 'hint-text', text: t('rotation.intro') }));
       if (addresses.status === 'loading') {
         root.appendChild(loadingPanel(t('addresses.loading')));
@@ -365,7 +386,7 @@ export function createRotationScreen() {
   return {
     element: root,
     update(state) {
-      if (syncDefaults(state)) return;
+      if (syncDefaults(state) || pruneChosen(state)) return;
       render(state);
     },
   };

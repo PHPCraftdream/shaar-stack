@@ -1,4 +1,5 @@
-import { command, getState, setImported, setRoute, setSelectedAddress } from '../state.js';
+import { applyEvent, command, getState, setImported, setRoute, setSelectedAddress } from '../state.js';
+import { request } from '../bridge.js';
 import { t } from '../strings/index.js';
 import {
   announce,
@@ -10,6 +11,7 @@ import {
   loadingPanel,
   monoText,
   paint,
+  screenTitle,
 } from '../dom.js';
 
 export function createAddContactScreen() {
@@ -20,11 +22,21 @@ export function createAddContactScreen() {
   let addressChoice = null;
   let checkBusy = false;
   let checkError = null;
+  let pickWait = null;
   let addBusy = false;
   let addError = null;
 
   function codeOf(error) {
     return error && error.code ? error.code : 'internal';
+  }
+
+  /* A checked code is offered only while the box still holds it. */
+  function forgetImported() {
+    addError = null;
+    const imported = getState().imported;
+    if (imported && imported.status !== 'idle') {
+      setImported({ status: 'idle', code: null, fingerprint: null, error: null });
+    }
   }
 
   function fillErrorSlot(slot, entry, retry) {
@@ -41,41 +53,54 @@ export function createAddContactScreen() {
 
   function checkCode() {
     if (checkBusy) return;
+    checkError = null;
+    forgetImported();
     const code = codeDraft.trim();
     if (!code) {
-      checkError = { code: 'invalid_share_code' };
+      checkError = { code: 'invalid_share_code', retry: checkCode };
       render(getState());
       return;
     }
     checkBusy = true;
-    checkError = null;
     render(getState());
-    command({ cmd: 'share_import', code }).then(() => {
+    request({ cmd: 'share_import', code }).then((event) => {
       checkBusy = false;
-      announce(t('add_contact.checked'));
+      // The screen may be gone, or the box may hold another code by now.
+      if (!root.isConnected) return;
+      if (codeDraft.trim() === code) {
+        applyEvent(event);
+        announce(t('add_contact.checked'));
+      }
       render(getState());
     }).catch((error) => {
       checkBusy = false;
-      checkError = { code: codeOf(error) };
+      if (codeDraft.trim() === code) checkError = { code: codeOf(error), retry: checkCode };
       render(getState());
     });
   }
 
   function pickPicture() {
     if (checkBusy) return;
-    checkBusy = true;
     checkError = null;
+    forgetImported();
+    checkBusy = true;
     render(getState());
-    // The core shows the file dialog; the answer is the same as for a pasted code. The user
-    // may take longer than a request waits: a late answer is then lost, and the button works again.
-    command({ cmd: 'share_pick_picture' }).then((event) => {
+    // The core shows the file dialog and the user takes any time; leaving the screen ends
+    // the wait.
+    const wait = new AbortController();
+    pickWait = wait;
+    request({ cmd: 'share_pick_picture' }, wait.signal).then((event) => {
       checkBusy = false;
       codeDraft = event.code || codeDraft;
+      applyEvent(event);
       announce(t('add_contact.checked'));
       render(getState());
     }).catch((error) => {
       checkBusy = false;
-      checkError = { code: codeOf(error) };
+      if (wait.signal.aborted) return;
+      const code = codeOf(error);
+      // Closing the dialog is a choice, not a failure.
+      if (code !== 'dialog_cancelled') checkError = { code, retry: pickPicture };
       render(getState());
     });
   }
@@ -193,7 +218,7 @@ export function createAddContactScreen() {
     }
     paint(root, () => {
       clear(root);
-      root.appendChild(el('h2', { class: 'screen-title', text: t('screen.add_contact.title') }));
+      root.appendChild(screenTitle(t('screen.add_contact.title')));
       const codeId = 'add-contact-code';
       const codeArea = el('textarea', {
         id: codeId,
@@ -205,6 +230,7 @@ export function createAddContactScreen() {
         'data-focus': 'add:code',
         onInput: (event) => {
           codeDraft = event.target.value;
+          forgetImported();
         },
       });
       codeArea.value = codeDraft;
@@ -233,7 +259,7 @@ export function createAddContactScreen() {
       ]);
       root.appendChild(codeCard);
       if (checkBusy) root.appendChild(loadingPanel(t('common.loading')));
-      if (checkError) root.appendChild(errorPanel(checkError.code, () => checkCode()));
+      if (checkError) root.appendChild(errorPanel(checkError.code, checkError.retry));
       if (imported.status === 'ready') root.appendChild(renderImported(items, state, imported));
     });
   }
@@ -244,11 +270,14 @@ export function createAddContactScreen() {
       if (!started) {
         started = true;
         if (state.imported && state.imported.status !== 'idle') {
-          setImported({ status: 'idle', code: null, fingerprint: null, error: null });
+          forgetImported();
           return;
         }
       }
       render(state);
+    },
+    dispose() {
+      if (pickWait) pickWait.abort();
     },
   };
 }

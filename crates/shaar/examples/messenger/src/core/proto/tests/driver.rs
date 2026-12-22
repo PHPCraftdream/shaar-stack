@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use shaar::identity::Identity;
 use shaar::{FrameError, FrameReader, FrameWriter, Framed, PeerKey};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
@@ -510,4 +510,44 @@ async fn bye_to_a_stalled_peer_is_bounded() {
     })
     .await
     .expect("the bound ends the session");
+}
+
+/// Writing fails while we are leaving and the other direction stays silent: the peer is
+/// gone, so the session ends Closed and not with the write error.
+#[tokio::test]
+async fn a_write_error_while_leaving_ends_closed() {
+    timeout(WAIT, async {
+        let id_a = identity(*b"pDrM", 13);
+        let id_b = identity(*b"pDrN", 14);
+        let mut a = Conversation::new(&id_a, display("Ada"), PeerKey::of(&id_b));
+        a.enqueue_text(id(0), time(), text(&long_text(b'A', 0)))
+            .expect("one text fits");
+        // Two one-way pipes: reading stays pending while writing can break.
+        let (_silent, from_peer) = tokio::io::duplex(64);
+        let (to_peer, mut peer) = tokio::io::duplex(1024);
+        let stream = tokio::io::join(from_peer, to_peer);
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(CHANNEL);
+        let (evt_tx, _evt_rx) = mpsc::channel(CHANNEL);
+        let (result, ()) = tokio::join!(drive(&mut a, stream, &mut cmd_rx, &evt_tx), async {
+            let mut length = [0u8; 4];
+            peer.read_exact(&mut length).await.expect("hello length");
+            let mut hello = vec![0; u32::from_be_bytes(length) as usize];
+            peer.read_exact(&mut hello).await.expect("hello");
+            // The head of the long text: the writer holds it now.
+            peer.read_exact(&mut length).await.expect("text length");
+            cmd_tx
+                .send(DriverCommand::Bye)
+                .await
+                .expect("command channel stays open");
+            while cmd_tx.capacity() < CHANNEL {
+                tokio::task::yield_now().await;
+            }
+            drop(peer);
+        });
+        assert!(matches!(&result, Ok(SessionEnd::Closed)), "{result:?}");
+        assert_eq!(a.state(), ConversationState::Offline);
+        assert_eq!(a.outbox_len(), 1, "the unacknowledged text is kept");
+    })
+    .await
+    .expect("the leaving session ends");
 }

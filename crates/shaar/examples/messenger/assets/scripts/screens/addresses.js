@@ -10,6 +10,7 @@ import {
   loadingPanel,
   paint,
   peerText,
+  screenTitle,
 } from '../dom.js';
 
 export function createAddressesScreen() {
@@ -153,7 +154,7 @@ export function createAddressesScreen() {
     const busy = Boolean(entry && entry.busy);
     const card = el('li', {
       class: 'card address-card',
-      dataset: { state: address.state || 'unknown' },
+      dataset: { state: address.state || 'unknown', card: 'address:' + address.id },
     });
     card.appendChild(el('div', { class: 'card-heading' }, [
       peerText('h3', address.name || t('common.unknown'), 'card-name'),
@@ -196,7 +197,7 @@ export function createAddressesScreen() {
     const addresses = state.addresses || { status: 'loading', items: [] };
     paint(root, () => {
       clear(root);
-      root.appendChild(el('h2', { id: 'addresses-title', class: 'screen-title', text: t('screen.addresses.title') }));
+      root.appendChild(screenTitle(t('screen.addresses.title')));
       if (addresses.status === 'loading') {
         root.appendChild(loadingPanel(t('addresses.loading')));
         return;

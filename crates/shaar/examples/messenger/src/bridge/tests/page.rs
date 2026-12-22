@@ -154,20 +154,111 @@ fn every_linked_file_exists() {
     }
 }
 
-#[test]
-fn the_page_sends_only_known_commands() {
-    let sent: BTreeSet<&str> = SCRIPTS
-        .iter()
-        .flat_map(|(_, text)| between(text, "cmd: '", "'"))
-        .collect();
-    assert_eq!(sent.len(), 19, "{sent:?}");
-    for name in sent {
-        let bare = decode_command(&format!(r#"{{"id":"r1","cmd":"{name}"}}"#));
-        assert!(
-            matches!(bare, Ok(_) | Err(ErrorCode::MissingField)),
-            "{name}: {bare:?}"
-        );
+/// The object literals of a script whose first key is `first`: the quoted value of that key
+/// and every key. The scripts write `key: value` or `key` only; anything else fails here.
+fn literals<'a>(text: &'a str, first: &str) -> Vec<(&'a str, Vec<&'a str>)> {
+    let opening = format!("{first}: '");
+    let mut found = Vec::new();
+    for (at, _) in text.match_indices(opening.as_str()) {
+        assert!(text[..at].trim_end().ends_with('{'), "{first} comes first");
+        let body = &text[at..];
+        let value = body[opening.len()..].split('\'').next().expect("a value");
+        let mut keys = Vec::new();
+        let (mut depth, mut start, mut closed) = (0usize, 0, false);
+        for (end, character) in body.char_indices() {
+            match character {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' if depth > 0 => depth -= 1,
+                ',' | '}' if depth == 0 => {
+                    let part = body[start..end].trim();
+                    if !part.is_empty() {
+                        let key = part.split_once(':').map_or(part, |(key, _)| key.trim_end());
+                        assert!(is_name(key), "{first} '{value}': {part}");
+                        keys.push(key);
+                    }
+                    start = end + 1;
+                    closed = character == '}';
+                    if closed {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(closed, "{first} '{value}': the literal does not end");
+        found.push((value, keys));
     }
+    found
+}
+
+fn is_name(text: &str) -> bool {
+    let part = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    !text.is_empty() && text.bytes().all(part)
+}
+
+/// A value of each field a command of the page may carry.
+fn sample(field: &str) -> &'static str {
+    match field {
+        "address_id" | "contact_id" => r#""1""#,
+        "name" => r#""Ada""#,
+        "code" => r#""shaar-x""#,
+        "message_id" | "before" => r#""00112233445566778899aabbccddeeff""#,
+        "text" => r#""x""#,
+        "chosen" => r#"["1"]"#,
+        "grouping" => r#"{"kind":"per_contact"}"#,
+        "groups" => r#"[["1"]]"#,
+        other => panic!("no command has a field {other}"),
+    }
+}
+
+/// The JSON members of `fields`, each after a comma.
+fn members(fields: &[&str]) -> String {
+    let member = |field: &&str| format!(r#","{field}":{}"#, sample(field));
+    fields.iter().map(member).collect()
+}
+
+fn accepted(command: &str) {
+    let decoded = decode_command(command);
+    assert!(decoded.is_ok(), "{command}: {decoded:?}");
+}
+
+/// The decoder refuses an unknown field and a missing one, so each command of the page
+/// carries exactly the fields of its command type.
+#[test]
+fn the_page_sends_exactly_the_fields_of_the_bridge_commands() {
+    let mut sent = BTreeSet::new();
+    let mut groupings = BTreeSet::new();
+    let mut added = Vec::new();
+    for (_, text) in SCRIPTS {
+        for (name, keys) in literals(text, "cmd") {
+            let fields = members(&keys[1..]);
+            accepted(&format!(r#"{{"id":"r1","cmd":"{name}"{fields}}}"#));
+            sent.insert(name);
+        }
+        for (kind, keys) in literals(text, "kind") {
+            let fields = members(&keys[1..]);
+            accepted(&format!(
+                r#"{{"id":"r1","cmd":"rotation_preview","address_id":"1","chosen":["1"],"grouping":{{"kind":"{kind}"{fields}}}}}"#
+            ));
+            groupings.insert(kind);
+        }
+        for rest in text.split("intent.").skip(1) {
+            let assigned = rest.split_once(" = ").map(|(field, _)| field);
+            added.extend(assigned.filter(|field| is_name(field)));
+        }
+    }
+    assert_eq!(sent.len(), 19, "{sent:?}");
+    assert_eq!(groupings.len(), 3, "{groupings:?}");
+    // The one field a script adds after the literal.
+    assert_eq!(added, ["before"]);
+    let fields = members(&["address_id", "contact_id", "before"]);
+    accepted(&format!(r#"{{"id":"r1","cmd":"conversation_page"{fields}}}"#));
+}
+
+#[test]
+fn the_literal_scanner_reads_every_key() {
+    let script = "send({ cmd: 'a', b: f(1, [2, 3]), c: { d: 4, e }, g, })";
+    assert_eq!(literals(script, "cmd"), [("a", vec!["cmd", "b", "c", "g"])]);
 }
 
 #[test]
@@ -207,7 +298,7 @@ fn every_error_code_has_a_text() {
             .clone()
             .all(|code| ErrorCode::from_code(code).is_some())
     );
-    assert_eq!(codes.count(), 19, "one text for each code of the bridge");
+    assert_eq!(codes.count(), 23, "one text for each code of the bridge");
 }
 
 #[test]

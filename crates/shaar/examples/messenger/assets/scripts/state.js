@@ -132,7 +132,7 @@ export function loadConversation(addressId, contactId, before) {
   setConversation(key, { loadingOlder: Boolean(before), error: null });
   return request(intent).then((event) => {
     if (event.type !== 'conversation') throw new Error('unexpected answer');
-    if (before) addOlderPage(key, event);
+    if (before) addOlderPage(key, before, event);
     else applyEvent(event);
     setConversation(key, { loadingOlder: false });
   }).catch((error) => {
@@ -141,9 +141,10 @@ export function loadConversation(addressId, contactId, before) {
   });
 }
 
-function addOlderPage(key, event) {
+function addOlderPage(key, before, event) {
   const entry = state.conversations[key];
-  if (!entry) return;
+  // The cache may have been replaced meanwhile: this page would not reach it.
+  if (!entry || entry.messages.length === 0 || entry.messages[0].id !== before) return;
   const known = new Set(entry.messages.map((message) => message.id));
   const older = event.messages.filter((message) => !known.has(message.id));
   setConversation(key, { messages: older.concat(entry.messages), hasMore: Boolean(event.has_more) });
@@ -192,12 +193,16 @@ export function applyEvent(event) {
         error: null,
       };
       const incoming = Array.isArray(event.messages) ? event.messages : [];
+      const cached = previous.messages || [];
+      const known = new Set(cached.map((message) => message.id));
+      // A newest page that shares nothing with the cache may leave a gap after it: the
+      // page then replaces the cache, and older messages are asked for again.
+      const joined = incoming.some((message) => known.has(message.id));
       const entry = Object.assign({}, previous, {
         status: 'ready',
-        messages: mergeMessages(previous.messages || [], incoming),
+        messages: joined ? mergeMessages(cached, incoming) : incoming,
         // A newest page says nothing about what lies before older pages loaded already.
-        hasMore: incoming.length === 0 || previous.messages.length === 0
-          || previous.messages[0].id === incoming[0].id
+        hasMore: !joined || cached[0].id === incoming[0].id
           ? Boolean(event.has_more)
           : previous.hasMore,
         error: null,
@@ -238,6 +243,8 @@ export function applyEvent(event) {
       notify();
       return true;
     case 'error':
+      // Closing a file dialog is a choice, not a failure.
+      if (event.code === 'dialog_cancelled') return true;
       state.notice = { code: event.code };
       notify();
       return true;
@@ -252,38 +259,34 @@ function rebuildIndex(indexOf, list, from) {
   }
 }
 
+/* A message state never moves backwards: a page can be older than the cache, and after a
+   reconnect the peer's Read can arrive before its Received. */
+const DELIVERY_RANK = { queued: 1, sent: 2, delivered: 3, read: 4 };
+
+function advance(previous, next) {
+  const rank = DELIVERY_RANK[previous.state] || 0;
+  // A failure replaces what is still under way, never a proof of arrival.
+  const behind = next.state === 'failed'
+    ? rank >= DELIVERY_RANK.delivered
+    : (DELIVERY_RANK[next.state] || 0) < rank;
+  return behind ? Object.assign({}, next, { state: previous.state }) : next;
+}
+
+/* `incoming` shares at least one message with `existing`. */
 function mergeMessages(existing, incoming) {
-  if (incoming.length === 0) return existing;
   const result = existing.slice();
   const indexOf = new Map();
   for (let i = 0; i < result.length; i += 1) indexOf.set(result[i].id, i);
-  let anchor = -1;
-  for (let i = 0; i < incoming.length; i += 1) {
-    if (indexOf.has(incoming[i].id)) {
-      anchor = i;
-      break;
-    }
-  }
-  if (anchor === -1) {
-    for (const message of incoming) {
-      if (indexOf.has(message.id)) {
-        result[indexOf.get(message.id)] = message;
-      } else {
-        indexOf.set(message.id, result.length);
-        result.push(message);
-      }
-    }
-    return result;
-  }
+  const anchor = incoming.findIndex((message) => indexOf.has(message.id));
   const anchorId = incoming[anchor].id;
   const cursor = indexOf.get(anchorId);
-  result[cursor] = incoming[anchor];
+  result[cursor] = advance(result[cursor], incoming[anchor]);
   let insertAt = cursor + 1;
   for (let i = anchor + 1; i < incoming.length; i += 1) {
     const message = incoming[i];
     if (indexOf.has(message.id)) {
       const at = indexOf.get(message.id);
-      result[at] = message;
+      result[at] = advance(result[at], message);
       insertAt = at + 1;
     } else {
       result.splice(insertAt, 0, message);
@@ -296,7 +299,7 @@ function mergeMessages(existing, incoming) {
     const message = incoming[i];
     if (indexOf.has(message.id)) {
       const at = indexOf.get(message.id);
-      result[at] = message;
+      result[at] = advance(result[at], message);
       insertBefore = at;
     } else {
       result.splice(insertBefore, 0, message);

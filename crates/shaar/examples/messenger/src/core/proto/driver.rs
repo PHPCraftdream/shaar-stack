@@ -241,7 +241,11 @@ where
                     refusal = Some(ConversationEvent::NotQueued { id, error });
                 }
             }
-            sent = writer.finish_send(), if writer.is_sending() => sent?,
+            sent = writer.finish_send(), if writer.is_sending() => match sent {
+                // The peer is gone: the ordinary end of a leaving session.
+                Err(_) if leaving => return Ok(SessionEnd::Closed),
+                sent => sent?,
+            },
             permit = events.reserve(), if place.is_none() => match permit {
                 Ok(permit) => place = Some(permit),
                 Err(_) => return Err(DriverError::EventsClosed),

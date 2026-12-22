@@ -11,6 +11,7 @@ import {
   monoText,
   paint,
   peerText,
+  screenTitle,
 } from '../dom.js';
 
 export function createShareScreen() {
@@ -61,7 +62,7 @@ export function createShareScreen() {
           onClick: () => setRoute('addresses', {}),
         }),
       ]));
-      root.appendChild(el('h2', { class: 'screen-title', text: t('screen.share.title') }));
+      root.appendChild(screenTitle(t('screen.share.title')));
       if (address) root.appendChild(peerText('p', address.name || t('common.unknown'), 'screen-subtitle'));
       if (!addressId) {
         root.appendChild(emptyPanel(t('share.address_missing')));

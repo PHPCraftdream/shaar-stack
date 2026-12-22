@@ -34,11 +34,11 @@ pub(super) fn conv(index: u16) -> ConversationId {
 pub(super) const ADDRESS_A: AddressId = AddressId::new(1);
 const ADDRESS_B: AddressId = AddressId::new(2);
 
-fn step(model: &mut Model, command: Command) {
+pub(super) fn step(model: &mut Model, command: Command) {
     model.apply(command).expect("the command must apply");
     assert_eq!(model.check(), Ok(()));
 }
-fn refuse(model: &mut Model, command: Command) -> ModelError {
+pub(super) fn refuse(model: &mut Model, command: Command) -> ModelError {
     let before = model.clone();
     let error = model
         .apply(command)

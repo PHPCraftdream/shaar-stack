@@ -25,8 +25,8 @@ mod tests;
 
 pub use crate::core::DisplayName;
 pub use codec::{
-    MAX_DEPTH, MAX_MESSAGE_BYTES, decode_command, decode_event, encode_command, encode_event,
-    escape_for_script,
+    MAX_CONTACTS_MESSAGE_BYTES, MAX_DEPTH, MAX_MESSAGE_BYTES, decode_command, decode_event,
+    encode_command, encode_event, escape_for_script,
 };
 pub use commands::{Action, Command, Grouping};
 pub use convert::conversation_page;
@@ -51,7 +51,7 @@ use serde::ser::{Serialize, Serializer};
 /// internal detail is ever carried by an error.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum ErrorCode {
-    /// The message text is longer than [`MAX_MESSAGE_BYTES`].
+    /// The message is longer than the bound of its kind.
     MessageTooLarge,
     /// The JSON nesting is deeper than [`MAX_DEPTH`].
     NestingTooDeep,
@@ -83,6 +83,14 @@ pub enum ErrorCode {
     ContactBusy,
     /// The share code text is not a valid share code.
     InvalidShareCode,
+    /// The user closed the file dialog without a choice.
+    DialogCancelled,
+    /// The picture shows no readable QR code.
+    NoQrCode,
+    /// The picture shows more than one address.
+    SeveralAddresses,
+    /// The picture file or its pixel size exceeds the bound.
+    PictureTooLarge,
     /// The rotation planner refused the choice or the grouping.
     RotationRefused,
     /// The core does not support the requested operation yet.
@@ -111,6 +119,10 @@ impl ErrorCode {
             Self::AddressBusy => "address_busy",
             Self::ContactBusy => "contact_busy",
             Self::InvalidShareCode => "invalid_share_code",
+            Self::DialogCancelled => "dialog_cancelled",
+            Self::NoQrCode => "no_qr_code",
+            Self::SeveralAddresses => "several_addresses",
+            Self::PictureTooLarge => "picture_too_large",
             Self::RotationRefused => "rotation_refused",
             Self::Unsupported => "unsupported",
             Self::Internal => "internal",
@@ -136,6 +148,10 @@ impl ErrorCode {
             "address_busy" => Some(Self::AddressBusy),
             "contact_busy" => Some(Self::ContactBusy),
             "invalid_share_code" => Some(Self::InvalidShareCode),
+            "dialog_cancelled" => Some(Self::DialogCancelled),
+            "no_qr_code" => Some(Self::NoQrCode),
+            "several_addresses" => Some(Self::SeveralAddresses),
+            "picture_too_large" => Some(Self::PictureTooLarge),
             "rotation_refused" => Some(Self::RotationRefused),
             "unsupported" => Some(Self::Unsupported),
             "internal" => Some(Self::Internal),

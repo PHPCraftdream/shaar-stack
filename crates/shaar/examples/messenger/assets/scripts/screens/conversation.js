@@ -7,7 +7,9 @@ import {
   emptyPanel,
   errorPanel,
   loadingPanel,
+  paint,
   peerText,
+  screenTitle,
   setButtonLabel,
   uniqueId,
 } from '../dom.js';
@@ -99,7 +101,10 @@ export function createConversationScreen() {
       sendButton.removeAttribute('aria-busy');
       setButtonLabel(sendButton, t('conversation.send'));
     }
+    // Retry removes its own button: the focus goes to the message box.
+    const held = statusNode.contains(document.activeElement);
     clear(statusNode);
+    if (held && textarea) textarea.focus();
     if (!sendError) return;
     if (sendError.text) {
       statusNode.appendChild(el('div', { class: 'panel panel-error', role: 'alert' }, [
@@ -196,8 +201,15 @@ export function createConversationScreen() {
       const same = known && known.state === message.state && known.name === lastContactName;
       const node = same ? known.node : renderMessage(message);
       next.set(message.id, { node, state: message.state, name: lastContactName });
-      if (node === place) place = place.nextSibling;
-      else list.insertBefore(node, place);
+      if (node === place) {
+        place = place.nextSibling;
+      } else if (known && known.node === place) {
+        // A changed message takes the place of its old node: the later ones stay.
+        list.replaceChild(node, place);
+        place = node.nextSibling;
+      } else {
+        list.insertBefore(node, place);
+      }
     }
     while (place) {
       const rest = place.nextSibling;
@@ -229,7 +241,8 @@ export function createConversationScreen() {
         onClick: () => setRoute('contacts', {}),
       }),
     ]));
-    titleNode = peerText('h2', t('conversation.contact_unknown'), 'screen-title');
+    titleNode = screenTitle(t('conversation.contact_unknown'));
+    titleNode.setAttribute('dir', 'auto');
     root.appendChild(titleNode);
     scroller = el('div', { class: 'conversation-body' });
     olderBar = el('div', { class: 'older-bar', hidden: true });
@@ -297,31 +310,34 @@ export function createConversationScreen() {
       lastContactName = name;
       lastMessages = null;
     }
-    if (olderBar) {
-      const more = Boolean(slice.hasMore);
-      olderBar.hidden = !more;
-      clear(olderBar);
-      if (more) {
-        olderBar.appendChild(button(t('conversation.older'), {
-          variant: 'ghost',
-          focus: 'conv:older',
-          busy: Boolean(slice.loadingOlder),
-          onClick: () => loadConversation(addressId, contactId, slice.messages[0].id),
-        }));
-      }
-    }
     const messages = Array.isArray(slice.messages) ? slice.messages : [];
-    if (statePanel) {
-      clear(statePanel);
-      if (slice.error) {
-        const before = slice.error.before;
-        statePanel.appendChild(errorPanel(slice.error.code, () => loadConversation(addressId, contactId, before)));
-      } else if (slice.status === 'loading' && messages.length === 0) {
-        statePanel.appendChild(loadingPanel(t('conversation.loading')));
-      } else if (messages.length === 0) {
-        statePanel.appendChild(emptyPanel(t('conversation.empty')));
+    // The older and retry buttons are rebuilt here: `paint` keeps the focus on the screen.
+    paint(root, () => {
+      if (olderBar) {
+        const more = Boolean(slice.hasMore);
+        olderBar.hidden = !more;
+        clear(olderBar);
+        if (more) {
+          olderBar.appendChild(button(t('conversation.older'), {
+            variant: 'ghost',
+            focus: 'conv:older',
+            busy: Boolean(slice.loadingOlder),
+            onClick: () => loadConversation(addressId, contactId, slice.messages[0].id),
+          }));
+        }
       }
-    }
+      if (statePanel) {
+        clear(statePanel);
+        if (slice.error) {
+          const before = slice.error.before;
+          statePanel.appendChild(errorPanel(slice.error.code, () => loadConversation(addressId, contactId, before)));
+        } else if (slice.status === 'loading' && messages.length === 0) {
+          statePanel.appendChild(loadingPanel(t('conversation.loading')));
+        } else if (messages.length === 0) {
+          statePanel.appendChild(emptyPanel(t('conversation.empty')));
+        }
+      }
+    });
     if (messages !== lastMessages) {
       lastMessages = messages;
       updateMessages(messages);
@@ -337,7 +353,7 @@ export function createConversationScreen() {
       if (!addressId || !contactId) {
         currentKey = null;
         clear(root);
-        root.appendChild(el('h2', { class: 'screen-title', text: t('screen.conversation.title') }));
+        root.appendChild(screenTitle(t('screen.conversation.title')));
         root.appendChild(emptyPanel(t('conversation.no_contact')));
         return;
       }

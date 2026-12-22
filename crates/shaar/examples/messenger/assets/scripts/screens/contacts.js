@@ -11,6 +11,7 @@ import {
   monoText,
   paint,
   peerText,
+  screenTitle,
 } from '../dom.js';
 
 export function createContactsScreen() {
@@ -76,7 +77,10 @@ export function createContactsScreen() {
     const key = addressId + ':' + contact.id;
     const entry = pending.get(key) || null;
     const busy = Boolean(entry && entry.busy);
-    const card = el('li', { class: 'card contact-card', dataset: { state: contact.state || 'unknown' } });
+    const card = el('li', {
+      class: 'card contact-card',
+      dataset: { state: contact.state || 'unknown', card: 'contact:' + contact.id },
+    });
     card.appendChild(el('div', { class: 'card-heading' }, [
       peerText('h3', contact.name || t('common.unknown'), 'card-name'),
       el('span', {
@@ -123,7 +127,7 @@ export function createContactsScreen() {
       : (items.length ? items[0].id : null);
     paint(root, () => {
       clear(root);
-      root.appendChild(el('h2', { class: 'screen-title', text: t('screen.contacts.title') }));
+      root.appendChild(screenTitle(t('screen.contacts.title')));
       if (addresses.status === 'loading') {
         root.appendChild(loadingPanel(t('addresses.loading')));
         return;

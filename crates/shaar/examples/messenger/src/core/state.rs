@@ -284,6 +284,14 @@ impl Model {
                 current.rename(name);
                 Ok(vec![Change::ContactRenamed { contact }])
             }
+            Command::RemoveContact { contact } => {
+                ensure(
+                    self.contact_ref(contact)?.phase() == ContactPhase::Active,
+                    ModelError::PhaseConflict(contact),
+                )?;
+                self.contacts.remove(&contact);
+                Ok(vec![Change::ContactRemoved { contact }])
+            }
             Command::SetTrust { contact, trust } => {
                 let current = self.contact_ref(contact)?;
                 ensure(
@@ -432,6 +440,10 @@ pub enum Command {
         contact: ContactId,
         name: DisplayName,
     },
+    /// Removes one contact that is not being redirected; its ids and keys become free and
+    /// every other contact stays. The model holds no messages: the caller drops the
+    /// contact's conversation, so its unsent texts are discarded on purpose and never sent.
+    RemoveContact { contact: ContactId },
     /// Changes the trust state of an active contact; the state cannot move back to pending.
     SetTrust {
         contact: ContactId,
@@ -496,7 +508,7 @@ pub enum Change {
         from: AddressId,
         to: AddressId,
     },
-    /// A contact was removed with its address.
+    /// A contact was removed, alone or with its address.
     ContactRemoved { contact: ContactId },
 }
 

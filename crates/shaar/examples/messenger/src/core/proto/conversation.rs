@@ -41,6 +41,10 @@ pub enum ConversationState {
 }
 
 /// One observable outcome of receiving a frame.
+///
+/// A message state never moves backwards. After a reconnect the replayed `Read` can arrive
+/// before the `Received` of the re-sent text, so whoever keeps a history keeps the later
+/// state.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ConversationEvent {
     /// The peer's Hello claim; display it, never trust it implicitly.

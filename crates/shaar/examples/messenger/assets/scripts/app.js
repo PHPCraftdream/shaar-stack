@@ -143,19 +143,29 @@ function routeKey(state) {
   return state.route;
 }
 
+function focusTitle() {
+  const title = screenRoot.querySelector('.screen-title');
+  if (title) title.focus();
+}
+
 function renderBanner(notice) {
+  // The focus stays on the dismiss button, or moves to the screen when the banner closes.
+  const held = banner.contains(document.activeElement);
   clear(banner);
   if (!notice || !notice.code) {
     banner.hidden = true;
+    if (held) focusTitle();
     return;
   }
   banner.hidden = false;
   banner.appendChild(el('p', { class: 'banner-text', text: describeError(notice.code) }));
-  banner.appendChild(button(t('common.dismiss'), {
+  const dismiss = button(t('common.dismiss'), {
     variant: 'ghost',
     focus: 'banner:dismiss',
     onClick: () => dismissNotice(),
-  }));
+  });
+  banner.appendChild(dismiss);
+  if (held) dismiss.focus();
 }
 
 function renderShell(state) {
@@ -178,7 +188,9 @@ function renderShell(state) {
   }
   const nextKey = routeKey(state);
   if (nextKey !== currentRouteKey) {
+    const changed = currentRouteKey !== null;
     currentRouteKey = nextKey;
+    if (currentScreen && typeof currentScreen.dispose === 'function') currentScreen.dispose();
     currentScreen = null;
     clear(screenRoot);
     const factory = SCREEN_FACTORIES[state.route];
@@ -187,6 +199,8 @@ function renderShell(state) {
       screenRoot.appendChild(currentScreen.element);
       currentScreen.update(state);
     }
+    // The focused control may be gone with the old screen; the first screen takes none.
+    if (changed) focusTitle();
     const titleKey = ROUTE_TITLES[state.route];
     if (titleKey) announce(t(titleKey));
     return;

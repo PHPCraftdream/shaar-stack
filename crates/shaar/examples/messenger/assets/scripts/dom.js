@@ -109,22 +109,38 @@ export function button(label, options) {
   return node;
 }
 
+/* A screen title can take the focus: the shell puts it there on a new screen. */
+export function screenTitle(text) {
+  return el('h2', { class: 'screen-title', tabindex: '-1', 'data-focus': 'screen:title', text });
+}
+
+/* Rebuilds parts of `root` with `render` and keeps the focus inside: on the same control,
+   else on another control of the same card (`data-card`), else on the screen title. */
 export function paint(root, render) {
   const active = document.activeElement;
-  let focusKey = null;
-  let selection = null;
-  if (active && active.getAttribute && root.contains(active)) {
-    focusKey = active.getAttribute('data-focus');
-    if (typeof active.selectionStart === 'number') {
-      selection = [active.selectionStart, active.selectionEnd];
-    }
+  if (!active || active === root || !root.contains(active)) {
+    render();
+    return;
   }
+  const focusKey = active.getAttribute('data-focus');
+  const card = active.closest('[data-card]');
+  const cardKey = card ? card.getAttribute('data-card') : null;
+  const selection = typeof active.selectionStart === 'number'
+    ? [active.selectionStart, active.selectionEnd]
+    : null;
   render();
-  if (!focusKey) return;
-  const next = root.querySelector('[data-focus="' + focusKey + '"]');
+  // A control that survived the render still has the focus.
+  if (root.contains(active)) return;
+  let next = focusKey ? root.querySelector('[data-focus="' + focusKey + '"]') : null;
+  if (!next && cardKey) {
+    const same = root.querySelector('[data-card="' + cardKey + '"]');
+    next = same ? same.querySelector('[data-focus]') : null;
+  }
+  if (!next) next = root.querySelector('.screen-title');
   if (!next || typeof next.focus !== 'function') return;
-  next.focus();
-  if (selection && typeof next.setSelectionRange === 'function') {
+  next.focus({ preventScroll: true });
+  if (selection && next.getAttribute('data-focus') === focusKey
+    && typeof next.setSelectionRange === 'function') {
     next.setSelectionRange(selection[0], selection[1]);
   }
 }

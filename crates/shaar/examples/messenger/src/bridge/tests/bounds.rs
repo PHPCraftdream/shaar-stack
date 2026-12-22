@@ -1,12 +1,12 @@
 //! Refusals of untrusted page input and the size, depth and count limits.
 
 use crate::bridge::{
-    Action, AddressId, AddressState, AddressView, AddressesView, Command, ContactId,
-    ConversationPage, DisplayName, ErrorCode, Event, EventBody, Grouping, MAX_ADDRESSES,
-    MAX_CONTACTS, MAX_DEPTH, MAX_MESSAGE_BYTES, MAX_PAGE_MESSAGES, MAX_ROTATION_CONTACTS,
-    MAX_ROTATION_GROUPS, MAX_ROTATION_WARNINGS, MessageDirection, MessageId, MessageState,
-    MessageText, MessageView, RequestId, RotationPreviewView, decode_command, decode_event,
-    encode_command, encode_event,
+    Action, AddressId, AddressState, AddressView, AddressesView, Command, ContactId, ContactState,
+    ContactView, ContactsView, ConversationPage, DisplayName, ErrorCode, Event, EventBody,
+    Fingerprint, Grouping, MAX_ADDRESSES, MAX_CONTACTS, MAX_CONTACTS_MESSAGE_BYTES, MAX_DEPTH,
+    MAX_MESSAGE_BYTES, MAX_PAGE_MESSAGES, MAX_ROTATION_CONTACTS, MAX_ROTATION_GROUPS,
+    MAX_ROTATION_WARNINGS, MessageDirection, MessageId, MessageState, MessageText, MessageView,
+    RequestId, RotationPreviewView, decode_command, decode_event, encode_command, encode_event,
 };
 
 fn quoted(items: &[String]) -> String {
@@ -37,6 +37,50 @@ fn refuses_messages_above_the_size_edge() {
         ErrorCode::MessageTooLarge
     );
     assert_eq!(decode_event(&over).unwrap_err(), ErrorCode::MessageTooLarge);
+}
+
+/// The contacts snapshot alone may be longer than a message: every contact an address may
+/// hold, with the longest fields and every character escaped, still reaches the page.
+#[test]
+fn a_full_contacts_snapshot_fits_its_own_bound() {
+    let longest = "9".repeat(64);
+    let contacts = (0..MAX_CONTACTS)
+        .map(|index| ContactView {
+            id: ContactId::new(&format!("{index:064}")).unwrap(),
+            name: DisplayName::new(&"<".repeat(64)).unwrap(),
+            fingerprint: Fingerprint::new(&"<".repeat(128)).unwrap(),
+            state: ContactState::Redirecting,
+        })
+        .collect();
+    let event = Event::answer(
+        RequestId::new(&longest).unwrap(),
+        EventBody::Contacts(ContactsView {
+            address_id: AddressId::new(&longest).unwrap(),
+            contacts,
+        }),
+    );
+    let encoded = encode_event(&event).unwrap();
+    assert_eq!(encoded.len(), 326_584);
+    assert!(encoded.len() <= MAX_CONTACTS_MESSAGE_BYTES);
+    assert_eq!(decode_event(&encoded).unwrap(), event);
+
+    let snapshot = r#"{"type":"contacts","address_id":"a1","contacts":[]}"#;
+    let mut padded = String::from(snapshot);
+    padded.push_str(&" ".repeat(MAX_CONTACTS_MESSAGE_BYTES - snapshot.len()));
+    assert!(decode_event(&padded).is_ok());
+    padded.push(' ');
+    assert_eq!(
+        decode_event(&padded).unwrap_err(),
+        ErrorCode::MessageTooLarge
+    );
+
+    // Every other event keeps the ordinary bound.
+    let mut padded = String::from(r#"{"type":"error","code":"internal"}"#);
+    padded.push_str(&" ".repeat(MAX_MESSAGE_BYTES));
+    assert_eq!(
+        decode_event(&padded).unwrap_err(),
+        ErrorCode::MessageTooLarge
+    );
 }
 
 #[test]
