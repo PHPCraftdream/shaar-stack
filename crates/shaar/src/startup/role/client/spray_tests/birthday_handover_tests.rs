@@ -27,13 +27,20 @@ impl NativeDialer {
     }
 }
 
+/// The `bdYl` prefix plus `tag`: a transport claims its key process-wide.
+fn listener_seed(tag: u8) -> [u8; 32] {
+    let mut seed = [tag; 32];
+    seed[..4].copy_from_slice(b"bdYl");
+    seed
+}
+
 async fn start_ygg_listener(seed: u8) -> (YggTransport, u16) {
     for _ in 0..50 {
         let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = socket.local_addr().unwrap().port();
         drop(socket);
         let config = YggConfig {
-            seed: [seed; 32],
+            seed: listener_seed(seed),
             listen: vec![format!("tcp://127.0.0.1:{port}")],
             peers: Vec::new(),
             allowed_public_keys: Vec::new(),
