@@ -1,6 +1,9 @@
-import { request } from './bridge.js';
+import { post, request } from './bridge.js';
 
 const listeners = new Set();
+/* The messages already reported as seen, oldest first. */
+const MAX_REPORTED = 4096;
+const reported = new Set();
 
 const state = {
   language: 'en',
@@ -150,6 +153,15 @@ function addOlderPage(key, before, event) {
   setConversation(key, { messages: older.concat(entry.messages), hasMore: Boolean(event.has_more) });
 }
 
+/* Tells the core, once a message, that the user has seen the conversation up to it. */
+export function markRead(addressId, contactId, messageId) {
+  const key = addressId + ':' + contactId + ':' + messageId;
+  if (reported.has(key)) return;
+  if (!post({ cmd: 'conversation_read', address_id: addressId, contact_id: contactId, message_id: messageId })) return;
+  reported.add(key);
+  if (reported.size > MAX_REPORTED) reported.delete(reported.values().next().value);
+}
+
 export function command(intent) {
   return request(intent).then((event) => {
     if (event && typeof event.type === 'string' && event.type !== 'error') {
@@ -211,6 +223,20 @@ export function applyEvent(event) {
       notify();
       return true;
     }
+    case 'message_state': {
+      const key = event.address_id + ':' + event.contact_id;
+      const previous = state.conversations[key];
+      // An unknown conversation or message is left alone: its page brings the state.
+      const at = previous ? previous.messages.findIndex((message) => message.id === event.message_id) : -1;
+      if (at < 0) return true;
+      const known = previous.messages[at];
+      const next = advance(known, Object.assign({}, known, { state: event.state }));
+      if (next.state === known.state) return true;
+      const messages = previous.messages.slice();
+      messages[at] = next;
+      setConversation(key, { messages });
+      return true;
+    }
     case 'rotation_preview': {
       state.rotation = Object.assign({}, state.rotation, {
         preview: {
@@ -261,7 +287,7 @@ function rebuildIndex(indexOf, list, from) {
 
 /* A message state never moves backwards: a page can be older than the cache, and after a
    reconnect the peer's Read can arrive before its Received. */
-const DELIVERY_RANK = { queued: 1, sent: 2, delivered: 3, read: 4 };
+const DELIVERY_RANK = { queued: 1, delivered: 2, read: 3 };
 
 function advance(previous, next) {
   const rank = DELIVERY_RANK[previous.state] || 0;

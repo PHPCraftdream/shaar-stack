@@ -8,9 +8,9 @@ use crate::bridge::view::{
     AddressId, AddressState, AddressView, AddressesView, ContactId, ContactState, ContactView,
     ContactsView, ConversationPage, Fingerprint, MAX_ADDRESSES, MAX_CONTACTS, MAX_PAGE_MESSAGES,
     MAX_ROTATION_CONTACTS, MAX_ROTATION_GROUPS, MAX_ROTATION_WARNINGS, MessageDirection, MessageId,
-    MessageState, MessageText, MessageView, RequestId, RotationGroupView, RotationPreviewView,
-    RotationTargetCode, RotationWarning, ShareCodeText, ShareCodeView, ShareImportedView,
-    parse_display_name,
+    MessageState, MessageStateView, MessageText, MessageView, RequestId, RotationGroupView,
+    RotationPreviewView, RotationTargetCode, RotationWarning, ShareCodeText, ShareCodeView,
+    ShareImportedView, parse_display_name,
 };
 
 /// One message from the core to the page.
@@ -34,6 +34,8 @@ pub enum EventBody {
     Contacts(ContactsView),
     /// One bounded page of a conversation.
     Conversation(ConversationPage),
+    /// The new state of one message.
+    MessageState(MessageStateView),
     /// The result of a rotation preview.
     RotationPreview(RotationPreviewView),
     /// The share code of one address.
@@ -94,6 +96,13 @@ impl Serialize for Event {
                 map.serialize_entry("contact_id", &page.contact_id)?;
                 map.serialize_entry("messages", &page.messages)?;
                 map.serialize_entry("has_more", &page.has_more)?;
+            }
+            EventBody::MessageState(view) => {
+                map.serialize_entry("type", "message_state")?;
+                map.serialize_entry("address_id", &view.address_id)?;
+                map.serialize_entry("contact_id", &view.contact_id)?;
+                map.serialize_entry("message_id", &view.message_id)?;
+                map.serialize_entry("state", &view.state)?;
             }
             EventBody::RotationPreview(view) => {
                 map.serialize_entry("type", "rotation_preview")?;
@@ -157,6 +166,20 @@ pub(crate) fn event_from_wire(value: WireValue) -> Result<Event, ErrorCode> {
                 contact_id,
                 messages,
                 has_more,
+            })
+        }
+        "message_state" => {
+            fields.deny_unknown(&["address_id", "contact_id", "message_id", "state"])?;
+            let address_id = AddressId::from_string(fields.take_string("address_id")?)?;
+            let contact_id = ContactId::from_string(fields.take_string("contact_id")?)?;
+            let message_id = MessageId::from_string(fields.take_string("message_id")?)?;
+            let state = MessageState::from_code(&fields.take_string("state")?)
+                .ok_or(ErrorCode::InvalidField)?;
+            EventBody::MessageState(MessageStateView {
+                address_id,
+                contact_id,
+                message_id,
+                state,
             })
         }
         "rotation_preview" => {
@@ -349,7 +372,10 @@ pub(crate) fn validate_event(event: &Event) -> Result<(), ErrorCode> {
                 }
             }
         }
-        EventBody::ShareCode(_) | EventBody::ShareImported(_) | EventBody::Error(_) => {}
+        EventBody::MessageState(_)
+        | EventBody::ShareCode(_)
+        | EventBody::ShareImported(_)
+        | EventBody::Error(_) => {}
     }
     Ok(())
 }

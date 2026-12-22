@@ -58,6 +58,17 @@ export function request(intent, signal) {
   });
 }
 
+/* For an intent without an answer on success: a refusal finds no waiting request and is
+   dropped. False when the window cannot take the message. */
+export function post(intent) {
+  try {
+    rawSend(JSON.stringify(Object.assign({ id: nextRequestId() }, intent)));
+  } catch (error) {
+    return false;
+  }
+  return true;
+}
+
 function settle(event) {
   const entry = pending.get(event.id);
   if (!entry) return;

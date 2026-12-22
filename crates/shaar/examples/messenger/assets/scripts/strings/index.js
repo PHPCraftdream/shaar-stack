@@ -30,7 +30,6 @@ export const CONTACT_STATE_KEYS = {
 
 export const MESSAGE_STATE_KEYS = {
   'queued': 'state.message.queued',
-  'sent': 'state.message.sent',
   'delivered': 'state.message.delivered',
   'read': 'state.message.read',
   'failed': 'state.message.failed',
@@ -67,6 +66,9 @@ export const ERROR_KEYS = {
   'unknown_contact': 'error.unknown_contact',
   'address_busy': 'error.address_busy',
   'contact_busy': 'error.contact_busy',
+  'duplicate_contact': 'error.duplicate_contact',
+  'contact_not_accepted': 'error.contact_not_accepted',
+  'start_failed': 'error.start_failed',
   'invalid_share_code': 'error.invalid_share_code',
   'dialog_cancelled': 'error.dialog_cancelled',
   'no_qr_code': 'error.no_qr_code',

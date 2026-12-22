@@ -3,10 +3,10 @@
 use crate::bridge::{
     Action, AddressId, AddressState, AddressView, AddressesView, Command, ContactId, ContactState,
     ContactView, ContactsView, ConversationPage, DisplayName, ErrorCode, Event, EventBody,
-    Fingerprint, Grouping, MessageDirection, MessageId, MessageState, MessageText, MessageView,
-    RequestId, RotationGroupView, RotationPreviewView, RotationTargetCode, RotationWarning,
-    ShareCodeText, ShareCodeView, ShareImportedView, decode_command, decode_event, encode_command,
-    encode_event, escape_for_script,
+    Fingerprint, Grouping, MessageDirection, MessageId, MessageState, MessageStateView,
+    MessageText, MessageView, RequestId, RotationGroupView, RotationPreviewView,
+    RotationTargetCode, RotationWarning, ShareCodeText, ShareCodeView, ShareImportedView,
+    decode_command, decode_event, encode_command, encode_event, escape_for_script,
 };
 
 fn request_id() -> RequestId {
@@ -207,6 +207,17 @@ fn round_trips_every_command_byte_exact() {
         (
             Command {
                 request_id: request_id(),
+                action: Action::ConversationRead {
+                    address_id: address_id(),
+                    contact_id: contact_id(),
+                    message_id: message_id(),
+                },
+            },
+            r#"{"id":"r1","cmd":"conversation_read","address_id":"a1","contact_id":"c1","message_id":"00112233445566778899aabbccddeeff"}"#,
+        ),
+        (
+            Command {
+                request_id: request_id(),
                 action: Action::SendText {
                     address_id: address_id(),
                     contact_id: contact_id(),
@@ -308,12 +319,21 @@ fn round_trips_every_event_byte_exact() {
                         id: MessageId::new("m1").unwrap(),
                         direction: MessageDirection::Outgoing,
                         text: MessageText::new("hello").unwrap(),
-                        state: MessageState::Sent,
+                        state: MessageState::Delivered,
                     }],
                     has_more: false,
                 }),
             ),
-            r#"{"id":"r1","type":"conversation","address_id":"a1","contact_id":"c1","messages":[{"id":"m1","direction":"outgoing","text":"hello","state":"sent"}],"has_more":false}"#,
+            r#"{"id":"r1","type":"conversation","address_id":"a1","contact_id":"c1","messages":[{"id":"m1","direction":"outgoing","text":"hello","state":"delivered"}],"has_more":false}"#,
+        ),
+        (
+            Event::push(EventBody::MessageState(MessageStateView {
+                address_id: address_id(),
+                contact_id: contact_id(),
+                message_id: message_id(),
+                state: MessageState::Read,
+            })),
+            r#"{"type":"message_state","address_id":"a1","contact_id":"c1","message_id":"00112233445566778899aabbccddeeff","state":"read"}"#,
         ),
         (
             Event::answer(
@@ -367,6 +387,53 @@ fn round_trips_every_event_byte_exact() {
         assert_eq!(encoded, expected);
         assert_eq!(decode_event(expected).unwrap(), event);
         assert_eq!(decode_event(&encoded).unwrap(), event);
+    }
+}
+
+#[test]
+fn round_trips_every_message_state_of_the_update_event() {
+    let states = [
+        (MessageState::Queued, "queued"),
+        (MessageState::Delivered, "delivered"),
+        (MessageState::Read, "read"),
+        (MessageState::Failed, "failed"),
+    ];
+    for (state, code) in states {
+        let event = Event::answer(
+            request_id(),
+            EventBody::MessageState(MessageStateView {
+                address_id: address_id(),
+                contact_id: contact_id(),
+                message_id: message_id(),
+                state,
+            }),
+        );
+        let expected = format!(
+            r#"{{"id":"r1","type":"message_state","address_id":"a1","contact_id":"c1","message_id":"00112233445566778899aabbccddeeff","state":"{code}"}}"#
+        );
+        assert_eq!(encode_event(&event).unwrap(), expected);
+        assert_eq!(decode_event(&expected).unwrap(), event);
+    }
+}
+
+#[test]
+fn round_trips_the_codes_of_the_runtime() {
+    let codes = [
+        (ErrorCode::DuplicateContact, "duplicate_contact"),
+        (ErrorCode::ContactNotAccepted, "contact_not_accepted"),
+        (ErrorCode::StartFailed, "start_failed"),
+    ];
+    for (code, text) in codes {
+        let answered = format!(r#"{{"id":"r1","type":"error","code":"{text}"}}"#);
+        let pushed = format!(r#"{{"type":"error","code":"{text}"}}"#);
+        let cases = [
+            (Event::answer_error(request_id(), code), answered),
+            (Event::push_error(code), pushed),
+        ];
+        for (event, expected) in cases {
+            assert_eq!(encode_event(&event).unwrap(), expected);
+            assert_eq!(decode_event(&expected).unwrap(), event);
+        }
     }
 }
 

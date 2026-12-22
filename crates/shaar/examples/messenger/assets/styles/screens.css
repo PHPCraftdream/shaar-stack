@@ -80,7 +80,7 @@
 .message-state { white-space: nowrap; }
 .message[data-state="failed"] .message-state { color: var(--danger); }
 .message[data-state="read"] .message-state, .message[data-state="delivered"] .message-state { color: var(--ok-text); }
-.message[data-state="queued"] .message-state, .message[data-state="sent"] .message-state { color: var(--warn-text); }
+.message[data-state="queued"] .message-state { color: var(--warn-text); }
 .bubble {
   padding-block: 0.5rem;
   padding-inline: 0.75rem;

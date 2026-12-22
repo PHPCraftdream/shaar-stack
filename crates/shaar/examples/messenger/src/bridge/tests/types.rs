@@ -3,9 +3,10 @@
 use crate::bridge::{
     Action, AddressId, AddressState, AddressView, AddressesView, Command, ContactId, ContactState,
     ContactView, ContactsView, ConversationPage, DisplayName, ErrorCode, Event, EventBody,
-    Fingerprint, Grouping, MessageDirection, MessageId, MessageState, MessageText, MessageView,
-    RequestId, RotationGroupView, RotationPreviewView, RotationTargetCode, RotationWarning,
-    ShareCodeText, ShareCodeView, ShareImportedView, encode_command, encode_event,
+    Fingerprint, Grouping, MessageDirection, MessageId, MessageState, MessageStateView,
+    MessageText, MessageView, RequestId, RotationGroupView, RotationPreviewView,
+    RotationTargetCode, RotationWarning, ShareCodeText, ShareCodeView, ShareImportedView,
+    encode_command, encode_event,
 };
 
 const SECRET_TYPES: &[&str] = &[
@@ -100,7 +101,6 @@ fn touch_message_direction(direction: MessageDirection) -> &'static str {
 fn touch_message_state(state: MessageState) -> &'static str {
     match state {
         MessageState::Queued
-        | MessageState::Sent
         | MessageState::Delivered
         | MessageState::Read
         | MessageState::Failed => state.as_str(),
@@ -138,6 +138,9 @@ fn touch_error_code(code: ErrorCode) -> &'static str {
         | ErrorCode::UnknownContact
         | ErrorCode::AddressBusy
         | ErrorCode::ContactBusy
+        | ErrorCode::DuplicateContact
+        | ErrorCode::ContactNotAccepted
+        | ErrorCode::StartFailed
         | ErrorCode::InvalidShareCode
         | ErrorCode::DialogCancelled
         | ErrorCode::NoQrCode
@@ -174,6 +177,7 @@ fn touch_action(action: &Action) -> &'static str {
         | Action::ContactAccept { .. }
         | Action::ContactBlock { .. }
         | Action::ContactRemove { .. }
+        | Action::ConversationRead { .. }
         | Action::SendText { .. }
         | Action::RotationPreview { .. } => "action",
     }
@@ -184,6 +188,7 @@ fn touch_event_body(body: &EventBody) -> &'static str {
         EventBody::Addresses(_)
         | EventBody::Contacts(_)
         | EventBody::Conversation(_)
+        | EventBody::MessageState(_)
         | EventBody::RotationPreview(_)
         | EventBody::ShareCode(_)
         | EventBody::ShareImported(_)
@@ -264,7 +269,6 @@ fn public_types_have_no_secret_fields_by_construction() {
     }
     let message_states = [
         MessageState::Queued,
-        MessageState::Sent,
         MessageState::Delivered,
         MessageState::Read,
         MessageState::Failed,
@@ -300,6 +304,9 @@ fn public_types_have_no_secret_fields_by_construction() {
         ErrorCode::UnknownContact,
         ErrorCode::AddressBusy,
         ErrorCode::ContactBusy,
+        ErrorCode::DuplicateContact,
+        ErrorCode::ContactNotAccepted,
+        ErrorCode::StartFailed,
         ErrorCode::InvalidShareCode,
         ErrorCode::DialogCancelled,
         ErrorCode::NoQrCode,
@@ -384,6 +391,11 @@ fn public_types_have_no_secret_fields_by_construction() {
             address_id: address_id.clone(),
             contact_id: contact_id.clone(),
         },
+        Action::ConversationRead {
+            address_id: address_id.clone(),
+            contact_id: contact_id.clone(),
+            message_id: sent_id.clone(),
+        },
         Action::SendText {
             address_id: address_id.clone(),
             contact_id: contact_id.clone(),
@@ -429,13 +441,19 @@ fn public_types_have_no_secret_fields_by_construction() {
         id: message_id.clone(),
         direction: MessageDirection::Outgoing,
         text: message_text,
-        state: MessageState::Sent,
+        state: MessageState::Delivered,
     };
     let page = ConversationPage {
         address_id: address_id.clone(),
         contact_id: contact_id.clone(),
         messages: vec![message],
         has_more: false,
+    };
+    let message_state = MessageStateView {
+        address_id: address_id.clone(),
+        contact_id: contact_id.clone(),
+        message_id: message_id.clone(),
+        state: MessageState::Read,
     };
     let group = RotationGroupView {
         target: RotationTargetCode::Fresh,
@@ -463,6 +481,7 @@ fn public_types_have_no_secret_fields_by_construction() {
         Event::answer(request_id.clone(), EventBody::Addresses(addresses)),
         Event::push(EventBody::Contacts(contacts)),
         Event::answer(request_id.clone(), EventBody::Conversation(page)),
+        Event::push(EventBody::MessageState(message_state)),
         Event::push(EventBody::RotationPreview(preview)),
         Event::answer(request_id.clone(), EventBody::ShareCode(share_code_view)),
         Event::push(EventBody::ShareImported(share_imported_view)),

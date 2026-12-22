@@ -369,12 +369,11 @@ closed_code_enum! {
 }
 
 closed_code_enum! {
-    /// The delivery state of one message.
+    /// The delivery state of one message. It never moves back from `read` to
+    /// `delivered`, or from either to `queued` or `failed`.
     pub enum MessageState {
-        /// Kept in the local outbox.
+        /// Kept in the local outbox until the peer acknowledges it, written or not.
         Queued => "queued",
-        /// Handed to the transport.
-        Sent => "sent",
         /// Acknowledged by the peer.
         Delivered => "delivered",
         /// Read by the peer.
@@ -470,6 +469,19 @@ pub struct ConversationPage {
     pub messages: Vec<MessageView>,
     /// Whether older messages remain.
     pub has_more: bool,
+}
+
+/// The new state of one message. A page that does not hold the message ignores it.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct MessageStateView {
+    /// The address of the conversation.
+    pub address_id: AddressId,
+    /// The contact of the conversation.
+    pub contact_id: ContactId,
+    /// The message.
+    pub message_id: MessageId,
+    /// Its delivery state.
+    pub state: MessageState,
 }
 
 /// One group of a rotation preview.
