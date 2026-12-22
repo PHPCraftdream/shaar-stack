@@ -1,14 +1,14 @@
 use std::time::Duration;
 
 use shaar::identity::Identity;
-use shaar::{Framed, PeerKey};
+use shaar::{FrameReader, FrameWriter, Framed, PeerKey};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use crate::core::DisplayName;
 use crate::core::proto::{
     Conversation, ConversationError, ConversationEvent, DriverCommand, Frame, MAX_FRAME_BYTES,
-    MessageId, MessageText, SessionEnd, TimestampHint, drive,
+    Hello, IdentityCard, MessageId, MessageText, SessionEnd, TextMessage, TimestampHint, drive,
 };
 
 const WAIT: Duration = Duration::from_secs(20);
@@ -306,4 +306,72 @@ async fn refused_commands_are_reported_and_the_session_keeps_delivering() {
     })
     .await
     .expect("refused-command session finishes inside the timeout");
+}
+
+/// The peer does not read, so our Bye waits behind a long text; the frames the peer
+/// sends meanwhile are dropped and do not turn the ordinary end into an error.
+#[tokio::test]
+async fn bye_with_peer_frames_in_flight_ends_closed() {
+    timeout(WAIT, async {
+        let id_a = identity(*b"pDrE", 5);
+        let id_b = identity(*b"pDrF", 6);
+        let mut a = Conversation::new(&id_a, display("Ada"), PeerKey::of(&id_b));
+        a.enqueue_text(id(0), time(), text(&long_text(b'A', 0)))
+            .expect("one text fits");
+
+        let (stream_a, stream_b) = tokio::io::duplex(1024);
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(CHANNEL);
+        let (evt_tx, mut evt_rx) = mpsc::channel(CHANNEL);
+        let task = tokio::spawn(async move {
+            let result = drive(&mut a, stream_a, &mut cmd_rx, &evt_tx).await;
+            (a, result)
+        });
+        let (read_b, write_b) = tokio::io::split(stream_b);
+        let mut writer = FrameWriter::with_max(write_b, MAX_FRAME_BYTES);
+        let card = IdentityCard::new(&id_b, PeerKey::of(&id_a));
+        let hello = Frame::Hello(Hello::new(display("Bob"), card));
+        writer
+            .send(&hello.encode().expect("hello encodes"))
+            .await
+            .expect("hello is written");
+        assert!(matches!(
+            evt_rx.recv().await,
+            Some(ConversationEvent::PeerHello(_))
+        ));
+
+        cmd_tx
+            .send(DriverCommand::Bye)
+            .await
+            .expect("command channel stays open");
+        while cmd_tx.capacity() < CHANNEL {
+            tokio::task::yield_now().await;
+        }
+        for index in 0..3 {
+            let message = TextMessage::new(
+                id(u16::try_from(index).expect("index fits")),
+                time(),
+                text(&long_text(b'B', index)),
+            );
+            writer
+                .send(&Frame::Text(message).encode().expect("text encodes"))
+                .await
+                .expect("the leaving side still reads");
+        }
+
+        let mut reader = FrameReader::with_max(read_b, MAX_FRAME_BYTES);
+        let mut inbound = Vec::new();
+        let mut last = None;
+        while reader.recv_into(&mut inbound).await.expect("whole frames") {
+            last = Frame::decode(&inbound).expect("frame decodes");
+        }
+        assert_eq!(last, Some(Frame::Bye));
+        let (_, result) = task.await.expect("driver task does not panic");
+        assert!(
+            matches!(&result, Ok(SessionEnd::Closed)),
+            "driver ended with Closed: {result:?}"
+        );
+        assert!(evt_rx.recv().await.is_none(), "no event after Bye");
+    })
+    .await
+    .expect("the leaving session finishes inside the timeout");
 }

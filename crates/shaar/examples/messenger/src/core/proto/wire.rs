@@ -26,8 +26,6 @@ pub const CARD_BYTES: usize = 32 + 64;
 
 const FRAME_HEADER_BYTES: usize = 2;
 const TEXT_PREFIX_BYTES: usize = MESSAGE_ID_BYTES + 8 + 2;
-/// Length of the outer big-endian length prefix used by `Framed`-compatible streams.
-pub(crate) const FRAMED_PREFIX_BYTES: usize = 4;
 /// Largest encoded frame: a Text frame with the maximum text.
 pub const MAX_FRAME_BYTES: usize = FRAME_HEADER_BYTES + TEXT_PREFIX_BYTES + TEXT_MAX_BYTES;
 
@@ -343,24 +341,6 @@ impl Frame {
     /// Appends the encoded frame to `out` after clearing it.
     pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), ProtocolError> {
         out.clear();
-        self.encode_body_into(out)
-    }
-
-    /// Encodes one outer framed message: 4-byte big-endian length then the frame payload.
-    pub(crate) fn encode_framed_into(&self, out: &mut Vec<u8>) -> Result<(), ProtocolError> {
-        out.clear();
-        out.extend_from_slice(&[0u8; FRAMED_PREFIX_BYTES]);
-        self.encode_body_into(out)?;
-        let payload_len = out.len().saturating_sub(FRAMED_PREFIX_BYTES);
-        if payload_len > MAX_FRAME_BYTES {
-            return Err(ProtocolError::FrameTooLarge);
-        }
-        let length = u32::try_from(payload_len).map_err(|_| ProtocolError::FrameTooLarge)?;
-        out[..FRAMED_PREFIX_BYTES].copy_from_slice(&length.to_be_bytes());
-        Ok(())
-    }
-
-    fn encode_body_into(&self, out: &mut Vec<u8>) -> Result<(), ProtocolError> {
         match self {
             Self::Hello(hello) => {
                 let name = hello.display_name.as_str();

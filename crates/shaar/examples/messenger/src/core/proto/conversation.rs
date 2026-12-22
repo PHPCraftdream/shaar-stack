@@ -16,8 +16,14 @@ pub const MAX_OUTBOX_MESSAGES: usize = 256;
 pub const MAX_OUTBOX_BYTES: usize = 1024 * 1024;
 /// Bounded window of message ids remembered for duplicate suppression.
 pub const DEDUP_WINDOW: usize = 512;
-/// Bound on queued control frames (Hello, acks and Bye) awaiting the driver.
-pub const MAX_PENDING_CONTROL: usize = DEDUP_WINDOW + 2;
+/// Control frames that one peer outbox can cause: Received and Read for each resent text.
+const PEER_CONTROL_RESERVE: usize = 2 * MAX_OUTBOX_MESSAGES;
+/// Queued control frames up to which the application's own Read marks are taken: Hello,
+/// the Read replay of a reconnect and 256 new marks.
+const MARK_READ_LIMIT: usize = 1 + DEDUP_WINDOW + 256;
+/// Bound on queued control frames (Hello, acks and Bye) awaiting the driver. A peer that
+/// keeps its own outbox bound can never reach it, however slowly this side writes.
+pub const MAX_PENDING_CONTROL: usize = MARK_READ_LIMIT + PEER_CONTROL_RESERVE;
 
 /// The conversation lifecycle.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -253,7 +259,7 @@ impl Conversation {
         if self.seen[index].read {
             return Ok(());
         }
-        if self.control.len() >= MAX_PENDING_CONTROL {
+        if self.control.len() >= MARK_READ_LIMIT {
             return Err(ConversationError::Backpressure);
         }
         self.seen[index].read = true;

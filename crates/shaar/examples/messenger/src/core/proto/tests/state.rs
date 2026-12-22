@@ -219,7 +219,7 @@ fn pending_control_backpressure_is_typed_and_recoverable() {
             IdentityCard::new(&peer, local_key)
         )))
     );
-    assert_eq!(MAX_PENDING_CONTROL, DEDUP_WINDOW + 2);
+    assert_eq!(MAX_PENDING_CONTROL, 1 + 512 + 256 + 2 * 256);
     let accepted = MAX_PENDING_CONTROL - 1;
     for n in 0..accepted {
         let frame = text_frame(id(u16::try_from(n).expect("test id fits")), "x");
@@ -366,3 +366,43 @@ fn foreign_cards_end_the_conversation_without_event() {
     assert_eq!(accepted.state(), ConversationState::Active);
 }
 
+
+/// 512 read texts are replayed after a reconnect while the peer resends a full outbox of
+/// 256 already read ones: 1 + 512 + 2 * 256 = 1025 control frames before the first write.
+#[test]
+fn an_honest_peer_never_exhausts_the_control_queue() {
+    let local = identity(*b"pStP", 16);
+    let peer = identity(*b"pStQ", 17);
+    let local_key = PeerKey::of(&local);
+    let mut conversation = Conversation::new(&local, display("Ada"), PeerKey::of(&peer));
+    let number = |n: usize| id(u16::try_from(n).expect("test id fits"));
+    conversation.connect().expect("first connect");
+    conversation
+        .receive(hello_frame(&peer, local_key))
+        .expect("first hello");
+    for n in 0..DEDUP_WINDOW {
+        conversation
+            .receive(text_frame(number(n), "x"))
+            .expect("text is delivered");
+        while conversation.next_outbound().is_some() {}
+        conversation.mark_read(number(n)).expect("text is read");
+    }
+    conversation.disconnect();
+
+    conversation.connect().expect("second connect");
+    conversation
+        .receive(hello_frame(&peer, local_key))
+        .expect("second hello");
+    for n in DEDUP_WINDOW - MAX_OUTBOX_MESSAGES..DEDUP_WINDOW {
+        assert_eq!(
+            conversation.receive(text_frame(number(n), "x")),
+            Ok(None),
+            "a resent text is acknowledged, not refused"
+        );
+    }
+    let mut queued = 0usize;
+    while conversation.next_outbound().is_some() {
+        queued += 1;
+    }
+    assert_eq!(queued, 1025);
+}
