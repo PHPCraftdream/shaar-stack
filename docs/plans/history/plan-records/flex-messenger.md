@@ -117,8 +117,8 @@ record per live address; redirecting contacts per address 64/256; contacts per r
   sessions running; registration happens only at the single ingress under the same lock as removal, so whoever takes
   the lock second decides and a parked or resumed hit session of a removed key never comes back. All three calls work
   while `Paused` and return `Closed` after `Stopping` or `Stopped`. Two limits remain: on a Server with a network, a
-  key added at run time is served over native QUIC only until a restart; a removed key keeps its start-time punch
-  worker and Yggdrasil binding until the Server stops [security review].
+  new key added at run time is served over native QUIC only until a restart; a removed key keeps its start-time punch
+  worker and Yggdrasil binding until the Server stops, so allowing it again uses them [security review].
   L3c-1a (written, not yet run) lifts the composed limit from 16 to 256 allowed keys and gives punch, Yggdrasil and the
   relay carrier to 16 fallback places; a key without a place has native QUIC and the control channel only, and a punch
   or Yggdrasil dial of it times out without a typed refusal. A host that prepares a new address should therefore put
