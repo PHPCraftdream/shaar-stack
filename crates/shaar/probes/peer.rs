@@ -45,8 +45,10 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
     if text.is_empty() || !text.len().is_multiple_of(2) || text.len() > 2 * MAX_PAYLOAD {
         return None;
     }
-    text.chunks_exact(2)
-        .map(|pair| Some((nibble(pair[0])? << 4) | nibble(pair[1])?))
+    let (pairs, _) = text.as_chunks::<2>();
+    pairs
+        .iter()
+        .map(|&[high, low]| Some((nibble(high)? << 4) | nibble(low)?))
         .collect()
 }
 
