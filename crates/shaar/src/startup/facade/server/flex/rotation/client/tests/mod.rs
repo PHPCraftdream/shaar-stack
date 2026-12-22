@@ -22,6 +22,7 @@ use crate::{
 
 mod hostile;
 mod peer;
+mod seams;
 mod verify;
 
 fn cl_identity(tag: u8) -> Identity {

@@ -199,16 +199,20 @@ impl Desk {
         }
     }
 
-    /// A proof made now for `contact`, never valid beyond the window.
+    /// A proof made now for `contact`. An offer is proven only before its window ends and
+    /// never beyond it; a moved contact at any time, so that one which lost the answer
+    /// learns its target again.
     fn prove(&self, contact: PeerKey) -> Answer {
-        let Some((offer, _)) = self.contacts.rotation_of(&contact) else {
+        let Some((offer, phase)) = self.contacts.rotation_of(&contact) else {
             return Answer::NoRotation;
         };
         let now = (self.clock)();
-        if now >= offer.window_end {
-            return Answer::WindowClosed;
-        }
-        let not_after = now.saturating_add(self.validity).min(offer.window_end);
+        let whole = now.saturating_add(self.validity);
+        let not_after = match phase {
+            RotationPhase::Moved => whole,
+            RotationPhase::Offered if now >= offer.window_end => return Answer::WindowClosed,
+            RotationPhase::Offered => whole.min(offer.window_end),
+        };
         let proof =
             self.identity
                 .rotate_to(&offer.target, &contact, offer.rotation_id, now, not_after);

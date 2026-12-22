@@ -224,10 +224,44 @@ async fn a_confirmed_acceptance_moves_the_contact_and_a_resend_runs_no_hook() {
         assert_eq!(fixture.accept(A, &current).await, Answer::Accepted);
     }
     assert!(runs.try_recv().is_err(), "a resend runs no hook");
-    fixture.at(NOW + 59);
-    assert_eq!(fixture.proof(A).await.new(), key(TARGET));
-    fixture.at(NOW + 60);
-    assert_eq!(fixture.ask(A).await, Answer::WindowClosed);
+}
+
+#[tokio::test]
+async fn a_moved_contact_is_proven_after_the_window_and_an_offered_one_is_not() {
+    let (hook, mut runs) = held_hook();
+    let fixture = Fixture::new(hook);
+    let current = offer(1, key(TARGET), NOW + 60);
+    fixture.offer(A, current);
+    fixture.offer(B, current);
+    let answer = fixture.confirm(A, &current, &mut runs, true).await;
+    assert_eq!(answer, Answer::Accepted);
+    for now in [NOW + 59, NOW + 60, NOW + 10_000] {
+        fixture.at(now);
+        let proof = fixture.proof(A).await;
+        assert_eq!(proof.verify(now, &key(SERVER), &key(A)), Ok(()));
+        assert_eq!((proof.new(), proof.rotation_id()), (key(TARGET), [1; 16]));
+        assert_eq!(
+            (proof.issued_at(), proof.not_after()),
+            (now, now + 300),
+            "the normal validity, no clamp to the window"
+        );
+    }
+    for now in [NOW + 60, NOW + 10_000] {
+        fixture.at(now);
+        assert_eq!(fixture.ask(B).await, Answer::WindowClosed);
+    }
+
+    // A move restored after a restart, its window long over.
+    let restored = offer(2, key(SECOND), NOW - HOUR);
+    fixture
+        .table
+        .restore_rotation(key(B), restored, RotationPhase::Moved, NOW)
+        .expect("restored");
+    fixture.at(NOW);
+    let proof = fixture.proof(B).await;
+    assert_eq!(proof.verify(NOW, &key(SERVER), &key(B)), Ok(()));
+    assert_eq!((proof.new(), proof.rotation_id()), (key(SECOND), [2; 16]));
+    assert_eq!(proof.not_after(), NOW + 300);
 }
 
 /// The answer and the state after an acceptance whose hook is `hook`.

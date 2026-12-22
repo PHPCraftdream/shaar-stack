@@ -11,7 +11,8 @@ use super::desk::unix_now;
 impl ServerControl {
     /// Offers `offer` to the Active allowed key `contact`. From then on the contact's
     /// control request gets a fresh proof bound to it until `offer.window_end`, while its
-    /// data sessions on this key go on and new ones are admitted.
+    /// data sessions on this key go on and new ones are admitted. Once it moved, it gets
+    /// that proof at any time.
     ///
     /// The same id and target again is `Ok` and takes the new window end. Another id or
     /// target replaces an offer that is not accepted; while an acceptance is being

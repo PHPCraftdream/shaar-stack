@@ -48,7 +48,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use super::Server;
@@ -69,6 +69,11 @@ use iroh_base::EndpointId;
 /// The limit is checked when a destination is first registered, before its
 /// Client is built or started, so reaching it performs no network I/O.
 pub const MAX_PEERS: usize = 16;
+
+/// The most rotation requests of one Peer that run at once; a further one waits. Each
+/// holds at most one connection, so a sweep over many contacts leaves the connections of
+/// the Server's endpoint to its sessions.
+const ROTATION_REQUESTS: usize = 4;
 
 /// Why a [`Peer`] refused a connect or could not resolve a key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -180,6 +185,8 @@ pub struct Peer {
     failure: Option<SdkError>,
     /// The index of the next lane to take from `Lanes::order`.
     next: usize,
+    /// The [`ROTATION_REQUESTS`] slots of the rotation requests.
+    rotation_slots: Semaphore,
 }
 
 impl fmt::Debug for Peer {
@@ -214,6 +221,7 @@ impl Peer {
             cursor: None,
             failure: None,
             next: 0,
+            rotation_slots: Semaphore::new(ROTATION_REQUESTS),
         })
     }
 
@@ -422,6 +430,11 @@ impl Peer {
     /// The identity this Peer dials and signs with.
     pub(in crate::startup::facade) fn identity(&self) -> &Identity {
         &self.identity
+    }
+
+    /// The slots one rotation request takes one of while it runs.
+    pub(in crate::startup::facade) fn rotation_slots(&self) -> &Semaphore {
+        &self.rotation_slots
     }
 
     /// Asks the Server and every destination Client to stop, synchronously and

@@ -17,13 +17,13 @@ use super::desk::{MAX_PROOF_VALIDITY, acceptance_message, unix_now};
 use super::{KeyRotationProof, RotationError};
 use crate::identity::{Identity, PeerKey};
 use crate::network::{
-    Acceptance, Allowlist, Answer, Endpoint, FailureKind, Limits, NativeDial, NetworkError,
-    Request, RotationOffer,
+    Acceptance, Allowlist, Answer, Endpoint, FailureKind, Limits, NetworkError, Request,
+    RotationOffer,
 };
 use crate::startup::facade::server::peer::Route;
 use crate::startup::facade::{Peer, PeerError, PeerTarget, SdkError};
 
-/// Most attempts of one request that a Server refuses for capacity.
+/// Most attempts of one request that [`refused_for_now`] lets through again.
 const ATTEMPTS: u32 = 4;
 /// The first pause between attempts, doubled each time: 1.4 s in all, longer than the
 /// second for which a Server holds the slot of an answered connection.
@@ -32,8 +32,9 @@ const BACKOFF: Duration = Duration::from_millis(200);
 const EXCHANGE_BOUND: Duration = Duration::from_secs(20);
 /// The bound of one candidate address of a key-only destination.
 const CANDIDATE_BOUND: Duration = Duration::from_secs(10);
-/// The longest wait for the drain of a direct request's own socket.
-const CLOSE_BOUND: Duration = Duration::from_secs(2);
+/// The longest wait for the drain of a direct request's own socket: more than the 3 s
+/// that iroh grants a closing endpoint, which a shorter wait would cut and log as an error.
+const CLOSE_BOUND: Duration = Duration::from_secs(5);
 
 /// What the old key answered when asked whether it moved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,7 +43,7 @@ pub enum RotationNotice {
     NotOffered,
     /// It offers a move whose proof passed every check; accepting is the program's choice.
     Offered(VerifiedRotation),
-    /// It offered a move whose window has ended.
+    /// It offered a move whose window ended before this contact accepted it.
     WindowClosed,
 }
 
@@ -87,8 +88,8 @@ impl fmt::Debug for VerifiedRotation {
     }
 }
 
-/// Why a rotation was not offered or not accepted; the program keeps the old key.
-/// No variant carries a key.
+/// Why a rotation was not offered or not accepted: no move was confirmed to this call,
+/// so the program keeps the old key. No variant carries a key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RotationFailure {
@@ -104,7 +105,7 @@ pub enum RotationFailure {
     NoRotation,
     /// The offer was replaced or withdrawn; ask again.
     Stale,
-    /// The old key refused the request.
+    /// The old key refused the request. After a slow confirmation this is not final.
     Refused,
     /// The window of the offer has ended.
     WindowClosed,
@@ -139,16 +140,24 @@ impl Peer {
     /// it moved. The TLS peer is pinned to `old.key()`, and an offer is returned only
     /// after its proof passed every check: issued by that key, for this Peer's key,
     /// non-zero rotation id, a target that is neither of the two, a valid signature,
-    /// inside its time window (300 s of clock skew) and valid for at most one hour.
-    /// Nothing is accepted or stored.
+    /// issued at most 300 s ahead of this clock, not past its `not_after` (that end has
+    /// no tolerance) and valid for at most one hour. Nothing is accepted or stored. A
+    /// contact that already moved is offered its target again, also after the window.
+    ///
+    /// The SDK cannot know whose key the target is. The program must refuse, or ask the
+    /// user about, a target that is another contact's key or one of its own addresses:
+    /// messages meant for one contact would reach another.
     ///
     /// A key-only `old` needs a composed Peer and is dialed natively, as
     /// [`Peer::connect`] does. A failed check is `SdkError::Rotation`; a failure to ask
     /// is `SdkError::Network`, `Peer` or `Closed`.
     ///
-    /// Bounds: the lookup of a key-only destination 30 s, the request 20 s with up to
-    /// four attempts while the Server is at capacity, a Direct socket 20 s to bind and
-    /// 2 s to close.
+    /// Bounds: the lookup of a key-only destination 30 s, the request 20 s, a Direct
+    /// socket 20 s to bind and 5 s to close. The request is attempted up to four times,
+    /// and again only after the Server's capacity close (it holds one control connection
+    /// per contact and four in all) or a connection that closed under it. At most four
+    /// rotation requests of one Peer run at once; a further one waits for its turn, and
+    /// that wait is outside these bounds.
     /// cancel-safe: a dropped call changes nothing and leaves nothing running; the old
     /// address may keep this contact's control slot for a few seconds.
     pub async fn ask_rotation(&self, old: PeerTarget) -> Result<RotationNotice, SdkError> {
@@ -164,17 +173,25 @@ impl Peer {
         }
     }
 
-    /// Accepts `offer`: first proves that `target` is reachable under the offered key
-    /// and admits this Peer (a control request to it, no data session and no
-    /// application handler), then sends the signed acceptance to `old`. `Ok` means the
-    /// old address answered that the contact moved. Declining needs no call.
+    /// Accepts `offer`: first asks `target` over the control channel, then sends the
+    /// signed acceptance to `old`. `Ok` means the old address answered that the contact
+    /// moved. Declining needs no call.
+    ///
+    /// The first step shows that `target` answers under the offered key and admits this
+    /// Peer to its control channel; it takes no data session and reaches no application
+    /// handler. It does not show data admission: the target may have no free session
+    /// slot, or still hold this contact as moved. To move back to such an address, its
+    /// owner must first remove the contact's key there and allow it again.
+    ///
+    /// Record `offer.target()` before this call, and try it if `old` later refuses
+    /// data: the answer can be lost after the move was recorded, and `Refused` after a
+    /// slow confirmation is not final.
     ///
     /// `old` and `target` must name the keys of the offer, and the offer must have
-    /// been verified by a Peer with this key (`RotationFailure::OtherKeys`). Every
-    /// `RotationFailure` means: keep the old key. After any other error the
-    /// acceptance may or may not have been recorded; calling again with the same
-    /// offer is safe. The old address decides about the window: a repeat of a recorded
-    /// acceptance succeeds after it.
+    /// been verified by a Peer with this key (`RotationFailure::OtherKeys`). After an
+    /// error that is no `RotationFailure` the acceptance may or may not have been
+    /// recorded; calling again with the same offer is safe. The old address decides
+    /// about the window: a repeat of a recorded acceptance succeeds after it.
     ///
     /// Bounds: as for [`Peer::ask_rotation`], once for `target` and once for `old`.
     /// cancel-safe: NO — a dropped call leaves nothing running, but an acceptance
@@ -218,18 +235,27 @@ impl Peer {
         Err(failure.into())
     }
 
-    /// One control request to `peer` along `route`.
+    /// One control request to `peer` along `route`, in one of the Peer's rotation slots.
     async fn request(
         &self,
         peer: PeerKey,
         route: &Route,
         request: &Request,
     ) -> Result<Answer, SdkError> {
+        // The slots are never closed.
+        let Ok(_slot) = self.rotation_slots().acquire().await else {
+            return Err(SdkError::Closed);
+        };
         let answer = match route {
             Route::Direct(address) => {
                 from_own_socket(self.identity(), peer, *address, request).await
             }
-            Route::Native(dial, addresses) => walk(dial, addresses, peer, request).await,
+            Route::Native(dial, addresses) => {
+                walk(addresses, |address| {
+                    persist(move || dial.control_exchange(peer, address, request))
+                })
+                .await
+            }
         };
         answer.map_err(SdkError::Network)
     }
@@ -290,22 +316,23 @@ async fn from_own_socket(
         .await
         .map_err(|_| NetworkError::Deadline)??;
     let dial = endpoint.dial_handle();
-    let answer = timeout(EXCHANGE_BOUND, persist(&dial, peer, address, request)).await;
+    let sent = persist(|| dial.control_exchange(peer, address, request));
+    let answer = timeout(EXCHANGE_BOUND, sent).await;
     let _ = timeout(CLOSE_BOUND, endpoint.close()).await;
     answer.unwrap_or(Err(NetworkError::Deadline))
 }
 
-/// The record candidates in order from the Server's socket, as a key-only lane dials.
-async fn walk(
-    dial: &NativeDial,
-    addresses: &[SocketAddr],
-    peer: PeerKey,
-    request: &Request,
-) -> Result<Answer, NetworkError> {
+/// The record candidates in order, as a key-only lane dials them; `send` is the request
+/// to one candidate. [`CANDIDATE_BOUND`] each and [`EXCHANGE_BOUND`] in all.
+async fn walk<F, Fut>(addresses: &[SocketAddr], send: F) -> Result<Answer, NetworkError>
+where
+    F: Fn(SocketAddr) -> Fut,
+    Fut: Future<Output = Result<Answer, NetworkError>>,
+{
     let deadline = Instant::now() + EXCHANGE_BOUND;
     let mut failure = NetworkError::Closed;
     for &address in addresses {
-        let candidate = timeout(CANDIDATE_BOUND, persist(dial, peer, address, request));
+        let candidate = timeout(CANDIDATE_BOUND, send(address));
         let Ok(outcome) = timeout_at(deadline, candidate).await else {
             return Err(NetworkError::Deadline);
         };
@@ -319,18 +346,17 @@ async fn walk(
     Err(failure)
 }
 
-/// One exchange, again after a pause while the Server refuses for capacity: it holds
-/// one control connection per contact and a few in all. Every request is idempotent.
-async fn persist(
-    dial: &NativeDial,
-    peer: PeerKey,
-    address: SocketAddr,
-    request: &Request,
-) -> Result<Answer, NetworkError> {
+/// The exchange `send` makes, again after a pause while [`refused_for_now`]. Every
+/// request is idempotent.
+async fn persist<F, Fut>(send: F) -> Result<Answer, NetworkError>
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = Result<Answer, NetworkError>>,
+{
     let mut pause = BACKOFF;
     let mut attempt = 1;
     loop {
-        match dial.control_exchange(peer, address, request).await {
+        match send().await {
             Err(error) if attempt < ATTEMPTS && refused_for_now(error) => {
                 sleep(pause).await;
                 pause *= 2;
@@ -341,7 +367,9 @@ async fn persist(
     }
 }
 
-/// The shapes a capacity refusal of the control channel takes on the asking side.
+/// What is asked again: the shapes the Server's capacity close takes on the asking side,
+/// which a connection closed under the request shares. A connection refused before the
+/// handshake, a timeout and a denial are not among them.
 fn refused_for_now(error: NetworkError) -> bool {
     matches!(
         error,

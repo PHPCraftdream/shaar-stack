@@ -7,10 +7,66 @@ use super::*;
 use crate::network::{Acceptance, Allowlist, Endpoint, Limits, NetworkError, Request};
 use crate::startup::facade::PeerError;
 use crate::startup::facade::server::flex::rotation::desk::acceptance_message;
-use crate::{Domain, RotationFailure, RotationPhase};
+use crate::{Domain, RotationConfirm, RotationFailure, RotationPhase};
 
 fn failed(outcome: &Result<(), SdkError>, expected: RotationFailure) -> bool {
     matches!(outcome, Err(SdkError::Rotation(failure)) if *failure == expected)
+}
+
+/// A hook that counts its runs, reports each and returns once the test adds a permit.
+fn gated(
+    calls: Arc<AtomicUsize>,
+    release: Arc<Semaphore>,
+) -> (impl RotationConfirm, mpsc::UnboundedReceiver<()>) {
+    let (entered, runs) = mpsc::unbounded_channel();
+    let hook = move |_: PeerKey, _: RotationOffer| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        let _ = entered.send(());
+        let release = Arc::clone(&release);
+        async move { release.acquire().await.is_ok() }
+    };
+    (hook, runs)
+}
+
+/// Sends the acceptance of `current` for the contact `me` by hand and abandons it while
+/// the gated hook runs, so `old` records a move whose answer the contact never gets.
+async fn lose_an_acceptance(
+    old: &RunningServer,
+    me: u8,
+    current: &RotationOffer,
+    entered: &mut mpsc::UnboundedReceiver<()>,
+    release: &Semaphore,
+) {
+    let message = acceptance_message(current, &old.address(), &cl_key(me));
+    let request = Request::Accept(Acceptance {
+        rotation_id: current.rotation_id,
+        new: *current.target.as_bytes(),
+        signature: *cl_identity(me).sign(Domain::Control, &message).as_bytes(),
+    });
+    let endpoint = Endpoint::bind(
+        &cl_identity(me),
+        loopback(),
+        Allowlist::default(),
+        Limits::new(1).expect("the client limits are valid"),
+    )
+    .await
+    .expect("the client endpoint binds");
+    let dial = endpoint.dial_handle();
+    let address = old.local_addr().expect("a started Server is bound");
+    timeout(WAIT, async {
+        tokio::select! {
+            answer = persist(|| dial.control_exchange(old.address(), address, &request)) => {
+                panic!("answered while the hook was held: {answer:?}")
+            }
+            _ = entered.recv() => {}
+        }
+    })
+    .await
+    .expect("the hook starts in time");
+    release.add_permits(1);
+    timeout(WAIT, endpoint.close())
+        .await
+        .expect("the client endpoint closes in time");
 }
 
 #[tokio::test]
@@ -186,17 +242,7 @@ async fn a_lost_answer_is_repeated_without_a_second_confirmation() {
     const TARGET: u8 = 42;
     let calls = Arc::new(AtomicUsize::new(0));
     let release = Arc::new(Semaphore::new(0));
-    let (entered_tx, mut entered) = mpsc::unbounded_channel();
-    let hook = {
-        let calls = Arc::clone(&calls);
-        let release = Arc::clone(&release);
-        move |_: PeerKey, _: RotationOffer| {
-            calls.fetch_add(1, Ordering::SeqCst);
-            let _ = entered_tx.send(());
-            let release = Arc::clone(&release);
-            async move { release.acquire().await.is_ok() }
-        }
-    };
+    let (hook, mut entered) = gated(Arc::clone(&calls), Arc::clone(&release));
     let old = started(echo_server(OLD, &[ME]).rotation_confirm(hook)).await;
     let target = started(echo_server(TARGET, &[ME])).await;
     let me = peer_of(ME, OLD).await;
@@ -207,37 +253,7 @@ async fn a_lost_answer_is_repeated_without_a_second_confirmation() {
         .expect("offered");
     let rotation = offered(&me, at(&old)).await;
 
-    // The same acceptance by hand, abandoned while the hook runs: its answer is lost.
-    let message = acceptance_message(&current, &old.address(), &cl_key(ME));
-    let request = Request::Accept(Acceptance {
-        rotation_id: current.rotation_id,
-        new: *current.target.as_bytes(),
-        signature: *cl_identity(ME).sign(Domain::Control, &message).as_bytes(),
-    });
-    let endpoint = Endpoint::bind(
-        &cl_identity(ME),
-        loopback(),
-        Allowlist::default(),
-        Limits::new(1).expect("the client limits are valid"),
-    )
-    .await
-    .expect("the client endpoint binds");
-    let dial = endpoint.dial_handle();
-    let address = old.local_addr().expect("a started Server is bound");
-    timeout(WAIT, async {
-        tokio::select! {
-            answer = persist(&dial, old.address(), address, &request) => {
-                panic!("answered while the hook was held: {answer:?}")
-            }
-            _ = entered.recv() => {}
-        }
-    })
-    .await
-    .expect("the hook starts in time");
-    release.add_permits(1);
-    timeout(WAIT, endpoint.close())
-        .await
-        .expect("the client endpoint closes in time");
+    lose_an_acceptance(&old, ME, &current, &mut entered, &release).await;
 
     accept(&me, &rotation, at(&old), at(&target))
         .await
@@ -247,6 +263,56 @@ async fn a_lost_answer_is_repeated_without_a_second_confirmation() {
         control.rotation(&cl_key(ME)),
         Some((current, RotationPhase::Moved))
     );
+
+    stop_peer(me).await;
+    stop_server(old).await;
+    stop_server(target).await;
+}
+
+#[tokio::test]
+async fn a_move_whose_answer_was_lost_is_learned_again_after_the_window() {
+    const ME: u8 = 90;
+    const OLD: u8 = 91;
+    const TARGET: u8 = 92;
+    let first_calls = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(Semaphore::new(0));
+    let (hook, mut entered) = gated(Arc::clone(&first_calls), Arc::clone(&release));
+    let old = started(echo_server(OLD, &[ME]).rotation_confirm(hook)).await;
+    let target = started(echo_server(TARGET, &[ME])).await;
+    let me = peer_of(ME, OLD).await;
+    let current = offer(1, TARGET);
+    old.control()
+        .offer_rotation(cl_key(ME), current)
+        .expect("offered");
+    lose_an_acceptance(&old, ME, &current, &mut entered, &release).await;
+    assert_eq!(
+        first_calls.load(Ordering::SeqCst),
+        1,
+        "the move was recorded"
+    );
+    stop_server(old).await;
+
+    // The restart, after the window: the record is all that is left of the offer.
+    let recorded = RotationOffer {
+        window_end: unix_now() - 1,
+        ..current
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let restarted = echo_server(OLD, &[ME])
+        .rotation_confirm(counted(Arc::clone(&calls), true))
+        .restore_rotation(cl_key(ME), recorded, RotationPhase::Moved);
+    let old = started(restarted).await;
+    let refused = timeout(WAIT * 4, me.connect(at(&old)))
+        .await
+        .expect("the refused lane resolves in time");
+    assert!(refused.is_err(), "the moved contact gets no data session");
+
+    let rotation = offered(&me, at(&old)).await;
+    assert_eq!(rotation.target(), target.address());
+    accept(&me, &rotation, at(&old), at(&target))
+        .await
+        .expect("the recorded move is answered again");
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "no second confirmation");
 
     stop_peer(me).await;
     stop_server(old).await;

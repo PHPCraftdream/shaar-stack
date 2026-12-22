@@ -437,15 +437,17 @@ target key itself.
 `RotationPhase` has two values. `Offered`: the data sessions of the contact go on and new ones
 are admitted. The contact asks over the control channel and gets a `KeyRotationProof` made at
 that moment for it alone, valid 5 minutes by default (`rotation_proof_validity`, from 1 second
-to 1 hour) and never beyond `window_end`; other contacts get no proof. `Moved`: the contact
+to 1 hour) and, while `Offered`, never beyond `window_end`; other contacts get no proof. `Moved`: the contact
 sent a valid signed acceptance and the hook returned `true`. New data sessions of the contact
 on this key get the access-denied code, live ones may finish, the control channel stays, and a
 repeated acceptance is answered again. A hook that returns `false`, panics or gives no result
 within 3 s answers a refusal and leaves `Offered`; it runs again for the same offer and must be
 idempotent. Its future can be dropped at any await, also after it wrote its record: a record is
 the consent of the contact, and the move is done once `rotation` says `Moved` or the record is
-restored as `Moved`. After `window_end` no proof is issued and no first acceptance is taken;
-nothing else changes. A stop during the hook drops it and confirms nothing.
+restored as `Moved`. After `window_end` an offer that is not accepted gets no proof and no first
+acceptance; nothing else changes. A `Moved` contact gets a proof at any time, with the normal
+validity from now, so a contact whose answer was lost, or that restarted, learns its target
+again. A stop during the hook drops it and confirms nothing.
 
 `RotationOfferError` is `#[non_exhaustive]` and names no key: `Closed`, `NoConfirmation`,
 `NotActive`, `Target`, `RotationId`, `Window`, `Confirming` (an acceptance is being confirmed:
@@ -467,9 +469,11 @@ decides when to ask: the SDK does not poll, stores nothing and switches no conta
   on a composed Peer. The answer is `NotOffered`, `WindowClosed` or `Offered(VerifiedRotation)`.
   An offer exists only after every check: the TLS peer is `old.key()`; the proof decodes, was
   issued by that key for this Peer's key and carries its signature; the rotation id is not all
-  zeros; the target differs from both keys; the time window holds, with 300 s of clock skew;
-  and the proof is valid for at most one hour. `VerifiedRotation` has no public constructor and
-  reads `rotation_id()`, `old()`, `target()` and `not_after()`.
+  zeros; the target differs from both keys; the proof was issued at most 300 s ahead of this
+  clock and is not past its `not_after` (that end has no tolerance); and it is valid for at most
+  one hour. `VerifiedRotation` has no public constructor and reads `rotation_id()`, `old()`,
+  `target()` and `not_after()`. A contact that already moved is offered its target again, also
+  after the window.
 - `peer.accept_rotation(&offer, old, target).await -> Result<(), SdkError>` first asks `target`
   over the control channel, with TLS pinned to the offered key, so no acceptance is sent when
   the target is not reached or does not admit this key; it opens no data session and reaches no
@@ -477,8 +481,22 @@ decides when to ask: the SDK does not poll, stores nothing and switches no conta
   address answered that the contact moved; the program now uses the target. Declining needs no
   call.
 
+What the program must do itself:
+
+- Judge the target. The SDK cannot know whose key it is. Refuse, or ask the user about, a target
+  that is another contact's key or one of the program's own addresses: otherwise messages meant
+  for one contact reach another.
+- Store `offer.target()` before `accept_rotation`, and try it if the old address later refuses
+  data. The answer can be lost after the move was recorded, and `Refused` after a slow
+  confirmation hook is not final: the hook may have written its record, and the Server then
+  restores the move.
+- Do not read the first step of `accept_rotation` as data admission. It shows that the target
+  admits the contact to its control channel; the target may still have no free session slot, or
+  still hold the contact as `Moved`. Before a move back to such an address, its application
+  removes the contact's key there and allows it again.
+
 `RotationFailure` (in `SdkError::Rotation`) is `#[non_exhaustive]` and names no key; each
-variant means "keep the old key": `Proof(RotationError)`, `OtherKeys` (the offer was verified
+variant means that no move was confirmed to this call, so keep the old key: `Proof(RotationError)`, `OtherKeys` (the offer was verified
 for another own key, old key or target), `TargetUnreachable`, `TargetDenied`, `Stale` (replaced
 or withdrawn: ask again), `Refused`, `WindowClosed` and `NoRotation`. A failure to reach the old
 address is `SdkError::Network`, `Peer` or `Closed`. The acceptance may then have been recorded:
@@ -487,10 +505,14 @@ after the window, without another run of the confirmation hook.
 
 Both calls use the routes of `connect` (a socket of their own for a Direct target, the live
 Server's native stack for a key-only one), take no data session slot and leave lanes and their
-streams alone. Bounds per destination: a key lookup 30 s, the request 20 s with up to four
-attempts while the Server is at capacity (it holds one control connection per contact and four
-in all), a Direct socket 20 s to bind and 2 s to close. A dropped call leaves nothing running;
-the Server may keep the contact's control slot for a few seconds.
+streams alone. Bounds per destination: a key lookup 30 s, the request 20 s, a Direct socket 20 s
+to bind and 5 s to close. A request is attempted up to four times, and again only after the
+Server's capacity close (it holds one control connection per contact and four in all) or a
+connection that closed under it; a connection refused before the handshake, a timeout and a
+denial are final. At most four rotation requests of one `Peer` run at once, so that asking many
+contacts together does not use up the connections of the Server's endpoint; a further one waits
+for its turn, it does not fail, and that wait is outside the bounds above. A dropped call leaves
+nothing running; the Server may keep the contact's control slot for a few seconds.
 
 ### Messenger (`Peer`)
 
