@@ -52,7 +52,7 @@ async fn an_ending_session_keeps_the_confirmation_for_its_conversation() {
         contact: BOB,
         epoch: 1,
     };
-    owner.on_note(Note::Ended(id, received(1)));
+    owner.on_note(Note::Ended(id, received(1), false));
     let talk = owner.sessions.talks.get_mut(&BOB).expect("the talk stays");
     assert!(talk.confirms.is_empty());
     let held = talk.conversation.as_mut().expect("it is back");
@@ -80,7 +80,7 @@ async fn a_text_dropped_by_a_block_arrives_again_after_the_accept() {
         contact: BOB,
         epoch: 1,
     };
-    owner.on_note(Note::Ended(id, received(1)));
+    owner.on_note(Note::Ended(id, received(1), false));
     let accept = Action::ContactAccept {
         address_id: HOME.into(),
         contact_id: BOB.into(),

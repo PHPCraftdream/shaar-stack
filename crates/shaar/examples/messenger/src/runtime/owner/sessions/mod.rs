@@ -20,7 +20,9 @@ use std::collections::HashSet;
 
 use shaar::PeerKey;
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
 
+use self::dial::Verdict;
 pub(super) use self::limits::GOODBYE_BOUND;
 use self::limits::SESSION_COMMANDS;
 pub(super) use self::state::SessionsState;
@@ -69,7 +71,9 @@ impl<E: Env> Owner<E> {
     pub(super) fn on_note(&mut self, note: Note) {
         match note {
             Note::Event(id, event) => self.on_event(id, event),
-            Note::Ended(id, conversation) => self.session_ended(id, Some(conversation)),
+            Note::Ended(id, conversation, broke) => {
+                self.session_ended(id, Some(conversation), broke);
+            }
         }
     }
 
@@ -93,6 +97,7 @@ impl<E: Env> Owner<E> {
             Ok(place) => {
                 place.send(text_command(entry));
                 session.handed.insert(message);
+                session.used = Instant::now();
             }
             Err(_) => session.backlog = true,
         }
@@ -116,6 +121,7 @@ impl<E: Env> Owner<E> {
                 break;
             };
             place.send(DriverCommand::MarkRead(message));
+            self.sessions.used(contact);
         }
     }
 
@@ -127,6 +133,7 @@ impl<E: Env> Owner<E> {
         let mut line = sessions.lines.get_mut(&address);
         if let Some(line) = &mut line {
             line.waiting.clear();
+            line.held.clear();
         }
         let here = sessions
             .talks
@@ -293,6 +300,7 @@ impl<E: Env> Owner<E> {
             return;
         };
         talk.again = false;
+        talk.asked = false;
         talk.wanted = false;
         talk.session = Some(Session {
             epoch,
@@ -302,6 +310,8 @@ impl<E: Env> Owner<E> {
             dialed: wired.dialed,
             ending: false,
             greeted: false,
+            parted: false,
+            used: Instant::now(),
             handed,
             backlog,
         });
@@ -318,7 +328,7 @@ impl<E: Env> Owner<E> {
             move |owner: &mut Self, panicked| {
                 if panicked {
                     owner.output.error(ErrorCode::Internal);
-                    owner.session_ended(id, None);
+                    owner.session_ended(id, None, false);
                 }
             },
         );
@@ -331,6 +341,7 @@ impl<E: Env> Owner<E> {
         if current.is_none_or(|session| session.epoch != id.epoch) {
             return;
         }
+        self.sessions.used(contact);
         match event {
             ConversationEvent::Text(message) => self.text_arrived(contact, &message),
             ConversationEvent::Received(message) => {
@@ -345,7 +356,7 @@ impl<E: Env> Owner<E> {
             // Nothing shows the peer's name yet.
             ConversationEvent::PeerHello(_) => self.sessions.greeted(contact),
             // The end of the session follows.
-            ConversationEvent::PeerBye => {}
+            ConversationEvent::PeerBye => self.sessions.parted(contact),
         }
         self.top_up(contact);
     }
@@ -394,8 +405,14 @@ impl<E: Env> Owner<E> {
         }
     }
 
-    /// A session is over; its conversation is lost when its task panicked.
-    fn session_ended(&mut self, id: SessionId, conversation: Option<Box<Conversation>>) {
+    /// A session is over; its conversation is lost when its task panicked. `broke` when
+    /// the peer broke the protocol.
+    fn session_ended(
+        &mut self,
+        id: SessionId,
+        conversation: Option<Box<Conversation>>,
+        broke: bool,
+    ) {
         let contact = id.contact;
         let Some(talk) = self.sessions.talks.get_mut(&contact) else {
             return;
@@ -404,6 +421,9 @@ impl<E: Env> Owner<E> {
             return;
         };
         talk.conversation = conversation;
+        if !broke {
+            talk.breaks = 0;
+        }
         let (address, replaced) = (talk.address, talk.offered.is_some());
         if let Some(count) = self.sessions.running.get_mut(&address) {
             *count = count.saturating_sub(1);
@@ -415,10 +435,16 @@ impl<E: Env> Owner<E> {
         self.confirms_ready(contact);
         if replaced {
             self.start_session(contact);
-        } else if !session.ending && session.greeted {
+        } else if session.ending {
+            // We ended it: nothing to make up for.
+        } else if broke {
+            self.broke(contact);
+        } else if session.parted {
+            self.parted(contact);
+        } else if session.greeted {
             self.lost(contact);
-        } else if !session.ending {
-            self.failed(contact, false);
+        } else {
+            self.failed(contact, Verdict::Retry);
         }
         // A stopping host waits for the last goodbye.
         self.stop_host(address);
@@ -441,7 +467,7 @@ impl<E: Env> Owner<E> {
             self.sessions.free_lane(contact);
             self.sessions.talks.remove(&contact);
         } else if std::mem::take(&mut talk.again) {
-            self.wake_talk(contact);
+            self.rouse(contact);
         }
     }
 }

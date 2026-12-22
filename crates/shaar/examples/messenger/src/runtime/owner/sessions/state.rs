@@ -36,6 +36,10 @@ pub(super) struct Session {
     pub(super) ending: bool,
     /// The peer's Hello has arrived.
     pub(super) greeted: bool,
+    /// The peer has said goodbye.
+    pub(super) parted: bool,
+    /// When it last carried something either way.
+    pub(super) used: Instant,
     /// The pending texts its conversation holds.
     pub(super) handed: HashSet<MessageId>,
     /// Something did not fit: hand over again at a later event.
@@ -46,6 +50,11 @@ impl Session {
     pub(super) fn cut(&mut self) {
         self.ending = true;
         self.cut.take();
+    }
+
+    /// Dialed, running and with nothing of ours under way.
+    pub(super) fn is_idle(&self) -> bool {
+        self.dialed && !self.ending && !self.backlog && self.handed.is_empty()
     }
 
     /// The driver bounds the goodbye by itself; a full channel cuts instead.
@@ -80,6 +89,10 @@ pub(super) struct Talk<S> {
     pub(super) wanted: bool,
     /// Attempts in a row that brought no Hello.
     pub(super) failures: u32,
+    /// Sessions in a row that the peer ended by breaking the protocol.
+    pub(super) breaks: u32,
+    /// The user acted and no dial has answered it yet.
+    pub(super) asked: bool,
     /// No trigger dials sooner.
     pub(super) not_before: Option<Instant>,
     /// A dialed key of this contact is not yet freed.
@@ -105,6 +118,8 @@ impl<S> Talk<S> {
             due: None,
             wanted: false,
             failures: 0,
+            breaks: 0,
+            asked: false,
             not_before: None,
             lane: false,
             queued: false,
@@ -131,8 +146,10 @@ impl<S> Talk<S> {
     /// The next trigger dials at once.
     pub(super) fn forget_attempts(&mut self) {
         self.again = false;
+        self.asked = false;
         self.wanted = false;
         self.failures = 0;
+        self.breaks = 0;
         self.not_before = None;
     }
 }
@@ -144,8 +161,13 @@ pub(super) struct Line {
     pub(super) walks: usize,
     /// Contacts that hold a lane.
     pub(super) lanes: usize,
-    /// Contacts waiting for a place, first come first; each is `queued`.
+    /// Contacts waiting for a place, first come first but for what the user asks; each
+    /// is `queued`.
     pub(super) waiting: VecDeque<ContactId>,
+    /// Keys whose lanes are being freed.
+    pub(super) releasing: HashSet<PeerKey>,
+    /// Contacts that have one of those keys: dialed once the release is over.
+    pub(super) held: Vec<ContactId>,
 }
 
 /// What the owner keeps about sessions.
@@ -293,7 +315,88 @@ impl<S: Wire> SessionsState<S> {
         }
     }
 
-    /// Takes the contact that has waited longest for a place of the address.
+    /// Moves a waiting contact to the head of its line.
+    pub(super) fn to_front(&mut self, contact: ContactId) {
+        if let Some(talk) = self.talks.get(&contact)
+            && talk.queued
+            && let Some(line) = self.lines.get_mut(&talk.address)
+        {
+            line.waiting.retain(|&waiting| waiting != contact);
+            line.waiting.push_front(contact);
+        }
+    }
+
+    pub(super) fn lanes_full(&self, address: AddressId) -> bool {
+        let line = self.lines.get(&address);
+        line.is_some_and(|line| line.lanes >= MAX_LANES)
+    }
+
+    /// Whether a lane of the address is on its way to being freed.
+    pub(super) fn freeing(&self, address: AddressId) -> bool {
+        self.talks.values().any(|talk| {
+            let leaving = |session: &Session| session.dialed && session.ending;
+            talk.address == address
+                && (matches!(talk.dial, Dial::Releasing)
+                    || talk.session.as_ref().is_some_and(leaving))
+        })
+    }
+
+    /// Holds a contact back while a lane of one of `keys` is being freed: that release
+    /// would cut its new one. `true` when it is held.
+    pub(super) fn held_back(
+        &mut self,
+        contact: ContactId,
+        address: AddressId,
+        keys: &[PeerKey],
+    ) -> bool {
+        let Some(line) = self.lines.get_mut(&address) else {
+            return false;
+        };
+        if !keys.iter().any(|key| line.releasing.contains(key)) {
+            return false;
+        }
+        if !line.held.contains(&contact) {
+            line.held.push(contact);
+        }
+        true
+    }
+
+    /// The release of `keys` begins.
+    pub(super) fn releasing(&mut self, address: AddressId, keys: &[PeerKey]) {
+        let line = self.lines.entry(address).or_default();
+        line.releasing.extend(keys.iter().copied());
+    }
+
+    /// The release of `keys` is over; the contacts it held back.
+    pub(super) fn released(&mut self, address: AddressId, keys: &[PeerKey]) -> Vec<ContactId> {
+        let Some(line) = self.lines.get_mut(&address) else {
+            return Vec::new();
+        };
+        for key in keys {
+            line.releasing.remove(key);
+        }
+        std::mem::take(&mut line.held)
+    }
+
+    /// Something went over the contact's session.
+    pub(super) fn used(&mut self, contact: ContactId) {
+        if let Some(talk) = self.talks.get_mut(&contact)
+            && let Some(session) = &mut talk.session
+        {
+            session.used = Instant::now();
+        }
+    }
+
+    /// The peer of the contact's session has said goodbye.
+    pub(super) fn parted(&mut self, contact: ContactId) {
+        if let Some(talk) = self.talks.get_mut(&contact)
+            && let Some(session) = &mut talk.session
+        {
+            session.parted = true;
+        }
+    }
+
+    /// Takes the contact that is first in line for a place of the address.
     pub(super) fn next_waiting(&mut self, address: AddressId) -> Option<ContactId> {
         let contact = self.lines.get_mut(&address)?.waiting.pop_front()?;
         if let Some(talk) = self.talks.get_mut(&contact) {
