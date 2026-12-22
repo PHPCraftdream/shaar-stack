@@ -403,10 +403,11 @@ impl Peer {
 
     /// Watches which path a new stream to `key` would take now: none while the lane holds
     /// no route, which an open may still dial. `None` without a key-only lane for `key`, and
-    /// once this Peer or its Server was asked to stop. The value present at the call counts
-    /// as seen. The watch closes when the lane goes; streams already open never move.
+    /// once this Peer or its Server was asked to stop or the Server ended. The value present
+    /// at the call counts as seen. The watch closes when the lane goes; streams already open
+    /// never move. Do not hold a borrow of it across an await: the lane writes it as it runs.
     pub fn watch_path(&self, key: PeerKey) -> Option<watch::Receiver<Option<StreamPath>>> {
-        if self.stop_asked() {
+        if self.stop_asked() || self.server.as_ref().is_some_and(RunningServer::ended) {
             return None;
         }
         // Read under the map lock: a clone of the lane would count as its holder.

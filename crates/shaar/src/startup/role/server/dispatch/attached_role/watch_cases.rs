@@ -18,7 +18,8 @@ async fn the_path_watch_reports_none_once_the_lane_gives_its_owner_up() {
         script
             .refusals
             .send_replace(Some(NetworkError::AccessDenied));
-        paths.changed().await.expect("the lane lives");
+        let told = tokio::time::timeout(std::time::Duration::from_secs(5), paths.changed()).await;
+        told.expect("told in time").expect("the lane lives");
         assert_eq!(*paths.borrow_and_update(), None);
         assert_eq!(open(&opens).await, Ok((2, PathKind::Native)));
         assert_eq!(*paths.borrow_and_update(), Some(StreamPath::Native));

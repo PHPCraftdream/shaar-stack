@@ -1190,8 +1190,11 @@ as it does every session that this Server dialed over Yggdrasil.
 take now, without opening one. It is `None` without a key-only lane for `key` (no lane yet, a
 Direct lane, a forgotten one) and once the Peer or its Server was asked to stop; ask after a
 `connect`. The value is `None` while the lane holds no route: between a lost link and its
-replacement, or once the lane gave up dialing (attempts spent without a standby, or a refusal) until
-the next open, which may still dial one. A lane on the standby reports `Native`, with no further
+replacement, or once the lane gave up dialing (attempts spent without a standby or with the standby
+unreachable, or a refusal) until the next open, which may still dial one: waiting on the watch dials
+nothing. The value can be stale while opens are in progress, for the 10 s of one stream setup and
+longer while further opens wait. Do not keep what `borrow` or `wait_for` returned across an await or
+a call into the Peer: the lane writes the value as it runs and would block. A lane on the standby reports `Native`, with no further
 `connect`, once the direct path has returned and stayed up for 5 s. Streams already open never
 move: compare the value with the path of the stream you hold and reopen if you want to. The receiver
 keeps only the latest value and closes when the lane goes (`forget`, a stop); call `watch_path`
