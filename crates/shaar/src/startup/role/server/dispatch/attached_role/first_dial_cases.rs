@@ -3,8 +3,9 @@
 // hands the lane the record when it chooses. Included into a module of
 // `attached_role_cases.rs`, so no inner doc comment is allowed here.
 
+use crate::path::{Mode, NativeObservation, PathKind, PolicyConfig, StandbyOwner};
 use crate::startup::facade::OpenedStream;
-use crate::startup::role::dialers::LaneAddresses;
+use crate::startup::role::dialers::{LaneAddresses, LaneDial, MissingYggDialer, NativeDialer};
 
 use super::lane_cases::stopped;
 
@@ -31,6 +32,15 @@ async fn looking_lane(
     let a = standing(tags.0, port, of_a).await;
     let b = standing(tags.1, port, of_b).await;
     let stack_a = a.role.attached_stack().expect("A's attach stack");
+    // The Yggdrasil route is up before the first dial: a standby dial that fails while it
+    // settles is made again only after a pause.
+    let reached = stack_a
+        .resources
+        .ygg_bridge_probe_for_tests(*key_b.as_bytes(), WAIT);
+    timeout(WAIT, reached)
+        .await
+        .expect("the probe ends in time")
+        .expect("B answers over Yggdrasil");
     let record = LaneAddresses::looking();
     let lane = AttachedClient::start(stack_a, key_a, key_b, record.clone());
     let lane = timeout(WAIT, lane)
@@ -139,6 +149,74 @@ async fn a_held_standby_leaves_the_last_slot_to_the_native_path() {
         driving(run_a.as_mut(), driving(run_b.as_mut(), case)).await;
     }
     drop(taken);
+    closed(a).await;
+    closed(b).await;
+    transit_closed(transit).await;
+}
+
+/// Turns red if a record that arrives after an attempt without it waits for the next
+/// scheduled attempt: that one is an hour away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_record_that_arrives_between_attempts_is_dialed_at_once() {
+    const HOUR: u64 = 3_600_000;
+    let (key_a, key_b) = (key_of(49), key_of(51));
+    let (transit, port) = transit_listener(seed(50)).await;
+    let of_a = Allowlist::new(&[key_b]).expect("A's allowlist builds");
+    let of_b = Allowlist::new(&[key_a]).expect("B's allowlist builds");
+    let mut a = standing(49, port, of_a).await;
+    let mut b = standing(51, port, of_b).await;
+    let stack_a = a.role.attached_stack().expect("A's attach stack");
+    let record = LaneAddresses::looking();
+    let lane = LaneDial {
+        addresses: record.clone(),
+        refusals: tokio::sync::watch::channel(None).0,
+        denied: false,
+        informed: false,
+    };
+    let native = NativeDialer::attached(
+        stack_a.dial.clone(),
+        key_b.to_iroh(),
+        stack_a.resources.clone(),
+        lane,
+        None,
+    );
+    let hourly = PolicyConfig {
+        backoff_base: HOUR,
+        backoff_cap: HOUR,
+        ..PolicyConfig::default()
+    };
+    let mut owner = StandbyOwner::new(native, MissingYggDialer, Mode::Signal, hourly)
+        .expect("a valid path policy");
+    let (failed, mut ended) = tokio::sync::mpsc::unbounded_channel();
+    owner.set_observer(move |seen| {
+        if matches!(seen, NativeObservation::AttemptFailed { .. }) {
+            let _ = failed.send(());
+        }
+    });
+    {
+        let mut shutdown_a = std::pin::pin!(std::future::pending::<()>());
+        let mut shutdown_b = std::pin::pin!(std::future::pending::<()>());
+        let mut run_a = std::pin::pin!(a.role.run(&mut shutdown_a));
+        let mut run_b = std::pin::pin!(b.role.run(&mut shutdown_b));
+        let case = async {
+            {
+                let mut follow = std::pin::pin!(owner.follow_observing_route(|_| {}));
+                tokio::select! {
+                    _ = &mut follow => panic!("there is no record yet"),
+                    _ = ended.recv() => {}
+                }
+                record.found(vec![b.gate.address]);
+                let path = timeout(WAIT, follow)
+                    .await
+                    .expect("the record is dialed at once")
+                    .expect("the lane reaches B");
+                assert_eq!(path, PathKind::Native);
+            }
+            owner.close().await.expect("the owner closes");
+        };
+        driving(run_a.as_mut(), driving(run_b.as_mut(), case)).await;
+    }
+    drop((owner, stack_a));
     closed(a).await;
     closed(b).await;
     transit_closed(transit).await;

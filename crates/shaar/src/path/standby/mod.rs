@@ -115,7 +115,7 @@ where
     native_cmd: Option<Cmd>,
     /// The policy reported the native budget spent; cleared only after a stable hold.
     native_exhausted: bool,
-    /// The idle native dialer announced a ready link and the policy was told; cleared when a
+    /// The idle native dialer announced it is ready and the policy was told; cleared when a
     /// native task ends, so a refused announcement cannot make `follow` spin (leaf BDAY-6b).
     ready_seen: bool,
     dialer_closed: bool,

@@ -145,6 +145,12 @@ impl LaneAddresses {
         self.known.borrow().as_ref().is_none_or(|a| a.is_empty())
     }
 
+    /// Resolves once the first lookup has answered. cancel-safe: YES — it only watches.
+    async fn answered(&self) {
+        // The sender lives in `self`: the wait cannot fail.
+        let _ = self.known.subscribe().wait_for(Option::is_some).await;
+    }
+
     /// Adds the known addresses to `candidates`, waiting until `budget` for a first lookup
     /// that still runs; with none, asks for another lookup. `false` when the first lookup had
     /// not answered.
@@ -185,11 +191,23 @@ pub(crate) struct LaneDial {
     pub(crate) refusals: tokio::sync::watch::Sender<Option<NetworkError>>,
     /// The peer ended a link of this dialer with its access denial: it dials no more.
     pub(crate) denied: bool,
-    /// The last attempt listed its candidates once the lane's lookup had answered.
+    /// The last attempt listed its candidates once the lane's lookup had answered, or that
+    /// answer has been announced since ([`Self::record_arrived`]).
     pub(crate) informed: bool,
 }
 
 impl LaneDial {
+    /// Resolves once when the lookup answers after an attempt that listed without it, so that
+    /// the owner dials at once (leaf PDN-3). cancel-safe: YES — the mark changes only as this
+    /// resolves.
+    pub(crate) async fn record_arrived(&mut self) {
+        if self.informed {
+            return std::future::pending().await;
+        }
+        self.addresses.answered().await;
+        self.informed = true;
+    }
+
     /// Tells the role at once what no later candidate or attempt can help.
     pub(crate) fn tell(&self, error: NetworkError) {
         self.refusals.send_replace(Some(error));

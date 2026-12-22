@@ -627,13 +627,14 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
         self.lane.as_ref().is_none_or(|lane| lane.informed)
     }
 
-    /// A session of a birthday-trial hit waits in the mailbox (leaf BDAY-6b): the owner dials at
-    /// once instead of at the end of its backoff, and the dial takes that session first.
-    /// cancel-safe: yes — the session is kept in the dial.
+    /// A session of a birthday-trial hit waits in the mailbox (leaf BDAY-6b), or a lane's record
+    /// arrived after an attempt without it (PDN-3): the owner dials at once, not after its
+    /// backoff. cancel-safe: yes — the session and the lane's mark change only as this resolves.
     async fn ready(&mut self) {
-        match &mut self.spray {
-            Some(spray) => spray.ready().await,
-            None => std::future::pending().await,
+        match (&mut self.spray, &mut self.lane) {
+            (Some(spray), _) => spray.ready().await,
+            (None, Some(lane)) => lane.record_arrived().await,
+            (None, None) => std::future::pending().await,
         }
     }
 

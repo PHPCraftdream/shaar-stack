@@ -5,14 +5,21 @@ use std::cell::Cell;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::oneshot;
-use tokio::time::Instant;
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::{Instant, timeout};
 
-use super::{Lanes, gone_error, peer_down, session_gone, wanted, while_busy};
+use super::{
+    AttachedClient, LaneClient, Lanes, Search, gone_error, open_beside, peer_down, run_lane,
+    session_gone, wanted, while_busy,
+};
 use crate::identity::{Identity, PeerKey};
 use crate::native_discovery::runtime::owner::RuntimeError;
 use crate::network::{FailureKind, ForwardError, NetworkError};
 use crate::startup::facade::{PeerError, SdkError};
+use crate::startup::role::LaneAddresses;
+
+/// The bound of a wait that a lane ends at once: a hang detector.
+const PROMPT: Duration = Duration::from_secs(10);
 
 #[tokio::test(start_paused = true)]
 async fn a_busy_resolver_is_asked_again_until_the_bound() {
@@ -175,4 +182,67 @@ fn lanes_ended_for_want_of_a_record_leave_their_places() {
         refused,
         Err(SdkError::Peer(PeerError::LimitReached { limit: 1 }))
     ));
+}
+
+/// Turns red if an open that was refused with a typed answer waits for the record lookup.
+#[tokio::test]
+async fn a_typed_refusal_does_not_wait_for_the_lookup() {
+    let refusing = AttachedClient::refusing(ForwardError::AccessDenied).await;
+    let mut client = LaneClient::Attached(refusing);
+    let endless = Box::pin(std::future::pending());
+    let mut search = Some(Search::new(LaneAddresses::looking(), endless));
+    let answered = timeout(PROMPT, open_beside(&mut client, &mut search)).await;
+    let refused = matches!(
+        answered,
+        Ok(Err(SdkError::Forward(ForwardError::AccessDenied)))
+    );
+    assert!(refused, "{answered:?}");
+    client.request_stop();
+    client.wait().await.expect("the scripted role joins");
+}
+
+/// Turns red if a lane whose open was refused stays after its lookup then finds no record.
+#[tokio::test]
+async fn a_lane_refused_before_an_empty_lookup_leaves_when_it_answers() {
+    let key = |tag: u8| PeerKey::of(&Identity::from_seed([tag; 32]));
+    let refusing = AttachedClient::refusing(ForwardError::Capacity).await;
+    let (answer, asked) = oneshot::channel::<()>();
+    let lookup = async move {
+        let _ = asked.await;
+        Err(SdkError::Peer(PeerError::NotFound))
+    };
+    let search = Search::new(LaneAddresses::looking(), Box::pin(lookup));
+    let mut lanes = Lanes::new(1);
+    let lane = lanes.register(key(1)).expect("a free place");
+    let (opens, commands) = mpsc::channel(4);
+    let (_stop, stopped) = watch::channel(false);
+    let (_server_stop, server_stopped) = watch::channel(false);
+    let task = tokio::spawn(run_lane(
+        LaneClient::Attached(refusing),
+        Some(search),
+        commands,
+        stopped,
+        server_stopped,
+        Arc::downgrade(&lane),
+    ));
+    let (reply, refused) = oneshot::channel();
+    opens.send(reply).await.expect("the lane takes the open");
+    let refused = timeout(PROMPT, refused)
+        .await
+        .expect("the open is answered while the lookup runs")
+        .expect("the lane answers");
+    assert!(matches!(
+        refused,
+        Err(SdkError::Forward(ForwardError::Capacity))
+    ));
+    assert!(!lane.is_unfound(), "the lookup still runs");
+
+    answer.send(()).expect("the lookup waits");
+    timeout(PROMPT, task)
+        .await
+        .expect("the lane ends")
+        .expect("the lane task does not panic")
+        .expect("the lane joins its client");
+    assert!(lane.is_unfound());
+    lanes.register(key(2)).expect("the place is free");
 }
