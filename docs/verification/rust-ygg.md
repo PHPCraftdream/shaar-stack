@@ -1,7 +1,10 @@
 # Native Rust Yggdrasil backend: source gate
 
-Status: source investigation only; no dependency integrated, compilation,
-execution, interoperability test, or P07 acceptance established.
+Status (2026-12-22): the pinned core is integrated (`shaar-ygg` depends on the
+isolated `shaar-ygg-core`), compiled and executed in CI, and P07 is accepted for
+the isolated crate (leaves 53.1 to 53.4 below). No interoperability test against
+an independently pinned yggdrasil-go node exists. The sections before leaf 53.1
+keep the source investigation that preceded the integration.
 
 The user selected a Rust implementation on 2026-10-22. Yggdrasil-ng is a
 candidate, not an accepted backend. All source links below pin revision
@@ -19,14 +22,20 @@ candidate, not an accepted backend. All source links below pin revision
 - [Core](https://github.com/Revertron/Yggdrasil-ng/blob/c9a54f1587bb133a06072596484c972a336db0d2/crates/yggdrasil/src/core.rs#L179-L284)
   exposes asynchronous key-addressed `read_from` and `write_to`. MTU is the
   underlying MTU minus one byte, capped at 65535. Its packet API does not
-  require a TUN adapter. No privilege-free runtime test has yet been run.
+  require a TUN adapter.
+  `product_link_tests::product_exports_exchange_a_datagram_by_key_and_release_everything`
+  is green without TUN on Linux (non-root runner user) and Windows in full CI run
+  `48992505160`. As of 2026-12-22 no recorded case shows an unelevated run on
+  Windows.
 - The [README](https://github.com/Revertron/Yggdrasil-ng/blob/c9a54f1587bb133a06072596484c972a336db0d2/README.md)
   calls the implementation experimental and claims interoperability with
   yggdrasil-go 0.5.x. That claim is not our interoperability proof.
 
 ## Blocking lifecycle findings
 
-These findings describe source mechanisms, not measured leak-test results.
+These findings describe source mechanisms of the unpatched core, not measured
+leak-test results; leaf 53.2 below patches the lifecycle and tests the patched
+core.
 
 ### Detached renewal task retains the node
 
@@ -73,14 +82,16 @@ a plain git library dependency would need its own reviewed resolution.
 
 [The daemon, main.rs line 310](https://github.com/Revertron/Yggdrasil-ng/blob/c9a54f1587bb133a06072596484c972a336db0d2/crates/yggdrasil/src/main.rs#L306-L310)
 uses `salsa20::active_backend()`, a fork-specific API. This call is in the
-binary, not the library root. A library dependency does not build that binary,
-but a complete library module-graph check and CI compilation without the patch
-remain outstanding. Neither successful compilation nor cryptographic
-interchangeability is inferred from the README or this call's location.
+binary, not the library root. A library dependency does not build that binary;
+the library compiles without the fork patch, against stock crates.io `salsa20`,
+on Linux and Windows (full CI run `48992505160`). Neither successful compilation
+nor cryptographic interchangeability is inferred from the README or this call's
+location.
 
-No SIMD patch, vendored crypto, or dependency fork has been adopted. The
-standard crate and fork require resolved-source and security review before
-selection; no full upstream unsafe inventory has been performed.
+No SIMD patch or vendored crypto has been adopted; the prepared core carries only
+the lifecycle patches of leaves 53.2 and 53.2b. As of 2026-12-22 no
+resolved-source security review of the stock `salsa20` crate and no full
+upstream unsafe inventory is recorded.
 
 ## Resource limits: evidence boundary
 
@@ -89,7 +100,7 @@ configures a peer message limit of `65535 * 2` and protocol channels of
 capacity 64. Configuration alone does not prove enforcement of every frame,
 session, cache, or allocation bound inside ironwood. The same constructor's
 path-notify callback spawns work per notification; concurrent task admission
-and cleanup require separate review.
+and cleanup require separate review; none is recorded as of 2026-12-22.
 
 ## Acceptance before production integration
 
@@ -105,21 +116,22 @@ and cleanup require separate review.
   Creating and removing a TUN is not an acceptance scenario for this SDK.
 - Establish wire interoperability with an independently pinned 0.5 reference
   test node. If Go is used as that external test oracle, it must remain outside
-  Sha'ar's runtime and build dependencies; no such harness is configured here.
-- Keep the independent P03 signaling-only/NAT gate open. A Rust Yggdrasil core
-  does not establish iroh/Noq's application-data exclusion policy.
+  Sha'ar's runtime and build dependencies; as of 2026-12-22 no such harness is
+  configured and no such run is recorded.
+- The independent P03 signaling-only/NAT gate was accepted separately. A Rust
+  Yggdrasil core does not establish iroh/Noq's application-data exclusion policy.
 
-## Current operational blocker
+## Former operational blocker
 
-The tool rejected preparation of third-party backend integration as
-`Untrusted Code Integration`. This source-only investigation was permitted
-instead. No dependency, probe code, workflow, or lockfile was added. Permission
-for actual integration and CI execution remains unresolved; source review is
-not a replacement for that execution.
+The tool once rejected preparation of third-party backend integration as
+`Untrusted Code Integration`, and only the source investigation was done then.
+The blocker is gone: the pinned integration was approved on 2026-11-04 and done
+by leaves 53.1 to 53.4 below.
 
 ## Prepared source and isolated crate (leaf 53.1)
 
-Status: authored; not yet executed in CI.
+Status: accepted at `76b8491` (the P07 acceptance record states that Linux and
+Windows CI executed its two tests; it names no run id).
 
 - The pinned archive (`c9a54f1587bb133a06072596484c972a336db0d2`, tar.gz sha256
   `4d978c1a8714e0569fd0a3782adab2f6b81b9c9e54d733dbeaa023aaebae96c1`) is fetched in CI and
@@ -134,7 +146,8 @@ Status: authored; not yet executed in CI.
   tun/ckr/systemd/ctl/ws/quic). It is excluded from the root workspace together with the prepared
   tree. The product `Cargo.lock`, `crates/shaar` and the accepted SDK normal graph are unchanged:
   the existing `shaar -> shaar-ygg` scaffold edge would otherwise pull about 84 not yet reviewed
-  crates into the SDK graph guard. P10 connects `shaar-ygg` to this crate with its own graph review.
+  crates into the SDK graph guard. This was the state of leaf 53.1: P10 leaf 2a has since
+  connected `shaar-ygg` to this crate (accepted at `14680c2`, CI run `42079853285`).
 - The nested lock is produced by CI, never by hand: Actions -> CI -> Run workflow with
   `native_graph_resolve: true` runs `cargo generate-lockfile` for the crate and uploads
   `ygg-core.Cargo.lock.candidate` in the `native-graph-preparation-diagnostics` artifact; the
@@ -142,12 +155,12 @@ Status: authored; not yet executed in CI.
 - The selected-test runner runs the crate by `--manifest-path` (`.github/ci/policy.py` `NESTED`),
   formatting covers it through `cargo fmt --manifest-path`.
 
-Known gaps, not claimed as covered: the root dependency-license report and the structure checker
-read only the root workspace, so the nested closure's licenses (MPL-2.0 for `yggdrasil` and
-`ironwood`) and the first-line `#![forbid(unsafe_code)]` of the nested crate are checked only by the
-crate's own unit test and by the later notices work (#72/#73); the `scope: full` clippy command
-(`--workspace`) does not include the nested crate; compilation of the prepared core with
-`default-features = false` is unverified until CI runs.
+Gaps of this leaf as of 2026-12-22. Closed: the pinned crates are in the product graph, so they
+compile with `default-features = false` on Linux and Windows (full CI run `48992505160`) and the
+root license check covers them (`.github/deny.toml` allows MPL-2.0 narrowly). Open: the structure
+checker reads only workspace members, so the first-line `#![forbid(unsafe_code)]` of the nested
+crate is checked only by the crate's own unit test; `cd4d0794` added the nested clippy and test
+commands to `scope: full`, and no full run with them is recorded.
 
 ## Lifecycle patch (leaf 53.2)
 
