@@ -4,8 +4,9 @@
 //!
 //! A Direct lane whose Client role ended on its own (the destination went
 //! away) clears its handle and answers [`PeerError::PeerDown`] to the open
-//! and every queued one; the next open rebuilds the lane, so a destination
-//! that returns under the same key is reachable again. A key-only (attached)
+//! and every queued one (a session closed as denied answers
+//! [`NetworkError::AccessDenied`] instead); the next open rebuilds the lane,
+//! so a destination that returns under the same key is reachable again. A key-only (attached)
 //! lane needs no rebuild because its role dials a lost path again, at the latest
 //! at the next open; its errors stay forwarding errors. A stop request of the
 //! Server, also one through its control, ends every lane as a stop of the Peer
@@ -299,20 +300,27 @@ pub(super) fn peer_down(error: &SdkError) -> bool {
 
 /// Whether an open error means the lane's client can no longer serve: its role
 /// ended (`Closed`) and, for a Direct lane whose single session is gone, the
-/// peer's close or a lost path. An attached role re-dials lazily, so only its
-/// `Closed` ends the lane; a refusal or a stream failure never does.
+/// peer's close, its access denial or a lost path. An attached role re-dials
+/// lazily, so only its `Closed` ends the lane; a stream failure never does.
 fn session_gone(direct: bool, error: &SdkError) -> bool {
     match error {
         SdkError::Closed => true,
-        SdkError::Forward(ForwardError::PeerClosed | ForwardError::PathUnavailable) => direct,
+        SdkError::Forward(
+            ForwardError::PeerClosed | ForwardError::PathUnavailable | ForwardError::AccessDenied,
+        ) => direct,
         _ => false,
     }
 }
 
-/// The answer to the opens of an ended lane, given the joined client outcome:
-/// a Direct lane keeps its role's typed denial and otherwise reports the
-/// destination down; an attached lane reports `Closed`.
-fn gone_error(direct: bool, joined: &Result<(), SdkError>) -> SdkError {
+/// The answer to the opens of an ended lane, given the error of the open that found
+/// it gone and the joined client outcome: a Direct lane keeps the typed denial that
+/// the open or its role heard and otherwise reports the destination down; an
+/// attached lane reports `Closed`.
+fn gone_error(direct: bool, found: &SdkError, joined: &Result<(), SdkError>) -> SdkError {
+    // The stop of the client can win over its role's own report of the denial.
+    if direct && matches!(found, SdkError::Forward(ForwardError::AccessDenied)) {
+        return SdkError::Network(NetworkError::AccessDenied);
+    }
     match joined {
         Err(SdkError::Network(NetworkError::AccessDenied)) if direct => {
             SdkError::Network(NetworkError::AccessDenied)
@@ -475,9 +483,9 @@ pub(super) async fn run_lane(
                 }
                 client.request_stop();
                 let joined = client.wait().await;
-                let _ = reply.send(Err(gone_error(direct, &joined)));
+                let _ = reply.send(Err(gone_error(direct, &error, &joined)));
                 while let Ok(queued) = commands.try_recv() {
-                    let _ = queued.send(Err(gone_error(direct, &joined)));
+                    let _ = queued.send(Err(gone_error(direct, &error, &joined)));
                 }
                 return joined;
             }
@@ -582,24 +590,42 @@ mod tests {
         let denied = Err(SdkError::Network(NetworkError::AccessDenied));
         let mismatch = Err(SdkError::Network(NetworkError::PeerMismatch));
         let ended = Err(SdkError::Network(NetworkError::Deadline));
+        let closed = SdkError::Closed;
         assert!(matches!(
-            gone_error(true, &denied),
+            gone_error(true, &closed, &denied),
             SdkError::Network(NetworkError::AccessDenied)
         ));
         assert!(matches!(
-            gone_error(true, &mismatch),
+            gone_error(true, &closed, &mismatch),
             SdkError::Network(NetworkError::PeerMismatch)
         ));
         assert!(matches!(
-            gone_error(true, &ended),
+            gone_error(true, &closed, &ended),
             SdkError::Peer(PeerError::PeerDown)
         ));
         assert!(matches!(
-            gone_error(true, &Ok(())),
+            gone_error(true, &closed, &Ok(())),
             SdkError::Peer(PeerError::PeerDown)
         ));
-        assert!(matches!(gone_error(false, &denied), SdkError::Closed));
-        assert!(matches!(gone_error(false, &Ok(())), SdkError::Closed));
+        assert!(matches!(
+            gone_error(false, &closed, &denied),
+            SdkError::Closed
+        ));
+        assert!(matches!(
+            gone_error(false, &closed, &Ok(())),
+            SdkError::Closed
+        ));
+        // The open heard the denial and the stop won over the role's own report of it.
+        let heard = SdkError::Forward(ForwardError::AccessDenied);
+        assert!(matches!(
+            gone_error(true, &heard, &Ok(())),
+            SdkError::Network(NetworkError::AccessDenied)
+        ));
+        let plain = SdkError::Forward(ForwardError::PeerClosed);
+        assert!(matches!(
+            gone_error(true, &plain, &Ok(())),
+            SdkError::Peer(PeerError::PeerDown)
+        ));
     }
 
     #[test]
@@ -607,19 +633,21 @@ mod tests {
         let closed = SdkError::Closed;
         let peer_closed = SdkError::Forward(ForwardError::PeerClosed);
         let path = SdkError::Forward(ForwardError::PathUnavailable);
+        let denied = SdkError::Forward(ForwardError::AccessDenied);
         for (direct, error, expected) in [
             (true, &closed, true),
             (false, &closed, true),
             (true, &peer_closed, true),
             (true, &path, true),
+            (true, &denied, true),
             (false, &peer_closed, false),
             (false, &path, false),
+            (false, &denied, false),
         ] {
             assert_eq!(session_gone(direct, error), expected, "{direct} {error:?}");
         }
         for error in [
             SdkError::Forward(ForwardError::Deadline),
-            SdkError::Forward(ForwardError::AccessDenied),
             SdkError::Forward(ForwardError::LimitReached),
             SdkError::Forward(ForwardError::StreamReset),
             SdkError::Peer(PeerError::NotFound),
