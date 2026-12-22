@@ -156,7 +156,7 @@ async fn without_a_journal_keys_are_still_cut_and_none_is_admitted() {
     stage.bench.host(HOME, host);
     stage.journal.lose();
     let lost = Event::push_error(ErrorCode::Internal);
-    assert_eq!(decoded(stage.bench.settle()), [lost.clone()]);
+    assert_eq!(decoded(stage.bench.settle()), std::slice::from_ref(&lost));
     for action in [accept(1, 3), add(1, peer(4), "Dan")] {
         let (request, events) = stage.send(action);
         assert_eq!(events, [refused(request, ErrorCode::Internal)]);
