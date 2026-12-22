@@ -17,13 +17,10 @@ use tokio::time::timeout;
 
 use crate::identity::{Identity, PeerKey};
 use crate::network::{Allowlist, NetworkError, ServiceStream};
-use crate::startup::StartupError;
 use crate::startup::facade::tests::direct::{
     WAIT, client_of, exchange, key as direct_key, loopback, pong_handler,
 };
-use crate::startup::facade::{
-    AllowList, Network, NetworkSpec, RunningClient, RunningServer, SdkError, Server,
-};
+use crate::startup::facade::{AllowList, RunningClient, RunningServer, SdkError, Server};
 use crate::{AccessError, KeyAccess, ServingState, SessionClose};
 
 use super::pause_fixture::{
@@ -258,32 +255,81 @@ async fn removed_refused_and_never_listed_keys_give_the_same_typed_client_error(
         .expect("the Server shuts down cleanly");
 }
 
+/// A distinct client key outside the one-byte fixture seeds.
+fn numbered_key(index: u16) -> PeerKey {
+    let mut seed = live_seed(0xEE);
+    seed[5..7].copy_from_slice(&index.to_le_bytes());
+    PeerKey::of(&Identity::from_seed(seed))
+}
+
 #[tokio::test]
-async fn a_composed_server_refuses_seventeen_start_keys_before_any_bind() {
-    let keys: Vec<PeerKey> = (0..17u8)
-        .map(|tag| PeerKey::of(&live_identity(0x40 + tag)))
+async fn a_composed_server_starts_with_seventeen_keys_and_holds_256_in_all() {
+    use crate::config::Fallback;
+    use crate::native_discovery::runtime::owner::LoopbackPeer;
+    use crate::startup::facade::tests::composed::local_transit_listener_seed;
+
+    let mut bootstrap = LoopbackPeer::bind().await;
+    let std::net::SocketAddr::V4(bootstrap_address) = bootstrap.address else {
+        unreachable!("the bootstrap fixture is IPv4 loopback");
+    };
+    let (transit, transit_port) = local_transit_listener_seed(pause_transit_seed(0x81)).await;
+    let mut clients: Vec<(PeerKey, Identity)> = (0xC0..=0xD0u8)
+        .map(|tag| (composed_key(tag), composed_identity(tag)))
         .collect();
-    let server = Server::builder(live_identity(0x20))
-        .allow(AllowList::new(keys).expect("seventeen keys fit the file list"))
-        .handler(pong_handler(Arc::new(AtomicUsize::new(0))))
-        .network(Network::Custom(NetworkSpec {
-            bootstrap: vec!["127.0.0.1:1".to_owned()],
-            ygg_peers: vec!["tcp://127.0.0.1:1".to_owned()],
-            relay: None,
-        }))
-        .build()
-        .expect("the composed test Server builds");
-    let error = timeout(WAIT, server.start())
+    clients.sort_unstable_by_key(|(key, _)| *key);
+    let keys: Vec<PeerKey> = clients.iter().map(|(key, _)| *key).collect();
+    assert_eq!(keys.len(), 17);
+    let calls = Arc::new(AtomicUsize::new(0));
+    // Standby builds the Yggdrasil payload bindings, which hold 16 keys.
+    let builder = composed_server(
+        composed_identity(0x81),
+        &keys,
+        bootstrap_address,
+        transit_port,
+        Arc::clone(&calls),
+    )
+    .fallback(Fallback::Standby);
+    let (server, _addresses, _sequence) = start_composed_recording(builder, &mut bootstrap).await;
+    let control = server.control();
+    let table = control.cell.allowlist();
+    assert_eq!(table.places(), keys[..16].to_vec());
+
+    // The highest start key holds no place; a run-time key gets none either.
+    let (_, outside) = clients.pop().expect("seventeen clients");
+    let outside = native_client_of(outside, &server)
         .await
-        .expect("the capacity refusal resolves in time")
-        .expect_err("seventeen start keys exceed the composed capacity");
-    assert!(
-        matches!(
-            error,
-            SdkError::Startup(StartupError::TooManyAppPeers { count: 17 })
-        ),
-        "the composed refusal keeps the preflight error: {error}"
+        .expect("the key without a place dials natively");
+    assert_eq!(exchange(&outside, b"outside").await, b"ok:outside");
+    control
+        .allow_key(composed_key(0xD5))
+        .expect("the live table admits the added key");
+    let added = native_client_of(composed_identity(0xD5), &server)
+        .await
+        .expect("the run-time key dials natively");
+    assert_eq!(exchange(&added, b"added").await, b"ok:added");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    // 17 start keys and 1 added key leave room for 238 more.
+    for index in 0..238 {
+        control
+            .allow_key(numbered_key(index))
+            .expect("the table has room up to 256 keys");
+    }
+    assert_eq!(
+        control.allow_key(numbered_key(238)),
+        Err(AccessError::KeyLimit { limit: 256 })
     );
+    assert_eq!(table.places(), keys[..16].to_vec());
+
+    for client in [outside, added] {
+        let _ = timeout(WAIT, client.shutdown()).await;
+    }
+    clean_shutdown(server).await;
+    timeout(WAIT, transit.close())
+        .await
+        .expect("the transit closes in time")
+        .expect("the transit closes");
+    drop(bootstrap);
 }
 
 /// Waits (bounded) until the live table holds `expected` registered sessions.

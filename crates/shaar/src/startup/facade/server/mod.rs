@@ -152,31 +152,18 @@ impl Server {
 
     /// The one live allowed-key table of this Server: the start list, the
     /// Server's own key and, on a composed Server, the pinned relay's peer
-    /// identity refused by later mutations, within the shape's capacity
-    /// (`MAX_STARTUP_APP_PEERS` composed, `MAX_ENTRIES` direct).
+    /// identity refused by later mutations, within `MAX_ENTRIES` entries.
     fn live_allowlist(&self) -> Result<Allowlist, SdkError> {
-        let composed = self.config.network().is_some();
-        let capacity = if composed {
-            crate::startup::MAX_STARTUP_APP_PEERS
-        } else {
-            super::peers::MAX_ENTRIES
-        };
         let reserved = self
             .config
             .network()
             .and_then(|network| network.signaling())
             .and_then(|signaling| signaling.relay_peer_id());
-        let live = match self
+        let own = PeerKey::of(&self.identity);
+        let live = self
             .allow
-            .to_network(capacity, PeerKey::of(&self.identity), reserved)
-        {
-            Ok(live) => live,
-            Err(_) if composed => {
-                let count = self.allow.len();
-                return Err(SdkError::Startup(StartupError::TooManyAppPeers { count }));
-            }
-            Err(error) => return Err(SdkError::Network(error)),
-        };
+            .to_network(super::peers::MAX_ENTRIES, own, reserved)
+            .map_err(SdkError::Network)?;
         self.rotation.restore_into(&live)?;
         Ok(live)
     }

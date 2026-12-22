@@ -141,7 +141,7 @@ let mut stream = running_client.connect().await?;      // AsyncRead + AsyncWrite
 | Item | Behaviour |
 |---|---|
 | `PeerKey` | A public Ed25519 key: the address of a Server, the name of a Client. Text form 64 hex digits (parsing accepts either case and the key type's other text forms); `of(&Identity)`, `from_bytes`, `as_bytes`, `peer_id()` (libp2p text), `ygg_ip()`, `summary_lines()`, `to_share_code() -> String` and `from_share_code(&str) -> Result<PeerKey, ShareCodeError>` (see [Share codes](#share-codes)). Ordered and hashable. |
-| `AllowList` | Distinct client keys, sorted. `new(keys)`, `parse(text)`, `read(path).await` use the allowlist file format and its bounds (at most 256 input keys counted before deduplication, 16,896 bytes) with the messages of the binary. Facade peer lists are deduplicated before composed preflight, which accepts at most 16 distinct application-peer keys. `text_with` and `text_without` edit allowlist text keeping comments. |
+| `AllowList` | Distinct client keys, sorted. `new(keys)`, `parse(text)`, `read(path).await` use the allowlist file format and its bounds (at most 256 input keys counted before deduplication, 16,896 bytes) with the messages of the binary. Facade peer lists are deduplicated before composed preflight, which accepts at most 256 application-peer entries; of those keys at most 16 hold a [fallback place](#fallback-places). `text_with` and `text_without` edit allowlist text keeping comments. |
 | `Server::builder(identity)` | `allow`, `forward_to(loopback target)` or `handler(..)` (one is required), `network(Network)`, `fallback`, `publish_address`, `address_key_file`, `address_key` (in-memory; see below), `bind` (direct shape only), `start_paused()` (the Server binds but neither advertises nor admits until the first `resume`; see [Server control](#server-control)), `rotation_confirm(hook)`, `rotation_proof_validity(Duration)` and `restore_rotation(contact, offer, phase)` (see [Rotating the contacts of an address](#rotating-the-contacts-of-an-address)), `budget(ProgramBudget, weight)` (initial process-budget share weight) to bind this Server identity to a process-wide weighted stream budget, `slow(soft_streams, slow_bytes_per_second)` (the optional slowdown pair, equivalent to the configuration fields of the same names; it needs a process budget at build time) |
 | `Server::from_config_file(path)` / `Server::from_config_file_with_password(path, password)` (for a key file `key encrypt` made) / `Server::from_config(config, identity, allow) -> Result<Server, SdkError>` | Loads or accepts a validated configuration; file form loads identity, clients and TCP target. `from_config` returns a `Result` and attaches the process budget through its own SDK entry, which runs the ONE transaction that also serves the builder (see [Program-wide stream budget](#program-wide-stream-budget)): it accepts configured `program_threads` as the `ProgramTotals.threads` total (minimum four, equal totals share, conflicts fail, and a new total after first role start is refused), reconciles `program_streams`, registers the identity at file `weight` (default 1), and applies the slowdown pair. CLI configurations use the same declaration validation and budget transaction in legacy and unified Server commands, in direct and composed shapes. The public attachment hook and `ServerRole::new` also accept configured `program_threads`. |
 | `Server::run(shutdown)` | A start-paused Server is refused with `SdkError::Setup` before any bind (`run` has no handle to resume it). Without a sink, serves on the caller's runtime when no `ProgramTotals.threads` total is installed (no SDK runtime or thread starts; the caller's runtime is never resized). With one installed, it fails typed with `BudgetError::SinkFreeRunThreadsInstalled` — its Display names `program_threads` — BEFORE anything starts: a sink-free run and the fixed shared-generation sizing are mutually exclusive, so use `Server::start` or configure `log_sink`/`with_log_sink` instead. A sink-free run still claims the generation-start slot, so a NEW thread total afterwards fails with `BudgetError::ProgramThreadsAfterStart`. With `log_sink`/`with_log_sink`, serves through the same shared generation as `Server::start`, awaits startup before polling, then selects caller shutdown against role completion, and joins shutdown on request; dropping the run future is not clean shutdown. |
@@ -410,12 +410,42 @@ A restart starts from the builder's list (`Server::builder(..).allow(..)` or
 the configuration file), so the application stores its own contact list and
 re-applies its changes after every start.
 
-Two limits are deliberate: (a) on a Server with a network, a key added at run
-time is served over native QUIC only until a restart — the signaling carrier,
-relay-punch router, punch and spray channels and the Yggdrasil payload bindings
-were built once from the builder's start list; (b) a removed key loses its
-sessions at once with `CloseLive` and gets no new one, but what was built for it
-at the start (the parts listed in (a)) lives until the Server stops.
+Two limits are deliberate: (a) on a Server with a network, a key that got no
+[fallback place](#fallback-places) at the start (a new key added at run time
+included) is served over native QUIC and the control channel only; (b) a removed
+key loses its sessions at once
+with `CloseLive` and gets no new one, but what was built for it at the start
+(punch worker, Yggdrasil binding, carrier entry) lives until the Server stops.
+
+#### Fallback places
+
+Written, not yet run.
+
+A Server with a network allows up to 256 keys, as a Direct Server does, but it
+builds hole punching, Yggdrasil standby and the relay-pinned signaling carrier
+for at most **16** of them: the keys that hold a *place* when it starts. The
+places go to the start list in ascending public-key order; a contact restored as
+moved comes last and a refused key holds none. The application cannot choose them
+yet. No remote peer can raise its own rank or rank another key; the one change a
+peer causes is its own: a contact that accepts a rotation offered to it ranks
+itself last, which counts at the next start.
+
+A key **without a place** is a start key beyond those 16, or **any new key added
+while the Server runs**, also when a place is free or has just been freed. A start
+key that held a place and is removed and allowed again in the same run is not
+one: it keeps the punch channel, Yggdrasil binding and carrier entry built at the
+start. A key without a place connects over native QUIC only, so only when the Server's address is reachable directly (a
+public address or a router mapping); the control channel and rotation work there
+too. Coordinated punching, the birthday trial, Yggdrasil standby and the relay
+carrier do not serve it. It is **not told so**: there is no typed refusal, its
+punch or Yggdrasil dial is dropped and **ends in a timeout**. Behind a NAT with no
+mapping it cannot connect at all.
+
+A restart hands out the places again from the new start list and drops the live
+sessions; the application decides when. A Server started with an empty list builds
+no Yggdrasil payload endpoint and no punch responder, so every key added later is
+native only. A change made while the Server is still starting may reach one of
+these parts and not another; do not rely on either outcome.
 
 A paused Server looks to a client like an unknown or removed key: it refuses new
 sessions with the same access-denied close code and adds no wire message, ALPN
@@ -969,7 +999,7 @@ This layer is a supported lower-layer choice for embedding the composed roles di
 2. `run(&mut Pin<&mut impl Future<Output = ()>>).await`: serves until the supplied shutdown future completes (`Ok`) or a terminal error occurs (`Err(StartupError)`).
 3. `shutdown().await`: joined, ordered close; call it after `run` returns on every path, including errors. Dropping a role is only a best-effort fallback.
 
-`RoleOptions::default()` carries the path-policy tuning described in [operations.md](operations.md#path-modes). The roles are not `Send`. `ServerRole::with_stream_budget(budget)` returns `Result<Self, BudgetError>` and checks that the opaque registration belongs to this Server's identity immediately; a registration for another identity returns `BudgetError::IdentityMismatch` before start I/O. A role built by `ServerRole::new` already attaches the configuration budget and does not need this method. The public `attach_server_budget` hook is for the separate direct/config-file serving path, not an additional step for `ServerRole::new`; matching same-identity, same-weight registrations do not inherently conflict, while a conflicting live weight does. See [Program-wide stream budget](#program-wide-stream-budget) for the SDK builder and config-file attachment paths. Server `Limits` of 32 and a client `Limits` of 1 mirror the binaries. `StartupError` variants are listed with their messages in [operations.md](operations.md#error-messages-and-recovery); most errors name stages and fields, never values (`TooManyAppPeers` includes the numeric count), and the table is not an exhaustive enum reference (it also omits, for example, `InvalidPolicy`, `BootstrapUnresolved` and `BootstrapDns`). `TooManyAppPeers` reports the raw entries supplied to preflight (`raw application-peer entries: <N> exceeds the composed startup bound of 16`); the facade deduplicates peer lists before preflight, so this 16-key cap is on distinct keys. The facade allowlist builder accepts at most 256 inputs before deduplication. A Yggdrasil key-in-use failure is also reported; the binaries append `; joined close failed: <error>` when the shutdown that follows a primary error also fails (the facade returns the primary error alone). Exact display texts of the startup errors include `path policy configuration rejected` (`InvalidPolicy`), ``no bootstrap host of `network.mainline.bootstrap` could be resolved`` (`BootstrapUnresolved`), and `Yggdrasil start failed: key already in use by a live transport` (`Ygg(YggStartFailure::KeyInUse)`).
+`RoleOptions::default()` carries the path-policy tuning described in [operations.md](operations.md#path-modes). The roles are not `Send`. `ServerRole::with_stream_budget(budget)` returns `Result<Self, BudgetError>` and checks that the opaque registration belongs to this Server's identity immediately; a registration for another identity returns `BudgetError::IdentityMismatch` before start I/O. A role built by `ServerRole::new` already attaches the configuration budget and does not need this method. The public `attach_server_budget` hook is for the separate direct/config-file serving path, not an additional step for `ServerRole::new`; matching same-identity, same-weight registrations do not inherently conflict, while a conflicting live weight does. See [Program-wide stream budget](#program-wide-stream-budget) for the SDK builder and config-file attachment paths. Server `Limits` of 32 and a client `Limits` of 1 mirror the binaries. `StartupError` variants are listed with their messages in [operations.md](operations.md#error-messages-and-recovery); most errors name stages and fields, never values (`TooManyAppPeers` includes the numeric count), and the table is not an exhaustive enum reference (it also omits, for example, `InvalidPolicy`, `BootstrapUnresolved` and `BootstrapDns`). `TooManyAppPeers` reports the raw entries supplied to preflight (`raw application-peer entries: <N> exceeds the composed startup bound of 256`); the facade deduplicates peer lists before preflight, and its allowlist builder accepts at most 256 inputs before deduplication, so a facade Server does not reach this bound. Of the allowed keys at most 16 hold a [fallback place](#fallback-places). A Yggdrasil key-in-use failure is also reported; the binaries append `; joined close failed: <error>` when the shutdown that follows a primary error also fails (the facade returns the primary error alone). Exact display texts of the startup errors include `path policy configuration rejected` (`InvalidPolicy`), ``no bootstrap host of `network.mainline.bootstrap` could be resolved`` (`BootstrapUnresolved`), and `Yggdrasil start failed: key already in use by a live transport` (`Ygg(YggStartFailure::KeyInUse)`).
 
 Multi-instance use from one process is source-verified by the in-crate test fixture: it composes two independently keyed Servers (distinct Server identities and distinct per-Client allowlists, services and handle lifetimes) in a single process against a shared bootstrap, and a duplicate start with a live composed identity is refused with `Yggdrasil start failed: key already in use by a live transport`. This fixture does not prove detached composed or key-only discovery across processes.
 

@@ -527,7 +527,7 @@ async fn run_startup(
         let _ = release.await;
     }
 
-    let payload = if mode == Fallback::Signal || app_peers.is_empty() {
+    let payload = if mode == Fallback::Signal || allowlist.places().is_empty() {
         None
     } else {
         #[cfg(test)]

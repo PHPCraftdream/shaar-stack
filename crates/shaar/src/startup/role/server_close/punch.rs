@@ -180,8 +180,12 @@ fn spawn_responder(
     let Some(bridge) = parts.resources.ygg_bridge() else {
         return;
     };
-    let peers: Vec<[u8; 32]> = allowlist.keys().map(|key| *key.as_bytes()).collect();
-    // Empty allowlist: no authenticated peer can ever offer.
+    let peers: Vec<[u8; 32]> = allowlist
+        .places()
+        .iter()
+        .map(|key| *key.as_bytes())
+        .collect();
+    // No key holds a place: no authenticated peer can ever offer.
     if peers.is_empty() {
         return;
     }
