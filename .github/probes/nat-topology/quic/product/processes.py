@@ -17,6 +17,7 @@ CHILD_NAME = re.compile(r"[a-z][a-z0-9-]{0,31}")
 MAX_LINE = 8192
 MAX_LOG = 1024 * 1024
 MAX_EVENTS = 32
+MAX_COMMAND = 1024
 
 
 def privilege_evidence(text, pid, uid, gid):
@@ -230,6 +231,17 @@ class Supervisor:
             child.process.stdin.close()
         except BrokenPipeError as error:
             raise RuntimeError("owned child closed its control pipe early") from error
+
+    def command(self, child, data):
+        """One bounded command line; unlike send_stdin, the pipe stays open for the next one."""
+        if (child not in self.children or child.exited or len(data) > MAX_COMMAND
+                or not data.endswith(b"\n") or data.count(b"\n") != 1):
+            raise ValueError("invalid command target, size or framing")
+        try:
+            child.process.stdin.write(data)
+            child.process.stdin.flush()
+        except BrokenPipeError as error:
+            raise RuntimeError("owned child closed its command pipe early") from error
 
     def verify_identity(self, child, uid, gid):
         if child not in self.children or child.exited:

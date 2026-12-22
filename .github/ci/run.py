@@ -314,7 +314,7 @@ PROCESS_CASES = tuple(sorted(tuple("process_smoke::" + name for name in (
 
 
 def product_executable(messages, name, source_path=None):
-    if name not in {"shaar-server", "shaar-client", "shaar"}:
+    if name not in {"shaar-server", "shaar-client", "shaar", "shaar-peer-probe"}:
         raise ValueError("unknown process-feedback product")
     source = (ROOT / source_path).resolve() if source_path else (ROOT / "crates" / name / "src/main.rs").resolve()
     found = set()
@@ -442,6 +442,13 @@ def process_feedback():
     print("Verified reviewed process lifecycle cases:", len(selected), "legacy and unified")
 
 
+def native_gate_off(build):
+    """The build reports an iroh artifact and none with the test-only packet gate."""
+    iroh = [item for item in map(json.loads, build.splitlines())
+            if item.get("reason") == "compiler-artifact" and item.get("target", {}).get("name") == "iroh"]
+    return bool(iroh) and not any("shaar-native-gate" in item.get("features", []) for item in iroh)
+
+
 def product_manifest():
     """Normal products plus the explicit namespace helper binary; provenance only, no test execution."""
     directory = ROOT / "target/ci-product"
@@ -458,9 +465,7 @@ def product_manifest():
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
         products[name] = {"executable": str(binary), "sha256": digest, "bytes": binary.stat().st_size,
                           "source_path": str(ROOT / "crates" / name / "src/main.rs"), "profile_test": False}
-    iroh = [item for item in map(json.loads, build.splitlines())
-            if item.get("reason") == "compiler-artifact" and item.get("target", {}).get("name") == "iroh"]
-    if not iroh or any("shaar-native-gate" in item.get("features", []) for item in iroh):
+    if not native_gate_off(build):
         raise ValueError("normal products must be built with the native packet gate feature OFF")
     unified, status = capture(
         ["cargo", "build", "--locked", "-p", "shaar-server", "--features", "unified",
@@ -474,6 +479,22 @@ def product_manifest():
     products["shaar"] = {"executable": str(shaar_binary), "sha256": shaar_digest, "bytes": shaar_binary.stat().st_size,
                          "source_path": str(ROOT / "crates/shaar-server/src/cli/shaar.rs"),
                          "profile_test": False, "features": ["unified"]}
+    # The controlled network's `peer` group ends: a normal program on the public SDK behind its own feature.
+    probe, status = capture(
+        ["cargo", "build", "--locked", "-p", "shaar", "--features", "peer-probe",
+         "--bin", "shaar-peer-probe", "--message-format=json"],
+        directory / "probe.build.jsonl", stderr=directory / "probe.build.stderr")
+    if status:
+        raise ValueError("peer probe product build failed: " + str(status))
+    if not native_gate_off(probe):
+        raise ValueError("the peer probe must be built with the native packet gate feature OFF")
+    probe_binary = product_executable(probe, "shaar-peer-probe", "crates/shaar/probes/peer.rs")
+    with probe_binary.open("rb") as stream:
+        probe_digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    products["shaar-peer-probe"] = {"executable": str(probe_binary), "sha256": probe_digest,
+                                    "bytes": probe_binary.stat().st_size,
+                                    "source_path": str(ROOT / "crates/shaar/probes/peer.rs"),
+                                    "profile_test": False, "features": ["peer-probe"]}
     arguments = ["cargo", "test", "--locked", "-p", "shaar", "--test", "identity"]
     messages, status = capture(arguments + ["--no-run", "--message-format=json"],
                                directory / "identity.build.jsonl", stderr=directory / "identity.build.stderr")

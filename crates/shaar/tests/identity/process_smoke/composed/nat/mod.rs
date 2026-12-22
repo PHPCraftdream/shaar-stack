@@ -74,9 +74,11 @@ async fn keys(nonce: &str) -> Result<(), String> {
     .map_err(|e| e.to_string())?;
     let server = hex(&Identity::from_seed([0xd1; 32]).public_key_bytes());
     let client = hex(&Identity::from_seed([0xd2; 32]).public_key_bytes());
+    // A key no case dials with: it fills an allowlist that must not admit the client yet.
+    let spare = hex(&Identity::from_seed([0xd3; 32]).public_key_bytes());
     // Every string field is closed-role text or validated hex, never an arbitrary path.
     println!(
-        "SHAAR_NAT_READY {{\"role\":\"keys\",\"nonce\":\"{nonce}\",\"pid\":{},\"server_key\":\"{server}\",\"client_key\":\"{client}\"}}",
+        "SHAAR_NAT_READY {{\"role\":\"keys\",\"nonce\":\"{nonce}\",\"pid\":{},\"server_key\":\"{server}\",\"client_key\":\"{client}\",\"spare_key\":\"{spare}\"}}",
         std::process::id()
     );
     Ok(())
