@@ -2,6 +2,7 @@
 //! key and the room.
 
 mod admit;
+mod cuts;
 mod follow;
 mod rows;
 
@@ -144,6 +145,21 @@ fn cancel_entries(rotations: &mut [RotationFacts], id: [u8; 16], cancelled: &[Pe
     }
 }
 
+fn cut_entry(rotations: &mut [RotationFacts], id: [u8; 16], cut: PeerKey) {
+    for found in rotations.iter_mut().filter(|found| found.id == id) {
+        for group in &mut found.groups {
+            for (contact, progress) in &mut group.contacts {
+                if *contact == cut {
+                    *progress = match progress {
+                        Progress::Moved => Progress::MovedCut,
+                        _ => Progress::Cut,
+                    };
+                }
+            }
+        }
+    }
+}
+
 /// Does what the owner and the SDK would do with `steps`.
 fn apply(model: &mut Model, rotations: &mut Vec<RotationFacts>, steps: &Steps) {
     for command in &steps.commands {
@@ -154,6 +170,7 @@ fn apply(model: &mut Model, rotations: &mut Vec<RotationFacts>, steps: &Steps) {
             Call::Cancel { rotation, contacts } => {
                 cancel_entries(rotations, *rotation, contacts);
             }
+            Call::Cut { rotation, contact } => cut_entry(rotations, *rotation, *contact),
             Call::Reoffer {
                 contact,
                 target,

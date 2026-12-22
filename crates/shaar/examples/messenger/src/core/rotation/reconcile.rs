@@ -18,6 +18,11 @@ pub enum Call {
         rotation: RotationId,
         contacts: Vec<PeerKey>,
     },
+    /// Cut this contact: the model has a mark that the journal does not.
+    Cut {
+        rotation: RotationId,
+        contact: PeerKey,
+    },
     /// The contact changed its own key: begin a rotation of its current key to `target`
     /// (see [`Model::reoffer_input`]), then cancel `replaces`.
     Reoffer {
@@ -46,19 +51,21 @@ pub struct Refused {
     pub reason: MoveRefusal,
 }
 
-/// What is left to do, in `commands` and `calls`, and what to show, in `refused`. The model
+/// What is left to do, in `commands` and `calls`, and what to show, in the rest. The model
 /// accepts `commands` in their order; `calls` are in the order to make them: the cancels,
-/// the forgets, which free journal places, then the new offers.
+/// the cuts, the forgets, which free journal places, then the new offers.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Steps {
     pub commands: Vec<Command>,
     pub calls: Vec<Call>,
     /// Said again at every run for as long as it holds; nothing is to be done about it.
     pub refused: Vec<Refused>,
+    /// Cuts of the journal that the model has no room to mark, to show like `refused`.
+    pub unmarked: Vec<(AddressId, PeerKey)>,
 }
 
 impl Steps {
-    /// Whether nothing is left to do; `refused` does not count.
+    /// Whether nothing is left to do; `refused` and `unmarked` do not count.
     pub fn is_empty(&self) -> bool {
         self.commands.is_empty() && self.calls.is_empty()
     }
@@ -84,6 +91,10 @@ struct Seen {
 /// A move that the model would refuse is listed in [`Steps::refused`] instead, and the
 /// contact stays as it is. Call it only with a view that was read: an empty
 /// one ends every redirect.
+///
+/// Cut marks and the journal agree in both directions: a cut that the view records is marked,
+/// and a marked contact that the view does not record as cut is cut again. A record with a
+/// cut key on its address is offered nothing there.
 pub fn reconcile(model: &Model, rotations: &[RotationFacts], starting: &[PeerKey]) -> Steps {
     let own = own_addresses(model);
     let records = Records::of(model);
@@ -94,6 +105,49 @@ pub fn reconcile(model: &Model, rotations: &[RotationFacts], starting: &[PeerKey
             .groups
             .iter()
             .any(|group| group.target.is_some_and(|key| starting.contains(&key)))
+    };
+    let mut steps = Steps::default();
+    let mut marking: BTreeSet<(PeerKey, AddressId)> = BTreeSet::new();
+    // Places of `marking` that take room the model does not use yet.
+    let mut planned = 0;
+    for rotation in rotations.iter().filter(|rotation| !started(rotation)) {
+        let Some(&source) = own.get(&rotation.source) else {
+            continue;
+        };
+        for &(key, progress) in rotation.groups.iter().flat_map(|group| &group.contacts) {
+            if !matches!(progress, Progress::Cut | Progress::MovedCut)
+                || model.cut_state(source, key).is_some()
+                || marking.contains(&(key, source))
+            {
+                continue;
+            }
+            // What the command covers: the key and every key of a record that holds it.
+            let covered: BTreeSet<(PeerKey, AddressId)> = records
+                .holding(key)
+                .flat_map(|record| record.keys().keys().iter().copied())
+                .chain([key])
+                .map(|held| (held, source))
+                .collect();
+            let new = covered
+                .iter()
+                .filter(|&&(held, address)| {
+                    model.cut_state(address, held).is_none() && !marking.contains(&(held, address))
+                })
+                .count();
+            if planned + new > model.cut_room() {
+                steps.unmarked.push((source, key));
+                continue;
+            }
+            planned += new;
+            marking.extend(covered);
+            steps.commands.push(Command::CutKey {
+                address: source,
+                key,
+            });
+        }
+    }
+    let marked = |address: AddressId, key: PeerKey| {
+        model.is_cut(address, key) || marking.contains(&(key, address))
     };
     for rotation in rotations {
         let source = own.get(&rotation.source).copied();
@@ -111,9 +165,32 @@ pub fn reconcile(model: &Model, rotations: &[RotationFacts], starting: &[PeerKey
                 .target
                 .and_then(|key| own.get(&key).map(|&address| (key, address)));
             for &(key, progress) in &group.contacts {
-                let Some(record) = record(key) else {
+                let found = record(key);
+                // The key, or another one of its record there, is cut from the source.
+                let cut = source.is_some_and(|address| {
+                    let others = found.into_iter().flat_map(|record| record.keys().keys());
+                    std::iter::once(&key)
+                        .chain(others)
+                        .any(|&held| marked(address, held))
+                });
+                if cut {
+                    match progress {
+                        // The SDK cuts only what was offered.
+                        Progress::Planned => {
+                            cancels.entry(rotation.id).or_default().insert(key);
+                        }
+                        Progress::Offered | Progress::WindowClosed | Progress::Moved => {
+                            steps.calls.push(Call::Cut {
+                                rotation: rotation.id,
+                                contact: key,
+                            });
+                        }
+                        Progress::Cancelled | Progress::Cut | Progress::MovedCut => {}
+                    }
+                }
+                let Some(record) = found else {
                     // Removed, or its source is gone.
-                    if progress.is_pending() {
+                    if progress.is_pending() && !cut {
                         cancels.entry(rotation.id).or_default().insert(key);
                     }
                     continue;
@@ -121,6 +198,7 @@ pub fn reconcile(model: &Model, rotations: &[RotationFacts], starting: &[PeerKey
                 let current = key == record.keys().current();
                 let seen = seen.entry(record.id()).or_default();
                 match progress {
+                    Progress::Planned | Progress::Offered if cut => {}
                     Progress::Planned | Progress::Offered => match target {
                         Some((target, _))
                             if record.trust() == TrustState::Accepted
@@ -146,7 +224,6 @@ pub fn reconcile(model: &Model, rotations: &[RotationFacts], starting: &[PeerKey
             }
         }
     }
-    let mut steps = Steps::default();
     let mut reoffers = Vec::new();
     let mut held: BTreeMap<AddressId, usize> = BTreeMap::new();
     for record in model.raw_contacts() {
@@ -242,12 +319,14 @@ pub fn reconcile(model: &Model, rotations: &[RotationFacts], starting: &[PeerKey
             rotation: rotation.id,
         })
         .collect();
+    let cuts = std::mem::take(&mut steps.calls);
     steps.calls = cancels
         .into_iter()
         .map(|(rotation, contacts)| Call::Cancel {
             rotation,
             contacts: contacts.into_iter().collect(),
         })
+        .chain(cuts)
         .chain(forgets)
         .chain(reoffers)
         .collect();

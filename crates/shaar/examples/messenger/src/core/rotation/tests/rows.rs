@@ -26,6 +26,13 @@ fn end() -> Command {
     Command::CancelRedirect { contact: cid(1) }
 }
 
+fn mark(held: u64) -> Command {
+    Command::CutKey {
+        address: at(SOURCE),
+        key: key(held),
+    }
+}
+
 fn moved() -> Command {
     Command::ConfirmRotation {
         contact: cid(1),
@@ -56,7 +63,7 @@ fn steps(commands: Vec<Command>, calls: Vec<Call>) -> Steps {
     Steps {
         commands,
         calls,
-        refused: Vec::new(),
+        ..Steps::default()
     }
 }
 
@@ -94,7 +101,13 @@ fn each_progress_state_gives_its_row() {
                 Progress::Cancelled => vec![forget(1)],
                 _ => vec![],
             };
-            assert_eq!(found, steps(expected.clone(), calls), "{progress:?}");
+            // A cut that the model does not know yet is marked first.
+            let mut commands = match progress {
+                Progress::Cut | Progress::MovedCut => vec![mark(1)],
+                _ => vec![],
+            };
+            commands.extend(expected.clone());
+            assert_eq!(found, steps(commands, calls), "{progress:?}");
             let record = model.contact(cid(1)).unwrap();
             assert_eq!(record.address(), at(address), "{progress:?}");
             assert_eq!(record.phase(), phase, "{progress:?}");
@@ -333,14 +346,8 @@ fn a_contact_that_changed_its_key_is_offered_again() {
 
 #[test]
 fn a_stale_offer_is_cancelled_once_the_current_key_is_covered() {
-    let cases = [
-        // Stopped between the new rotation and the cancel of the old one.
-        (Progress::Planned, vec![]),
-        (Progress::Offered, vec![]),
-        // The program removed the current key from the old address.
-        (Progress::Cut, vec![end()]),
-    ];
-    for (current, commands) in cases {
+    // Stopped between the new rotation and the cancel of the old one.
+    for current in [Progress::Planned, Progress::Offered] {
         let mut model = changed_key(true);
         let mut rotations = vec![
             rotation(1, SOURCE, TARGET, &[(1, Progress::Offered)]),
@@ -348,8 +355,20 @@ fn a_stale_offer_is_cancelled_once_the_current_key_is_covered() {
         ];
         let found = settle(&mut model, &mut rotations);
         let calls = vec![cancel(1, &[1]), forget(1)];
-        assert_eq!(found, steps(commands, calls), "{current:?}");
+        assert_eq!(found, steps(vec![], calls), "{current:?}");
     }
+    // The program removed the current key from the old address: the whole record is cut.
+    let mut model = changed_key(true);
+    let mut rotations = vec![
+        rotation(1, SOURCE, TARGET, &[(1, Progress::Offered)]),
+        rotation(2, SOURCE, TARGET, &[(2, Progress::Cut)]),
+    ];
+    let found = settle(&mut model, &mut rotations);
+    let cut = Call::Cut {
+        rotation: [1; 16],
+        contact: key(1),
+    };
+    assert_eq!(found, steps(vec![mark(2), end()], vec![cut]));
 }
 
 #[test]

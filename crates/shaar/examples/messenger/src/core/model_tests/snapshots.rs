@@ -141,6 +141,8 @@ fn from_snapshot_refuses_duplicate_addresses() {
             key_limit: DEFAULT_KEY_LIMIT,
             addresses: pair.to_vec(),
             contacts: vec![],
+            cuts: vec![],
+            rotations_expected: false,
         })
     };
     assert_eq!(

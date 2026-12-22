@@ -2,6 +2,9 @@
 //! `Rotator` still have to do, whom each host admits, whether a contact is followed to an
 //! offered key, and the room a new rotation needs. No I/O, clock or SDK call.
 //!
+//! A cut is marked in the model before the `Rotator` is asked for it (see
+//! `Command::CutKey`), so a lost or older journal file admits nobody the user cut.
+//!
 //! The SDK's view cannot be built outside the SDK, so the rules read [`RotationFacts`],
 //! which the caller copies from it. A key names a contact on the source of its rotation.
 

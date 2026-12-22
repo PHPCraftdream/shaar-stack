@@ -6,7 +6,7 @@ use shaar::PeerKey;
 
 use super::{Progress, Records, RotationFacts, own_addresses};
 use crate::core::contacts::{Contact, ContactId, TrustState};
-use crate::core::state::{AddressId, Model};
+use crate::core::state::{AddressId, CutState, Model};
 
 /// What every address's answer reads, built once for one model and one view.
 pub struct Admission<'a> {
@@ -52,13 +52,27 @@ impl<'a> Admission<'a> {
         }
     }
 
+    /// The answers for a journal that cannot be opened, or is missing although
+    /// [`Model::expects_rotations`].
+    ///
+    /// Each address admits its own accepted records, but for its cut marks. A redirected
+    /// contact stays admitted on its source: it may have moved, which only the lost file
+    /// says, but the old address stays valid until the user cuts the contact, and every cut
+    /// is marked in the model first. No target admits a contact that is not on it yet, and no
+    /// old address admits one that has moved: nothing says where either came from.
+    pub fn without_view(model: &'a Model) -> Self {
+        Self::new(model, &[])
+    }
+
     /// Every key the host of `address` admits, each once. A record counts when it is
-    /// accepted and `saved` says so; an unknown address admits nobody.
+    /// accepted, `saved` says so and none of its keys is cut from the address; an unknown
+    /// address admits nobody.
     ///
     /// Admitted are the keys of the records of the address, of the records that a rotation
     /// brings to it, and of the records that moved away from it, on any later address. Keys
-    /// of a record cut from this address, or of a record of this address that does not
-    /// count, are admitted by no rule.
+    /// cut from this address, by a mark of the model or by the view unless the user let them
+    /// back, and the other keys of their record, are admitted by no rule. So are the keys of
+    /// a record of this address that does not count.
     pub fn admitted(
         &self,
         address: AddressId,
@@ -67,8 +81,12 @@ impl<'a> Admission<'a> {
         let Some(host) = self.model.address(address).map(|found| found.key()) else {
             return BTreeSet::new();
         };
-        let counts =
-            |record: &Contact| record.trust() == TrustState::Accepted && saved(record.id());
+        let cut = |key: &PeerKey| self.model.is_cut(address, *key);
+        let counts = |record: &Contact| {
+            record.trust() == TrustState::Accepted
+                && saved(record.id())
+                && !record.keys().keys().iter().any(cut)
+        };
         let mut admitted = BTreeSet::new();
         let mut shut = BTreeSet::new();
         for record in self.by_address.get(&address).into_iter().flatten() {
@@ -95,8 +113,17 @@ impl<'a> Admission<'a> {
                     let Some(target) = group.target.filter(|_| outgoing) else {
                         continue;
                     };
+                    // A cut of the journal that the user lifted since counts no more.
+                    let lifted = self.model.cut_state(address, key) == Some(CutState::LetBack);
                     match progress {
-                        Progress::Moved => {
+                        Progress::Cut | Progress::MovedCut if !lifted => {
+                            shut.insert(key);
+                            let here = self.records.get(address, key);
+                            for record in here.into_iter().chain(self.moved_on(target, key)) {
+                                shut.extend(record.keys().keys());
+                            }
+                        }
+                        Progress::Moved | Progress::MovedCut => {
                             let found: Vec<&Contact> = self.moved_on(target, key).collect();
                             if found.iter().all(|record| counts(record)) {
                                 for record in found {
@@ -104,19 +131,12 @@ impl<'a> Admission<'a> {
                                 }
                             }
                         }
-                        Progress::Cut | Progress::MovedCut => {
-                            shut.insert(key);
-                            let here = self.records.get(address, key);
-                            for record in here.into_iter().chain(self.moved_on(target, key)) {
-                                shut.extend(record.keys().keys());
-                            }
-                        }
                         _ => {}
                     }
                 }
             }
         }
-        admitted.retain(|key| !shut.contains(key));
+        admitted.retain(|key| !shut.contains(key) && !cut(key));
         admitted
     }
 
