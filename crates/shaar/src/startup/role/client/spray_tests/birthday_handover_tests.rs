@@ -16,13 +16,22 @@ use crate::path::Dialer;
 use crate::startup::preflight::preflight_client;
 use crate::startup::resources::SharedResourcesStart;
 use crate::startup::role::dialers::NativeDialer;
+
+use super::DialLink;
 use crate::startup::role::{RoleEvent, RoleEventLog};
 
 impl NativeDialer {
     fn with_test_punch_channel(mut self, channel: PunchChannel) -> Self {
-        self.punch = Some(channel);
+        self.punch = Some(DialLink::Own(channel));
         self
     }
+}
+
+/// The `bdYl` prefix plus `tag`: a transport claims its key process-wide.
+fn listener_seed(tag: u8) -> [u8; 32] {
+    let mut seed = [tag; 32];
+    seed[..4].copy_from_slice(b"bdYl");
+    seed
 }
 
 async fn start_ygg_listener(seed: u8) -> (YggTransport, u16) {
@@ -31,7 +40,7 @@ async fn start_ygg_listener(seed: u8) -> (YggTransport, u16) {
         let port = socket.local_addr().unwrap().port();
         drop(socket);
         let config = YggConfig {
-            seed: [seed; 32],
+            seed: listener_seed(seed),
             listen: vec![format!("tcp://127.0.0.1:{port}")],
             peers: Vec::new(),
             allowed_public_keys: Vec::new(),
@@ -160,7 +169,7 @@ async fn dialer(
     .with_hit_handover(handover)
     .with_test_punch_channel(punch);
     if let Some(mailbox) = mailbox {
-        dialer.spray = dialer.spray.with_mailbox(mailbox);
+        dialer.spray = dialer.spray.map(|spray| spray.with_mailbox(mailbox));
     }
     (start, dialer, endpoint_for_close, ygg_listener)
 }

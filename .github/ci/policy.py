@@ -17,6 +17,9 @@ NESTED = {"shaar-ygg-core": "crates/shaar-ygg-core/Cargo.toml"}
 # The messenger example is nested under the SDK directory but is a root workspace member.
 MESSENGER_DIR = "crates/shaar/examples/messenger/"
 NESTED_MANIFESTS = {MESSENGER_DIR + "Cargo.toml": "shaar-messenger"}
+# The window's page and the node tests of its logic; the tests stay outside the shipped assets.
+PAGE_TESTS = MESSENGER_DIR + "page-tests/"
+PAGE_INPUTS = (MESSENGER_DIR + "assets/", PAGE_TESTS)
 # Manifests that link the Yggdrasil adapter into the guarded normal SDK graph; changing one runs the graph proof.
 GRAPH_INPUTS = frozenset({"crates/shaar-ygg/Cargo.toml", "crates/shaar-ygg-core/Cargo.toml"})
 # Recipes whose prepared trees the graph proof compares by digest against the control revision's own
@@ -100,6 +103,8 @@ SUITES = {
 # First matching owner wins. Shared wiring gets small contract suites, not SDK/dependency campaigns.
 RULES = (
     (MESSENGER_DIR, ("apps",)),
+    # The SDK example that a library test compiles and runs; the detached consumer runs it too.
+    ("crates/shaar/examples/contacts.rs", ("sdk-startup",)),
     ("crates/shaar-p2p/src/bridge/", ("p2p-bridge",)),
     ("crates/shaar-p2p/src/executor.rs", ("p2p-executor",)),
     ("crates/shaar-p2p/src/packet.rs", ("p2p-packet",)),
@@ -345,6 +350,9 @@ def select(paths, *, full=False):
         elif path in {"LICENSE-MIT", "LICENSE-APACHE"}:
             flags["license"] = True
             owned = ["license"]
+        elif path.startswith(PAGE_TESTS):
+            # No Rust source reads them: the node step alone owns them.
+            owned = ["page"]
         elif path == "crates/shaar/Cargo.toml":
             add(target("shaar"))
             flags["license"] = True
@@ -453,12 +461,17 @@ def select(paths, *, full=False):
         if path.startswith((
             "crates/shaar/src/startup/facade/",
             "docs/guide/sdk-example",
+            "crates/shaar/examples/contacts.rs",
             "crates/shaar/src/native_discovery/runtime/tests/fixture/wire.rs",
             "crates/shaar/tests/identity/process_smoke/composed/mod.rs",
         )):
             flags["sdk"] = True
         if path.startswith("crates/shaar/src/identity/store"):
             flags["identity_probe"] = True
+        if not full and path.startswith(PAGE_INPUTS) and not path.endswith(".md"):
+            flags["page"] = True
+            if "page" not in owned:
+                owned.append("page")
         suites.update(owned)
         reasons.append({"path": path, "suites": owned})
     if (GRAPH_INPUTS & set(paths) or any(path.startswith(GRAPH_RECIPES) for path in paths)) and not full:
@@ -466,6 +479,8 @@ def select(paths, *, full=False):
         add(target("shaar", kind="test", name="native_graph_witness"))
     if CARRIER_FRAME_INPUTS & set(paths) and not full:
         flags["carrier_frames"] = True
+    if full:
+        flags["page"] = True
     flags.update(full=full, rust=full or bool(targets), product=bool(targets))
     flags["prepare"] = full or bool(targets) or any(flags[name] for name in DOMAINS)
     return {"selection": flags, "targets": [targets[key] for key in sorted(targets)],

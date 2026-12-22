@@ -634,8 +634,8 @@ class WorkflowTests(unittest.TestCase):
     def test_feature_and_manual_comparisons_fetch_integration_base(self):
         fetch = named_steps(WORKFLOW.read_text(encoding="utf-8"))["Fetch upstream comparison base for feature revisions"]
         self.assertIn("github.event_name == 'workflow_dispatch'", fetch)
-        self.assertIn("github.ref != 'refs/heads/develop'", fetch)
-        self.assertIn("refs/heads/develop:refs/remotes/ci-upstream/develop", fetch)
+        self.assertIn("github.ref != 'refs/heads/main'", fetch)
+        self.assertIn("refs/heads/main:refs/remotes/ci-upstream/main", fetch)
         self.assertNotIn("github.event.before", fetch)
 
     def test_ci_control_tests_are_separate_from_product_dependency_proofs(self):

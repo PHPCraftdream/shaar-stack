@@ -488,6 +488,13 @@ pub(super) fn dead_bootstrap_v4() -> SocketAddrV4 {
     }
 }
 
+/// The `ovTr` prefix plus `tag`: a transport claims its key process-wide.
+fn transit_seed(tag: u8) -> [u8; 32] {
+    let mut seed = [tag; 32];
+    seed[..4].copy_from_slice(b"ovTr");
+    seed
+}
+
 /// One real loopback Yggdrasil transit core on a free reserved port (the
 /// `ygg_start_tests` listener pattern, retrying on a lost bind race). The
 /// caller RETAINS the transport for the whole role's life: dropping it closes
@@ -497,7 +504,7 @@ pub(super) async fn transit_listener(seed: u8) -> (YggTransport, u16) {
         let port = reserve_tcp_port();
         let uri = format!("tcp://127.0.0.1:{port}");
         let config = YggConfig {
-            seed: [seed; 32],
+            seed: transit_seed(seed),
             listen: vec![uri],
             peers: Vec::new(),
             allowed_public_keys: Vec::new(),

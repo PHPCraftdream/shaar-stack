@@ -28,8 +28,10 @@ mod secure;
 // typed payload of the public `StartupError::BootstrapDns`.
 pub use secure::BootstrapDnsFailure;
 
-/// Matches the signaling admission bound (`crate::network::signaling::check_peers`).
-pub const MAX_STARTUP_APP_PEERS: usize = 16;
+/// The most raw application-peer entries of a composed start: the bound of the
+/// live key table. Punch, Yggdrasil and the signaling carrier serve only its
+/// fallback places.
+pub const MAX_STARTUP_APP_PEERS: usize = 256;
 
 /// Validated composed-startup inputs; borrows the caller's data.
 #[derive(Debug)]
@@ -136,8 +138,8 @@ fn preflight_shared<'a>(
 ) -> Result<ComposedStartupPlan<'a>, StartupError> {
     let network = network.ok_or(StartupError::NetworkRequired)?;
     // Raw-entry bound before any identity work; duplicates are counted so
-    // deduplication can never evade the cap (dedup happens later, inside
-    // signaling admission).
+    // deduplication can never evade the cap (dedup happens later, in the
+    // key table).
     if app_peers.len() > MAX_STARTUP_APP_PEERS {
         return Err(StartupError::TooManyAppPeers {
             count: app_peers.len(),

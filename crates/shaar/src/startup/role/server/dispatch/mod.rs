@@ -109,8 +109,8 @@ impl Dispatcher {
 /// accept arms and the direct SDK accept loop all call this. It validates the
 /// session through the dispatcher and, on refusal, performs the terminal
 /// reject: a `NotAllowlisted` or `Paused` session is denied with the
-/// access-denied application code; any other refusal is dropped (closing the
-/// connection, reaching no
+/// access-denied application code; any other one is refused without it (closing
+/// the connection, reaching no
 /// service and no admitted event) and the rejection's operator line is
 /// emitted. `Some` only for a session that may be served.
 pub(in crate::startup) fn admit_or_reject(
@@ -123,7 +123,7 @@ pub(in crate::startup) fn admit_or_reject(
             if matches!(rejection, Rejection::Paused | Rejection::NotAllowlisted) {
                 session.deny();
             } else {
-                drop(session);
+                session.refuse();
             }
             crate::network::observe::emit_str(rejection.line());
             None

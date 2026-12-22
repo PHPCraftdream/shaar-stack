@@ -76,7 +76,7 @@ async fn close_live_closes_the_removed_keys_sessions_and_leaves_another_key_serv
 #[tokio::test]
 async fn paused_server_keeps_live_sessions_and_a_stopped_server_refuses_changes() {
     let calls = Arc::new(AtomicUsize::new(0));
-    let mut server = start_direct_with(Arc::clone(&calls), &[2, 3], false).await;
+    let mut server = start_direct_with(0x08, Arc::clone(&calls), &[2, 3], false).await;
     let control = server.control();
     let mut status = control.status();
     let table = control.cell.allowlist();

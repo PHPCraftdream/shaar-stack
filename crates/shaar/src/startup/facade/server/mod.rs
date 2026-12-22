@@ -9,7 +9,7 @@ mod lane;
 mod peer;
 
 pub use builder::ServerBuilder;
-pub use peer::{MAX_PEERS, Peer, PeerError, PeerTarget};
+pub use peer::{HARD_PEER_LIMIT, MAX_PEERS, Peer, PeerError, PeerTarget};
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -18,7 +18,9 @@ use std::sync::Arc;
 
 use tokio::task::JoinSet;
 
+use self::flex::address::lease::KeyLease;
 use self::flex::control::{ControlCell, ServerControl, StopGuard, stop_requested};
+use self::flex::rotation::desk::RotationSettings;
 use super::runtime::{self, Ready, Running};
 use super::{
     AllowList, BudgetError, PeerKey, ProgramBudget, SdkError, ServerBudget, Service, WorkLane,
@@ -28,7 +30,8 @@ use crate::config::{PublishAddress, ServerConfig};
 use crate::identity::{AddressKey, Identity};
 use crate::network::observe::{LogSink, SinkContext, SinkHandle};
 use crate::network::{
-    Allowlist, Endpoint, ForwardError, Limits, NetworkError, ServeReport, ServiceStream,
+    Accepted, Allowlist, ControlContext, ControlSlots, Endpoint, ForwardError, Limits,
+    NetworkError, RotationAnswers, ServeReport, ServiceStream, spawn_control,
 };
 use crate::startup::resources::SharedResources;
 use crate::startup::role::server::dispatch::attached::AttachedStack;
@@ -76,6 +79,8 @@ pub struct Server {
     config: ServerConfig,
     identity: Identity,
     allow: AllowList,
+    /// The keys that take the fallback places first.
+    priority: Vec<PeerKey>,
     service: Service,
     address_key: Option<AddressKey>,
     log_sink: Option<SinkHandle>,
@@ -91,6 +96,7 @@ pub struct Server {
     /// Whether the Server starts bound and claimed but paused: no
     /// publication and no admission until the first resume.
     start_paused: bool,
+    rotation: RotationSettings,
 }
 
 impl Server {
@@ -148,30 +154,21 @@ impl Server {
 
     /// The one live allowed-key table of this Server: the start list, the
     /// Server's own key and, on a composed Server, the pinned relay's peer
-    /// identity refused by later mutations, within the shape's capacity
-    /// (`MAX_STARTUP_APP_PEERS` composed, `MAX_ENTRIES` direct).
+    /// identity refused by later mutations, within `MAX_ENTRIES` entries.
     fn live_allowlist(&self) -> Result<Allowlist, SdkError> {
-        let composed = self.config.network().is_some();
-        let capacity = if composed {
-            crate::startup::MAX_STARTUP_APP_PEERS
-        } else {
-            super::peers::MAX_ENTRIES
-        };
         let reserved = self
             .config
             .network()
             .and_then(|network| network.signaling())
             .and_then(|signaling| signaling.relay_peer_id());
-        match self
+        let own = PeerKey::of(&self.identity);
+        let live = self
             .allow
-            .to_network(capacity, PeerKey::of(&self.identity), reserved)
-        {
-            Ok(live) => Ok(live),
-            Err(_) if composed => Err(SdkError::Startup(StartupError::TooManyAppPeers {
-                count: self.allow.len(),
-            })),
-            Err(error) => Err(SdkError::Network(error)),
-        }
+            .to_network(super::peers::MAX_ENTRIES, own, reserved)
+            .map_err(SdkError::Network)?;
+        live.prioritize(&self.priority);
+        self.rotation.restore_into(&live)?;
+        Ok(live)
     }
 
     /// Serves on the caller's runtime when no sink is configured and no `program_threads`
@@ -184,6 +181,11 @@ impl Server {
     /// and role completion, then joins shutdown on request. The shutdown future need not be
     /// `Send`; a sink callback must not call back into the same Server.
     /// A Server built with `start_paused` is refused with [`SdkError::Setup`] before any bind.
+    /// A sink-free run also takes the process-wide key lease first: another live Server in
+    /// this process holding the key is refused with `SdkError::Address(AddressError::KeyInUse)`
+    /// before the generation claim or any bind, and the lease is released when the
+    /// run ends or this future is dropped (a sink-free run holds the lease on the caller
+    /// future itself). With a sink, the role task releases it instead.
     /// cancel-safe: NO — dropping it leaves the shutdown to a best-effort drop.
     pub async fn run(self, shutdown: impl Future<Output = ()>) -> Result<(), SdkError> {
         if self.start_paused {
@@ -192,6 +194,11 @@ impl Server {
             ));
         }
         if self.log_sink.is_none() {
+            // The process-wide key lease comes FIRST: no claim, bind or budget
+            // side effect happens when another live Server holds this key.
+            // `_lease` lives across the whole sink-free drive and drops when
+            // `run` returns or this future is dropped.
+            let _lease = KeyLease::acquire(self.address())?;
             // The claim is atomic with the totals read: a declared
             // `program_threads` total refuses the sink-free run before any
             // start, while an uncapped claim keeps the caller-runtime path.
@@ -216,10 +223,22 @@ impl Server {
     /// Runs the Server through the shared generation and returns once the Server is up; the
     /// handle is `Send`. With `start_paused`, the Server binds and claims its identity but
     /// advertises and admits nothing until the first `resume`; the ready announcement does
-    /// not publish `Serving`. cancel-safe: NO — startup cancellation does not guarantee the
+    /// not publish `Serving`. The process-wide key lease is taken before any bind, generation
+    /// claim or budget side effect and is refused typed with
+    /// `SdkError::Address(AddressError::KeyInUse)` when another live Server in this process
+    /// holds the key. It is released at the role task tail, after the joined close, so
+    /// `wait()`/`shutdown()` return after the release and a same-key restart succeeds
+    /// directly without retry; a dropped handle releases asynchronously, and a dropped start
+    /// future or failed start releases through the role tail. Honest scope limit: the lease
+    /// covers only facade Servers in this process — not other processes, other devices
+    /// holding the same seed, or crate-internal roles that bypass the facade.
+    /// cancel-safe: NO — startup cancellation does not guarantee the
     /// role has ended: it is asked to stop but may outlive this future.
     pub async fn start(self) -> Result<RunningServer, SdkError> {
         let address = self.address();
+        // Before any bind, generation claim or budget side effect: a refused
+        // start leaves nothing behind.
+        let lease = KeyLease::acquire(address)?;
         let explicit_weight = self.explicit_weight;
         let start_paused = self.start_paused;
         let admission = if start_paused {
@@ -233,13 +252,14 @@ impl Server {
             .with_admission_gate(admission.clone())
             .with_publication_withheld(withheld);
         let sink = server.log_sink.clone();
-        let cell = Arc::new(if start_paused {
+        let cell = if start_paused {
             ControlCell::paused(admission, live.clone())
         } else {
             ControlCell::new(admission, live.clone())
-        });
+        };
+        let cell = Arc::new(cell.with_confirmation(server.rotation.confirm.is_some()));
         let role_cell = Arc::clone(&cell);
-        let running = runtime::spawn_with_role(
+        let running = runtime::spawn_with_role_guard(
             "shaar-server",
             sink,
             // The Server's OWN key names its single work account, so a
@@ -248,6 +268,7 @@ impl Server {
                 key: address,
                 explicit_weight,
             },
+            Box::new(lease),
             move |stop, mut ready: Ready<ServerReady>| {
                 let cell = Arc::clone(&role_cell);
                 async move {
@@ -289,10 +310,12 @@ impl Server {
             },
         )
         .await?;
+        let stop_requests = cell.stop_receiver();
         Ok(RunningServer {
             address,
             running,
             control: ServerControl::from_cell(cell),
+            stop_requests,
         })
     }
     /// Start, serve and close; `ready` receives the bound native address once the Server is up.
@@ -306,6 +329,7 @@ impl Server {
             mut config,
             identity,
             allow: _,
+            priority: _,
             service,
             address_key,
             log_sink: _,
@@ -314,7 +338,9 @@ impl Server {
             admission,
             publication_withheld,
             start_paused: _,
+            rotation,
         } = self;
+        let desk = rotation.desk(&identity, &live);
         // Encrypted publication needs a key from the builder or from the configuration's key file;
         // a rebuilt in-memory configuration carries neither. Refuse it before any shape binds.
         if config.publish_address() == PublishAddress::Encrypted
@@ -337,15 +363,16 @@ impl Server {
                 service,
                 address_key.as_ref(),
                 budget,
-                admission,
+                (admission, desk),
                 publication_withheld,
                 shutdown,
                 ready,
             )
             .await
         } else {
+            let control = (admission, desk);
             direct(
-                &config, &identity, live, service, budget, admission, shutdown, ready,
+                &config, &identity, live, service, budget, control, shutdown, ready,
             )
             .await
         }
@@ -364,7 +391,7 @@ async fn composed(
     service: Service,
     address_key: Option<&AddressKey>,
     budget: Option<ServerBudget>,
-    admission: AdmissionGate,
+    (admission, desk): Control,
     publication_withheld: bool,
     shutdown: &mut Pin<&mut impl Future<Output = ()>>,
     ready: impl FnOnce(Option<SocketAddr>, Option<SharedResources>, Option<AttachedStack>),
@@ -384,7 +411,9 @@ async fn composed(
     if let Some(key) = address_key {
         role = role.with_address_key(key.duplicate());
     }
-    role = role.with_gates(admission, publication_withheld);
+    role = role
+        .with_gates(admission, publication_withheld)
+        .with_rotation(desk);
     if let Service::Handler(handler) = service {
         role = role.with_handler(service_handler(handler));
     }
@@ -417,6 +446,9 @@ fn service_handler(handler: Arc<dyn Handler>) -> StreamHandler {
     Arc::new(move |peer, stream| handler.handle(peer, stream))
 }
 
+/// What decides the control channel: the admission gate and the rotation desk.
+type Control = (AdmissionGate, Option<Arc<dyn RotationAnswers>>);
+
 /// The direct shape: one native socket, no DHT, no fallback.
 #[expect(
     clippy::too_many_arguments,
@@ -428,7 +460,7 @@ async fn direct(
     live: Allowlist,
     service: Service,
     budget: Option<ServerBudget>,
-    admission: AdmissionGate,
+    (admission, desk): Control,
     shutdown: &mut Pin<&mut impl Future<Output = ()>>,
     ready: impl FnOnce(Option<SocketAddr>, Option<SharedResources>, Option<AttachedStack>),
 ) -> Result<(), SdkError> {
@@ -436,6 +468,10 @@ async fn direct(
     let mut endpoint = Endpoint::bind(identity, config.bind(), live.clone(), limits)
         .await
         .map_err(SdkError::Network)?;
+    // The control connections share the SAME gate clone as the ControlCell:
+    // pause/resume closes and opens control admission with session admission.
+    let control = ControlContext::new(ControlSlots::of(), admission.clone());
+    endpoint.attach_control(control.with_desk(desk));
     // The direct shape dispatches through the same single ingress and plan
     // as the composed role, bound to this endpoint's exact admission pool.
     let slots = endpoint.admission_slots();
@@ -469,6 +505,7 @@ async fn accept_loop(
 ) -> Result<(), SdkError> {
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let mut sessions: JoinSet<SessionResult> = JoinSet::new();
+    let mut controls: JoinSet<()> = JoinSet::new();
     let outcome = 'serve: loop {
         while let Some(joined) = sessions.try_join_next() {
             if let Err(error) = reaped(joined) {
@@ -483,8 +520,10 @@ async fn accept_loop(
                     break Err(error);
                 }
             }
-            accepted = endpoint.accept(), if sessions.len() < MAX_SESSIONS => match accepted {
-                Ok(session) => {
+            accepted = endpoint.accept_any() => match accepted {
+                // The data slots bound the live sessions, so a full set never waits here:
+                // control must be served and a stop must be seen.
+                Ok(Accepted::Data(session)) => {
                     // The shared ingress of both Server shapes drops a refusal itself.
                     if let Some(admitted) =
                         admit_or_reject(dispatcher, session)
@@ -492,10 +531,14 @@ async fn accept_loop(
                         spawn_admitted(&mut sessions, admitted, dispatcher, &stop_rx)
                     }
                 }
+                Ok(Accepted::Control(control)) => {
+                    spawn_control(&mut controls, control, stop_rx.clone())
+                }
                 Err(NetworkError::Closed) => break Err(SdkError::Network(NetworkError::Closed)),
                 // A rejected or failed admission never ends the Server.
                 Err(_) => {}
             },
+            _ = controls.join_next(), if !controls.is_empty() => {},
         }
     };
     let _ = stop_tx.send(true);
@@ -505,6 +548,8 @@ async fn accept_loop(
             drained = Err(error);
         }
     }
+    // The stop watch released every control task; a failed join is tolerated.
+    while controls.join_next().await.is_some() {}
     outcome.and(drained)
 }
 
@@ -552,6 +597,7 @@ pub struct RunningServer {
     address: PeerKey,
     running: Running<ServerReady>,
     control: ServerControl,
+    stop_requests: tokio::sync::watch::Receiver<bool>,
 }
 
 /// What a started Server announces: its bound native address, for a
@@ -580,6 +626,12 @@ impl RunningServer {
     /// [`RunningServer::shutdown`].
     pub fn control(&self) -> ServerControl {
         self.control.clone()
+    }
+
+    /// Turns `true` at a stop request through this handle or any [`ServerControl`]
+    /// of this Server, and never at an end on its own.
+    pub(in crate::startup::facade) fn stop_requests(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.stop_requests.clone()
     }
 
     /// Crate-internal handle to the Server's composition resources for the

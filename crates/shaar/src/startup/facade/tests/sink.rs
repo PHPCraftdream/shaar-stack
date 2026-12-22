@@ -483,10 +483,10 @@ async fn t6_run_with_sink_uses_role_thread_and_resolves_on_shutdown() {
         .build()
         .unwrap();
     let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let server_key = server.address();
     let run = server.run(async move {
         let _ = stop_rx.await;
     });
-    let server_key = super::direct::key(1);
     let client_flow = async move {
         let (client, mut stream) = loop {
             match Client::builder(identity(2), server_key)
@@ -537,7 +537,7 @@ async fn t6_run_with_sink_uses_role_thread_and_resolves_on_shutdown() {
 
 #[tokio::test]
 async fn t7_from_config_instances_and_both_builders_accept_sinks() {
-    let server_identity = identity(1);
+    let server_identity = super::direct::fresh_identity();
     let client_identity = identity(2);
     let server_lines = Arc::new(Mutex::new(Vec::new()));
     let client_lines = Arc::new(Mutex::new(Vec::new()));

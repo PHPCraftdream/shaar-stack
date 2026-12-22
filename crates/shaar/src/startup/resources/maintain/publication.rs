@@ -130,6 +130,12 @@ impl Publication {
         self.last_composed.as_ref().is_some_and(|last| last == next)
     }
 
+    /// Whether the last processed composition holds no address: the publisher
+    /// signs no record for such a list and still answers success.
+    pub(super) fn composed_nothing(&self) -> bool {
+        self.last_composed.as_ref().is_some_and(Vec::is_empty)
+    }
+
     /// Records `next` as the processed composition; called by the loop's
     /// `Event::Snapshot` handler and by the force-replacement `submit` seam.
     pub(super) fn record_composition(&mut self, next: &[TransportAddr]) {

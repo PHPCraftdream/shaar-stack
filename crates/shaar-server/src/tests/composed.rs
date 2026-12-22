@@ -1,30 +1,4 @@
-use shaar::identity::Identity;
-use shaar::identity::PeerKey;
-
-use crate::test_support::check_composed_limit;
-
-fn key(seed: u8) -> PeerKey {
-    PeerKey::from_bytes(Identity::from_seed([seed; 32]).public_key_bytes()).unwrap()
-}
-
-#[test]
-fn composed_limit_is_the_signaling_peer_bound_of_sixteen() {
-    assert_eq!(shaar::startup::MAX_STARTUP_APP_PEERS, 16);
-    let max = shaar::startup::MAX_STARTUP_APP_PEERS;
-    let at_limit: Vec<_> = (0..16).map(key).collect();
-    assert_eq!(check_composed_limit(&at_limit, max), Ok(()));
-    let over: Vec<_> = (0..17).map(key).collect();
-    let error = check_composed_limit(&over, max).unwrap_err();
-    assert!(error.contains("`allowlist_path`"), "{error}");
-    assert!(error.contains("17") && error.contains("16"), "{error}");
-}
-
-#[test]
-fn composed_limit_counts_distinct_keys_only() {
-    let mut keys: Vec<_> = (0..16).map(key).collect();
-    keys.extend((0..16).map(key));
-    assert_eq!(check_composed_limit(&keys, 16), Ok(()));
-}
+//! The composed Server process: a service stop signal ends it gracefully.
 
 /// Child fixture: arms the real shutdown signal and waits for SIGTERM.
 #[cfg(unix)]

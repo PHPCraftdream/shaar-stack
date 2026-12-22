@@ -498,3 +498,28 @@ async fn sixteen_concurrent_streams_open_after_a_drained_stream() {
     .await
     .expect("stream window regression deadline");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_after_the_peer_closed_the_session_names_how_it_closed() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        for (denial, expected) in [
+            (true, ForwardError::AccessDenied),
+            (false, ForwardError::PeerClosed),
+        ] {
+            let (server, client, accepted, connected) = sessions().await;
+            if denial {
+                accepted.deny();
+            } else {
+                accepted.refuse();
+            }
+            // The close has reached the client before the open.
+            connected.closed().await;
+            let opened = protocol::open(&connected.connection).await;
+            assert_eq!(opened.err(), Some(expected));
+            assert_eq!(connected.open_stream().await.err(), Some(expected));
+            tokio::join!(server.close(), client.close());
+        }
+    })
+    .await
+    .expect("closed-session open deadline");
+}

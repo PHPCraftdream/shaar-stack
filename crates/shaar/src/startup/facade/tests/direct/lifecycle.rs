@@ -174,7 +174,7 @@ async fn a_closed_admission_gate_refuses_new_clients_while_a_live_session_contin
 
     let calls = Arc::new(AtomicUsize::new(0));
     let gate = AdmissionGate::new();
-    let server = Server::builder(identity(1))
+    let server = Server::builder(fresh_identity())
         .allow(AllowList::new([key(2), key(4), key(5)]).unwrap())
         .bind(loopback())
         .handler(pong_handler(Arc::clone(&calls)))
@@ -231,4 +231,89 @@ async fn a_closed_admission_gate_refuses_new_clients_while_a_live_session_contin
     timeout(WAIT, client.shutdown()).await.unwrap().unwrap();
     timeout(WAIT, reopened.shutdown()).await.unwrap().unwrap();
     timeout(WAIT, server.shutdown()).await.unwrap().unwrap();
+}
+
+/// Holds its stream open until the session ends.
+async fn hold(_: PeerKey, mut stream: ServiceStream) {
+    let _ = stream.read_to_end(&mut Vec::new()).await;
+}
+
+/// The close of a Direct lane's session has reached the client before the next open: a
+/// stream opened before the close has ended, so nothing here depends on timing.
+#[tokio::test]
+async fn a_peer_lane_names_a_close_that_came_before_the_open_and_dials_again() {
+    use crate::network::NetworkError;
+    use crate::{Peer, PeerError, PeerTarget, SessionClose};
+
+    let own = fresh_identity();
+    let caller = PeerKey::of(&own);
+    let far = fresh_identity();
+    let serve = || {
+        let server = server_builder_for(far.clone())
+            .allow(AllowList::new([caller]).unwrap())
+            .handler(hold)
+            .build()
+            .unwrap();
+        timeout(WAIT, server.start())
+    };
+    let at = |server: &RunningServer| {
+        let address = server.local_addr().expect("a started Server is bound");
+        PeerTarget::direct(server.address(), address)
+    };
+    let server = serve().await.expect("started in time").unwrap();
+    let target = at(&server);
+    let own_server = server_builder_for(own).handler(hold).build().unwrap();
+    let mut peer = timeout(WAIT, Peer::start(own_server))
+        .await
+        .expect("started in time")
+        .unwrap();
+    let open = async |target: PeerTarget| {
+        timeout(WAIT, peer.connect(target))
+            .await
+            .expect("the open is answered")
+    };
+
+    // A denial: the first open ends the lane, the second dials again and is denied too.
+    let mut held = open(target).await.expect("admitted").into_stream();
+    server
+        .control()
+        .remove_key(caller, SessionClose::CloseLive)
+        .expect("removed");
+    let ended = timeout(WAIT, held.read(&mut [0])).await;
+    assert!(ended.expect("the close arrives").is_err());
+    for attempt in 0..2 {
+        let refused = open(target).await;
+        assert!(
+            matches!(refused, Err(SdkError::Network(NetworkError::AccessDenied))),
+            "attempt {attempt}: {refused:?}"
+        );
+    }
+    server.control().allow_key(caller).expect("allowed again");
+    let mut held = open(target).await.expect("a new lane").into_stream();
+
+    // A plain close: the destination is down, and the next open dials where it came back.
+    timeout(WAIT, server.shutdown())
+        .await
+        .expect("stopped in time")
+        .unwrap();
+    let ended = timeout(WAIT, held.read(&mut [0])).await;
+    assert!(ended.expect("the close arrives").is_err());
+    let down = open(target).await;
+    assert!(
+        matches!(down, Err(SdkError::Peer(PeerError::PeerDown))),
+        "{down:?}"
+    );
+    let server = serve().await.expect("started in time").unwrap();
+    let again = open(at(&server)).await;
+    assert!(again.is_ok(), "{again:?}");
+
+    drop(again);
+    timeout(WAIT, peer.wait())
+        .await
+        .expect("stopped in time")
+        .unwrap();
+    timeout(WAIT, server.shutdown())
+        .await
+        .expect("stopped in time")
+        .unwrap();
 }

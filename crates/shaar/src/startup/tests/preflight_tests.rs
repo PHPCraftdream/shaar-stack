@@ -173,20 +173,35 @@ fn raw_app_peer_bound_counts_duplicates_and_distinct_entries() {
     // At the bound with ALL-DUPLICATE entries: raw count is what matters.
     let duplicated = vec![app_peer(&peer_identity(PEER_A_SEED)); MAX_STARTUP_APP_PEERS];
     preflight_server(&config, &identity, &duplicated)
-        .expect("16 raw entries (all duplicates) pass");
-    // At the bound with DISTINCT entries.
-    let distinct: Vec<PeerKey> = (0x60u8..0x70u8)
-        .map(|byte| app_peer(&peer_identity([byte; 32])))
+        .expect("256 raw entries (all duplicates) pass");
+    // At the bound with DISTINCT entries, none of them a fixture role identity.
+    let distinct: Vec<PeerKey> = (0..256u16)
+        .map(|index| {
+            let mut seed = [0x77; 32];
+            seed[..2].copy_from_slice(&index.to_le_bytes());
+            app_peer(&peer_identity(seed))
+        })
         .collect();
-    assert_eq!(distinct.len(), MAX_STARTUP_APP_PEERS);
-    preflight_server(&config, &identity, &distinct).expect("16 distinct entries pass");
-    // One more distinct entry is refused before any networking.
+    assert_eq!(MAX_STARTUP_APP_PEERS, 256);
+    preflight_server(&config, &identity, &distinct).expect("256 distinct entries pass");
+    // The identity checks reach every entry of a long list.
+    let mut conflicting = distinct.clone();
+    conflicting[200] = app_peer(&identity);
+    let error = preflight_server(&config, &identity, &conflicting)
+        .expect_err("the local key at position 200 is refused");
+    assert!(matches!(
+        error,
+        StartupError::IdentityConflict {
+            role: "application"
+        }
+    ));
+    // One more raw entry is refused before any networking.
     let mut over = distinct;
-    over.push(app_peer(&peer_identity([0x70u8; 32])));
+    over.push(app_peer(&peer_identity(PEER_A_SEED)));
     let error =
-        preflight_server(&config, &identity, &over).expect_err("17 distinct entries are refused");
+        preflight_server(&config, &identity, &over).expect_err("257 raw entries are refused");
     match error {
-        StartupError::TooManyAppPeers { count } => assert_eq!(count, 17),
+        StartupError::TooManyAppPeers { count } => assert_eq!(count, 257),
         other => panic!("wrong error: {other:?}"),
     }
     assert_redacted(&error, &key_material());

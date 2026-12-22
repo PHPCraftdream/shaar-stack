@@ -12,7 +12,8 @@ use tokio::sync::Semaphore;
 use crate::identity::{Identity, PeerKey};
 
 use super::{
-    ALPN, AdmissionPermit, AdmissionSlots, FailureKind, NetworkError, STREAM_LIMIT,
+    ALPN, AdmissionPermit, AdmissionSlots, CONTROL_ALPN, CONTROL_CONNECTIONS, ControlContext,
+    ControlPort, DialSlot, FailureKind, NetworkError, Offer, OfferFailure, STREAM_LIMIT,
     STREAM_TRANSPORT_LIMIT, Session, signaling::ProbeHandle,
 };
 
@@ -27,7 +28,7 @@ impl AdmissionSlots {
 }
 pub(in crate::network) mod policy;
 pub(crate) use policy::AccessError;
-#[cfg(test)]
+pub(crate) use policy::FALLBACK_PLACES;
 pub(crate) use policy::Refusal;
 pub(super) use policy::dial_address;
 pub(super) use policy::native_ip;
@@ -99,7 +100,19 @@ const _: () = assert!(
 /// A failed inbound handshake parked in the pending set.
 enum HandshakeFailure {
     Deadline,
+    /// No data slot was free when the attempt arrived and the peer asked for data.
+    NoDataSlot,
     Handshake(iroh::endpoint::ConnectingError),
+}
+
+impl From<HandshakeFailure> for NetworkError {
+    fn from(failure: HandshakeFailure) -> Self {
+        match failure {
+            HandshakeFailure::Deadline => Self::Deadline,
+            HandshakeFailure::NoDataSlot => Self::Capacity,
+            HandshakeFailure::Handshake(error) => Self::from_handshake(error),
+        }
+    }
 }
 
 /// Outcome of one parked inbound handshake.
@@ -152,12 +165,15 @@ impl Pending {
 
 /// Parks one accepted transport attempt; its 10 s deadline starts at insertion.
 /// Dropping the parked future abandons only that one handshake.
-fn park_handshake(incoming: iroh::endpoint::Incoming) -> PendingHandshake {
+fn park_handshake(incoming: iroh::endpoint::Incoming, offer: Offer) -> PendingHandshake {
     let source = incoming.remote_addr();
     Box::pin(async move {
         let connection =
-            match tokio::time::timeout(HANDSHAKE_TIMEOUT, async { incoming.await }).await {
-                Ok(connection) => connection.map_err(HandshakeFailure::Handshake),
+            match tokio::time::timeout(HANDSHAKE_TIMEOUT, offer.handshake(incoming)).await {
+                Ok(connection) => connection.map_err(|failure| match failure {
+                    OfferFailure::NoDataSlot => HandshakeFailure::NoDataSlot,
+                    OfferFailure::Handshake(error) => HandshakeFailure::Handshake(error),
+                }),
                 Err(_elapsed) => Err(HandshakeFailure::Deadline),
             };
         HandshakeOutcome { source, connection }
@@ -172,6 +188,9 @@ pub struct Endpoint {
     allowlist: Allowlist,
     slots: AdmissionSlots,
     custom: Option<Arc<SignalingTransport>>,
+    /// The shared control-channel state, attached when a Server opens its
+    /// control channel; `None` endpoints accept no control connection.
+    control: Option<ControlPort>,
     /// Concurrent inbound handshakes allowed before authentication.
     pending_cap: usize,
     pending: Pending,
@@ -203,7 +222,7 @@ impl Endpoint {
     /// The native dial handle of a live endpoint (MES-1a): the socket clone, local address, ONE
     /// admission pool and custom-transport view, without taking the endpoint. As with the probe
     /// handle, close does not depend on remaining clones.
-    pub(in crate::network) fn dial_handle(&self) -> super::signaling::NativeDial {
+    pub(crate) fn dial_handle(&self) -> super::signaling::NativeDial {
         super::signaling::NativeDial::new(
             self.inner.clone(),
             self.address,
@@ -276,7 +295,7 @@ impl Endpoint {
             .datagram_send_buffer_size(0)
             .build();
         let builder = pq_peer_builder(identity)
-            .alpns(vec![ALPN.to_vec()])
+            .alpns(vec![ALPN.to_vec(), CONTROL_ALPN.to_vec()])
             .clear_ip_transports()
             .bind_addr(address)
             .map_err(|_| NetworkError::InvalidAddress)?;
@@ -294,7 +313,7 @@ impl Endpoint {
             .portmapper_config(PortmapperConfig::Disabled)
             .net_report_config(NetReportConfig::minimal())
             .incoming_limits(limits.sessions, 16 * 1024, 512 * 1024)
-            .connection_limit(limits.sessions * 2)
+            .connection_limit(limits.sessions * 2 + CONTROL_CONNECTIONS)
             .transport_config(transport);
         let builder = match custom {
             Some(factory) => builder.add_custom_transport(factory.clone()),
@@ -359,6 +378,7 @@ impl Endpoint {
             allowlist,
             slots,
             custom,
+            control: None,
             pending_cap: limits.sessions,
             pending: Pending::new(),
         })
@@ -390,10 +410,25 @@ impl Endpoint {
         admit_slot(&self.inner, self.address, &self.slots)
     }
 
-    /// Read-only saturation probe for preflight: it takes and drops no permit, so a
+    /// Read-only saturation preflight: it takes and drops no permit, so a
     /// refused attempt cannot perturb the pool nor race a peer's admission.
-    fn has_capacity(&self) -> bool {
-        !self.inner.is_closed() && self.slots.available_permits() > 0
+    fn offer(&self) -> Option<Offer> {
+        if self.inner.is_closed() {
+            return None;
+        }
+        Offer::of(&self.slots, self.control.as_ref())
+    }
+
+    /// Attaches the shared control-channel state; once attached, the endpoint
+    /// advertises the control ALPN and admits control connections.
+    pub(crate) fn attach_control(&mut self, control: ControlContext) {
+        self.control = Some(ControlPort::new(&self.inner, control));
+    }
+
+    /// Test-only raw endpoint view for the control fixtures.
+    #[cfg(test)]
+    pub(crate) fn raw_endpoint(&self) -> &iroh::Endpoint {
+        &self.inner
     }
     /// Pins the exact TLS identity at a native address; does not enable early data.
     /// This authenticates the server, not its acceptance of a later TCP request.
@@ -520,7 +555,7 @@ pub(in crate::network) fn admit_slot(
     Ok(permit)
 }
 
-/// One outbound route shared by [`Endpoint::connect`] and the dial handle.
+/// One outbound route of [`Endpoint::connect`], under a slot of its own.
 /// cancel-safe: NO — a cancelled handshake is abandoned, not replayed.
 pub(in crate::network) async fn dial_route(
     inner: &iroh::Endpoint,
@@ -550,6 +585,60 @@ pub(in crate::network) async fn dial_route(
         .map_err(|_| NetworkError::Deadline)?
 }
 
+/// One candidate of a dial handle: [`dial_route`] under the slot that the candidates of the
+/// dial share. The checks and the path setup come before the session takes the slot, so a
+/// candidate that fails leaves it to the others, and a denial that surfaces during the path
+/// setup stays a denial.
+/// cancel-safe: NO — a cancelled handshake is abandoned, not replayed.
+pub(in crate::network) async fn dial_reserved(
+    inner: &iroh::Endpoint,
+    slots: &AdmissionSlots,
+    custom: Option<&Arc<SignalingTransport>>,
+    slot: &DialSlot,
+    peer: PeerKey,
+    address: SocketAddr,
+) -> Result<Session, NetworkError> {
+    let peer = peer.to_iroh();
+    let remote = EndpointAddr::from_parts(peer, [TransportAddr::Ip(address)]);
+    let connect = async {
+        let connection = inner
+            .connect(remote, ALPN)
+            .await
+            .map_err(NetworkError::from_connect)?;
+        check_remote(custom, &connection, &IncomingAddr::Ip(address), &peer)?;
+        if custom.is_some()
+            && let Err(error) = connection.ensure_native_path(address).await
+        {
+            return Err(if super::session::denied(&connection) {
+                NetworkError::AccessDenied
+            } else {
+                NetworkError::native_path(error)
+            });
+        }
+        // No await from here: the candidate that takes the slot is the answer of the dial.
+        let admission = slot.take().ok_or(NetworkError::Capacity)?;
+        let origin = super::session::Origin::new(PeerKey::from_iroh(inner.id()), slots);
+        Endpoint::session(origin, connection, admission)
+    };
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, connect)
+        .await
+        .map_err(|_| NetworkError::Deadline)?
+}
+
+/// Refuses, and closes, a connection whose remote key or source is not the dialed one.
+fn check_remote(
+    custom: Option<&Arc<SignalingTransport>>,
+    connection: &iroh::endpoint::Connection,
+    source: &IncomingAddr,
+    peer: &PublicKey,
+) -> Result<(), NetworkError> {
+    if connection.remote_id() != *peer || !source_matches_custom(custom, source, peer) {
+        connection.close(VarInt::from_u32(2), b"");
+        return Err(NetworkError::PeerMismatch);
+    }
+    Ok(())
+}
+
 /// Finishes one outbound handshake: the identity/source check, the session
 /// provenance and the custom-path pruning retention.
 async fn finish_dial(
@@ -561,10 +650,7 @@ async fn finish_dial(
     peer: PublicKey,
     source: IncomingAddr,
 ) -> Result<Session, NetworkError> {
-    if connection.remote_id() != peer || !source_matches_custom(custom, &source, &peer) {
-        connection.close(VarInt::from_u32(2), b"");
-        return Err(NetworkError::PeerMismatch);
-    }
+    check_remote(custom, &connection, &source, &peer)?;
     // An unpublished Session closes the new connection if path setup fails or is cancelled.
     let origin = super::session::Origin::new(PeerKey::from_iroh(inner.id()), slots);
     let session = Endpoint::session(origin, connection, admission)?;

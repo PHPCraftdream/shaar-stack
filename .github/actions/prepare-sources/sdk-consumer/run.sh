@@ -28,6 +28,17 @@ if grep -En '^(shaar: |shaar-server: |shaar-client: )' "$stderr_file"; then
     exit 1
 fi
 
+# The `contacts` example of the SDK, run from the detached workspace: only this shows that it
+# needs nothing private. It bounds itself; the refusal it provokes prints a product line to
+# stderr, so only its receipt on stdout is checked.
+mkdir -p -- "$consumer/examples"
+cp crates/shaar/examples/contacts.rs "$consumer/examples/contacts.rs"
+contacts=$(cd "$consumer" && cargo run --locked --example contacts -- contacts-state)
+if [ "$contacts" != "SDK_CONTACTS_OK" ]; then
+    echo "expected the SDK_CONTACTS_OK receipt, found: $contacts" >&2
+    exit 1
+fi
+
 # The composed detached case: stage the example into the rendered workspace,
 # build it there, and run the product-side driver against that one executable.
 # The driver requires exactly one final receipt and a normal child exit; its

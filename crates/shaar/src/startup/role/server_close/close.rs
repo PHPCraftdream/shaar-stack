@@ -6,6 +6,7 @@ use shaar_ygg::YggPump;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
+use super::punch::DeskHandle;
 use super::{AttachGate, attach_bound, reap_session};
 use crate::network::signaling::RelayOperations;
 use crate::network::{
@@ -75,6 +76,9 @@ pub(in crate::startup::role) struct ServerParts {
     /// close (abort + join) and abort-only on degraded drop. Present only for
     /// relay-less compositions that retained a Yggdrasil bridge.
     pub(in crate::startup::role) punch_task: Option<tokio::task::JoinHandle<()>>,
+    /// The punch desk, only for a relay-less composition that retained a
+    /// Yggdrasil bridge; its owner is the responder task.
+    pub(in crate::startup::role) desk: Option<DeskHandle>,
     /// Birthday-trial hit sessions (leaf BDAY-2c-2); the responder holds the sender side.
     pub(in crate::startup::role) hits: Option<tokio::sync::mpsc::Receiver<Session>>,
     /// Hit session tasks parked on a resume wait after their session dropped (leaf RESUME-1).
@@ -90,6 +94,20 @@ pub(in crate::startup::role) struct ServerParts {
     pub(in crate::startup::role) parked_notify: watch::Sender<usize>,
     /// Set once every sender is gone, which disables the hit arm of the accept loop.
     pub(in crate::startup::role) hits_down: bool,
+    /// The control context attached to the native and Yggdrasil endpoints
+    /// (leaf L4a); `None` until the first `run` attaches it, retained across
+    /// a cancelled `run` so re-entry never replaces the slot pool.
+    pub(in crate::startup::role) control: Option<crate::network::ControlContext>,
+    /// The control connection tasks of the native and Yggdrasil endpoints;
+    /// each closes on the stop watch and is joined by the close.
+    pub(in crate::startup::role) controls: JoinSet<()>,
+    /// Control connections of the hit endpoints (leaf L4a); the hit responder
+    /// holds the sender side, like `hits`.
+    pub(in crate::startup::role) hit_controls:
+        Option<tokio::sync::mpsc::Receiver<crate::network::ControlConnection>>,
+    /// Set once every hit control sender is gone, which disables the hit
+    /// control arm of the accept loop, exactly like `hits_down`.
+    pub(in crate::startup::role) hit_controls_down: bool,
     /// The keeper of the router mapping of the endpoint's port (leaf PORT-1, step 3c); stopped,
     /// which deletes the mapping, by the joined close, and ended by `Drop` otherwise.
     pub(in crate::startup::role) mapping: Option<crate::network::ports::mapping::Keeper>,
@@ -170,6 +188,8 @@ impl ServerParts {
         nodes: crate::network::signaling::spray::KnownNodes,
         #[cfg(test)] events: Option<RoleEventLog>,
     ) -> Self {
+        let desk =
+            (relay_addr.is_none() && resources.ygg_bridge().is_some()).then(DeskHandle::default);
         Self {
             budget: None,
             activation: None,
@@ -191,8 +211,13 @@ impl ServerParts {
             reserve_not_before: None,
             reserve_op: None,
             punch_task: None,
+            desk,
             hits: None,
             hits_down: false,
+            control: None,
+            controls: JoinSet::new(),
+            hit_controls: None,
+            hit_controls_down: false,
             hit_parked: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             parked_notify: watch::channel(0).0,
             mapping: None,
@@ -264,6 +289,13 @@ impl Drop for ServerParts {
         if let Some(task) = self.punch_task.take() {
             task.abort();
         }
+        // Also when no task ran.
+        if let Some(desk) = &self.desk {
+            desk.stop();
+        }
+        // Control connection tasks (leaf L4a): abort-only, like the acceptor
+        // tasks; every connection closes on drop.
+        self.controls.abort_all();
         // Degraded drop, same abort-only rule for the tracked acceptor
         // tasks (ADAPTER-B4 FOLLOW-UP-3): signal the acceptor stop first,
         // so every acceptor that still observes it closes its own adapter
@@ -321,6 +353,9 @@ pub(in crate::startup::role) async fn close_parts(
         task.abort();
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), task).await;
     }
+    if let Some(desk) = &parts.desk {
+        desk.stop();
+    }
     // Watch-driven stop, best-effort: the session arms and, separately, the
     // tracked overlay acceptor tasks (each then closes its own adapter).
     if let Some((stop_tx, _)) = parts.stop.take() {
@@ -332,6 +367,19 @@ pub(in crate::startup::role) async fn close_parts(
     // Attached roles (MES-1a): wait bounded for their guards; expiry proceeds typed.
     if !parts.attach.wait_zero_bounded(attach_bound()).await {
         first_error.get_or_insert(StartupError::Close { stage: "attached" });
+    }
+
+    // Control connection tasks (leaf L4a): the stop watch above released every
+    // one; join them all here so the close waits for every control drain. A
+    // cancelled or panicked task is recorded truthfully. One that a hit delivered and nobody
+    // took yet closes with its channel.
+    drop(parts.hit_controls.take());
+    while let Some(joined) = parts.controls.join_next().await {
+        if joined.is_err() {
+            first_error.get_or_insert(StartupError::Close {
+                stage: "control-drain",
+            });
+        }
     }
 
     // Drop the acceptor channel receiver first: any acceptor still trying to

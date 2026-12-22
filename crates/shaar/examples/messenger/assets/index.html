@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="en" dir="ltr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'none'; font-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<title>Shaar Messenger</title>
+<link rel="stylesheet" href="styles/base.css">
+<link rel="stylesheet" href="styles/layout.css">
+<link rel="stylesheet" href="styles/components.css">
+<link rel="stylesheet" href="styles/screens.css">
+<script type="module" src="scripts/app.js"></script>
+</head>
+<body>
+<div id="app" class="app">
+<header id="topbar" class="topbar"></header>
+<div id="banner" class="banner" role="alert" hidden></div>
+<main id="main" class="workspace" tabindex="-1">
+<nav id="navigation" class="navigation"></nav>
+<div id="screen" class="screen-host"></div>
+</main>
+<div id="live-region" class="visually-hidden" role="status" aria-live="polite"></div>
+<dialog id="dialog" class="dialog"></dialog>
+</div>
+</body>
+</html>

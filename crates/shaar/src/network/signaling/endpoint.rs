@@ -9,8 +9,10 @@ use tokio::sync::watch;
 use crate::{
     identity::Identity,
     network::{
-        ALPN, AdmissionSlots, Allowlist, Endpoint, Limits, NetworkError, Session,
-        admission::{dial_address, dial_route},
+        ALPN, AdmissionSlots, Allowlist, Answer, DialSlot, Endpoint, Limits, NetworkError, Request,
+        Session,
+        admission::{admit_slot, dial_address, dial_reserved},
+        session::control::exchange,
     },
 };
 
@@ -192,27 +194,71 @@ impl NativeDial {
         }
     }
 
-    /// One outbound connect equal to the endpoint's own path (MES-1a): the
-    /// dial-address policy, one admission from the shared pool, the ALPN, the
-    /// remote identity and source check, the shared handshake timeout.
+    /// The slotless NAT-punch probe over the same socket.
+    pub(crate) fn probe_handle(&self) -> ProbeHandle {
+        ProbeHandle::new(self.inner.clone())
+    }
+
+    /// The bound native address of the socket.
+    pub(crate) fn local_addr(&self) -> SocketAddr {
+        self.address
+    }
+
+    /// Reserves the one slot of the shared pool that the candidates of one dial share;
+    /// refused at once, without a queue, when the pool is full or the endpoint closed.
+    pub(crate) fn reserve(&self) -> Result<DialSlot, NetworkError> {
+        admit_slot(&self.inner, self.address, &self.slots).map(DialSlot::of)
+    }
+
+    /// One outbound connect equal to the endpoint's own path (MES-1a) under a reserved
+    /// slot: the dial-address policy, the ALPN, the remote identity and source check, the
+    /// shared handshake timeout.
     /// cancel-safe: NO — the endpoint's outbound contract is inherited.
-    pub(crate) async fn dial(
+    pub(crate) async fn dial_in(
         &self,
+        slot: &DialSlot,
         peer: PeerKey,
         address: SocketAddr,
     ) -> Result<Session, NetworkError> {
         if !dial_address(address) {
             return Err(NetworkError::InvalidAddress);
         }
-        dial_route(
+        dial_reserved(
             &self.inner,
-            self.address,
             &self.slots,
             self.custom.as_ref(),
+            slot,
             peer,
-            TransportAddr::Ip(address),
+            address,
         )
         .await
+    }
+
+    /// One dial of one address under its own slot, for the cases of the handle.
+    /// cancel-safe: NO — see [`Self::dial_in`].
+    #[cfg(test)]
+    pub(crate) async fn dial(
+        &self,
+        peer: PeerKey,
+        address: SocketAddr,
+    ) -> Result<Session, NetworkError> {
+        let slot = self.reserve()?;
+        self.dial_in(&slot, peer, address).await
+    }
+
+    /// One control request to `peer` at `address` (FLEX-L4c) under the dial-address
+    /// policy, with TLS pinned to `peer`; no session slot is taken.
+    /// cancel-safe: NO — a request already sent may be acted on.
+    pub(crate) async fn control_exchange(
+        &self,
+        peer: PeerKey,
+        address: SocketAddr,
+        request: &Request,
+    ) -> Result<Answer, NetworkError> {
+        if !dial_address(address) {
+            return Err(NetworkError::InvalidAddress);
+        }
+        exchange(&self.inner, peer, TransportAddr::Ip(address), request).await
     }
 }
 
@@ -270,7 +316,8 @@ impl SignaledEndpoint {
     }
 
     /// Binds composed native IPv4 plus optional IPv6 using the caller's immutable allowlist
-    /// backing, preserving that exact storage in native authentication.
+    /// backing, preserving that exact storage in native authentication; the carrier
+    /// admits only the keys that hold a fallback place.
     /// cancel-safe: NO — cancellation does not prove joined backend destruction.
     pub(crate) async fn bind_composed_with_allowlist(
         identity: &Identity,
@@ -279,7 +326,11 @@ impl SignaledEndpoint {
         limits: Limits,
         slots: Option<AdmissionSlots>,
     ) -> Result<Self, NetworkError> {
-        let peers: Vec<PublicKey> = allowlist.keys().map(PeerKey::to_iroh).collect();
+        let peers: Vec<PublicKey> = allowlist
+            .places()
+            .into_iter()
+            .map(PeerKey::to_iroh)
+            .collect();
         Self::bind_configured(
             identity,
             NativeBind::Composed,
@@ -307,7 +358,11 @@ impl SignaledEndpoint {
         limits: Limits,
         slots: Option<AdmissionSlots>,
     ) -> Result<Self, NetworkError> {
-        let peers: Vec<PublicKey> = allowlist.keys().map(PeerKey::to_iroh).collect();
+        let peers: Vec<PublicKey> = allowlist
+            .places()
+            .into_iter()
+            .map(PeerKey::to_iroh)
+            .collect();
         Self::bind_configured(
             identity,
             NativeBind::Single(native),
@@ -561,7 +616,19 @@ impl SignaledEndpoint {
     /// cancel-safe: YES — inherits the native admission contract: in-flight
     /// handshakes are retained by the endpoint across cancellation and completed
     /// by a later call; failed attempts are reported once no attempt remains.
-    pub async fn accept(&mut self) -> Result<Session, NetworkError> {
+    pub(crate) async fn accept_any(&mut self) -> Result<crate::network::Accepted, NetworkError> {
+        self.endpoint.accept_any().await
+    }
+
+    /// Installs the control-pool context shared with the other endpoints.
+    pub(crate) fn attach_control(&mut self, control: crate::network::ControlContext) {
+        self.endpoint.attach_control(control);
+    }
+
+    /// Data-session accept, tests only.
+    /// cancel-safe: YES — see [`Self::accept_any`].
+    #[cfg(test)]
+    pub(crate) async fn accept(&mut self) -> Result<Session, NetworkError> {
         self.endpoint.accept().await
     }
 

@@ -284,11 +284,36 @@ where
     B: FnOnce(Stop, Ready<R>) -> F + Send + 'static,
     F: Future<Output = Result<(), SdkError>>,
 {
-    spawn_admitted(name, sink, Some(role), build).await
+    spawn_admitted(name, sink, Some(role), None, build).await
+}
+
+/// A process-wide resource of one role (e.g. a key lease) that its drop gives
+/// back; `Send` so it can cross into the shared generation.
+pub(super) type RoleGuard = Box<dyn Send + 'static>;
+
+/// Like [`spawn_with_role`], but the role task owns `guard` and drops it at
+/// its very end (after the F2 cleanup drain and context drop, and BEFORE the
+/// role lease drop and the joined receipt), on every ending: normal stop,
+/// failed boot, a dropped start future, a dropped handle or a contained panic.
+/// cancel-safe: NO — the same caveats as [`spawn_admitted`] apply.
+pub(super) async fn spawn_with_role_guard<R, B, F>(
+    name: &str,
+    sink: Option<SinkHandle>,
+    role: WorkRole,
+    guard: RoleGuard,
+    build: B,
+) -> Result<Running<R>, SdkError>
+where
+    R: Send + 'static,
+    B: FnOnce(Stop, Ready<R>) -> F + Send + 'static,
+    F: Future<Output = Result<(), SdkError>>,
+{
+    spawn_admitted(name, sink, Some(role), Some(guard), build).await
 }
 
 /// The test-only three-argument admission; all existing test callers keep
-/// this signature, and production starts call [`spawn_with_role`].
+/// this signature; production starts call [`spawn_with_role`] or
+/// [`spawn_with_role_guard`].
 #[cfg(test)]
 pub(super) async fn spawn<R, B, F>(
     name: &str,
@@ -300,10 +325,11 @@ where
     B: FnOnce(Stop, Ready<R>) -> F + Send + 'static,
     F: Future<Output = Result<(), SdkError>>,
 {
-    spawn_admitted(name, sink, None, build).await
+    spawn_admitted(name, sink, None, None, build).await
 }
 
-/// The shared spawn implementation of [`spawn`] and [`spawn_with_role`].
+/// The shared spawn implementation of [`spawn`], [`spawn_with_role`] and
+/// [`spawn_with_role_guard`].
 /// cancel-safe: NO — startup cancellation does not guarantee the role has
 /// ended before the future is dropped, but nothing is detached: the stop
 /// sender drop asks the role to end, the generation tracks it as live until
@@ -315,6 +341,7 @@ async fn spawn_admitted<R, B, F>(
     name: &str,
     sink: Option<SinkHandle>,
     role: Option<WorkRole>,
+    guard: Option<RoleGuard>,
     build: B,
 ) -> Result<Running<R>, SdkError>
 where
@@ -464,6 +491,10 @@ where
             // joined receipt — so sink release strictly precedes joined
             // receipt.
             drop(context);
+            // The guard (e.g. the Server's process-wide key lease) drops AFTER
+            // the F2 drain and BEFORE the joined receipt, so a same-key restart
+            // can lease the key as soon as the shutdown is acknowledged.
+            drop(guard);
             // The lease drop runs first: when this is the last live role it
             // drains the generation (and marks this handle as the drain
             // trigger), so the joined receipt below can only be observed

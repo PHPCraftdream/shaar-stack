@@ -6,7 +6,7 @@ Sha'ar forwards one local TCP port of a client to one fixed loopback TCP service
 |---|---|
 | [operations.md](operations.md) | Keys, allowlist, startup, shutdown, `signal` vs `standby`, what the DHT record discloses, errors and recovery |
 | [configuration.md](configuration.md) | Every ktav 0.9 field, defaults, validation messages |
-| [sdk-api.md](sdk-api.md) | Public SDK API: the facade first (builders, handles, handler), then the layers below it; [sdk-example.rs](sdk-example.rs) is compiled and run by a test |
+| [sdk-api.md](sdk-api.md) | SDK: start at [the walkthrough](sdk-api.md#a-program-with-its-own-key-and-contacts) of a program with its own key and contacts; then the reference and one [table of bounds](sdk-api.md#bounds) |
 | [limits-and-evidence.md](limits-and-evidence.md) | OS, NAT, relay, Yggdrasil and FFI limits; the checks that were actually run and what was not |
 | [examples/](examples/) | Config files, allowlist and key program used below; each is exercised by a test |
 
@@ -76,7 +76,7 @@ If something fails, [operations.md](operations.md#error-messages-and-recovery) m
 
 ## Quick start: composed (key-only client)
 
-Same keys and allowlist (at most 16 allowlisted clients in this shape). In addition you provide: 1 to 4 Mainline bootstrap entries (numeric IPv4 endpoints or DNS `host:port` names) and 1 to 4 Yggdrasil peer URIs; a libp2p relay pair is optional. `init` writes public bootstrap and Yggdrasil defaults, so you need not type them; nothing public has been tried beyond the recorded smokes.
+Same keys and allowlist (at most 256 entries; hole punching and Yggdrasil fallback serve only 16 of the clients, the others need a directly reachable Server: see [operations.md](operations.md#allowlist-server)). In addition you provide: 1 to 4 Mainline bootstrap entries (numeric IPv4 endpoints or DNS `host:port` names) and 1 to 4 Yggdrasil peer URIs; a libp2p relay pair is optional. `init` writes public bootstrap and Yggdrasil defaults, so you need not type them; nothing public has been tried beyond the recorded smokes.
 
 1. Server: [`examples/server-composed.ktav`](examples/server-composed.ktav) with your values, `fallback: standby` or `signal`. Start it; read `public_key=` from its stdout line `bound=<ip:port> public_key=<hex>` (also on its stderr startup line).
 2. Client: [`examples/client-composed.ktav`](examples/client-composed.ktav) with `server: <that key>` and the same `network` section (no `server_address`). The client prints `listening=<ip:port>` on stdout once its local listener is bound (so `listen` may use port 0).
@@ -84,4 +84,4 @@ Same keys and allowlist (at most 16 allowlisted clients in this shape). In addit
 
 ## Tests that keep this guide honest
 
-`crates/shaar/src/startup/facade/tests/guide.rs` compiles and runs `sdk-example.rs`; `crates/shaar/src/config/network/guide_examples_tests.rs` loads the five `.ktav` examples verbatim and asserts their values and the quoted validation messages; `crates/shaar-server/src/tests/allowlist.rs` parses `allowlist.txt` with the production parser; `crates/shaar/tests/sdk_network.rs` compiles `keygen.rs` and calls its `create_key` and `show_key` functions; `crates/shaar/src/identity/provision/tests.rs` covers the provisioning layer; binary first-run tests exercise the two binaries' first-run flows, and the ignored process case `process_smoke::startup::real_first_run_bootstrap_without_arguments` is run by CI's process-feedback job. The CI impact map (`.github/ci/policy.py`) selects them when an example changes.
+`crates/shaar/src/startup/facade/tests/guide.rs` compiles and runs `sdk-example.rs` and the program the SDK walkthrough quotes, `crates/shaar/examples/contacts.rs` (written, not yet run); `crates/shaar/src/config/network/guide_examples_tests.rs` loads the five `.ktav` examples verbatim and asserts their values and the quoted validation messages; `crates/shaar-server/src/tests/allowlist.rs` parses `allowlist.txt` with the production parser; `crates/shaar/tests/sdk_network.rs` compiles `keygen.rs` and calls its `create_key` and `show_key` functions; `crates/shaar/src/identity/provision/tests.rs` covers the provisioning layer; binary first-run tests exercise the two binaries' first-run flows, and the ignored process case `process_smoke::startup::real_first_run_bootstrap_without_arguments` is run by CI's process-feedback job. The CI impact map (`.github/ci/policy.py`) selects them when an example changes.

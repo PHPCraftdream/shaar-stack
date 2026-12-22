@@ -9,12 +9,17 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::sync::{Notify, mpsc};
+use tokio::time::timeout;
 
-use super::spray::{Ground, Spray};
+use super::punch::{Gated, drive_workers, serve_peer_with};
+use super::spray::{Ground, Memory, Spray};
+use crate::identity::{Identity, PeerKey};
+use crate::network::signaling::punch::{Kind as PunchKind, encode};
 use crate::network::signaling::punch::{PunchLink, PunchMessage, SendError};
 use crate::network::signaling::spray::{
     self, Agreement, DEFAULT_PROBES, DEFAULT_SOCKETS, Kind, MIN_INTERVAL, Role, SprayMessage,
 };
+use crate::network::{Allowlist, KeyAccess};
 
 const PEER: [u8; 32] = [7; 32];
 const TOKEN: [u8; 16] = [5; 16];
@@ -64,6 +69,8 @@ struct Fake {
     opened: Arc<AtomicUsize>,
     started: mpsc::UnboundedSender<Agreement>,
     release: Arc<Notify>,
+    /// Run once, as an endpoint is being learned.
+    on_open: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl Ground for Fake {
@@ -75,6 +82,9 @@ impl Ground for Fake {
 
     async fn open(&mut self) -> Option<((), SocketAddrV4)> {
         self.opened.fetch_add(1, Ordering::SeqCst);
+        if let Some(run) = self.on_open.take() {
+            run();
+        }
         self.endpoint.map(|endpoint| ((), endpoint))
     }
 
@@ -131,6 +141,7 @@ fn rig_with(
         opened: Arc::clone(&opened),
         started: tx,
         release: Arc::clone(&release),
+        on_open: None,
     };
     Rig {
         spray: Spray::new(ground),
@@ -400,5 +411,257 @@ async fn a_hard_device_that_does_not_know_its_public_address_stays_silent_and_sa
     assert_eq!(
         rig.spray.said,
         ["shaar: spray offer-in outcome=dropped:address role=hard"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_key_removed_before_its_trial_starts_gets_no_trial_and_no_send() {
+    let key = PeerKey::of(&Identity::from_seed([0x5D; 32]));
+    let peer = *key.as_bytes();
+    for removed in [false, true] {
+        let allowlist = Allowlist::new(&[key]).expect("list builds");
+        let (tx, mut started) = mpsc::unbounded_channel();
+        let ground = easy(tx, Arc::default());
+        let mut spray = Spray::new(Gated::new(ground, allowlist.clone(), peer));
+        let mut link = Link::new();
+        assert!(spray.handle(&hard_offer(7), peer, &mut link).await);
+        assert_eq!(link.sent().len(), 1, "answered while Active");
+        // The trial task is spawned and has not run yet.
+        if removed {
+            allowlist.remove(key, false).unwrap();
+        }
+        settle().await;
+        assert_eq!(started.try_recv().is_ok(), !removed);
+        assert_eq!(spray.running(), usize::from(!removed));
+
+        let gated = Gated::new(Link::new(), allowlist, peer);
+        let sent = gated.send_raw(b"copy", Duration::from_secs(1)).await;
+        let expected = if removed {
+            Err(SendError::Refused)
+        } else {
+            Ok(())
+        };
+        assert_eq!(sent, expected);
+    }
+}
+
+/// The world of an easy device with a fresh spray socket to give.
+fn easy(started: mpsc::UnboundedSender<Agreement>, opened: Arc<AtomicUsize>) -> Fake {
+    Fake {
+        role: Some(Role::Easy),
+        endpoint: Some(ENDPOINT),
+        public_ip: None,
+        opened,
+        started,
+        release: Arc::default(),
+        on_open: None,
+    }
+}
+
+/// A table holding one key, that key and its bytes.
+fn member() -> (Allowlist, PeerKey, [u8; 32]) {
+    let key = PeerKey::of(&Identity::from_seed([0x5E; 32]));
+    let allowlist = Allowlist::new(&[key]).expect("list builds");
+    (allowlist, key, *key.as_bytes())
+}
+
+/// A link fed by the case. It counts what goes out and, when told to, removes
+/// the key as something does.
+struct Feed {
+    inbound: mpsc::Receiver<Vec<u8>>,
+    sent: Arc<AtomicUsize>,
+    removes: Option<(Allowlist, PeerKey)>,
+}
+
+impl Feed {
+    fn goes_out(&self) -> Result<(), SendError> {
+        self.sent.fetch_add(1, Ordering::SeqCst);
+        if let Some((allowlist, key)) = &self.removes {
+            allowlist.remove(*key, false).unwrap();
+        }
+        Ok(())
+    }
+}
+
+impl PunchLink for Feed {
+    async fn send(&self, _: &PunchMessage, _: Duration) -> Result<(), SendError> {
+        self.goes_out()
+    }
+
+    async fn recv_raw(&mut self) -> Option<Vec<u8>> {
+        self.inbound.recv().await
+    }
+
+    async fn send_raw(&self, _: &[u8], _: Duration) -> Result<(), SendError> {
+        self.goes_out()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_key_refused_while_the_endpoint_is_learned_gets_no_answer_and_no_cooldown() {
+    let (allowlist, key, peer) = member();
+    let (tx, mut started) = mpsc::unbounded_channel();
+    let mut ground = easy(tx, Arc::default());
+    let table = allowlist.clone();
+    ground.on_open = Some(Box::new(move || {
+        table.set_access(key, KeyAccess::Refused).unwrap();
+    }));
+    let mut spray = Spray::new(Gated::new(ground, allowlist.clone(), peer));
+    // A plain link: only the ground can hold the Answer back here.
+    let mut link = Link::new();
+    assert!(spray.handle(&hard_offer(7), peer, &mut link).await);
+    assert!(link.sent().is_empty());
+    assert_eq!(spray.running(), 0);
+
+    allowlist.set_access(key, KeyAccess::Active).unwrap();
+    // The same Offer is answered afresh and starts its trial: nothing was booked.
+    assert!(spray.handle(&hard_offer(7), peer, &mut link).await);
+    assert_eq!(link.sent().len(), 1);
+    settle().await;
+    assert!(started.try_recv().is_ok());
+}
+
+/// The send gate would refuse the Answer too, so the proof is that no socket was
+/// opened: the Offer never reached the trial.
+#[tokio::test]
+async fn an_offer_of_a_removed_key_reaches_neither_the_trial_nor_the_link() {
+    let (allowlist, key, peer) = member();
+    for removed in [false, true] {
+        if removed {
+            allowlist.remove(key, false).unwrap();
+        }
+        let (offers, inbound) = mpsc::channel(1);
+        let sent = Arc::new(AtomicUsize::new(0));
+        let opened = Arc::new(AtomicUsize::new(0));
+        let feed = Feed {
+            inbound,
+            sent: Arc::clone(&sent),
+            removes: None,
+        };
+        let link = Gated::new(feed, allowlist.clone(), peer);
+        let (tx, _started) = mpsc::unbounded_channel();
+        let ground = easy(tx, Arc::clone(&opened));
+        let spray = Spray::new(Gated::new(ground, allowlist.clone(), peer));
+        offers.try_send(hard_offer(7)).unwrap();
+        drop(offers);
+        let (batches, _queued) = mpsc::channel(1);
+        let worker = serve_peer_with(peer, Vec::new, batches, link, Some(spray));
+        timeout(Duration::from_secs(1), worker)
+            .await
+            .expect("the worker ends with its link");
+        let reached = usize::from(!removed);
+        assert_eq!(opened.load(Ordering::SeqCst), reached);
+        assert_eq!(sent.load(Ordering::SeqCst), reached);
+    }
+}
+
+/// The workers as `drive_links` wires them: a key removed as its Answer goes out
+/// gets neither its queued burst nor its trial.
+#[tokio::test]
+async fn the_workers_gate_the_queued_burst_and_the_trial() {
+    let punch_offer = encode(&PunchMessage {
+        kind: PunchKind::Offer,
+        epoch: 1,
+        candidates: vec!["10.0.0.1:4433".parse().unwrap()],
+    })
+    .unwrap();
+    let trial_offer = hard_offer(7);
+    for (offer, bursts, trials) in [(&punch_offer, 1, 0), (&trial_offer, 0, 1)] {
+        for removed in [false, true] {
+            let (allowlist, key, peer) = member();
+            let (offers, inbound) = mpsc::channel(1);
+            let sent = Arc::new(AtomicUsize::new(0));
+            let link = Feed {
+                inbound,
+                sent: Arc::clone(&sent),
+                removes: removed.then(|| (allowlist.clone(), key)),
+            };
+            let (tx, mut started) = mpsc::unbounded_channel();
+            let probed = Arc::new(AtomicUsize::new(0));
+            let log = Arc::clone(&probed);
+            let workers = tokio::spawn(drive_workers(
+                vec![(peer, link)],
+                || vec!["198.51.100.9:4433".parse().unwrap()],
+                allowlist,
+                move |_| easy(tx.clone(), Arc::default()),
+                move |_| {
+                    log.fetch_add(1, Ordering::SeqCst);
+                    std::future::ready(())
+                },
+            ));
+            offers.try_send(offer.clone()).unwrap();
+            timeout(Duration::from_secs(1), async {
+                while sent.load(Ordering::SeqCst) == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("an Answer goes out");
+            // The link stays open meanwhile, so the trial task is not aborted.
+            settle().await;
+            let kept = usize::from(!removed);
+            assert_eq!(probed.load(Ordering::SeqCst), bursts * kept);
+            assert_eq!(
+                std::iter::from_fn(|| started.try_recv().ok()).count(),
+                trials * kept
+            );
+            drop(offers);
+            timeout(Duration::from_secs(1), workers)
+                .await
+                .expect("the workers end with their link")
+                .expect("no panic");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_responder_built_again_keeps_the_cooldown_of_its_peer() {
+    let memory = Memory::default();
+    let (tx, _started) = mpsc::unbounded_channel();
+    let mut link = Link::new();
+    let ground = easy(tx.clone(), Arc::default());
+    let mut first = Spray::recalling(ground, memory.clone());
+    assert!(first.handle(&hard_offer(7), PEER, &mut link).await);
+    assert_eq!(link.sent().len(), 1);
+    drop(first);
+    let mut again = Spray::recalling(easy(tx, Arc::default()), memory);
+    assert!(again.handle(&hard_offer(8), PEER, &mut link).await);
+    assert_eq!(link.sent().len(), 1, "inside the cooldown");
+    tokio::time::advance(MIN_INTERVAL).await;
+    assert!(again.handle(&hard_offer(9), PEER, &mut link).await);
+    assert_eq!(link.sent().len(), 2);
+}
+
+#[tokio::test]
+async fn a_responder_built_again_keeps_the_burst_pace_of_its_peer() {
+    let memory = Memory::default();
+    let (batches, mut queued) = mpsc::channel(4);
+    for epoch in [1, 2] {
+        let offer = encode(&PunchMessage {
+            kind: PunchKind::Offer,
+            epoch,
+            candidates: vec!["10.0.0.1:4433".parse().unwrap()],
+        })
+        .unwrap();
+        let (offers, inbound) = mpsc::channel(1);
+        let link = Feed {
+            inbound,
+            sent: Arc::default(),
+            removes: None,
+        };
+        let (tx, _started) = mpsc::unbounded_channel();
+        let spray = Spray::recalling(easy(tx, Arc::default()), memory.clone());
+        offers.try_send(offer).unwrap();
+        drop(offers);
+        let provider = || vec!["198.51.100.9:4433".parse().unwrap()];
+        let worker = serve_peer_with(PEER, provider, batches.clone(), link, Some(spray));
+        timeout(Duration::from_secs(1), worker)
+            .await
+            .expect("the worker ends with its link");
+    }
+    assert!(queued.try_recv().is_ok(), "the first epoch starts a burst");
+    assert!(
+        queued.try_recv().is_err(),
+        "the next is inside the interval"
     );
 }

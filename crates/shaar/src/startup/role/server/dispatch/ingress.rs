@@ -1,13 +1,10 @@
 //! The private Server ingress: Session provenance (local Server key and exact
 //! admission pool), peer authentication against the live allowed-key table
-//! (one shared handle), and the live-session pool bound, before an admitted session
-//! exists.
-
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+//! (one shared handle), the live-session pool bound and the per-key session cap,
+//! before an admitted session exists.
 
 use crate::identity::{Identity, PeerKey};
-use crate::network::{Allowlist, Origin, Session};
+use crate::network::{Allowlist, Origin, Refusal, Session};
 
 /// Why one accepted Session was refused at the ingress of this Server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +23,9 @@ pub(in crate::startup) enum Rejection {
     NotAllowlisted,
     /// The Server's admission gate is closed to new sessions.
     Paused,
+    /// The peer key already holds its most live sessions. The new one is dropped, not
+    /// denied: a denial is final for a Client, and a place frees up later.
+    SessionLimit,
 }
 
 impl Rejection {
@@ -38,60 +38,16 @@ impl Rejection {
             Self::LocalKey => "shaar: ingress rejected a session of this Server's own key",
             Self::NotAllowlisted => "shaar: ingress rejected a session outside the allowlist",
             Self::Paused => "shaar: ingress refused a new session while admission is closed",
+            Self::SessionLimit => {
+                "shaar: ingress rejected a session over the live-session limit of its key"
+            }
         }
     }
 }
 
-/// Crate-private admission gate of one Server: open by default. Closing it
-/// refuses NEW sessions at the ingress with the same application close code an
-/// unknown key gets, while every already admitted session keeps running.
-#[derive(Clone)]
-pub(in crate::startup) struct AdmissionGate {
-    open: Arc<AtomicBool>,
-}
-
-impl AdmissionGate {
-    /// A gate that admits new sessions.
-    pub(in crate::startup) fn new() -> Self {
-        Self {
-            open: Arc::new(AtomicBool::new(true)),
-        }
-    }
-
-    /// A gate closed at birth: refuses new sessions until it is opened.
-    pub(in crate::startup) fn closed() -> Self {
-        Self {
-            open: Arc::new(AtomicBool::new(false)),
-        }
-    }
-
-    /// Closes admission of new sessions; idempotent.
-    pub(in crate::startup) fn close(&self) {
-        self.open.store(false, Ordering::Release);
-    }
-
-    /// Reopens admission of new sessions; idempotent.
-    pub(in crate::startup) fn open(&self) {
-        self.open.store(true, Ordering::Release);
-    }
-
-    /// Whether new sessions are currently admitted.
-    pub(in crate::startup) fn is_open(&self) -> bool {
-        self.open.load(Ordering::Acquire)
-    }
-}
-
-impl Default for AdmissionGate {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl std::fmt::Debug for AdmissionGate {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("AdmissionGate(..)")
-    }
-}
+// The admission gate moved into the FLEX-L4a control channel
+// (`network::session::control`); the startup dispatch imports it from there.
+pub(in crate::startup) use crate::network::AdmissionGate;
 
 /// The ingress provenance of one Server: its local key, the token of the one
 /// admission pool it serves through, and the ONE live allowed-key table the
@@ -135,7 +91,7 @@ impl Ingress {
     /// the session owns from that pool, so no count is compared here. A closed
     /// admission gate refuses after the allowlist check. The registration in
     /// [`Self::admit`] re-checks the live table under the same write lock as
-    /// every mutation.
+    /// every mutation and there applies the per-key session cap.
     pub(in crate::startup) fn decision(
         &self,
         origin: Option<Origin>,
@@ -189,7 +145,11 @@ impl Ingress {
             }
             // The key left the table between the check and the registration
             // (a removal or a refusal): the same rejection as an unknown key.
-            Err(_) => Err((session, Rejection::NotAllowlisted)),
+            Err(Refusal::Inactive) => Err((session, Rejection::NotAllowlisted)),
+            // The new session is refused and no older one is replaced: its place and
+            // permit stay one and the same, and a crowded key cannot cut its own
+            // working sessions in turn. Dead sessions leave by their idle timeout.
+            Err(Refusal::Full) => Err((session, Rejection::SessionLimit)),
         }
     }
 }

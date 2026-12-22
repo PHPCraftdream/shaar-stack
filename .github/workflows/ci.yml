@@ -51,10 +51,10 @@ jobs:
         with:
           python-version: '3.11'
       - name: Fetch upstream comparison base for feature revisions
-        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref != 'refs/heads/develop'
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref != 'refs/heads/main'
         shell: bash
         run: |
-          if ! git fetch --no-tags https://github.com/PHPCraftdream/shaar-stack.git refs/heads/develop:refs/remotes/ci-upstream/develop; then
+          if ! git fetch --no-tags https://github.com/PHPCraftdream/shaar-stack.git refs/heads/main:refs/remotes/ci-upstream/main; then
             printf 'Upstream comparison unavailable; targeted selection requires a usable local base\n'
           fi
       - run: python -I -m unittest discover -s .github/ci
@@ -616,10 +616,10 @@ jobs:
           name: selected-tests-${{ matrix.os }}
           path: target/ci-selected/
           if-no-files-found: error
-      # SEC-KEY-02: explicit run of the ignored sudo probe. Fail-closed: the
-      # step passes only if the standard non-quiet harness prints the exact
-      # success line for the fully qualified test name, so a run selecting
-      # zero tests, or missing sudo/setup, can never false-pass.
+      - name: Page logic tests
+        if: fromJSON(needs.plan.outputs.selection).page
+        run: node crates/shaar/examples/messenger/page-tests/run.mjs
+      # SEC-KEY-02: passes only on the exact success line, so zero tests or a missing setup fail.
       - name: SEC-KEY-02 unprivileged reader probe (Ubuntu only)
         shell: bash
         if: matrix.os == 'ubuntu-latest' && fromJSON(needs.plan.outputs.selection).identity_probe

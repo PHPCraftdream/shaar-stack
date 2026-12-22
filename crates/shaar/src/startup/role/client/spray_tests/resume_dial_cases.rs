@@ -253,7 +253,7 @@ async fn a_dial_adopts_the_mailboxed_session_before_any_search_on_the_native_rou
         server_side_session.peer_id(),
         PeerKey::from_iroh(key(CLIENT))
     );
-    dialer.spray = dialer.spray.with_mailbox(mailbox);
+    dialer.spray = dialer.spray.map(|spray| spray.with_mailbox(mailbox));
     // The attempt has 300 ms of its budget left: a search would certainly end typed with no
     // answer (no candidates, the detached resources, no punch and no relay), so a returned
     // session can only be the mailbox adoption — and no search step is entered at all.

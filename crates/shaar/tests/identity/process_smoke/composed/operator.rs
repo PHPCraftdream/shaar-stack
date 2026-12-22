@@ -61,14 +61,24 @@ pub(super) async fn scenario(
     )?;
     require_failure(processes, index, &log, &["`bind`", "NotApplicable"]).await?;
 
-    // Finding 3: more than 16 distinct allowlisted keys fail before any network I/O.
+    // Finding 3: 17 distinct allowlisted keys, one more than the fallback places, start.
     let many: String = (1..=17u8)
         .map(|seed| hex(&Identity::from_seed([seed; 32]).public_key_bytes()) + "\n")
         .collect();
     write("op-many.txt", many)?;
+    // Its own signaling port: the next server does not depend on this one's release.
+    let many_network = payload::network(
+        bootstrap.local_addr().map_err(|e| e.to_string())?,
+        relay,
+        transit,
+    )
+    .await?;
     write(
         "op-many.ktav",
-        format!("{}{network}", server_head.replace("op-allowed", "op-many")),
+        format!(
+            "{}{many_network}",
+            server_head.replace("op-allowed", "op-many")
+        ),
     )?;
     let log = temp.0.join("op-many.log");
     let index = spawn_logged(
@@ -79,7 +89,18 @@ pub(super) async fn scenario(
         temp,
         &log,
     )?;
-    require_failure(processes, index, &log, &["`allowlist_path`", "16"]).await?;
+    let line = ready_line(&mut processes.0[index].stdout).await?;
+    require(
+        line.starts_with("bound=") && line.trim_end().ends_with(&server_key),
+        "composed server with 17 allowlisted keys did not report readiness",
+    )?;
+    stop_and_require_success(
+        processes,
+        index,
+        &log,
+        &[&format!("public_key={server_key}")],
+    )
+    .await?;
 
     // Findings 4 and 5 for the server: bound address line, then service stop.
     write("op-server.ktav", format!("{server_head}{network}"))?;

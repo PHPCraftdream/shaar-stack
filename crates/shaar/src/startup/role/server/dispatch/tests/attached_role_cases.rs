@@ -358,11 +358,6 @@ async fn an_attached_open_to_an_unreachable_destination_is_typed_and_releases_th
         unreachable_failure(&error),
         "the unreachable dial answers a typed path or deadline failure: {error:?}"
     );
-    assert_eq!(
-        slots_a.available_permits(),
-        4,
-        "the failed dial returned its permit"
-    );
     assert_eq!(gate.count(), 1, "the role lives after the failed dial");
     attached.request_stop();
     let joined = timeout(CLOSE_BUDGET, attached.wait())
@@ -373,6 +368,12 @@ async fn an_attached_open_to_an_unreachable_destination_is_typed_and_releases_th
         "the attached role stops cleanly: {joined:?}"
     );
     assert_eq!(gate.count(), 0, "the guard returns to zero after the stop");
+    // Read after the stop: an open that ended at its bound leaves the owner dialing.
+    assert_eq!(
+        slots_a.available_permits(),
+        4,
+        "the failed dials returned their permits"
+    );
     let closed_a = timeout(CLOSE_BUDGET, role_a.shutdown())
         .await
         .expect("A's joined close completes within the budget");
@@ -537,4 +538,12 @@ async fn an_attached_role_redials_a_destination_that_returns_on_the_same_address
         .await
         .expect("transit A closes within the budget")
         .expect("transit A closes cleanly");
+}
+
+mod lane_cases {
+    include!("../attached_role/lane_cases.rs");
+}
+
+mod punch_cases {
+    include!("../attached_role/punch_cases.rs");
 }

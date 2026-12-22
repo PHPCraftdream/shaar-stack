@@ -114,6 +114,8 @@ pub enum PublicationFailure {
     Timeout,
     /// The publisher returned an error for the request.
     Failed,
+    /// The Server has no address to publish, so there is no record.
+    NoAddress,
 }
 
 impl fmt::Display for PublicationFailure {
@@ -122,6 +124,7 @@ impl fmt::Display for PublicationFailure {
             Self::Closed => "the publication owner is closed",
             Self::Timeout => "the publication request timed out",
             Self::Failed => "the publication request failed",
+            Self::NoAddress => "there is no address to publish",
         })
     }
 }
@@ -135,6 +138,7 @@ impl From<PublicationControlError> for ControlError {
             PublicationControlError::Superseded => Self::Superseded,
             PublicationControlError::Timeout => Self::Publication(PublicationFailure::Timeout),
             PublicationControlError::Failed => Self::Publication(PublicationFailure::Failed),
+            PublicationControlError::NoAddress => Self::Publication(PublicationFailure::NoAddress),
         }
     }
 }
@@ -148,6 +152,8 @@ pub(in crate::startup::facade) struct ControlCell {
     /// The live allowed-key table the endpoints, the ingress and the public access
     /// calls share.
     allowlist: Allowlist,
+    /// Whether the Server has a rotation confirmation hook.
+    confirms: bool,
     publication: OnceLock<PublicationControl>,
 }
 
@@ -173,8 +179,20 @@ impl ControlCell {
             stop,
             gate,
             allowlist,
+            confirms: false,
             publication: OnceLock::new(),
         }
+    }
+
+    /// Records whether rotations of this Server can be confirmed.
+    pub(in crate::startup::facade) fn with_confirmation(mut self, confirms: bool) -> Self {
+        self.confirms = confirms;
+        self
+    }
+
+    /// Whether rotations of this Server can be confirmed.
+    pub(in crate::startup::facade) fn confirms(&self) -> bool {
+        self.confirms
     }
 
     /// The current lifecycle state.
@@ -419,7 +437,9 @@ impl ServerControl {
     /// Resumes the Server: admission reopens at once and the published
     /// record is republished as a fresh newer record. Resolves with the
     /// publish result; a failed publish returns the typed error while the
-    /// state is already `Serving`. A Direct Server has no publication, so
+    /// state is already `Serving`, and so does an empty address list
+    /// (`NoAddress`). A later refresh of a published record that fails is not
+    /// reported by `resume`. A Direct Server has no publication, so
     /// only its state and admission gate change. A stop requested after a
     /// pause is terminal: `resume` then fails with `Closed`.
     /// cancel-safe: YES — the state change and the admission gate flip commit

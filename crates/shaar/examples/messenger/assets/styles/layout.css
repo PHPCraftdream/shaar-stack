@@ -1,0 +1,102 @@
+.app {
+  display: flex;
+  flex-direction: column;
+  block-size: 100vh;
+  block-size: 100dvh;
+  min-block-size: 0;
+}
+.topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space);
+  padding-block: 0.6rem;
+  padding-inline: 0.9rem;
+  background: var(--bg-elevated);
+  border-block-end: 1px solid var(--border);
+}
+.topbar-brand {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+  min-inline-size: 0;
+}
+.app-title { font-size: 1.15rem; }
+.language-field { display: flex; align-items: center; gap: 0.35rem; }
+.language-field .select-input { inline-size: auto; }
+.banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space);
+  padding-block: 0.5rem;
+  padding-inline: 0.9rem;
+  background: var(--danger-bg);
+  color: var(--danger);
+  border-block-end: 1px solid var(--border);
+}
+.workspace {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-block-size: 0;
+  outline: none;
+}
+.navigation {
+  display: flex;
+  flex-direction: row;
+  gap: 0.4rem;
+  padding-block: 0.4rem;
+  padding-inline: 0.6rem;
+  overflow-x: auto;
+  background: var(--bg-elevated);
+  border-block-end: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.navigation .nav-button { white-space: nowrap; }
+.navigation .nav-button[aria-current="page"] {
+  background: var(--info-bg);
+  color: var(--info-text);
+  border-color: var(--border);
+  font-weight: 600;
+}
+.screen-host {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-inline-size: 0;
+  min-block-size: 0;
+  overflow: hidden;
+}
+.screen {
+  flex: 1;
+  min-inline-size: 0;
+  min-block-size: 0;
+  overflow-y: auto;
+  padding: 0.9rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+.screen-conversation { overflow: hidden; }
+@media (min-width: 760px) {
+  .workspace { flex-direction: row; }
+  .navigation {
+    flex-direction: column;
+    flex-wrap: nowrap;
+    inline-size: 13.5rem;
+    overflow-x: visible;
+    overflow-y: auto;
+    padding: 0.75rem;
+    border-block-end: 0;
+    border-inline-end: 1px solid var(--border);
+  }
+  .navigation .nav-button { inline-size: 100%; justify-content: flex-start; text-align: start; }
+  .screen { padding: 1.25rem; }
+}
+@media (max-width: 420px) {
+  .screen { padding: 0.65rem; }
+  .topbar { padding-inline: 0.6rem; }
+}

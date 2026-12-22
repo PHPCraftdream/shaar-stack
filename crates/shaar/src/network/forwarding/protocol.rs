@@ -31,7 +31,7 @@ pub(super) async fn open(connection: &Connection) -> Result<Stream, ForwardError
         let pair = connection
             .open_bi()
             .await
-            .map_err(|_| ForwardError::PathUnavailable)?;
+            .map_err(ForwardError::from_connection_error)?;
         let mut stream = Stream::new(pair);
         AsyncWriteExt::write_all(&mut stream.send, &[OPEN])
             .await

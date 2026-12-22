@@ -1,8 +1,12 @@
+use std::sync::Barrier;
+
 use iroh::endpoint::ApplicationClose;
 use tokio::sync::oneshot;
 
 use super::cleanup::*;
 use super::*;
+use crate::identity::Identity;
+use crate::network::{Allowlist, Endpoint, KeyAccess, Limits, Refusal};
 
 #[test]
 fn submit_without_a_role_context_is_rejected() {
@@ -171,4 +175,184 @@ fn an_open_connection_is_paths_gone_and_each_close_reason_has_its_own_token() {
     assert_eq!(loss_token(Some(&ConnectionError::Reset)), "reset");
     assert_eq!(loss_token(Some(&ConnectionError::LocallyClosed)), "local");
     assert_eq!(loss_token(Some(&ConnectionError::VersionMismatch)), "other");
+}
+
+fn cap_identity(tag: u8) -> Identity {
+    let mut seed = [tag; 32];
+    seed[..4].copy_from_slice(b"cap4");
+    Identity::from_seed(seed)
+}
+
+fn cap_key(tag: u8) -> PeerKey {
+    PeerKey::of(&cap_identity(tag))
+}
+
+/// One real loopback connection that fills registry entries; the registry takes the key
+/// from its caller. Both endpoints and both sessions must stay alive.
+async fn live_pair() -> (Endpoint, Endpoint, Session, Session) {
+    let loopback: std::net::SocketAddr = "127.0.0.1:0".parse().expect("loopback bind address");
+    let limits = Limits::new(1).expect("limits build");
+    let (server_key, client_key) = (cap_key(1), cap_key(2));
+    let mut server = Endpoint::bind(
+        &cap_identity(1),
+        loopback,
+        Allowlist::new(&[client_key]).expect("allowlist builds"),
+        limits,
+    )
+    .await
+    .expect("the server endpoint binds");
+    let client = Endpoint::bind(&cap_identity(2), loopback, Allowlist::default(), limits)
+        .await
+        .expect("the client endpoint binds");
+    let address = server.local_addr();
+    let (dialed, accepted) = tokio::join!(client.connect(server_key, address), server.accept());
+    let (dialed, accepted) = (
+        dialed.expect("the client session opens"),
+        accepted.expect("the server session is accepted"),
+    );
+    (server, client, dialed, accepted)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_key_holds_at_most_its_session_cap_and_every_release_frees_one_place() {
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        let (server, client, dialed, accepted) = live_pair().await;
+        let (capped, other) = (cap_key(3), cap_key(4));
+        let table = Allowlist::new(&[capped, other]).expect("allowlist builds");
+        let register = |key| table.register(key, accepted.close_handle());
+
+        let mut held = Vec::new();
+        for _ in 0..MAX_SESSIONS_PER_KEY - 1 {
+            held.push(register(capped).expect("below the cap"));
+        }
+        assert_eq!(table.live_sessions_of(&capped), MAX_SESSIONS_PER_KEY - 1);
+        held.push(register(capped).expect("the last place of the key"));
+        assert!(
+            matches!(register(capped), Err(Refusal::Full)),
+            "over the cap"
+        );
+        assert_eq!(table.live_session_count(), MAX_SESSIONS_PER_KEY);
+
+        let others: Vec<_> = (0..MAX_SESSIONS_PER_KEY)
+            .map(|_| register(other).expect("another key keeps all its places"))
+            .collect();
+        assert!(matches!(register(other), Err(Refusal::Full)));
+
+        drop(held.pop());
+        assert_eq!(table.live_sessions_of(&capped), MAX_SESSIONS_PER_KEY - 1);
+        held.push(register(capped).expect("a released place is taken again"));
+        assert!(matches!(register(capped), Err(Refusal::Full)));
+        assert_eq!(table.live_sessions_of(&other), MAX_SESSIONS_PER_KEY);
+
+        // A refused access state is not the cap, and it forgets no held place.
+        table
+            .set_access(capped, KeyAccess::Refused)
+            .expect("a present key can be refused");
+        assert!(matches!(register(capped), Err(Refusal::Inactive)));
+        table
+            .set_access(capped, KeyAccess::Active)
+            .expect("a present key reopens");
+        assert!(matches!(register(capped), Err(Refusal::Full)));
+
+        // The permit of a closed connection is held until its lease drops.
+        accepted
+            .close_handle()
+            .close(VarInt::from_u32(0), b"closed");
+        assert!(matches!(register(capped), Err(Refusal::Full)));
+
+        // A removal revokes the sessions, but their permits stay held until the leases
+        // drop: the returning key finds its places taken, and none of them is live.
+        table.remove(capped, true).expect("a removal succeeds");
+        table.allow(capped).expect("the key returns");
+        assert!(held.iter().all(SessionLease::is_revoked));
+        assert_eq!(table.live_sessions_of(&capped), 0);
+        assert_eq!(table.live_session_count(), others.len());
+        assert!(
+            matches!(register(capped), Err(Refusal::Full)),
+            "no doubling"
+        );
+        drop(held.pop());
+        let returned = register(capped).expect("one revoked lease freed one place");
+        assert!(!returned.is_revoked());
+        assert!(matches!(register(capped), Err(Refusal::Full)));
+        assert_eq!(table.live_sessions_of(&capped), 1);
+        drop(held);
+        let fresh: Vec<_> = (1..MAX_SESSIONS_PER_KEY)
+            .map(|_| register(capped).expect("the other places are free again"))
+            .collect();
+        assert_eq!(table.live_sessions_of(&capped), MAX_SESSIONS_PER_KEY);
+        assert!(matches!(register(capped), Err(Refusal::Full)));
+
+        drop((returned, fresh, others));
+        assert_eq!(table.live_session_count(), 0);
+        drop((dialed, accepted));
+        server.close().await;
+        client.close().await;
+    })
+    .await
+    .expect("session cap deadline");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn racing_registrations_and_releases_neither_leak_nor_double_count_a_place() {
+    const RACERS: usize = 4 * MAX_SESSIONS_PER_KEY;
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        let (server, client, dialed, accepted) = live_pair().await;
+        let capped = cap_key(3);
+        let table = Allowlist::new(&[capped]).expect("allowlist builds");
+        let handle = accepted.close_handle();
+        let barrier = Barrier::new(RACERS);
+
+        // All at once on an empty key: exactly the cap wins, whatever the order.
+        let raced: Vec<_> = std::thread::scope(|scope| {
+            let racers: Vec<_> = (0..RACERS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        table.register(capped, handle.clone()).ok()
+                    })
+                })
+                .collect();
+            racers
+                .into_iter()
+                .map(|racer| racer.join().expect("a racer ends"))
+                .collect()
+        });
+        assert_eq!(raced.iter().flatten().count(), MAX_SESSIONS_PER_KEY);
+        assert_eq!(table.live_sessions_of(&capped), MAX_SESSIONS_PER_KEY);
+        drop(raced);
+
+        // Releases interleaved with registrations.
+        std::thread::scope(|scope| {
+            for _ in 0..RACERS {
+                scope.spawn(|| {
+                    barrier.wait();
+                    for _ in 0..64 {
+                        let lease = table.register(capped, handle.clone());
+                        assert!(table.live_sessions_of(&capped) <= MAX_SESSIONS_PER_KEY);
+                        drop(lease);
+                    }
+                });
+            }
+        });
+        assert_eq!(table.live_session_count(), 0, "no place leaked");
+        let refill: Vec<_> = (0..MAX_SESSIONS_PER_KEY)
+            .map(|_| {
+                table
+                    .register(capped, handle.clone())
+                    .expect("a free place")
+            })
+            .collect();
+        assert!(matches!(
+            table.register(capped, handle.clone()),
+            Err(Refusal::Full)
+        ));
+
+        drop(refill);
+        drop((dialed, accepted));
+        server.close().await;
+        client.close().await;
+    })
+    .await
+    .expect("session cap race deadline");
 }

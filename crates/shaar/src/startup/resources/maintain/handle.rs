@@ -206,6 +206,8 @@ pub(crate) enum PublicationControlError {
     Timeout,
     /// The publisher returned an error for the request.
     Failed,
+    /// The composed list holds no address, so there is no record.
+    NoAddress,
 }
 
 /// Crate-private cloneable control handle for pausing and resuming the
@@ -214,6 +216,21 @@ pub(crate) enum PublicationControlError {
 #[derive(Clone)]
 pub(crate) struct PublicationControl {
     commands: mpsc::Sender<MaintenanceCommand>,
+}
+
+/// Resolves once a caller of one of `waiters` gave up.
+pub(super) async fn abandoned<T>(waiters: &mut [oneshot::Sender<T>]) {
+    std::future::poll_fn(|cx| {
+        if waiters
+            .iter_mut()
+            .any(|waiter| waiter.poll_closed(cx).is_ready())
+        {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
 }
 
 impl PublicationControl {
@@ -229,8 +246,12 @@ impl PublicationControl {
     }
 
     /// Resumes publication: the maintenance task forces a fresh publication
-    /// from its current inputs and resolves with the publish result. Idempotent:
-    /// when publication is not withheld it is a no-op that resolves `Ok`.
+    /// from its current inputs and resolves with the publish result. When it is
+    /// not withheld, `Ok` still means that the last publication succeeded: a
+    /// running or waiting one is awaited, and a failed one is tried again at
+    /// once; only an idle, published loop answers without a publication. An empty
+    /// list publishes nothing and is `NoAddress`. The publisher's later refreshes
+    /// of a published record are not reported here: a failed one leaves `Ok`.
     pub(crate) async fn resume(&self) -> Result<(), PublicationControlError> {
         self.request(MaintenanceCommand::Resume).await
     }

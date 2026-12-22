@@ -318,6 +318,40 @@ async fn a_pause_after_a_resume_withdraws_the_resumed_record_again() {
     teardown(rig).await;
 }
 
+/// 7c: a resume of a loop that is not withheld answers only once the
+/// publication in flight succeeded.
+#[tokio::test]
+async fn a_resume_waits_for_the_publication_in_flight() {
+    let seed = 0xD8;
+    let mut rig = rig(seed, PublishAddress::Plain, None).await;
+    let (source, transaction, _signed) = hold_next_put(&mut rig).await;
+    let control = control(&rig);
+    let mut resume = Box::pin(control.resume());
+    tokio::select! {
+        biased;
+        result = &mut resume => panic!("answered before the loop saw it: {result:?}"),
+        () = std::future::ready(()) => {}
+    }
+    assert!(Maintenance::resolve_idle_for_tests(&rig.maintenance.commands).await);
+    tokio::select! {
+        biased;
+        result = &mut resume => panic!("answered with no published record: {result:?}"),
+        () = std::future::ready(()) => {}
+    }
+    rig.peer.acknowledge(source, &transaction).await;
+    tokio::time::timeout(BUDGET, resume)
+        .await
+        .expect("the resume resolves within the budget")
+        .expect("the publication in flight succeeded");
+    // Idle and published: answered without another publication.
+    control
+        .resume()
+        .await
+        .expect("an idle loop answers at once");
+    rig.peer.assert_no_put_for(QUIET).await;
+    teardown(rig).await;
+}
+
 /// 7b: dropping a pause future after its command was sent does not cancel
 /// the maintenance-owned withdraw.
 #[tokio::test]
@@ -414,6 +448,16 @@ async fn a_withdraw_against_a_closed_owner_is_typed_and_the_loop_stays_withheld(
         matches!(error, PublicationControlError::Closed),
         "the withheld resume reports the closed owner: {error:?}"
     );
+    // Regression: nothing is withheld any more and nothing was published, so a
+    // repeated resume publishes again instead of answering Ok.
+    let error = control
+        .resume()
+        .await
+        .expect_err("the repeated resume after a failed publish fails too");
+    assert!(
+        matches!(error, PublicationControlError::Closed),
+        "the repeated resume reports the closed owner: {error:?}"
+    );
     maintenance.signal_stop();
     assert!(
         maintenance.wait_watcher_stopped().await,
@@ -430,3 +474,4 @@ async fn a_withdraw_against_a_closed_owner_is_typed_and_the_loop_stays_withheld(
 }
 
 mod overlap_tests;
+mod waiter_tests;

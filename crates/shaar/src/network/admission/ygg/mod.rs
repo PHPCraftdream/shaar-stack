@@ -10,8 +10,9 @@ use shaar_ygg::{YggBridge, YggCarrier, YggPump};
 use super::PendingHandshake;
 use super::{AdmissionPermit, Pending, park_handshake};
 use crate::network::{
-    ALPN, AdmissionSlots, Allowlist, FailureKind, Limits, NetworkError, STREAM_TRANSPORT_LIMIT,
-    Session, session::ACCESS_DENIED,
+    ALPN, Accepted, AdmissionSlots, Allowlist, CONTROL_ALPN, CONTROL_CONNECTIONS, ControlContext,
+    ControlPort, FailureKind, Limits, NetworkError, Offer, STREAM_TRANSPORT_LIMIT, Session,
+    classify_control, session::ACCESS_DENIED,
 };
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -22,6 +23,7 @@ pub(crate) struct YggEndpoint {
     carrier: Arc<YggCarrier>,
     allowlist: Allowlist,
     slots: AdmissionSlots,
+    control: Option<ControlPort>,
     /// Concurrent inbound handshakes allowed before authentication.
     pending_cap: usize,
     pending: Pending,
@@ -70,12 +72,13 @@ impl YggEndpoint {
         if bridge.public_key() != local_key {
             return Err(NetworkError::PeerMismatch);
         }
-        let peer_keys: Vec<PeerKey> = allowlist.keys().collect();
-        if peer_keys.len() > shaar_ygg::MAX_DATAGRAM_PEERS {
-            return Err(NetworkError::Capacity);
-        }
         let sessions = limits.sessions;
-        let peers: Vec<[u8; 32]> = peer_keys.iter().map(|key| *key.as_bytes()).collect();
+        // Payload bindings follow the fallback places, not the whole table.
+        let peers: Vec<[u8; 32]> = allowlist
+            .places()
+            .iter()
+            .map(|key| *key.as_bytes())
+            .collect();
         let (carrier, pump) = YggCarrier::attach(bridge, local_key, &peers, HANDSHAKE_TIMEOUT)
             .await
             .map_err(NetworkError::signaling_operation)?;
@@ -94,6 +97,7 @@ impl YggEndpoint {
                 carrier,
                 allowlist,
                 slots,
+                control: None,
                 pending_cap: sessions,
                 pending: Pending::new(),
                 #[cfg(test)]
@@ -121,6 +125,11 @@ impl YggEndpoint {
             return Err(NetworkError::Closed);
         }
         self.slots.try_admit().map_err(|_| NetworkError::Capacity)
+    }
+
+    /// Installs the control-pool context shared with the other endpoints.
+    pub(crate) fn attach_control(&mut self, control: ControlContext) {
+        self.control = Some(ControlPort::new(&self.inner, control));
     }
 
     /// cancel-safe: NO — connection attempts may be completed remotely after cancellation.
@@ -188,34 +197,32 @@ impl YggEndpoint {
         self.gate = Some(gate);
     }
 
+    /// Accepts the next handshake (data or control by ALPN) and returns it
+    /// unauthenticated-route-classified. See [`Self::accept_any`].
+    ///
+    /// cancel-safe: YES — see [`Self::accept_any`].
+    #[cfg(test)]
+    pub(crate) async fn accept(&mut self) -> Result<Session, NetworkError> {
+        self.accept_any().await?.into_data_or_refuse()
+    }
+
     /// Accepts one fully handshaken, allowlisted Yggdrasil peer, bounded like
     /// the native endpoint.
     ///
     /// Inbound handshakes are driven concurrently and bounded by their own cap
-    /// (`pending_cap`, the configured session limit, exactly as on the native
-    /// endpoint): a silent or unauthenticated Initial parks in the pending set
-    /// without holding a session slot, so it never delays or displaces another
-    /// peer's admission and cannot exhaust the authenticated session pool. An
-    /// attempt beyond the cap is refused immediately, and so is one that
-    /// arrives while the session pool is saturated ([`NetworkError::Capacity`],
-    /// before any handshake work; that saturated-pool check reads the pool
-    /// without taking a permit — the slot is charged only at the
-    /// authenticated admission); a peer that authenticates after the pool
-    /// filled up meanwhile is closed with the same error. Parked handshakes
-    /// progress only while this future is polled; the endpoint retains them
-    /// across calls, and `pending + live` stays within the transport's
-    /// `connection_limit` headroom.
+    /// (`pending_cap`): a silent or unauthenticated Initial parks in the
+    /// pending set without holding a session slot. A full data pool still
+    /// admits a control handshake and a full control pool still admits data;
+    /// otherwise the attempt is refused before any handshake work. Parked
+    /// handshakes progress only while this future is polled.
     ///
     /// cancel-safe: YES — dropping or losing the select race on this future
-    /// parks the polled attempt in the pending set (or leaves it queued in the
-    /// transport), and a later call completes the SAME handshake; an attempt is
-    /// always either parked or refused, never silently consumed. The session
-    /// slot is acquired only after the handshake completed and passed the
-    /// allowlist and carrier source checks. Each failed handshake is returned
-    /// as its own error as soon as it completes ([`NetworkError::Deadline`] for
-    /// the 10 s handshake deadline) while the other parked handshakes stay in
-    /// place; after [`Self::close`] the call answers [`NetworkError::Closed`].
-    pub(crate) async fn accept(&mut self) -> Result<Session, NetworkError> {
+    /// parks the polled attempt in the pending set, and a later call completes
+    /// the SAME handshake; an attempt is always either parked or refused,
+    /// never silently consumed. The session slot is acquired only after the
+    /// handshake completed and passed the allowlist and carrier source checks.
+    /// After [`Self::close`] the call answers [`NetworkError::Closed`].
+    pub(crate) async fn accept_any(&mut self) -> Result<Accepted, NetworkError> {
         loop {
             if self.closed || self.inner.is_closed() {
                 return Err(NetworkError::Closed);
@@ -231,21 +238,18 @@ impl YggEndpoint {
                 }
                 incoming = self.inner.accept() => match incoming {
                     Some(incoming) => {
-                        // A saturated pool refuses before any handshake work, as on
-                        // the native endpoint. This is an availability check: it
-                        // reads the pool WITHOUT taking a permit, so a parked
-                        // handshake never briefly charges the slot a concurrent
-                        // dial would see as free; the permit is acquired only at
-                        // the authenticated admission in `finish_inbound`.
-                        if self.slots.available_permits() == 0 {
+                        // Read-only: a full data pool offers control alone, and
+                        // with nothing free the attempt is refused before any
+                        // handshake work.
+                        let Some(offer) = Offer::of(&self.slots, self.control.as_ref()) else {
                             incoming.refuse();
                             return Err(NetworkError::Capacity);
-                        }
+                        };
                         if self.pending.len() >= self.pending_cap {
                             incoming.refuse();
                             continue;
                         }
-                        let handshake = park_handshake(incoming);
+                        let handshake = park_handshake(incoming, offer);
                         // Test gate: the parked future awaits the release
                         // (receiver cloned per accepted handshake) before
                         // polling its completion; while gated, the handshake
@@ -273,15 +277,10 @@ impl YggEndpoint {
         }
     }
 
-    /// Authenticates one completed handshake and charges the session slot only now.
-    fn finish_inbound(&self, outcome: super::HandshakeOutcome) -> Result<Session, NetworkError> {
-        let connection = match outcome.connection {
-            Ok(connection) => connection,
-            Err(super::HandshakeFailure::Deadline) => return Err(NetworkError::Deadline),
-            Err(super::HandshakeFailure::Handshake(error)) => {
-                return Err(NetworkError::from_handshake(error));
-            }
-        };
+    /// Authenticates one completed handshake and routes it by ALPN; the
+    /// session slot is charged only on the data path.
+    fn finish_inbound(&self, outcome: super::HandshakeOutcome) -> Result<Accepted, NetworkError> {
+        let connection = outcome.connection?;
         let peer = connection.remote_id();
         if !self.allowlist.contains(&PeerKey::from_iroh(peer)) {
             connection.close(VarInt::from_u32(ACCESS_DENIED), b"");
@@ -290,6 +289,21 @@ impl YggEndpoint {
         if !self.source_matches(&outcome.source, &peer) {
             connection.close(VarInt::from_u32(2), b"");
             return Err(NetworkError::PeerMismatch);
+        }
+        if connection.alpn() == CONTROL_ALPN {
+            let own = PeerKey::from_iroh(self.inner.id());
+            return classify_control(
+                connection,
+                PeerKey::from_iroh(peer),
+                own,
+                &self.allowlist,
+                self.control.as_ref().map(ControlPort::context),
+            )
+            .map(Accepted::Control);
+        }
+        if connection.alpn() != ALPN {
+            connection.close(VarInt::from_u32(2), b"");
+            return Err(NetworkError::Protocol);
         }
         let admission = match self.admit() {
             Ok(admission) => admission,
@@ -301,12 +315,11 @@ impl YggEndpoint {
         // The operator line means ENDPOINT-LEVEL completion only: the peer
         // authenticated against this endpoint's allowlist and the endpoint
         // session was built. It does NOT mean role admission: the role
-        // ingress (local provenance, the live allowed-key table, the
-        // live-session pool) still runs in the accept loop, and a ROLE
-        // admission is reported by the subsequent `SessionAdmitted` event.
+        // ingress still runs in the accept loop, and a ROLE admission is
+        // reported by the subsequent `SessionAdmitted` event.
         let session = super::Endpoint::session(self.origin(), connection, admission)?;
         crate::network::observe::emit_str("shaar: ygg accept completed");
-        Ok(session)
+        Ok(Accepted::Data(session))
     }
 
     fn source_matches(&self, source: &IncomingAddr, peer: &PublicKey) -> bool {
@@ -364,12 +377,12 @@ pub(super) fn custom_only_builder(
     }
     .build();
     super::pq_peer_builder(identity)
-        .alpns(vec![ALPN.to_vec()])
+        .alpns(vec![ALPN.to_vec(), CONTROL_ALPN.to_vec()])
         .clear_ip_transports()
         .portmapper_config(PortmapperConfig::Disabled)
         .net_report_config(NetReportConfig::minimal())
         .incoming_limits(limits.sessions, 16 * 1024, 512 * 1024)
-        .connection_limit(limits.sessions * 2)
+        .connection_limit(limits.sessions * 2 + CONTROL_CONNECTIONS)
         .transport_config(transport)
 }
 
@@ -382,6 +395,8 @@ fn custom_mapped(address: std::net::SocketAddr) -> bool {
 
 #[cfg(test)]
 mod accept_tests;
+#[cfg(test)]
+mod control_tests;
 mod fallback;
 #[cfg(test)]
 mod partial_trace;

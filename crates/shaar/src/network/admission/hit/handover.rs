@@ -18,7 +18,10 @@ use super::{HitEndpoint, HitResume};
 use crate::identity::Identity;
 use crate::identity::PeerKey;
 use crate::network::signaling::spray;
-use crate::network::{AdmissionSlots, Allowlist, Limits, NetworkError, Session};
+use crate::network::{
+    Accepted, AdmissionSlots, Allowlist, ControlConnection, ControlContext, Limits, NetworkError,
+    Session,
+};
 
 /// Which end of the handshake this device is after a hit.
 pub(crate) enum Direction {
@@ -48,6 +51,7 @@ pub(crate) struct Handover {
     allowed: Allowed,
     limits: Limits,
     slots: AdmissionSlots,
+    control: Option<ControlContext>,
 }
 
 /// The handover's allowed-key storage. `Shared` is the role's own live
@@ -74,6 +78,7 @@ impl Handover {
             allowed: Allowed::Raw(allowed.into()),
             limits,
             slots,
+            control: None,
         }
     }
 
@@ -92,7 +97,15 @@ impl Handover {
             allowed: Allowed::Shared(allowlist),
             limits,
             slots,
+            control: None,
         }
+    }
+
+    /// [`Self::with_allowlist`] plus the control-pool context, so the hit
+    /// endpoints it binds admit control handshakes too.
+    pub(crate) fn with_control(mut self, control: ControlContext) -> Self {
+        self.control = Some(control);
+        self
     }
 
     /// The allowed-key table of the next hit endpoint: a clone of
@@ -132,8 +145,33 @@ impl Handover {
         direction: Direction,
         window: Duration,
     ) -> (Result<Session, NetworkError>, HitCounts) {
-        self.open_shared(Arc::new(socket), peer, direction, window)
-            .await
+        let (opened, counts) = self
+            .open_counted_accepted(socket, peer, direction, window)
+            .await;
+        (
+            opened.and_then(|accepted| accepted.into_data_or_refuse()),
+            counts,
+        )
+    }
+
+    /// [`Self::open_counted`] returning the accepted connection as-is: a data
+    /// session or a control connection by ALPN.
+    /// cancel-safe: NO — cancellation drops a bound endpoint without a drain.
+    pub(crate) async fn open_counted_accepted(
+        &self,
+        socket: UdpSocket,
+        peer: SocketAddrV4,
+        direction: Direction,
+        window: Duration,
+    ) -> (Result<Accepted, NetworkError>, HitCounts) {
+        self.open_accepted_until(
+            Arc::new(socket),
+            peer,
+            direction,
+            window,
+            std::future::pending(),
+        )
+        .await
     }
 
     /// [`Self::open_counted`] over a shared socket (leaf RESUME-1): the socket
@@ -162,6 +200,25 @@ impl Handover {
         window: Duration,
         stop: impl std::future::Future<Output = ()>,
     ) -> (Result<Session, NetworkError>, HitCounts) {
+        let (opened, counts) = self
+            .open_accepted_until(socket, peer, direction, window, stop)
+            .await;
+        // Control connections cannot come through this data-only legacy path;
+        // one that does is refused with code 2.
+        (
+            opened.and_then(|accepted| accepted.into_data_or_refuse()),
+            counts,
+        )
+    }
+
+    async fn open_accepted_until(
+        &self,
+        socket: Arc<UdpSocket>,
+        peer: SocketAddrV4,
+        direction: Direction,
+        window: Duration,
+        stop: impl std::future::Future<Output = ()>,
+    ) -> (Result<Accepted, NetworkError>, HitCounts) {
         let allowlist = match self.open_allowlist() {
             Ok(allowlist) => allowlist,
             Err(error) => return (Err(error), HitCounts::default()),
@@ -173,6 +230,9 @@ impl Handover {
                 Ok(endpoint) => endpoint,
                 Err(error) => return (Err(error), HitCounts::default()),
             };
+        if let Some(control) = &self.control {
+            endpoint.attach_control(control.clone());
+        }
         if let Err(error) = endpoint.attach_shared(socket, peer, spray::is_datagram) {
             endpoint.close().await;
             return (Err(error), HitCounts::default());
@@ -180,16 +240,18 @@ impl Handover {
         let wait = async {
             match direction {
                 Direction::Dial(key) => {
-                    tokio::time::timeout(window, endpoint.connect(PeerKey::from_iroh(key))).await
+                    tokio::time::timeout(window, endpoint.connect(PeerKey::from_iroh(key)))
+                        .await
+                        .map(|r| r.map(Accepted::Data))
                 }
                 Direction::Accept => {
                     endpoint.follow_first_source();
-                    tokio::time::timeout(window, endpoint.accept()).await
+                    tokio::time::timeout(window, endpoint.accept_any()).await
                 }
                 Direction::AcceptExpected(key) => {
                     endpoint.follow_first_source();
                     let key = PeerKey::from_iroh(key);
-                    tokio::time::timeout(window, endpoint.accept_expected(key)).await
+                    tokio::time::timeout(window, endpoint.accept_any_expected(key)).await
                 }
             }
             .unwrap_or(Err(NetworkError::Deadline))
@@ -200,10 +262,16 @@ impl Handover {
         };
         let counts = endpoint.counts();
         match opened {
-            Ok(mut session) => {
-                session.owner = Some(endpoint);
-                (Ok(session), counts)
-            }
+            Ok(accepted) => match accepted {
+                Accepted::Data(mut session) => {
+                    session.owner = Some(endpoint);
+                    (Ok(Accepted::Data(session)), counts)
+                }
+                Accepted::Control(mut control) => {
+                    control.attach_owner(endpoint);
+                    (Ok(Accepted::Control(control)), counts)
+                }
+            },
             Err(error) => {
                 // Reported at once: the socket is detached first, and the drain of the endpoint
                 // (which waits for a peer that never answered) runs in the background, so a failed
@@ -227,6 +295,7 @@ const DELIVERY_WINDOW: Duration = Duration::from_secs(5);
 pub(crate) struct HitSink {
     handover: Arc<Handover>,
     sessions: tokio::sync::mpsc::Sender<Session>,
+    controls: Option<tokio::sync::mpsc::Sender<ControlConnection>>,
 }
 
 impl HitSink {
@@ -237,13 +306,35 @@ impl HitSink {
             Self {
                 handover: Arc::new(handover),
                 sessions,
+                controls: None,
             },
             receiver,
         )
     }
 
-    /// Turns one hit into a session, gives it to the receiver and prints one operator line.
-    /// `true` when the session was delivered.
+    /// [`Self::channel`] plus the receiver of the control connections the handover accepts.
+    pub(crate) fn channel_with_control(
+        handover: Handover,
+    ) -> (
+        Self,
+        tokio::sync::mpsc::Receiver<Session>,
+        tokio::sync::mpsc::Receiver<ControlConnection>,
+    ) {
+        let (sessions, session_receiver) = tokio::sync::mpsc::channel(1);
+        let (controls, control_receiver) = tokio::sync::mpsc::channel(1);
+        (
+            Self {
+                handover: Arc::new(handover),
+                sessions,
+                controls: Some(controls),
+            },
+            session_receiver,
+            control_receiver,
+        )
+    }
+
+    /// Turns one hit into a session or a control connection, gives it to the receiver and prints
+    /// one operator line. `true` when it was delivered.
     /// cancel-safe: NO — cancellation drops a bound endpoint without a drain.
     pub(crate) async fn deliver(
         &self,
@@ -255,16 +346,24 @@ impl HitSink {
         let dir = direction_word(&direction);
         let (opened, counts) = self
             .handover
-            .open_counted(socket, peer, direction, HANDOVER_WINDOW)
+            .open_counted_accepted(socket, peer, direction, HANDOVER_WINDOW)
             .await;
         let outcome = match opened {
-            Ok(mut session) => {
+            Ok(Accepted::Data(mut session)) => {
                 session.resume = Some(Arc::clone(&self.handover));
                 match self.sessions.send_timeout(session, DELIVERY_WINDOW).await {
                     Ok(()) => Ok(()),
                     Err(_) => Err("undelivered"),
                 }
             }
+            Ok(Accepted::Control(control)) => match &self.controls {
+                Some(sender) => match sender.send_timeout(control, DELIVERY_WINDOW).await {
+                    Ok(()) => Ok(()),
+                    Err(_) => Err("undelivered"),
+                },
+                // Client sinks never accept control.
+                None => Err("undelivered"),
+            },
             Err(error) => Err(failure_token(&error)),
         };
         crate::network::observe::emit(outcome_line(outcome, started.elapsed(), counts, dir));

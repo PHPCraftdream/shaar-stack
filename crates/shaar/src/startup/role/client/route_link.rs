@@ -1,11 +1,271 @@
-//! The type-erased route handle and standby owner seam of the retained client role
-//! (moved out of `dialers.rs`, which holds the dial sequences).
+//! The type-erased route handle and standby owner seam of the retained client role, the
+//! native socket and attached-lane seams, the punch phase and the fallback dialers (moved out
+//! of `dialers.rs`, which holds the native dial sequence).
 
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
+use iroh_base::PublicKey;
+use tokio::time::{Instant, timeout_at};
+
+use crate::identity::PeerKey;
 use crate::native_discovery::runtime::owner::RuntimeError;
-use crate::network::{ForwardError, ForwardStats, LocalForward, Session};
+use crate::network::observe::{ResolveObservation, RoutePath, client_route, elapsed_ms, emit};
+use crate::network::signaling::punch::{
+    self, EndReason, PunchChannel, PunchLink, PunchMessage, ScanEpoch, SendError,
+};
+use crate::network::{
+    DialSlot, ForwardError, ForwardStats, LocalForward, NativeDial, NetworkError, ProbeHandle,
+    Session, SignaledEndpoint, YggEndpoint,
+};
 use crate::path::{DialError, Dialer, PathKind, Route, StandbyError, StandbyOwner};
+use crate::startup::role::server_close::DeskLink;
+
+/// The native socket a `NativeDialer` works over: the Client's own endpoint, or the dial
+/// handle that a live Server lends to its attached role, which has no signaling carrier.
+pub(crate) trait NativePort: Clone + 'static {
+    /// What the candidates of one dial share of the admission pool.
+    type Slot: Clone + 'static;
+    /// Reserves that share before the first candidate starts.
+    fn reserve(&self) -> Result<Self::Slot, NetworkError>;
+    /// One native connect to `peer` at `address`.
+    /// cancel-safe: NO — the endpoint's outbound contract is inherited.
+    async fn dial_native(
+        &self,
+        slot: &Self::Slot,
+        peer: PublicKey,
+        address: SocketAddr,
+    ) -> Result<Session, NetworkError>;
+    /// The slotless punch probe over the same socket.
+    fn probes(&self) -> ProbeHandle;
+    /// The bound address of the socket.
+    fn bound(&self) -> SocketAddr;
+    /// The endpoint with its signaling carrier, which the relay phase needs.
+    fn carrier(&self) -> Option<&Arc<SignaledEndpoint>>;
+}
+
+impl NativePort for Arc<SignaledEndpoint> {
+    /// Nothing is shared: every candidate of the Client takes its own slot, as before.
+    type Slot = ();
+
+    fn reserve(&self) -> Result<(), NetworkError> {
+        Ok(())
+    }
+
+    async fn dial_native(
+        &self,
+        _slot: &(),
+        peer: PublicKey,
+        address: SocketAddr,
+    ) -> Result<Session, NetworkError> {
+        SignaledEndpoint::connect(self, peer, address).await
+    }
+
+    fn probes(&self) -> ProbeHandle {
+        SignaledEndpoint::probe_handle(self)
+    }
+
+    fn bound(&self) -> SocketAddr {
+        SignaledEndpoint::local_addr(self)
+    }
+
+    fn carrier(&self) -> Option<&Arc<SignaledEndpoint>> {
+        Some(self)
+    }
+}
+
+impl NativePort for NativeDial {
+    type Slot = DialSlot;
+
+    fn reserve(&self) -> Result<DialSlot, NetworkError> {
+        NativeDial::reserve(self)
+    }
+
+    async fn dial_native(
+        &self,
+        slot: &DialSlot,
+        peer: PublicKey,
+        address: SocketAddr,
+    ) -> Result<Session, NetworkError> {
+        self.dial_in(slot, PeerKey::from_iroh(peer), address).await
+    }
+
+    fn probes(&self) -> ProbeHandle {
+        self.probe_handle()
+    }
+
+    fn bound(&self) -> SocketAddr {
+        self.local_addr()
+    }
+
+    fn carrier(&self) -> Option<&Arc<SignaledEndpoint>> {
+        None
+    }
+}
+
+/// What the attached role gives its dialer: the addresses of the lane's one record lookup,
+/// listed again at every attempt and never looked up here, and where a refusal is told.
+pub(crate) struct LaneDial {
+    pub(crate) addresses: Arc<[SocketAddr]>,
+    pub(crate) refusals: tokio::sync::watch::Sender<Option<NetworkError>>,
+    /// The peer ended a link of this dialer with its access denial: it dials no more.
+    pub(crate) denied: bool,
+}
+
+impl LaneDial {
+    /// Tells the role at once what no later candidate or attempt can help.
+    pub(crate) fn tell(&self, error: NetworkError) {
+        self.refusals.send_replace(Some(error));
+    }
+
+    /// A lost link that the peer ended with its access denial.
+    pub(crate) fn lost(&mut self, link: &Session) {
+        if link.is_denied() {
+            self.denied = true;
+            self.tell(NetworkError::AccessDenied);
+        }
+    }
+
+    /// The refusals of one candidate phase.
+    pub(crate) fn phase(&self) -> PhaseRefusals {
+        PhaseRefusals {
+            refusals: self.refusals.clone(),
+            full: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+/// The refusals of the candidates of one attempt: a denial and a closed endpoint are told at
+/// once, a full pool only after every candidate ended without a session, since one of the
+/// others may still connect.
+#[derive(Clone)]
+pub(crate) struct PhaseRefusals {
+    refusals: tokio::sync::watch::Sender<Option<NetworkError>>,
+    full: Arc<AtomicBool>,
+}
+
+impl PhaseRefusals {
+    /// The failure of one candidate.
+    pub(crate) fn candidate(&self, error: NetworkError) {
+        match error {
+            NetworkError::AccessDenied | NetworkError::Closed => {
+                self.refusals.send_replace(Some(error));
+            }
+            NetworkError::Capacity => self.full.store(true, Ordering::Release),
+            _ => {}
+        }
+    }
+
+    /// The end of the candidate list.
+    pub(crate) fn ended(&self, connected: bool) {
+        if !connected && self.full.load(Ordering::Acquire) {
+            self.refusals.send_replace(Some(NetworkError::Capacity));
+        }
+    }
+}
+
+/// The punch link of a dialer: the Client's own registration, or a lane's claim on the
+/// punch desk of its Server.
+pub(in crate::startup::role) enum DialLink {
+    Own(PunchChannel),
+    Desk(DeskLink),
+}
+
+impl DialLink {
+    /// The epoch and scan state of the next attempt: the desk keeps them for a lane's peer,
+    /// the Client counts its own.
+    pub(in crate::startup::role) fn next_round(
+        &self,
+        own_epoch: &mut u32,
+        own_scan: &ScanEpoch,
+    ) -> (u32, ScanEpoch) {
+        match self {
+            Self::Own(_) => {
+                *own_epoch = own_epoch.wrapping_add(1);
+                (*own_epoch, own_scan.clone())
+            }
+            Self::Desk(link) => (link.next_epoch(), link.scan_epoch()),
+        }
+    }
+}
+
+impl PunchLink for DialLink {
+    async fn send(&self, message: &PunchMessage, budget: Duration) -> Result<(), SendError> {
+        match self {
+            Self::Own(link) => link.send(message, budget).await,
+            Self::Desk(link) => link.send(message, budget).await,
+        }
+    }
+
+    async fn send_raw(&self, bytes: &[u8], budget: Duration) -> Result<(), SendError> {
+        match self {
+            Self::Own(link) => link.send_raw(bytes, budget).await,
+            Self::Desk(link) => link.send_raw(bytes, budget).await,
+        }
+    }
+
+    async fn recv_raw(&mut self) -> Option<Vec<u8>> {
+        match self {
+            Self::Own(link) => link.recv_raw().await,
+            Self::Desk(link) => link.recv_raw().await,
+        }
+    }
+}
+
+/// One punch attempt over `link` (leaf L4): the exchange, then the probes and the dial of
+/// what answered. A lane's refused dial is told like that of a direct candidate.
+/// cancel-safe: NO — handshakes may complete after cancellation.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::startup::role) async fn punch_round<P: NativePort>(
+    link: &mut DialLink,
+    endpoint: P,
+    slot: P::Slot,
+    peer: PublicKey,
+    (epoch, scan): (u32, ScanEpoch),
+    reflexive: Option<IpAddr>,
+    deadline: Instant,
+    refusals: Option<&PhaseRefusals>,
+) -> (Option<Session>, EndReason) {
+    let candidates = punch::local_candidates(endpoint.bound(), reflexive);
+    let told = refusals.cloned();
+    let (session, reason) = punch::client_attempt_reasoned(
+        link,
+        move |address| {
+            let endpoint = endpoint.clone();
+            let slot = slot.clone();
+            let scan = scan.clone();
+            let told = told.clone();
+            async move {
+                let connected = punch::scan_then_connect(
+                    address,
+                    peer.as_bytes(),
+                    scan.ring(epoch),
+                    |probe_addresses| {
+                        let probes = endpoint.probes();
+                        async move { probes.probe_any(peer, probe_addresses).await }
+                    },
+                    |dial_address| endpoint.dial_native(&slot, peer, dial_address),
+                )
+                .await;
+                if let (Some(told), Err(error)) = (&told, &connected) {
+                    told.candidate(*error);
+                }
+                connected
+            }
+        },
+        candidates,
+        epoch,
+        deadline,
+        "client",
+    )
+    .await;
+    if let Some(refusals) = refusals {
+        refusals.ended(session.is_some());
+    }
+    (session, reason)
+}
 
 /// `RuntimeError` redaction: any failure maps to the bare dial failure; no
 /// upstream text is carried.
@@ -117,5 +377,90 @@ where
         &mut self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), DialError>> + '_>> {
         Box::pin(StandbyOwner::close(self))
+    }
+}
+
+/// Yggdrasil fallback dialer over the transferred payload endpoint. As with
+/// the native side, dialing only uses `&self`; the role unwraps the [`Arc`]
+/// after the standby owner has been joined to close the endpoint exclusively.
+pub(crate) struct YggDialer {
+    endpoint: Arc<YggEndpoint>,
+    peer: PublicKey,
+    /// Receives the native dialer's last resolve observation for the route line.
+    note: tokio::sync::watch::Receiver<Option<ResolveObservation>>,
+}
+
+impl YggDialer {
+    pub(crate) fn new(
+        endpoint: Arc<YggEndpoint>,
+        peer: PublicKey,
+        note: tokio::sync::watch::Receiver<Option<ResolveObservation>>,
+    ) -> Self {
+        Self {
+            endpoint,
+            peer,
+            note,
+        }
+    }
+}
+
+impl Dialer for YggDialer {
+    type Link = Session;
+
+    /// One bounded dial of the pinned service key through the Yggdrasil
+    /// custom transport. cancel-safe: NO — the handshake may complete after
+    /// cancellation; the abandoned session closes on drop.
+    async fn dial(&mut self, deadline: Instant) -> Result<Self::Link, DialError> {
+        if Instant::now() >= deadline {
+            return Err(DialError);
+        }
+        let started = std::time::Instant::now();
+        match timeout_at(deadline, self.endpoint.connect(self.peer)).await {
+            Ok(Ok(session)) => {
+                // The standby fallback never consults the record itself: its
+                // line reports the last native resolve observation, or none.
+                let observation =
+                    (*self.note.borrow()).unwrap_or_else(|| ResolveObservation::cached(0, 0));
+                emit(client_route(
+                    RoutePath::YggStandby,
+                    observation,
+                    elapsed_ms(started),
+                ));
+                Ok(session)
+            }
+            Ok(Err(_)) => Err(DialError),
+            Err(_) => Err(DialError),
+        }
+    }
+
+    /// cancel-safe: yes — level-triggered loss observation.
+    async fn lost(&mut self, link: &Self::Link) {
+        let _ = link.closed().await;
+    }
+
+    /// The endpoint is closed by the role; nothing is owned here.
+    async fn close(&mut self) -> Result<(), DialError> {
+        Ok(())
+    }
+}
+
+/// Placeholder fallback for `Mode::Signal`.
+///
+/// Unreachable by construction: the standby owner never dials the fallback
+/// in `Mode::Signal` (path/standby/follow.rs standby gate). Its link type is
+/// the unit type, so no session could even be routed if the gate were bypassed.
+pub(crate) struct MissingYggDialer;
+
+impl Dialer for MissingYggDialer {
+    type Link = ();
+
+    async fn dial(&mut self, _deadline: Instant) -> Result<Self::Link, DialError> {
+        Err(DialError)
+    }
+
+    async fn lost(&mut self, _link: &Self::Link) {}
+
+    async fn close(&mut self) -> Result<(), DialError> {
+        Ok(())
     }
 }

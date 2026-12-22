@@ -17,7 +17,7 @@ pub(super) use super::server_close::ServerParts;
 use super::server_close::{RELAY_RESERVE_ATTEMPTS, ServerCloseContinuation, reserve_pause};
 use crate::config::{Fallback, ServerConfig};
 use crate::identity::{AddressKey, Identity, PeerKey};
-use crate::network::{Allowlist, Limits, SignaledEndpoint};
+use crate::network::{Allowlist, Limits, RotationAnswers, SignaledEndpoint};
 #[cfg(test)]
 use crate::path::PathKind;
 use crate::path::{AdapterError, AdapterRegistryBuilder, BackupId, OverlayAdapter};
@@ -27,6 +27,8 @@ use crate::startup::preflight::{preflight_server, resolve::resolve_for_role};
 use crate::startup::resources::{SharedResources, SharedResourcesStart};
 #[cfg(test)]
 use crate::startup::role::{RoleEvent, RoleEventLog};
+// `server_close` stays imported here: the child `serve` module resolves its
+// `use super::server_close` through this binding.
 use crate::startup::role::{RoleOptions, StreamHandler, server_close};
 
 #[cfg(test)]
@@ -70,6 +72,8 @@ pub struct ServerRole {
     budget: Option<ServerBudget>,
     /// Crate-private admission gate for new sessions; open by default.
     admission: dispatch::AdmissionGate,
+    /// Answers the control requests of rotating contacts; none by default.
+    rotation: Option<std::sync::Arc<dyn RotationAnswers>>,
     /// Whether publication starts withheld; false by default.
     publication_withheld: bool,
     /// Adapters registered on the role thread; built into the live parts'
@@ -167,6 +171,7 @@ impl ServerRole {
             address_key: None,
             budget,
             admission: dispatch::AdmissionGate::new(),
+            rotation: None,
             publication_withheld: false,
             overlay: Some(AdapterRegistryBuilder::new()),
             registry_closed: false,
@@ -213,6 +218,15 @@ impl ServerRole {
     ) -> Self {
         self.admission = admission;
         self.publication_withheld = publication_withheld;
+        self
+    }
+
+    /// Crate-private: installs the rotation desk the control channel answers from.
+    pub(in crate::startup) fn with_rotation(
+        mut self,
+        desk: Option<std::sync::Arc<dyn RotationAnswers>>,
+    ) -> Self {
+        self.rotation = desk;
         self
     }
 
@@ -557,128 +571,6 @@ impl ServerRole {
                 }
             }
         }
-    }
-
-    /// Resumable accept loop over the native endpoint and, while the
-    /// transferred payload pair is live, the Yggdrasil endpoint, with the
-    /// pump drive and a bounded session set. Cancel-safe: YES — ownership
-    /// is retained across cancellation (the phase keeps every owner), and
-    /// both accept arms are cancel-safe per `network/admission/mod.rs` and
-    /// `network/admission/ygg/mod.rs`: a losing select arm parks the polled
-    /// attempt in its endpoint (bounded by the pending cap), the next run
-    /// completes the SAME handshake, and a failed parked handshake is
-    /// returned as its own error; close drops still-parked handshakes.
-    pub async fn run(
-        &mut self,
-        shutdown: &mut std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
-    ) -> Result<(), StartupError> {
-        if !matches!(self.phase, ServerPhase::Live(_)) {
-            // Terminal or not-yet-live phases are answered untouched.
-            let phase = std::mem::replace(&mut self.phase, ServerPhase::Done(Ok(())));
-            let error = match &phase {
-                ServerPhase::Closing(_) => Some(StartupError::Close {
-                    stage: "role-closing",
-                }),
-                ServerPhase::Done(result) => result.clone().err(),
-                _ => Some(StartupError::Close {
-                    stage: "role-not-started",
-                }),
-            };
-            self.phase = phase;
-            return match error {
-                Some(error) => Err(error),
-                None => Ok(()),
-            };
-        }
-        let ServerPhase::Live(parts) = &mut self.phase else {
-            unreachable!("re-seated live phase")
-        };
-        if parts.stop.is_none() {
-            parts.stop = Some(tokio::sync::watch::channel(false));
-        }
-        // Relay-less compositions answer authenticated punch offers over the
-        // retained Yggdrasil bridge (leaf L4), a pinned relay over the carrier
-        // side channel (leaf L4b); the responder owns burst execution END TO
-        // END, off the accept loop and capped (Finding 1).
-        if parts.punch_task.is_none() {
-            server_close::spawn_responders(parts, &self.identity, &self.allowlist, self.limits);
-        }
-        let budget = parts.budget.clone();
-        // The single ingress provenance of this Server: its local key, the
-        // exact bound pool the sessions are served through, the live
-        // allowed-key storage and the live-session pool bound, with the
-        // configured Target-or-Handler selection and the budget gate.
-        let slots = parts
-            .endpoint
-            .as_ref()
-            .expect("server holds the native endpoint while live")
-            .admission_slots();
-        let plan = match self.handler.clone() {
-            Some(handler) => dispatch::ServicePlan::of_handler(handler),
-            None => dispatch::ServicePlan::of_target(self.config.target()),
-        };
-        let dispatcher =
-            dispatch::Dispatcher::new(&self.identity, &slots, &self.allowlist, plan, budget)
-                .with_gate(self.admission.clone());
-        let outcome = serve::drive_loop(parts, self.limits, &dispatcher, shutdown).await;
-        let parts = match std::mem::replace(&mut self.phase, ServerPhase::Done(Ok(()))) {
-            ServerPhase::Live(parts) => parts,
-            _ => unreachable!("re-seated live phase"),
-        };
-        self.phase = ServerPhase::Live(parts);
-        match outcome {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
-    }
-
-    /// Resumable joined shutdown. The joined cleanup is stored as a boxed
-    /// continuation, so cancelling this waiter keeps it resumable.
-    /// Cancel-safe: YES.
-    pub async fn shutdown(&mut self) -> Result<(), StartupError> {
-        // The registry is closed from the FIRST shutdown step onward, before
-        // any phase branch: a shutdown before the start transfer must leave
-        // `with_overlay_adapter` refused, even with the builder still held.
-        // Regression: `a_shutdown_before_start_closes_the_registry` in
-        // `overlay/role_cases.rs` turns red if this assignment is removed.
-        self.registry_closed = true;
-        // Incomplete cleanup leaves the phase `Starting`, so command/join
-        // routes stay owned for retry; the result is cached once.
-        if let ServerPhase::Starting(start) = &mut self.phase {
-            let result = super::shutdown_start(start).await;
-            let cached = result.clone();
-            self.phase = ServerPhase::Done(cached);
-            return result;
-        }
-        loop {
-            match std::mem::replace(&mut self.phase, ServerPhase::Done(Ok(()))) {
-                ServerPhase::New => return Ok(()),
-                // Handled above, before the phase take.
-                ServerPhase::Starting(_) => unreachable!("Starting handled before the phase take"),
-                ServerPhase::Done(result) => {
-                    self.phase = ServerPhase::Done(result.clone());
-                    return result;
-                }
-                ServerPhase::Admitted(parts) | ServerPhase::Live(parts) => {
-                    self.phase = ServerPhase::Closing(Box::pin(server_close::close_parts(*parts)));
-                }
-                ServerPhase::Closing(continuation) => {
-                    self.phase = ServerPhase::Closing(continuation);
-                    let ServerPhase::Closing(continuation) = &mut self.phase else {
-                        unreachable!("re-seated closing phase")
-                    };
-                    let result = continuation.as_mut().await;
-                    self.phase = ServerPhase::Done(result.clone());
-                    return result;
-                }
-            }
-        }
-    }
-
-    /// Boxes the joined close continuation and awaits it; `parts.outcome` is seeded first.
-    async fn begin_close(&mut self, parts: Box<ServerParts>) -> Result<(), StartupError> {
-        self.phase = ServerPhase::Closing(Box::pin(server_close::close_parts(*parts)));
-        self.shutdown().await
     }
 }
 

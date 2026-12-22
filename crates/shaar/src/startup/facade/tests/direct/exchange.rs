@@ -227,11 +227,11 @@ async fn crossed_start_is_refused(
 async fn two_allowlisted_pairs_exchange_exactly_and_stop_independently() {
     let (target_one, accepted_one) = echo_target().await;
     let (target_two, accepted_two) = echo_target().await;
-    let pair = |server_seed: u8, client_seed: u8, target: SocketAddr| {
+    let pair = |client_seed: u8, target: SocketAddr| {
         async move {
             let server = timeout(
                 WAIT,
-                Server::builder(identity(server_seed))
+                Server::builder(fresh_identity())
                     .allow(AllowList::new([key(client_seed)]).expect("the allowlist builds"))
                     .bind(loopback())
                     .forward_to(target)
@@ -255,8 +255,8 @@ async fn two_allowlisted_pairs_exchange_exactly_and_stop_independently() {
             (server, client)
         }
     };
-    let (first_server, first_client) = pair(1, 2, target_one).await;
-    let (second_server, second_client) = pair(3, 4, target_two).await;
+    let (first_server, first_client) = pair(2, target_one).await;
+    let (second_server, second_client) = pair(4, target_two).await;
     let payload = b"two-pairs-exact-payload";
     // Exact payload both directions: the Client's bytes reach the echo
     // target and its exact bytes come back through both Servers — exactly
@@ -503,16 +503,18 @@ async fn a_budget_without_slow_fields_keeps_the_unpaced_legacy_behavior() {
 #[tokio::test]
 async fn a_handler_answers_an_admitted_client_with_the_authenticated_key() {
     let calls = Arc::new(AtomicUsize::new(0));
-    let server = server_builder()
+    let server_identity = fresh_identity();
+    let expected_key = PeerKey::of(&server_identity);
+    let server = server_builder_for(server_identity)
         .handler(pong_handler(Arc::clone(&calls)))
         .build()
         .unwrap()
         .start()
         .await
         .unwrap();
-    assert_eq!(server.address(), key(1));
+    assert_eq!(server.address(), expected_key);
     let client = client_of(2, &server).await.unwrap();
-    assert_eq!(client.server(), key(1));
+    assert_eq!(client.server(), expected_key);
     assert_eq!(
         exchange(&client, b"ping").await,
         format!("pong:ping:{}", key(2)).into_bytes()

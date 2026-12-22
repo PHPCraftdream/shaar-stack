@@ -9,10 +9,11 @@
 //!   a `program_threads` total is installed (then it refuses typed).
 //! - [`Handler`] serves the streams of admitted clients in the application;
 //!   [`ServiceStream`](crate::network::ServiceStream) is the byte stream.
-//! - [`Peer`] starts one Server and opens streams to up to [`MAX_PEERS`] distinct
-//!   Direct destinations, reusing one Client per destination and joining every
-//!   Client with the Server on one stop request; [`Peer::resolve`] looks a key's
-//!   published address record up through the Server's own composition.
+//! - [`Peer`] starts one Server and opens streams to distinct destinations, up to
+//!   [`MAX_PEERS`] by default ([`Peer::start_with_limit`]), reusing one Client per
+//!   destination and joining every Client with the Server on one stop request;
+//!   [`Peer::resolve`] looks a key's published address record up through the
+//!   Server's own composition.
 //!
 //! Both network shapes are supported: [`Network::Direct`] (one QUIC socket, the
 //! Client needs the Server's address) and the composed shape
@@ -53,13 +54,21 @@ pub use client::{Client, ClientBuilder, RunningClient};
 pub use peers::{AllowAction, allowlist_command};
 pub use peers::{AllowList, AllowListError};
 pub use server::flex::{
-    AccessError, Contact, ContactState, ControlError, Grouping, KeyAccess, PlanError,
+    AccessError, AddressError, AddressId, AddressInfo, AddressRegistry, Contact, ContactState,
+    ControlError, DEFAULT_LIVE_LIMIT, Grouping, HARD_LIVE_LIMIT, KeyAccess, PlanError,
     PublicationFailure, RotationBounds, RotationGroup, RotationPlan, RotationRequest,
     RotationTarget, ServerControl, ServerEvent, ServingState, SessionClose, plan_rotation,
 };
+pub use server::flex::{
+    ContactProgress, GroupFailure, GroupStatus, RotationHost, RotationStage, RotationStatus,
+    RotationView, Rotator, RotatorError, TargetFailure, TargetRequest, TargetServer,
+};
 pub use server::flex::{Domain, KeyRotationProof, RotationError, Signature};
+pub use server::flex::{RotationConfirm, RotationOffer, RotationOfferError, RotationPhase};
+pub use server::flex::{RotationFailure, RotationNotice, VerifiedRotation};
 pub use server::{
-    Handler, MAX_PEERS, Peer, PeerError, PeerTarget, RunningServer, Server, ServerBuilder,
+    HARD_PEER_LIMIT, Handler, MAX_PEERS, Peer, PeerError, PeerTarget, RunningServer, Server,
+    ServerBuilder,
 };
 
 /// What the Server does with an admitted stream.
@@ -275,8 +284,12 @@ pub enum SdkError {
     Budget(BudgetError),
     /// Opening or serving a stream failed.
     Forward(ForwardError),
+    /// A Server address or process-wide key lease was refused.
+    Address(AddressError),
     /// A Peer precondition failure or key-lookup outcome.
     Peer(PeerError),
+    /// A key rotation was not offered or not accepted; keep the old key.
+    Rotation(RotationFailure),
     /// A local socket operation failed.
     Io(std::io::Error),
     /// The builder was misused; the text names what is missing.
@@ -299,11 +312,13 @@ macro_rules! sdk_error_from {
 
 sdk_error_from! {
     ConfigError => Config,
+    AddressError => Address,
     IdentityError => Identity,
     AllowListError => AllowList,
     StartupError => Startup,
     NetworkError => Network,
     ForwardError => Forward,
+    RotationFailure => Rotation,
     std::io::Error => Io,
 }
 
@@ -315,9 +330,11 @@ impl fmt::Display for SdkError {
             Self::AllowList(error) => write!(f, "{error}"),
             Self::Startup(error) => write!(f, "startup: {error}"),
             Self::Budget(error) => write!(f, "budget: {error}"),
+            Self::Address(error) => write!(f, "address: {error}"),
             Self::Network(error) => write!(f, "network: {error}"),
             Self::Forward(error) => write!(f, "stream: {error}"),
             Self::Peer(error) => write!(f, "peer: {error}"),
+            Self::Rotation(error) => write!(f, "rotation: {error}"),
             Self::Io(error) => write!(f, "local I/O: {}", error.kind()),
             Self::Setup(message) => f.write_str(message),
             Self::Closed => f.write_str("the Server or Client has ended"),
@@ -334,9 +351,11 @@ impl std::error::Error for SdkError {
             Self::AllowList(error) => Some(error),
             Self::Startup(error) => Some(error),
             Self::Budget(error) => Some(error),
+            Self::Address(error) => Some(error),
             Self::Network(error) => Some(error),
             Self::Forward(error) => Some(error),
             Self::Peer(error) => Some(error),
+            Self::Rotation(error) => Some(error),
             Self::Io(error) => Some(error),
             Self::Setup(_) | Self::Closed | Self::RolePanicked => None,
         }

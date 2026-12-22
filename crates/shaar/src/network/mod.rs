@@ -15,8 +15,9 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 pub use admission::{Allowlist, Endpoint, KeyAccess, Limits};
 // The live allowlist mutations and their typed refusal (L3a/L3b) stay crate-private.
 pub(crate) use admission::AccessError;
-#[cfg(test)]
+pub(crate) use admission::FALLBACK_PLACES;
 pub(crate) use admission::Refusal;
+pub use session::MAX_SESSIONS_PER_KEY;
 // Narrow crate-private re-export: the composed startup builds the custom-only
 // payload endpoint from the admitted bridge (a production consumer exists).
 pub(crate) use admission::ygg::YggEndpoint;
@@ -62,6 +63,24 @@ impl AdmissionSlots {
     }
 }
 
+/// One admission slot for the candidates of one outbound dial: the candidate whose session it
+/// becomes takes it, so a dial holds one slot however many addresses it tries.
+#[derive(Clone)]
+pub(crate) struct DialSlot(std::sync::Arc<std::sync::Mutex<Option<AdmissionPermit>>>);
+
+impl DialSlot {
+    fn of(permit: AdmissionPermit) -> Self {
+        Self(std::sync::Arc::new(std::sync::Mutex::new(Some(permit))))
+    }
+    /// The lock is held for the take alone, never across an await.
+    fn take(&self) -> Option<AdmissionPermit> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+}
+
 // The ownership of one admitted slot: a Session holds exactly one for its
 // lifetime; the raw permit never leaves the admission subtree.
 /// The ownership of one admitted session slot: a newtype over the raw tokio
@@ -96,6 +115,19 @@ pub use forwarding::{
     SendStart, ServeReport, ServiceStream, observe,
 };
 pub use session::Session;
+// The FLEX-L4a control channel: admission, serve loop and shared context.
+pub(crate) use session::control::{
+    Accepted, AdmissionGate, CONTROL_CONNECTIONS, ControlConnection, ControlContext, ControlPort,
+    ControlSlots, Offer, OfferFailure, classify_control, spawn_control,
+};
+// FLEX-L4b: the rotation state of the live table and what the Server's desk answers with.
+pub(crate) use session::control::{
+    Acceptance, Answer, AnswerFuture, Confirmation, Flight, Gone, Request, RotationAnswers,
+};
+pub use session::control::{RotationOffer, RotationOfferError, RotationPhase};
+// The tests drive the exchange and the serve loop directly.
+#[cfg(test)]
+pub(crate) use session::control::{exchange, exchange_on, serve_control};
 // The local provenance of one session, read by the Server ingress.
 pub(crate) use session::Origin;
 // Crate-visible re-export of the private session cleanup facility for runtime consumers.
@@ -106,6 +138,9 @@ pub use signaling::ports;
 /// Exact protocol identifier; no compatibility with historical draft protocols.
 /// `/2` adds the stream-budget refusal status 3 of the forwarding exchange.
 pub const ALPN: &[u8] = b"shaar/tcp/2";
+
+/// Separate control-channel ALPN (FLEX-L4a); never carries payload.
+pub(crate) const CONTROL_ALPN: &[u8] = b"shaar/control/1";
 
 const STREAM_LIMIT: u8 = 16;
 

@@ -11,6 +11,7 @@
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
 use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use iroh_base::PublicKey;
 use tokio::net::UdpSocket;
@@ -50,6 +51,12 @@ pub(super) trait Ground: Send + 'static {
 
     /// The public IPv4 address of this device, from the host's DHT observation (leaf BDAY-1b-4b).
     fn public_ip(&self) -> Option<Ipv4Addr>;
+
+    /// Whether the peer may still be served: a peer refused while the endpoint was
+    /// being learned gets no Answer, and nothing is booked for it.
+    fn admitted(&self) -> bool {
+        true
+    }
 
     /// The hard side of an agreement with `peer`, to its end; a hit is dialed back to the peer.
     fn run_hard(
@@ -137,10 +144,38 @@ impl Ground for Real {
     }
 }
 
+/// What a responder remembers of its peer: the cooldown of the trial and the
+/// pace of its probe bursts. Clones share it, so a key that is linked again keeps
+/// it. The lock is never held across an await.
+#[derive(Clone, Default)]
+pub(super) struct Memory(Arc<Mutex<Remembered>>);
+
+#[derive(Default)]
+pub(super) struct Remembered {
+    pub(super) cooldown: Cooldown,
+    pub(super) pace: Pace,
+}
+
+/// The burst and walk state of one peer.
+#[derive(Default)]
+pub(super) struct Pace {
+    /// The epoch of the last Offer that was considered for a burst.
+    pub(super) last_epoch: Option<u32>,
+    pub(super) last_batch: Option<Instant>,
+    pub(super) walks: u32,
+    pub(super) last_walk: Option<Instant>,
+}
+
+impl Memory {
+    pub(super) fn lock(&self) -> MutexGuard<'_, Remembered> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 /// The responder's state for the trial of one peer.
 pub(super) struct Spray<G: Ground> {
     ground: G,
-    cooldown: Cooldown,
+    memory: Memory,
     trials: JoinSet<()>,
     /// The Answer of the last Offer, for a copy of it that arrives later.
     answered: Option<(u32, Vec<u8>)>,
@@ -152,16 +187,28 @@ pub(super) struct Spray<G: Ground> {
 }
 
 impl<G: Ground> Spray<G> {
+    /// A responder that knows nothing of its peer yet.
+    #[cfg(test)]
     pub(super) fn new(ground: G) -> Self {
+        Self::recalling(ground, Memory::default())
+    }
+
+    /// A responder that goes on from what `memory` holds of its peer.
+    pub(super) fn recalling(ground: G, memory: Memory) -> Self {
         Self {
             ground,
-            cooldown: Cooldown::new(),
+            memory,
             trials: JoinSet::new(),
             answered: None,
             dropped: None,
             #[cfg(test)]
             said: Vec::new(),
         }
+    }
+
+    /// The memory of this responder's peer, which its bursts share.
+    pub(super) fn memory(&self) -> Memory {
+        self.memory.clone()
     }
 
     /// Prints the line of an Offer that this device did not answer (leaf BDAY-5c), once until the
@@ -222,7 +269,8 @@ impl<G: Ground> Spray<G> {
             }
         }
         let now = Instant::now();
-        let Some(admitted) = spray::prepare(raw, Role::Easy, peer, &self.cooldown, now) else {
+        let admitted = spray::prepare(raw, Role::Easy, peer, &self.memory.lock().cooldown, now);
+        let Some(admitted) = admitted else {
             self.drop_offer("cooldown");
             return true;
         };
@@ -244,14 +292,23 @@ impl<G: Ground> Spray<G> {
             self.drop_offer("endpoint");
             return true;
         };
+        // Refused during that wait: no cooldown, no cached Answer, the socket is dropped.
+        if !self.ground.admitted() {
+            return true;
+        }
         let side = Side {
             role: Role::Easy,
             address: endpoint,
             planned: spray::DEFAULT_PROBES,
         };
-        let Some(response) =
-            spray::answer(&admitted, side, peer, &mut self.cooldown, Instant::now())
-        else {
+        let response = spray::answer(
+            &admitted,
+            side,
+            peer,
+            &mut self.memory.lock().cooldown,
+            Instant::now(),
+        );
+        let Some(response) = response else {
             self.drop_offer("cooldown");
             return true;
         };
@@ -280,8 +337,14 @@ impl<G: Ground> Spray<G> {
         peer: [u8; 32],
         link: &mut L,
     ) -> bool {
-        let Some(admitted) = spray::prepare(raw, Role::Hard, peer, &self.cooldown, Instant::now())
-        else {
+        let admitted = spray::prepare(
+            raw,
+            Role::Hard,
+            peer,
+            &self.memory.lock().cooldown,
+            Instant::now(),
+        );
+        let Some(admitted) = admitted else {
             self.drop_offer("cooldown");
             return true;
         };
@@ -307,9 +370,14 @@ impl<G: Ground> Spray<G> {
             address: SocketAddrV4::new(ip, 0),
             planned: DEFAULT_SOCKETS,
         };
-        let Some(response) =
-            spray::answer(&admitted, side, peer, &mut self.cooldown, Instant::now())
-        else {
+        let response = spray::answer(
+            &admitted,
+            side,
+            peer,
+            &mut self.memory.lock().cooldown,
+            Instant::now(),
+        );
+        let Some(response) = response else {
             self.drop_offer("cooldown");
             return true;
         };

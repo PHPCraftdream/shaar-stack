@@ -43,19 +43,30 @@ explicit partition) and a target per group (a fresh key; merging into an existin
 first version). A pure planner validates (every chosen contact is active on the source, groups are disjoint and cover the
 subset exactly, targets are distinct and never the source, bounds hold) and returns a plan; an executor drives it.
 
-- End state: each chosen contact maps to exactly one target key, unchosen contacts are untouched, targets are serving
-  and published BEFORE any contact is redirected, and outbound routing switches only at confirmation.
-- Per-contact state on the old address: `Active`, `Redirecting` (data refused as for an unknown key, live data sessions
-  closed, only the control channel admitted), `Moved` (data refused, only idempotent confirmation retries) and `Retired`.
+- End state: each chosen contact moves to exactly one target key, unchosen contacts are untouched, targets are serving
+  and published BEFORE any contact is offered, and outbound routing switches as each acceptance arrives.
+- An offer does not cut the contact off. Per-contact state on the old address is only `Offered` (data sessions on the
+  old key go on and proofs are issued on demand; the contact keeps working on the old key) and `Moved` (after the
+  signed acceptance: new data sessions on the old key are refused, while live data sessions on the old key may finish).
+- A hard cut is only the existing explicit calls: `set_access(key, KeyAccess::Refused)` or `remove_key(key,
+  SessionClose::CloseLive)`; they are not part of offering or accepting a rotation.
+- A declined or ignored offer leaves the contact working on the old key. A lost acceptance stays `Offered` and is
+  retried; the re-send of an acceptance is idempotent for the current rotation id and target, and stale for a
+  superseded one; only the contact's TLS key can send a verifying acceptance.
+- A Server with no free data slot offers the control ALPN alone, so a data client is refused inside its handshake
+  and never takes a refusal for a lost session (found by CI on 2026-12-22; it dialed again without end).
 - A bounded control ALPN `shaar/control/1`, separate from the data ALPN, authenticated by the peer key, never reaching
-  the application handler or its session slots (request at most 128 bytes, answer at most 4 KiB, 5 s read bound, at most
-  4 control connections per Server).
+  the application handler or its session slots (request at most 128 bytes, answer at most 4096 bytes, 5 s read bound,
+  at most 4 control connections per Server and one per contact key). Answer statuses are only 0 NoRotation, 1 Proof,
+  2 Accepted, 3 Stale, 4 Refused and 5 WindowClosed.
 - The proof is issued ON DEMAND for the authenticated contact (audience-bound: a proof for contact A never verifies for
   B), so a contact that was offline longer than the proof validity gets a fresh proof when it returns, while the old
-  address still holds its identity. The client checks the old key it knows, its own audience, the rotation id, the target
-  and the time window, then dials the target and sends a signed acceptance; the old address moves the contact to `Moved`
-  idempotently. A lost acceptance stays `Redirecting` and is retried.
-- Retire is only an explicit application call; a window that expires stops issuing proofs but retires nothing.
+  address still holds its identity. The client checks the old key it knows, its own audience, the rotation id, the
+  target and the time window, then dials the target and sends a signed acceptance; the old address moves the contact to
+  `Moved` idempotently. A window that expires stops issuing proofs for an offer that is not accepted and moves
+  nothing. A `Moved` contact is given a proof at any time, with the normal validity from then (engineer's decision of
+  2026-12-22 after the review of L4c): otherwise a lost answer followed by a restart and the end of the window would
+  lock the contact out, with data refused and the target never named again.
 
 ## 4. Privacy and failure
 
@@ -63,12 +74,16 @@ subset exactly, targets are distinct and never the source, bounds hold) and retu
   of one group see the same target key and may correlate; the server knows the grouping. A distinct key per contact
   removes key-based correlation between contacts; timing correlation remains. The DHT shows the old record (still
   present for unchosen contacts) and each target record signed by its own key; no public cryptographic link old to new
-  is published. The interface must warn about shared keys and that the old key stays valid until retired.
+  is published. The interface must warn about shared keys and that the old key stays valid until it is explicitly removed or refused.
 - The application owns a durable journal (atomic write, schema version, public keys and key-store labels only, never a
-  seed). Per contact: `Planned`, `TargetReady`, `Redirecting`, `Redirected`, `Confirmed`, `Retired` or `Failed`; the
+  seed). Per contact: `Planned`, `TargetReady`, `Offered`, `Moved`, `Failed`, plus an explicit hard-cut record; the
   journal is written BEFORE each effect and every SDK call is idempotent, so a crash at any boundary resumes from the
   journal. Concurrent rotations of one source are allowed only for disjoint contact sets (`ContactBusy` otherwise).
-  Stopping a source with pending redirects leaves those contacts unreachable on the old key and the interface warns.
+  Stopping a source with pending offers leaves those contacts reachable and working on the old key (they were never cut
+  off); the interface warns that they are not yet moved. A rejected or declined offer leaves the contact on the old key.
+- The contact's application cannot rely on the SDK to know whose key a target is: it refuses, or asks its user about, a
+  target that is another contact's key or an own address. It records the target before it accepts and tries it if the
+  old address later refuses data, because the answer can be lost after the move was recorded.
 
 ## 5. Bounds (default / hard, all validated before any I/O, errors name the field and never print key material)
 
@@ -102,11 +117,41 @@ record per live address; redirecting contacts per address 64/256; contacts per r
   sessions running; registration happens only at the single ingress under the same lock as removal, so whoever takes
   the lock second decides and a parked or resumed hit session of a removed key never comes back. All three calls work
   while `Paused` and return `Closed` after `Stopping` or `Stopped`. Two limits remain: on a Server with a network, a
-  key added at run time is served over native QUIC only until a restart; a removed key keeps its start-time punch
-  worker and Yggdrasil binding until the Server stops [security review].
-- L4 control ALPN, on-demand proof, idempotent confirmation [security review]; L5 `AddressRegistry`, lease, budgets
-  [security review]; L6 contacts, multi-key dialing, identity card; L7 pure planner; L8 executor, journal and loopback
-  integration; L9 bounds as settings, guide and example.
+  new key added at run time is served over native QUIC only until a restart; a removed key keeps its start-time punch
+  worker and Yggdrasil binding until the Server stops, so allowing it again uses them [security review].
+  L3c-1a (written, not yet run) lifts the composed limit from 16 to 256 allowed keys and gives punch, Yggdrasil and the
+  relay carrier to 16 fallback places; a key without a place has native QUIC and the control channel only, and a punch
+  or Yggdrasil dial of it times out without a typed refusal. A host that prepares a new address should therefore put
+  its contacts into the Server's start list and name them.
+  L3c-1b (written, not yet run): a removed or refused key gets no punch Answer, new burst or Pong once the call has
+  returned (running trials are not aborted); `ServerBuilder::fallback_priority` names the holders of the places; the
+  live table publishes a change counter for the leaves that follow it.
+- L4 control ALPN, on-demand proof, idempotent confirmation [security review]. L4a (transport and wire) is delivered.
+  L4b (server side: `Offered` and `Moved`, the proof on demand, the durable confirmation hook, restore before start) is
+  written, not yet run. L4c (client side: `Peer::ask_rotation` and `Peer::accept_rotation`, the proof checks, the
+  target admission probe over the control ALPN before the acceptance) is written, not yet run; `RunningClient` has
+  neither call; one `Peer` runs at most four rotation requests at once. The server takes a first acceptance only before
+  the window end; a resent one of a moved contact is answered `Accepted`, and a moved contact is given a proof, also
+  later. L6 contacts, multi-key dialing, identity card;
+  L7 pure planner; L8 executor, journal and loopback integration; L9 bounds as settings, guide and example.
+  L8 is split. L8a (the pure journal), L8b (the journal file and its single owner) and L8c (the driver: the
+  `Rotator` with its `RotationHost`, the publish gate, the view, a lost answer marked moved on the live Server,
+  the Direct loopback case) are written, not yet run. L8c also adds to the journal the key a plan named for a
+  group, and makes a repeated `resume` answer `Ok` only for a published record. After the review of L8c (written, not yet run): a cut concerns the old key
+  only, so a contact cut after it moved stays one of its target's; the publish gate is bounded above the
+  publisher's own bound; a `resume` with no address to publish fails. L8d (the publish gate of a
+  composed target on a DHT fixture) is not written.
+  L9 is split (2026-12-22). L9a (`Peer` and its companions at the crate root, `AllowList::MAX_ENTRIES`, the live
+  limits in the planner), L9b (`Peer::start_with_limit`, 1 to 32 destinations, 16 by default), L9c (the example
+  `crates/shaar/examples/contacts.rs`: keys, contacts, a rotation of one contact, a restart) and L9d (the SDK guide
+  walkthrough and one table of bounds) are written, not yet run. With them a Direct lane whose session was closed
+  as denied ends, answers the denial and is rebuilt by the next open. L9e (a registry that hands out dialing
+  addresses) is not written and waits for the owner.
+- L5 was split (2026-12-22) into L5a, DELIVERED: the process-wide key lease (one live facade Server per key in the
+  process, `AddressError::KeyInUse` refused before any bind, generation claim or budget side effect, released by the role
+  task tail before `wait()`/`shutdown()` return, also on failed/dropped/panicked starts) and L5b: the thin
+  `AddressRegistry` (start, list, stop, bulk shutdown, live limit 8 of at most 32, weights, typed refusals before the
+  build); pause and resume stay on `ServerControl`; no merged event stream [security review].
 - Deferred and not on this path: the knock channel for unknown keys, address change of a live session and a global
   control stream; each is an independent opt-in feature.
 - Timing tests use loopback and a paused tokio clock with `advance` where the fixture runs on the test runtime; the facade
