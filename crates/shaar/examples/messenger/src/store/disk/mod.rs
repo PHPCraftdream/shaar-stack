@@ -110,11 +110,31 @@ pub enum Dir {
     Keys,
 }
 
+/// The payload of the error for a folder or a file that another user owns or can reach; only
+/// Unix finds that.
+#[derive(Debug)]
+pub struct Insecure;
+
+impl fmt::Display for Insecure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("open to other users")
+    }
+}
+
+impl std::error::Error for Insecure {}
+
+/// Whether `error` carries [`Insecure`].
+pub(in crate::store) fn is_insecure(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|inner| inner.is::<Insecure>())
+}
+
 /// Why the lock of the state folder was not taken; names no path.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LockError {
     /// Another holder has it.
     InUse,
+    /// The folder or the lock is another user's or open to others.
+    Insecure,
     /// The lock or its folder cannot be made or used; an unsupported lock is one too.
     Io(io::ErrorKind),
 }
@@ -123,6 +143,7 @@ impl fmt::Display for LockError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::InUse => "the state folder is in use",
+            Self::Insecure => "the state folder is open to other users",
             Self::Io(_) => "the state folder cannot be locked",
         })
     }
@@ -198,6 +219,11 @@ pub trait Disk: Send + Sync + 'static {
             }
         }
         Ok(Some(length))
+    }
+
+    /// Whether there is a file under `name`.
+    fn exists(&self, name: Name) -> io::Result<bool> {
+        Ok(self.read_into(name, &mut [])?.is_some())
     }
 
     /// Creates a file with `data` and syncs it, not its folder. A failed write removes the

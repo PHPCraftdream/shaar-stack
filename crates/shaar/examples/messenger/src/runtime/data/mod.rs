@@ -123,9 +123,10 @@ impl fmt::Debug for Saved {
     }
 }
 
-/// Where the secret keys of the addresses are kept. The store chooses the label.
+/// Where the secret keys of the addresses are kept. The store chooses the label: a name of its
+/// own, unique in the store.
 pub trait KeyStore: Send + Sync + 'static {
-    /// Generates and stores a new key, labelled `addr-` and 32 hex digits of its public key.
+    /// Generates and stores a new key under a new label.
     fn create(&self) -> impl Future<Output = Result<(KeyLabel, Identity), StoreError>> + Send;
 
     /// The key stored under `label`.
@@ -166,7 +167,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Keys kept in memory; they are gone when the program ends.
+/// Keys kept in memory; they are gone when the program ends. A label is `addr-` and 32 hex
+/// digits of the public key.
 #[derive(Default)]
 pub struct MemoryKeys {
     keys: Mutex<HashMap<String, Identity>>,

@@ -6,6 +6,8 @@ use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(unix)]
+use super::is_insecure;
 use super::memory::{Entries, MemoryDisk, Unsynced};
 use super::{Dir, Disk, DiskFile, KeyName, LockError, Name, RealDisk, Slot};
 
@@ -89,6 +91,12 @@ fn contract<D: Disk>(disk: &D, other: &D) {
     file.sync().unwrap();
     assert_eq!(content(disk, slot).unwrap(), b"abc\0\0");
     drop(file);
+
+    let mut reader = disk.open(slot).unwrap();
+    assert_eq!(kind(reader.sync()), Some(ErrorKind::PermissionDenied));
+    drop(reader);
+    assert!(disk.exists(slot).unwrap());
+    assert!(!disk.exists(Name::Vault).unwrap());
 
     let mut short = [0; 2];
     assert_eq!(disk.read_into(slot, &mut short).unwrap(), Some(2));
@@ -353,4 +361,178 @@ fn a_read_only_disk_reads_and_changes_nothing() {
     );
     let mut file = disk.open(Name::Vault).unwrap();
     assert!(file.write_at(0, b"w").is_err());
+}
+
+#[test]
+fn a_zeroed_head_is_followed_by_the_written_tail() {
+    let disk = appended();
+    let after = |bytes| {
+        let found = disk.crash(Unsynced::ZeroHead(bytes), Entries::Lost);
+        content(&found, Name::Slot(Slot::A)).unwrap()
+    };
+    assert_eq!(after(0), b"abcdefgh");
+    assert_eq!(after(1), b"abcd\0fgh");
+    assert_eq!(after(3), b"abcd\0\0\0h");
+    assert_eq!(after(9), b"abcd\0\0\0\0");
+}
+
+#[test]
+fn what_a_failed_sync_held_is_never_durable() {
+    let disk = appended();
+    let slot = Name::Slot(Slot::A);
+    let mut file = disk.open_write(slot).unwrap();
+    disk.fail_nth(1, ErrorKind::Other);
+    assert!(file.sync().is_err());
+    assert_eq!(content(&disk, slot).unwrap(), b"abcdefgh", "still read");
+    file.write_at(8, b"ij").unwrap();
+    file.sync().unwrap();
+    let after = disk.crash(Unsynced::Lost, Entries::Kept);
+    assert_eq!(content(&after, slot).unwrap(), b"abcd\0\0\0\0ij");
+
+    let folder = MemoryDisk::new();
+    folder.write_new(Name::Vault, b"v").unwrap();
+    folder.fail_nth(1, ErrorKind::Other);
+    assert!(folder.sync_dir(Dir::Root).is_err());
+    folder.sync_dir(Dir::Root).unwrap();
+    assert_eq!(content(&folder, Name::Vault).unwrap(), b"v", "still there");
+    let after = folder.crash(Unsynced::Applied, Entries::Lost);
+    assert_eq!(content(&after, Name::Vault), None);
+}
+
+#[test]
+fn a_stop_keeps_any_of_the_unsynced_entry_changes() {
+    let disk = MemoryDisk::new();
+    let slot = Name::Slot(Slot::A);
+    disk.write_new(Name::VaultNew, b"w").unwrap();
+    disk.write_new(slot, b"s").unwrap();
+    disk.rename(Name::VaultNew, Name::Vault).unwrap();
+    assert_eq!(disk.unsynced_entries(), 3);
+    assert_eq!(disk.entry_choices().count(), 9);
+    let found = |mask| {
+        let after = disk.crash(Unsynced::Applied, Entries::Only(mask));
+        [Name::VaultNew, Name::Vault, slot].map(|name| content(&after, name).is_some())
+    };
+    assert_eq!(found(0b000), [false, false, false]);
+    assert_eq!(found(0b001), [true, false, false]);
+    assert_eq!(found(0b010), [false, false, true]);
+    // A rename stands without the creation it moved.
+    assert_eq!(found(0b100), [false, true, false]);
+    assert_eq!(found(0b101), [false, true, false]);
+    assert_eq!(found(0b111), [false, true, true]);
+}
+
+#[test]
+fn a_long_state_path_takes_every_file() {
+    let folder = TempFolder::new();
+    let root = folder
+        .state()
+        .join("a".repeat(120))
+        .join("b".repeat(120))
+        .join("state");
+    assert!(root.as_os_str().len() > 260);
+    let disk = RealDisk::new(root);
+    let _lock = disk.lock().unwrap();
+    disk.write_new(Name::Vault, b"v").unwrap();
+    disk.write_new(key(), b"k").unwrap();
+    assert_eq!(content(&disk, Name::Vault).unwrap(), b"v");
+    assert_eq!(content(&disk, key()).unwrap(), b"k");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_or_file_open_to_others_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let folder = TempFolder::new();
+    let disk = RealDisk::new(folder.state());
+    drop(disk.lock().unwrap());
+    disk.write_new(Name::Vault, b"v").unwrap();
+    disk.write_new(key(), b"k").unwrap();
+    let state = folder.state();
+    let keys = state.join("keys");
+    let set = |path: &std::path::Path, mode| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let refused = |name| disk.open(name).err().is_some_and(|e| is_insecure(&e));
+
+    for bad in [0o740, 0o720, 0o704, 0o702] {
+        set(&state, bad);
+        assert_eq!(disk.lock().err(), Some(LockError::Insecure));
+        assert!(refused(Name::Vault) && refused(key()));
+        set(&state, 0o700);
+
+        set(&keys, bad);
+        assert_eq!(disk.lock().err(), Some(LockError::Insecure));
+        assert!(!refused(Name::Vault) && refused(key()));
+        set(&keys, 0o700);
+    }
+    let label = KeyName::new([7; 16]).label();
+    for bad in [0o640, 0o620, 0o604, 0o602] {
+        set(&state.join("lock"), bad);
+        assert_eq!(disk.lock().err(), Some(LockError::Insecure));
+        set(&state.join("lock"), 0o600);
+
+        set(&state.join("vault"), bad);
+        assert!(refused(Name::Vault) && !refused(key()));
+        set(&state.join("vault"), 0o600);
+
+        set(&keys.join(&label), bad);
+        assert!(!refused(Name::Vault) && refused(key()));
+        set(&keys.join(&label), 0o600);
+    }
+    assert!(disk.lock().is_ok());
+}
+
+/// A file link; `false` where this user may not make one (Windows without the privilege).
+#[cfg(any(unix, windows))]
+fn link(original: &std::path::Path, link: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(original, link).expect("a link");
+    #[cfg(windows)]
+    if std::os::windows::fs::symlink_file(original, link).is_err() {
+        return false;
+    }
+    true
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn a_link_where_a_file_belongs_is_not_followed() {
+    let folder = TempFolder::new();
+    let disk = RealDisk::new(folder.state());
+    let _lock = disk.lock().unwrap();
+    let (a, b) = (Name::Slot(Slot::A), Name::Slot(Slot::B));
+    disk.write_new(a, b"target").unwrap();
+    let at = folder.state().join("journal.b");
+    if !link(&folder.state().join("journal.a"), &at) {
+        return;
+    }
+    assert_eq!(kind(disk.open(b)), Some(ErrorKind::InvalidData));
+    assert_eq!(kind(disk.open_write(b)), Some(ErrorKind::InvalidData));
+    assert_eq!(content(&disk, a).unwrap(), b"target");
+    disk.remove(b).unwrap();
+    assert_eq!(content(&disk, a).unwrap(), b"target", "only the link went");
+
+    // A link to nothing is not an absent file, and nothing is made through it.
+    let nowhere = folder.state().join("nowhere");
+    assert!(link(&nowhere, &at));
+    assert_eq!(kind(disk.open_write(b)), Some(ErrorKind::InvalidData));
+    #[cfg(unix)]
+    assert_eq!(kind(disk.create_new(b)), Some(ErrorKind::AlreadyExists));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_pipe_where_a_file_belongs_does_not_block() {
+    let folder = TempFolder::new();
+    let disk = RealDisk::new(folder.state());
+    let _lock = disk.lock().unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(folder.state().join("journal.b"))
+        .status()
+        .expect("mkfifo runs");
+    assert!(made.success());
+    let pipe = Name::Slot(Slot::B);
+    assert_eq!(kind(disk.open(pipe)), Some(ErrorKind::InvalidData));
+    assert_eq!(kind(disk.open_write(pipe)), Some(ErrorKind::InvalidData));
 }

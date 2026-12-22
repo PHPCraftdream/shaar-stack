@@ -1,10 +1,11 @@
-//! The vault: its modes and password changes, every stop and failed call of its writes,
-//! damage, hostile cost and versions. The derivation cost is the lowest the bounds allow.
+//! The vault: its modes and password changes, damage, hostile cost and versions. The
+//! derivation cost is the lowest the bounds allow.
 
-use std::io::ErrorKind;
+mod stops;
 
 use shaar::identity::KeyCost;
 
+use crate::store::Store;
 use crate::store::disk::memory::{Entries, MemoryDisk, Unsynced};
 use crate::store::disk::tests::TempFolder;
 use crate::store::disk::{Disk, KeyName, Name, RealDisk, Slot};
@@ -13,7 +14,7 @@ use crate::store::vault::{
     OpenError, State, change_password, change_password_with, create, create_with, inspect, unlock,
 };
 
-const CHEAP: KeyCost = KeyCost {
+pub(super) const CHEAP: KeyCost = KeyCost {
     memory_kib: 8,
     passes: 1,
     lanes: 1,
@@ -21,38 +22,42 @@ const CHEAP: KeyCost = KeyCost {
 const SNAPSHOT: Name = Name::Slot(Slot::A);
 
 /// A store on a new fake disk, not locked.
-fn made(password: Option<&str>) -> MemoryDisk {
+pub(super) fn made(password: Option<&str>) -> MemoryDisk {
     let disk = MemoryDisk::new();
     create(&disk, password, CHEAP, |_| Ok(())).unwrap();
     disk
 }
 
 /// The same files on a disk of its own.
-fn copy(disk: &MemoryDisk) -> MemoryDisk {
+pub(super) fn copy(disk: &MemoryDisk) -> MemoryDisk {
     disk.crash(Unsynced::Applied, Entries::Kept)
 }
 
 /// Every disk a restart after a stop can find.
-fn restarts(disk: &MemoryDisk) -> impl Iterator<Item = MemoryDisk> {
+pub(super) fn restarts(disk: &MemoryDisk) -> Vec<MemoryDisk> {
     let unsynced = [
         Unsynced::Lost,
         Unsynced::Prefix(1),
         Unsynced::Prefix(60),
         Unsynced::Zeroed,
+        Unsynced::ZeroHead(1),
+        Unsynced::ZeroHead(60),
         Unsynced::Applied,
     ];
-    unsynced
-        .into_iter()
-        .flat_map(|data| [Entries::Lost, Entries::Kept].map(|entries| disk.crash(data, entries)))
+    let found = unsynced.into_iter().flat_map(|data| {
+        disk.entry_choices()
+            .map(move |entries| disk.crash(data, entries))
+    });
+    found.collect()
 }
 
-fn file(disk: &MemoryDisk, name: Name) -> Option<Vec<u8>> {
+pub(super) fn file(disk: &MemoryDisk, name: Name) -> Option<Vec<u8>> {
     let mut buf = [0; 256];
     let length = disk.read_into(name, &mut buf).unwrap()?;
     Some(buf[..length].to_vec())
 }
 
-fn put(disk: &MemoryDisk, name: Name, bytes: &[u8]) {
+pub(super) fn put(disk: &MemoryDisk, name: Name, bytes: &[u8]) {
     disk.remove_if_present(name).unwrap();
     disk.write_new(name, bytes).unwrap();
 }
@@ -74,12 +79,12 @@ fn initialize(disk: &MemoryDisk) -> Result<(), OpenError> {
     Ok(())
 }
 
-fn no_random(_: &mut [u8]) -> Result<(), NoRandom> {
+pub(super) fn no_random(_: &mut [u8]) -> Result<(), NoRandom> {
     Err(NoRandom)
 }
 
 /// Fails only where a nonce of 24 bytes is drawn.
-fn no_nonce(bytes: &mut [u8]) -> Result<(), NoRandom> {
+pub(super) fn no_nonce(bytes: &mut [u8]) -> Result<(), NoRandom> {
     if bytes.len() == 24 {
         Err(NoRandom)
     } else {
@@ -122,16 +127,21 @@ fn a_store_opens_with_its_password_to_the_same_keys() {
 }
 
 #[test]
-fn a_wrong_password_touches_nothing() {
+fn a_wrong_or_missing_password_touches_nothing() {
     let disk = made(Some("right"));
     put(&disk, Name::VaultNew, b"left over");
     let before = file(&disk, Name::Vault);
     let operations = disk.operations();
-    for wrong in [None, Some(""), Some("Right"), Some("right ")] {
-        assert_eq!(unlock(&disk, wrong).unwrap_err(), OpenError::WrongPassword);
+    for (wrong, refused) in [
+        (None, OpenError::PasswordNeeded),
+        (Some(""), OpenError::WrongPassword),
+        (Some("Right"), OpenError::WrongPassword),
+        (Some("right "), OpenError::WrongPassword),
+    ] {
+        assert_eq!(unlock(&disk, wrong).unwrap_err(), refused);
         assert_eq!(
             change_password(&disk, wrong, Some("new"), CHEAP),
-            Err(OpenError::WrongPassword)
+            Err(refused)
         );
     }
     assert_eq!(disk.operations(), operations);
@@ -145,7 +155,9 @@ fn every_changed_byte_is_refused_and_nothing_is_touched() {
         let good = file(&disk, Name::Vault).unwrap();
         for index in 0..good.len() {
             let mut bad = good.clone();
-            bad[index] ^= 0x01;
+            // The low bit of byte 11 would ask for a real derivation of 64 MiB; the high one
+            // is out of bounds.
+            bad[index] ^= if index == 11 { 0x80 } else { 0x01 };
             let broken = copy(&disk);
             put(&broken, Name::Vault, &bad);
             let operations = broken.operations();
@@ -255,7 +267,7 @@ fn a_store_without_a_password_is_a_mode_of_its_own() {
     assert_eq!(keys(&disk, None), keys(&disk, None));
     assert_eq!(
         unlock(&disk, Some("pw")).unwrap_err(),
-        OpenError::WrongPassword
+        OpenError::NoPassword
     );
     let bytes = file(&disk, Name::Vault).unwrap();
     assert_eq!(bytes[9], 2);
@@ -312,6 +324,69 @@ fn password_changes_keep_the_master_key() {
 }
 
 #[test]
+fn an_open_store_changes_its_password_under_its_own_lock() {
+    let disk = made(Some("old"));
+    let original = keys(&copy(&disk), Some("old"));
+    let store = Store::new(disk.clone(), unlock(&disk, Some("old")).unwrap());
+    assert_eq!(
+        change_password(&disk, Some("old"), Some("new"), CHEAP),
+        Err(OpenError::InUse)
+    );
+    assert_eq!(
+        store.change_password(Some("bad"), Some("new"), CHEAP),
+        Err(OpenError::WrongPassword)
+    );
+    assert_eq!(
+        store.change_password(Some("old"), Some(""), CHEAP),
+        Err(OpenError::EmptyPassword)
+    );
+    store
+        .change_password(Some("old"), Some("new"), CHEAP)
+        .unwrap();
+    assert_eq!(
+        unlock(&disk, Some("new")).unwrap_err(),
+        OpenError::InUse,
+        "the lock stays held"
+    );
+    drop(store);
+    assert!(!opens(&disk, Some("old")));
+    assert_eq!(keys(&disk, Some("new")), original);
+}
+
+#[test]
+fn two_changes_of_one_open_store_run_one_after_the_other() {
+    let disk = made(Some("old"));
+    let store = Store::new(disk.clone(), unlock(&disk, Some("old")).unwrap());
+    let shared = &store;
+    let done = std::thread::scope(|scope| {
+        let changes = ["one", "two"]
+            .map(|new| scope.spawn(move || shared.change_password(Some("old"), Some(new), CHEAP)));
+        changes.map(|change| change.join().unwrap())
+    });
+    // Whichever runs second no longer knows the password.
+    let winner = if done[0].is_ok() { 0 } else { 1 };
+    assert_eq!(done[winner], Ok(()));
+    assert_eq!(done[1 - winner], Err(OpenError::WrongPassword));
+    drop(store);
+    assert!(opens(&disk, Some(["one", "two"][winner])));
+    assert!(!opens(&disk, Some(["two", "one"][winner])));
+    assert!(!opens(&disk, Some("old")));
+}
+
+#[test]
+fn a_store_does_not_rewrite_the_vault_of_another() {
+    let disk = made(Some("pw"));
+    let other = made(Some("pw"));
+    let store = Store::new(other.clone(), unlock(&disk, Some("pw")).unwrap());
+    let before = file(&other, Name::Vault);
+    assert_eq!(
+        store.change_password(Some("pw"), Some("new"), CHEAP),
+        Err(OpenError::Damaged)
+    );
+    assert_eq!(file(&other, Name::Vault), before);
+}
+
+#[test]
 fn a_stale_vault_new_goes_once_the_vault_has_opened() {
     let disk = made(Some("pw"));
     put(&disk, Name::VaultNew, b"left over");
@@ -354,6 +429,28 @@ fn a_store_is_made_once_and_never_over_keys() {
 }
 
 #[test]
+fn journals_that_lost_their_vault_are_damage_and_are_kept() {
+    for slot in [Slot::A, Slot::B] {
+        let disk = MemoryDisk::new();
+        put(&disk, Name::Slot(slot), b"journal");
+        let operations = disk.operations();
+        assert_eq!(inspect(&disk), Err(OpenError::Damaged));
+        let over = create(&disk, Some("pw"), CHEAP, |_| initialize(&disk));
+        assert_eq!(over.unwrap_err(), OpenError::Damaged);
+        assert_eq!(unlock(&disk, None).unwrap_err(), OpenError::Damaged);
+        assert_eq!(disk.operations(), operations);
+        assert_eq!(file(&disk, Name::Slot(slot)), Some(b"journal".to_vec()));
+
+        // With `vault.new` they are those of an unfinished creation.
+        put(&disk, Name::VaultNew, b"unfinished");
+        assert_eq!(inspect(&disk), Ok(State::Absent));
+        drop(create(&disk, Some("pw"), CHEAP, |_| initialize(&disk)).unwrap());
+        assert_eq!(file(&disk, SNAPSHOT), Some(b"snapshot".to_vec()));
+        assert_eq!(file(&disk, Name::Slot(Slot::B)), None);
+    }
+}
+
+#[test]
 fn a_store_has_one_holder() {
     let disk = made(Some("pw"));
     let held = unlock(&disk, Some("pw")).unwrap();
@@ -382,103 +479,15 @@ fn a_new_store_shows_its_keys_to_initialization_before_it_is_published() {
     assert_eq!(seen, Some(keys(&disk, Some("pw"))));
 
     let failed = MemoryDisk::new();
-    let refused = create(&failed, Some("pw"), CHEAP, |_| Err(OpenError::Io));
+    let refused = create(&failed, Some("pw"), CHEAP, |_| {
+        initialize(&failed)?;
+        Err(OpenError::Io)
+    });
     assert_eq!(refused.unwrap_err(), OpenError::Io);
-    assert_eq!(file(&failed, Name::Vault), None);
-    assert_eq!(file(&failed, Name::VaultNew), None);
+    for name in [Name::Vault, Name::VaultNew, SNAPSHOT] {
+        assert_eq!(file(&failed, name), None);
+    }
     assert!(create(&failed, Some("pw"), CHEAP, |_| Ok(())).is_ok());
-}
-
-/// The changing calls of one successful creation.
-fn calls_to_create() -> u64 {
-    let disk = MemoryDisk::new();
-    create(&disk, Some("pw"), CHEAP, |_| initialize(&disk)).unwrap();
-    disk.operations()
-}
-
-/// After a stop or a failed creation: the store is whole, or it can be made.
-fn assert_whole_or_absent(disk: &MemoryDisk) {
-    match inspect(disk) {
-        Ok(State::Absent) => {
-            create(disk, Some("pw"), CHEAP, |_| initialize(disk)).unwrap();
-        }
-        Ok(State::NeedsPassword) => {}
-        other => panic!("{other:?}"),
-    }
-    assert!(opens(disk, Some("pw")));
-    assert_eq!(file(disk, SNAPSHOT), Some(b"snapshot".to_vec()));
-}
-
-#[test]
-fn a_stop_while_a_store_is_made_leaves_it_whole_or_absent() {
-    let calls = calls_to_create();
-    for stop in 0..=calls {
-        let disk = MemoryDisk::new();
-        disk.stop_after(stop);
-        let result = create(&disk, Some("pw"), CHEAP, |_| initialize(&disk));
-        assert_eq!(result.is_ok(), stop == calls, "stop {stop}");
-        for after in restarts(&disk) {
-            assert_whole_or_absent(&after);
-        }
-    }
-}
-
-#[test]
-fn a_failed_call_while_a_store_is_made_is_reported() {
-    for nth in 1..=calls_to_create() {
-        let disk = MemoryDisk::new();
-        disk.fail_nth(nth, ErrorKind::StorageFull);
-        let result = create(&disk, Some("pw"), CHEAP, |_| initialize(&disk));
-        assert_eq!(result.unwrap_err(), OpenError::Io, "call {nth}");
-        assert_eq!(file(&disk, Name::VaultNew), None);
-        assert_whole_or_absent(&disk);
-    }
-}
-
-/// The changing calls of one password change of `base`.
-fn calls_to_change(base: &MemoryDisk) -> u64 {
-    let disk = copy(base);
-    change_password(&disk, Some("old"), Some("new"), CHEAP).unwrap();
-    disk.operations()
-}
-
-#[test]
-fn after_a_stop_in_a_password_change_exactly_one_password_opens() {
-    let base = made(Some("old"));
-    let original = keys(&copy(&base), Some("old"));
-    let calls = calls_to_change(&base);
-    for stop in 0..=calls {
-        let disk = copy(&base);
-        disk.stop_after(stop);
-        let finished = change_password(&disk, Some("old"), Some("new"), CHEAP).is_ok();
-        assert_eq!(finished, stop == calls, "stop {stop}");
-        for after in restarts(&disk) {
-            let new = opens(&after, Some("new"));
-            assert_ne!(opens(&after, Some("old")), new, "stop {stop}");
-            assert!(new || !finished);
-            let password = if new { "new" } else { "old" };
-            assert_eq!(keys(&after, Some(password)), original);
-        }
-    }
-}
-
-#[test]
-fn a_failed_call_in_a_password_change_is_reported_and_one_password_opens() {
-    let base = made(Some("old"));
-    let calls = calls_to_change(&base);
-    for nth in 1..=calls {
-        let disk = copy(&base);
-        disk.fail_nth(nth, ErrorKind::StorageFull);
-        assert_eq!(
-            change_password(&disk, Some("old"), Some("new"), CHEAP),
-            Err(OpenError::Io),
-            "call {nth}"
-        );
-        // Only the last call, the folder sync, comes after the rename.
-        assert_eq!(opens(&disk, Some("new")), nth == calls, "call {nth}");
-        assert_eq!(opens(&disk, Some("old")), nth != calls, "call {nth}");
-        assert_eq!(file(&disk, Name::VaultNew), None);
-    }
 }
 
 #[test]
@@ -537,6 +546,30 @@ fn a_real_folder_takes_a_store_and_a_password_change() {
         unlock(&disk, Some("old")).unwrap_err(),
         OpenError::WrongPassword
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_real_vault_that_is_unreadable_or_open_to_others_is_named_so() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let folder = TempFolder::new();
+    let disk = RealDisk::new(folder.state());
+    drop(create(&disk, Some("pw"), CHEAP, |_| Ok(())).unwrap());
+    let vault = folder.state().join("vault");
+    let set = |mode| fs::set_permissions(&vault, fs::Permissions::from_mode(mode)).unwrap();
+
+    set(0o000);
+    // The superuser reads it anyway.
+    if fs::File::open(&vault).is_err() {
+        assert_eq!(inspect(&disk), Err(OpenError::Unreadable));
+    }
+    set(0o640);
+    assert_eq!(inspect(&disk), Err(OpenError::Insecure));
+    assert_eq!(unlock(&disk, Some("pw")).unwrap_err(), OpenError::Insecure);
+    set(0o600);
+    assert_eq!(inspect(&disk), Ok(State::NeedsPassword));
 }
 
 #[test]
