@@ -250,11 +250,12 @@ impl<P: NativePort> NativeDialer<P> {
         let observation = if let Some(lane) = &self.lane {
             // The lane's one lookup is the only one: nothing shrinks the list for good or looks
             // the record up again. A silent public address takes a whole attempt, so with a punch
-            // link the next attempt leaves out what failed and punches; the one after dials it again.
+            // link the next attempt leaves it out and punches; the one after dials it again.
             self.candidates.clear();
             self.candidates.extend_from_slice(&lane.addresses);
             if self.punch.is_some() {
-                without_failed(&mut self.candidates, &self.failed);
+                self.candidates
+                    .retain(|a| candidate_is_local(*a) || !self.failed.contains(a));
             }
             self.failed.clear();
             ResolveObservation::cached(self.candidates.len(), 0)
@@ -533,7 +534,10 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
         // composition carries a punch link. The phase is bounded by the
         // remaining attempt deadline; every failure falls through to the
         // unchanged typed end of the attempt, so the fallback budget is intact.
-        if let Some(link) = self.punch.as_mut() {
+        // A lane without time left takes no epoch: each one walks its own slice of the ports.
+        if let Some(link) = self.punch.as_mut()
+            && (self.lane.is_none() || Instant::now() < deadline)
+        {
             #[cfg(test)]
             if let Some(events) = &self.events {
                 events.record(super::RoleEvent::BirthdayPunch);
