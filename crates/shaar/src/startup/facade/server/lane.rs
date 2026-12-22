@@ -57,9 +57,9 @@ pub enum PeerError {
     LookupFailed,
     /// The destination peer could not be reached by this open.
     PeerDown,
-    /// The Peer already holds [`MAX_PEERS`](super::MAX_PEERS) distinct destination Clients.
+    /// The Peer already holds as many distinct destination Clients as its limit.
     LimitReached {
-        /// The bound that was reached; always [`MAX_PEERS`](super::MAX_PEERS).
+        /// The limit this Peer was started with.
         limit: usize,
     },
 }
@@ -84,13 +84,22 @@ impl fmt::Display for PeerError {
 impl std::error::Error for PeerError {}
 
 /// The registered destinations of a Peer, in registration order.
-#[derive(Default)]
 pub(super) struct Lanes {
     pub(super) by_key: HashMap<PeerKey, Arc<Lane>>,
     pub(super) order: Vec<Arc<Lane>>,
+    /// The most destinations `by_key` takes.
+    pub(super) limit: usize,
 }
 
 impl Lanes {
+    pub(super) fn new(limit: usize) -> Self {
+        Self {
+            by_key: HashMap::new(),
+            order: Vec::new(),
+            limit,
+        }
+    }
+
     /// Drops `lane` from both maps, only while `key` still maps to that lane.
     fn remove(&mut self, key: PeerKey, lane: &Arc<Lane>) {
         if self
@@ -313,6 +322,18 @@ fn gone_error(direct: bool, joined: &Result<(), SdkError>) -> SdkError {
         }
         _ if direct => SdkError::Peer(PeerError::PeerDown),
         _ => SdkError::Closed,
+    }
+}
+
+/// The error of an open whose lane handle vanished: a lane `cut` by a stopping
+/// Peer or by `forget` answers [`SdkError::Closed`]; otherwise a Direct
+/// destination is reported down and a key-only destination stays
+/// [`SdkError::Closed`].
+pub(super) fn unavailable_lane(cut: bool, direct: bool) -> SdkError {
+    if !cut && direct {
+        SdkError::Peer(PeerError::PeerDown)
+    } else {
+        SdkError::Closed
     }
 }
 
