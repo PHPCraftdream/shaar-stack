@@ -295,7 +295,7 @@ where
 
 /// Starts the punch desk when the composition is relay-less and retained a
 /// Yggdrasil bridge; otherwise a no-op. It also starts with no key in a place: a
-/// claim links a key later.
+/// claim or a later change of the table links one.
 fn spawn_responder(
     parts: &mut ServerParts,
     allowlist: &crate::network::Allowlist,

@@ -2,7 +2,8 @@
 //! registrations of a relay-less composition. It links the keys that dialers
 //! claim, then the keys of the fallback places, at most 16 in all, and routes
 //! each datagram of a link by its kind: an Offer to the responder of that key,
-//! an Answer to the key's claim.
+//! an Answer to the key's claim. It follows the live table (leaf L3c-2): the
+//! places as they are now, and a responder only while its key is Active.
 
 use std::collections::VecDeque;
 use std::future::{Future, poll_fn};
@@ -45,8 +46,8 @@ const RETRIES: u32 = 5;
 struct State {
     /// The claimed keys, the oldest claim first.
     claims: Vec<Claim>,
-    /// The send halves of the open registrations.
-    links: Vec<([u8; 32], ChannelSender)>,
+    /// The open registrations.
+    links: Vec<Registration>,
     /// Dial and responder state that outlives a link, the least recently used first.
     book: VecDeque<Page>,
     /// No owner task will serve the desk any more.
@@ -60,8 +61,15 @@ impl State {
     /// Whether `peer` is claimed or linked.
     fn holds(&self, peer: &[u8; 32]) -> bool {
         self.claims.iter().any(|claim| claim.peer == *peer)
-            || self.links.iter().any(|(linked, _)| linked == peer)
+            || self.links.iter().any(|link| link.peer == *peer)
     }
+}
+
+struct Registration {
+    peer: [u8; 32],
+    sender: ChannelSender,
+    /// The queue of the key's responder; `None` while none runs.
+    offers: Option<mpsc::Sender<Vec<u8>>>,
 }
 
 struct Claim {
@@ -100,8 +108,9 @@ impl DeskHandle {
     }
 
     /// The owner task, run until it is aborted: it alone opens and closes the
-    /// registrations and serves every link. The places of `members` are read once.
-    /// The queues close when the future is dropped, also before its first poll.
+    /// registrations and serves every link, following the places of `members`
+    /// and each key's access. The queues close when the future is dropped, also
+    /// before its first poll.
     pub(super) fn run<P, G, F, Fut>(
         self,
         bridge: Arc<YggBridge>,
@@ -137,18 +146,52 @@ impl DeskHandle {
         F: Fn(OfferBatch) -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        // Read once: a later change of the table does not change the links.
-        let places: Vec<[u8; 32]> = members.places().iter().map(|k| *k.as_bytes()).collect();
+        // Subscribed before the first read of the places, so no change is missed.
+        let mut changes = members.changes();
         let (batches, batch_rx) = mpsc::channel::<OfferBatch>(BATCH_CHANNEL_CAPACITY);
-        // It never ends while `batches` is held here.
+        // It never ends while `respond` holds `batches` here.
         let mut bursts = std::pin::pin!(run_batches(batch_rx, rechecked(members.clone(), burst)));
+        // A new responder of a linked key; the key's page keeps what the last one knew.
+        let respond = {
+            let (desk, members) = (self.clone(), members.clone());
+            move |peer: [u8; 32], key: PublicKey, sender: ChannelSender| -> Responder {
+                let (queue, inbound) = mpsc::channel(QUEUE);
+                desk.listen(&peer, Some(queue));
+                let memory = desk.page(peer, |page| page.memory.clone());
+                Box::pin(responder(
+                    peer,
+                    provider.clone(),
+                    batches.clone(),
+                    WorkerLink { sender, inbound },
+                    ground(key),
+                    &members,
+                    memory,
+                ))
+            }
+        };
         let mut links: Vec<Link> = Vec::with_capacity(MAX_LINKS);
         let mut retries = 0;
         loop {
+            let places: Vec<[u8; 32]> = members.places().iter().map(|k| *k.as_bytes()).collect();
             let wanted = wanted(&self.claimed(), &places);
             // Close before open, so the bridge table never holds more than the wanted set.
-            self.state().links.retain(|(peer, _)| wanted.contains(peer));
+            self.state()
+                .links
+                .retain(|link| wanted.contains(&link.peer));
             links.retain(|link| wanted.contains(&link.peer));
+            // Dropping a responder aborts its trial; a claim keeps the link all the same.
+            for link in &mut links {
+                match (members.contains_bytes(&link.peer), link.worker.is_some()) {
+                    (false, true) => {
+                        link.worker = None;
+                        self.listen(&link.peer, None);
+                    }
+                    (true, false) => {
+                        link.worker = Some(respond(link.peer, link.key, link.sender.clone()));
+                    }
+                    _ => {}
+                }
+            }
             let mut failed = false;
             // One registration at a time: the bridge queues at most 16 requests.
             for &peer in &wanted {
@@ -172,22 +215,20 @@ impl DeskHandle {
                     continue;
                 };
                 let (sender, datagrams) = channel.split();
-                self.state().links.push((peer, sender.clone()));
-                let (queue, inbound) = mpsc::channel(QUEUE);
-                let memory = self.page(peer, |page| page.memory.clone());
-                let worker = responder(
+                self.state().links.push(Registration {
                     peer,
-                    provider.clone(),
-                    batches.clone(),
-                    WorkerLink { sender, inbound },
-                    ground(key),
-                    &members,
-                    memory,
-                );
+                    sender: sender.clone(),
+                    offers: None,
+                });
+                let worker = members
+                    .contains_bytes(&peer)
+                    .then(|| respond(peer, key, sender.clone()));
                 links.push(Link {
                     peer,
-                    pump: Box::pin(pump(self.clone(), peer, datagrams, queue)),
-                    worker: Some(Box::pin(worker)),
+                    key,
+                    sender,
+                    pump: Box::pin(pump(self.clone(), peer, datagrams)),
+                    worker,
                 });
             }
             if failed {
@@ -200,6 +241,7 @@ impl DeskHandle {
                 }
                 tokio::select! {
                     () = self.shared.changed.notified() => break,
+                    Ok(()) = changes.changed() => break,
                     () = tokio::time::sleep(RETRY_FIRST * (1 << retries)),
                         if missing && retries < RETRIES =>
                     {
@@ -227,6 +269,23 @@ impl DeskHandle {
         self.state().claims.iter().map(|claim| claim.peer).collect()
     }
 
+    /// Sets the Offer queue of the link of `peer`.
+    fn listen(&self, peer: &[u8; 32], offers: Option<mpsc::Sender<Vec<u8>>>) {
+        let mut state = self.state();
+        if let Some(link) = state.links.iter_mut().find(|link| link.peer == *peer) {
+            link.offers = offers;
+        }
+    }
+
+    /// Queues an Offer for the responder of `peer`, if one runs.
+    fn offer(&self, peer: &[u8; 32], raw: Vec<u8>) {
+        let state = self.state();
+        let link = state.links.iter().find(|link| link.peer == *peer);
+        if let Some(queue) = link.and_then(|link| link.offers.as_ref()) {
+            let _ = queue.try_send(raw);
+        }
+    }
+
     /// Queues an Answer for the claim of `peer`, if one listens.
     fn answer(&self, peer: &[u8; 32], raw: Vec<u8>) {
         let state = self.state();
@@ -242,8 +301,8 @@ impl DeskHandle {
         if state.stopped {
             return Err(SendError::Closed);
         }
-        let link = state.links.iter().find(|(linked, _)| linked == peer);
-        link.map(|(_, sender)| sender.clone())
+        let link = state.links.iter().find(|link| link.peer == *peer);
+        link.map(|link| link.sender.clone())
             .ok_or(SendError::Refused)
     }
 
@@ -273,7 +332,15 @@ impl DeskHandle {
 
     #[cfg(test)]
     fn linked(&self) -> Vec<[u8; 32]> {
-        self.state().links.iter().map(|(peer, _)| *peer).collect()
+        self.state().links.iter().map(|link| link.peer).collect()
+    }
+
+    /// The linked keys that have a responder.
+    #[cfg(test)]
+    fn responding(&self) -> Vec<[u8; 32]> {
+        let state = self.state();
+        let with = state.links.iter().filter(|link| link.offers.is_some());
+        with.map(|link| link.peer).collect()
     }
 
     #[cfg(test)]
@@ -395,12 +462,17 @@ impl Drop for Stop {
     }
 }
 
+/// The task of one responder.
+type Responder = Pin<Box<dyn Future<Output = ()> + Send>>;
+
 /// One open registration: its pump, and its responder, which a change of the
-/// table may drop while the claim goes on receiving.
+/// table drops while the claim goes on receiving.
 struct Link {
     peer: [u8; 32],
+    key: PublicKey,
+    sender: ChannelSender,
     pump: Pin<Box<dyn Future<Output = ()> + Send>>,
-    worker: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    worker: Option<Responder>,
 }
 
 impl Link {
@@ -472,17 +544,10 @@ fn route(raw: &[u8]) -> Option<Queue> {
 }
 
 /// Reads one registration and routes its datagrams until it is revoked or closed.
-async fn pump(
-    desk: DeskHandle,
-    peer: [u8; 32],
-    mut datagrams: PeerDatagrams,
-    worker: mpsc::Sender<Vec<u8>>,
-) {
+async fn pump(desk: DeskHandle, peer: [u8; 32], mut datagrams: PeerDatagrams) {
     while let Ok(raw) = datagrams.recv().await {
         match route(&raw) {
-            Some(Queue::Worker) => {
-                let _ = worker.try_send(raw);
-            }
+            Some(Queue::Worker) => desk.offer(&peer, raw),
             Some(Queue::Claim) => desk.answer(&peer, raw),
             None => {}
         }
@@ -502,7 +567,7 @@ async fn drive(desk: &DeskHandle, links: &mut Vec<Link>) {
     })
     .await;
     let link = links.swap_remove(ended);
-    desk.state().links.retain(|(peer, _)| *peer != link.peer);
+    desk.state().links.retain(|held| held.peer != link.peer);
 }
 
 #[cfg(test)]

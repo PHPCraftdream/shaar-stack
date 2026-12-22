@@ -12,6 +12,9 @@ use crate::identity::Identity;
 use crate::network::KeyAccess;
 use crate::network::signaling::spray::{Agreement, Role, SprayMessage};
 
+#[path = "desk_table_tests.rs"]
+mod table;
+
 const BUDGET: Duration = Duration::from_secs(10);
 /// One wait for a datagram before it is sent again.
 const RESEND: Duration = Duration::from_millis(500);

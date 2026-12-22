@@ -410,22 +410,23 @@ A restart starts from the builder's list (`Server::builder(..).allow(..)` or
 the configuration file), so the application stores its own contact list and
 re-applies its changes after every start.
 
-Two limits are deliberate: (a) on a Server with a network, a key that got no
-[fallback place](#fallback-places) at the start (a new key added at run time
-included) is served over native QUIC and the control channel only; (b) a removed
-key loses its sessions at once with `CloseLive` and gets no new one, but what was
-built for it at the start (punch worker, Yggdrasil binding, carrier entry) lives
-until the Server stops and [admits it to nothing](#removal-at-once), though its
-relay carrier link still comes up.
+Two limits are deliberate: (a) on a Server with a network, a key without a
+[fallback place](#fallback-places) is served over native QUIC and the control
+channel only, and a key added at run time gets no Yggdrasil standby and no relay
+carrier until a restart; (b) a removed key loses its sessions at once with
+`CloseLive` and gets no new one, but what was built for it at the start
+(Yggdrasil binding, carrier entry and, with a pinned relay, its punch worker)
+lives until the Server stops and [admits it to nothing](#removal-at-once),
+though its relay carrier link still comes up.
 
 #### Fallback places
 
 Written, not yet run.
 
 A Server with a network allows up to 256 keys, as a Direct Server does, but it
-builds hole punching, Yggdrasil standby and the relay-pinned signaling carrier
-for at most **16** of them: the keys that hold a *place* when it starts. The
-places go to the keys named with
+serves hole punching, Yggdrasil standby and the relay-pinned signaling carrier
+to at most **16** of them: the keys that hold a *place*. The places go to the
+keys named with
 `ServerBuilder::fallback_priority(keys)`, in the order given, then to the other
 start keys in ascending public-key order; a contact restored as moved comes last,
 also when named, and a refused key holds none. `build` refuses with
@@ -436,25 +437,29 @@ from a configuration file has none. No remote peer can raise its own rank or ran
 another key; the one change a peer causes is its own: a contact that accepts a
 rotation offered to it ranks itself last, which counts at the next start.
 
-A key **without a place** is a start key beyond those 16, or **any new key added
-while the Server runs**, also when a place is free or has just been freed. A start
-key that held a place and is removed and allowed again in the same run is not
-one: it keeps the punch channel, Yggdrasil binding and carrier entry built at the
-start. A key without a place connects over native QUIC only, so only when the
-Server's address is reachable directly (a public address or a router mapping);
-the control channel and rotation work there too. Coordinated punching, the
-birthday trial, Yggdrasil standby and the relay carrier do not serve it. It is
-**not told so**: there is no typed refusal, its punch or Yggdrasil dial is
-dropped and **ends in a timeout**. Behind a NAT with no mapping it cannot connect
-at all. The one exception: while a lane of this Server dials such a key
-[by key](#messenger-peer), its punch link is held, so its punch
-offers are answered if the key is allowed.
+On a relay-less Server with Yggdrasil, hole punching and the birthday trial
+**follow the table** as it changes. A key added while the Server runs ranks last:
+it displaces nobody and gets them at once when a place is free. A removed or
+refused key frees its place for the next key in rank, and reopening a refused key
+puts it back at its rank. A contact that accepts a rotation offered to it ranks
+last from then on. Everything else is built once, from the places at the start:
+Yggdrasil standby and, with a pinned relay, the carrier and its punch channels. A
+start key that held a place and is removed and allowed again in the same run keeps
+those; a key added while the Server runs gets none of them.
+
+A key **without a place** connects over native QUIC only, so only when the
+Server's address is reachable directly (a public address or a router mapping); the
+control channel and rotation work there too. It is **not told so**: there is no
+typed refusal, its punch or Yggdrasil dial is dropped and **ends in a timeout**.
+Behind a NAT with no mapping it cannot connect at all. The one exception: while a
+lane of this Server dials such a key [by key](#messenger-peer), its punch link is
+held, so its punch offers are answered if the key is allowed.
 
 A restart hands out the places again from the new start list and drops the live
 sessions; the application decides when. A Server started with an empty list builds
-no Yggdrasil payload endpoint and its punch responder serves no key, so every key
-added later is native only. A change made while the Server is still starting may
-reach one of these parts and not another; do not rely on either outcome.
+no Yggdrasil payload endpoint; on a relay-less Server a key added later still gets
+punching. A change made while the Server is still starting may reach one of these
+parts and not another; do not rely on either outcome.
 
 #### Removal at once
 
@@ -462,13 +467,16 @@ Written, not yet run.
 
 After `remove_key` or `set_access(key, KeyAccess::Refused)` has returned, the key
 gets no punch or trial Answer, no new probe burst or trial (a queued one is
-dropped as it would start) and no Yggdrasil probe reply. What already runs is not
-aborted: a burst or a birthday trial keeps probing to its own bound, and the
-session of a trial hit is refused. A datagram whose send was already under way
-when the call was made may still leave. On a Server with a pinned relay the key's
-relay carrier link still comes up, because the carrier admits the peers it was
-built with; every handshake on that link is refused. Allowing the key again
-serves it again through what was built at the start.
+dropped as it would start) and no Yggdrasil probe reply. A relay-less Server also
+drops the key's punch worker shortly after the call, which aborts its running
+birthday trial and frees its place. A burst already running keeps probing to its
+own bound, as does a trial on a Server with a pinned relay, and the session of a
+trial hit is refused. A datagram whose send was already under way when the call
+was made may still leave. On a Server with a pinned relay the key's relay carrier
+link still comes up, because the carrier admits the peers it was built with; every
+handshake on that link is refused. Allowing the key again serves it again:
+punching by the places as they then stand, the rest through what was built at the
+start.
 
 A paused Server looks to a client like an unknown or removed key: it refuses new
 sessions with the same access-denied close code and adds no wire message, ALPN

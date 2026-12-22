@@ -85,14 +85,15 @@ impl ServerControl {
     /// `Reserved`; a full table is `KeyLimit { limit }`; after `Stopping` or
     /// `Stopped` the call is `Closed`. Works while `Paused`.
     ///
-    /// On a Server with a network, the signaling carrier, relay-punch router,
-    /// punch and spray channels and the Yggdrasil payload bindings are built
-    /// once, for the at most 16 start keys that hold a place. A key that got
-    /// none of them (a start key without a place, or a new key added at run
-    /// time) has native QUIC and the control channel only until a restart: its
-    /// punch or Yggdrasil dial gets no typed refusal, only a timeout. A start
-    /// key that held a place and is removed and allowed again in the same run
-    /// keeps them.
+    /// On a relay-less Server with Yggdrasil, the punch and trial channels
+    /// follow the table: at most 16 keys hold a place, a key added at run time
+    /// ranks last and takes a free place only, and gets punching at once. The
+    /// Yggdrasil payload bindings and, with a pinned relay, the signaling
+    /// carrier, relay-punch router and its punch channels are built once, for
+    /// the start keys that hold a place; a start key that held one and is
+    /// removed and allowed again keeps them. A dial over what a key has none of
+    /// gets no typed refusal, only a timeout; native QUIC and the control
+    /// channel serve every key.
     /// cancel-safe: N/A — the change commits before the call returns.
     pub fn allow_key(&self, key: PeerKey) -> Result<(), AccessError> {
         self.open_table()?;
@@ -112,14 +113,15 @@ impl ServerControl {
     /// `CloseLive` ends the transport: a handler that is still running sees its
     /// streams fail, but code of the application that touches no stream is not
     /// interrupted. A later [`Self::allow_key`] admits the key again, also for
-    /// a handshake that began before the removal. What was built for the key
-    /// at the start (signaling peer, punch workers, Yggdrasil binding) lives
-    /// until the Server stops. Its relay carrier link still comes up (the
-    /// carrier admits the peers it was built with), but every handshake on it is
-    /// refused, and nothing else serves the key: once the call has
-    /// returned there is no punch or trial Answer, no new burst or trial and
-    /// no Yggdrasil probe reply. A burst or trial already running is not
-    /// aborted, and a datagram whose send was under way may still leave.
+    /// a handshake that began before the removal. A relay-less Server drops the
+    /// key's punch worker, and with it a running trial, shortly after the call.
+    /// What else was built for the key at the start (signaling peer, carrier
+    /// punch workers, Yggdrasil binding) lives until the Server stops. Its relay
+    /// carrier link still comes up (the carrier admits the peers it was built
+    /// with), but every handshake on it is refused, and nothing else serves the
+    /// key: once the call has returned there is no punch or trial Answer, no new
+    /// burst or trial and no Yggdrasil probe reply. A burst already running is
+    /// not aborted, and a datagram whose send was under way may still leave.
     /// cancel-safe: N/A — the removal and the close commit before the call
     /// returns.
     pub fn remove_key(&self, key: PeerKey, close: SessionClose) -> Result<(), AccessError> {
