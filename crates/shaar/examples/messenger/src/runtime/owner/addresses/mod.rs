@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 
 use super::output::{Reply, Ticket};
 use super::{Env, Owner};
-use crate::bridge::{self, ErrorCode};
+use crate::bridge;
 use crate::core::DisplayName;
 use crate::core::contacts::{ContactId, ConversationId, KeyLabel};
 use crate::core::state::{AddressId, Command, MAX_ADDRESSES, Model, ModelError};
